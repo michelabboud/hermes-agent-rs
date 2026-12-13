@@ -29,11 +29,17 @@ use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
+use crate::model_route::{
+    chat_provider_for_host, host_matches, hostname_of, is_openai_api_host,
+    normalize_model_for_provider,
+};
 use crate::sse::{SseAccumulator, flatten_text, normalize_finish_reason, parse_arguments};
+use crate::tool_history::{MISSING_TOOL_RESULT, ToolPairs, normalize_tool_calls};
 use crate::types::{
     EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
     TransportError,
 };
+use crate::{CodexConfig, CodexTransport};
 
 /// Configuration for [`OpenAiChatTransport`].
 ///
@@ -82,6 +88,43 @@ impl OpenAiChatConfig {
         } else {
             format!("{base}/chat/completions")
         }
+    }
+
+    /// Select the wire from the resolved endpoint, including per-credential
+    /// endpoints. The direct API key is forwarded only as a bearer token.
+    pub fn into_transport(self) -> std::sync::Arc<dyn Transport> {
+        if let Some(config) = self.responses_config() {
+            std::sync::Arc::new(CodexTransport::new(config))
+        } else {
+            std::sync::Arc::new(OpenAiChatTransport::new(self))
+        }
+    }
+
+    fn responses_config(&self) -> Option<CodexConfig> {
+        let mut url = reqwest::Url::parse(self.base_url.trim()).ok()?;
+        let host = hostname_of(&self.base_url);
+        let openai = is_openai_api_host(&host);
+        if !openai && !matches!(host.as_str(), "api.meta.ai" | "api.router.com") {
+            return None;
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = path.strip_suffix("/chat/completions").unwrap_or(path);
+        let path = if openai && path.is_empty() {
+            "/v1"
+        } else {
+            path
+        };
+        let path = if path.ends_with("/responses") {
+            path.to_owned()
+        } else {
+            format!("{path}/responses")
+        };
+        url.set_path(&path);
+        Some(CodexConfig::new(
+            url.to_string(),
+            self.api_key.clone(),
+            self.default_model.clone(),
+        ))
     }
 }
 
@@ -135,11 +178,30 @@ impl OpenAiChatTransport {
         }
     }
 
-    fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
-        let model = self.resolve_model(req)?;
+    /// Encode the Chat Completions request body without sending it.
+    pub fn build_body(
+        &self,
+        req: &NormalizedRequest,
+        stream: bool,
+    ) -> Result<Value, TransportError> {
+        let requested_model = self.resolve_model(req)?;
+        let model = normalize_model_for_provider(
+            &requested_model,
+            chat_provider_for_host(&hostname_of(&self.config.base_url)),
+        );
+        let mut messages = chat_messages(
+            &req.messages,
+            requires_mistral_tool_ids(&self.config.base_url, &model),
+        );
+        apply_reasoning_policy(
+            &mut messages,
+            &self.config.base_url,
+            &requested_model,
+            &model,
+        );
         let mut body = json!({
             "model": model,
-            "messages": req.messages,
+            "messages": messages,
             "stream": stream,
         });
         if !req.tools.is_empty() {
@@ -177,6 +239,32 @@ impl OpenAiChatTransport {
         Ok(body)
     }
 
+    /// Decode a Chat Completions response and deliver its replay metadata.
+    /// `model` is the model id sent on the wire.
+    pub fn parse_response(
+        &self,
+        model: &str,
+        body: &Value,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let response = parse_complete_body(body)?;
+        if let Some(observer) = observer {
+            let message = &body["choices"][0]["message"];
+            let mut replay = json!({
+                "type": "chat_completions.native_assistant",
+                "_issuer_kind": hostname_of(&self.config.base_url),
+                "_issuer_model": model,
+            });
+            for key in ["reasoning_content", "reasoning", "reasoning_details"] {
+                if let Some(value) = message.get(key) {
+                    replay[key] = value.clone();
+                }
+            }
+            observer.on_response_metadata(response.usage.as_ref(), &[replay]);
+        }
+        Ok(response)
+    }
+
     fn post(&self, body: Value) -> reqwest::RequestBuilder {
         let mut request = self
             .client
@@ -187,6 +275,205 @@ impl OpenAiChatTransport {
             request = request.bearer_auth(key.expose_secret());
         }
         request
+    }
+}
+
+/// Mistral models keep their id rule on every host that serves them.
+fn requires_mistral_tool_ids(base_url: &str, model: &str) -> bool {
+    const MODEL_MARKERS: [&str; 8] = [
+        "mistral",
+        "magistral",
+        "mixtral",
+        "devstral",
+        "codestral",
+        "ministral",
+        "pixtral",
+        "voxtral",
+    ];
+    let model = model.to_ascii_lowercase();
+    host_matches(&hostname_of(base_url), "mistral.ai")
+        || MODEL_MARKERS.iter().any(|marker| model.contains(marker))
+}
+
+fn chat_messages(messages: &[Value], mistral_ids: bool) -> Vec<Value> {
+    let mut wire = Vec::with_capacity(messages.len());
+    let mut pairs = ToolPairs::default();
+    for mut message in normalize_tool_calls(messages) {
+        let Some(obj) = message.as_object_mut() else {
+            wire.push(message);
+            continue;
+        };
+        match obj.get("role").and_then(Value::as_str) {
+            Some("tool") => {
+                let Some(id) = pairs.result(obj.get("tool_call_id").unwrap_or(&Value::Null)) else {
+                    continue;
+                };
+                let content = obj.get("content").unwrap_or(&Value::Null);
+                let content = match content {
+                    Value::String(_) => content.clone(),
+                    Value::Array(parts)
+                        if !parts.is_empty()
+                            && parts
+                                .iter()
+                                .all(|part| part["type"] == "text" && part["text"].is_string()) =>
+                    {
+                        content.clone()
+                    }
+                    Value::Null => json!(""),
+                    other => Value::String(other.to_string()),
+                };
+                wire.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+                continue;
+            }
+            Some("assistant") => {
+                obj.remove("_partial");
+                obj.remove("finish_reason");
+                for key in [
+                    "codex_reasoning_items",
+                    "codex_message_items",
+                    "codex_reasoning_trimmed",
+                    "anthropic_content_blocks",
+                    "_anthropic_content_blocks",
+                ] {
+                    obj.remove(key);
+                }
+            }
+            _ => {}
+        }
+        wire.extend(pairs.missing().map(missing_tool_message));
+        if obj.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut)
+        {
+            for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                let raw = call.get("id").unwrap_or(&Value::Null);
+                let id = if mistral_ids {
+                    pairs.call_mistral(raw)
+                } else {
+                    pairs.call(raw, str::to_owned)
+                };
+                call.insert("id".to_owned(), json!(id));
+            }
+        }
+        wire.push(message);
+    }
+    wire.extend(pairs.missing().map(missing_tool_message));
+    wire
+}
+
+fn missing_tool_message(id: String) -> Value {
+    json!({"role": "tool", "tool_call_id": id, "content": MISSING_TOOL_RESULT})
+}
+
+/// Shape the stored Chat Completions carriers for the active route, including
+/// the required single-space pad for older assistant rows. Match hosts at
+/// label boundaries so a compatible relay cannot inherit an issuer's data.
+fn apply_reasoning_policy(messages: &mut [Value], base_url: &str, model: &str, wire_model: &str) {
+    let host = hostname_of(base_url);
+    let on_host = |domains: &[&str]| domains.iter().any(|domain| host_matches(&host, domain));
+    let model = model.to_ascii_lowercase();
+    let provider = crate::split_model_prefix(&model).map_or("", |(provider, _)| provider);
+    let strict = on_host(&[
+        "mistral.ai",
+        "groq.com",
+        "cerebras.ai",
+        "sambanova.ai",
+        "hunyuan.cloud.tencent.com",
+    ]) || matches!(provider, "mistral" | "groq" | "cerebras" | "sambanova");
+    let fireworks = on_host(&["fireworks.ai"]) || provider == "fireworks";
+    let gateway = !fireworks
+        && (on_host(&[
+            "openrouter.ai",
+            "kilo.ai",
+            "ai-gateway.vercel.sh",
+            "nousresearch.com",
+        ]) || matches!(provider, "openrouter" | "kilocode" | "ai-gateway" | "nous"));
+    let details = gateway
+        || !fireworks
+            && (on_host(&[
+                "novita.ai",
+                "tokenhub.tencentmaas.com",
+                "tokenhub-intl.tencentcloudmaas.com",
+                "minimax.io",
+                "minimaxi.com",
+            ]) || matches!(
+                provider,
+                "novita" | "tencent-tokenhub" | "minimax" | "minimax-cn"
+            ));
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    let local = host == "localhost"
+        || match ip {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+            Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Err(_) => false,
+        };
+    let alias = gateway
+        || !fireworks
+            && !details
+            && (local
+                || on_host(&["ollama.com", "upstage.ai"])
+                || matches!(provider, "ollama-cloud" | "lmstudio" | "upstage"));
+    let pad = on_host(&[
+        "api.kimi.com",
+        "moonshot.ai",
+        "moonshot.cn",
+        "api.deepseek.com",
+        "xiaomimimo.com",
+    ]) || matches!(
+        provider,
+        "kimi-coding" | "kimi-coding-cn" | "deepseek" | "xiaomi"
+    ) || ["deepseek", "mimo", "stealth/missingno"]
+        .iter()
+        .any(|family| model.contains(family));
+
+    for msg in messages.iter_mut().filter_map(Value::as_object_mut) {
+        let content = msg.remove("reasoning_content");
+        let reasoning = msg.remove("reasoning");
+        let replay = msg.remove("reasoning_details");
+        if strict || msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let text = [content.as_ref(), reasoning.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|text| !text.trim().is_empty());
+        if let Some(text) = text.or(pad.then_some(" ")) {
+            msg.insert("reasoning_content".to_owned(), json!(text));
+        }
+        if alias && let Some(text) = text {
+            msg.insert("reasoning".to_owned(), json!(text));
+        }
+        if details && let Some(items) = replay.as_ref().and_then(Value::as_array) {
+            let wire: Vec<_> = items
+                .iter()
+                .flat_map(|item| {
+                    if item["type"] == "chat_completions.native_assistant"
+                        && item["_issuer_kind"] == host
+                        && item["_issuer_model"] == wire_model
+                    {
+                        return item["details"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                    }
+                    // Legacy details lack provenance. Replay the readable fields only.
+                    match item["type"].as_str() {
+                        Some("reasoning.text") if item["text"].is_string() => {
+                            vec![json!({"type": "reasoning.text", "text": item["text"]})]
+                        }
+                        Some("reasoning.summary") if item["summary"].is_string() => {
+                            vec![json!({"type": "reasoning.summary", "summary": item["summary"]})]
+                        }
+                        _ => Vec::new(),
+                    }
+                })
+                .collect();
+            if !wire.is_empty() {
+                msg.insert("reasoning_details".to_owned(), json!(wire));
+            }
+        }
     }
 }
 
@@ -214,11 +501,6 @@ fn openai_default_temperature_only(model: &str) -> bool {
 /// `max_tokens` field (upstream `provider_route_hooks.py`
 /// `model_forces_max_completion_tokens`).
 const MAX_COMPLETION_TOKEN_PREFIXES: [&str; 6] = ["gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4"];
-/// Hostname of the direct OpenAI endpoint, which takes
-/// `max_completion_tokens` (upstream `auxiliary_client.py`
-/// `auxiliary_max_tokens_param` hostname leg).
-const OPENAI_API_HOSTNAME: &str = "api.openai.com";
-
 /// Wire field name for a per-request output cap on the chat wire:
 /// `max_completion_tokens` for the direct OpenAI endpoint or a
 /// forced-prefix model, else the legacy `max_tokens`. (Upstream's
@@ -226,7 +508,7 @@ const OPENAI_API_HOSTNAME: &str = "api.openai.com";
 /// provider route profiles in the CLI.)
 fn max_tokens_field_name(model: &str, base_url: &str) -> &'static str {
     let bare = model.rsplit('/').next().unwrap_or(model).to_lowercase();
-    if crate::codex::hostname_of(base_url) == OPENAI_API_HOSTNAME
+    if is_openai_api_host(&hostname_of(base_url))
         || MAX_COMPLETION_TOKEN_PREFIXES
             .iter()
             .any(|prefix| bare.starts_with(prefix))
@@ -314,7 +596,10 @@ pub async fn post_codex_refresh_token(
         form_urlencode_value(refresh_token),
         form_urlencode_value(client_id),
     );
-    let resp = reqwest::Client::new()
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?
         .post(token_url)
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -394,6 +679,9 @@ pub(crate) async fn error_body(resp: reqwest::Response, api_key: Option<&SecretS
 
 /// Parse a non-streaming chat-completions JSON body.
 pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, TransportError> {
+    if let Some(error) = body.get("error").filter(|error| !error.is_null()) {
+        return Err(TransportError::Provider(crate::sse::error_summary(error)));
+    }
     let choice = body
         .get("choices")
         .and_then(Value::as_array)
@@ -403,18 +691,23 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
     let mut text = message.get("content").map(flatten_text).unwrap_or_default();
 
     let mut tool_calls = Vec::new();
+    let mut incomplete_tool = false;
     if let Some(wire_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for tc in wire_calls {
             let function = tc.get("function");
             let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) else {
-                continue; // Python _normalize_tool_call: nameless -> dropped
+                continue;
             };
+            incomplete_tool |= name.trim().is_empty();
             let arguments = match function
                 .and_then(|f| f.get("arguments"))
                 .filter(|v| !v.is_null())
             {
                 None => json!({}),
-                Some(Value::String(s)) => parse_arguments(s),
+                Some(Value::String(s)) => {
+                    incomplete_tool |= !crate::sse::arguments_complete(s);
+                    parse_arguments(s)
+                }
                 Some(other) => other.clone(),
             };
             let id = match tc.get("id") {
@@ -435,6 +728,12 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(normalize_finish_reason);
+    finish_reason = crate::sse::tool_round_finish(
+        finish_reason.as_deref(),
+        !tool_calls.is_empty(),
+        !incomplete_tool,
+    )
+    .map(str::to_owned);
 
     // Python normalize_response: a sole-payload refusal becomes the
     // content and (from stop/none) a content_filter finish.
@@ -463,7 +762,16 @@ impl Transport for OpenAiChatTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
         let body = self.build_body(req, false)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .post(body)
             .send()
@@ -480,7 +788,7 @@ impl Transport for OpenAiChatTransport {
             .map_err(|e| TransportError::Transport(e.to_string()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
-        parse_complete_body(&value)
+        self.parse_response(&model, &value, observer)
     }
 
     async fn stream(
@@ -496,6 +804,7 @@ impl Transport for OpenAiChatTransport {
         observer: Option<&dyn EventObserver>,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let body = self.build_body(req, true)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .post(body)
             .send()
@@ -527,6 +836,17 @@ impl Transport for OpenAiChatTransport {
         if let Some(err) = acc.stream_error() {
             return Err(TransportError::Provider(err.to_string()));
         }
+        if let Some(observer) = observer {
+            observer.on_response_metadata(
+                acc.usage(),
+                &[json!({
+                    "type": "chat_completions.native_assistant",
+                    "_issuer_kind": hostname_of(&self.config.base_url),
+                    "_issuer_model": model,
+                    "reasoning_details": acc.reasoning_details(),
+                })],
+            );
+        }
         Ok(events)
     }
 }
@@ -550,6 +870,220 @@ mod tests {
             cfg("http://127.0.0.1:0/v1/chat/completions"),
             "http://127.0.0.1:0/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn chat_request_omits_empty_assistant_tool_calls() {
+        let messages = vec![
+            json!({"role": "user", "content": "Hello"}),
+            json!({"role": "assistant", "content": "Hi", "tool_calls": []}),
+            json!({"role": "user", "content": "Continue"}),
+        ];
+        let request = NormalizedRequest::new("gpt-4o-mini", messages);
+        let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://relay.example/v1",
+            None,
+            None,
+        ));
+        let body = transport.build_body(&request, false).unwrap();
+        assert_eq!(
+            body["messages"][1],
+            json!({"role": "assistant", "content": "Hi"})
+        );
+        assert_eq!(request.messages[1]["tool_calls"], json!([]));
+    }
+
+    #[test]
+    fn resolved_route_uses_the_providers_model_namespace_and_endpoint() {
+        use crate::{AnthropicConfig, AnthropicTransport};
+        let cases = [
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6-luna",
+                "gpt-6-luna",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "openai/gpt-6-luna",
+                "gpt-6-luna",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1/",
+                "openai-api:gpt-6.2-sol-900k",
+                "gpt-6.2-sol",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1/chat/completions",
+                "openai/gpt-4o-mini",
+                "gpt-4o-mini",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://us.api.openai.com/v1",
+                "openai:gpt-6-luna",
+                "gpt-6-luna",
+                "https://us.api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "google/gemini-test",
+                "google/gemini-test",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai-codex",
+                "https://chatgpt.com/backend-api/codex",
+                "codex:gpt-6-luna",
+                "gpt-6-luna",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "openai-codex",
+                "https://chatgpt.com/backend-api/codex",
+                "openai/gpt-6-luna",
+                "gpt-6-luna",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                "claude/claude-sonnet-4.5",
+                "claude-sonnet-4-5",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "anthropic",
+                "https://messages.example/v1",
+                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-sonnet-4.5",
+                "https://messages.example/v1/messages",
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
+            (
+                "nous",
+                "https://inference-api.nousresearch.com/v1",
+                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-sonnet-4.5",
+                "https://inference-api.nousresearch.com/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/v1",
+                "ollama/qwen3:8b",
+                "ollama/qwen3:8b",
+                "https://relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/v1",
+                "custom:qwen3:8b",
+                "qwen3:8b",
+                "https://relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://api.openai.com.relay.example/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://api.openai.com.relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/api.openai.com/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://relay.example/api.openai.com/v1/chat/completions",
+            ),
+            (
+                "meta",
+                "https://api.meta.ai/v1",
+                "meta-llama/llama-model",
+                "meta-llama/llama-model",
+                "https://api.meta.ai/v1/responses",
+            ),
+            (
+                "ramp",
+                "https://api.router.com/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://api.router.com/v1/responses",
+            ),
+        ];
+        for (provider, base, spelling, wire_model, wire_endpoint) in cases {
+            let req =
+                NormalizedRequest::new(spelling, vec![json!({"role": "user", "content": "hi"})]);
+            let (endpoint, body) = match provider {
+                "anthropic" => {
+                    let config = AnthropicConfig::new(base, None, None);
+                    let endpoint = config.endpoint();
+                    let body = AnthropicTransport::new(config)
+                        .build_body(&req, false)
+                        .unwrap();
+                    (endpoint, body)
+                }
+                "openai-codex" => {
+                    let config = CodexConfig::new(base, None, None);
+                    let endpoint = config.endpoint();
+                    let (body, _) = CodexTransport::new(config).build_wire(&req, false).unwrap();
+                    (endpoint, body)
+                }
+                _ => {
+                    let config = OpenAiChatConfig::new(base, None, None);
+                    if let Some(responses) = config.responses_config() {
+                        let endpoint = responses.endpoint();
+                        let (body, _) = CodexTransport::new(responses)
+                            .build_wire(&req, false)
+                            .unwrap();
+                        (endpoint, body)
+                    } else {
+                        let endpoint = config.endpoint();
+                        let body = OpenAiChatTransport::new(config)
+                            .build_body(&req, false)
+                            .unwrap();
+                        (endpoint, body)
+                    }
+                }
+            };
+            assert_eq!(endpoint, wire_endpoint, "{provider} / {spelling}");
+            assert_eq!(body["model"], wire_model, "{provider} / {spelling}");
+            assert_eq!(req.model, spelling);
+        }
     }
 
     #[test]
@@ -606,6 +1140,106 @@ mod tests {
 
         let err = parse_complete_body(&json!({"choices": []})).unwrap_err();
         assert!(matches!(err, TransportError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn chat_wire_keeps_argument_strings_and_standard_call_extensions() {
+        let calls = json!([
+            {"id": "raw", "name": "echo", "arguments": "  not JSON  "},
+            {"id": "null", "name": "echo", "arguments": null},
+            {"id": "standard", "type": "function", "function": {
+                "name": "echo", "arguments": "{\"x\":1}", "function_extension": "kept"
+            }, "provider_extension": {"value": 7}}
+        ]);
+        let messages = vec![
+            json!({"role":"assistant", "content":"partial", "finish_reason":"length", "_partial":true}),
+            json!({"role":"assistant", "tool_calls": calls}),
+            json!({"role":"tool", "tool_call_id":"raw", "name":"echo", "content":"raw result"}),
+            json!({"role":"tool", "tool_call_id":"null", "name":"echo", "content":"null result"}),
+            json!({"role":"tool", "tool_call_id":"standard", "name":"echo", "content":"standard result"}),
+        ];
+        let wire = chat_messages(&messages, false);
+        assert_eq!(wire[0], json!({"role":"assistant", "content":"partial"}));
+        assert_eq!(
+            wire[1]["tool_calls"][0],
+            json!({
+                "id":"raw", "type":"function", "function":{"name":"echo", "arguments":"  not JSON  "}
+            })
+        );
+        assert_eq!(wire[1]["tool_calls"][1]["function"]["arguments"], "{}");
+        assert_eq!(wire[1]["tool_calls"][2], calls[2]);
+        assert_eq!(
+            wire[2],
+            json!({"role":"tool", "tool_call_id":"raw", "content":"raw result"})
+        );
+        assert_eq!(messages[1]["tool_calls"], calls);
+    }
+
+    #[test]
+    fn mistral_receives_nine_character_tool_ids_that_still_pair() {
+        let call = |id: &str| json!({"id": id, "name": "echo", "arguments": null});
+        let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": id});
+        let messages = vec![
+            json!({"role": "assistant", "tool_calls": [call("call_a1"), call("Abc123xyz")]}),
+            result("Abc123xyz"),
+            result("call_a1"),
+            json!({"role": "assistant", "tool_calls": [call("toolu_b"), call("Abc123xyz")]}),
+            result("toolu_b"),
+            result("Abc123xyz"),
+            json!({"role": "assistant", "tool_calls": [call("call_lost")]}),
+            json!({"role": "user", "content": "go on"}),
+        ];
+        for (base_url, model) in [
+            ("https://api.mistral.ai/v1", "some-model"),
+            ("http://127.0.0.1:1/v1", "devstral-small"),
+        ] {
+            let body = OpenAiChatTransport::new(OpenAiChatConfig::new(base_url, None, None))
+                .build_body(&NormalizedRequest::new(model, messages.clone()), false)
+                .unwrap();
+            let wire = body["messages"].as_array().unwrap();
+            let ids: Vec<&str> = wire
+                .iter()
+                .filter_map(|row| row["tool_calls"].as_array())
+                .flatten()
+                .map(|call| call["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids[1], "Abc123xyz", "a valid id is kept");
+            assert_eq!(
+                ids.iter().collect::<std::collections::HashSet<_>>().len(),
+                5
+            );
+            assert!(
+                ids.iter()
+                    .all(|id| id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric())),
+                "{ids:?}"
+            );
+            let results: Vec<&str> = wire
+                .iter()
+                .filter_map(|row| row["tool_call_id"].as_str())
+                .collect();
+            assert_eq!(results, [ids[1], ids[0], ids[2], ids[3], ids[4]]);
+        }
+    }
+
+    #[test]
+    fn chat_tool_outputs_keep_text_parts_and_serialize_other_content() {
+        let text = json!([{"type": "text", "text": "first output"}]);
+        let image =
+            json!([{"type": "image_url", "image_url": {"url": "https://example.invalid/img"}}]);
+        let messages = vec![
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "a", "name": "echo", "arguments": null},
+                {"id": "b", "name": "echo", "arguments": null},
+                {"id": "c", "name": "echo", "arguments": null},
+            ]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": text}),
+            json!({"role": "tool", "tool_call_id": "b", "content": image}),
+            json!({"role": "tool", "tool_call_id": "c", "content": []}),
+        ];
+        let wire = chat_messages(&messages, false);
+        assert_eq!(wire[1]["content"], text);
+        assert_eq!(wire[2]["content"], image.to_string());
+        assert_eq!(wire[3]["content"], "[]");
     }
 
     #[test]

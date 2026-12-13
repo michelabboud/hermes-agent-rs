@@ -63,8 +63,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_contracts::{
-    AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort, ToolCall,
-    ToolRegistry,
+    AppendMessagesRequest, EnsureSessionRequest, MessageReasoning, MessageRecord, ReplayMessage,
+    SessionId, SessionPort, ToolCall, ToolRegistry,
 };
 use hermes_llm::{NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport};
 use tokio_util::sync::CancellationToken;
@@ -200,13 +200,87 @@ pub trait TurnObserver: Send + Sync {
 /// Transport-side adapter: forwards live stream events to the
 /// turn observer, tracking call ids to names for arg fragments.
 struct ObserverAdapter {
-    observer: Arc<dyn TurnObserver>,
-    names: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    observer: Option<Arc<dyn TurnObserver>>,
+    names: std::sync::Mutex<HashMap<String, String>>,
+    metadata: std::sync::Mutex<ResponseMetadata>,
+    stream_text: std::sync::Mutex<String>,
+}
+
+#[derive(Default)]
+struct ResponseMetadata {
+    usage: Option<serde_json::Value>,
+    replay_items: Vec<serde_json::Value>,
+}
+
+impl ObserverAdapter {
+    fn outcome(self, mut model: ModelResponse, was_stream: bool) -> ModelOutcome {
+        use serde_json::{Value, json};
+
+        let metadata = self.metadata.into_inner().expect("response metadata lock");
+        if model.response.usage.is_none() {
+            model.response.usage = metadata.usage;
+        }
+        let mut details = Vec::new();
+        let mut encrypted = Vec::new();
+        for item in metadata.replay_items {
+            match item["type"].as_str() {
+                Some("reasoning") => encrypted.push(item),
+                Some("anthropic.native_assistant") => details.push(item),
+                Some("chat_completions.native_assistant") => {
+                    model.reasoning.reasoning_content = item["reasoning_content"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| model.reasoning.reasoning.take());
+                    if let Some(reasoning) = item["reasoning"].as_str() {
+                        model.reasoning.reasoning = Some(reasoning.to_owned());
+                    }
+                    if item["reasoning_details"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        details.push(json!({
+                            "type": item["type"],
+                            "_issuer_kind": item["_issuer_kind"],
+                            "_issuer_model": item["_issuer_model"],
+                            "details": item["reasoning_details"],
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        model.reasoning.reasoning_details = (!details.is_empty()).then_some(Value::Array(details));
+        model.reasoning.codex_reasoning_items =
+            (!encrypted.is_empty()).then_some(Value::Array(encrypted));
+        ModelOutcome::Ok {
+            model: Box::new(model),
+            was_stream,
+        }
+    }
 }
 
 impl hermes_llm::EventObserver for ObserverAdapter {
     fn on_event(&self, event: &NormalizedEvent) {
-        forward_event(self.observer.as_ref(), &self.names, event);
+        if let NormalizedEvent::TextDelta(text) = event {
+            self.stream_text
+                .lock()
+                .expect("stream text lock")
+                .push_str(text);
+        }
+        if let Some(observer) = &self.observer {
+            forward_event(observer.as_ref(), &self.names, event);
+        }
+    }
+
+    fn on_response_metadata(
+        &self,
+        usage: Option<&serde_json::Value>,
+        reasoning: &[serde_json::Value],
+    ) {
+        *self.metadata.lock().expect("response metadata lock") = ResponseMetadata {
+            usage: usage.cloned(),
+            replay_items: reasoning.to_vec(),
+        };
     }
 }
 
@@ -249,6 +323,7 @@ fn preview_text(text: &str) -> String {
 pub struct Agent {
     transport: Arc<dyn Transport>,
     session: Arc<dyn SessionPort>,
+    usage_store: Option<Arc<hermes_store::StoreHolder>>,
     tools: Arc<dyn ToolRegistry>,
     budget: IterationBudget,
     cancel: CancellationToken,
@@ -271,6 +346,7 @@ impl Agent {
         Self {
             transport,
             session,
+            usage_store: None,
             tools,
             budget,
             cancel: CancellationToken::new(),
@@ -280,6 +356,12 @@ impl Agent {
             observer: None,
             steer_inbox: None,
         }
+    }
+
+    /// Persist usage to the store that owns this turn's session row.
+    pub fn with_usage_store(mut self, store: Arc<hermes_store::StoreHolder>) -> Self {
+        self.usage_store = Some(store);
+        self
     }
 
     /// Builder: replace the cancellation token (e.g. one shared with a
@@ -456,6 +538,21 @@ impl Agent {
         user_message: &str,
         images: &[std::path::PathBuf],
     ) -> AgentResult<TurnResult> {
+        let mut usage = hermes_providers::CanonicalUsage::default();
+        let mut result = self
+            .run_turn(session_id, user_message, images, &mut usage)
+            .await?;
+        result.usage = usage;
+        Ok(result)
+    }
+
+    async fn run_turn(
+        &self,
+        session_id: &SessionId,
+        user_message: &str,
+        images: &[std::path::PathBuf],
+        usage: &mut hermes_providers::CanonicalUsage,
+    ) -> AgentResult<TurnResult> {
         let persisted_text = persisted_user_text(user_message, images);
         // Persist-before-execute fence: session row + user message are
         // durable before the first model call below.
@@ -491,8 +588,8 @@ impl Agent {
         // user message only — Wave 1 skeleton; system-prompt/context
         // building belongs to hermes-context.
         let mut messages: Vec<serde_json::Value> =
-            match self.session.load_messages(session_id).await {
-                Ok(records) if !records.is_empty() => records.iter().map(record_to_json).collect(),
+            match self.session.load_messages_with_reasoning(session_id).await {
+                Ok(records) if !records.is_empty() => records.iter().map(replay_to_json).collect(),
                 _ => vec![user_json(&persisted_text)],
             };
         if !images.is_empty()
@@ -557,6 +654,7 @@ impl Agent {
                             .clone()
                             .or_else(|| last_assistant_text.clone()),
                         api_calls,
+                        usage: Default::default(),
                         completed: false,
                         failed: false,
                         interrupted: false,
@@ -586,7 +684,7 @@ impl Agent {
             // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
             let mut retry = TurnRetryState::new(self.config.max_retries);
-            let (response, was_stream) = loop {
+            let (model, was_stream) = loop {
                 // API-boundary interrupt check.
                 if self.cancel.is_cancelled() {
                     return Ok(TurnResult::interrupted(
@@ -607,10 +705,7 @@ impl Agent {
                     max_tokens: None,
                 };
                 match self.call_model(&req).await {
-                    ModelOutcome::Ok {
-                        response,
-                        was_stream,
-                    } => break (response, was_stream),
+                    ModelOutcome::Ok { model, was_stream } => break (model, was_stream),
                     ModelOutcome::Failed {
                         error,
                         partial_text,
@@ -729,6 +824,7 @@ impl Agent {
                                     return Ok(TurnResult {
                                         final_response: joined_partial(),
                                         api_calls,
+                                        usage: Default::default(),
                                         completed: false,
                                         failed: true,
                                         interrupted: false,
@@ -751,11 +847,27 @@ impl Agent {
                 }
             };
 
+            let ModelResponse {
+                response,
+                mut reasoning,
+            } = *model;
+            if let Some(raw_usage) = &response.usage {
+                let shape = hermes_providers::UsageShape::from_raw_usage(raw_usage);
+                let call_usage = hermes_providers::normalize_usage(raw_usage, shape);
+                self.persist_usage(session_id, &call_usage);
+                *usage = std::mem::take(usage) + call_usage;
+            }
             let finish = response
                 .finish_reason
                 .as_deref()
                 .map(|reason| reason.to_ascii_lowercase());
-            let is_length = finish.as_deref() == Some("length");
+            let is_unfinished = matches!(finish.as_deref(), Some("length" | "incomplete"));
+            let unconfirmed_tools = !response.tool_calls.is_empty()
+                && (finish.as_deref() != Some("tool_calls")
+                    || response
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.name.trim().is_empty()));
             // Stream ended with visible text but no finish reason: fence it
             // as a partial-stream stub (Python _finish_chat_stream subset).
             let is_stub_finish = was_stream
@@ -777,22 +889,20 @@ impl Agent {
                 ));
             }
 
-            if is_length || is_stub_finish {
-                if !response.tool_calls.is_empty() {
-                    // Length-cut tool call: never dispatch incomplete
-                    // arguments; restart the same call bounded, then fail.
-                    if length_continuations < self.config.max_length_continuations {
-                        length_continuations += 1;
-                        continue;
-                    }
-                    return Ok(TurnResult::failed(
-                        "truncated tool call: refusing to execute incomplete tool arguments"
-                            .to_owned(),
-                        api_calls,
-                        REASON_TRUNCATED,
-                        messages.len(),
-                    ));
+            if unconfirmed_tools {
+                // A tool preview can arrive before the provider commits the round.
+                if length_continuations < self.config.max_length_continuations {
+                    length_continuations += 1;
+                    continue;
                 }
+                return Ok(TurnResult::failed(
+                    "truncated tool call: refusing to execute incomplete tool arguments".to_owned(),
+                    api_calls,
+                    REASON_TRUNCATED,
+                    messages.len(),
+                ));
+            }
+            if is_unfinished || is_stub_finish {
                 if !response.text.is_empty() {
                     fragments.push((response.text.clone(), is_stub_finish));
                 }
@@ -832,6 +942,7 @@ impl Agent {
                         Some(joined)
                     },
                     api_calls,
+                    usage: Default::default(),
                     completed: false,
                     failed: false,
                     interrupted: false,
@@ -864,15 +975,22 @@ impl Agent {
                     join_truncated_parts(&parts)
                 };
 
+                if candidate != response.text {
+                    reasoning.reasoning_details = None;
+                }
                 // Stop gate: a hold persists the candidate as an interim
                 // row (kept as the pending fallback) and re-calls.
                 if let Some(gate) = &self.stop_gate
                     && stop_gate_holds < self.config.max_stop_gate_holds
                     && let GateDecision::Hold { nudge } = gate.consult(&candidate, &messages)
                 {
-                    messages.push(assistant_text_json(&candidate));
                     if let Err(err) = self
-                        .append_record(session_id, assistant_text_record(&candidate))
+                        .append_model_message(
+                            session_id,
+                            &mut messages,
+                            assistant_text_record(&candidate),
+                            reasoning,
+                        )
                         .await
                     {
                         outer_errors += 1;
@@ -893,9 +1011,13 @@ impl Agent {
 
                 // Final text: persist the joined assistant row, then complete.
                 last_assistant_text = Some(candidate.clone());
-                messages.push(assistant_text_json(&candidate));
                 if let Err(err) = self
-                    .append_record(session_id, assistant_text_record(&candidate))
+                    .append_model_message(
+                        session_id,
+                        &mut messages,
+                        assistant_text_record(&candidate),
+                        reasoning,
+                    )
                     .await
                 {
                     outer_errors += 1;
@@ -932,6 +1054,7 @@ impl Agent {
                 return Ok(TurnResult {
                     final_response: Some(candidate),
                     api_calls,
+                    usage: Default::default(),
                     completed: true,
                     failed: false,
                     interrupted: false,
@@ -941,14 +1064,17 @@ impl Agent {
             }
 
             // Tool round: persist the assistant tool-call row BEFORE any
-            // dispatch (persist-before-execute), then execute, then persist
-            // all tool results as one batch before the next model call.
+            // dispatch. Persist each result before starting another tool.
             if !response.text.is_empty() {
                 last_assistant_text = Some(response.text.clone());
             }
-            messages.push(assistant_tool_calls_json(&response));
             if let Err(err) = self
-                .append_record(session_id, assistant_tool_calls_record(&response))
+                .append_model_message(
+                    session_id,
+                    &mut messages,
+                    assistant_tool_calls_record(&response),
+                    reasoning,
+                )
                 .await
             {
                 outer_errors += 1;
@@ -961,8 +1087,6 @@ impl Agent {
                 ));
             }
 
-            let mut tool_records: Vec<MessageRecord> =
-                Vec::with_capacity(response.tool_calls.len());
             for call in &response.tool_calls {
                 let (content, is_error) = match self
                     .tools
@@ -981,6 +1105,25 @@ impl Agent {
                     }
                     Err(err) => (err.to_string(), true),
                 };
+                let record = MessageRecord {
+                    role: "tool".to_owned(),
+                    content: Some(content.clone()),
+                    tool_name: Some(call.name.clone()),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id.clone()),
+                    timestamp: now_epoch_secs(),
+                    message_uid: None,
+                };
+                if let Err(err) = self.append_record(session_id, record).await {
+                    outer_errors += 1;
+                    return Ok(self.persistence_failure(
+                        &err,
+                        outer_errors,
+                        last_assistant_text.clone(),
+                        api_calls,
+                        messages.len(),
+                    ));
+                }
                 if let Some(observer) = &self.observer {
                     observer.on_tool_result_full(
                         &call.name,
@@ -990,38 +1133,15 @@ impl Agent {
                         &call.arguments,
                     );
                 }
-                tool_records.push(MessageRecord {
-                    role: "tool".to_owned(),
-                    content: Some(content.clone()),
-                    tool_name: Some(call.name.clone()),
-                    tool_calls: None,
-                    tool_call_id: Some(call.id.clone()),
-                    timestamp: now_epoch_secs(),
-                    message_uid: None,
-                });
                 messages.push(serde_json::json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": call.name,
                     "content": content,
                 }));
-            }
-            if let Err(err) = self
-                .session
-                .append_messages(AppendMessagesRequest {
-                    session_id: session_id.clone(),
-                    messages: tool_records,
-                })
-                .await
-            {
-                outer_errors += 1;
-                return Ok(self.persistence_failure(
-                    &err,
-                    outer_errors,
-                    last_assistant_text.clone(),
-                    api_calls,
-                    messages.len(),
-                ));
+                if self.cancel.is_cancelled() {
+                    break;
+                }
             }
             // Real progress: empty ladder resets; next call is a new iteration.
             empty_retries = 0;
@@ -1040,9 +1160,9 @@ impl Agent {
         self.budget.take_grace()
     }
 
-    /// Stream-preferred model call with `complete` fallback on stream error.
-    /// With a partial-aware transport installed, streaming failures report
-    /// their partial text instead of falling back (the fence decides).
+    /// Stream-preferred model call with `complete` fallback before text starts.
+    /// Streaming failures after text was delivered carry the visible partial
+    /// response into the recovery loop.
     /// One model call, raced against the cancel token so `/stop`
     /// (and UI interrupts) land mid-stream, not just at loop
     /// boundaries. Dropping the in-flight future closes the
@@ -1065,70 +1185,107 @@ impl Agent {
     }
 
     async fn call_model_inner(&self, req: &NormalizedRequest) -> ModelOutcome {
-        if self.config.stream {
-            if let Some(partial_transport) = &self.partial_transport {
-                return match partial_transport.stream_partial(req).await {
-                    Ok(events) => {
-                        self.replay_events(&events);
-                        ModelOutcome::Ok {
-                            response: accumulate_events(events),
-                            was_stream: true,
-                        }
-                    }
-                    Err(failure) => {
-                        self.replay_events(&failure.partial_events);
-                        let partial_text = accumulate_events(failure.partial_events).text;
-                        ModelOutcome::Failed {
-                            error: failure.error,
-                            partial_text: if partial_text.is_empty() {
-                                None
-                            } else {
-                                Some(partial_text)
-                            },
-                        }
-                    }
-                };
-            }
-            let adapter = self.observer.clone().map(|observer| ObserverAdapter {
-                observer,
-                names: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            });
-            let observed: Option<&dyn hermes_llm::EventObserver> = adapter
-                .as_ref()
-                .map(|a| a as &dyn hermes_llm::EventObserver);
-            match self.transport.stream_observed(req, observed).await {
-                Ok(events) => ModelOutcome::Ok {
-                    response: accumulate_events(events),
-                    was_stream: true,
-                },
-                Err(stream_err) => match self.transport.complete(req).await {
-                    Ok(response) => {
-                        self.emit_response(&response);
-                        ModelOutcome::Ok {
-                            response,
-                            was_stream: false,
-                        }
-                    }
-                    Err(_) => ModelOutcome::Failed {
-                        error: stream_err,
-                        partial_text: None,
-                    },
-                },
-            }
-        } else {
-            match self.transport.complete(req).await {
-                Ok(response) => {
-                    self.emit_response(&response);
+        if self.config.stream
+            && let Some(partial_transport) = &self.partial_transport
+        {
+            return match partial_transport.stream_partial(req).await {
+                Ok(events) => {
+                    self.replay_events(&events);
                     ModelOutcome::Ok {
-                        response,
-                        was_stream: false,
+                        model: Box::new(accumulate_model_response(events)),
+                        was_stream: true,
                     }
                 }
-                Err(error) => ModelOutcome::Failed {
-                    error,
-                    partial_text: None,
-                },
+                Err(failure) => {
+                    self.replay_events(&failure.partial_events);
+                    let partial_text = accumulate_events(failure.partial_events).text;
+                    ModelOutcome::Failed {
+                        error: failure.error,
+                        partial_text: if partial_text.is_empty() {
+                            None
+                        } else {
+                            Some(partial_text)
+                        },
+                    }
+                }
+            };
+        }
+        let adapter = ObserverAdapter {
+            observer: self.observer.clone(),
+            names: std::sync::Mutex::new(HashMap::new()),
+            metadata: std::sync::Mutex::new(ResponseMetadata::default()),
+            stream_text: std::sync::Mutex::new(String::new()),
+        };
+        let stream_error = if self.config.stream {
+            match self.transport.stream_observed(req, Some(&adapter)).await {
+                Ok(events) => return adapter.outcome(accumulate_model_response(events), true),
+                Err(error) => {
+                    let partial =
+                        std::mem::take(&mut *adapter.stream_text.lock().expect("stream text lock"));
+                    if !partial.is_empty() {
+                        return ModelOutcome::Failed {
+                            error,
+                            partial_text: Some(partial),
+                        };
+                    }
+                    Some(error)
+                }
             }
+        } else {
+            None
+        };
+        match self.transport.complete_observed(req, Some(&adapter)).await {
+            Ok(response) => {
+                self.emit_response(&response);
+                adapter.outcome(
+                    ModelResponse {
+                        response,
+                        reasoning: MessageReasoning::default(),
+                    },
+                    false,
+                )
+            }
+            Err(error) => ModelOutcome::Failed {
+                error: stream_error.unwrap_or(error),
+                partial_text: None,
+            },
+        }
+    }
+
+    /// Commit each response's additive delta, including rounds before a timeout.
+    fn persist_usage(&self, session_id: &SessionId, usage: &hermes_providers::CanonicalUsage) {
+        let Some(store) = &self.usage_store else {
+            return;
+        };
+        if usage.request_count == 0 {
+            return;
+        }
+        let count = |value| i64::try_from(value).unwrap_or(i64::MAX);
+        let result = store.with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET
+                    input_tokens = MIN(9223372036854775807, COALESCE(input_tokens, 0) + ?2),
+                    output_tokens = MIN(9223372036854775807, COALESCE(output_tokens, 0) + ?3),
+                    cache_read_tokens = MIN(9223372036854775807, COALESCE(cache_read_tokens, 0) + ?4),
+                    cache_write_tokens = MIN(9223372036854775807, COALESCE(cache_write_tokens, 0) + ?5),
+                    reasoning_tokens = MIN(9223372036854775807, COALESCE(reasoning_tokens, 0) + ?6),
+                    api_call_count = MIN(9223372036854775807, COALESCE(api_call_count, 0) + ?7)
+                 WHERE id = ?1",
+                (
+                    session_id.as_str(),
+                    count(usage.input_tokens),
+                    count(usage.output_tokens),
+                    count(usage.cache_read_tokens),
+                    count(usage.cache_write_tokens),
+                    count(usage.reasoning_tokens),
+                    count(usage.request_count),
+                ),
+            )?)
+        });
+        match result {
+            Ok(1) => {}
+            Ok(_) => eprintln!("warning: could not persist model usage: session row is missing"),
+            Err(error) => eprintln!("warning: could not persist model usage: {error}"),
         }
     }
 
@@ -1143,6 +1300,21 @@ impl Agent {
                 session_id: session_id.clone(),
                 messages: vec![record],
             })
+            .await
+            .map(|_| ())
+    }
+
+    async fn append_model_message(
+        &self,
+        session_id: &SessionId,
+        messages: &mut Vec<serde_json::Value>,
+        record: MessageRecord,
+        reasoning: MessageReasoning,
+    ) -> Result<(), hermes_contracts::ContractsError> {
+        let message = ReplayMessage { record, reasoning };
+        messages.push(replay_to_json(&message));
+        self.session
+            .append_message_with_reasoning(session_id, message)
             .await
             .map(|_| ())
     }
@@ -1162,13 +1334,21 @@ impl Agent {
         } else {
             REASON_SESSION_PERSISTENCE_FAILED
         };
+        let turn_exit_reason = if partial_response.is_some() {
+            reason.to_owned()
+        } else {
+            // There is no assistant text to carry on this failure path.
+            // Keep the diagnostic available to callers through the exit reason.
+            format!("{reason}: {err}")
+        };
         TurnResult {
-            final_response: partial_response.or_else(|| Some(err.to_string())),
+            final_response: partial_response,
             api_calls,
+            usage: Default::default(),
             completed: false,
             failed: true,
             interrupted: false,
-            turn_exit_reason: reason.to_owned(),
+            turn_exit_reason,
             messages_len,
         }
     }
@@ -1177,13 +1357,19 @@ impl Agent {
 /// Outcome of one model attempt inside the classifier retry loop.
 enum ModelOutcome {
     Ok {
-        response: NormalizedResponse,
+        model: Box<ModelResponse>,
         was_stream: bool,
     },
     Failed {
         error: hermes_llm::TransportError,
         partial_text: Option<String>,
     },
+}
+
+/// Normalized model output plus the replay fields used by the turn loop.
+struct ModelResponse {
+    response: NormalizedResponse,
+    reasoning: MessageReasoning,
 }
 
 /// Epoch-seconds timestamp for durable message rows (Python store uses REAL).
@@ -1394,23 +1580,9 @@ fn assistant_tool_calls_record(response: &NormalizedResponse) -> MessageRecord {
     }
 }
 
-fn assistant_tool_calls_json(response: &NormalizedResponse) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert("role".to_owned(), serde_json::json!("assistant"));
-    obj.insert(
-        "content".to_owned(),
-        if response.text.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!(response.text)
-        },
-    );
-    obj.insert("tool_calls".to_owned(), tool_calls_value(response));
-    serde_json::Value::Object(obj)
-}
-
-/// Durable record → working-transcript JSON (inverse of the row builders).
-fn record_to_json(record: &MessageRecord) -> serde_json::Value {
+/// Restore both the ordinary row and provider metadata in the working transcript.
+fn replay_to_json(message: &ReplayMessage) -> serde_json::Value {
+    let record = &message.record;
     let mut obj = serde_json::Map::new();
     obj.insert("role".to_owned(), serde_json::json!(record.role));
     if let Some(content) = &record.content {
@@ -1418,12 +1590,39 @@ fn record_to_json(record: &MessageRecord) -> serde_json::Value {
     }
     if let Some(tool_calls) = &record.tool_calls {
         obj.insert("tool_calls".to_owned(), tool_calls.clone());
+        obj.entry("content").or_insert(serde_json::Value::Null);
     }
     if let Some(tool_call_id) = &record.tool_call_id {
         obj.insert("tool_call_id".to_owned(), serde_json::json!(tool_call_id));
     }
     if let Some(tool_name) = &record.tool_name {
         obj.insert("name".to_owned(), serde_json::json!(tool_name));
+    }
+    let reasoning = &message.reasoning;
+    for (key, value) in [
+        (
+            "reasoning",
+            reasoning
+                .reasoning
+                .as_ref()
+                .map(|text| serde_json::json!(text)),
+        ),
+        (
+            "reasoning_content",
+            reasoning
+                .reasoning_content
+                .as_ref()
+                .map(|text| serde_json::json!(text)),
+        ),
+        ("reasoning_details", reasoning.reasoning_details.clone()),
+        (
+            "codex_reasoning_items",
+            reasoning.codex_reasoning_items.clone(),
+        ),
+    ] {
+        if let Some(value) = value {
+            obj.insert(key.to_owned(), value);
+        }
     }
     serde_json::Value::Object(obj)
 }
@@ -1442,20 +1641,29 @@ fn value_to_content(value: &serde_json::Value) -> String {
 /// fragment for an unknown id opens a placeholder call (empty name) so no
 /// streamed arguments are silently dropped.
 pub fn accumulate_events(events: Vec<NormalizedEvent>) -> NormalizedResponse {
+    accumulate_model_response(events).response
+}
+
+fn accumulate_model_response(events: Vec<NormalizedEvent>) -> ModelResponse {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut calls: Vec<ToolCallReq> = Vec::new();
     let mut fragments: HashMap<String, String> = HashMap::new();
     let mut finish_reason: Option<String> = None;
     for event in events {
         match event {
             NormalizedEvent::TextDelta(delta) => text.push_str(&delta),
-            NormalizedEvent::ReasoningDelta(_) => {}
+            NormalizedEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
             NormalizedEvent::ToolCallStarted { id, name } => {
-                calls.push(ToolCallReq {
-                    id,
-                    name,
-                    arguments: serde_json::Value::Null,
-                });
+                if let Some(call) = calls.iter_mut().find(|call| call.id == id) {
+                    call.name = name;
+                } else {
+                    calls.push(ToolCallReq {
+                        id,
+                        name,
+                        arguments: serde_json::Value::Null,
+                    });
+                }
             }
             NormalizedEvent::ToolCallArgsDelta { id, fragment } => {
                 if !calls.iter().any(|call| call.id == id) {
@@ -1476,11 +1684,17 @@ pub fn accumulate_events(events: Vec<NormalizedEvent>) -> NormalizedResponse {
                 .unwrap_or_else(|_| serde_json::Value::String(fragment.clone()));
         }
     }
-    NormalizedResponse {
-        text,
-        tool_calls: calls,
-        finish_reason,
-        usage: None,
+    ModelResponse {
+        response: NormalizedResponse {
+            text,
+            tool_calls: calls,
+            finish_reason,
+            usage: None,
+        },
+        reasoning: MessageReasoning {
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            ..MessageReasoning::default()
+        },
     }
 }
 

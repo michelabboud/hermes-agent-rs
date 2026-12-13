@@ -12,8 +12,9 @@
 //!   last `tail` messages (the current task). Drop everything between.
 //! - Pair-safety: the kept tail never starts mid tool exchange (a leading
 //!   `tool` row pulls its assistant `tool_calls` row in from the dropped
-//!   middle), and the kept head never ends on an assistant `tool_calls` row
-//!   whose results were dropped (that row is dropped from the head).
+//!   middle), and the kept head drops any tool batch cut short by the
+//!   middle removal. If the window overlaps the latest tool exchange,
+//!   shorten its tool results when a pair-safe cut cannot save space.
 //! - Working-transcript only: durable rows in `SessionPort` are untouched,
 //!   so the next turn reloads full history. Python rewrites persisted
 //!   messages on compression; that destructive rewrite is deferred until
@@ -35,27 +36,68 @@ pub fn serialized_bytes(messages: &[serde_json::Value]) -> usize {
 /// Drop middle messages keeping `head` + `tail` (pair-safe, see module docs).
 /// Returns `true` when the transcript shrank.
 pub fn compact_transcript(messages: &mut Vec<serde_json::Value>, head: usize, tail: usize) -> bool {
-    if messages.len() <= head + tail {
+    let len = messages.len();
+    if len <= 1 {
         return false;
     }
-    let mut split = messages.len() - tail;
-    // Tail must not start with orphan tool results: pull the exchange heads
-    // (assistant tool_calls rows) back into the kept tail.
-    while split > head && role_of(&messages[split]) == Some("tool") {
+    let tail = tail.max(1).min(len);
+    let head = head.min(len - 1);
+    let mut split = len - tail;
+    while split > 0 && role_of(&messages[split]) == Some("tool") {
         split -= 1;
     }
-    let mut kept_head = head;
-    // Head must not end on a dangling assistant tool_calls row.
-    while kept_head > 0 && has_tool_calls(&messages[kept_head - 1]) {
-        kept_head -= 1;
+    // The latest user request is needed even if many tool rows follow it.
+    let latest_user = messages
+        .iter()
+        .rposition(|message| role_of(message) == Some("user"));
+    if let Some(index) = latest_user {
+        split = split.min(index);
     }
-    if kept_head + (messages.len() - split) >= messages.len() {
-        return false;
+
+    let mut kept_head = pair_safe_head(messages, head.min(split));
+    let mut can_drop_older_user = false;
+    if split == kept_head
+        && let Some(exchange) = messages.iter().rposition(has_tool_calls)
+    {
+        // Relax the overlapping windows while keeping the first seed row
+        // and the latest complete exchange and user request.
+        let protected = latest_user.unwrap_or(len - 1).min(exchange);
+        if protected > usize::from(head > 0) {
+            split = protected;
+            kept_head = pair_safe_head(messages, head.min(split - 1));
+        } else {
+            can_drop_older_user = protected == 1 && role_of(&messages[0]) == Some("user");
+        }
     }
-    let tail_rows: Vec<serde_json::Value> = messages.drain(split..).collect();
-    messages.truncate(kept_head);
-    messages.extend(tail_rows);
-    true
+    if split > kept_head && role_of(&messages[split]) == Some("assistant") {
+        while kept_head > 0 && role_of(&messages[kept_head - 1]) == Some("assistant") {
+            kept_head = pair_safe_head(messages, kept_head - 1);
+        }
+    }
+    if split > kept_head {
+        messages.drain(kept_head..split);
+        return true;
+    }
+
+    const MARKER: &str = "\n[Tool result shortened for context]";
+    let mut shortened = false;
+    for message in messages.iter_mut() {
+        if role_of(message) == Some("tool")
+            && let Some(content) = message["content"].as_str()
+            && content.len() > MARKER.len() * 2
+        {
+            let end = content.floor_char_boundary(content.len() / 2 - MARKER.len());
+            message["content"] = serde_json::Value::String(format!("{}{MARKER}", &content[..end]));
+            shortened = true;
+        }
+    }
+    if !shortened && can_drop_older_user {
+        // With no large result to shorten, the earlier user row is the
+        // only removable row before the protected tool exchange.
+        messages.remove(0);
+        return true;
+    }
+    shortened
 }
 
 /// Python's restart-progress condition: count fell, or bytes fell under 95%.
@@ -68,6 +110,14 @@ pub fn made_progress(
         let after = serialized_bytes(messages);
         before_bytes > 0 && after * 100 < before_bytes * 95
     }
+}
+
+fn pair_safe_head(messages: &[serde_json::Value], mut end: usize) -> usize {
+    while end > 0 && (role_of(&messages[end]) == Some("tool") || has_tool_calls(&messages[end - 1]))
+    {
+        end -= 1;
+    }
+    end
 }
 
 fn role_of(message: &serde_json::Value) -> Option<&str> {
@@ -140,6 +190,58 @@ mod tests {
             Some("tool")
         );
         assert!(has_tool_calls(&messages[2]));
+    }
+
+    #[test]
+    fn head_drops_a_partially_kept_parallel_tool_batch() {
+        let mut messages = vec![
+            msg("system", "s"),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "first result"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "second result"}),
+            msg("user", "old"),
+            msg("user", "new"),
+        ];
+        assert!(compact_transcript(&mut messages, 3, 1));
+        assert_eq!(messages, vec![msg("system", "s"), msg("user", "new")]);
+    }
+
+    #[test]
+    fn overlapping_windows_keep_the_latest_exchange_and_user() {
+        let mut messages = vec![
+            msg("system", "s"),
+            msg("user", "old"),
+            msg("assistant", "old reply"),
+            json!({"role": "assistant", "tool_calls": [{"id": "keep"}]}),
+            json!({"role": "tool", "tool_call_id": "keep", "content": "keep this result"}),
+            msg("user", "latest"),
+        ];
+        assert!(compact_transcript(&mut messages, 4, 3));
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0], msg("system", "s"));
+        assert_eq!(messages[1], msg("user", "old"));
+        assert_eq!(messages[2]["tool_calls"][0]["id"], "keep");
+        assert_eq!(messages[3]["tool_call_id"], "keep");
+        assert_eq!(messages[4], msg("user", "latest"));
+    }
+
+    #[test]
+    fn short_tool_results_keep_the_batch_when_the_older_user_is_dropped() {
+        let mut messages = vec![
+            msg("user", "older"),
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "d"}
+            ]}),
+        ];
+        messages.extend(["a", "b", "c", "d"].map(|id| {
+            json!({
+                "role": "tool", "tool_call_id": id, "content": "ok"
+            })
+        }));
+        messages.push(msg("user", "latest"));
+        let retained = messages[1..].to_vec();
+        assert!(compact_transcript(&mut messages, 2, 4));
+        assert_eq!(messages, retained);
     }
 
     #[test]

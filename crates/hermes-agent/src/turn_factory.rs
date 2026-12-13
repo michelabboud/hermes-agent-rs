@@ -23,8 +23,9 @@ use std::sync::Arc;
 use hermes_contracts::{ToolCall, ToolRegistry};
 use hermes_llm::{
     AnthropicConfig, AnthropicTransport, CodexConfig, CodexTransport, EventObserver,
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, OpenAiChatConfig, OpenAiChatTransport,
-    Transport, TransportError,
+    NormalizedEvent, NormalizedRequest, NormalizedResponse, OpenAiChatConfig, Transport,
+    TransportError, is_native_model_endpoint, is_official_codex_base_url, native_provider_slug,
+    normalize_model_for_provider, split_model_prefix,
 };
 use hermes_tools::HermesToolRegistry;
 
@@ -334,6 +335,11 @@ impl ProcessEnvSnapshot {
 #[derive(Clone, Default)]
 pub struct ProfileSecrets {
     vars: std::collections::HashMap<String, String>,
+    /// Provider chosen for this one turn (a scheduled job's pin), kept apart
+    /// from the model id so that the id reaches the provider unchanged.
+    provider_pin: Option<String>,
+    /// Endpoint chosen for this one turn, whichever provider serves it.
+    base_url_pin: Option<String>,
 }
 
 impl ProfileSecrets {
@@ -358,7 +364,26 @@ impl ProfileSecrets {
         for (key, value) in &env.vars {
             vars.insert(key.clone(), value.clone());
         }
-        Self { vars }
+        Self {
+            vars,
+            provider_pin: None,
+            base_url_pin: None,
+        }
+    }
+
+    /// Route every chat transport built from this snapshot to `provider`.
+    pub fn with_provider_pin(mut self, provider: Option<&str>) -> Self {
+        self.provider_pin = provider.map(str::to_owned);
+        self
+    }
+
+    /// Send every chat transport built from this snapshot to `base_url`.
+    pub fn with_base_url_pin(mut self, base_url: Option<&str>) -> Self {
+        self.base_url_pin = base_url
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     /// Resolve against a process-env snapshot captured at this
@@ -543,7 +568,7 @@ pub fn resolve_chat_model(
     "gpt-4o-mini".to_owned()
 }
 
-/// Default OpenAI-chat endpoint for judge transports.
+/// Default direct OpenAI API base for judge transports.
 pub const JUDGE_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Default Anthropic Messages endpoint for judge transports
 /// (the transport appends `/messages`).
@@ -587,11 +612,18 @@ impl JudgeWire {
 }
 
 pub fn judge_wire_for(provider: &str, resolved_model: &str) -> Option<JudgeWire> {
-    match provider.trim().to_lowercase().as_str() {
-        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
-        "openai-codex" | "codex" => Some(JudgeWire::Codex),
+    if provider.trim().is_empty() || provider.trim().eq_ignore_ascii_case("auto") {
+        Some(chat_wire_for_model(resolved_model))
+    } else {
+        native_provider_wire(provider)
+    }
+}
+
+fn native_provider_wire(provider: &str) -> Option<JudgeWire> {
+    match native_provider_slug(provider)? {
+        "anthropic" => Some(JudgeWire::Anthropic),
+        "openai-codex" => Some(JudgeWire::Codex),
         "openai" => Some(JudgeWire::OpenAi),
-        "" | "auto" => Some(chat_wire_for_model(resolved_model)),
         _ => None,
     }
 }
@@ -599,15 +631,16 @@ pub fn judge_wire_for(provider: &str, resolved_model: &str) -> Option<JudgeWire>
 /// Chat wire inference from the model name alone (no configured
 /// provider): `anthropic/` prefix or bare `claude*` routes
 /// Anthropic, `openai-codex/` or `codex/` prefix routes Codex,
-/// everything else (including the default `gpt-4o-mini`) stays on
-/// the OpenAI chat wire byte-identically.
+/// everything else selects the OpenAI API-key route, whose base URL
+/// determines the request protocol.
 pub fn chat_wire_for_model(model: &str) -> JudgeWire {
-    let lower = model.to_lowercase();
+    if let Some(wire) = explicit_prefix_wire(model) {
+        return wire;
+    }
+    let lower = model.trim().to_ascii_lowercase();
     let bare = lower.rsplit('/').next().unwrap_or(&lower);
-    if lower.starts_with("anthropic/") || bare.starts_with("claude") {
+    if bare.starts_with("claude") {
         JudgeWire::Anthropic
-    } else if lower.starts_with("openai-codex/") || lower.starts_with("codex/") {
-        JudgeWire::Codex
     } else {
         JudgeWire::OpenAi
     }
@@ -619,13 +652,8 @@ pub fn chat_wire_for_model(model: &str) -> JudgeWire {
 /// model names and unknown heads — those are inference territory
 /// ([`chat_wire_for_model`]), not an explicit choice.
 fn explicit_prefix_wire(model: &str) -> Option<JudgeWire> {
-    let (head, _rest) = model.trim().split_once('/')?;
-    match head.trim().to_lowercase().as_str() {
-        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
-        "openai-codex" | "codex" => Some(JudgeWire::Codex),
-        "openai" => Some(JudgeWire::OpenAi),
-        _ => None,
-    }
+    let (head, _) = split_model_prefix(model)?;
+    native_provider_wire(head)
 }
 
 /// Resolve one named provider tier (`explicit` override or
@@ -637,16 +665,16 @@ fn named_chat_wire(provider: Option<&str>) -> Result<Option<JudgeWire>, String> 
     let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    match provider.to_lowercase().as_str() {
-        "anthropic" | "claude" => Ok(Some(JudgeWire::Anthropic)),
-        "openai-codex" | "codex" => Ok(Some(JudgeWire::Codex)),
-        "openai" => Ok(Some(JudgeWire::OpenAi)),
-        "auto" => Ok(None),
-        other => Err(format!(
-            "chat provider '{other}' is not available in this build \
-             (supported: openai, anthropic, openai-codex)"
-        )),
+    if provider.eq_ignore_ascii_case("auto") {
+        return Ok(None);
     }
+    native_provider_wire(provider).map(Some).ok_or_else(|| {
+        format!(
+            "chat provider '{}' is not available in this build \
+             (supported: openai, anthropic, openai-codex)",
+            provider.to_ascii_lowercase()
+        )
+    })
 }
 
 /// Full chat provider routing, highest precedence first:
@@ -696,12 +724,14 @@ pub fn chat_wire_for(configured_provider: Option<&str>, model: &str) -> Result<J
 /// `openai/...`), via the same [`explicit_prefix_wire`] the chat
 /// route uses. `None` for bare names and unknown heads.
 fn explicit_known_prefix_slug(model: &str) -> Option<&'static str> {
-    match explicit_prefix_wire(model) {
-        Some(JudgeWire::Anthropic) => Some("anthropic"),
-        Some(JudgeWire::Codex) => Some("openai-codex"),
-        Some(JudgeWire::OpenAi) => Some("openai"),
-        None => None,
-    }
+    let (prefix, _) = split_model_prefix(model)?;
+    native_provider_slug(prefix)
+}
+
+fn model_has_colon_tag(model: &str) -> bool {
+    model
+        .split_once(':')
+        .is_some_and(|(prefix, name)| !prefix.contains('/') && !name.trim().is_empty())
 }
 
 /// Resolved-route provider slug shared by chat listing: the same
@@ -714,13 +744,18 @@ fn explicit_known_prefix_slug(model: &str) -> Option<&'static str> {
 /// `claude*` infers `anthropic`, else `openai`. Unlike
 /// [`chat_wire_for`] nothing here errors.
 pub fn resolved_route_provider_at(home: &Path, model: &str) -> String {
+    if model_has_colon_tag(model)
+        && let Ok(route) = chat_route_at(model, home, &ProfileSecrets::default(), None)
+    {
+        return route.wire.label().to_owned();
+    }
     if let Some(slug) = explicit_known_prefix_slug(model) {
         return slug.to_owned();
     }
     if let Some(provider) = config_model_provider_at(home) {
         let slug = provider.trim().to_lowercase();
         if !slug.is_empty() && slug != "auto" {
-            return slug;
+            return native_provider_slug(&slug).map_or(slug, str::to_owned);
         }
     }
     let lower = model.trim().to_lowercase();
@@ -776,12 +811,7 @@ pub fn model_listing_for_provider_at(
     } else {
         requested
     };
-    let wire = match slug.as_str() {
-        "anthropic" | "claude" => Some(JudgeWire::Anthropic),
-        "openai-codex" | "codex" => Some(JudgeWire::Codex),
-        "openai" => Some(JudgeWire::OpenAi),
-        _ => None,
-    };
+    let wire = native_provider_wire(&slug);
     let (key, base) = match wire {
         Some(wire) => (
             resolve_judge_key(wire, "", home, secrets),
@@ -789,8 +819,12 @@ pub fn model_listing_for_provider_at(
         ),
         None => (None, String::new()),
     };
-    let current = model.rsplit('/').next().unwrap_or(model);
-    hermes_llm::list_provider_models_blocking(&slug, &base, key.as_deref(), current)
+    let current = if wire.is_some() {
+        normalize_model_for_provider(model, &slug)
+    } else {
+        model.rsplit('/').next().unwrap_or(model).into()
+    };
+    hermes_llm::list_provider_models_blocking(&slug, &base, key.as_deref(), &current)
 }
 
 pub fn judge_env_key(envs: &[&str], secrets: &ProfileSecrets) -> Option<String> {
@@ -901,35 +935,86 @@ pub fn make_judge_transport(
     profile_home: &Path,
 ) -> Arc<dyn Transport> {
     match wire {
-        JudgeWire::OpenAi => Arc::new(OpenAiChatTransport::new(OpenAiChatConfig::new(
-            base_url,
-            Some(key.into()),
-            Some(model.to_owned()),
-        ))),
+        JudgeWire::OpenAi => {
+            OpenAiChatConfig::new(base_url, Some(key.into()), Some(model.to_owned()))
+                .into_transport()
+        }
         JudgeWire::Anthropic => Arc::new(AnthropicTransport::new(AnthropicConfig::new(
             base_url,
             Some(key.into()),
             Some(model.to_owned()),
         ))),
-        // Codex wires carry the single-refresh wrapper so an
-        // expired OAuth access token self-heals once per process
-        // transport (see `CodexRefreshingTransport`); the wrapper
-        // needs the profile home to persist refreshed tokens.
         JudgeWire::Codex => {
-            let inner: Arc<dyn Transport> = Arc::new(CodexTransport::new(CodexConfig::new(
-                base_url.clone(),
-                Some(key.clone().into()),
-                Some(model.to_owned()),
-            )));
-            Arc::new(CodexRefreshingTransport::new(
-                inner,
-                profile_home.to_path_buf(),
-                key,
-                base_url,
-                model.to_owned(),
-            ))
+            // Callers with an explicit relay key resolve it together with its
+            // endpoint through make_aux_judge_transport.
+            let profile_oauth = !is_official_codex_base_url(&base_url)
+                || codex_oauth_key(profile_home).as_deref() == Some(key.as_str());
+            make_codex_transport(base_url, key, model, profile_home, profile_oauth)
         }
     }
+}
+
+fn make_codex_transport(
+    base_url: String,
+    key: String,
+    model: &str,
+    profile_home: &Path,
+    profile_oauth: bool,
+) -> Arc<dyn Transport> {
+    let config = CodexConfig::new(
+        base_url.clone(),
+        Some(key.clone().into()),
+        Some(model.to_owned()),
+    );
+    if !profile_oauth {
+        return Arc::new(CodexTransport::new(config));
+    }
+    let inner: Arc<dyn Transport> = Arc::new(CodexTransport::with_profile_oauth(config));
+    if is_official_codex_base_url(&base_url) {
+        Arc::new(CodexRefreshingTransport::new(
+            inner,
+            profile_home.to_path_buf(),
+            key,
+            base_url,
+            model.to_owned(),
+        ))
+    } else {
+        inner
+    }
+}
+
+/// Resolve an auxiliary slot's key against its already-resolved endpoint.
+/// A Codex relay is callable only with the slot's own key.
+pub fn make_aux_judge_transport(
+    wire: JudgeWire,
+    base_url: String,
+    aux_key: &str,
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> Option<Arc<dyn Transport>> {
+    if wire == JudgeWire::Codex {
+        let profile_oauth = aux_key.trim().is_empty();
+        if profile_oauth && !is_official_codex_base_url(&base_url) {
+            return None;
+        }
+        let key = resolve_judge_key(wire, aux_key, profile_home, secrets)?;
+        return Some(make_codex_transport(
+            base_url,
+            key,
+            model,
+            profile_home,
+            profile_oauth,
+        ));
+    }
+    let key = resolve_judge_key(wire, aux_key, profile_home, secrets)?;
+    Some(make_judge_transport(
+        wire,
+        base_url,
+        key,
+        model,
+        profile_home,
+    ))
 }
 
 /// Codex OAuth client id (mirrors `hermes-daemon`'s private
@@ -1291,6 +1376,16 @@ impl EventObserver for CountingObserver<'_> {
             observe.on_event(event);
         }
     }
+
+    fn on_response_metadata(
+        &self,
+        usage: Option<&serde_json::Value>,
+        reasoning: &[serde_json::Value],
+    ) {
+        if let Some(observe) = self.inner {
+            observe.on_response_metadata(usage, reasoning);
+        }
+    }
 }
 
 /// Codex transport wrapper with a single refresh attempt: when
@@ -1333,7 +1428,7 @@ impl CodexRefreshingTransport {
             model,
             refresh,
             rebuild: Arc::new(|base_url, key, model| {
-                Arc::new(CodexTransport::new(CodexConfig::new(
+                Arc::new(CodexTransport::with_profile_oauth(CodexConfig::new(
                     base_url.to_owned(),
                     Some(key.to_owned().into()),
                     Some(model.to_owned()),
@@ -1419,11 +1514,19 @@ impl Transport for CodexRefreshingTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
         self.preflight().await;
-        match self.current().complete(req).await {
+        match self.current().complete_observed(req, observer).await {
             Ok(response) => Ok(response),
             Err(error) if is_codex_auth_failure(&error) => match self.try_refresh_once().await {
-                Some(transport) => transport.complete(req).await,
+                Some(transport) => transport.complete_observed(req, observer).await,
                 None => Err(error),
             },
             Err(error) => Err(error),
@@ -2881,11 +2984,19 @@ impl Transport for PoolRecordingTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
         let order = self.before_serve(&req.model)?;
         let mut attempts = Vec::new();
         let result = self
             .inner
-            .complete_in_order(req, &order, &mut attempts)
+            .complete_observed_in_order(req, observer, &order, &mut attempts)
             .await;
         self.after_serve(&attempts);
         result
@@ -3136,6 +3247,7 @@ struct FallbackCandidate {
     secret: String,
     base: String,
     pooled_id: Option<String>,
+    codex_oauth: bool,
 }
 
 /// Append one rung per usable fallback-chain entry (plus that
@@ -3207,19 +3319,23 @@ fn append_fallback_rungs(
                 entry.provider, entry.model
             ));
         };
-        let resolved_key = entry
-            .api_key
-            .clone()
-            .or_else(|| {
-                entry.key_env.as_deref().and_then(|name| {
-                    secrets
-                        .get(name)
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(ToOwned::to_owned)
-                })
+        let explicit_key = entry.api_key.clone().or_else(|| {
+            entry.key_env.as_deref().and_then(|name| {
+                secrets
+                    .get(name)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned)
             })
-            .or_else(|| resolve_judge_key(wire, "", profile_home, secrets));
+        });
+        let base = base_for(None);
+        let codex_oauth = wire == JudgeWire::Codex && explicit_key.is_none();
+        let resolved_key = explicit_key.or_else(|| {
+            if codex_oauth && !base.as_deref().is_some_and(is_official_codex_base_url) {
+                return None;
+            }
+            resolve_judge_key(wire, "", profile_home, secrets)
+        });
         let (pool, pool_rows) = match primary {
             Some((rungs, rows)) if rungs.pool.slug == slug => (&rungs.pool, rows),
             _ => {
@@ -3267,12 +3383,13 @@ fn append_fallback_rungs(
         if let Some(key) = &resolved_key {
             let pooled = pool_rows.iter().find(|row| row.secret == *key);
             if pooled.is_none_or(available) {
-                match base_for(None) {
+                match base {
                     Some(base) => candidates.push(FallbackCandidate {
                         label: pooled.map(|row| row.label.clone()),
                         secret: key.clone(),
                         base,
                         pooled_id: pooled.map(|row| row.id.clone()),
+                        codex_oauth,
                     }),
                     None => no_endpoint(&mut skipped),
                 }
@@ -3297,14 +3414,21 @@ fn append_fallback_rungs(
                 pooled_id: Some(credential.id.clone()),
                 secret: credential.secret.clone(),
                 base,
+                codex_oauth: false,
             });
         }
         drop(pool_states);
         if candidates.is_empty() {
-            skipped.push(format!(
-                "{}/{}: no credential configured for this provider",
-                entry.provider, entry.model
-            ));
+            let reason = if codex_oauth
+                && !base_for(None)
+                    .as_deref()
+                    .is_some_and(is_official_codex_base_url)
+            {
+                "a Codex relay requires its own explicitly configured API key"
+            } else {
+                "no credential configured for this provider"
+            };
+            skipped.push(format!("{}/{}: {reason}", entry.provider, entry.model));
             continue;
         }
         let mut rung_map = Vec::new();
@@ -3318,13 +3442,23 @@ fn append_fallback_rungs(
                 continue;
             }
             let ladder_index = entries.len();
-            let transport = make_judge_transport(
-                wire,
-                candidate.base.clone(),
-                candidate.secret.clone(),
-                &entry.model,
-                profile_home,
-            );
+            let transport = if wire == JudgeWire::Codex {
+                make_codex_transport(
+                    candidate.base,
+                    candidate.secret.clone(),
+                    &entry.model,
+                    profile_home,
+                    candidate.codex_oauth,
+                )
+            } else {
+                make_judge_transport(
+                    wire,
+                    candidate.base,
+                    candidate.secret.clone(),
+                    &entry.model,
+                    profile_home,
+                )
+            };
             let mut pool_entry =
                 hermes_providers::PoolEntry::new(slug, transport).with_model(entry.model.clone());
             if let Some(label) = &candidate.label {
@@ -3374,9 +3508,8 @@ fn append_fallback_rungs(
 /// configured `model.provider`, else model-prefix inference
 /// (see [`chat_wire_for_at`]); key and base resolve per wire via
 /// the judge helpers ([`resolve_judge_key`] /
-/// [`resolve_judge_base`]), so the default OpenAI models keep
-/// byte-identical requests. When the profile's `auth.json`
-/// credential pool holds entries for the wire's provider, the
+/// [`resolve_judge_base`]). The final base determines the OpenAI wire.
+/// When the profile's `auth.json` pool holds entries for the provider, the
 /// transport is the providers crate's fallback ladder
 /// ([`hermes_providers::PoolTransport`]): pool candidates
 /// (disk rows plus env-seeded entries) ordered by the configured
@@ -3394,7 +3527,88 @@ pub fn make_transport(
     profile_home: &Path,
     secrets: &ProfileSecrets,
 ) -> Result<Arc<dyn Transport>, String> {
-    make_transport_with_provider(model, profile_home, secrets, None)
+    make_transport_with_provider(
+        model,
+        profile_home,
+        secrets,
+        secrets.provider_pin.as_deref(),
+    )
+}
+
+struct ChatRoute {
+    wire: JudgeWire,
+    base_url: String,
+    codex_relay_key: Option<String>,
+}
+
+fn chat_route_at(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    provider_override: Option<&str>,
+) -> Result<ChatRoute, String> {
+    let config = profile_config_value_with_secrets_at(profile_home, secrets).unwrap_or_default();
+    let model_config = &config["model"];
+    let configured = model_config["provider"].as_str();
+    let configured_wire = configured.and_then(native_provider_wire);
+    let configured_base = model_config["base_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|base| !base.is_empty());
+    let openai_base = secrets
+        .get("HERMES_LLM_BASE_URL")
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .or(configured_base)
+        .unwrap_or(JUDGE_OPENAI_BASE_URL);
+    let has_relay_key = model_config["api_key"]
+        .as_str()
+        .is_some_and(|key| !key.trim().is_empty());
+    let pinned_base = secrets.base_url_pin.as_deref();
+    let configured_base_for = |wire| match wire {
+        JudgeWire::OpenAi => openai_base,
+        JudgeWire::Anthropic => configured_base.unwrap_or(JUDGE_ANTHROPIC_BASE_URL),
+        // A saved base URL can belong to the provider used before Codex. It is a
+        // Codex relay only when the profile also gives it a key of its own.
+        JudgeWire::Codex if configured_wire == Some(JudgeWire::Codex) && has_relay_key => {
+            configured_base.unwrap_or(JUDGE_CODEX_BASE_URL)
+        }
+        JudgeWire::Codex => JUDGE_CODEX_BASE_URL,
+    };
+    let base_for = |wire| pinned_base.unwrap_or_else(|| configured_base_for(wire));
+    let explicit_wire = named_chat_wire(provider_override)?;
+    let nominal_wire = explicit_wire
+        .or(configured_wire)
+        .unwrap_or(JudgeWire::OpenAi);
+    let wire = match explicit_wire {
+        Some(wire) => wire,
+        None if model_has_colon_tag(model)
+            && !is_native_model_endpoint(base_for(nominal_wire), nominal_wire.label()) =>
+        {
+            named_chat_wire(configured)?.unwrap_or(JudgeWire::OpenAi)
+        }
+        None => chat_wire_for(configured, model)?,
+    };
+    let base_url = base_for(wire).to_owned();
+    // A relay without a Codex key of its own is refused later, never given
+    // the key saved for another provider.
+    let codex_relay_key = if wire == JudgeWire::Codex
+        && configured_wire == Some(JudgeWire::Codex)
+        && !is_official_codex_base_url(&base_url)
+    {
+        model_config["api_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .and_then(|key| resolve_judge_key(wire, key, profile_home, secrets))
+    } else {
+        None
+    };
+    Ok(ChatRoute {
+        wire,
+        base_url,
+        codex_relay_key,
+    })
 }
 
 /// sha256 hex digest of the effective base URL of the first
@@ -3418,13 +3632,8 @@ pub fn effective_primary_endpoint_digest(
     secrets: &ProfileSecrets,
     provider_override: Option<&str>,
 ) -> Option<String> {
-    let configured = config_model_provider_at(profile_home);
-    let wire = chat_wire_for_at(provider_override, configured.as_deref(), model).ok()?;
-    let aux_base = match wire {
-        JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
+    let ChatRoute { wire, base_url, .. } =
+        chat_route_at(model, profile_home, secrets, provider_override).ok()?;
     if wire == JudgeWire::Codex {
         return Some(hermes_cron::delegate::sha256_hex(base_url.as_bytes()));
     }
@@ -3467,23 +3676,15 @@ pub fn make_transport_with_provider(
     secrets: &ProfileSecrets,
     provider_override: Option<&str>,
 ) -> Result<Arc<dyn Transport>, String> {
-    let configured = config_model_provider_at(profile_home);
-    let wire = chat_wire_for_at(provider_override, configured.as_deref(), model)?;
+    let ChatRoute {
+        wire,
+        base_url,
+        codex_relay_key,
+    } = chat_route_at(model, profile_home, secrets, provider_override)?;
     let explicit_override = provider_override
         .map(str::trim)
         .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"))
         .is_some();
-    // Chat endpoint: the Anthropic wire honors the configured
-    // `model.base_url` (a self-hosted/proxied Anthropic-compatible
-    // endpoint must be reachable), passed as the aux base so the
-    // judge anti-poison rule stays intact for judge wires. The
-    // OpenAI chain keeps its env-over-config precedence and the
-    // Codex endpoint stays fixed upstream.
-    let aux_base = match wire {
-        JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
     let slug = wire_slug(wire);
     let mut entries: Vec<hermes_providers::PoolEntry> = Vec::new();
     // Dedup key per rung: (provider slug, effective model,
@@ -3498,7 +3699,13 @@ pub fn make_transport_with_provider(
     let mut primary_serving = None;
     let mut primary_pool_rows = Vec::new();
     if wire == JudgeWire::Codex {
-        match codex_oauth_key(profile_home) {
+        let official = is_official_codex_base_url(&base_url);
+        let key = if official {
+            codex_oauth_key(profile_home)
+        } else {
+            codex_relay_key
+        };
+        match key {
             Some(key) => {
                 seen.insert((
                     slug.to_owned(),
@@ -3507,16 +3714,20 @@ pub fn make_transport_with_provider(
                     base_url.clone(),
                 ));
                 let transport =
-                    make_judge_transport(wire, base_url.clone(), key, model, profile_home);
+                    make_codex_transport(base_url.clone(), key, model, profile_home, official);
                 entries.push(hermes_providers::PoolEntry::new(slug, transport));
                 primary_missing = String::new();
             }
-            None => {
+            None if official => {
                 primary_missing = format!(
                     "no Codex OAuth token configured: sign in so {} holds \
                      providers.openai-codex tokens to chat with model {model}",
                     profile_home.join("auth.json").display()
                 );
+            }
+            None => {
+                primary_missing =
+                    format!("Codex relay (model {model}) requires its own key in model.api_key");
             }
         }
     } else {
@@ -3896,13 +4107,6 @@ fn vision_config_at_with_fallback_model(
                     slot.provider.as_deref().unwrap_or("(prefix-inferred)")
                 )
             })?;
-            let key = resolve_judge_key(
-                wire,
-                slot.api_key.as_deref().unwrap_or(""),
-                profile_home,
-                secrets,
-            )
-            .ok_or_else(|| aux_vision_missing_key_reason(wire, &model, profile_home))?;
             // Slot `base_url` wins on every wire; without one
             // the Anthropic wire keeps the chat path's
             // `model.base_url` honoring and the rest fall to
@@ -3912,7 +4116,22 @@ fn vision_config_at_with_fallback_model(
                 _ => String::new(),
             });
             let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
-            let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+            let codex_relay = wire == JudgeWire::Codex && !is_official_codex_base_url(&base_url);
+            let transport = make_aux_judge_transport(
+                wire,
+                base_url,
+                slot.api_key.as_deref().unwrap_or(""),
+                &model,
+                profile_home,
+                secrets,
+            )
+            .ok_or_else(|| {
+                if codex_relay {
+                    format!("Codex relay (model {model}) requires its own key in auxiliary.vision.api_key")
+                } else {
+                    aux_vision_missing_key_reason(wire, &model, profile_home)
+                }
+            })?;
             Ok(hermes_tools::VisionToolConfig::new(
                 transport,
                 model,
@@ -5805,7 +6024,9 @@ async fn run_unattended_turn_inner(
     }
     config.reasoning_effort = config_reasoning_effort_at(profile_home);
     config.service_tier = config_service_tier_at(profile_home);
-    let agent = crate::Agent::new(transport, store, registry, config).with_cancel_token(cancel);
+    let agent = crate::Agent::new(transport, store.clone(), registry, config)
+        .with_usage_store(store)
+        .with_cancel_token(cancel);
     let result = agent
         .run_conversation(
             &hermes_contracts::SessionId::new(session_id.to_owned()),
@@ -9359,6 +9580,189 @@ mod tests {
         assert_eq!(candidates[0].secret, "second-key");
     }
 
+    #[tokio::test]
+    async fn codex_relay_needs_its_own_key_in_primary_fallback_and_aux_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let secrets = ProfileSecrets::default();
+        let relay = "https://relay.example.invalid/responses";
+        std::fs::write(
+            home.join("auth.json"),
+            serde_json::json!({
+                "providers":{"openai-codex":{"tokens":{
+                    "access_token":"fixture-access","refresh_token":"fixture-refresh"
+                }}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.yaml"),
+            format!(
+                r#"
+model:
+  provider: openai-codex
+  base_url: {relay}
+  api_key: " "
+fallback_providers:
+  - provider: openai-codex
+    model: no-relay-key
+    base_url: {relay}
+  - provider: openai-codex
+    model: inherited-relay-without-key
+  - provider: openai-codex
+    model: relay-key
+    base_url: {relay}
+    api_key: fixture-relay
+  - provider: openai-codex
+    model: official
+    base_url: {JUDGE_CODEX_BASE_URL}
+"#
+            ),
+        )
+        .unwrap();
+        let route = chat_route_at("primary", home, &secrets, Some("openai-codex")).unwrap();
+        assert_eq!(
+            route.base_url, JUDGE_CODEX_BASE_URL,
+            "the login stays on the official endpoint without a relay key"
+        );
+
+        let mut entries = Vec::new();
+        let servings = append_fallback_rungs(
+            &mut entries,
+            &mut HashSet::new(),
+            home,
+            &secrets,
+            JudgeWire::Codex,
+            relay,
+            None,
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter_map(|entry| entry.model.as_deref())
+                .collect::<Vec<_>>(),
+            ["relay-key", "official"]
+        );
+        assert_eq!(servings.len(), 2);
+
+        assert!(
+            make_aux_judge_transport(
+                JudgeWire::Codex,
+                relay.into(),
+                "",
+                "auxiliary",
+                home,
+                &secrets
+            )
+            .is_none()
+        );
+        assert!(
+            make_aux_judge_transport(
+                JudgeWire::Codex,
+                relay.into(),
+                "fixture-relay",
+                "auxiliary",
+                home,
+                &secrets
+            )
+            .is_some()
+        );
+        assert!(
+            make_aux_judge_transport(
+                JudgeWire::Codex,
+                JUDGE_CODEX_BASE_URL.into(),
+                "",
+                "auxiliary",
+                home,
+                &secrets
+            )
+            .is_some()
+        );
+
+        // Legacy callers that resolve a key without an endpoint still fail before I/O.
+        let key = resolve_judge_key(JudgeWire::Codex, "", home, &secrets).unwrap();
+        let transport =
+            make_judge_transport(JudgeWire::Codex, relay.into(), key, "auxiliary", home);
+        let result = transport
+            .complete(&NormalizedRequest::new("auxiliary", vec![]))
+            .await;
+        assert!(
+            matches!(result, Err(TransportError::InvalidResponse(ref error))
+            if error.contains("requires its own"))
+        );
+    }
+
+    #[test]
+    fn a_pinned_base_url_applies_to_every_provider_and_lends_codex_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: openai\n  base_url: https://profile.example.invalid/v1\n  \
+             api_key: fixture-profile\n",
+        )
+        .unwrap();
+        let pin = "https://job.example.invalid/v1";
+        let secrets = ProfileSecrets::default().with_base_url_pin(Some(pin));
+        for provider in ["openai", "anthropic", "openai-codex"] {
+            let route = chat_route_at("fixture", home, &secrets, Some(provider)).unwrap();
+            assert_eq!(route.base_url, pin, "{provider}");
+            assert!(route.codex_relay_key.is_none(), "{provider}");
+        }
+        let error =
+            match make_transport_with_provider("fixture", home, &secrets, Some("openai-codex")) {
+                Ok(_) => panic!("a Codex relay without its own key must be refused"),
+                Err(error) => error,
+            };
+        assert!(error.contains("requires its own key"), "{error}");
+
+        let blank = ProfileSecrets::default().with_base_url_pin(Some("  "));
+        let route = chat_route_at("fixture", home, &blank, Some("anthropic")).unwrap();
+        assert_eq!(route.base_url, "https://profile.example.invalid/v1");
+    }
+
+    #[test]
+    fn local_model_colon_tag_uses_the_configured_wire_and_keeps_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let relay = "https://relay.example.invalid/v1";
+        std::fs::write(
+            home.join("config.yaml"),
+            format!("model:\n  provider: openai\n  base_url: {relay}\n"),
+        )
+        .unwrap();
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("OPENAI_API_KEY", "fixture-key")]),
+            home,
+            None,
+        );
+        let model = "claude:latest";
+        let route = chat_route_at(model, home, &secrets, None).unwrap();
+        assert_eq!(route.wire, JudgeWire::OpenAi);
+        assert_eq!(route.base_url, relay);
+        assert_eq!(resolved_route_provider_at(home, model), "openai");
+        assert!(make_transport(model, home, &secrets).is_ok());
+        let chat =
+            hermes_llm::OpenAiChatTransport::new(OpenAiChatConfig::new(route.base_url, None, None));
+        assert_eq!(
+            chat.build_body(&NormalizedRequest::new(model, vec![]), false)
+                .unwrap()["model"],
+            model
+        );
+        std::fs::write(
+            home.join("config.yaml"),
+            format!("model:\n  base_url: {relay}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            chat_route_at("claude-local:latest", home, &secrets, None)
+                .unwrap()
+                .wire,
+            JudgeWire::OpenAi
+        );
+    }
+
     #[test]
     fn make_transport_explicit_override_beats_model_prefix() {
         // Configured provider openai + prefixed anthropic model route
@@ -10250,6 +10654,7 @@ mod tests {
     ) -> crate::TurnResult {
         crate::TurnResult {
             final_response: final_response.map(str::to_owned),
+            usage: Default::default(),
             api_calls: 1,
             completed,
             failed,
@@ -11003,6 +11408,25 @@ mod tests {
             format!("model:\n{provider_line}  default: {default}\n"),
         )
         .expect("seed config.yaml");
+    }
+
+    #[test]
+    fn openai_api_alias_resolves_same_route_for_config_and_selectors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_model_config(dir.path(), Some("openai-api"), "gpt-6-luna");
+
+        for model in ["gpt-6-luna", "OpenAI/gpt-6-luna", "openai-api:gpt-6-luna"] {
+            assert_eq!(effective_model_provider_at(dir.path(), model), "openai");
+            assert_eq!(
+                chat_wire_for(Some("openai-api"), model),
+                Ok(JudgeWire::OpenAi)
+            );
+            assert_eq!(judge_wire_for("openai-api", model), Some(JudgeWire::OpenAi));
+        }
+        assert_eq!(
+            chat_wire_for(Some("anthropic"), "openai-api:gpt-6-luna"),
+            Ok(JudgeWire::OpenAi)
+        );
     }
 
     #[test]

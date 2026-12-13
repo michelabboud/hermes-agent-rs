@@ -734,6 +734,18 @@ impl StoreHolder {
         title: Option<&str>,
         through_message_id: Option<i64>,
     ) -> StoreResult<SessionRecord> {
+        self.fork_session_with_cwd(parent_id, new_id, title, through_message_id, None)
+    }
+
+    /// Fork a session and record the child's workspace in the same transaction.
+    pub fn fork_session_with_cwd(
+        &self,
+        parent_id: &SessionId,
+        new_id: &SessionId,
+        title: Option<&str>,
+        through_message_id: Option<i64>,
+        cwd: Option<&Path>,
+    ) -> StoreResult<SessionRecord> {
         if new_id.as_str().is_empty() {
             return Err(StoreError::Contracts(ContractsError::InvalidInput(
                 "fork_session: new_id must be non-empty".to_owned(),
@@ -854,8 +866,8 @@ impl StoreHolder {
             conn.execute(
                 "INSERT INTO sessions (id, source, created_source, user_id, session_key, \
                  parent_session_id, model, model_config, system_prompt, \
-                 system_prompt_hash, started_at, title) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 system_prompt_hash, started_at, title, cwd) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![
                     child,
                     source,
@@ -869,6 +881,7 @@ impl StoreHolder {
                     system_prompt_hash,
                     now_epoch(),
                     child_title,
+                    cwd.map(Path::to_string_lossy),
                 ],
             )?;
             // Verbatim copy (the `INSERT_MESSAGE_SQL` column set, so the

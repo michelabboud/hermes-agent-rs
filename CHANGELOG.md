@@ -3,6 +3,43 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.37 — 2026-12-13
+
+Fixes from the first live use of 0.19.36, where tool calls failed with every OpenAI model.
+
+### Models and tool calls
+- Tool calls and their results are sent in the format each provider expects. Before this, the request after the first
+  tool call was rejected.
+- OpenAI models work under every spelling, such as `gpt-6-luna`, `openai/gpt-6-luna` and `openai-api:gpt-6-luna`. Requests
+  to OpenAI itself use the Responses API. Custom endpoints receive the model name you configured.
+- Parallel tool calls with missing or repeated ids stay separate. Each result is saved when its tool returns, and a
+  missing result tells the model that the tool may have run.
+- Reasoning that a provider needs back after a tool call is stored and returned to that provider only.
+- A cut-off or failed answer never runs a half-received tool call, is never accepted as an approval or a verdict, and is
+  not requested again once text has been shown.
+- Mistral models accept conversations with tool calls made by other models. Kimi receives its own signed reasoning back.
+- A scheduled job with its own endpoint uses it with every provider. A Codex job on another endpoint needs a key in
+  `model.api_key`, and is refused without one.
+- Shrinking a long conversation keeps each tool call with its result.
+- Token counts cover all rounds of a turn.
+- The Codex login is sent only to the official Codex host.
+
+### Starting and resuming
+- `hermes` without arguments opens the full-screen chat in a terminal, with a new session. `-c` or `--resume latest` opens the
+  most recent conversation and skips scheduled, delegated and kanban runs.
+- A conversation remembers its folder, so `--in <folder> --resume latest` finds it.
+- Opening a saved conversation in the dashboard continues it instead of starting a new one.
+- The provider chosen with `--provider` applies to the whole full-screen chat.
+
+### Results
+- A run that stops before it is finished exits with an error and is not recorded as delivered. Its partial text is
+  still shown.
+- A reply that could not be saved is printed, followed by the reason.
+- The curator applies changes only after a completed run.
+
+### Known limit
+- Only one Hermes chat can be open per profile. The fix is planned for 0.19.38.
+
 ## 0.19.36 — 2026-12-13
 
 A hardening release. No new features.

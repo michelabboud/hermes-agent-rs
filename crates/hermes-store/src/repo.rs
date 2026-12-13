@@ -31,8 +31,8 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_contracts::{
-    AppendMessagesRequest, ContractsError, EnsureSessionRequest, MessageRecord, SessionId,
-    SessionRecord,
+    AppendMessagesRequest, ContractsError, EnsureSessionRequest, MessageReasoning, MessageRecord,
+    ReplayMessage, SessionId, SessionRecord,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -136,7 +136,7 @@ pub(crate) fn decode_content(stored: Option<String>) -> Option<String> {
 /// object is falsy there and stores NULL here too). The stored JSON is
 /// semantically equal to Python's; whitespace and non-ASCII escaping
 /// follow `serde_json`, not `json.dumps` defaults.
-fn encode_tool_calls(value: &Option<serde_json::Value>) -> Option<String> {
+fn encode_optional_json(value: &Option<serde_json::Value>) -> Option<String> {
     match value {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::Array(items)) if items.is_empty() => None,
@@ -169,19 +169,22 @@ fn coerce_timestamp(value: f64, fallback: f64) -> f64 {
 
 /// Keep-existing session upsert (Python `insert_session_row_in_transaction`,
 /// contract-fields subset). `model`/`user_id`/`session_key`/
-/// `parent_session_id` fill only NULLs; `source` replaces only the
+/// `parent_session_id` fill only NULLs; `cwd` fills an unset value
+/// when the caller supplies a directory for existing sessions;
+/// `source` replaces only the
 /// `unknown` accounting placeholder; `created_source` follows the
 /// unset-values rule (`''`/`unknown`/`local` never stamp over a real
 /// source, and `local` never stamps at all).
 const ENSURE_SESSION_SQL: &str = r#"INSERT INTO sessions (
-    id, source, created_source, user_id, session_key, parent_session_id, model, started_at
-) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)
+    id, source, created_source, user_id, session_key, parent_session_id, model, started_at, cwd
+) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
  ON CONFLICT(id) DO UPDATE SET
     source = CASE WHEN sessions.source = 'unknown' THEN excluded.source ELSE sessions.source END,
     model = COALESCE(sessions.model, excluded.model),
     user_id = COALESCE(sessions.user_id, excluded.user_id),
     session_key = COALESCE(sessions.session_key, excluded.session_key),
     parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
+    cwd = COALESCE(NULLIF(sessions.cwd, ''), ?9, sessions.cwd),
     created_source = CASE WHEN COALESCE(sessions.created_source, '') IN ('', 'unknown', 'local')
         THEN COALESCE(NULLIF(excluded.created_source, 'local'), sessions.created_source)
         ELSE sessions.created_source END"#;
@@ -277,37 +280,51 @@ pub(crate) fn load_messages_on_conn(
     conn: &Connection,
     session_id: &SessionId,
 ) -> StoreResult<Vec<MessageRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT role, content, tool_name, tool_calls, tool_call_id, timestamp, message_uid \
+    Ok(load_replay_messages_on_conn(conn, session_id, false)?
+        .into_iter()
+        .map(|message| message.record)
+        .collect())
+}
+
+fn load_replay_messages_on_conn(
+    conn: &Connection,
+    session_id: &SessionId,
+    with_reasoning: bool,
+) -> StoreResult<Vec<ReplayMessage>> {
+    let fields = if with_reasoning {
+        "reasoning, reasoning_content, reasoning_details, codex_reasoning_items"
+    } else {
+        "NULL, NULL, NULL, NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT role, content, tool_name, tool_calls, tool_call_id, timestamp, message_uid, {fields} \
          FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id ASC",
-    )?;
+    ))?;
     let rows = stmt.query_map([session_id.as_str()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, f64>(5)?,
-            row.get::<_, Option<String>>(6)?,
-        ))
+        let json = |index| -> rusqlite::Result<Option<serde_json::Value>> {
+            Ok(row
+                .get::<_, Option<String>>(index)?
+                .and_then(|text| serde_json::from_str(&text).ok()))
+        };
+        Ok(ReplayMessage {
+            record: MessageRecord {
+                role: row.get(0)?,
+                content: decode_content(row.get(1)?),
+                tool_name: row.get(2)?,
+                tool_calls: json(3)?,
+                tool_call_id: row.get(4)?,
+                timestamp: row.get(5)?,
+                message_uid: row.get(6)?,
+            },
+            reasoning: MessageReasoning {
+                reasoning: row.get(7)?,
+                reasoning_content: row.get(8)?,
+                reasoning_details: json(9)?,
+                codex_reasoning_items: json(10)?,
+            },
+        })
     })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (role, content, tool_name, tool_calls, tool_call_id, timestamp, message_uid) = row?;
-        out.push(MessageRecord {
-            role,
-            content: decode_content(content),
-            tool_name,
-            tool_calls: tool_calls
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()),
-            tool_call_id,
-            timestamp,
-            message_uid,
-        });
-    }
-    Ok(out)
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Load a session's live user turns (rewind targets) on an already-open
@@ -366,8 +383,32 @@ pub(crate) fn load_user_turns_on_conn(
     Ok(out)
 }
 
-impl SessionRepo for StoreHolder {
-    fn ensure_session(&self, request: &EnsureSessionRequest) -> StoreResult<SessionRecord> {
+impl StoreHolder {
+    /// Ensure the session and fill its working directory if one was supplied
+    /// and the row does not already carry a directory.
+    pub fn ensure_session_with_cwd(
+        &self,
+        request: &EnsureSessionRequest,
+        cwd: Option<&std::path::Path>,
+    ) -> StoreResult<SessionRecord> {
+        self.ensure_session_with_cwd_update(request, cwd, cwd)
+    }
+
+    /// Ensure the session, recording the directory only on insertion.
+    pub fn ensure_session_with_initial_cwd(
+        &self,
+        request: &EnsureSessionRequest,
+        cwd: Option<&std::path::Path>,
+    ) -> StoreResult<SessionRecord> {
+        self.ensure_session_with_cwd_update(request, cwd, None)
+    }
+
+    fn ensure_session_with_cwd_update(
+        &self,
+        request: &EnsureSessionRequest,
+        initial_cwd: Option<&std::path::Path>,
+        existing_cwd: Option<&std::path::Path>,
+    ) -> StoreResult<SessionRecord> {
         if request.session_id.as_str().is_empty() {
             return Err(invalid_input("session_id must be non-empty"));
         }
@@ -408,10 +449,18 @@ impl SessionRepo for StoreHolder {
                     request.parent_session_id.as_ref().map(|id| id.as_str()),
                     request.model,
                     now_epoch(),
+                    initial_cwd.map(|dir| dir.to_string_lossy()),
+                    existing_cwd.map(|dir| dir.to_string_lossy()),
                 ],
             )?;
             stored_session_record(conn, &session_id, created)
         })
+    }
+}
+
+impl SessionRepo for StoreHolder {
+    fn ensure_session(&self, request: &EnsureSessionRequest) -> StoreResult<SessionRecord> {
+        self.ensure_session_with_cwd(request, None)
     }
 
     fn load_session(&self, session_id: &SessionId) -> StoreResult<Option<SessionRecord>> {
@@ -438,21 +487,25 @@ const INSERT_MESSAGE_SQL: &str = "INSERT INTO messages (session_id, role, conten
     absorbed_message_uids, tool_call_uids, tool_call_uid)\
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)";
 
-impl MessageRepo for StoreHolder {
-    fn append_messages(&self, request: &AppendMessagesRequest) -> StoreResult<usize> {
-        if request.messages.is_empty() {
+impl StoreHolder {
+    fn append_message_rows(
+        &self,
+        session_id: &SessionId,
+        messages: &[MessageRecord],
+        reasoning: Option<&MessageReasoning>,
+    ) -> StoreResult<usize> {
+        if messages.is_empty() {
             return Ok(0);
         }
         // Validate the whole batch before any write, so a bad row
         // refuses atomically with nothing to roll back (Python
         // `NewMessage.__post_init__` role rule). Timestamps coerce
         // instead of refusing, mirroring `_coerce_timestamp`.
-        for message in &request.messages {
+        for message in messages {
             if message.role.is_empty() {
                 return Err(invalid_input("message role must be non-empty"));
             }
         }
-        let session_id = request.session_id.clone();
         let fallback_ts = now_epoch();
         self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
             let end_reason: Option<Option<String>> = conn
@@ -474,7 +527,7 @@ impl MessageRepo for StoreHolder {
                 });
             }
             let mut tool_calls_total: i64 = 0;
-            for message in &request.messages {
+            for message in messages {
                 let timestamp = coerce_timestamp(message.timestamp, fallback_ts);
                 conn.execute(
                     INSERT_MESSAGE_SQL,
@@ -483,16 +536,16 @@ impl MessageRepo for StoreHolder {
                         message.role,
                         encode_content(&message.content),
                         message.tool_call_id,
-                        encode_tool_calls(&message.tool_calls),
+                        encode_optional_json(&message.tool_calls),
                         message.tool_name,
                         Option::<String>::None,
                         timestamp,
                         Option::<i64>::None,
                         Option::<String>::None,
-                        Option::<String>::None,
-                        Option::<String>::None,
-                        Option::<String>::None,
-                        Option::<String>::None,
+                        reasoning.and_then(|r| r.reasoning.as_deref()),
+                        reasoning.and_then(|r| r.reasoning_content.as_deref()),
+                        reasoning.and_then(|r| encode_optional_json(&r.reasoning_details)),
+                        reasoning.and_then(|r| encode_optional_json(&r.codex_reasoning_items)),
                         Option::<String>::None,
                         Option::<String>::None,
                         0i64,
@@ -510,7 +563,7 @@ impl MessageRepo for StoreHolder {
                 )?;
                 tool_calls_total += tool_calls_count(&message.tool_calls);
             }
-            let inserted = request.messages.len() as i64;
+            let inserted = messages.len() as i64;
             if tool_calls_total > 0 {
                 conn.execute(
                     "UPDATE sessions SET message_count = message_count + ?1, \
@@ -523,8 +576,14 @@ impl MessageRepo for StoreHolder {
                     rusqlite::params![inserted, session_id.as_str()],
                 )?;
             }
-            Ok(request.messages.len())
+            Ok(messages.len())
         })
+    }
+}
+
+impl MessageRepo for StoreHolder {
+    fn append_messages(&self, request: &AppendMessagesRequest) -> StoreResult<usize> {
+        self.append_message_rows(&request.session_id, &request.messages, None)
     }
 
     fn load_messages(&self, session_id: &SessionId) -> StoreResult<Vec<MessageRecord>> {
@@ -644,6 +703,23 @@ impl hermes_contracts::SessionPort for StoreHolder {
         <Self as MessageRepo>::append_messages(self, &request).map_err(to_contracts)
     }
 
+    async fn append_message_with_reasoning(
+        &self,
+        session_id: &SessionId,
+        message: ReplayMessage,
+    ) -> hermes_contracts::ContractsResult<usize> {
+        self.append_message_rows(session_id, &[message.record], Some(&message.reasoning))
+            .map_err(to_contracts)
+    }
+
+    async fn load_messages_with_reasoning(
+        &self,
+        session_id: &SessionId,
+    ) -> hermes_contracts::ContractsResult<Vec<ReplayMessage>> {
+        self.with_connection(|conn| load_replay_messages_on_conn(conn, session_id, true))
+            .map_err(to_contracts)
+    }
+
     async fn load_messages(
         &self,
         session_id: &SessionId,
@@ -666,6 +742,43 @@ mod tests {
             tool_call_id: None,
             timestamp: 0.0,
             message_uid: None,
+        }
+    }
+
+    #[test]
+    fn session_working_directory_is_filled_once() {
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StoreHolder::open_own_db(&dir.path().join("state.db")).expect("store");
+        let request = |id| EnsureSessionRequest {
+            session_id: SessionId::new(id),
+            source: "cli".to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        };
+        let new = request("fresh");
+        let legacy = request("legacy");
+        store.ensure_session(&legacy).expect("legacy session");
+        for request in [&new, &legacy] {
+            store
+                .ensure_session_with_cwd(request, Some(Path::new("/original")))
+                .expect("record cwd");
+            store
+                .ensure_session_with_cwd(request, Some(Path::new("/other")))
+                .expect("resume elsewhere");
+            let saved: String = store
+                .with_connection(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT cwd FROM sessions WHERE id = ?1",
+                        [request.session_id.as_str()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("read cwd");
+            assert_eq!(saved, "/original");
         }
     }
 

@@ -71,10 +71,9 @@
 //!    With an empty registry every `provider/model` string is
 //!    kept whole, which is the safe fallback.
 //! 7. Transport/agent config: build `OpenAiChatConfig` as
-//!    today, then `opts.apply_to_transport_config(&mut cfg,
-//!    &registry)`; build `AgentConfig`, then
-//!    `opts.apply_to_agent_config(&mut agent_cfg, &registry)`.
-//!    Both strip a known provider prefix the same way.
+//!    today, then pass the model returned by
+//!    `opts.apply_to_transport_config(&mut cfg, &registry)` to
+//!    `opts.apply_to_agent_config(&mut agent_cfg, model)`.
 //!    Choosing the Anthropic/Codex/OpenAI wire from
 //!    `split_provider_model(...).provider` is integrator
 //!    dispatch and is intentionally not done here.
@@ -410,10 +409,8 @@ impl LegacyRunOptions {
     /// - `base_url`, when set, replaces `cfg.base_url`;
     /// - `api_key`, when set, replaces `cfg.api_key`
     ///   (wrapped as a `SecretString`);
-    /// - the wire model id from [`Self::model_route`], when
-    ///   the selector named one, becomes `cfg.default_model`
-    ///   (known provider prefixes are stripped; unknown
-    ///   prefixes are kept whole).
+    /// - a model override becomes `cfg.default_model` and is also
+    ///   returned for the agent's explicit request model.
     ///
     /// Unset overrides leave the corresponding field
     /// untouched. Selecting a non-OpenAI wire transport from
@@ -422,16 +419,38 @@ impl LegacyRunOptions {
         &self,
         cfg: &mut OpenAiChatConfig,
         registry: &ProviderRegistry,
-    ) {
+    ) -> Option<String> {
         if let Some(base_url) = &self.base_url {
             cfg.base_url = base_url.clone();
         }
         if let Some(api_key) = &self.api_key {
             cfg.api_key = Some(SecretString::from(api_key.clone()));
         }
-        if let Some(model) = self.model_route(registry).model {
-            cfg.default_model = Some(model);
-        }
+        let selector = self.model.as_ref()?;
+        let resolved = self.model_route(registry).model?;
+        let url = reqwest::Url::parse(cfg.base_url.trim()).ok();
+        let host = url
+            .as_ref()
+            .and_then(reqwest::Url::host_str)
+            .unwrap_or_default()
+            .trim_end_matches('.');
+        // These wire routes already normalize their own model namespaces.
+        // Custom endpoints use the registry-resolved ID (legacy CLI parity).
+        let model = if matches!(
+            host,
+            "api.openai.com"
+                | "openrouter.ai"
+                | "inference-api.nousresearch.com"
+                | "ai-gateway.vercel.sh"
+                | "api.kilo.ai"
+        ) || host.ends_with(".api.openai.com")
+        {
+            selector.clone()
+        } else {
+            resolved
+        };
+        cfg.default_model = Some(model.clone());
+        Some(model)
     }
 
     /// Apply the turn cap and model onto an agent config.
@@ -446,13 +465,10 @@ impl LegacyRunOptions {
     /// saturate to `usize::MAX`; `0` stays `0` (immediate
     /// budget exhaustion on the first call). `budget_total`
     /// is left untouched: the legacy flags carry no value
-    /// for it. When the selector named a wire model id
-    /// (known prefixes stripped, consistently with
-    /// [`Self::apply_to_transport_config`]), `cfg.model` is
-    /// set to it; otherwise `cfg.model` is left untouched.
-    pub fn apply_to_agent_config(&self, cfg: &mut AgentConfig, registry: &ProviderRegistry) {
+    /// for it. The model override comes from [`Self::apply_to_transport_config`].
+    pub fn apply_to_agent_config(&self, cfg: &mut AgentConfig, model_override: Option<String>) {
         cfg.max_iterations = usize::try_from(self.max_turns).unwrap_or(usize::MAX);
-        if let Some(model) = self.model_route(registry).model {
+        if let Some(model) = model_override {
             cfg.model = model;
         }
     }
@@ -805,13 +821,14 @@ mod tests {
             Some(SecretString::from("old-key")),
             Some("gpt-4o-mini".to_owned()),
         );
-        o.apply_to_transport_config(&mut cfg, &registry);
+        let model_override = o.apply_to_transport_config(&mut cfg, &registry);
         assert_eq!(cfg.base_url, "https://example.invalid/v1");
         assert_eq!(
             cfg.api_key.as_ref().expect("key set").expose_secret(),
             "key-value-distinctive-98765"
         );
         assert_eq!(cfg.default_model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(model_override.as_deref(), Some("claude-sonnet"));
 
         // Unknown prefix: whole selector becomes the model.
         let o = opts(LegacyClapFields {
@@ -850,17 +867,15 @@ mod tests {
 
     #[test]
     fn apply_to_agent_config_caps_turns_and_model() {
-        let registry = anthropic_registry();
         // --max-turns -> max_iterations (run_agent.main maps
         // max_turns onto max_iterations the same way).
         let mut agent_cfg = AgentConfig::new("gpt-4o-mini");
         let budget_before = agent_cfg.budget_total;
-        opts(LegacyClapFields {
-            model: Some("anthropic/claude-sonnet".to_owned()),
+        LegacyRunOptions {
             max_turns: 7,
-            ..fields(&["hi"], None)
-        })
-        .apply_to_agent_config(&mut agent_cfg, &registry);
+            ..LegacyRunOptions::default()
+        }
+        .apply_to_agent_config(&mut agent_cfg, Some("claude-sonnet".to_owned()));
         assert_eq!(agent_cfg.max_iterations, 7);
         assert_eq!(agent_cfg.model, "claude-sonnet");
         assert_eq!(agent_cfg.budget_total, budget_before);
@@ -871,22 +886,15 @@ mod tests {
             max_turns: 0,
             ..LegacyRunOptions::default()
         }
-        .apply_to_agent_config(&mut agent_cfg, &registry);
+        .apply_to_agent_config(&mut agent_cfg, None);
         assert_eq!(agent_cfg.max_iterations, 0);
         assert_eq!(agent_cfg.model, "gpt-4o-mini");
         LegacyRunOptions {
             max_turns: u64::MAX,
             ..LegacyRunOptions::default()
         }
-        .apply_to_agent_config(&mut agent_cfg, &registry);
+        .apply_to_agent_config(&mut agent_cfg, None);
         assert_eq!(agent_cfg.max_iterations, usize::MAX);
-
-        // Provider-only selector leaves cfg.model untouched.
-        opts(LegacyClapFields {
-            model: Some("anthropic".to_owned()),
-            ..fields(&["hi"], None)
-        })
-        .apply_to_agent_config(&mut agent_cfg, &registry);
         assert_eq!(agent_cfg.model, "gpt-4o-mini");
     }
 

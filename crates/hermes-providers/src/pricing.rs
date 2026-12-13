@@ -84,12 +84,14 @@ impl CanonicalUsage {
     /// Prompt tokens: input + cache read + cache write (cache buckets
     /// stay separate fields; this sum is only the tier selector).
     pub fn prompt_tokens(&self) -> u64 {
-        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
     }
 
     /// Total tokens: prompt + output.
     pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens() + self.output_tokens
+        self.prompt_tokens().saturating_add(self.output_tokens)
     }
 
     /// Cache buckets split out of this usage.
@@ -109,12 +111,14 @@ impl std::ops::Add for CanonicalUsage {
     /// `request_count` adds (Python `CanonicalUsage.__add__`).
     fn add(self, rhs: CanonicalUsage) -> CanonicalUsage {
         CanonicalUsage {
-            input_tokens: self.input_tokens + rhs.input_tokens,
-            output_tokens: self.output_tokens + rhs.output_tokens,
-            cache_read_tokens: self.cache_read_tokens + rhs.cache_read_tokens,
-            cache_write_tokens: self.cache_write_tokens + rhs.cache_write_tokens,
-            reasoning_tokens: self.reasoning_tokens + rhs.reasoning_tokens,
-            request_count: self.request_count + rhs.request_count,
+            input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+            cache_read_tokens: self.cache_read_tokens.saturating_add(rhs.cache_read_tokens),
+            cache_write_tokens: self
+                .cache_write_tokens
+                .saturating_add(rhs.cache_write_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(rhs.reasoning_tokens),
+            request_count: self.request_count.saturating_add(rhs.request_count),
             cache_write_by_ttl: Vec::new(),
         }
     }
@@ -321,6 +325,19 @@ pub enum UsageShape {
 }
 
 impl UsageShape {
+    /// Identify the wire from its usage fields when a fallback can switch providers.
+    pub fn from_raw_usage(value: &serde_json::Value) -> Self {
+        if value.get("prompt_tokens").is_some() || value.get("completion_tokens").is_some() {
+            Self::ChatCompletions
+        } else if value.get("cache_read_input_tokens").is_some()
+            || value.get("cache_creation_input_tokens").is_some()
+        {
+            Self::AnthropicMessages
+        } else {
+            Self::CodexResponses
+        }
+    }
+
     /// Pick the shape Python picks: Anthropic mode/provider, then
     /// Codex mode, else Chat.
     pub fn from_provider_and_mode(provider: &str, api_mode: &str) -> Self {
@@ -420,7 +437,6 @@ const GOOGLE_PROVIDER_NAMES: &[&str] = &[
     "vertex-ai",
 ];
 const NOUS_DEFAULT_BASE_URL: &str = "https://inference-api.nousresearch.com/v1";
-const CODEX_CONTEXT_VARIANT_SUFFIX: &str = "-900k";
 
 fn url_hostname(url: &str) -> String {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
@@ -438,15 +454,7 @@ fn host_matches(url: &str, name: &str) -> bool {
 /// Strip the Hermes Codex `-900k` context-variant suffix (Python
 /// `strip_codex_context_variant_suffix`).
 pub fn strip_codex_context_variant_suffix(model: &str) -> String {
-    let raw = model.trim();
-    if raw
-        .to_ascii_lowercase()
-        .ends_with(CODEX_CONTEXT_VARIANT_SUFFIX)
-    {
-        raw[..raw.len() - CODEX_CONTEXT_VARIANT_SUFFIX.len()].to_owned()
-    } else {
-        raw.to_owned()
-    }
+    hermes_llm::strip_context_variant(model.trim()).to_owned()
 }
 
 /// Resolve the billing route for a model/provider/base_url triple.
@@ -465,18 +473,22 @@ pub fn resolve_billing_route(
     let mut model = model_name.trim().to_owned();
 
     if provider_name.is_empty()
-        && let Some((inferred, bare)) = model.split_once('/')
-        && matches!(inferred, "anthropic" | "openai" | "google")
+        && let Some((inferred, id)) = hermes_llm::split_model_prefix(&model)
+        && let Some(provider) = hermes_llm::native_provider_slug(inferred)
+            .or_else(|| (inferred == "google").then_some("google"))
     {
-        provider_name = inferred.to_owned();
-        model = bare.to_owned();
+        provider_name = provider.to_owned();
+        model = id.to_owned();
+    }
+    if provider_name.is_empty() && host_matches(&url, "api.openai.com") {
+        provider_name = "openai".to_owned();
     }
     let mut bare = model.rsplit('/').next().unwrap_or("").to_owned();
 
-    if provider_name == "openai-codex" {
+    if hermes_llm::native_provider_slug(&provider_name) == Some("openai-codex") {
         return BillingRoute {
             provider: "openai-codex".to_owned(),
-            model,
+            model: hermes_llm::normalize_model_for_provider(&model, "openai-codex").into_owned(),
             base_url: url,
             billing_mode: BillingMode::SubscriptionIncluded,
         };
@@ -519,7 +531,7 @@ pub fn resolve_billing_route(
     if let Some(snapshot_provider) = snapshot_provider {
         if snapshot_provider == "openai" && (url.is_empty() || host_matches(&url, "api.openai.com"))
         {
-            bare = strip_codex_context_variant_suffix(&bare);
+            bare = hermes_llm::normalize_model_for_provider(&model, "openai").into_owned();
         }
         return BillingRoute {
             provider: snapshot_provider.to_owned(),
@@ -1147,7 +1159,7 @@ pub fn normalize_usage(value: &serde_json::Value, shape: UsageShape) -> Canonica
     let input_tokens = if shape == UsageShape::AnthropicMessages {
         prompt_total
     } else {
-        prompt_total.saturating_sub(cache_read_tokens + cache_write_tokens)
+        prompt_total.saturating_sub(cache_read_tokens.saturating_add(cache_write_tokens))
     };
     CanonicalUsage {
         input_tokens,
@@ -1371,6 +1383,23 @@ mod tests {
         let local =
             resolve_billing_route("llama", Some("custom"), Some("http://127.0.0.1:11434/v1"));
         assert_eq!(local.billing_mode, BillingMode::Unknown);
+    }
+
+    #[test]
+    fn direct_openai_pricing_matches_native_and_qualified_model_ids() {
+        let base = Some("https://api.openai.com/v1");
+        let bare = get_pricing_entry("gpt-6.2-sol", Some("openai"), base).unwrap();
+        for model in [
+            "gpt-6.2-sol",
+            "OpenAI/gpt-6.2-sol",
+            "openai-api:gpt-6.2-sol",
+        ] {
+            assert_eq!(get_pricing_entry(model, None, base), Some(bare.clone()));
+            assert_eq!(
+                get_pricing_entry(model, Some("openai-api"), base),
+                Some(bare.clone())
+            );
+        }
     }
 
     #[test]

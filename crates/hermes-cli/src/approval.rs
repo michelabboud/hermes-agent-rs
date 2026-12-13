@@ -894,6 +894,12 @@ impl SmartJudge for TransportJudge {
         request.temperature = Some(JUDGE_TEMPERATURE);
         request.max_tokens = Some(JUDGE_MAX_TOKENS);
         match self.transport.complete(&request).await {
+            Ok(response) if !response.has_complete_text_finish() => {
+                eprintln!(
+                    "warning: smart approvals: guardian returned an unfinished answer, escalating"
+                );
+                SmartVerdict::Escalate
+            }
             Ok(response) => {
                 if response.text.trim().is_empty() {
                     eprintln!(
@@ -3740,6 +3746,36 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].0.contains("sekret123"), "{}", seen[0].0);
         assert!(seen[0].0.contains("[REDACTED"), "{}", seen[0].0);
+    }
+
+    #[tokio::test]
+    async fn transport_judge_escalates_a_truncated_approval() {
+        use hermes_llm::{FakeTransport, OpenAiChatConfig, OpenAiChatTransport};
+        let wire = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://example.invalid/v1",
+            None,
+            None,
+        ));
+        let decode = |finish| {
+            wire.parse_response(
+                "judge-model",
+                &serde_json::json!({
+                    "choices":[{"message":{"content":"APPROVE"},"finish_reason":finish}]
+                }),
+                None,
+            )
+            .unwrap()
+        };
+        let fake = FakeTransport::from_responses(vec![decode("length"), decode("stop")]);
+        let judge = TransportJudge::new(Arc::new(fake), "judge-model".to_owned(), None);
+        assert_eq!(
+            judge.assess("ls", "list files", "").await,
+            SmartVerdict::Escalate
+        );
+        assert_eq!(
+            judge.assess("ls", "list files", "").await,
+            SmartVerdict::Approve
+        );
     }
 
     #[tokio::test]

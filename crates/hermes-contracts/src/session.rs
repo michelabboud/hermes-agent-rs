@@ -110,6 +110,29 @@ pub struct MessageRecord {
     pub message_uid: Option<String>,
 }
 
+/// Replay fields on an assistant row. The active transport decides which
+/// fields it can send and checks the issuer of provider-private data.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MessageReasoning {
+    /// Readable reasoning text in the legacy alias.
+    pub reasoning: Option<String>,
+    /// Readable Chat Completions reasoning text.
+    pub reasoning_content: Option<String>,
+    /// Provider details, including ordered Messages blocks with their issuer.
+    pub reasoning_details: Option<serde_json::Value>,
+    /// Encrypted Responses items and their issuer metadata.
+    pub codex_reasoning_items: Option<serde_json::Value>,
+}
+
+/// A transcript row with replay metadata for the model-facing reader.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayMessage {
+    /// The ordinary transcript row.
+    pub record: MessageRecord,
+    /// Provider replay metadata.
+    pub reasoning: MessageReasoning,
+}
+
 /// Atomic batch append request for [`SessionPort::append_messages`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppendMessagesRequest {
@@ -138,8 +161,38 @@ pub trait SessionPort: Send + Sync {
     /// callers execute tools and further model calls only after this returns.
     async fn append_messages(&self, request: AppendMessagesRequest) -> ContractsResult<usize>;
 
+    /// Append a model response with replay fields in the same durable write.
+    /// Ports without replay storage preserve the ordinary transcript.
+    async fn append_message_with_reasoning(
+        &self,
+        session_id: &SessionId,
+        message: ReplayMessage,
+    ) -> ContractsResult<usize> {
+        self.append_messages(AppendMessagesRequest {
+            session_id: session_id.clone(),
+            messages: vec![message.record],
+        })
+        .await
+    }
+
     /// Load the session's messages in transcript order.
     async fn load_messages(&self, session_id: &SessionId) -> ContractsResult<Vec<MessageRecord>>;
+
+    /// Load transcript rows and any replay fields retained by the port.
+    async fn load_messages_with_reasoning(
+        &self,
+        session_id: &SessionId,
+    ) -> ContractsResult<Vec<ReplayMessage>> {
+        Ok(self
+            .load_messages(session_id)
+            .await?
+            .into_iter()
+            .map(|record| ReplayMessage {
+                record,
+                reasoning: MessageReasoning::default(),
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]

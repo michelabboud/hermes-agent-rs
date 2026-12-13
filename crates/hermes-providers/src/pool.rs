@@ -2288,7 +2288,20 @@ impl PoolTransport {
         order: &[usize],
         attempts: &mut Vec<AttemptRecord>,
     ) -> Result<NormalizedResponse, TransportError> {
-        self.complete_ordered(req, &self.valid_rung_order(order), Some(attempts))
+        self.complete_observed_in_order(req, None, order, attempts)
+            .await
+    }
+
+    /// Complete using this request's eligible rungs and relay the
+    /// serving provider's response metadata to the observer.
+    pub async fn complete_observed_in_order(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+        order: &[usize],
+        attempts: &mut Vec<AttemptRecord>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_ordered(req, observer, &self.valid_rung_order(order), Some(attempts))
             .await
     }
 
@@ -2345,6 +2358,16 @@ impl EventObserver for CountingObserver<'_> {
             observe.on_event(event);
         }
     }
+
+    fn on_response_metadata(
+        &self,
+        usage: Option<&serde_json::Value>,
+        reasoning: &[serde_json::Value],
+    ) {
+        if let Some(observe) = self.inner {
+            observe.on_response_metadata(usage, reasoning);
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -2353,7 +2376,16 @@ impl Transport for PoolTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
-        self.complete_ordered(req, &self.rung_order(), None).await
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_ordered(req, observer, &self.rung_order(), None)
+            .await
     }
 
     async fn stream(
@@ -2377,6 +2409,7 @@ impl PoolTransport {
     async fn complete_ordered(
         &self,
         req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
         order: &[usize],
         mut attempts: Option<&mut Vec<AttemptRecord>>,
     ) -> Result<NormalizedResponse, TransportError> {
@@ -2393,7 +2426,11 @@ impl PoolTransport {
             let entry = &self.entries[index];
             let rung_request = entry.request_for(req);
             let model_sent = rung_request.model.clone();
-            match entry.transport.complete(&rung_request).await {
+            match entry
+                .transport
+                .complete_observed(&rung_request, observer)
+                .await
+            {
                 Ok(response) => {
                     self.record(
                         AttemptRecord {

@@ -46,7 +46,7 @@ use hermes_contracts::{
 use hermes_home::{HomeResolver, ProcessEnv, validate_profile_name};
 #[cfg(test)]
 use hermes_llm::{NormalizedRequest, TransportError};
-use hermes_llm::{OpenAiChatConfig, OpenAiChatTransport, Transport};
+use hermes_llm::{OpenAiChatConfig, Transport};
 use hermes_store::StoreHolder;
 use hermes_tools::HermesToolRegistry;
 use reedline::{DefaultPrompt, Reedline, Signal};
@@ -72,23 +72,24 @@ use legacy_query::{LegacyClapFields, LegacyRunOptions};
 #[cfg(test)]
 pub(crate) use hermes_agent::turn_factory::{
     CodexRebuildFn, CodexRefreshFn, CodexRefreshingTransport, base64url_decode, codex_jwt_expiring,
-    persist_codex_tokens, read_codex_refresh_token,
+    make_transport, persist_codex_tokens, read_codex_refresh_token,
 };
 /// Turn-factory surface extracted to `hermes-agent` (wave 10):
 /// the CLI calls these exact functions — no forked copies.
 pub(crate) use hermes_agent::turn_factory::{
     JudgeWire, MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
     config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
-    config_service_tier_at, config_terminal_backend_at, judge_wire_for, make_judge_transport,
-    make_transport, make_transport_with_provider, resolve_chat_model, resolve_judge_base,
-    resolve_judge_key, terminal_disabled, terminal_tool_allowed,
+    config_service_tier_at, config_terminal_backend_at, judge_wire_for,
+    make_transport_with_provider, resolve_chat_model, resolve_judge_base, resolve_judge_key,
+    terminal_disabled, terminal_tool_allowed,
 };
 
 use legacy_tools::ToolsetFilters;
 use legacy_trajectories::{TrajectoryRecordInput, inputs_from_records};
 
-/// Stable demo session id used by the Wave 1 chat skeleton.
-const DEMO_SESSION_ID: &str = "chat-demo";
+// The Rust port defaults to full-screen chat on a terminal. Upstream defaults to "cli".
+const DEFAULT_CHAT_INTERFACE: &str = "tui";
+const CHAT_INTERFACE_HELP: &str = "On a terminal, interactive chat defaults to the full-screen TUI in this Rust port. Upstream defaults to the classic REPL. Use --cli or set display.interface to cli with `config set`.";
 
 /// Char cap for SOUL.md identity text seeded into the system prompt,
 /// so a huge identity file cannot flood every turn's prompt.
@@ -330,6 +331,24 @@ impl RawChatFlags {
         }
     }
 
+    /// Flags that the explicit full-screen chat refuses.
+    fn tui_refused_flag(&self) -> Option<&'static str> {
+        [
+            (self.toolsets.is_some(), "--toolsets"),
+            (self.enabled_toolsets.is_some(), "--enabled-toolsets"),
+            (self.disabled_toolsets.is_some(), "--disabled-toolsets"),
+            (!self.skills.is_empty(), "--skills"),
+            (self.query.is_some(), "--query"),
+            (self.image.is_some(), "--image"),
+            (self.source.is_some(), "--source"),
+            (self.run_budget.is_some(), "--run-budget"),
+            (self.verbose, "--verbose"),
+            (self.quiet, "--quiet"),
+        ]
+        .into_iter()
+        .find_map(|(present, flag)| present.then_some(flag))
+    }
+
     /// First session flag set on the top-level surface, for the
     /// honest refusal when a non-chat subcommand would otherwise
     /// silently ignore it.
@@ -442,37 +461,79 @@ fn tui_prompt_conflict(tui_intent: bool, intent: &PromptIntent) -> Option<&'stat
     None
 }
 
-/// Canonical provider slug for `--provider` (clap passes the raw
-/// word; `claude`/`codex` fold to their wire names). Unknown
-/// providers are an honest error naming the value (exit 1).
-fn canonical_provider(raw: &str) -> Result<String, (u8, String)> {
-    let word = raw.trim().to_lowercase();
-    match word.as_str() {
-        "openai" => Ok("openai".to_owned()),
-        "anthropic" | "claude" => Ok("anthropic".to_owned()),
-        "openai-codex" | "codex" => Ok("openai-codex".to_owned()),
-        "auto" => Ok("auto".to_owned()),
-        _ => Err((
-            1,
-            format!(
-                "--provider '{raw}' is not available in this build \
-                 (supported: openai, anthropic, openai-codex, auto). Nothing was changed."
-            ),
-        )),
+/// Select the frontend for bare and `chat` invocations. Inferred TUI
+/// selection only applies when the full-screen frontend can handle the request.
+fn select_chat_tui(
+    raw: &RawChatFlags,
+    prompt: &PromptIntent,
+    legacy_requested: bool,
+    env_tui: bool,
+    terminals: (bool, bool),
+    config_prefers_tui: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if raw.cli_flag {
+        return Ok(false);
     }
+    if raw.tui {
+        return Ok(true);
+    }
+    if legacy_requested
+        || tui_prompt_conflict(true, prompt).is_some()
+        || raw.output_format.is_some()
+        || raw.tui_refused_flag().is_some()
+    {
+        return Ok(false);
+    }
+    Ok(terminals.0 && terminals.1 && (env_tui || config_prefers_tui()?))
 }
 
-/// Known-wire head of an explicitly qualified model
-/// (`anthropic/…`, `claude/…`, `openai-codex/…`, `codex/…`,
-/// `openai/…`) — the same set `explicit_prefix_wire` routes on in
-/// the turn factory. Returns the lowercased head and the remainder.
-fn known_wire_head(model: &str) -> Option<(String, &str)> {
-    let (head, rest) = model.trim().split_once('/')?;
-    let head = head.trim().to_ascii_lowercase();
-    match head.as_str() {
-        "anthropic" | "claude" | "openai-codex" | "codex" | "openai" => Some((head, rest)),
-        _ => None,
+fn config_prefers_tui(paths: &EffectivePaths) -> bool {
+    let doc = match tui::read_profile_config(&paths.profile_home) {
+        Ok(doc) => doc,
+        Err(_) => {
+            // Parser details may contain configuration values.
+            eprintln!(
+                "warning: cannot read chat interface settings from {}. Using the classic REPL.",
+                paths.config.display()
+            );
+            return false;
+        }
+    };
+    let interface = match doc.pointer("/display/interface") {
+        None | Some(serde_json::Value::Null) => DEFAULT_CHAT_INTERFACE,
+        Some(value) => value.as_str().unwrap_or_default().trim(),
+    };
+    if interface.eq_ignore_ascii_case("tui") {
+        return true;
     }
+    if !interface.eq_ignore_ascii_case("cli") {
+        eprintln!("warning: display.interface must be tui or cli. Using the classic REPL.");
+    }
+    false
+}
+
+/// Canonical provider slug for `--provider`, using the same aliases as the turn factory.
+fn canonical_provider(raw: &str) -> Result<String, (u8, String)> {
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_owned());
+    }
+    hermes_llm::native_provider_slug(raw)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            (
+                1,
+                format!(
+                    "--provider '{raw}' is not available in this build \
+                     (supported: openai, anthropic, openai-codex, auto). Nothing was changed."
+                ),
+            )
+        })
+}
+
+/// A model explicitly qualified with a native provider, for CLI route selection.
+fn known_wire_head(model: &str) -> Option<(&'static str, &str)> {
+    let (prefix, model) = hermes_llm::split_model_prefix(model)?;
+    Some((hermes_llm::native_provider_slug(prefix)?, model))
 }
 
 /// Effective model string after `--model`/`--provider` folding.
@@ -566,7 +627,6 @@ struct ResumeRow {
     id: String,
     title: String,
     display_name: String,
-    started_at: f64,
     cwd: String,
 }
 
@@ -601,7 +661,7 @@ fn resume_request(
 
 /// Resolve a resume request against the profile's own read-only
 /// session store: exact id first, then title/display-name
-/// (latest match wins), or the most recent session (`latest`),
+/// (newest match wins), or the most recently active session (`latest`),
 /// optionally scoped to `--in`'s workspace by recorded cwd.
 /// Unknown requests are honest errors naming the request.
 fn resolve_resume_session(
@@ -627,17 +687,50 @@ fn resolve_resume_session(
     })?;
     let rows: Vec<ResumeRow> = store
         .with_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let latest = matches!(request, ResumeRequest::Latest);
+            let order = if latest {
+                // A resumed Rust session has newer message timestamps without
+                // a new started_at. Honor the activity field when present too.
+                // Read-only resume must also work before an older DB is migrated.
+                let has_activity: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') \
+                     WHERE name = 'last_activity_at')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let activity = if has_activity {
+                    "COALESCE(last_activity_at, 0.0), "
+                } else {
+                    ""
+                };
+                format!(
+                    "MAX({activity} COALESCE((SELECT MAX(timestamp) FROM messages \
+                      WHERE messages.session_id = sessions.id), 0.0), \
+                      COALESCE(started_at, 0.0)) DESC, "
+                )
+            } else {
+                String::new()
+            };
+            // Older Rust CLI runners stamped worker rows as
+            // `cli`. Their reserved IDs still identify them in those stores.
+            let filter = if latest {
+                "WHERE source IN ('cli', 'tui', 'oneshot') \
+                 AND id NOT GLOB 'cronjob-*' AND id NOT GLOB 'delegate-*' \
+                 AND id NOT GLOB 'kanban-*'"
+            } else {
+                ""
+            };
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, COALESCE(title, ''), COALESCE(display_name, ''), \
-                        COALESCE(started_at, 0.0), COALESCE(cwd, '') FROM sessions",
-            )?;
+                        COALESCE(cwd, '') FROM sessions {filter} \
+                 ORDER BY {order} COALESCE(started_at, 0.0) DESC, id"
+            ))?;
             let mapped = stmt.query_map([], |row| {
                 Ok(ResumeRow {
                     id: row.get(0)?,
                     title: row.get(1)?,
                     display_name: row.get(2)?,
-                    started_at: row.get(3)?,
-                    cwd: row.get(4)?,
+                    cwd: row.get(3)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -647,31 +740,18 @@ fn resolve_resume_session(
             Ok(out)
         })
         .map_err(|e| format!("cannot list sessions: {e}. Nothing was changed."))?;
-    let latest_of = |rows: &[&ResumeRow]| -> Option<String> {
-        rows.iter()
-            .max_by(|a, b| {
-                a.started_at
-                    .partial_cmp(&b.started_at)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|row| row.id.clone())
-    };
     match request {
         ResumeRequest::Latest => {
-            let scoped: Vec<&ResumeRow> = match in_dir {
-                Some(dir) => rows
-                    .iter()
-                    .filter(|row| {
-                        let recorded = row.cwd.trim();
-                        !recorded.is_empty()
-                            && (recorded == dir.to_string_lossy()
-                                || Path::new(recorded).canonicalize().is_ok_and(|c| c == dir))
-                    })
-                    .collect(),
-                None => rows.iter().collect(),
-            };
-            match latest_of(&scoped) {
-                Some(id) => Ok(id),
+            let latest = rows.into_iter().find(|row| {
+                in_dir.is_none_or(|dir| {
+                    let recorded = row.cwd.trim();
+                    !recorded.is_empty()
+                        && (recorded == dir.to_string_lossy()
+                            || Path::new(recorded).canonicalize().is_ok_and(|c| c == dir))
+                })
+            });
+            match latest {
+                Some(row) => Ok(row.id),
                 None => Err(match in_dir {
                     Some(dir) => format!(
                         "cannot resume 'latest': no session was recorded in workspace {}. Nothing was changed.",
@@ -687,18 +767,17 @@ fn resolve_resume_session(
             if let Some(row) = rows.iter().find(|row| row.id == needle) {
                 return Ok(row.id.clone());
             }
-            let matches: Vec<&ResumeRow> = rows
-                .iter()
-                .filter(|row| {
+            rows.into_iter()
+                .find(|row| {
                     row.title.trim().eq_ignore_ascii_case(needle)
                         || row.display_name.trim().eq_ignore_ascii_case(needle)
                 })
-                .collect();
-            latest_of(&matches).ok_or_else(|| {
-                format!(
-                    "no such session: {name} (no session id or title matches). Nothing was changed."
-                )
-            })
+                .map(|row| row.id)
+                .ok_or_else(|| {
+                    format!(
+                        "no such session: {name} (no session id or title matches). Nothing was changed."
+                    )
+                })
         }
     }
 }
@@ -1133,12 +1212,11 @@ fn resolve_resume_read_only(
     }
 }
 
-/// Mint a fresh session id for `--create-if-missing` (no uuid dep in
-/// this crate): time-nanos x pid x process counter, collision-checked
-/// against the store.
-fn mint_session_id(store: &StoreHolder) -> String {
+/// Mint a fresh session id without creating a row. Combine time, PID and
+/// a process counter, then check for collisions against the store.
+fn mint_session_id(store: &StoreHolder) -> Result<String, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    for _ in 0..32 {
+    loop {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1147,20 +1225,12 @@ fn mint_session_id(store: &StoreHolder) -> String {
         let pid = u128::from(std::process::id());
         let candidate = format!("{:x}{:x}{:x}", nanos ^ (pid << 64), pid, counter);
         if hermes_store::SessionRepo::load_session(store, &SessionId::new(candidate.clone()))
-            .ok()
-            .flatten()
+            .map_err(|e| format!("cannot mint a session id: {e}"))?
             .is_none()
         {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    format!(
-        "hermes-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    )
 }
 
 /// Create a fresh session titled `title` in the profile's own store
@@ -1174,10 +1244,11 @@ fn create_titled_session(
     title: &str,
     source: Option<&str>,
 ) -> Result<String, String> {
-    let session_id = mint_session_id(store);
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("cannot resolve chat working directory: {e}"))?;
+    let session_id = mint_session_id(store)?;
     let sid = SessionId::new(session_id.clone());
-    hermes_store::SessionRepo::ensure_session(
-        store,
+    store.ensure_session_with_initial_cwd(
         &EnsureSessionRequest {
             session_id: sid.clone(),
             source: source.unwrap_or("cli").to_owned(),
@@ -1186,6 +1257,7 @@ fn create_titled_session(
             user_id: None,
             session_key: None,
         },
+        Some(&cwd),
     )
         .map_err(|e| {
             format!("No session found matching '{title}' and a new titled session could not be created ({e}). Nothing was changed.")
@@ -1200,6 +1272,7 @@ fn create_titled_session(
 /// reasoning, max-turns, yolo, session — the fields the turn
 /// paths already read).
 fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &ResolvedChatFlags) {
+    ctx.workspace_selected = resolved.in_dir.is_some();
     if let Some(model) = &resolved.model_override {
         ctx.model = model.clone();
     }
@@ -1215,6 +1288,15 @@ fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &Re
     if let Some(session_id) = &resolved.session_id {
         ctx.session_id = session_id.clone();
     }
+}
+
+fn apply_tui_chat_overrides(
+    ctx: &mut ChatContext,
+    raw: &RawChatFlags,
+    resolved: &ResolvedChatFlags,
+) {
+    apply_chat_overrides(ctx, raw, resolved);
+    ctx.provider_override.clone_from(&resolved.provider);
 }
 
 /// Run one git command in `cwd`, returning trimmed stdout or a
@@ -1479,25 +1561,6 @@ where
     }
 }
 
-/// Ensure the session row for `session_id` carries the run's
-/// `--source` tag when it is first created by this run (the store's
-/// ensure-conflict rule keeps an existing row's source, mirroring
-/// upstream's explicit-source session stamping). No-op without a tag.
-fn ensure_chat_session_source(ctx: &ChatContext, session_id: &str, source: Option<&str>) {
-    let Some(source) = source else { return };
-    let _ = hermes_store::SessionRepo::ensure_session(
-        ctx.store.as_ref(),
-        &EnsureSessionRequest {
-            session_id: SessionId::new(session_id.to_owned()),
-            source: source.to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        },
-    );
-}
-
 /// Dispatch-level toolset filter: tools outside the selected
 /// toolsets are neither listed nor executed (a model cannot call
 /// its way around `--toolsets` by hallucinating a name).
@@ -1624,7 +1687,7 @@ fn chat_transport_for(
         &ctx.model,
         &ctx.profile_home,
         &ctx.secrets,
-        provider_override,
+        provider_override.or(ctx.provider_override.as_deref()),
     )
 }
 
@@ -1632,7 +1695,8 @@ fn chat_transport_for(
 #[command(
     name = "hermes-agent",
     disable_version_flag = true,
-    about = "Hermes Agent (Rust port)"
+    about = "Hermes Agent (Rust port)",
+    after_help = CHAT_INTERFACE_HELP
 )]
 struct Cli {
     /// Hermes profile to run under. Pre-scanned from raw argv before
@@ -1903,12 +1967,8 @@ struct Cli {
         help = "launch the modern TUI instead of the classic REPL"
     )]
     tui: bool,
-    /// Force the classic REPL (upstream `--cli`); this build's
-    /// default chat surface, refused only with the `tui` subcommand.
-    #[arg(
-        long = "cli",
-        help = "force the classic REPL (the default chat surface in this build)"
-    )]
+    /// Force the classic REPL (upstream `--cli`).
+    #[arg(long = "cli", help = "force the classic REPL")]
     cli_flag: bool,
     /// Refused-flag family (defined so the refusal names the flag
     /// with exit 1 instead of clap's unknown-flag exit 2; see
@@ -1989,7 +2049,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Interactive chat REPL (the default subcommand)
+    /// Interactive chat (the default subcommand)
+    #[command(after_help = CHAT_INTERFACE_HELP)]
     Chat(ChatArgs),
     /// Gateway daemon (bare/`run` serves gateway HTTP API + dashboard
     /// on PORT_GATEWAY/PORT_DASHBOARD; sub-verbs manage the daemon)
@@ -4202,10 +4263,7 @@ struct ChatArgs {
     )]
     tui: bool,
     /// Force the classic REPL (upstream `--cli`).
-    #[arg(
-        long = "cli",
-        help = "force the classic REPL (the default chat surface in this build)"
-    )]
+    #[arg(long = "cli", help = "force the classic REPL")]
     cli_flag: bool,
     /// Refused-flag family (see [`Cli::dev`]); checked in `main`.
     #[arg(
@@ -5995,14 +6053,26 @@ fn effective_profile_paths<E: hermes_home::EnvSource>(
     })
 }
 
-/// The one fallback notice every bare command prints when the
-/// Python-live default home is diverted to `~/.hermes-rs`.
-fn note_python_live_fallback(python_root: &Path, effective_root: &Path) {
+fn should_note_python_live_fallback(python_root: &Path, stderr_is_terminal: bool) -> bool {
+    stderr_is_terminal
+        && ["config.yaml", "state.db", ".env", "auth.json"]
+            .iter()
+            .any(|name| python_root.join(name).is_file())
+}
+
+/// Show the diversion only to terminal users with an existing Python home.
+fn note_python_live_fallback(paths: &EffectivePaths) {
+    let Some(python_root) = &paths.python_root else {
+        return;
+    };
+    if !should_note_python_live_fallback(python_root, std::io::stderr().is_terminal()) {
+        return;
+    }
     eprintln!(
         "note: {} is the Python live home; using {} for Rust data \
          (set HERMES_HOME to choose a different root)",
         python_root.display(),
-        effective_root.display()
+        paths.root.display()
     );
 }
 
@@ -6013,6 +6083,8 @@ struct ChatContext {
     /// Resolved chat model (env > profile config > Python-home
     /// config when diverted > built-in default).
     model: String,
+    /// Explicit provider selected at full-screen chat launch.
+    provider_override: Option<String>,
     /// Profile secret snapshot (captured process env over the
     /// profile/Python `.env` layering), built once at boot. Every
     /// transport this context builds (chat, judges, side
@@ -6087,6 +6159,8 @@ struct ChatContext {
     /// gate registry is bound to; `None` when it cannot be
     /// resolved (gates then refuse with a workspace line).
     gate_workspace: Option<PathBuf>,
+    /// Whether this launch explicitly selected a workspace with `--in`.
+    workspace_selected: bool,
     /// Shared proactive-compression failure cooldown deadline;
     /// cloned contexts share the same `Arc` so one failed attempt
     /// cools down every later turn in this process.
@@ -6120,7 +6194,7 @@ enum ChatTransportPreflight {
     /// Legacy single-query runner: its transport is the
     /// OpenAI wire keyed by the resolved env/profile key, a
     /// `--api-key` flag, or a forced `--base-url` (exactly
-    /// `legacy_transport`'s admission rule).
+    /// `legacy_turn_config`'s admission rule).
     LegacyOpenAi { flag_key: bool, flag_base_url: bool },
 }
 
@@ -6221,14 +6295,13 @@ fn build_prepared_chat_context(
         secrets,
         model,
     } = prepared;
-    if let Some(python_root) = &paths.python_root {
-        note_python_live_fallback(python_root, &paths.root);
-    }
+    note_python_live_fallback(&paths);
     let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
     let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
+    let session_id = mint_session_id(&store)?;
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
     let goal_judge = make_goal_judge(&paths.profile_home, &model, &secrets);
@@ -6241,8 +6314,9 @@ fn build_prepared_chat_context(
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home.clone(),
         model,
+        provider_override: None,
         secrets,
-        session_id: DEMO_SESSION_ID.to_owned(),
+        session_id,
         store: Arc::new(store),
         context_length,
         skills_roots,
@@ -6260,6 +6334,7 @@ fn build_prepared_chat_context(
         compression_threshold: config_compression_threshold_at(&paths.profile_home),
         gate_registry,
         gate_workspace,
+        workspace_selected: false,
         proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
     })
 }
@@ -6401,10 +6476,17 @@ fn make_smart_judge(
         );
         return (None, None);
     };
-    let Some(key) = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets) else {
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
+    let Some(transport) = hermes_agent::turn_factory::make_aux_judge_transport(
+        wire,
+        base_url,
+        &cfg.api_key,
+        &model,
+        profile_home,
+        secrets,
+    ) else {
         return (None, None);
     };
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     // Reasoning off for the one-word verdict unless the operator
     // configured an effort (mirrors upstream `_verdict_reasoning`).
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
@@ -6413,7 +6495,6 @@ fn make_smart_judge(
     } else {
         Some("none".to_owned())
     };
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
     let label = format!("{model} via {}", wire.label());
     (
         Some(Arc::new(approval::TransportJudge::new(
@@ -6509,7 +6590,8 @@ impl GoalJudgeTransport {
         request.max_tokens = Some(self.max_tokens);
         let timeout = Duration::from_secs_f64(self.timeout_secs.max(0.0));
         match tokio::time::timeout(timeout, self.transport.complete(&request)).await {
-            Ok(Ok(response)) => Ok(response.text),
+            Ok(Ok(response)) if response.has_complete_text_finish() => Ok(response.text),
+            Ok(Ok(_)) => Err("goal judge returned an unfinished answer".to_owned()),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err(format!(
                 "goal judge timed out after {:.1}s",
@@ -6545,13 +6627,19 @@ fn make_goal_judge(
         );
         return None;
     };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
         .then(|| effort_word.clone());
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+    let transport = hermes_agent::turn_factory::make_aux_judge_transport(
+        wire,
+        base_url,
+        &cfg.api_key,
+        &model,
+        profile_home,
+        secrets,
+    )?;
     Some(Arc::new(GoalJudgeTransport {
         transport,
         model,
@@ -7474,6 +7562,7 @@ async fn refresh_models_dev_cache(profile_home: &Path, url: &str) -> Result<bool
 const KNOWN_MODELS: &[(&str, usize)] = hermes_llm::OPENAI_CURATED_MODELS;
 
 fn known_context_length(model: &str) -> Option<usize> {
+    let model = known_wire_head(model).map_or(model, |(_, model)| model);
     let base = model.rsplit('/').next().unwrap_or(model);
     let base = base.strip_suffix(".gguf").unwrap_or(base);
     KNOWN_MODELS
@@ -7573,29 +7662,73 @@ fn load_seed_memory_facts(profile_home: &Path, target: MemoryTarget) -> Vec<Stri
     }
 }
 
+fn background_session_source(id: &str) -> Option<&'static str> {
+    if id.starts_with("cronjob-") {
+        Some("cron")
+    } else if id.starts_with("delegate-") {
+        Some("delegate")
+    } else if id.starts_with("kanban-") {
+        Some("kanban")
+    } else {
+        None
+    }
+}
+
+fn chat_session_cwd(ctx: &ChatContext, session_id: &SessionId) -> Result<Option<PathBuf>, String> {
+    if background_session_source(session_id.as_str()).is_some() {
+        return Ok(None);
+    }
+    match &ctx.gate_workspace {
+        Some(dir) => Ok(Some(dir.clone())),
+        None => std::env::current_dir()
+            .map(Some)
+            .map_err(|e| format!("cannot resolve chat working directory: {e}")),
+    }
+}
+
+fn ensure_chat_session(
+    ctx: &ChatContext,
+    session_id: &SessionId,
+    source: &str,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    let request = EnsureSessionRequest {
+        session_id: session_id.clone(),
+        source: background_session_source(session_id.as_str())
+            .unwrap_or(source)
+            .to_owned(),
+        parent_session_id: None,
+        model: None,
+        user_id: None,
+        session_key: None,
+    };
+    let result = if ctx.workspace_selected {
+        ctx.store.ensure_session_with_cwd(&request, cwd)
+    } else {
+        ctx.store.ensure_session_with_initial_cwd(&request, cwd)
+    };
+    result.map(|_| ()).map_err(|error| error.to_string())
+}
+
 async fn seed_system_once(
     ctx: &ChatContext,
     session_id: &SessionId,
     tool_names: &[String],
+    source: &str,
+    cwd: Option<&Path>,
 ) -> Result<(), String> {
-    let needs_seed = match ctx.store.load_messages(session_id).await {
-        Ok(messages) => messages.is_empty(),
-        Err(_) => true,
-    };
+    let needs_seed = ctx
+        .store
+        .load_messages(session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_empty();
+    if needs_seed || (ctx.workspace_selected && cwd.is_some()) {
+        ensure_chat_session(ctx, session_id, source, cwd)?;
+    }
     if !needs_seed {
         return Ok(());
     }
-    ctx.store
-        .ensure_session(EnsureSessionRequest {
-            session_id: session_id.clone(),
-            source: "cli".to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
     // SOUL.md is the profile's identity text (written by
     // `/personality`); capped so a huge file cannot flood the
     // prompt. Missing file leaves the default identity fallback.
@@ -7719,7 +7852,7 @@ const MAX_CRON_RUN_DEPTH: u8 = 3;
 /// synchronously and return the reply text.
 #[async_trait::async_trait]
 trait CronTurnRunner: Send + Sync {
-    async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String>;
+    async fn run_job_turn(&self, prompt: &str, job: &hermes_cron::Job) -> Result<String, String>;
 }
 
 /// Production runner: a real turn over a cloned chat context in a
@@ -7739,14 +7872,30 @@ struct ContextCronTurnRunner {
 
 #[async_trait::async_trait]
 impl CronTurnRunner for ContextCronTurnRunner {
-    async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String> {
+    async fn run_job_turn(&self, prompt: &str, job: &hermes_cron::Job) -> Result<String, String> {
         let mut ctx = tui::clone_context(&self.ctx);
-        ctx.session_id = format!("cronjob-{job_id}");
+        ctx.session_id = format!("cronjob-{}", job.id);
+        let mut overrides = self.overrides.clone();
+        if let Some(model) = &job.model {
+            ctx.model.clone_from(model);
+        }
+        // A name this build cannot route is left to the configured endpoint.
+        if let Some(provider) = job
+            .provider
+            .as_deref()
+            .filter(|provider| hermes_llm::native_provider_slug(provider).is_some())
+        {
+            overrides.provider = Some(provider.to_owned());
+        }
+        if job.base_url.is_some() {
+            let secrets = ctx.secrets.as_ref().clone();
+            ctx.secrets = Arc::new(secrets.with_base_url_pin(job.base_url.as_deref()));
+        }
         run_one_turn_inner_ex(
             &ctx,
             prompt,
             self.depth + 1,
-            &self.overrides,
+            &overrides,
             &[],
             self.unattended,
         )
@@ -10882,7 +11031,7 @@ async fn execute_manual_cron_run(
             Ok(())
         };
         match detected {
-            Ok(()) => runner.run_job_turn(&prompt, &job.id).await.map(Some),
+            Ok(()) => runner.run_job_turn(&prompt, &claim.job).await.map(Some),
             Err(error) => Err(error),
         }
     };
@@ -11558,37 +11707,24 @@ fn gated_registry(
     Arc::new(registry)
 }
 
-async fn run_one_turn(
-    ctx: &ChatContext,
-    user_text: &str,
-    overrides: &ChatOverrides,
-) -> Result<String, String> {
-    run_one_turn_inner(ctx, user_text, 0, overrides).await
-}
-
-/// One standard-path turn returning the raw result (stream-json
-/// terminal envelope; text callers use [`run_one_turn`]).
-async fn run_one_turn_result(
-    ctx: &ChatContext,
-    user_text: &str,
-    overrides: &ChatOverrides,
-) -> Result<hermes_agent::TurnResult, String> {
-    run_one_turn_inner_ex_result(ctx, user_text, 0, overrides, &[], false, None).await
-}
-
-/// One budgeted single turn as final text (budget abort surfaces
-/// as the named `--run-budget` error).
+/// One standard chat turn, subject to the optional --run-budget deadline.
 async fn run_one_turn_budgeted(
     ctx: &ChatContext,
     user_text: &str,
     overrides: &ChatOverrides,
-) -> Result<String, String> {
-    let budget = overrides.run_budget_secs;
-    let turn = run_one_turn(ctx, user_text, overrides);
-    match with_run_budget(budget, turn).await {
-        Ok(result) => result,
-        Err(error) => Err(error),
-    }
+) -> Result<ChatTurnResult, String> {
+    let turn = run_one_turn_inner_ex_result(ctx, user_text, 0, overrides, &[], false, None);
+    with_run_budget(overrides.run_budget_secs, turn).await?
+}
+
+fn stream_json_usage(usage: &hermes_providers::CanonicalUsage) -> serde_json::Value {
+    serde_json::json!({
+        "input": usage.input_tokens,
+        "output": usage.output_tokens,
+        "total": usage.total_tokens(),
+        "cache_read": usage.cache_read_tokens,
+        "cache_write": usage.cache_write_tokens,
+    })
 }
 
 /// Execute one prompt to completion for the chat single-turn
@@ -11598,8 +11734,8 @@ async fn run_one_turn_budgeted(
 ///
 /// - stream-json: `system/init` first (before the turn, so a failed
 ///   start still yields init + result), text/tool events via the
-///   observer, one terminal `result` envelope whose token counts
-///   are the session-row deltas across the turn, and the
+///   observer, one terminal `result` envelope with the accumulated
+///   turn usage (durable session deltas on an early error), and the
 ///   stderr `session_id:` line (upstream `-Q` contract). Nothing
 ///   else reaches stdout.
 /// - text: the final reply printed exactly as before.
@@ -11620,59 +11756,27 @@ async fn run_single_turn_output(
             }))
         );
         let before = session_token_totals(ctx);
-        let turn = run_one_turn_result(ctx, prompt, overrides);
-        let outcome = match with_run_budget(overrides.run_budget_secs, turn).await {
-            Ok(result) => result,
-            Err(error) => Err(error),
-        };
-        let after = session_token_totals(ctx);
-        let delta = |b: i64, a: i64| (a - b).max(0);
-        let tokens = serde_json::json!({
-            "input": delta(before.0, after.0),
-            "output": delta(before.1, after.1),
-            "total": delta(before.0, after.0) + delta(before.1, after.1),
-            "cache_read": delta(before.2, after.2),
-            "cache_write": delta(before.3, after.3),
-        });
+        let outcome = run_one_turn_budgeted(ctx, prompt, overrides).await;
         let duration_ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(result) => {
-                let exit_code = if result.failed { 1 } else { 0 };
-                let failure = if result.failed {
-                    Some(
-                        result
-                            .final_response
-                            .clone()
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| result.turn_exit_reason.clone()),
-                    )
-                } else {
-                    None
-                };
-                let mut event = serde_json::json!({
-                    "type": "result",
-                    "session_id": ctx.session_id,
-                    "exit_code": exit_code,
-                    "text": result.final_response.clone().unwrap_or_default(),
-                    "tokens": tokens,
-                    "duration_ms": duration_ms,
-                });
-                if result.failed
-                    && let serde_json::Value::Object(map) = &mut event
-                {
-                    map.insert(
-                        "error".to_owned(),
-                        serde_json::json!(result.turn_exit_reason),
-                    );
-                }
+                let failure = result.failure_detail();
+                let tokens = stream_json_usage(&result.raw.usage);
+                let event = result.stream_result(&ctx.session_id, tokens, duration_ms);
                 println!("{}", stream_json_line(event));
                 eprintln!("\nsession_id: {}", ctx.session_id);
-                match failure {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
+                failure.map_or(Ok(()), Err)
             }
             Err(error) => {
+                let after = session_token_totals(ctx);
+                let delta = |before: i64, after: i64| after.saturating_sub(before).max(0) as u64;
+                let tokens = stream_json_usage(&hermes_providers::CanonicalUsage {
+                    input_tokens: delta(before.0, after.0),
+                    output_tokens: delta(before.1, after.1),
+                    cache_read_tokens: delta(before.2, after.2),
+                    cache_write_tokens: delta(before.3, after.3),
+                    ..Default::default()
+                });
                 let event = serde_json::json!({
                     "type": "result",
                     "session_id": ctx.session_id,
@@ -11688,9 +11792,8 @@ async fn run_single_turn_output(
             }
         }
     } else {
-        let text = run_one_turn_budgeted(ctx, prompt, overrides).await?;
-        println!("{text}");
-        Ok(())
+        let result = run_one_turn_budgeted(ctx, prompt, overrides).await?;
+        result.write_text(std::io::stdout().lock())
     }
 }
 
@@ -11722,17 +11825,6 @@ async fn preloaded_prefix(ctx: &ChatContext, overrides: &ChatOverrides) -> Strin
         prefix.push_str("\n\n");
     }
     prefix
-}
-
-/// `run_one_turn` at a cronjob nesting depth (`ContextCronTurnRunner`
-/// passes its own depth + 1 so nested manual runs stay bounded).
-async fn run_one_turn_inner(
-    ctx: &ChatContext,
-    user_text: &str,
-    depth: u8,
-    overrides: &ChatOverrides,
-) -> Result<String, String> {
-    run_one_turn_inner_ex(ctx, user_text, depth, overrides, &[], false).await
 }
 
 /// Gate for a child turn (delegate child, cron job turn):
@@ -11814,7 +11906,7 @@ async fn run_one_turn_inner_ex_steer(
         steer_inbox,
     )
     .await?;
-    final_reply(&result)
+    result.completed_reply()
 }
 
 /// [`run_one_turn_inner_ex_steer`] returning the raw turn result
@@ -11829,7 +11921,7 @@ async fn run_one_turn_inner_ex_result(
     deny_tools: &[&str],
     unattended: bool,
     steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
-) -> Result<hermes_agent::TurnResult, String> {
+) -> Result<ChatTurnResult, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
     // commands are BLOCKED. This deliberately diverges from the
@@ -11878,16 +11970,15 @@ async fn run_one_turn_inner_ex_result(
             denied: deny_tools.iter().map(|name| (*name).to_owned()).collect(),
         })
     };
-    // `--source`: stamp the tag on a session this run creates
-    // before the turn seeds it (existing rows keep their source).
-    ensure_chat_session_source(ctx, &ctx.session_id, overrides.source.as_deref());
+    let mut config = chat_agent_config(ctx);
+    config.source = overrides.source.as_deref().unwrap_or("cli").to_owned();
     run_turn_with_result_steer(
         ctx,
         &effective_text,
         &overrides.images,
         chat_transport_for(ctx, overrides.provider.as_deref())?,
         registry,
-        chat_agent_config(ctx),
+        config,
         overrides.observer.clone(),
         None,
         steer_inbox,
@@ -12093,7 +12184,7 @@ async fn run_one_turn_with_usage(
         false,
     )
     .await?;
-    Ok((final_reply(&result)?, used))
+    Ok((result.completed_reply()?, used))
 }
 
 /// One turn under the fail-closed unattended gate (the shared
@@ -12119,15 +12210,17 @@ pub(crate) async fn run_one_turn_unattended_gate_outcome(
         ctx, user_text, images, None, cancel, None, None, 0, None, true,
     )
     .await?;
-    if result.failed {
+    if result.raw.failed {
         return Err(result
-            .final_response
-            .clone()
-            .unwrap_or_else(|| format!("turn failed: {}", result.turn_exit_reason)));
+            .failure_detail()
+            .expect("failed turn has a diagnostic"));
     }
     Ok(
         hermes_agent::turn_factory::UnattendedTurnOutcome::from_turn_result(
-            &result, evidence, attempted, blocked,
+            &result.raw,
+            evidence,
+            attempted,
+            blocked,
         ),
     )
 }
@@ -12145,7 +12238,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
     clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
     notice: Option<NoticeSink>,
-) -> Result<(String, Option<usize>), String> {
+) -> Result<(ChatTurnResult, Option<usize>), String> {
     let (result, used, ..) = run_one_turn_with_usage_depth(
         ctx,
         user_text,
@@ -12159,7 +12252,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
         false,
     )
     .await?;
-    Ok((final_reply(&result)?, used))
+    Ok((result, used))
 }
 
 /// Depth runner returning the raw turn result plus, for the
@@ -12181,7 +12274,7 @@ async fn run_one_turn_with_usage_depth(
     unattended_gate: bool,
 ) -> Result<
     (
-        hermes_agent::TurnResult,
+        ChatTurnResult,
         Option<usize>,
         Vec<hermes_agent::turn_factory::ToolEvidence>,
         usize,
@@ -12241,7 +12334,7 @@ async fn run_one_turn_with_usage_depth(
     // the stored transcript crosses the threshold) and the turn
     // itself; the summarizer never fails the turn (see
     // `maybe_proactive_compress`).
-    let transport = make_transport(&ctx.model, &ctx.profile_home, &ctx.secrets)?;
+    let transport = chat_transport_for(ctx, None)?;
     maybe_proactive_compress(ctx, user_text, transport.as_ref(), notice.as_ref()).await;
     let result = run_turn_with_result(
         ctx,
@@ -12268,71 +12361,164 @@ async fn run_one_turn_with_usage_depth(
     Ok((result, used, evidence, attempted, blocked))
 }
 
-/// Final reply text of a finished turn, or the honest
-/// no-response error (the pre-typed-outcome extraction every
-/// text-returning wrapper shares).
-fn final_reply(result: &hermes_agent::TurnResult) -> Result<String, String> {
-    result
-        .final_response
-        .clone()
-        .ok_or_else(|| "turn produced no final response".to_owned())
+/// Chat presentation and bookkeeping share the same turn status. The
+/// original store error is captured at the CLI's session port so the
+/// assistant reply and the cause of a failed save stay separate.
+pub(crate) struct ChatTurnResult {
+    raw: hermes_agent::TurnResult,
+    persistence_error: Option<String>,
 }
 
-/// One turn with caller-built transport/registry/config,
-/// returning only the final reply text (chat path defaults
-/// above; the legacy runner path applies flag overrides).
-/// Completion-protocol callers use
-/// [`run_one_turn_unattended_gate_outcome`] instead, which
-/// keeps the turn's completion flags and tool evidence.
-#[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
-async fn run_turn_with(
-    ctx: &ChatContext,
-    user_text: &str,
-    images: &[PathBuf],
-    transport: Arc<dyn Transport>,
-    registry: Arc<dyn hermes_contracts::ToolRegistry>,
-    agent_cfg: AgentConfig,
-    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
-    cancel: Option<hermes_agent::CancellationToken>,
-) -> Result<String, String> {
-    run_turn_with_steer(
-        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
-    )
-    .await
+impl ChatTurnResult {
+    pub(crate) fn completed(&self) -> bool {
+        self.raw.completed && !self.raw.failed
+    }
+
+    pub(crate) fn reply_text(&self) -> Option<&str> {
+        if !self.raw.failed
+            || self.persistence_error.is_some()
+            || self.raw.turn_exit_reason == hermes_agent::REASON_STREAM_INTERRUPTED
+        {
+            self.raw.final_response.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn exit_reason(&self) -> &str {
+        self.raw
+            .turn_exit_reason
+            .split_once(": ")
+            .map_or(self.raw.turn_exit_reason.as_str(), |(reason, _)| reason)
+    }
+
+    fn failure_detail(&self) -> Option<String> {
+        if let Some(error) = &self.persistence_error {
+            return Some(format!(
+                "could not save the turn ({}): {error}",
+                self.exit_reason()
+            ));
+        }
+        if self.raw.failed {
+            return Some(
+                self.raw
+                    .final_response
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty() && self.reply_text().is_none())
+                    .unwrap_or(&self.raw.turn_exit_reason)
+                    .to_owned(),
+            );
+        }
+        if !self.raw.completed && !self.raw.interrupted {
+            return Some(format!("turn incomplete: {}", self.raw.turn_exit_reason));
+        }
+        None
+    }
+
+    pub(crate) fn text_error(&self) -> Option<String> {
+        self.failure_detail().or_else(|| {
+            self.reply_text()
+                .is_none()
+                .then(|| "turn produced no final response".to_owned())
+        })
+    }
+
+    pub(crate) fn completed_reply(&self) -> Result<String, String> {
+        if let Some(error) = self.failure_detail() {
+            return Err(error);
+        }
+        if !self.completed() {
+            return Err(format!("turn incomplete: {}", self.raw.turn_exit_reason));
+        }
+        self.reply_text()
+            .map(str::to_owned)
+            .ok_or_else(|| "turn produced no final response".to_owned())
+    }
+
+    fn write_text(&self, mut out: impl std::io::Write) -> Result<(), String> {
+        if let Some(text) = self.reply_text() {
+            writeln!(out, "{text}").map_err(|e| format!("cannot write the reply: {e}"))?;
+        }
+        self.text_error().map_or(Ok(()), Err)
+    }
+
+    fn stream_result(
+        &self,
+        session_id: &str,
+        tokens: serde_json::Value,
+        duration_ms: u64,
+    ) -> serde_json::Value {
+        let failed = self.raw.failed || (!self.raw.completed && !self.raw.interrupted);
+        let mut event = serde_json::json!({
+            "type": "result",
+            "session_id": session_id,
+            "exit_code": u8::from(failed),
+            "text": self.raw.final_response.as_deref().unwrap_or_default(),
+            "tokens": tokens,
+            "duration_ms": duration_ms,
+        });
+        if failed {
+            event["error"] = serde_json::json!(self.exit_reason());
+        }
+        event
+    }
 }
 
-/// [`run_turn_with`] with a live-child steer inbox injected into
-/// the agent (delegate child turns only).
-#[allow(clippy::too_many_arguments)]
-async fn run_turn_with_steer(
-    ctx: &ChatContext,
-    user_text: &str,
-    images: &[PathBuf],
-    transport: Arc<dyn Transport>,
-    registry: Arc<dyn hermes_contracts::ToolRegistry>,
-    agent_cfg: AgentConfig,
-    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
-    cancel: Option<hermes_agent::CancellationToken>,
-    steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
-) -> Result<String, String> {
-    let result = run_turn_with_result_steer(
-        ctx,
-        user_text,
-        images,
-        transport,
-        registry,
-        agent_cfg,
-        observer,
-        cancel,
-        steer_inbox,
-    )
-    .await?;
-    final_reply(&result)
+struct ChatTurnSession {
+    store: Arc<StoreHolder>,
+    append_error: std::sync::Mutex<Option<String>>,
 }
 
-/// [`run_turn_with`] returning the raw turn result (completion
-/// flags intact) for callers that must type completion
-/// themselves instead of receiving extracted text.
+#[async_trait::async_trait]
+impl SessionPort for ChatTurnSession {
+    async fn ensure_session(
+        &self,
+        request: EnsureSessionRequest,
+    ) -> hermes_contracts::ContractsResult<hermes_contracts::SessionRecord> {
+        self.store.ensure_session(request).await
+    }
+
+    async fn append_messages(
+        &self,
+        request: AppendMessagesRequest,
+    ) -> hermes_contracts::ContractsResult<usize> {
+        self.store
+            .append_messages(request)
+            .await
+            .inspect_err(|error| {
+                *self.append_error.lock().unwrap() = Some(error.to_string());
+            })
+    }
+
+    async fn append_message_with_reasoning(
+        &self,
+        session_id: &SessionId,
+        message: hermes_contracts::ReplayMessage,
+    ) -> hermes_contracts::ContractsResult<usize> {
+        self.store
+            .append_message_with_reasoning(session_id, message)
+            .await
+            .inspect_err(|error| {
+                *self.append_error.lock().unwrap() = Some(error.to_string());
+            })
+    }
+
+    async fn load_messages(
+        &self,
+        session_id: &SessionId,
+    ) -> hermes_contracts::ContractsResult<Vec<MessageRecord>> {
+        self.store.load_messages(session_id).await
+    }
+
+    async fn load_messages_with_reasoning(
+        &self,
+        session_id: &SessionId,
+    ) -> hermes_contracts::ContractsResult<Vec<hermes_contracts::ReplayMessage>> {
+        self.store.load_messages_with_reasoning(session_id).await
+    }
+}
+
+/// One turn with the caller's transport, tools and configuration.
 #[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
 async fn run_turn_with_result(
     ctx: &ChatContext,
@@ -12343,7 +12529,7 @@ async fn run_turn_with_result(
     agent_cfg: AgentConfig,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
-) -> Result<hermes_agent::TurnResult, String> {
+) -> Result<ChatTurnResult, String> {
     run_turn_with_result_steer(
         ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
     )
@@ -12357,11 +12543,11 @@ async fn run_turn_with_result_steer(
     images: &[PathBuf],
     transport: Arc<dyn Transport>,
     registry: Arc<dyn hermes_contracts::ToolRegistry>,
-    agent_cfg: AgentConfig,
+    mut agent_cfg: AgentConfig,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
     steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
-) -> Result<hermes_agent::TurnResult, String> {
+) -> Result<ChatTurnResult, String> {
     // Emergency stop gate on every runner path (the usage path
     // checks earlier too; the legacy runner reaches here
     // directly). Fail closed with the paused notice.
@@ -12370,8 +12556,24 @@ async fn run_turn_with_result_steer(
     }
     let session_id = SessionId::new(ctx.session_id.clone());
     let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
-    seed_system_once(ctx, &session_id, &tool_names).await?;
-    let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
+    if let Some(source) = background_session_source(session_id.as_str()) {
+        agent_cfg.source = source.to_owned();
+    }
+    let cwd = chat_session_cwd(ctx, &session_id)?;
+    seed_system_once(
+        ctx,
+        &session_id,
+        &tool_names,
+        &agent_cfg.source,
+        cwd.as_deref(),
+    )
+    .await?;
+    let session = Arc::new(ChatTurnSession {
+        store: ctx.store.clone(),
+        append_error: std::sync::Mutex::new(None),
+    });
+    let mut agent = Agent::new(transport, session.clone(), registry, agent_cfg)
+        .with_usage_store(ctx.store.clone());
     if let Some(inbox) = steer_inbox {
         agent = agent.with_steer_inbox(inbox);
     }
@@ -12385,7 +12587,11 @@ async fn run_turn_with_result_steer(
         .run_conversation_with_images(&session_id, user_text, images)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(result)
+    let persistence_error = session.append_error.lock().unwrap().take();
+    Ok(ChatTurnResult {
+        raw: result,
+        persistence_error,
+    })
 }
 
 fn is_exit_command(line: &str) -> bool {
@@ -12471,9 +12677,9 @@ async fn run_repl(ctx: &ChatContext, overrides: &ChatOverrides) -> Result<(), St
             owned_overrides.images.clear();
         }
         first_turn = false;
-        match run_one_turn_budgeted(ctx, &text, &owned_overrides).await {
-            Ok(reply) => {
-                println!("{reply}");
+        let outcome = run_one_turn_budgeted(ctx, &text, &owned_overrides).await;
+        match outcome.and_then(|result| result.write_text(std::io::stdout().lock())) {
+            Ok(()) => {
                 if ctx.runtime_footer_enabled {
                     println!(
                         "· model {} · profile {} · session {}",
@@ -12916,9 +13122,7 @@ async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String
     let resolver = HomeResolver::<ProcessEnv>::process();
     let paths = effective_profile_paths(&resolver, profile)?;
     guard_doctor_paths(&paths)?;
-    if let Some(python_root) = &paths.python_root {
-        note_python_live_fallback(python_root, &paths.root);
-    }
+    note_python_live_fallback(&paths);
     println!("profile: {profile}");
     println!("hermes_root: {}", paths.root.display());
     println!("profile_home: {}", paths.profile_home.display());
@@ -13344,9 +13548,7 @@ fn diverted_rust_home(profile: &str) -> Option<PathBuf> {
     let resolver = HomeResolver::<ProcessEnv>::process();
     match effective_profile_paths(&resolver, profile) {
         Ok(paths) if paths.python_root.is_some() => {
-            if let Some(python_root) = &paths.python_root {
-                note_python_live_fallback(python_root, &paths.root);
-            }
+            note_python_live_fallback(&paths);
             Some(paths.root)
         }
         Ok(_) => None,
@@ -13938,16 +14140,16 @@ fn legacy_run_registry(selected: &[String]) -> Result<HermesToolRegistry, String
 /// byte-identical to chat — a profile-`.env`-only key or endpoint
 /// reaches the wire here exactly as in chat, instead of reading
 /// process env directly and missing (or silently defaulting the
-/// endpoint to OpenAI). A real OpenAI-chat transport is used when
+/// endpoint to OpenAI). The resolved endpoint determines the wire when
 /// a key exists after overrides or a base URL was forced;
 /// otherwise the run fails loudly (no fake echo).
-fn legacy_transport(
+fn legacy_turn_config(
     opts: &LegacyRunOptions,
     providers: &hermes_providers::ProviderRegistry,
     fallback_model: &str,
     profile_home: &Path,
     secrets: &ProfileSecrets,
-) -> Result<Arc<dyn Transport>, String> {
+) -> Result<(OpenAiChatConfig, AgentConfig), String> {
     let env_key = resolve_judge_key(JudgeWire::OpenAi, "", profile_home, secrets);
     let env_base = resolve_judge_base(JudgeWire::OpenAi, "", profile_home, secrets);
     let env_model = secrets
@@ -13961,9 +14163,11 @@ fn legacy_transport(
         env_key.map(secrecy::SecretString::from),
         Some(env_model),
     );
-    opts.apply_to_transport_config(&mut cfg, providers);
+    let model_override = opts.apply_to_transport_config(&mut cfg, providers);
     if cfg.api_key.is_some() || opts.base_url.is_some() {
-        Ok(Arc::new(OpenAiChatTransport::new(cfg)))
+        let mut agent_cfg = AgentConfig::new(fallback_model.to_owned());
+        opts.apply_to_agent_config(&mut agent_cfg, model_override);
+        Ok((cfg, agent_cfg))
     } else {
         Err(format!(
             "no LLM API key configured: pass --api-key or set OPENAI_API_KEY \
@@ -14036,8 +14240,8 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     // `--provider` override refuses here instead of silently
     // routing the qualified model to the wrong endpoint.
     if let Some(provider) = &request.provider
-        && provider != "openai"
-        && provider != "auto"
+        && hermes_llm::native_provider_slug(provider) != Some("openai")
+        && !provider.trim().eq_ignore_ascii_case("auto")
     {
         eprintln!(
             "error: --provider '{provider}' is not available on the legacy single-query path in this build (supported: openai, auto; use `chat` for other providers). Nothing was changed."
@@ -14103,6 +14307,7 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     if request.yolo {
         ctx.approvals.set_yolo(true);
     }
+    ctx.workspace_selected = request.resume_in_dir.is_some();
     if let Some(session_id) = pre_resolved_session {
         ctx.session_id = session_id;
     }
@@ -14161,33 +14366,31 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let transport = match legacy_transport(
+    let (transport_config, mut agent_cfg) = match legacy_turn_config(
         &opts,
         &providers,
         &ctx.model,
         &ctx.profile_home,
         &ctx.secrets,
     ) {
-        Ok(t) => t,
+        Ok(configs) => configs,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let mut agent_cfg = AgentConfig::new(ctx.model.clone());
-    opts.apply_to_agent_config(&mut agent_cfg, &providers);
     if let Some(reasoning) = &request.reasoning {
         agent_cfg.reasoning_effort = Some(reasoning.clone());
     }
     let model_name = agent_cfg.model.clone();
 
     // Legacy runner: no prompt surface, so the gate wraps with a
-    // DenyPrompt (fail closed — see `run_one_turn`).
-    let outcome = run_turn_with(
+    // DenyPrompt (fail closed).
+    let outcome = run_turn_with_result(
         &ctx,
         &prompt,
         &[],
-        transport,
+        transport_config.into_transport(),
         gated_registry(
             &ctx,
             registry.clone(),
@@ -14199,14 +14402,12 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         None,
     )
     .await;
-    let (completed, exit) = match &outcome {
-        Ok(text) => {
-            println!("{text}");
-            (true, ExitCode::SUCCESS)
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            (false, ExitCode::FAILURE)
+    let completed = outcome.as_ref().is_ok_and(ChatTurnResult::completed);
+    let exit = match outcome.and_then(|result| result.write_text(std::io::stdout().lock())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
         }
     };
 
@@ -14241,7 +14442,7 @@ async fn save_legacy_trajectories(
     append: bool,
     sample: bool,
 ) {
-    let session_id = SessionId::new(DEMO_SESSION_ID);
+    let session_id = SessionId::new(ctx.session_id.clone());
     let records = match ctx.store.load_messages(&session_id).await {
         Ok(records) => records,
         Err(e) => {
@@ -15465,9 +15666,7 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
 fn cli_command_paths(profile: &str) -> Result<EffectivePaths, String> {
     let resolver = HomeResolver::<ProcessEnv>::process();
     let paths = effective_profile_paths(&resolver, profile)?;
-    if let Some(python_root) = &paths.python_root {
-        note_python_live_fallback(python_root, &paths.root);
-    }
+    note_python_live_fallback(&paths);
     Ok(paths)
 }
 
@@ -18735,6 +18934,33 @@ fn sessions_show_lines(db: &Path, needle: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Durable transcript for TUI gateway session resumption.
+fn tui_gateway_history(db: &Path, session_id: &str) -> Option<Vec<serde_json::Value>> {
+    let reader = hermes_store::ReadOnlyStore::open_read_only(db).ok()?;
+    let sid = SessionId::new(session_id.to_owned());
+    reader.load_session(&sid).ok()??;
+    let messages = reader.load_messages(&sid).ok()?;
+    Some(
+        messages
+            .into_iter()
+            .map(|record| {
+                let mut message =
+                    serde_json::json!({"role": record.role, "content": record.content});
+                if let Some(calls) = record.tool_calls {
+                    message["tool_calls"] = calls;
+                }
+                if let Some(id) = record.tool_call_id {
+                    message["tool_call_id"] = serde_json::Value::String(id);
+                }
+                if let Some(name) = record.tool_name {
+                    message["tool_name"] = serde_json::Value::String(name);
+                }
+                message
+            })
+            .collect(),
+    )
+}
+
 /// JSONL export lines: one JSON object per message of every
 /// exported session (`needle` selects one session by id or
 /// unique prefix; `None` exports all, in id order).
@@ -20744,37 +20970,14 @@ fn run_mcp_at_home(home: &Path, args: McpArgs) -> ExitCode {
 /// Shared TUI launch for the `tui` subcommand and `--tui` chat
 /// selection. Session flags the TUI turn path cannot honor here
 /// (`--toolsets`/`--skills`/`--query`) refuse by name; model,
-/// provider (folded), reasoning, max-turns, yolo, and resume
+/// provider, reasoning, max-turns, yolo, and resume
 /// apply through the context they already read.
 async fn run_tui_subcommand(
     profile: &str,
     raw: &RawChatFlags,
     resolved: &mut ResolvedChatFlags,
 ) -> ExitCode {
-    let refused: Option<&'static str> = if raw.toolsets.is_some() {
-        Some("--toolsets")
-    } else if raw.enabled_toolsets.is_some() {
-        Some("--enabled-toolsets")
-    } else if raw.disabled_toolsets.is_some() {
-        Some("--disabled-toolsets")
-    } else if !raw.skills.is_empty() {
-        Some("--skills")
-    } else if raw.query.is_some() {
-        Some("--query")
-    } else if raw.image.is_some() {
-        Some("--image")
-    } else if raw.source.is_some() {
-        Some("--source")
-    } else if raw.run_budget.is_some() {
-        Some("--run-budget")
-    } else if raw.verbose {
-        Some("--verbose")
-    } else if raw.quiet {
-        Some("--quiet")
-    } else {
-        None
-    };
-    if let Some(flag) = refused {
+    if let Some(flag) = raw.tui_refused_flag() {
         eprintln!(
             "error: {flag} is not wired for the tui surface in this build (use `chat` for {flag}). Nothing was changed."
         );
@@ -20819,14 +21022,7 @@ async fn run_tui_subcommand(
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    apply_chat_overrides(&mut ctx, raw, resolved);
-    if let Some(provider) = &resolved.provider
-        && provider != "auto"
-    {
-        eprintln!(
-            "note: --provider {provider} applies via the folded model name on the tui surface; a model.provider pin in config still selects the wire in tui turn submission."
-        );
-    }
+    apply_tui_chat_overrides(&mut ctx, raw, resolved);
     // Live-price warm-up: refresh the models.dev disk
     // cache in the background (TTL/backoff-gated inside);
     // the expensive-model guard reads the cache file
@@ -21013,15 +21209,9 @@ async fn main() -> ExitCode {
     let command_is_tui = matches!(cli.command, Some(Command::Tui));
     let command_is_chat = matches!(cli.command, Some(Command::Chat(_)));
     let no_command = cli.command.is_none();
-    // Frontend selection: `--tui` (either surface) launches the TUI
-    // in place of the classic REPL; `--cli` asserts the REPL. Both
-    // conflict honestly with the opposing explicit surface.
-    let raw_tui = cli.tui || chat_tui_flag;
     let raw_cli_flag = cli.cli_flag || chat_cli_flag;
-    if raw_tui && raw_cli_flag {
-        eprintln!("error: --tui and --cli cannot be combined. Nothing was changed.");
-        return ExitCode::from(2);
-    }
+    // On both chat surfaces, --cli takes precedence over --tui.
+    let raw_tui = (cli.tui || chat_tui_flag) && !raw_cli_flag;
     // TUI/prompt intent, resolved ONCE over the merged
     // global+chat scopes (the catch-all fold above already landed
     // bare prompt words in `cli.prompt`). A TUI launch discards
@@ -21123,6 +21313,7 @@ async fn main() -> ExitCode {
         if let Some(Command::Chat(chat)) = &cli.command {
             raw.merge_chat(chat);
         }
+        raw.tui = raw_tui;
         // `--query-file` content lands in `raw.query` before
         // validation (stream-json gate, prompt dispatch) — upstream
         // `_read_query_file` runs before agent init for the same
@@ -21190,7 +21381,32 @@ async fn main() -> ExitCode {
             || cli.save_trajectories
             || cli.save_sample
             || cli.verbose);
-    if legacy_requested {
+    let use_tui = if no_command || command_is_chat {
+        match select_chat_tui(
+            &raw_flags,
+            &prompt_intent,
+            legacy_requested,
+            std::env::var_os("HERMES_TUI").is_some_and(|value| value == "1"),
+            (
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+            ),
+            || {
+                let paths =
+                    effective_profile_paths(&HomeResolver::<ProcessEnv>::process(), &profile)?;
+                Ok(config_prefers_tui(&paths))
+            },
+        ) {
+            Ok(use_tui) => use_tui,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        false
+    };
+    if legacy_requested && !use_tui {
         let request = LegacyRequest {
             fields: LegacyClapFields {
                 prompt: cli.prompt.clone(),
@@ -21232,12 +21448,7 @@ async fn main() -> ExitCode {
     }));
     match command {
         Command::Chat(chat) => {
-            if raw_flags.tui {
-                // --tui starts the interactive frontend. Any
-                // --oneshot/--query/positional prompt on either
-                // surface was already refused once, pre-chdir, by
-                // the merged intent resolution in `main` — nothing
-                // prompt-shaped can reach this arm.
+            if use_tui {
                 run_tui_subcommand(&profile, &raw_flags, &mut resolved_flags).await
             } else {
                 // Mode resolution: an explicit --oneshot value wins;
@@ -21511,18 +21722,7 @@ async fn main() -> ExitCode {
                         token.cancel();
                     }
                 })
-                .with_history(move |session_id: &str| {
-                    let reader = hermes_store::ReadOnlyStore::open_read_only(&history_db).ok()?;
-                    let sid = SessionId::new(session_id.to_owned());
-                    reader.load_session(&sid).ok()??;
-                    let messages = reader.load_messages(&sid).ok()?;
-                    Some(
-                        messages
-                            .into_iter()
-                            .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
-                            .collect(),
-                    )
-                });
+                .with_history(move |session_id| tui_gateway_history(&history_db, session_id));
                 Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)))
             })();
             match startup {
@@ -22260,7 +22460,7 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
         );
         let transport = chat_transport_for(ctx, None)?;
         let tool_names: Vec<String> = gated.list().iter().map(|s| s.name.clone()).collect();
-        seed_system_once(ctx, &SessionId::new(session_id), &tool_names).await?;
+        seed_system_once(ctx, &SessionId::new(session_id), &tool_names, "acp", None).await?;
         let mut config = chat_agent_config(ctx);
         config.source = "acp".to_owned();
         Ok(Agent::new(transport, ctx.store.clone(), gated, config)
@@ -23415,6 +23615,96 @@ mod tests {
     }
 
     #[test]
+    fn chat_interface_precedence_and_plain_only_flags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = effective_profile_paths(
+            &HomeResolver::new(FakeEnv {
+                home: dir.path().to_owned(),
+                hermes_home: Some(dir.path().display().to_string()),
+            }),
+            "default",
+        )
+        .expect("paths");
+        let select = |args: &[&str], env, terminals, config_may_load: bool| {
+            let cli =
+                Cli::try_parse_from(std::iter::once("hermes-agent").chain(args.iter().copied()))
+                    .expect("parse args");
+            let chat = match &cli.command {
+                Some(Command::Chat(chat)) => Some(chat),
+                _ => None,
+            };
+            let mut raw = RawChatFlags::from_cli(&cli);
+            if let Some(chat) = chat {
+                raw.merge_chat(chat);
+            }
+            let legacy_requested = cli.list_tools;
+            select_chat_tui(
+                &raw,
+                &resolve_prompt_intent(&cli, chat),
+                legacy_requested,
+                env,
+                terminals,
+                || {
+                    assert!(
+                        config_may_load,
+                        "{args:?} must skip reading interface config"
+                    );
+                    Ok(config_prefers_tui(&paths))
+                },
+            )
+            .expect("select frontend")
+        };
+        let tty = (true, true);
+        let piped = (false, false);
+        assert!(
+            select(&[], false, tty, true),
+            "bare terminal defaults to TUI"
+        );
+        assert!(select(&["chat"], false, tty, true));
+        let config =
+            Cli::try_parse_from(["hermes-agent", "config", "set", "display.interface", "cli"])
+                .expect("parse config set");
+        let Some(Command::Config(config)) = config.command else {
+            panic!("expected config set");
+        };
+        assert_eq!(
+            run_config_at_home(&paths.profile_home, config),
+            ExitCode::SUCCESS
+        );
+        assert!(!select(&["chat"], false, tty, true));
+        assert!(select(&["chat", "--tui"], false, piped, false));
+        assert!(select(&[], true, tty, false));
+        assert!(!select(&["--tui", "chat", "--cli"], true, tty, false));
+        assert!(!select(&["--cli", "chat", "--tui"], true, tty, false));
+        std::fs::write(&paths.config, "display:\n  interface: ' TUI '\n").expect("config");
+        assert!(select(&[], false, tty, true));
+        for terminals in [piped, (true, false), (false, true)] {
+            assert!(!select(&["chat"], false, terminals, false));
+            assert!(!select(&["chat"], true, terminals, false));
+        }
+        for args in [
+            &["-q", "hello"][..],
+            &["--query-file", "prompt.txt"],
+            &["-z"],
+            &["chat", "hello"],
+            &["chat", "--format", "text"],
+            &["chat", "--quiet"],
+            &["chat", "--verbose"],
+            &["chat", "--toolsets", "terminal"],
+            &["--enabled-toolsets", "terminal"],
+            &["--disabled-toolsets", "terminal"],
+            &["chat", "--skills", "sample"],
+            &["chat", "--image", "image.png"],
+            &["chat", "--source", "example"],
+            &["chat", "--run-budget", "2"],
+            &["--list-tools"],
+        ] {
+            assert!(!select(args, false, tty, false), "{args:?}");
+            assert!(!select(args, true, tty, false), "{args:?}");
+        }
+    }
+
+    #[test]
     fn pid_list_parses_and_drops_junk() {
         assert_eq!(parse_pid_list("7, 8,9"), vec![7, 8, 9]);
         assert_eq!(parse_pid_list(""), Vec::<u32>::new());
@@ -23440,6 +23730,22 @@ mod tests {
         }
         fn home_dir(&self) -> Option<PathBuf> {
             Some(self.home.clone())
+        }
+    }
+
+    #[test]
+    fn python_fallback_notice_requires_data_and_terminal_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join(".hermes");
+        assert!(!should_note_python_live_fallback(&root, true));
+        std::fs::create_dir(&root).expect("empty Python home");
+        assert!(!should_note_python_live_fallback(&root, true));
+        for marker in ["config.yaml", "state.db", ".env", "auth.json"] {
+            let home = root.join(marker.replace('.', "-"));
+            std::fs::create_dir(&home).expect("create fixture directory");
+            std::fs::File::create(home.join(marker)).expect("create an empty marker");
+            assert!(should_note_python_live_fallback(&home, true), "{marker}");
+            assert!(!should_note_python_live_fallback(&home, false), "{marker}");
         }
     }
 
@@ -23799,7 +24105,7 @@ mod tests {
             "state.db must not be created on refusal"
         );
         // A flag-forced base URL satisfies the legacy rule
-        // (mirrors `legacy_transport` admission) and opens.
+        // (mirrors `legacy_turn_config` admission) and opens.
         let ctx = build_chat_context_preflight(
             &resolver,
             "default",
@@ -23901,6 +24207,82 @@ mod tests {
         let context = build_prepared_chat_context("default", prepared).expect("open writer");
         assert_eq!(context.model, "gpt-4o-mini");
         assert!(home.join("state.db").exists());
+    }
+
+    #[tokio::test]
+    async fn consecutive_chat_launches_persist_separate_sessions_on_first_message() {
+        use hermes_llm::{FakeTransport, NormalizedEvent};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = HomeResolver::new(FakeEnv {
+            home: dir.path().to_owned(),
+            hermes_home: Some(dir.path().display().to_string()),
+        });
+        let db = dir.path().join("state.db");
+        let mut session_ids = Vec::new();
+        for (prompt, preflight) in [
+            ("first launch", None),
+            (
+                "second launch",
+                Some(ChatTransportPreflight::LegacyOpenAi {
+                    flag_key: false,
+                    flag_base_url: true,
+                }),
+            ),
+        ] {
+            let ctx =
+                build_chat_context_preflight(&resolver, "default", preflight).expect("launch chat");
+            let reader = hermes_store::ReadOnlyStore::open_read_only(&db).expect("reader");
+            assert_eq!(
+                reader.list_sessions().expect("sessions").len(),
+                session_ids.len()
+            );
+            assert!(!session_ids.contains(&ctx.session_id));
+            assert!(
+                reader
+                    .load_session(&SessionId::new(ctx.session_id.clone()))
+                    .expect("look up new session")
+                    .is_none()
+            );
+            let turn = FakeTransport::from_event_batches(vec![vec![
+                NormalizedEvent::TextDelta("reply".to_owned()),
+                NormalizedEvent::Finish {
+                    reason: Some("stop".to_owned()),
+                },
+            ]]);
+            let registry = Arc::new(legacy_run_registry(&[]).expect("registry"));
+            assert_eq!(
+                run_turn_with_result(
+                    &ctx,
+                    prompt,
+                    &[],
+                    Arc::new(turn),
+                    registry,
+                    chat_agent_config(&ctx),
+                    None,
+                    None,
+                )
+                .await
+                .expect("send a turn")
+                .completed_reply()
+                .expect("completed reply"),
+                "reply"
+            );
+            let messages = reader
+                .load_messages(&SessionId::new(ctx.session_id.clone()))
+                .expect("read transcript");
+            let user_messages: Vec<_> = messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .filter_map(|message| message.content.as_deref())
+                .collect();
+            assert_eq!(user_messages, [prompt]);
+            session_ids.push(ctx.session_id.clone());
+            assert_eq!(
+                reader.list_sessions().expect("sessions").len(),
+                session_ids.len()
+            );
+        }
     }
 
     #[test]
@@ -24380,8 +24762,9 @@ mod tests {
             profile_name: "default".to_owned(),
             profile_home: profile_home.to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
+            provider_override: None,
             secrets: Arc::new(ProfileSecrets::load_from_process_env(profile_home, None)),
-            session_id: DEMO_SESSION_ID.to_owned(),
+            session_id: "test-session".to_owned(),
             store: Arc::new(store),
             context_length: None,
             skills_roots: Vec::new(),
@@ -24399,7 +24782,298 @@ mod tests {
             compression_threshold: None,
             gate_registry: None,
             gate_workspace: None,
+            workspace_selected: false,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_turn_records_workspace_for_scoped_latest() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+
+        let home = tempfile::tempdir().expect("profile");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut ctx = seed_test_context(home.path());
+        let cwd = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        ctx.gate_workspace = Some(cwd.clone());
+        let db = home.path().join("state.db");
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::from_responses(vec![
+                NormalizedResponse::text("reply"),
+            ])),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config,
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        assert!(result.completed());
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::Latest, Some(&cwd)).expect("scoped resume"),
+            ctx.session_id
+        );
+    }
+
+    #[test]
+    fn legacy_turn_config_sends_the_endpoint_model_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars([
+            ("HERMES_LLM_BASE_URL", "https://api.openai.com/v1"),
+            ("OPENAI_API_KEY", "test-key"),
+        ]);
+        let secrets = ProfileSecrets::load(&env, home.path(), None);
+        let providers = hermes_providers::ProviderRegistry::new();
+
+        for (selector, expected) in [
+            ("ollama/qwen3:8b", "qwen3:8b"),
+            ("unknown/model", "unknown/model"),
+        ] {
+            let opts = LegacyRunOptions {
+                model: Some(selector.to_owned()),
+                base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+                ..LegacyRunOptions::default()
+            };
+            let (transport, agent) =
+                legacy_turn_config(&opts, &providers, "fallback", home.path(), &secrets).unwrap();
+            let transport = hermes_llm::OpenAiChatTransport::new(transport);
+            let request = NormalizedRequest::new(agent.model, vec![]);
+            assert_eq!(
+                transport.build_body(&request, false).unwrap()["model"],
+                expected
+            );
+            let default_request = NormalizedRequest::new("", vec![]);
+            assert_eq!(
+                transport.build_body(&default_request, false).unwrap()["model"],
+                expected
+            );
+        }
+
+        for selector in [
+            "gpt-6-luna",
+            "OpenAI/gpt-6-luna",
+            "openai-api:gpt-6-luna-900k",
+        ] {
+            let opts = LegacyRunOptions {
+                model: Some(selector.to_owned()),
+                ..LegacyRunOptions::default()
+            };
+            let (transport, agent) =
+                legacy_turn_config(&opts, &providers, "fallback", home.path(), &secrets).unwrap();
+            let responses = hermes_llm::CodexTransport::new(hermes_llm::CodexConfig::new(
+                "https://api.openai.com/v1/responses",
+                transport.api_key,
+                transport.default_model,
+            ));
+            let (body, _) = responses
+                .build_wire(&NormalizedRequest::new(agent.model, vec![]), false)
+                .unwrap();
+            assert_eq!(body["model"], "gpt-6-luna", "{selector}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_turn_stores_and_replays_reasoning() {
+        use hermes_llm::{FakeTransport, NormalizedEvent};
+
+        let home = tempfile::tempdir().expect("profile");
+        let ctx = seed_test_context(home.path());
+        let turn = || {
+            vec![
+                NormalizedEvent::ReasoningDelta("weighing it up".to_owned()),
+                NormalizedEvent::TextDelta("reply".to_owned()),
+                NormalizedEvent::Finish {
+                    reason: Some("stop".to_owned()),
+                },
+            ]
+        };
+        let transport = Arc::new(FakeTransport::from_event_batches(vec![turn(), turn()]));
+        for prompt in ["first", "second"] {
+            run_turn_with_result(
+                &ctx,
+                prompt,
+                &[],
+                transport.clone(),
+                Arc::new(legacy_run_registry(&[]).expect("registry")),
+                chat_agent_config(&ctx),
+                None,
+                None,
+            )
+            .await
+            .expect("turn");
+        }
+        let replay = ctx
+            .store
+            .load_messages_with_reasoning(&SessionId::new(ctx.session_id.clone()))
+            .await
+            .expect("transcript");
+        let stored = replay
+            .iter()
+            .filter(|m| m.reasoning.reasoning.as_deref() == Some("weighing it up"))
+            .count();
+        assert_eq!(stored, 2, "both replies keep their reasoning");
+        let second = &transport.requests()[1];
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["reasoning"] == "weighing it up"),
+            "the second turn replays the stored reasoning"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_turn_shows_partial_but_cannot_be_delivered() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+
+        let home = tempfile::tempdir().expect("profile");
+        let ctx = seed_test_context(home.path());
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        config.max_length_continuations = 0;
+        let mut response = NormalizedResponse::text("the partial reply");
+        response.finish_reason = Some("length".to_owned());
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::from_responses(vec![response])),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config.clone(),
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        assert!(
+            !result.completed(),
+            "trajectory must be filed as incomplete"
+        );
+        assert!(
+            result
+                .completed_reply()
+                .expect_err("no delivery")
+                .contains("truncated")
+        );
+        let mut stdout = Vec::new();
+        assert!(
+            result
+                .write_text(&mut stdout)
+                .expect_err("nonzero text exit")
+                .contains("truncated")
+        );
+        assert_eq!(stdout, b"the partial reply\n");
+        let event = result.stream_result(&ctx.session_id, serde_json::json!({}), 0);
+        assert_eq!(event["exit_code"], 1);
+        assert_eq!(event["text"], "the partial reply");
+        assert_eq!(event["error"], "truncated");
+
+        config.max_iterations = 0;
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::new()),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config,
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        let mut stdout = Vec::new();
+        assert!(
+            result
+                .write_text(&mut stdout)
+                .expect_err("nonzero text exit")
+                .contains("budget_exhausted")
+        );
+        assert!(stdout.is_empty());
+        assert!(result.completed_reply().is_err());
+        let event = result.stream_result(&ctx.session_id, serde_json::json!({}), 0);
+        assert_eq!(event["exit_code"], 1);
+        assert_eq!(event["error"], "budget_exhausted");
+    }
+
+    #[tokio::test]
+    async fn unsaved_reply_is_stdout_and_the_store_error_is_stderr() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+
+        let home = tempfile::tempdir().expect("profile");
+        let ctx = seed_test_context(home.path());
+        ctx.store
+            .with_connection(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_assistant BEFORE INSERT ON messages
+                 WHEN NEW.role = 'assistant' BEGIN
+                    SELECT RAISE(ABORT, 'assistant write refused');
+                 END;",
+                )?;
+                Ok(())
+            })
+            .expect("install fixture trigger");
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::from_responses(vec![
+                NormalizedResponse::text("the assistant reply"),
+            ])),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config,
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        let mut stdout = Vec::new();
+        let diagnostic = result
+            .write_text(&mut stdout)
+            .expect_err("nonzero text exit");
+        assert_eq!(stdout, b"the assistant reply\n");
+        assert!(
+            diagnostic.contains("assistant write refused"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("the assistant reply"), "{diagnostic}");
+        assert!(result.completed_reply().is_err());
+        let event = result.stream_result(&ctx.session_id, serde_json::json!({}), 0);
+        assert_eq!(event["exit_code"], 1);
+        assert_eq!(event["text"], "the assistant reply");
+        assert_eq!(event["error"], "session_persistence_failed");
+    }
+
+    #[test]
+    fn interrupted_turn_keeps_display_and_exit_behavior() {
+        for reply in [None, Some("partial".to_owned())] {
+            let result = ChatTurnResult {
+                raw: hermes_agent::TurnResult::interrupted(reply.clone(), 1, 0),
+                persistence_error: None,
+            };
+            let mut stdout = Vec::new();
+            assert_eq!(result.write_text(&mut stdout).is_ok(), reply.is_some());
+            assert_eq!(
+                stdout,
+                if reply.is_some() {
+                    b"partial\n".as_slice()
+                } else {
+                    b""
+                }
+            );
+            let event = result.stream_result("session", serde_json::json!({}), 0);
+            assert_eq!(event["exit_code"], 0);
+            assert!(event.get("error").is_none());
+            assert_eq!(event["text"], reply.unwrap_or_default());
         }
     }
 
@@ -24414,6 +25088,117 @@ mod tests {
             .collect()
     }
 
+    fn tui_provider_fixture(home: &Path, base_url: &str) -> ChatContext {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .unwrap();
+        let mut ctx = seed_test_context(home);
+        let env = ProcessEnvSnapshot::from_vars([
+            ("OPENAI_API_KEY", "fixture-key"),
+            ("HERMES_LLM_BASE_URL", base_url),
+        ]);
+        ctx.secrets = Arc::new(ProfileSecrets::load(&env, home, None));
+        let resolved = ResolvedChatFlags {
+            provider: Some("openai".to_owned()),
+            model_override: Some(folded_model(
+                "claude-sonnet-4-6",
+                Some("gpt-4o-mini"),
+                Some("openai"),
+            )),
+            ..ResolvedChatFlags::default()
+        };
+        assert_eq!(resolved.model_override.as_deref(), Some("gpt-4o-mini"));
+        apply_tui_chat_overrides(&mut ctx, &RawChatFlags::default(), &resolved);
+        tui::clone_context(&ctx)
+    }
+
+    #[test]
+    fn tui_cloned_context_prefers_the_explicit_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = tui_provider_fixture(home.path(), "https://example.invalid/v1");
+        assert!(chat_transport_for(&ctx, None).is_ok());
+        ctx.provider_override = None;
+        let Err(error) = chat_transport_for(&ctx, None) else {
+            panic!("config pin should require Anthropic credentials");
+        };
+        assert!(error.contains("no Anthropic API key"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tui_full_turn_sends_openai_wire_with_anthropic_config_pin() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let home = tempfile::tempdir().unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let ctx = tui_provider_fixture(home.path(), &base_url);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.expect("request body length")];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], "gpt-4o-mini");
+            assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "user" && message["content"] == "Test provider routing"
+            }));
+            let body = concat!(
+                r#"data: {"choices":[{"delta":{"content":"OpenAI turn completed"},"finish_reason":"stop"}]}"#,
+                "\n\ndata: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_one_turn_with_usage_notice(
+                &ctx,
+                "Test provider routing",
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("turn timeout")
+        .expect("turn succeeds");
+        assert_eq!(
+            output.0.completed_reply().expect("completed reply"),
+            "OpenAI turn completed"
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn seed_row_contains_soul_and_memory_marker_facts_exactly_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -24426,11 +25211,11 @@ mod tests {
         std::fs::write(memories.join("USER.md"), "seed user marker fact").expect("write USER.md");
         let ctx = seed_test_context(home);
         let session_id = SessionId::new("seed-memory-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         // Second call is a no-op: the system row lands exactly once.
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed again");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24448,7 +25233,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = seed_test_context(dir.path());
         let session_id = SessionId::new("seed-absent-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24469,7 +25254,7 @@ mod tests {
         std::fs::write(memories.join("USER.md"), "seed user marker fact").expect("write USER.md");
         let ctx = seed_test_context(home);
         let session_id = SessionId::new("seed-corrupt-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24530,7 +25315,7 @@ mod tests {
         .expect("write config");
         let ctx = seed_test_context(home);
         let session_id = SessionId::new("seed-memory-disabled-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24648,7 +25433,7 @@ mod tests {
             let mut ctx = seed_test_context(home);
             ctx.context_length = Some(1000);
             ctx.session_id = session.to_owned();
-            seed_system_once(&ctx, &SessionId::new(session.to_owned()), &[])
+            seed_system_once(&ctx, &SessionId::new(session.to_owned()), &[], "cli", None)
                 .await
                 .expect("seed system");
             let big = "x".repeat(4000);
@@ -24783,6 +25568,39 @@ mod tests {
         ctx4.compression_enabled = false;
         maybe_proactive_compress(&ctx4, "hi", &idle, None).await;
         assert_eq!(idle.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn goal_judge_rejects_an_unfinished_verdict() {
+        use hermes_llm::{CodexConfig, CodexTransport, FakeTransport};
+        let model = "gpt-4o-mini";
+        let wire = CodexTransport::new(CodexConfig::new("https://api.openai.com/v1", None, None));
+        let decode =
+            |status| {
+                wire.parse_response(model, &serde_json::json!({
+            "status": status,
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]
+        }), &std::collections::HashMap::new(), None).unwrap()
+            };
+        let judge = GoalJudgeTransport {
+            transport: Arc::new(FakeTransport::from_responses(vec![
+                decode("incomplete"),
+                decode("completed"),
+            ])),
+            model: model.to_owned(),
+            timeout_secs: DEFAULT_GOAL_JUDGE_TIMEOUT_SECS,
+            reasoning_effort: None,
+            max_tokens: DEFAULT_GOAL_JUDGE_MAX_TOKENS,
+        };
+        assert!(
+            judge
+                .complete_text("sys", "usr")
+                .await
+                .unwrap_err()
+                .contains("unfinished")
+        );
+        assert_eq!(judge.complete_text("sys", "usr").await.unwrap(), "done");
     }
 
     #[tokio::test]
@@ -25701,7 +26519,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CronTurnRunner for FakeCronRunner {
-        async fn run_job_turn(&self, prompt: &str, _job_id: &str) -> Result<String, String> {
+        async fn run_job_turn(
+            &self,
+            prompt: &str,
+            _job: &hermes_cron::Job,
+        ) -> Result<String, String> {
             *self.seen_prompt.lock().expect("prompt lock") = Some(prompt.to_owned());
             match &self.reply {
                 Ok(text) => Ok(text.clone()),
@@ -29103,6 +29925,7 @@ mod tests {
     fn provider_canonicalization_folds_aliases_and_names_unknown() {
         assert_eq!(canonical_provider(" Claude ").unwrap(), "anthropic");
         assert_eq!(canonical_provider("codex").unwrap(), "openai-codex");
+        assert_eq!(canonical_provider(" OpenAI-API ").unwrap(), "openai");
         assert_eq!(canonical_provider("AUTO").unwrap(), "auto");
         let (code, line) = canonical_provider("bogus").expect_err("unknown provider");
         assert_eq!(code, 1);
@@ -29142,6 +29965,18 @@ mod tests {
         assert_eq!(
             folded_model("gpt-4o-mini", Some("openai/gpt-4o"), Some("openai")),
             "openai/gpt-4o"
+        );
+        assert_eq!(
+            folded_model("gpt-4o-mini", Some("openai-api:gpt-6-luna"), Some("openai")),
+            "openai-api:gpt-6-luna"
+        );
+        assert_eq!(
+            folded_model(
+                "gpt-4o-mini",
+                Some("openai-api:gpt-6-luna"),
+                Some("anthropic")
+            ),
+            "anthropic/gpt-6-luna"
         );
         assert_eq!(
             folded_model("gpt-4o-mini", Some("codex/gpt-x"), Some("anthropic")),
@@ -29406,20 +30241,70 @@ mod tests {
         std::fs::create_dir_all(&ws).expect("mkdir ws");
         {
             let holder = StoreHolder::open_own_db(&db).expect("open db");
-            for (id, title, started, cwd) in [
+            for (id, source, title, started, cwd) in [
                 (
-                    "s-old",
+                    "chat-demo",
+                    "tui",
                     "Alpha",
                     100.0f64,
                     ws.to_string_lossy().into_owned(),
                 ),
-                ("s-new", "Beta", 200.0f64, String::new()),
+                ("s-new", "oneshot", "Beta", 200.0f64, String::new()),
+                (
+                    "cronjob-old",
+                    "cli",
+                    "Old Cron",
+                    400.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "delegate-old",
+                    "cli",
+                    "Old Delegate",
+                    410.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "scheduled",
+                    "cron",
+                    "Scheduled",
+                    420.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "fork",
+                    "curator-fork",
+                    "Fork",
+                    430.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "child",
+                    "delegate",
+                    "Child",
+                    440.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "gateway-chat",
+                    "gateway",
+                    "Gateway",
+                    450.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "kanban-old",
+                    "cli",
+                    "Old Kanban",
+                    460.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
             ] {
                 SessionRepo::ensure_session(
                     &holder,
                     &EnsureSessionRequest {
                         session_id: SessionId::new(id),
-                        source: "test".to_owned(),
+                        source: source.to_owned(),
                         parent_session_id: None,
                         model: None,
                         user_id: None,
@@ -29451,17 +30336,54 @@ mod tests {
         let scoped_dir = std::fs::canonicalize(&ws).expect("canonical ws");
         assert_eq!(
             resolve_resume_session(&db, &latest, Some(&scoped_dir)).expect("scoped latest"),
-            "s-old"
+            "chat-demo"
         );
         assert_eq!(
-            resolve_resume_session(&db, &ResumeRequest::ByName("s-old".to_owned()), None)
+            resolve_resume_session(&db, &ResumeRequest::ByName("chat-demo".to_owned()), None)
                 .expect("by id"),
-            "s-old"
+            "chat-demo"
         );
         assert_eq!(
             resolve_resume_session(&db, &ResumeRequest::ByName("alpha".to_owned()), None)
                 .expect("by title"),
-            "s-old"
+            "chat-demo"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("scheduled".to_owned()), None)
+                .expect("automation session by ID"),
+            "scheduled"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("kanban-old".to_owned()), None)
+                .expect("kanban session by ID"),
+            "kanban-old"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("Gateway".to_owned()), None)
+                .expect("gateway session by title"),
+            "gateway-chat"
+        );
+        assert!(
+            sessions_list_lines(&db, None, 20)
+                .expect("list")
+                .iter()
+                .any(|line| line.starts_with("chat-demo "))
+        );
+        {
+            let holder = StoreHolder::open_own_db(&db).expect("open db");
+            holder
+                .with_connection(|conn| {
+                    conn.execute_batch(
+                        "INSERT INTO messages (session_id, role, content, timestamp) \
+                         VALUES ('chat-demo', 'user', 'continued', 300.0);",
+                    )?;
+                    Ok(())
+                })
+                .expect("continue old session");
+        }
+        assert_eq!(
+            resolve_resume_session(&db, &latest, None).expect("most recently used"),
+            "chat-demo"
         );
         let err = resolve_resume_session(&db, &ResumeRequest::ByName("ghost".to_owned()), None)
             .expect_err("unknown session");
@@ -29784,6 +30706,61 @@ mod tests {
         assert!(line.contains("Not a supported image file"), "{line}");
     }
 
+    #[tokio::test]
+    async fn stream_json_reports_tokens_from_each_provider_round() {
+        use hermes_llm::{CodexConfig, CodexTransport, FakeTransport};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seed_test_context(dir.path());
+        let wire = CodexTransport::new(CodexConfig::new("https://api.openai.com/v1", None, None));
+        let decode = |output, usage| {
+            wire.parse_response(
+                &ctx.model,
+                &serde_json::json!({
+                    "status":"completed","output":output,"usage":usage,
+                }),
+                &std::collections::HashMap::new(),
+                None,
+            )
+            .unwrap()
+        };
+        let transport = FakeTransport::from_responses(vec![
+            decode(
+                serde_json::json!([{"type":"function_call","call_id":"call_x","name":"test_tool",
+                "arguments":"{}"}]),
+                serde_json::json!({"input_tokens":12,"output_tokens":2,
+                    "input_tokens_details":{"cached_tokens":3}}),
+            ),
+            decode(
+                serde_json::json!([{"type":"message","content":[{"type":"output_text","text":"ok"}]}]),
+                serde_json::json!({"input_tokens":15,"output_tokens":4,
+                    "input_tokens_details":{"cached_tokens":5,"cache_write_tokens":1}}),
+            ),
+        ]);
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        let result = run_turn_with_result(
+            &ctx,
+            "Use the tool.",
+            &[],
+            Arc::new(transport),
+            Arc::new(legacy_run_registry(&[]).unwrap()),
+            config,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.completed());
+        let event = result.stream_result(&ctx.session_id, stream_json_usage(&result.raw.usage), 0);
+        assert_eq!(
+            event["tokens"],
+            serde_json::json!({
+                "input":18,"output":6,"total":33,"cache_read":8,"cache_write":1
+            })
+        );
+        assert_eq!(session_token_totals(&ctx), (18, 6, 8, 1));
+    }
+
     #[test]
     fn stream_json_observer_emits_parseable_jsonl() {
         let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -29947,11 +30924,21 @@ mod tests {
         {
             use hermes_store::SessionRepo as _;
             let row = store
-                .load_session(&SessionId::new(id))
+                .load_session(&SessionId::new(id.clone()))
                 .expect("load")
                 .expect("row");
             assert_eq!(row.source, "tool");
         }
+        let cwd: String = store
+            .with_connection(|conn| {
+                Ok(
+                    conn.query_row("SELECT cwd FROM sessions WHERE id = ?1", [&id], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .expect("titled session records cwd before a turn");
+        assert_eq!(Path::new(&cwd), std::env::current_dir().unwrap());
         // Bare `-c latest` with the flag warns but still refuses by name.
         let mut resolved = ResolvedChatFlags {
             resume_request: Some(ResumeRequest::Latest),
@@ -29969,26 +30956,24 @@ mod tests {
         assert!(err.contains("latest"), "{err}");
     }
 
-    #[test]
-    fn source_tag_stamps_created_session_row() {
+    #[tokio::test]
+    async fn source_tag_stamps_created_session_row() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = seed_test_context(dir.path());
-        ensure_chat_session_source(&ctx, "sess-source-test", Some("tool"));
+        let sid = SessionId::new("sess-source-test");
+        seed_system_once(&ctx, &sid, &[], "tool", Some(dir.path()))
+            .await
+            .expect("seed source");
+        seed_system_once(&ctx, &sid, &[], "cli", Some(dir.path()))
+            .await
+            .expect("reuse session");
         use hermes_store::SessionRepo as _;
         let row = ctx
             .store
-            .load_session(&SessionId::new("sess-source-test".to_owned()))
+            .load_session(&sid)
             .expect("load")
             .expect("row stamped");
         assert_eq!(row.source, "tool");
-        // No tag: no row created by the helper.
-        ensure_chat_session_source(&ctx, "sess-no-tag", None);
-        assert!(
-            ctx.store
-                .load_session(&SessionId::new("sess-no-tag".to_owned()))
-                .expect("load")
-                .is_none()
-        );
     }
 
     #[test]
@@ -30184,6 +31169,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_cron_sends_the_stored_model_to_the_pinned_provider_and_url() {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  provider: openai\n  base_url: https://profile.example.invalid/v1\n",
+        )
+        .unwrap();
+        let model = "claude-sonnet-4-5";
+        let mut request = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::Interval { minutes: 10 },
+            "Summarize the fixture.",
+        );
+        request.model = Some(model.to_owned());
+        request.provider = Some("anthropic".to_owned());
+        request.base_url = Some(base_url);
+        let job = hermes_cron::CronStore::open_interactive(&home.path().join("cron.db"))
+            .unwrap()
+            .create_job(&request, &jiff::ZonedDateTime::now())
+            .unwrap();
+        let mut ctx = seed_test_context(home.path());
+        ctx.secrets = Arc::new(ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([
+                ("ANTHROPIC_API_KEY", "fixture-anthropic"),
+                ("OPENAI_API_KEY", "fixture-openai"),
+            ]),
+            home.path(),
+            None,
+        ));
+        let runner = ContextCronTurnRunner {
+            ctx,
+            depth: 0,
+            overrides: ChatOverrides::default(),
+            unattended: true,
+        };
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/messages "), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], model);
+            let body = concat!(
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Cron completed."}}"#,
+                "\n\n",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                "\n\n",
+                r#"data: {"type":"message_stop"}"#,
+                "\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            runner.run_job_turn(&job.payload, &job),
+        )
+        .await
+        .expect("cron turn timeout")
+        .unwrap();
+        assert_eq!(reply, "Cron completed.");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn abandoned_manual_cron_claim_is_settled_without_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -30244,7 +31322,7 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl CronTurnRunner for FinishesUnderLock {
-            async fn run_job_turn(&self, _: &str, _: &str) -> Result<String, String> {
+            async fn run_job_turn(&self, _: &str, _: &hermes_cron::Job) -> Result<String, String> {
                 let writer = hermes_cron::try_acquire_writer_lock(&self.db).unwrap();
                 assert!(
                     self.done
@@ -31558,6 +32636,57 @@ mod tests {
             },
         )
         .expect("append seed messages");
+    }
+
+    #[test]
+    fn gateway_resume_and_session_export_retain_flat_calls_and_result_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let holder = StoreHolder::open_own_db(&db).unwrap();
+        let session_id = "alpha-session";
+        let calls = serde_json::json!([{"id": "c1", "name": "echo", "arguments": {"x": 1}}]);
+        hermes_store::MessageRepo::append_messages(
+            &holder,
+            &AppendMessagesRequest {
+                session_id: SessionId::new(session_id),
+                messages: vec![
+                    MessageRecord {
+                        role: "assistant".to_owned(),
+                        content: None,
+                        tool_name: None,
+                        tool_calls: Some(calls.clone()),
+                        tool_call_id: None,
+                        timestamp: 3.0,
+                        message_uid: None,
+                    },
+                    MessageRecord {
+                        role: "tool".to_owned(),
+                        content: Some("result".to_owned()),
+                        tool_name: Some("echo".to_owned()),
+                        tool_calls: None,
+                        tool_call_id: Some("c1".to_owned()),
+                        timestamp: 4.0,
+                        message_uid: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let history = tui_gateway_history(&db, session_id).unwrap();
+        assert_eq!(history[2]["tool_calls"], calls);
+        assert_eq!(
+            history[3],
+            serde_json::json!({
+                "role": "tool", "content": "result", "tool_name": "echo", "tool_call_id": "c1"
+            })
+        );
+        let export = sessions_export_jsonl_lines(&db, Some(session_id)).unwrap();
+        let call: serde_json::Value = serde_json::from_str(&export[2]).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&export[3]).unwrap();
+        assert_eq!(call["tool_calls"], calls);
+        assert_eq!(result["tool_call_id"], "c1");
     }
 
     #[test]

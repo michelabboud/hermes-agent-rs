@@ -18,10 +18,16 @@ setsid hermes-agent tui-gateway >> ~/.hermes-rs/logs/tui-gateway.out 2>&1 < /dev
 Check with `hermes-agent gateway status` and `hermes-agent doctor --live`. Stop with `hermes-agent gateway stop` and
 `pkill -f 'hermes-agent tui-gateway'`.
 
+## Chat
+`hermes-agent` opens the full-screen chat with a new session. `hermes-agent -c` continues the latest conversation. Set
+`display.interface: cli` in `config.yaml` for the line-based chat.
+
 ## After a reboot
 Nothing starts by itself. Run the start commands again.
 
 ## Known failures
+- A chat waits about 20 seconds and then reports that the session store is in use: another Hermes chat is open on the same
+  profile. Close it, or use another profile.
 - The dashboard is on an unexpected port: the variables are unset and the troll registry could not be read. Run
   `troll env hermes-agent-rs` to see why, or set the variables.
 - `gateway start` reports a failure but the process runs: the executable is not named `hermes-agent`.

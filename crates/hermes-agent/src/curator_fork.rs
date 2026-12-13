@@ -40,8 +40,8 @@ use hermes_llm::Transport;
 
 use crate::agent::{Agent, AgentConfig};
 use crate::turn_factory::{
-    ProfileSecrets, VALID_REASONING_EFFORTS, judge_wire_for, make_judge_transport,
-    resolve_judge_base, resolve_judge_key,
+    ProfileSecrets, VALID_REASONING_EFFORTS, judge_wire_for, make_aux_judge_transport,
+    resolve_judge_base,
 };
 
 /// Iteration cap for one consolidation-fork turn (staging a
@@ -307,25 +307,19 @@ pub fn make_curator_consolidator(
         );
         return None;
     };
-    let key = if cfg.api_key.trim().is_empty() {
-        resolve_judge_key(wire, "", profile_home, secrets)?
-    } else {
-        match expand_aux_api_key(&cfg.api_key, secrets) {
-            Ok(key) => key,
-            Err(var) => {
-                eprintln!(
-                    "warning: auxiliary.curator api_key references env:{var}, which is not set                      for this profile; curator consolidation is unavailable."
-                );
-                return None;
-            }
-        }
-    };
+    if let Err(var) = expand_aux_api_key(&cfg.api_key, secrets) {
+        eprintln!(
+            "warning: auxiliary.curator api_key references env:{var}, which is not set for this profile; curator consolidation is unavailable."
+        );
+        return None;
+    }
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
         .then(|| effort_word.clone());
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+    let transport =
+        make_aux_judge_transport(wire, base_url, &cfg.api_key, &model, profile_home, secrets)?;
     Some(Arc::new(CuratorTransport {
         transport,
         model,
@@ -1216,13 +1210,11 @@ pub async fn run_curator_fork_turn(
     let agent = Agent::new(judge.transport_arc(), session, registry, agent_cfg);
     let text = format!("{}\n\n{}", req.system, req.user);
     match agent.run_conversation(&session_id, &text).await {
-        Ok(result) => match result.final_response {
-            Some(_) => Ok(()),
-            None => Err(format!(
-                "curator fork turn failed ({})",
-                result.turn_exit_reason
-            )),
-        },
+        Ok(result) if result.completed && !result.failed => Ok(()),
+        Ok(result) => Err(format!(
+            "curator fork turn failed ({})",
+            result.turn_exit_reason
+        )),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1231,6 +1223,44 @@ pub async fn run_curator_fork_turn(
 mod tests {
     use super::*;
     use crate::turn_factory::{ProcessEnvSnapshot, ProfileSecrets};
+
+    #[tokio::test]
+    async fn curator_fork_rejects_provider_error_and_truncated_text() {
+        use hermes_llm::{FakeTransport, NormalizedResponse, TransportError};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = hermes_skills::ConsolidationForkRequest {
+            system: "Curate".to_owned(),
+            user: "Review skills".to_owned(),
+            staging_dir: dir.path().join("staging"),
+            skills_root: dir.path().join("skills"),
+        };
+        std::fs::create_dir(&req.staging_dir).expect("staging directory");
+        let wire = Arc::new(FakeTransport::new());
+        let judge = CuratorTransport::new(wire.clone(), "test-model".to_owned(), 1.0);
+        wire.push_error(TransportError::Provider(
+            "HTTP 400: invalid model".to_owned(),
+        ));
+        let error = run_curator_fork_turn(&judge, &req, &[], ephemeral_session_port(), dir.path())
+            .await
+            .expect_err("provider error must refuse the staged files");
+        assert!(error.contains(crate::REASON_NON_RETRYABLE), "{error}");
+
+        let mut partial = NormalizedResponse::text("partial");
+        partial.finish_reason = Some("length".to_owned());
+        for _ in 0..=AgentConfig::new("test-model").max_length_continuations {
+            wire.push_response(partial.clone());
+        }
+        let error = run_curator_fork_turn(&judge, &req, &[], ephemeral_session_port(), dir.path())
+            .await
+            .expect_err("truncated text must refuse the staged files");
+        assert!(error.contains(crate::REASON_TRUNCATED), "{error}");
+
+        wire.push_response(NormalizedResponse::text("done"));
+        run_curator_fork_turn(&judge, &req, &[], ephemeral_session_port(), dir.path())
+            .await
+            .expect("completed fork can proceed to manifest validation");
+    }
 
     fn no_secrets(home: &Path) -> ProfileSecrets {
         ProfileSecrets::load(

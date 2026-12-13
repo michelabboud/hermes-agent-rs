@@ -35,8 +35,10 @@ mod anthropic;
 mod client;
 mod codex;
 mod fake;
+mod model_route;
 pub mod models;
 mod sse;
+mod tool_history;
 mod types;
 
 pub use anthropic::{
@@ -45,8 +47,12 @@ pub use anthropic::{
 pub use client::{
     CodexRefreshTokens, OpenAiChatConfig, OpenAiChatTransport, post_codex_refresh_token,
 };
-pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport};
+pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport, is_official_codex_base_url};
 pub use fake::{FakeStep, FakeTransport};
+pub use model_route::{
+    is_native_model_endpoint, native_provider_slug, normalize_model_for_provider,
+    split_model_prefix, strip_context_variant,
+};
 pub use models::{
     ANTHROPIC_CURATED_MODELS, ANTHROPIC_MODELS_MAX_PAGES, CODEX_CURATED_MODELS, ListedModel,
     MODEL_LIST_FETCH_TIMEOUT_SECS, ModelListing, ModelSource, OPENAI_CURATED_MODELS,

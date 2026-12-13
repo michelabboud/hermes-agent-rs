@@ -617,6 +617,32 @@ fn legacy_query_uses_profile_dotenv_key_and_endpoint_only() {
 }
 
 #[test]
+fn legacy_query_uses_registry_model_id_for_local_endpoint() {
+    let home = tempfile::tempdir().unwrap();
+    // The legacy turn persists the request model before the invalid endpoint
+    // fails, so the real query path can be checked without a network listener.
+    let out = run(
+        home.path(),
+        &[
+            "-q",
+            "hello",
+            "--model",
+            "ollama/qwen3:8b",
+            "--base-url",
+            "http://[",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let store = hermes_store::ReadOnlyStore::open_read_only(&home.path().join("state.db")).unwrap();
+    let model: String = store
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT model FROM sessions", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(model, "qwen3:8b");
+}
+
+#[test]
 fn legacy_no_query_prints_help_and_exits_zero() {
     // A legacy flag without a query mirrors legacy_cli.py:72-75:
     // help plus the "No query given" line, exit 0, no home work.
@@ -628,39 +654,68 @@ fn legacy_no_query_prints_help_and_exits_zero() {
 }
 
 #[test]
-fn chat_falls_back_to_rust_home_when_default_home_is_python_live() {
-    // Bare `hermes` with no HERMES_HOME resolves its DB under
-    // ~/.hermes/state.db (the Python live path the store must refuse).
-    // The CLI should fall back to ~/.hermes-rs with a notice instead
-    // of failing, and must never create/open the Python-live DB.
+fn redirected_stderr_omits_fallback_notice_and_doctor_reports_rust_home() {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
-        .env("HOME", home.path())
-        .env_remove("HERMES_HOME")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("HERMES_LLM_API_KEY")
-        .args(["chat", "--oneshot", "hi"])
-        .output()
-        .unwrap();
-    // The turn fails for lack of a key, but only after the fallback
-    // diverted the store into the Rust home.
-    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    let python_home = home.path().join(".hermes");
+    let rust_home = home.path().join(".hermes-rs");
+    let run_default = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
+            .env("HOME", home.path())
+            .env_remove("HERMES_HOME")
+            .env_remove("HERMES_DATA_DIR_SUFFIX")
+            .env_remove("HERMES_TUI")
+            .args(args)
+            .output()
+            .expect("run with the default home")
+    };
+    let out = run_default(&[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(
-        stderr(&out).contains("no LLM API key configured"),
-        "got: {}",
+        !stderr(&out).contains("Python live home"),
+        "{}",
         stderr(&out)
     );
-    assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
+    assert!(rust_home.join("state.db").is_file());
+    assert!(!python_home.exists());
+
+    std::fs::create_dir(&python_home).expect("Python fixture home");
+    std::fs::write(python_home.join("config.yaml"), "display: {}\n").expect("Python data");
+    let out = run_default(&["doctor"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains(&format!("profile_home: {}", rust_home.display())));
     assert!(
-        stderr(&out).contains(".hermes-rs"),
-        "fallback notice expected, got: {}",
+        !stderr(&out).contains("Python live home"),
+        "{}",
         stderr(&out)
     );
-    // The credential preflight (R6) fires before the store opens,
-    // so neither home gains a DB for a run that cannot proceed;
-    // the fallback itself is proven by the notice above.
-    assert!(!home.path().join(".hermes-rs").join("state.db").exists());
-    assert!(!home.path().join(".hermes").join("state.db").exists());
+    assert!(!python_home.join("state.db").exists());
+}
+
+#[test]
+fn chat_frontend_overrides_and_one_shots_with_redirected_stdio() {
+    let home = tempfile::tempdir().unwrap();
+    let env = &[("HERMES_TUI", "1")];
+    for args in [&[][..], &["chat"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+    for args in [&["--tui"][..], &["chat", "--tui"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("requires a terminal on stdin and stdout"));
+    }
+    for args in [&["--cli", "--tui"][..], &["--tui", "chat", "--cli"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+    for args in [&["-q", "hello"][..], &["chat", "-z", "hello"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert!(
+            stderr(&out).contains("no LLM API key configured"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]
@@ -1090,6 +1145,109 @@ fn message_resume_preflight_precedes_resume_lookup() {
     );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("nope"), "got: {}", stderr(&out));
+}
+
+#[test]
+fn resumed_chat_records_unknown_cwd_only_after_explicit_workspace_selection() {
+    use hermes_contracts::{EnsureSessionRequest, SessionId};
+    use hermes_store::{ReadOnlyStore, SessionRepo, StoreHolder};
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().canonicalize().unwrap();
+    let db = home.path().join("state.db");
+    let session_id = "older-session";
+    let store = StoreHolder::open_own_db(&db).unwrap();
+    store
+        .ensure_session(&EnsureSessionRequest {
+            session_id: SessionId::new(session_id),
+            source: "cli".to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        })
+        .unwrap();
+    drop(store);
+
+    for (index, directory) in [None, Some(cwd.as_path()), Some(home.path())]
+        .into_iter()
+        .enumerate()
+    {
+        let mut args = vec!["chat", "--resume", session_id, "-q", "continue here"];
+        if let Some(directory) = directory {
+            args.extend(["--in", directory.to_str().unwrap()]);
+        }
+        // Fail after persisting the turn, without accessing a socket.
+        let out = run_with_env(
+            home.path(),
+            &args,
+            &[
+                ("OPENAI_API_KEY", "test-key"),
+                ("HERMES_LLM_BASE_URL", "http://["),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let store = ReadOnlyStore::open_read_only(&db).unwrap();
+        let (saved, user_turns): (Option<String>, i64) = store.with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT cwd, (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id AND role = 'user') \
+                 FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        }).unwrap();
+        assert_eq!(
+            user_turns,
+            i64::try_from(index + 1).unwrap(),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(
+            saved.as_deref().map(Path::new),
+            directory.map(|_| cwd.as_path())
+        );
+    }
+}
+
+#[test]
+fn oneshot_failed_turn_exits_nonzero_in_all_output_formats() {
+    for (prompt_flag, format) in [("-z", "text"), ("-q", "stream-json")] {
+        let home = tempfile::tempdir().unwrap();
+        // An invalid endpoint exercises a failed turn without opening a socket.
+        let out = run_with_env(
+            home.path(),
+            &[
+                prompt_flag,
+                "hello",
+                "--provider",
+                "openai",
+                "--format",
+                format,
+            ],
+            &[
+                ("OPENAI_API_KEY", "test-key"),
+                ("HERMES_LLM_MODEL", "gpt-4o-mini"),
+                ("HERMES_LLM_BASE_URL", "http://["),
+            ],
+        );
+        let diagnostic = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{format}: {diagnostic}");
+        assert!(
+            diagnostic.contains("provider error:") || diagnostic.contains("transport error:"),
+            "{format}: {diagnostic}"
+        );
+        let stdout = stdout(&out);
+        if format == "stream-json" {
+            let last = stdout.lines().last().expect("terminal result");
+            let result: serde_json::Value = serde_json::from_str(last).unwrap();
+            assert_eq!(result["type"], "result");
+            assert_eq!(result["exit_code"], 1);
+            assert!(result["error"].is_string());
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
 }
 
 #[test]

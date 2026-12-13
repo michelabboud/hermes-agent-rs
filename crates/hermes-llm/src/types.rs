@@ -9,16 +9,16 @@ use serde::{Deserialize, Serialize};
 /// One normalized chat request, provider-agnostic.
 ///
 /// `messages` and `tools` stay as [`serde_json::Value`] so the contract
-/// carries no provider wire decisions; the OpenAI-chat transport forwards
-/// them verbatim (Python `ChatCompletionsTransport.convert_*` are
-/// near-identity for the same reason).
+/// carries no provider wire decisions. Transports normalize tool-call
+/// history before encoding it for their provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedRequest {
     /// Model identifier. Empty means "use the transport's configured
     /// default model" (see `OpenAiChatTransport`); transports without a
     /// default reject an empty model.
     pub model: String,
-    /// Chat messages in transcript order (OpenAI-shaped objects).
+    /// Chat messages in transcript order. Assistant tool calls may
+    /// use the stored flat shape or the Chat Completions function shape.
     pub messages: Vec<serde_json::Value>,
     /// Tool definitions (OpenAI-shaped objects). Empty means no tools;
     /// the wire omits the key entirely, mirroring Python `_base_kwargs`
@@ -116,9 +116,8 @@ impl NormalizedRequest {
 /// `"{}" if arguments is None`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallReq {
-    /// Provider tool-call id (`tool_call_id`). Empty when the provider
-    /// omitted it in every delta; the agent fills ids before storing
-    /// history (Python `types.ToolCall` docstring).
+    /// Tool-call id. Streaming slots always provide a unique id. An id
+    /// omitted from a complete response is assigned when history is replayed.
     pub id: String,
     /// Tool name.
     pub name: String,
@@ -144,6 +143,12 @@ pub struct NormalizedResponse {
 }
 
 impl NormalizedResponse {
+    /// Whether a non-streaming call returned a finished text answer.
+    /// Some compatible endpoints omit the reason on complete bodies.
+    pub fn has_complete_text_finish(&self) -> bool {
+        matches!(self.finish_reason.as_deref(), None | Some("stop")) && self.tool_calls.is_empty()
+    }
+
     /// Text-only response with `finish_reason = "stop"` (test helper).
     pub fn text(text: impl Into<String>) -> Self {
         NormalizedResponse {
@@ -161,12 +166,11 @@ pub enum NormalizedEvent {
     /// A non-empty assistant text fragment.
     TextDelta(String),
     /// A non-empty provider reasoning/thinking fragment. Never part
-    /// of the assistant text (accumulation ignores it); UIs render
-    /// it as a separate, usually-collapsed row.
+    /// of the assistant text. The agent keeps it for replay and UIs
+    /// can render it as a separate, usually-collapsed row.
     ReasoningDelta(String),
-    /// A tool call's name became known for the first time. `id` is the
-    /// slot's id at that moment (providers normally send id+name
-    /// together in the first delta, so it is the call id).
+    /// A tool call's name became known for the first time. Its id is
+    /// nonblank, unique in the response, and stable across fragments.
     ToolCallStarted {
         /// Tool-call id as known when the name first appeared.
         id: String,
@@ -231,6 +235,16 @@ pub trait Transport: Send + Sync {
     async fn complete(&self, req: &NormalizedRequest)
     -> Result<NormalizedResponse, TransportError>;
 
+    /// Complete a request and report any response metadata to the caller.
+    /// The default delegates to the usual non-streaming path.
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        _observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.complete(req).await
+    }
+
     /// Run one streaming request and collect every normalized event in
     /// order, ending with exactly one [`NormalizedEvent::Finish`].
     async fn stream(&self, req: &NormalizedRequest)
@@ -262,6 +276,15 @@ pub trait Transport: Send + Sync {
 /// and non-blocking: they run inline on the streaming task.
 pub trait EventObserver: Send + Sync {
     fn on_event(&self, event: &NormalizedEvent);
+
+    /// Metadata from a successful request. Provider-tagged replay items
+    /// stay separate from assistant text and are checked at the wire boundary.
+    fn on_response_metadata(
+        &self,
+        _usage: Option<&serde_json::Value>,
+        _reasoning_items: &[serde_json::Value],
+    ) {
+    }
 }
 
 #[cfg(test)]
