@@ -79,7 +79,7 @@ pub(crate) use hermes_agent::turn_factory::{
 pub(crate) use hermes_agent::turn_factory::{
     JudgeWire, MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
     config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
-    config_service_tier_at, config_terminal_backend_at, judge_wire_for, make_judge_transport,
+    config_service_tier_at, config_terminal_backend_at, judge_wire_for,
     make_transport_with_provider, resolve_chat_model, resolve_judge_base, resolve_judge_key,
     terminal_disabled, terminal_tool_allowed,
 };
@@ -6476,10 +6476,17 @@ fn make_smart_judge(
         );
         return (None, None);
     };
-    let Some(key) = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets) else {
+    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
+    let Some(transport) = hermes_agent::turn_factory::make_aux_judge_transport(
+        wire,
+        base_url,
+        &cfg.api_key,
+        &model,
+        profile_home,
+        secrets,
+    ) else {
         return (None, None);
     };
-    let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     // Reasoning off for the one-word verdict unless the operator
     // configured an effort (mirrors upstream `_verdict_reasoning`).
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
@@ -6488,7 +6495,6 @@ fn make_smart_judge(
     } else {
         Some("none".to_owned())
     };
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
     let label = format!("{model} via {}", wire.label());
     (
         Some(Arc::new(approval::TransportJudge::new(
@@ -6584,7 +6590,8 @@ impl GoalJudgeTransport {
         request.max_tokens = Some(self.max_tokens);
         let timeout = Duration::from_secs_f64(self.timeout_secs.max(0.0));
         match tokio::time::timeout(timeout, self.transport.complete(&request)).await {
-            Ok(Ok(response)) => Ok(response.text),
+            Ok(Ok(response)) if response.has_complete_text_finish() => Ok(response.text),
+            Ok(Ok(_)) => Err("goal judge returned an unfinished answer".to_owned()),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err(format!(
                 "goal judge timed out after {:.1}s",
@@ -6620,13 +6627,19 @@ fn make_goal_judge(
         );
         return None;
     };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
         .then(|| effort_word.clone());
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+    let transport = hermes_agent::turn_factory::make_aux_judge_transport(
+        wire,
+        base_url,
+        &cfg.api_key,
+        &model,
+        profile_home,
+        secrets,
+    )?;
     Some(Arc::new(GoalJudgeTransport {
         transport,
         model,
@@ -7839,7 +7852,7 @@ const MAX_CRON_RUN_DEPTH: u8 = 3;
 /// synchronously and return the reply text.
 #[async_trait::async_trait]
 trait CronTurnRunner: Send + Sync {
-    async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String>;
+    async fn run_job_turn(&self, prompt: &str, job: &hermes_cron::Job) -> Result<String, String>;
 }
 
 /// Production runner: a real turn over a cloned chat context in a
@@ -7859,14 +7872,26 @@ struct ContextCronTurnRunner {
 
 #[async_trait::async_trait]
 impl CronTurnRunner for ContextCronTurnRunner {
-    async fn run_job_turn(&self, prompt: &str, job_id: &str) -> Result<String, String> {
+    async fn run_job_turn(&self, prompt: &str, job: &hermes_cron::Job) -> Result<String, String> {
         let mut ctx = tui::clone_context(&self.ctx);
-        ctx.session_id = format!("cronjob-{job_id}");
+        ctx.session_id = format!("cronjob-{}", job.id);
+        let mut overrides = self.overrides.clone();
+        if let Some(model) = &job.model {
+            ctx.model.clone_from(model);
+        }
+        // A name this build cannot route is left to the configured endpoint.
+        if let Some(provider) = job
+            .provider
+            .as_deref()
+            .filter(|provider| hermes_llm::native_provider_slug(provider).is_some())
+        {
+            overrides.provider = Some(provider.to_owned());
+        }
         run_one_turn_inner_ex(
             &ctx,
             prompt,
             self.depth + 1,
-            &self.overrides,
+            &overrides,
             &[],
             self.unattended,
         )
@@ -11002,7 +11027,7 @@ async fn execute_manual_cron_run(
             Ok(())
         };
         match detected {
-            Ok(()) => runner.run_job_turn(&prompt, &job.id).await.map(Some),
+            Ok(()) => runner.run_job_turn(&prompt, &claim.job).await.map(Some),
             Err(error) => Err(error),
         }
     };
@@ -11688,6 +11713,16 @@ async fn run_one_turn_budgeted(
     with_run_budget(overrides.run_budget_secs, turn).await?
 }
 
+fn stream_json_usage(usage: &hermes_providers::CanonicalUsage) -> serde_json::Value {
+    serde_json::json!({
+        "input": usage.input_tokens,
+        "output": usage.output_tokens,
+        "total": usage.total_tokens(),
+        "cache_read": usage.cache_read_tokens,
+        "cache_write": usage.cache_write_tokens,
+    })
+}
+
 /// Execute one prompt to completion for the chat single-turn
 /// surfaces (`--oneshot`, `-q/--query`, positional words) honoring
 /// `--format`, `--run-budget`, and the observer wired into
@@ -11695,8 +11730,8 @@ async fn run_one_turn_budgeted(
 ///
 /// - stream-json: `system/init` first (before the turn, so a failed
 ///   start still yields init + result), text/tool events via the
-///   observer, one terminal `result` envelope whose token counts
-///   are the session-row deltas across the turn, and the
+///   observer, one terminal `result` envelope with the accumulated
+///   turn usage (durable session deltas on an early error), and the
 ///   stderr `session_id:` line (upstream `-Q` contract). Nothing
 ///   else reaches stdout.
 /// - text: the final reply printed exactly as before.
@@ -11718,25 +11753,26 @@ async fn run_single_turn_output(
         );
         let before = session_token_totals(ctx);
         let outcome = run_one_turn_budgeted(ctx, prompt, overrides).await;
-        let after = session_token_totals(ctx);
-        let delta = |b: i64, a: i64| (a - b).max(0);
-        let tokens = serde_json::json!({
-            "input": delta(before.0, after.0),
-            "output": delta(before.1, after.1),
-            "total": delta(before.0, after.0) + delta(before.1, after.1),
-            "cache_read": delta(before.2, after.2),
-            "cache_write": delta(before.3, after.3),
-        });
         let duration_ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(result) => {
                 let failure = result.failure_detail();
+                let tokens = stream_json_usage(&result.raw.usage);
                 let event = result.stream_result(&ctx.session_id, tokens, duration_ms);
                 println!("{}", stream_json_line(event));
                 eprintln!("\nsession_id: {}", ctx.session_id);
                 failure.map_or(Ok(()), Err)
             }
             Err(error) => {
+                let after = session_token_totals(ctx);
+                let delta = |before: i64, after: i64| after.saturating_sub(before).max(0) as u64;
+                let tokens = stream_json_usage(&hermes_providers::CanonicalUsage {
+                    input_tokens: delta(before.0, after.0),
+                    output_tokens: delta(before.1, after.1),
+                    cache_read_tokens: delta(before.2, after.2),
+                    cache_write_tokens: delta(before.3, after.3),
+                    ..Default::default()
+                });
                 let event = serde_json::json!({
                     "type": "result",
                     "session_id": ctx.session_id,
@@ -12532,7 +12568,8 @@ async fn run_turn_with_result_steer(
         store: ctx.store.clone(),
         append_error: std::sync::Mutex::new(None),
     });
-    let mut agent = Agent::new(transport, session.clone(), registry, agent_cfg);
+    let mut agent = Agent::new(transport, session.clone(), registry, agent_cfg)
+        .with_usage_store(ctx.store.clone());
     if let Some(inbox) = steer_inbox {
         agent = agent.with_steer_inbox(inbox);
     }
@@ -25530,6 +25567,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_judge_rejects_an_unfinished_verdict() {
+        use hermes_llm::{CodexConfig, CodexTransport, FakeTransport};
+        let model = "gpt-4o-mini";
+        let wire = CodexTransport::new(CodexConfig::new("https://api.openai.com/v1", None, None));
+        let decode =
+            |status| {
+                wire.parse_response(model, &serde_json::json!({
+            "status": status,
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]
+        }), &std::collections::HashMap::new(), None).unwrap()
+            };
+        let judge = GoalJudgeTransport {
+            transport: Arc::new(FakeTransport::from_responses(vec![
+                decode("incomplete"),
+                decode("completed"),
+            ])),
+            model: model.to_owned(),
+            timeout_secs: DEFAULT_GOAL_JUDGE_TIMEOUT_SECS,
+            reasoning_effort: None,
+            max_tokens: DEFAULT_GOAL_JUDGE_MAX_TOKENS,
+        };
+        assert!(
+            judge
+                .complete_text("sys", "usr")
+                .await
+                .unwrap_err()
+                .contains("unfinished")
+        );
+        assert_eq!(judge.complete_text("sys", "usr").await.unwrap(), "done");
+    }
+
+    #[tokio::test]
     async fn goal_judge_transport_times_out_and_config_readers_parse() {
         use hermes_llm::{NormalizedEvent, NormalizedRequest, NormalizedResponse, Transport};
         struct SleepyTransport;
@@ -26445,7 +26515,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CronTurnRunner for FakeCronRunner {
-        async fn run_job_turn(&self, prompt: &str, _job_id: &str) -> Result<String, String> {
+        async fn run_job_turn(
+            &self,
+            prompt: &str,
+            _job: &hermes_cron::Job,
+        ) -> Result<String, String> {
             *self.seen_prompt.lock().expect("prompt lock") = Some(prompt.to_owned());
             match &self.reply {
                 Ok(text) => Ok(text.clone()),
@@ -30628,6 +30702,61 @@ mod tests {
         assert!(line.contains("Not a supported image file"), "{line}");
     }
 
+    #[tokio::test]
+    async fn stream_json_reports_tokens_from_each_provider_round() {
+        use hermes_llm::{CodexConfig, CodexTransport, FakeTransport};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = seed_test_context(dir.path());
+        let wire = CodexTransport::new(CodexConfig::new("https://api.openai.com/v1", None, None));
+        let decode = |output, usage| {
+            wire.parse_response(
+                &ctx.model,
+                &serde_json::json!({
+                    "status":"completed","output":output,"usage":usage,
+                }),
+                &std::collections::HashMap::new(),
+                None,
+            )
+            .unwrap()
+        };
+        let transport = FakeTransport::from_responses(vec![
+            decode(
+                serde_json::json!([{"type":"function_call","call_id":"call_x","name":"test_tool",
+                "arguments":"{}"}]),
+                serde_json::json!({"input_tokens":12,"output_tokens":2,
+                    "input_tokens_details":{"cached_tokens":3}}),
+            ),
+            decode(
+                serde_json::json!([{"type":"message","content":[{"type":"output_text","text":"ok"}]}]),
+                serde_json::json!({"input_tokens":15,"output_tokens":4,
+                    "input_tokens_details":{"cached_tokens":5,"cache_write_tokens":1}}),
+            ),
+        ]);
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        let result = run_turn_with_result(
+            &ctx,
+            "Use the tool.",
+            &[],
+            Arc::new(transport),
+            Arc::new(legacy_run_registry(&[]).unwrap()),
+            config,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.completed());
+        let event = result.stream_result(&ctx.session_id, stream_json_usage(&result.raw.usage), 0);
+        assert_eq!(
+            event["tokens"],
+            serde_json::json!({
+                "input":18,"output":6,"total":33,"cache_read":8,"cache_write":1
+            })
+        );
+        assert_eq!(session_token_totals(&ctx), (18, 6, 8, 1));
+    }
+
     #[test]
     fn stream_json_observer_emits_parseable_jsonl() {
         let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -31036,6 +31165,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_cron_sends_the_stored_model_to_the_pinned_messages_provider() {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.yaml"),
+            format!("model:\n  provider: openai\n  base_url: {base_url}\n"),
+        )
+        .unwrap();
+        let model = "claude-sonnet-4-5";
+        let mut request = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::Interval { minutes: 10 },
+            "Summarize the fixture.",
+        );
+        request.model = Some(model.to_owned());
+        request.provider = Some("anthropic".to_owned());
+        let job = hermes_cron::CronStore::open_interactive(&home.path().join("cron.db"))
+            .unwrap()
+            .create_job(&request, &jiff::ZonedDateTime::now())
+            .unwrap();
+        let mut ctx = seed_test_context(home.path());
+        ctx.secrets = Arc::new(ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([
+                ("ANTHROPIC_API_KEY", "fixture-anthropic"),
+                ("OPENAI_API_KEY", "fixture-openai"),
+            ]),
+            home.path(),
+            None,
+        ));
+        let runner = ContextCronTurnRunner {
+            ctx,
+            depth: 0,
+            overrides: ChatOverrides::default(),
+            unattended: true,
+        };
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/messages "), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], model);
+            let body = concat!(
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Cron completed."}}"#,
+                "\n\n",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                "\n\n",
+                r#"data: {"type":"message_stop"}"#,
+                "\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            runner.run_job_turn(&job.payload, &job),
+        )
+        .await
+        .expect("cron turn timeout")
+        .unwrap();
+        assert_eq!(reply, "Cron completed.");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn abandoned_manual_cron_claim_is_settled_without_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -31096,7 +31317,7 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl CronTurnRunner for FinishesUnderLock {
-            async fn run_job_turn(&self, _: &str, _: &str) -> Result<String, String> {
+            async fn run_job_turn(&self, _: &str, _: &hermes_cron::Job) -> Result<String, String> {
                 let writer = hermes_cron::try_acquire_writer_lock(&self.db).unwrap();
                 assert!(
                     self.done

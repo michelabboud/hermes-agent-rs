@@ -40,8 +40,8 @@ use hermes_llm::Transport;
 
 use crate::agent::{Agent, AgentConfig};
 use crate::turn_factory::{
-    ProfileSecrets, VALID_REASONING_EFFORTS, judge_wire_for, make_judge_transport,
-    resolve_judge_base, resolve_judge_key,
+    ProfileSecrets, VALID_REASONING_EFFORTS, judge_wire_for, make_aux_judge_transport,
+    resolve_judge_base,
 };
 
 /// Iteration cap for one consolidation-fork turn (staging a
@@ -307,25 +307,19 @@ pub fn make_curator_consolidator(
         );
         return None;
     };
-    let key = if cfg.api_key.trim().is_empty() {
-        resolve_judge_key(wire, "", profile_home, secrets)?
-    } else {
-        match expand_aux_api_key(&cfg.api_key, secrets) {
-            Ok(key) => key,
-            Err(var) => {
-                eprintln!(
-                    "warning: auxiliary.curator api_key references env:{var}, which is not set                      for this profile; curator consolidation is unavailable."
-                );
-                return None;
-            }
-        }
-    };
+    if let Err(var) = expand_aux_api_key(&cfg.api_key, secrets) {
+        eprintln!(
+            "warning: auxiliary.curator api_key references env:{var}, which is not set for this profile; curator consolidation is unavailable."
+        );
+        return None;
+    }
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
         .then(|| effort_word.clone());
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+    let transport =
+        make_aux_judge_transport(wire, base_url, &cfg.api_key, &model, profile_home, secrets)?;
     Some(Arc::new(CuratorTransport {
         transport,
         model,

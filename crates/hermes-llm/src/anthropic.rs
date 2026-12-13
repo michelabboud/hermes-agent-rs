@@ -1471,7 +1471,7 @@ fn convert_messages(messages: &[Value], no_tools: bool) -> (Option<Value>, Vec<V
     (system, result)
 }
 
-/// Python `AnthropicTransport._STOP_REASON_MAP` (unknown -> `stop`).
+/// Normalize Anthropic's terminal stop reasons.
 fn map_stop_reason(raw: &str) -> String {
     match raw {
         "end_turn" => "stop".to_string(),
@@ -1480,7 +1480,8 @@ fn map_stop_reason(raw: &str) -> String {
         "stop_sequence" => "stop".to_string(),
         "refusal" => "content_filter".to_string(),
         "model_context_window_exceeded" => "length".to_string(),
-        _ => "stop".to_string(),
+        "pause_turn" => "incomplete".to_string(),
+        _ => raw.to_string(),
     }
 }
 
@@ -1517,6 +1518,7 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
     }
     let mut text_parts: Vec<String> = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut incomplete_tool = false;
     for block in content {
         match block_type(block) {
             Some("text") => {
@@ -1526,9 +1528,11 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
             }
             Some("tool_use") => {
                 let Some(name) = block.get("name").and_then(Value::as_str) else {
+                    incomplete_tool = true;
                     continue;
                 };
                 if name.is_empty() {
+                    incomplete_tool = true;
                     continue;
                 }
                 let id = match block.get("id") {
@@ -1541,6 +1545,7 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
                     .filter(|v| !v.is_null())
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                incomplete_tool |= !arguments.is_object();
                 tool_calls.push(ToolCallReq {
                     id,
                     name: name.to_string(),
@@ -1552,14 +1557,16 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
             _ => {}
         }
     }
-    Ok(NormalizedResponse {
-        text: if text_parts.is_empty() {
-            String::new()
+    let finish_reason =
+        if stop_reason == Some("tool_use") && (incomplete_tool || tool_calls.is_empty()) {
+            Some("incomplete".to_owned())
         } else {
-            text_parts.join("\n")
-        },
+            stop_reason.map(map_stop_reason)
+        };
+    Ok(NormalizedResponse {
+        text: text_parts.join("\n"),
         tool_calls,
-        finish_reason: stop_reason.map(map_stop_reason),
+        finish_reason,
         usage: body.get("usage").filter(|v| !v.is_null()).cloned(),
     })
 }
@@ -1628,16 +1635,31 @@ impl Transport for AnthropicTransport {
         let mut byte_stream = resp.bytes_stream();
         while let Some(chunk) = byte_stream.next().await {
             let chunk = chunk.map_err(|e| TransportError::Transport(e.to_string()))?;
-            events.extend(acc.push_bytes(&chunk));
+            for event in acc.push_bytes(&chunk) {
+                if let Some(observer) = observer
+                    && (!matches!(event, NormalizedEvent::Finish { .. })
+                        || acc.stream_error().is_none())
+                {
+                    observer.on_event(&event);
+                }
+                events.push(event);
+            }
+            if acc.finish_emitted || acc.stream_error().is_some() {
+                break;
+            }
         }
-        events.extend(acc.finish());
+        for event in acc.finish() {
+            if let Some(observer) = observer
+                && acc.stream_error().is_none()
+            {
+                observer.on_event(&event);
+            }
+            events.push(event);
+        }
         if let Some(err) = acc.stream_error() {
             return Err(TransportError::Provider(err.to_string()));
         }
         if let Some(observer) = observer {
-            for event in &events {
-                observer.on_event(event);
-            }
             let blocks = acc.replay_blocks();
             self.publish_metadata(observer, &model, acc.usage(), blocks.iter());
         }
@@ -1653,6 +1675,7 @@ struct AnthropicBlockSlot {
     name: String,
     arg_parts: Vec<String>,
     notified: bool,
+    stopped: bool,
 }
 
 /// Incremental Anthropic SSE parser + accumulator.
@@ -1677,6 +1700,7 @@ pub struct AnthropicStreamAccumulator {
     stream_error: Option<String>,
     skipped_lines: usize,
     finish_emitted: bool,
+    message_stopped: bool,
 }
 
 impl Default for AnthropicStreamAccumulator {
@@ -1701,6 +1725,7 @@ impl AnthropicStreamAccumulator {
             stream_error: None,
             skipped_lines: 0,
             finish_emitted: false,
+            message_stopped: false,
         }
     }
 
@@ -1748,12 +1773,28 @@ impl AnthropicStreamAccumulator {
         }
         self.finish_emitted = true;
         vec![NormalizedEvent::Finish {
-            reason: self.stop_reason.clone().map(|r| map_stop_reason(&r)),
+            reason: self.finish_reason(),
         }]
     }
 
     /// Normalized finish reason from the events seen so far.
     pub fn finish_reason(&self) -> Option<String> {
+        if self.stream_error.is_some() {
+            return Some("failed".to_owned());
+        }
+        if self.stop_reason.as_deref() == Some("tool_use") {
+            let mut tools = self.blocks.values().filter(|slot| {
+                block_type(&slot.block) == Some("tool_use") || !slot.arg_parts.is_empty()
+            });
+            let valid = |slot: &AnthropicBlockSlot| {
+                slot.notified
+                    && slot.stopped
+                    && crate::sse::arguments_complete(&slot.arg_parts.concat())
+            };
+            if !self.message_stopped || !tools.next().is_some_and(valid) || !tools.all(valid) {
+                return Some("incomplete".to_owned());
+            }
+        }
         self.stop_reason.as_ref().map(|r| map_stop_reason(r))
     }
 
@@ -1950,7 +1991,9 @@ impl AnthropicStreamAccumulator {
                     }
                     _ => {}
                 }
-                self.slot(index).block = block;
+                let slot = self.slot(index);
+                slot.block = block;
+                slot.stopped = false;
             }
             "content_block_delta" => {
                 let index = payload.get("index").and_then(Value::as_i64).unwrap_or(0);
@@ -1981,6 +2024,7 @@ impl AnthropicStreamAccumulator {
                                 self.slot(index).id = id;
                             }
                             let slot = self.slot(index);
+                            slot.stopped = false;
                             slot.arg_parts.push(fragment.clone());
                             events.push(NormalizedEvent::ToolCallArgsDelta {
                                 id: slot.id.clone(),
@@ -2006,19 +2050,19 @@ impl AnthropicStreamAccumulator {
             }
             "content_block_stop" => {
                 let index = payload["index"].as_i64().unwrap_or(0);
-                if let Some(slot) = self.blocks.get_mut(&index)
-                    && slot.notified
-                    && slot.arg_parts.is_empty()
-                    && let Some(input) = slot.block["input"]
-                        .as_object()
-                        .filter(|input| !input.is_empty())
-                {
-                    let fragment = json!(input).to_string();
-                    slot.arg_parts.push(fragment.clone());
-                    events.push(NormalizedEvent::ToolCallArgsDelta {
-                        id: slot.id.clone(),
-                        fragment,
-                    });
+                if let Some(slot) = self.blocks.get_mut(&index) {
+                    slot.stopped = true;
+                    if slot.notified
+                        && slot.arg_parts.is_empty()
+                        && let Some(input) = slot.block["input"].as_object()
+                    {
+                        let fragment = json!(input).to_string();
+                        slot.arg_parts.push(fragment.clone());
+                        events.push(NormalizedEvent::ToolCallArgsDelta {
+                            id: slot.id.clone(),
+                            fragment,
+                        });
+                    }
                 }
             }
             "message_delta" => {
@@ -2042,6 +2086,7 @@ impl AnthropicStreamAccumulator {
                 }
             }
             "message_stop" => {
+                self.message_stopped = true;
                 events.extend(self.emit_finish());
             }
             // Ping and unknown frames carry no transcript data.
@@ -2253,6 +2298,22 @@ mod tests {
     }
 
     #[test]
+    fn messages_relay_keeps_vendor_ids_and_hyphenates_bare_claude_versions() {
+        let relay = AnthropicTransport::new(AnthropicConfig::new(
+            "https://relay.example.invalid/v1",
+            None,
+            None,
+        ));
+        for (configured, sent) in [
+            ("claude-sonnet-4.5", "claude-sonnet-4-5"),
+            ("anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet-4.5"),
+        ] {
+            let request = NormalizedRequest::new(configured, sample_messages());
+            assert_eq!(relay.build_body(&request, false).unwrap()["model"], sent);
+        }
+    }
+
+    #[test]
     fn build_body_extracts_system_and_tool_blocks() {
         let req = NormalizedRequest::new("claude-sonnet-4.5", sample_messages())
             .with_tools(sample_tools());
@@ -2381,7 +2442,7 @@ mod tests {
         assert_eq!(map_case("end_turn").as_deref(), Some("stop"));
         assert_eq!(map_case("max_tokens").as_deref(), Some("length"));
         assert_eq!(map_case("refusal").as_deref(), Some("content_filter"));
-        assert_eq!(map_case("something_new").as_deref(), Some("stop"));
+        assert_eq!(map_case("something_new").as_deref(), Some("something_new"));
     }
 
     #[test]

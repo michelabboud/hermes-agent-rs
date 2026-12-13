@@ -275,9 +275,8 @@ impl DaemonCronTurnPort {
     /// win over it, and the profile `.env` layer still applies under
     /// the snapshot exactly as an unpinned turn resolves. The model
     /// pin lands in `HERMES_LLM_MODEL`, which `resolve_chat_model`
-    /// reads first; a provider pin prefixes the model
-    /// (`provider/model`) so the transport's explicit-slug routing
-    /// selects that wire unless the model already carries a slug;
+    /// reads first; a provider pin selects the wire and leaves the
+    /// model id as stored, because a relay receives that id verbatim;
     /// a base-url pin lands in `HERMES_LLM_BASE_URL` (OpenAI-wire
     /// endpoint, upstream semantics). No process env is mutated and
     /// no other profile's values can leak into the pinned view.
@@ -309,15 +308,20 @@ impl DaemonCronTurnPort {
         {
             set_pair(&mut pairs, "HERMES_LLM_BASE_URL", base_url.trim());
         }
+        // Only providers this build can route are carried apart from the model id.
+        // Other names keep prefixing it, for the configured endpoint to interpret.
+        let native_provider = overrides
+            .provider
+            .as_deref()
+            .and_then(hermes_llm::native_provider_slug);
         let pinned_model: Option<String> =
             match (overrides.provider.as_deref(), overrides.model.as_deref()) {
-                (Some(provider), Some(model)) if !model.contains('/') => {
-                    Some(format!("{provider}/{model}"))
+                (_, Some(model)) if native_provider.is_some() || model.contains('/') => {
+                    Some(model.to_owned())
                 }
-                (_, Some(model)) => Some(model.to_owned()),
-                (Some(provider), None) => {
-                    // Provider-only pin: prefix the profile-resolved model
-                    // so the wire routes by the pinned provider.
+                (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+                (None, Some(model)) => Some(model.to_owned()),
+                (Some(provider), None) if native_provider.is_none() => {
                     let base = ProfileSecrets::load(
                         &self.env_snapshot,
                         &info.home,
@@ -334,13 +338,14 @@ impl DaemonCronTurnPort {
                         format!("{provider}/{resolved}")
                     })
                 }
-                (None, None) => None,
+                (_, None) => None,
             };
         if let Some(model) = pinned_model {
             set_pair(&mut pairs, "HERMES_LLM_MODEL", &model);
         }
         let snapshot = ProcessEnvSnapshot::from_vars(pairs);
         ProfileSecrets::load(&snapshot, &info.home, info.python_root.as_deref())
+            .with_provider_pin(native_provider)
     }
 
     /// Refusal for a home outside the trusted enumeration: the
@@ -1209,8 +1214,8 @@ mod tests {
                 base_url: Some("https://proxy.example.test/v1".to_owned()),
             },
         );
-        // Provider pin prefixes a bare model; env model loses to the pin.
-        assert_eq!(pinned.get("HERMES_LLM_MODEL"), Some("openai/pinned-model"));
+        // The stored model id is sent as it is; env model loses to the pin.
+        assert_eq!(pinned.get("HERMES_LLM_MODEL"), Some("pinned-model"));
         assert_eq!(
             pinned.get("HERMES_LLM_BASE_URL"),
             Some("https://proxy.example.test/v1")
@@ -1220,10 +1225,38 @@ mod tests {
         // And the shared resolver sees the pinned model first.
         assert_eq!(
             hermes_agent::turn_factory::resolve_chat_model(root, None, &pinned),
-            "openai/pinned-model"
+            "pinned-model"
         );
 
-        // A model already carrying a slug is not double-prefixed.
+        // The provider pin alone decides the route: no Anthropic key exists here.
+        let anthropic = port.pinned_secrets(
+            &info,
+            &CronTurnOverrides {
+                model: Some("pinned-model".to_owned()),
+                provider: Some("anthropic".to_owned()),
+                base_url: None,
+            },
+        );
+        let refusal = hermes_agent::turn_factory::cron_preflight(root, None, &anthropic)
+            .expect_err("the pinned provider has no key");
+        assert!(refusal.contains("ANTHROPIC"), "{refusal}");
+        assert!(hermes_agent::turn_factory::cron_preflight(root, None, &pinned).is_ok());
+
+        // A name this build cannot route keeps its old meaning.
+        let vendor = port.pinned_secrets(
+            &info,
+            &CronTurnOverrides {
+                model: Some("pinned-model".to_owned()),
+                provider: Some("deepseek".to_owned()),
+                base_url: None,
+            },
+        );
+        assert_eq!(
+            vendor.get("HERMES_LLM_MODEL"),
+            Some("deepseek/pinned-model")
+        );
+
+        // A model already carrying a slug is not changed.
         let slugged = port.pinned_secrets(
             &info,
             &CronTurnOverrides {

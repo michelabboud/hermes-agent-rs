@@ -214,7 +214,8 @@ async fn vision_analyze_payload(config: &VisionToolConfig, args: &Value) -> Valu
     )
     .with_temperature(Some(0.0));
     let response = match config.transport.complete(&request).await {
-        Ok(response) => response,
+        Ok(response) if response.has_complete_text_finish() => response,
+        Ok(_) => return failure("Vision LLM returned an unfinished answer"),
         Err(error) => return failure(&error.to_string()),
     };
     let analysis = response.text.trim().to_string();
@@ -588,6 +589,45 @@ mod tests {
                     detail: "no queued response".into(),
                 })
         }
+    }
+
+    #[tokio::test]
+    async fn vision_refuses_analysis_cut_off_by_the_provider() {
+        use hermes_llm::{AnthropicConfig, AnthropicTransport, FakeTransport};
+        let model = "claude-sonnet-4-5";
+        let wire = AnthropicTransport::new(AnthropicConfig::new(
+            "https://api.anthropic.com/v1",
+            None,
+            None,
+        ));
+        let decode = |stop_reason| {
+            wire.parse_response(
+                model,
+                &json!({
+                    "content":[{"type":"text","text":"There is a red sign."}],
+                    "stop_reason":stop_reason,
+                }),
+                None,
+            )
+            .unwrap()
+        };
+        let transport =
+            FakeTransport::from_responses(vec![decode("max_tokens"), decode("end_turn")]);
+        let config =
+            VisionToolConfig::new(Arc::new(transport), model, vec![], FakeHttp::new(vec![]));
+        let args =
+            json!({"image_url":"data:image/png;base64,AA==","question":"What is in the picture?"});
+        let incomplete = vision_analyze_payload(&config, &args).await;
+        assert_eq!(incomplete["success"], false);
+        assert!(
+            incomplete["error"]
+                .as_str()
+                .unwrap()
+                .contains("unfinished answer")
+        );
+        let complete = vision_analyze_payload(&config, &args).await;
+        assert_eq!(complete["analysis"], "There is a red sign.");
+        assert_eq!(complete["success"], true);
     }
 
     fn config_for(fake: &Arc<FakeHttp>) -> VisionToolConfig {

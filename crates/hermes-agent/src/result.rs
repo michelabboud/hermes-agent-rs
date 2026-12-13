@@ -55,6 +55,9 @@ pub struct TurnResult {
     /// Model API calls made this turn, counting every transport attempt
     /// including retries (Python `api_calls`: 1 original + retries).
     pub api_calls: usize,
+    /// Provider-reported usage from every response in this turn.
+    #[serde(default)]
+    pub usage: hermes_providers::CanonicalUsage,
     /// Turn reached a final text response.
     pub completed: bool,
     /// Turn ended in failure (retries exhausted, persistence failed, …).
@@ -78,6 +81,7 @@ impl TurnResult {
         Self {
             final_response: Some(final_response),
             api_calls,
+            usage: Default::default(),
             completed: true,
             failed: false,
             interrupted: false,
@@ -96,6 +100,7 @@ impl TurnResult {
         Self {
             final_response: Some(error),
             api_calls,
+            usage: Default::default(),
             completed: false,
             failed: true,
             interrupted: false,
@@ -113,6 +118,7 @@ impl TurnResult {
         Self {
             final_response: partial_response,
             api_calls,
+            usage: Default::default(),
             completed: false,
             failed: false,
             interrupted: true,
