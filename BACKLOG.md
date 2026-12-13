@@ -23,3 +23,4 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-13 | When the troll port registry is invalid, the gateway silently starts on random ports instead of saying why | 0.19.36 deployment | open |
 | 2026-12-13 | `gateway install` is not ported, so the services do not start again after a reboot | 0.19.36 deployment | open |
 | 2026-12-13 | `/health` reports version 0.1.0 instead of the release version | 0.19.36 deployment | open |
+| 2026-12-13 | Only one process at a time can use the session store, so a second chat waits 20 seconds and exits ([plan](docs/plans/2026-12-13-shared-session-store.md)) | 0.19.36 live use | planned for 0.19.38 |
