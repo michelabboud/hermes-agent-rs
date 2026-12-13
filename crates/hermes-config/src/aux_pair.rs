@@ -78,7 +78,7 @@ fn write_aux_manifest(home: &Path, generation: &AuxGeneration) -> std::io::Resul
     // Only the flock owner uses this fixed staging name. Any existing
     // file came from a failed attempt and has never been authoritative.
     remove_aux_artifact(&temp)?;
-    stage_aux_file(&temp, text.as_bytes(), 0o600)?;
+    stage_aux_file(&temp, text.as_bytes(), 0o600, true)?;
     std::fs::rename(&temp, home.join(AUX_MANIFEST_NAME))?;
     sync_aux_dir(home)
 }
@@ -145,7 +145,7 @@ fn restore_aux_backup(home: &Path, name: &str) -> Result<(), String> {
     let mode = aux_target_mode(&backup, default_mode);
     remove_aux_artifact(&rollback)
         .map_err(|e| format!("clear rollback staging for {name}: {e}"))?;
-    stage_aux_file(&rollback, &bytes, mode)
+    stage_aux_file(&rollback, &bytes, mode, true)
         .map_err(|e| format!("stage rollback for {name}: {e}"))?;
     std::fs::rename(&rollback, &dest).map_err(|e| format!("rollback rename for {name}: {e}"))?;
     let landed = std::fs::read(&dest).map_err(|e| format!("verify rollback for {name}: {e}"))?;
@@ -277,7 +277,7 @@ fn aux_target_mode(dest: &Path, new_file_mode: u32) -> u32 {
     }
 }
 
-fn stage_aux_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+fn stage_aux_file(path: &Path, bytes: &[u8], mode: u32, exact_mode: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -287,9 +287,14 @@ fn stage_aux_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
         options.mode(mode);
     }
     #[cfg(not(unix))]
-    let _ = mode;
+    let _ = (mode, exact_mode);
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
+    #[cfg(unix)]
+    if exact_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
     file.sync_all()
 }
 
@@ -311,15 +316,16 @@ pub(super) fn publish_aux_pair(
     home: &Path,
     env_bytes: &[u8],
     config_bytes: &[u8],
+    modes: [Option<u32>; 2],
     fail_second_rename: bool,
 ) -> Result<(), ConfigError> {
+    let mut generation = AuxGeneration {
+        generation: aux_generation_id(),
+        env_existed: false,
+        config_existed: false,
+        phase: AuxPhase::Staging,
+    };
     let result = (|| -> std::io::Result<()> {
-        let mut generation = AuxGeneration {
-            generation: aux_generation_id(),
-            env_existed: false,
-            config_existed: false,
-            phase: AuxPhase::Staging,
-        };
         write_aux_manifest(home, &generation)?;
 
         let mut existed = [false; 2];
@@ -330,11 +336,17 @@ pub(super) fn publish_aux_pair(
             .enumerate()
         {
             let dest = home.join(name);
-            let mode = aux_target_mode(&dest, default_mode);
-            stage_aux_file(&home.join(aux_staged_name(name)), bytes, mode)?;
+            let original_mode = aux_target_mode(&dest, default_mode);
+            let mode = modes[index];
+            stage_aux_file(
+                &home.join(aux_staged_name(name)),
+                bytes,
+                mode.unwrap_or(original_mode),
+                mode.is_some(),
+            )?;
             match std::fs::read(&dest) {
                 Ok(old) => {
-                    stage_aux_file(&home.join(aux_backup_name(name)), &old, mode)?;
+                    stage_aux_file(&home.join(aux_backup_name(name)), &old, original_mode, true)?;
                     existed[index] = true;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -359,10 +371,18 @@ pub(super) fn publish_aux_pair(
         write_aux_manifest(home, &generation)
     })();
     if let Err(cause) = result {
-        // The durable manifest determines whether recovery can keep the
-        // new files, discard staging, or must restore the previous pair.
-        let message = match recover_aux_pair_artifacts(home) {
-            Ok(()) => format!("auxiliary publish failed: {cause}"),
+        let recovery = (|| {
+            if generation.phase == AuxPhase::Committed {
+                // A failed directory sync may leave a visible committed
+                // marker. Reestablish the rollback intent before restoring
+                // either destination so a second interruption can retry it.
+                generation.phase = AuxPhase::Prepared;
+                write_aux_manifest(home, &generation).map_err(|e| aux_recovery_err(home, e))?;
+            }
+            recover_aux_pair_artifacts(home)
+        })();
+        let message = match recovery {
+            Ok(()) => format!("auxiliary publish failed: {cause}; previous pair is intact"),
             Err(recovery) => format!("auxiliary publish failed: {cause}; {recovery}"),
         };
         return Err(ConfigError::Io {
@@ -425,6 +445,17 @@ mod tests {
         let config_before: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
         std::fs::write(home.join(".env"), env_before).expect("seed env");
         std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(home.join(".env"), std::fs::Permissions::from_mode(0o640))
+                .expect("set original env mode");
+            std::fs::set_permissions(
+                home.join("config.yaml"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .expect("set original config mode");
+        }
         let new_secret = "pair-publish-new-secret-value";
         let new_env = format!("HERMES_AUX_VISION_API_KEY={new_secret}\nEXISTING=keep-me\n");
         let _lock = ConfigWriteLock::acquire(home).expect("lock profile");
@@ -432,10 +463,12 @@ mod tests {
             home,
             new_env.as_bytes(),
             b"auxiliary:\n  vision:\n    provider: google\n",
+            [Some(0o600), Some(0o600)],
             true,
         )
         .expect_err("injected second-rename fault must fail the publish");
         let text = err.to_string();
+        assert!(text.contains("previous pair is intact"));
         assert!(
             !text.contains(new_secret),
             "error must never echo the new secret"
@@ -454,6 +487,19 @@ mod tests {
             config_before,
             "config.yaml restored byte-identical"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |name| {
+                std::fs::metadata(home.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(".env"), 0o640);
+            assert_eq!(mode("config.yaml"), 0o644);
+        }
         for artifact in [
             ".env.hermes-staged",
             ".env.hermes-bak",

@@ -8320,9 +8320,7 @@ pub(crate) struct SetupApplyOk {
     pub(crate) env_path: PathBuf,
 }
 
-/// Apply one setup draft transaction: back up both files
-/// first, write `.env` then `config.yaml` atomically, and
-/// restore both byte-for-byte when a later write fails.
+/// Back up existing setup files and publish a recoverable pair.
 /// `Err` carries the exact user-facing failure line (the
 /// wizard and the CLI both print it verbatim).
 fn apply_setup_draft(
@@ -8330,8 +8328,7 @@ fn apply_setup_draft(
     initial: &SetupDraft,
     edited: &SetupDraft,
 ) -> Result<SetupApplyOk, String> {
-    let lock = config_write_lock(home)
-        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
+    let lock = config_write_lock(home).map_err(|e| format!("Setup failed: {e} Re-run /setup."))?;
     // The wizard does not hold a writer lock while awaiting input. Use
     // the current settings for fields the user left as prefilled.
     let mut draft = current_setup_draft(home, &initial.model)
@@ -8357,30 +8354,17 @@ fn apply_setup_draft(
         }
     }
     draft.api_key.clone_from(&edited.api_key);
-    apply_setup_draft_locked(&lock, &draft)
+    apply_setup_draft_locked(lock, &draft)
 }
 
 /// Apply a draft while the caller's profile writer lock is held.
 pub(crate) fn apply_setup_draft_locked(
-    lock: &hermes_config::ConfigWriteLock,
+    lock: hermes_config::ConfigWriteLock,
     draft: &SetupDraft,
 ) -> Result<SetupApplyOk, String> {
     let home = lock.path().parent().expect("config lock has a parent");
     let config_path = home.join("config.yaml");
     let env_path = home.join(".env");
-
-    let restore = |backups: &[(PathBuf, PathBuf)], created: &[&PathBuf]| -> Vec<String> {
-        let mut failed = Vec::new();
-        for (original, backup) in backups {
-            if std::fs::copy(backup, original).is_err() {
-                failed.push(backup.display().to_string());
-            }
-        }
-        for path in created {
-            let _ = std::fs::remove_file(path);
-        }
-        failed
-    };
 
     let existing = match read_profile_config_value(home) {
         Ok(value) => value,
@@ -8390,50 +8374,13 @@ pub(crate) fn apply_setup_draft_locked(
             ));
         }
     };
-    let patched = build_setup_config(&existing, draft);
-
-    let config_existed = config_path.exists();
-    let env_existed = env_path.exists();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for original in [&config_path, &env_path] {
-        if original.exists() {
-            let file_name = original
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let backup = home.join(format!("{file_name}{SETUP_BACKUP_SUFFIX}{stamp}"));
-            match std::fs::copy(original, &backup) {
-                Ok(_) => backups.push(((*original).clone(), backup)),
-                Err(e) => {
-                    return Err(format!(
-                        "Setup failed: cannot back up {} ({e}). Nothing was written.",
-                        original.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    let fail_after_write = |backups: &[(PathBuf, PathBuf)],
-                            created: &[&PathBuf],
-                            error: String|
-     -> String {
-        let failed = restore(backups, created);
-        if failed.is_empty() {
-            format!("Setup failed ({error}); previous config restored.")
-        } else {
+    let config_text =
+        hermes_yaml::emit_yaml(&build_setup_config(&existing, draft)).map_err(|e| {
             format!(
-                "Setup failed ({error}); restore FAILED — backups are at {}. Restore them manually.",
-                failed.join(", ")
+                "Setup failed: cannot emit {} ({e}). Nothing was written.",
+                config_path.display()
             )
-        }
-    };
-
-    // .env first (when it carries updates), then config.yaml.
+        })?;
     let mut env_updates: Vec<(String, String)> = Vec::new();
     if let Some(key) = &draft.api_key
         && !key.trim().is_empty()
@@ -8445,43 +8392,50 @@ pub(crate) fn apply_setup_draft_locked(
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            return Err(fail_after_write(
-                &backups,
-                &[],
-                format!("cannot read {}: {e}", env_path.display()),
+            return Err(format!(
+                "Setup failed: cannot read {} ({e}). Nothing was written.",
+                env_path.display()
             ));
         }
     };
     let env_text = edit_env_text(&env_existing, &env_updates);
-    if let Err(e) = atomic_write_file(&env_path, &env_text, 0o600) {
-        let created: Vec<&PathBuf> = if env_existed {
-            Vec::new()
-        } else {
-            vec![&env_path]
-        };
-        return Err(fail_after_write(&backups, &created, e));
+    let config_mode = config_mode_for_write(&config_path);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut backups = Vec::new();
+    for original in [&config_path, &env_path] {
+        if original.exists() {
+            let file_name = original
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let backup = home.join(format!("{file_name}{SETUP_BACKUP_SUFFIX}{stamp}"));
+            match std::fs::copy(original, &backup) {
+                Ok(_) => backups.push(backup),
+                Err(e) => {
+                    return Err(format!(
+                        "Setup failed: cannot back up {} ({e}). The setup files are unchanged.",
+                        original.display()
+                    ));
+                }
+            }
+        }
     }
 
-    let write_config = (|| -> Result<(), String> {
-        let emitted = hermes_yaml::emit_yaml(&patched)
-            .map_err(|e| format!("cannot emit {}: {e}", config_path.display()))?;
-        let mode = config_mode_for_write(&config_path);
-        atomic_write_file(&config_path, &emitted, mode)
-    })();
-    if let Err(e) = write_config {
-        let mut created: Vec<&PathBuf> = Vec::new();
-        if !env_existed {
-            created.push(&env_path);
-        }
-        if !config_existed {
-            created.push(&config_path);
-        }
-        return Err(fail_after_write(&backups, &created, e));
-    }
+    lock.publish_aux_pair_with_modes(
+        env_text.as_bytes(),
+        config_text.as_bytes(),
+        0o600,
+        config_mode,
+    )
+    .map_err(|e| format!("Setup failed: {e}"))?;
 
     Ok(SetupApplyOk {
         effective_model: setup_effective_model(draft),
-        backups: backups.iter().map(|(_, backup)| backup.clone()).collect(),
+        backups,
         config_path,
         env_path,
     })
@@ -23850,6 +23804,83 @@ mod tests {
         assert!(transcript.contains("Setup saved."), "{transcript}");
         assert!(!transcript.contains("sk-test-secret-123"), "{transcript}");
         let _ = ctx;
+    }
+
+    #[test]
+    fn setup_pair_staging_failure_leaves_previous_files_and_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let config_before = b"model: gpt-4o-mini\n";
+        let env_before = b"TERMINAL_ENV=local\n";
+        std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
+        std::fs::write(home.join(".env"), env_before).expect("seed env");
+        let mut draft = current_setup_draft(home, "gpt-4o-mini").expect("draft");
+        draft.model = "gpt-4o".to_owned();
+        draft.terminal = "docker".to_owned();
+        let lock = config_write_lock(home).expect("lock");
+        // Occupy the config staging path after lock recovery, so the
+        // pair publisher fails while preparing the second file.
+        std::fs::write(home.join("config.yaml.hermes-staged"), b"staging collision")
+            .expect("occupy staging path");
+
+        let Err(error) = apply_setup_draft_locked(lock, &draft) else {
+            panic!("setup must report the staging failure");
+        };
+        assert!(error.contains("previous pair is intact"), "{error}");
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(home.join(".env")).unwrap(), env_before);
+        let backups: Vec<_> = std::fs::read_dir(home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(SETUP_BACKUP_SUFFIX)
+            })
+            .collect();
+        assert_eq!(backups.len(), 2);
+        for backup in backups {
+            let expected: &[u8] = if backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".env")
+            {
+                env_before
+            } else {
+                config_before
+            };
+            assert_eq!(std::fs::read(backup).unwrap(), expected);
+        }
+        assert!(!hermes_config::ConfigWriteLock::recovery_pending(home).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_pair_uses_private_new_modes_and_preserves_config_mode_on_rewrite() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let env = home.join(".env");
+        let config = home.join("config.yaml");
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let draft = current_setup_draft(home, "gpt-4o-mini").expect("draft");
+        let lock = config_write_lock(home).expect("lock");
+        assert!(apply_setup_draft_locked(lock, &draft).is_ok());
+        assert_eq!(mode(&env), 0o600);
+        assert_eq!(mode(&config), 0o600);
+
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let lock = config_write_lock(home).expect("lock");
+        assert!(apply_setup_draft_locked(lock, &draft).is_ok());
+        assert_eq!(mode(&env), 0o600);
+        assert_eq!(mode(&config), 0o640);
     }
 
     #[test]

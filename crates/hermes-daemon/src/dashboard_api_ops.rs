@@ -789,18 +789,9 @@ async fn security_audit(State(state): State<DashboardState>, uri: Uri) -> Respon
 // both curator runners read paused from <home>/skills/.curator_state.
 
 fn curator_state(home: &Path) -> ApiResult<Value> {
-    let path = crate::curator_driver::curator_state_path(home);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(e) => return Err(server_err(format!("cannot read curator state: {e}"))),
-    };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    match serde_json::from_str(text) {
-        Ok(state @ Value::Object(_)) => Ok(state),
-        Ok(_) => Err(server_err("curator state is not a JSON object")),
-        Err(e) => Err(server_err(format!("cannot decode curator state: {e}"))),
-    }
+    crate::curator_driver::read_curator_state(home)
+        .map(|state| state.unwrap_or_else(|| json!({})))
+        .map_err(server_err)
 }
 
 fn bounded_count(config: &Value, key: &str, default: i64) -> i64 {
@@ -907,53 +898,27 @@ async fn set_curator_paused(
     let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
         return bad("paused must be a boolean");
     };
-    let state_path = crate::curator_driver::curator_state_path(&home);
-    if let Some(parent) = state_path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return server_err(format!("cannot create curator state directory: {e}"));
-    }
-    // Keep simultaneous dashboard writers serialized without
-    // running recovery for unrelated profile config files.
-    let mut lock_options = std::fs::OpenOptions::new();
-    lock_options
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        lock_options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
-    }
-    let lock_file = match lock_options.open(state_path.with_extension("lock")) {
-        Ok(file) => file,
-        Err(e) => return server_err(format!("cannot open curator pause lock: {e}")),
-    };
-    let mut lock = fd_lock::RwLock::new(lock_file);
-    let _guard = match lock.try_write() {
-        Ok(guard) => guard,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+    let result = tokio::task::spawn_blocking(move || {
+        crate::curator_driver::update_curator_state(
+            &home,
+            || json!({}),
+            |state| {
+                state["paused"] = json!(paused);
+                true
+            },
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
             return err(
                 StatusCode::CONFLICT,
-                "Another curator pause request is in progress",
+                "Another curator state update is in progress",
             );
         }
-        Err(e) => return server_err(format!("cannot lock curator pause state: {e}")),
-    };
-    let mut state_file = match curator_state(&home) {
-        Ok(state_file) => state_file,
-        Err(resp) => return resp,
-    };
-    state_file["paused"] = json!(paused);
-    let mut text = match serde_json::to_string_pretty(&state_file) {
-        Ok(text) => text,
-        Err(e) => return server_err(format!("cannot encode curator state: {e}")),
-    };
-    text.push('\n');
-    if let Err(e) = hermes_config::atomic_write_preserving_mode(&state_path, text.as_bytes(), 0o644)
-    {
-        return server_err(format!("cannot write curator state: {e}"));
+        Ok(Err(e)) => return server_err(e.to_string()),
+        Err(e) => return server_err(format!("curator pause task failed: {e}")),
     }
     Json(json!({ "ok": true, "paused": paused })).into_response()
 }

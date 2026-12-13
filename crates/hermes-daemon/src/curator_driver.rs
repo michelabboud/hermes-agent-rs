@@ -238,18 +238,14 @@ fn curator_state_defaults() -> serde_json::Value {
     })
 }
 
-/// Load `<home>/skills/.curator_state`. Missing reads as defaults;
-/// corrupt/non-object/other-IO is `Err` (the CLI's curator refuses
-/// on unreadable state rather than overwriting it — mirrored so a
-/// damaged file is left byte-identical and named, never seeded
-/// over).
-fn load_curator_state(home: &Path) -> Result<serde_json::Value, String> {
+/// Read the current state without manufacturing fields for a missing file.
+pub(crate) fn read_curator_state(home: &Path) -> Result<Option<serde_json::Value>, String> {
     let path = curator_state_path(home);
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
             match serde_json::from_str::<serde_json::Value>(trimmed) {
-                Ok(value @ serde_json::Value::Object(_)) => Ok(value),
+                Ok(value @ serde_json::Value::Object(_)) => Ok(Some(value)),
                 Ok(_) => Err(format!(
                     "curator state at {} is not a JSON object",
                     path.display()
@@ -260,7 +256,7 @@ fn load_curator_state(home: &Path) -> Result<serde_json::Value, String> {
                 )),
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(curator_state_defaults()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!(
             "curator state at {} cannot be read ({e})",
             path.display()
@@ -268,20 +264,57 @@ fn load_curator_state(home: &Path) -> Result<serde_json::Value, String> {
     }
 }
 
-/// Save `<home>/skills/.curator_state` atomically (pretty JSON +
-/// trailing newline, mode preserved/`0644` — the dashboard pause
-/// writer's shape).
-fn save_curator_state(home: &Path, state: &serde_json::Value) -> Result<(), String> {
+fn load_curator_state(home: &Path) -> Result<serde_json::Value, String> {
+    Ok(read_curator_state(home)?.unwrap_or_else(curator_state_defaults))
+}
+
+/// Merge a writer's fields into the latest curator state under the
+/// pause lock. A busy lock fails immediately, and a merge returning
+/// false leaves the file untouched.
+pub(crate) fn update_curator_state(
+    home: &Path,
+    defaults: impl FnOnce() -> serde_json::Value,
+    merge: impl FnOnce(&mut serde_json::Value) -> bool,
+) -> std::io::Result<()> {
+    use std::io::Error;
+
     let path = curator_state_path(home);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let parent = path.parent().expect("curator state path has a parent");
+    std::fs::create_dir_all(parent)
+        .map_err(|e| Error::other(format!("cannot create {}: {e}", parent.display())))?;
+    let lock_path = path.with_extension("lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
-    let mut text = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("cannot encode curator state: {e}"))?;
+    let file = options.open(&lock_path).map_err(|e| {
+        Error::other(format!(
+            "cannot open curator pause lock {}: {e}",
+            lock_path.display()
+        ))
+    })?;
+    let mut lock = fd_lock::RwLock::new(file);
+    let _guard = lock.try_write().map_err(|e| {
+        Error::new(
+            e.kind(),
+            format!("cannot lock curator state at {}: {e}", lock_path.display()),
+        )
+    })?;
+
+    let mut state = read_curator_state(home)
+        .map_err(Error::other)?
+        .unwrap_or_else(defaults);
+    if !merge(&mut state) {
+        return Ok(());
+    }
+    let mut text = serde_json::to_string_pretty(&state)
+        .map_err(|e| Error::other(format!("cannot encode curator state: {e}")))?;
     text.push('\n');
     hermes_config::atomic_write_preserving_mode(&path, text.as_bytes(), 0o644)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| Error::other(format!("cannot write curator state: {e}")))
 }
 
 // ---------------------------------------------------------------------
@@ -1063,7 +1096,6 @@ impl CuratorDriver {
         &mut self,
         info: &ProfileInfo,
         cfg: &CuratorConfig,
-        state: &mut serde_json::Value,
         now_epoch: i64,
     ) -> Result<PassOutcome, String> {
         let home = &info.home;
@@ -1241,23 +1273,26 @@ impl CuratorDriver {
                 None
             }
         };
-        // State bump (migrate legacy keys first, CLI parity).
-        if let Some(obj) = state.as_object_mut() {
-            obj.remove("runs");
-            obj.remove("summary");
-        }
-        let prev_runs = state
-            .get("run_count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        state["run_count"] = serde_json::json!(prev_runs + 1);
-        state["last_run_at"] = serde_json::json!(format_iso_epoch(now_epoch));
-        state["last_run_summary"] = serde_json::json!(summary.clone());
-        state["last_run_duration_seconds"] = serde_json::json!(duration_secs);
-        if let Some(dir) = &written_report_dir {
-            state["last_report_path"] = serde_json::json!(dir.display().to_string());
-        }
-        let state_save_error = save_curator_state(home, state).err();
+        let state_save_error = update_curator_state(home, curator_state_defaults, |state| {
+            // Legacy run fields belong to the pass as well.
+            let object = state.as_object_mut().expect("curator state is an object");
+            object.remove("runs");
+            object.remove("summary");
+            let prev_runs = state
+                .get("run_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            state["run_count"] = serde_json::json!(prev_runs.saturating_add(1));
+            state["last_run_at"] = serde_json::json!(format_iso_epoch(now_epoch));
+            state["last_run_summary"] = serde_json::json!(summary);
+            state["last_run_duration_seconds"] = serde_json::json!(duration_secs);
+            if let Some(dir) = &written_report_dir {
+                state["last_report_path"] = serde_json::json!(dir.display().to_string());
+            }
+            true
+        })
+        .err()
+        .map(|e| e.to_string());
         Ok(PassOutcome {
             summary,
             counts,
@@ -1290,7 +1325,7 @@ impl CuratorDriver {
             );
             return CuratorProfileOutcome::SkippedEstop;
         }
-        let mut state = match load_curator_state(home) {
+        let state = match load_curator_state(home) {
             Ok(state) => state,
             Err(error) => {
                 self.warn_once(home, &error);
@@ -1308,20 +1343,41 @@ impl CuratorDriver {
             .to_owned();
         let last_run_epoch = parse_iso_epoch(&last_run_text);
         let Some(last_run_epoch) = last_run_epoch else {
-            state["last_run_at"] = serde_json::json!(format_iso_epoch(now_epoch));
-            state["last_run_summary"] = serde_json::json!(CURATOR_SEED_SUMMARY);
-            return match save_curator_state(home, &state) {
-                Ok(()) => {
-                    eprintln!(
-                        "hermes-agent gateway: curator: profile={} seeded (first run deferred one interval)",
-                        info.name
-                    );
-                    CuratorProfileOutcome::Seeded
+            let mut outcome = CuratorProfileOutcome::Seeded;
+            let result = update_curator_state(home, curator_state_defaults, |latest| {
+                if latest.get("paused").and_then(serde_json::Value::as_bool) == Some(true) {
+                    outcome = CuratorProfileOutcome::SkippedPaused;
+                    return false;
                 }
-                Err(error) => CuratorProfileOutcome::Failed {
-                    error: format!("cannot seed curator state: {error}"),
-                },
-            };
+                if let Some(last_run_at) = latest
+                    .get("last_run_at")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|time| parse_iso_epoch(time).is_some())
+                {
+                    outcome = CuratorProfileOutcome::SkippedNotDue {
+                        last_run_at: last_run_at.to_owned(),
+                    };
+                    return false;
+                }
+                latest["last_run_at"] = serde_json::json!(format_iso_epoch(now_epoch));
+                latest["last_run_summary"] = serde_json::json!(CURATOR_SEED_SUMMARY);
+                true
+            });
+            if let Err(error) = result {
+                let error = format!("cannot seed curator state: {error}");
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} {error}",
+                    info.name
+                );
+                return CuratorProfileOutcome::Failed { error };
+            }
+            if outcome == CuratorProfileOutcome::Seeded {
+                eprintln!(
+                    "hermes-agent gateway: curator: profile={} seeded (first run deferred one interval)",
+                    info.name
+                );
+            }
+            return outcome;
         };
         let interval_secs = i64::try_from(cfg.interval_hours)
             .unwrap_or(i64::MAX)
@@ -1351,7 +1407,7 @@ impl CuratorDriver {
                 return CuratorProfileOutcome::SkippedLocked;
             }
         };
-        let result = self.run_pass(info, &cfg, &mut state, now_epoch);
+        let result = self.run_pass(info, &cfg, now_epoch);
         // Release before returning (Drop does it too; explicit
         // here so the ordering is obvious at the call site).
         drop(claim);
@@ -1413,7 +1469,7 @@ impl CuratorDriver {
             );
             return CuratorProfileOutcome::SkippedEstop;
         }
-        let mut state = match load_curator_state(home) {
+        let state = match load_curator_state(home) {
             Ok(state) => state,
             Err(error) => {
                 self.warn_once(home, &error);
@@ -1433,7 +1489,7 @@ impl CuratorDriver {
                 return CuratorProfileOutcome::SkippedLocked;
             }
         };
-        let result = self.run_pass(info, &cfg, &mut state, now_epoch);
+        let result = self.run_pass(info, &cfg, now_epoch);
         drop(claim);
         match result {
             Ok(pass) => CuratorProfileOutcome::Ran {
@@ -1703,6 +1759,77 @@ mod tests {
         );
         assert_eq!(read_state(home)["run_count"], serde_json::json!(7));
         assert_eq!(ledger_state(home, "old-one"), "active");
+    }
+
+    #[test]
+    fn curator_pass_merges_run_fields_into_state_changed_after_loading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_due_state(home);
+        let mut driver = CuratorDriver::production(home.to_path_buf(), None).with_idle_fn(
+            Arc::new(|info: &ProfileInfo, _now: i64| {
+                // Simulate a pause and metadata update after the ticker
+                // has read its initial state but before it saves the pass.
+                write_state(
+                    &info.home,
+                    serde_json::json!({
+                        "last_run_at": iso(NOW - 200 * 3600),
+                        "paused": true,
+                        "run_count": 7,
+                        "last_run_summary_shown_at": iso(NOW - 1),
+                        "extension_field": "present",
+                    }),
+                );
+                f64::INFINITY
+            }),
+        );
+
+        let report = driver.tick_cycle_at(NOW);
+
+        assert!(matches!(
+            report.outcome_for("default"),
+            Some(CuratorProfileOutcome::Ran {
+                state_save_error: None,
+                ..
+            })
+        ));
+        let saved = read_state(home);
+        assert_eq!(saved["paused"], true);
+        assert_eq!(saved["last_run_summary_shown_at"], iso(NOW - 1));
+        assert_eq!(saved["extension_field"], "present");
+        assert_eq!(saved["run_count"], 8);
+        assert_eq!(saved["last_run_at"], iso(NOW));
+    }
+
+    #[test]
+    fn curator_pass_reports_busy_state_lock_without_waiting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_due_state(home);
+        let file = std::fs::File::create(curator_state_path(home).with_extension("lock")).unwrap();
+        let mut lock = fd_lock::RwLock::new(file);
+        let guard = lock.try_write().expect("hold dashboard pause lock");
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+
+        let report = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || send.send(driver.tick_cycle_at(NOW)).ok());
+            let result = receive.recv_timeout(Duration::from_secs(10));
+            drop(guard);
+            result.expect("pass must return while the pause lock is held")
+        });
+
+        let Some(CuratorProfileOutcome::Ran {
+            state_save_error: Some(error),
+            ..
+        }) = report.outcome_for("default")
+        else {
+            panic!("expected a reported save error, got {report:?}");
+        };
+        assert!(error.contains("cannot lock curator state"), "{error}");
+        assert_eq!(read_state(home)["run_count"], 0);
     }
 
     #[test]

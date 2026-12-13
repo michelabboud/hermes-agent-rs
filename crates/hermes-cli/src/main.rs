@@ -17527,8 +17527,7 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
             if let Some(terminal) = &args.terminal {
                 draft.terminal = terminal.clone();
             }
-            let result = tui::apply_setup_draft_locked(&lock, &draft);
-            drop(lock);
+            let result = tui::apply_setup_draft_locked(lock, &draft);
             match result {
                 Ok(applied) => {
                     println!("Setup saved.");
