@@ -711,11 +711,12 @@ fn resolve_resume_session(
             } else {
                 String::new()
             };
-            // Older Rust CLI runners stamped manual cron and delegate rows as
+            // Older Rust CLI runners stamped worker rows as
             // `cli`. Their reserved IDs still identify them in those stores.
             let filter = if latest {
                 "WHERE source IN ('cli', 'tui', 'oneshot') \
-                 AND id NOT GLOB 'cronjob-*' AND id NOT GLOB 'delegate-*'"
+                 AND id NOT GLOB 'cronjob-*' AND id NOT GLOB 'delegate-*' \
+                 AND id NOT GLOB 'kanban-*'"
             } else {
                 ""
             };
@@ -1243,10 +1244,11 @@ fn create_titled_session(
     title: &str,
     source: Option<&str>,
 ) -> Result<String, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("cannot resolve chat working directory: {e}"))?;
     let session_id = mint_session_id(store)?;
     let sid = SessionId::new(session_id.clone());
-    hermes_store::SessionRepo::ensure_session(
-        store,
+    store.ensure_session_with_initial_cwd(
         &EnsureSessionRequest {
             session_id: sid.clone(),
             source: source.unwrap_or("cli").to_owned(),
@@ -1255,6 +1257,7 @@ fn create_titled_session(
             user_id: None,
             session_key: None,
         },
+        Some(&cwd),
     )
         .map_err(|e| {
             format!("No session found matching '{title}' and a new titled session could not be created ({e}). Nothing was changed.")
@@ -1269,6 +1272,7 @@ fn create_titled_session(
 /// reasoning, max-turns, yolo, session — the fields the turn
 /// paths already read).
 fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &ResolvedChatFlags) {
+    ctx.workspace_selected = resolved.in_dir.is_some();
     if let Some(model) = &resolved.model_override {
         ctx.model = model.clone();
     }
@@ -6144,6 +6148,8 @@ struct ChatContext {
     /// gate registry is bound to; `None` when it cannot be
     /// resolved (gates then refuse with a workspace line).
     gate_workspace: Option<PathBuf>,
+    /// Whether this launch explicitly selected a workspace with `--in`.
+    workspace_selected: bool,
     /// Shared proactive-compression failure cooldown deadline;
     /// cloned contexts share the same `Arc` so one failed attempt
     /// cools down every later turn in this process.
@@ -6177,7 +6183,7 @@ enum ChatTransportPreflight {
     /// Legacy single-query runner: its transport is the
     /// OpenAI wire keyed by the resolved env/profile key, a
     /// `--api-key` flag, or a forced `--base-url` (exactly
-    /// `legacy_transport`'s admission rule).
+    /// `legacy_turn_config`'s admission rule).
     LegacyOpenAi { flag_key: bool, flag_base_url: bool },
 }
 
@@ -6316,6 +6322,7 @@ fn build_prepared_chat_context(
         compression_threshold: config_compression_threshold_at(&paths.profile_home),
         gate_registry,
         gate_workspace,
+        workspace_selected: false,
         proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
     })
 }
@@ -7630,6 +7637,54 @@ fn load_seed_memory_facts(profile_home: &Path, target: MemoryTarget) -> Vec<Stri
     }
 }
 
+fn background_session_source(id: &str) -> Option<&'static str> {
+    if id.starts_with("cronjob-") {
+        Some("cron")
+    } else if id.starts_with("delegate-") {
+        Some("delegate")
+    } else if id.starts_with("kanban-") {
+        Some("kanban")
+    } else {
+        None
+    }
+}
+
+fn chat_session_cwd(ctx: &ChatContext, session_id: &SessionId) -> Result<Option<PathBuf>, String> {
+    if background_session_source(session_id.as_str()).is_some() {
+        return Ok(None);
+    }
+    match &ctx.gate_workspace {
+        Some(dir) => Ok(Some(dir.clone())),
+        None => std::env::current_dir()
+            .map(Some)
+            .map_err(|e| format!("cannot resolve chat working directory: {e}")),
+    }
+}
+
+fn ensure_chat_session(
+    ctx: &ChatContext,
+    session_id: &SessionId,
+    source: &str,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    let request = EnsureSessionRequest {
+        session_id: session_id.clone(),
+        source: background_session_source(session_id.as_str())
+            .unwrap_or(source)
+            .to_owned(),
+        parent_session_id: None,
+        model: None,
+        user_id: None,
+        session_key: None,
+    };
+    let result = if ctx.workspace_selected {
+        ctx.store.ensure_session_with_cwd(&request, cwd)
+    } else {
+        ctx.store.ensure_session_with_initial_cwd(&request, cwd)
+    };
+    result.map(|_| ()).map_err(|error| error.to_string())
+}
+
 async fn seed_system_once(
     ctx: &ChatContext,
     session_id: &SessionId,
@@ -7637,24 +7692,14 @@ async fn seed_system_once(
     source: &str,
     cwd: Option<&Path>,
 ) -> Result<(), String> {
-    let needs_seed = match ctx.store.load_messages(session_id).await {
-        Ok(messages) => messages.is_empty(),
-        Err(_) => true,
-    };
-    if needs_seed || cwd.is_some() {
-        ctx.store
-            .ensure_session_with_cwd(
-                &EnsureSessionRequest {
-                    session_id: session_id.clone(),
-                    source: source.to_owned(),
-                    parent_session_id: None,
-                    model: None,
-                    user_id: None,
-                    session_key: None,
-                },
-                cwd,
-            )
-            .map_err(|e| e.to_string())?;
+    let needs_seed = ctx
+        .store
+        .load_messages(session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_empty();
+    if needs_seed || (ctx.workspace_selected && cwd.is_some()) {
+        ensure_chat_session(ctx, session_id, source, cwd)?;
     }
     if !needs_seed {
         return Ok(());
@@ -11874,13 +11919,7 @@ async fn run_one_turn_inner_ex_result(
         })
     };
     let mut config = chat_agent_config(ctx);
-    // A child turn has its own source even when the caller passed --source.
-    config.source = match ctx.session_id.as_str() {
-        id if id.starts_with("cronjob-") => "cron",
-        id if id.starts_with("delegate-") => "delegate",
-        _ => overrides.source.as_deref().unwrap_or("cli"),
-    }
-    .to_owned();
+    config.source = overrides.source.as_deref().unwrap_or("cli").to_owned();
     run_turn_with_result_steer(
         ctx,
         &effective_text,
@@ -12432,7 +12471,7 @@ async fn run_turn_with_result_steer(
     images: &[PathBuf],
     transport: Arc<dyn Transport>,
     registry: Arc<dyn hermes_contracts::ToolRegistry>,
-    agent_cfg: AgentConfig,
+    mut agent_cfg: AgentConfig,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
     steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
@@ -12445,17 +12484,10 @@ async fn run_turn_with_result_steer(
     }
     let session_id = SessionId::new(ctx.session_id.clone());
     let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
-    let cwd = if session_id.as_str().starts_with("cronjob-")
-        || session_id.as_str().starts_with("delegate-")
-    {
-        None
-    } else {
-        Some(match &ctx.gate_workspace {
-            Some(dir) => dir.clone(),
-            None => std::env::current_dir()
-                .map_err(|e| format!("cannot resolve chat working directory: {e}"))?,
-        })
-    };
+    if let Some(source) = background_session_source(session_id.as_str()) {
+        agent_cfg.source = source.to_owned();
+    }
+    let cwd = chat_session_cwd(ctx, &session_id)?;
     seed_system_once(
         ctx,
         &session_id,
@@ -14038,13 +14070,13 @@ fn legacy_run_registry(selected: &[String]) -> Result<HermesToolRegistry, String
 /// endpoint to OpenAI). The resolved endpoint determines the wire when
 /// a key exists after overrides or a base URL was forced;
 /// otherwise the run fails loudly (no fake echo).
-fn legacy_transport(
+fn legacy_turn_config(
     opts: &LegacyRunOptions,
     providers: &hermes_providers::ProviderRegistry,
     fallback_model: &str,
     profile_home: &Path,
     secrets: &ProfileSecrets,
-) -> Result<Arc<dyn Transport>, String> {
+) -> Result<(OpenAiChatConfig, AgentConfig), String> {
     let env_key = resolve_judge_key(JudgeWire::OpenAi, "", profile_home, secrets);
     let env_base = resolve_judge_base(JudgeWire::OpenAi, "", profile_home, secrets);
     let env_model = secrets
@@ -14058,9 +14090,11 @@ fn legacy_transport(
         env_key.map(secrecy::SecretString::from),
         Some(env_model),
     );
-    opts.apply_to_transport_config(&mut cfg, providers);
+    let model_override = opts.apply_to_transport_config(&mut cfg, providers);
     if cfg.api_key.is_some() || opts.base_url.is_some() {
-        Ok(cfg.into_transport())
+        let mut agent_cfg = AgentConfig::new(fallback_model.to_owned());
+        opts.apply_to_agent_config(&mut agent_cfg, model_override);
+        Ok((cfg, agent_cfg))
     } else {
         Err(format!(
             "no LLM API key configured: pass --api-key or set OPENAI_API_KEY \
@@ -14200,6 +14234,7 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     if request.yolo {
         ctx.approvals.set_yolo(true);
     }
+    ctx.workspace_selected = request.resume_in_dir.is_some();
     if let Some(session_id) = pre_resolved_session {
         ctx.session_id = session_id;
     }
@@ -14258,21 +14293,19 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let transport = match legacy_transport(
+    let (transport_config, mut agent_cfg) = match legacy_turn_config(
         &opts,
         &providers,
         &ctx.model,
         &ctx.profile_home,
         &ctx.secrets,
     ) {
-        Ok(t) => t,
+        Ok(configs) => configs,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let mut agent_cfg = AgentConfig::new(ctx.model.clone());
-    opts.apply_to_agent_config(&mut agent_cfg, &providers);
     if let Some(reasoning) = &request.reasoning {
         agent_cfg.reasoning_effort = Some(reasoning.clone());
     }
@@ -14284,7 +14317,7 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         &ctx,
         &prompt,
         &[],
-        transport,
+        transport_config.into_transport(),
         gated_registry(
             &ctx,
             registry.clone(),
@@ -24006,7 +24039,7 @@ mod tests {
             "state.db must not be created on refusal"
         );
         // A flag-forced base URL satisfies the legacy rule
-        // (mirrors `legacy_transport` admission) and opens.
+        // (mirrors `legacy_turn_config` admission) and opens.
         let ctx = build_chat_context_preflight(
             &resolver,
             "default",
@@ -24682,6 +24715,7 @@ mod tests {
             compression_threshold: None,
             gate_registry: None,
             gate_workspace: None,
+            workspace_selected: false,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -24720,6 +24754,63 @@ mod tests {
             resolve_resume_session(&db, &ResumeRequest::Latest, Some(&cwd)).expect("scoped resume"),
             ctx.session_id
         );
+    }
+
+    #[test]
+    fn legacy_turn_config_sends_the_endpoint_model_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars([
+            ("HERMES_LLM_BASE_URL", "https://api.openai.com/v1"),
+            ("OPENAI_API_KEY", "test-key"),
+        ]);
+        let secrets = ProfileSecrets::load(&env, home.path(), None);
+        let providers = hermes_providers::ProviderRegistry::new();
+
+        for (selector, expected) in [
+            ("ollama/qwen3:8b", "qwen3:8b"),
+            ("unknown/model", "unknown/model"),
+        ] {
+            let opts = LegacyRunOptions {
+                model: Some(selector.to_owned()),
+                base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+                ..LegacyRunOptions::default()
+            };
+            let (transport, agent) =
+                legacy_turn_config(&opts, &providers, "fallback", home.path(), &secrets).unwrap();
+            let transport = hermes_llm::OpenAiChatTransport::new(transport);
+            let request = NormalizedRequest::new(agent.model, vec![]);
+            assert_eq!(
+                transport.build_body(&request, false).unwrap()["model"],
+                expected
+            );
+            let default_request = NormalizedRequest::new("", vec![]);
+            assert_eq!(
+                transport.build_body(&default_request, false).unwrap()["model"],
+                expected
+            );
+        }
+
+        for selector in [
+            "gpt-6-luna",
+            "OpenAI/gpt-6-luna",
+            "openai-api:gpt-6-luna-900k",
+        ] {
+            let opts = LegacyRunOptions {
+                model: Some(selector.to_owned()),
+                ..LegacyRunOptions::default()
+            };
+            let (transport, agent) =
+                legacy_turn_config(&opts, &providers, "fallback", home.path(), &secrets).unwrap();
+            let responses = hermes_llm::CodexTransport::new(hermes_llm::CodexConfig::new(
+                "https://api.openai.com/v1/responses",
+                transport.api_key,
+                transport.default_model,
+            ));
+            let (body, _) = responses
+                .build_wire(&NormalizedRequest::new(agent.model, vec![]), false)
+                .unwrap();
+            assert_eq!(body["model"], "gpt-6-luna", "{selector}");
+        }
     }
 
     #[tokio::test]
@@ -29936,6 +30027,13 @@ mod tests {
                     450.0,
                     ws.to_string_lossy().into_owned(),
                 ),
+                (
+                    "kanban-old",
+                    "cli",
+                    "Old Kanban",
+                    460.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
             ] {
                 SessionRepo::ensure_session(
                     &holder,
@@ -29989,6 +30087,11 @@ mod tests {
             resolve_resume_session(&db, &ResumeRequest::ByName("scheduled".to_owned()), None)
                 .expect("automation session by ID"),
             "scheduled"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("kanban-old".to_owned()), None)
+                .expect("kanban session by ID"),
+            "kanban-old"
         );
         assert_eq!(
             resolve_resume_session(&db, &ResumeRequest::ByName("Gateway".to_owned()), None)
@@ -30501,11 +30604,21 @@ mod tests {
         {
             use hermes_store::SessionRepo as _;
             let row = store
-                .load_session(&SessionId::new(id))
+                .load_session(&SessionId::new(id.clone()))
                 .expect("load")
                 .expect("row");
             assert_eq!(row.source, "tool");
         }
+        let cwd: String = store
+            .with_connection(|conn| {
+                Ok(
+                    conn.query_row("SELECT cwd FROM sessions WHERE id = ?1", [&id], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .expect("titled session records cwd before a turn");
+        assert_eq!(Path::new(&cwd), std::env::current_dir().unwrap());
         // Bare `-c latest` with the flag warns but still refuses by name.
         let mut resolved = ResolvedChatFlags {
             resume_request: Some(ResumeRequest::Latest),

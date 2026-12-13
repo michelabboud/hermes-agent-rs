@@ -1245,6 +1245,10 @@ fn pty_plan(
         if external {
             envs.push(("HERMES_TUI_CWD".to_owned(), raw.clone()));
             envs.push(("HERMES_CWD".to_owned(), raw.clone()));
+        } else {
+            // The process directory alone reads as an incidental launch folder;
+            // `--in` tells the chat that the user chose this workspace.
+            args.extend(["--in".to_owned(), raw.clone()]);
         }
         cwd = Some(path);
     }
@@ -2862,7 +2866,11 @@ mod tests {
             PtyPlan::Spawn {
                 args, cwd, envs, ..
             } => {
-                assert_eq!(args, ["chat", "--resume", "sess-known"]);
+                let workspace = home.display().to_string();
+                assert_eq!(
+                    args,
+                    ["chat", "--resume", "sess-known", "--in", workspace.as_str()]
+                );
                 assert_eq!(cwd.as_deref(), Some(home));
                 assert!(
                     envs.iter()

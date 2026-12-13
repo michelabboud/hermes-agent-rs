@@ -617,6 +617,32 @@ fn legacy_query_uses_profile_dotenv_key_and_endpoint_only() {
 }
 
 #[test]
+fn legacy_query_uses_registry_model_id_for_local_endpoint() {
+    let home = tempfile::tempdir().unwrap();
+    // The legacy turn persists the request model before the invalid endpoint
+    // fails, so the real query path can be checked without a network listener.
+    let out = run(
+        home.path(),
+        &[
+            "-q",
+            "hello",
+            "--model",
+            "ollama/qwen3:8b",
+            "--base-url",
+            "http://[",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let store = hermes_store::ReadOnlyStore::open_read_only(&home.path().join("state.db")).unwrap();
+    let model: String = store
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT model FROM sessions", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(model, "qwen3:8b");
+}
+
+#[test]
 fn legacy_no_query_prints_help_and_exits_zero() {
     // A legacy flag without a query mirrors legacy_cli.py:72-75:
     // help plus the "No query given" line, exit 0, no home work.
@@ -1119,6 +1145,69 @@ fn message_resume_preflight_precedes_resume_lookup() {
     );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("nope"), "got: {}", stderr(&out));
+}
+
+#[test]
+fn resumed_chat_records_unknown_cwd_only_after_explicit_workspace_selection() {
+    use hermes_contracts::{EnsureSessionRequest, SessionId};
+    use hermes_store::{ReadOnlyStore, SessionRepo, StoreHolder};
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().canonicalize().unwrap();
+    let db = home.path().join("state.db");
+    let session_id = "older-session";
+    let store = StoreHolder::open_own_db(&db).unwrap();
+    store
+        .ensure_session(&EnsureSessionRequest {
+            session_id: SessionId::new(session_id),
+            source: "cli".to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        })
+        .unwrap();
+    drop(store);
+
+    for (index, directory) in [None, Some(cwd.as_path()), Some(home.path())]
+        .into_iter()
+        .enumerate()
+    {
+        let mut args = vec!["chat", "--resume", session_id, "-q", "continue here"];
+        if let Some(directory) = directory {
+            args.extend(["--in", directory.to_str().unwrap()]);
+        }
+        // Fail after persisting the turn, without accessing a socket.
+        let out = run_with_env(
+            home.path(),
+            &args,
+            &[
+                ("OPENAI_API_KEY", "test-key"),
+                ("HERMES_LLM_BASE_URL", "http://["),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let store = ReadOnlyStore::open_read_only(&db).unwrap();
+        let (saved, user_turns): (Option<String>, i64) = store.with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT cwd, (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id AND role = 'user') \
+                 FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        }).unwrap();
+        assert_eq!(
+            user_turns,
+            i64::try_from(index + 1).unwrap(),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(
+            saved.as_deref().map(Path::new),
+            directory.map(|_| cwd.as_path())
+        );
+    }
 }
 
 #[test]
