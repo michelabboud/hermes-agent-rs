@@ -114,7 +114,6 @@ const EXCLUDED_PREFIXES: &[&str] = &[
     "state.db.replaced-",
     "state.db.retired-wal-",
     ".backup-db-stage-",
-    hermes_store::auth_store::CORRUPT_AUTH_STORE_TEMP_PREFIX,
 ];
 
 /// Prefix of staged-backup sibling directories pruned during the
@@ -147,7 +146,6 @@ pub const QUICK_STATE_FILES: &[&str] = &[
     "config.yaml",
     ".env",
     "auth.json",
-    hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME,
     "cron/jobs.json",
     "cron/executions.db",
     "cron.db",
@@ -244,6 +242,7 @@ fn should_exclude_file(parts: &[String]) -> bool {
         return true;
     };
     EXCLUDED_NAMES.contains(&name.as_str())
+        || hermes_store::auth_store::is_corrupt_auth_staging_name(name)
         || EXCLUDED_PREFIXES.iter().any(|p| name.starts_with(p))
         || EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
@@ -1292,22 +1291,27 @@ pub fn run_quick_snapshot(
     let mut manifest: BTreeMap<String, u64> = BTreeMap::new();
     let mut failed_dbs: Vec<String> = Vec::new();
     let mut failed_captures: Vec<String> = Vec::new();
-    for rel in QUICK_STATE_FILES {
+    let recovery_names: Vec<_> = hermes_store::auth_store::corrupt_auth_store_names().collect();
+    for rel in QUICK_STATE_FILES
+        .iter()
+        .copied()
+        .chain(recovery_names.iter().map(String::as_str))
+    {
         let src = profile_home.join(rel);
         if !quick_parent_confinement_ok(profile_home, rel) {
-            failed_captures.push((*rel).to_owned());
+            failed_captures.push(rel.to_owned());
             continue;
         }
         let meta = match fs::symlink_metadata(&src) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                failed_captures.push((*rel).to_owned());
+                failed_captures.push(rel.to_owned());
                 continue;
             }
         };
         if meta.file_type().is_symlink() {
-            failed_captures.push((*rel).to_owned());
+            failed_captures.push(rel.to_owned());
             continue;
         }
         if meta.is_dir() {
@@ -1316,7 +1320,7 @@ pub fn run_quick_snapshot(
                 _ => false,
             };
             if !confined {
-                failed_captures.push((*rel).to_owned());
+                failed_captures.push(rel.to_owned());
                 continue;
             }
             let mut files = Vec::new();
@@ -1349,10 +1353,10 @@ pub fn run_quick_snapshot(
                 &mut failed_dbs,
                 &mut failed_captures,
             ) {
-                manifest.insert((*rel).to_owned(), size);
+                manifest.insert(rel.to_owned(), size);
             }
         } else {
-            failed_captures.push((*rel).to_owned());
+            failed_captures.push(rel.to_owned());
         }
     }
 
@@ -1641,6 +1645,8 @@ mod tests {
         write_file(home, "config.yaml", b"model: x\n");
         write_file(home, "skills/demo/SKILL.md", b"# demo\n");
         write_file(home, "auth.json.corrupt", b"preserved bytes");
+        write_file(home, "auth.json.corrupt.1", b"second preserved copy");
+        write_file(home, "auth.json.corrupt.1.import-tmp", b"staged import");
         write_file(
             home,
             "auth.json.corrupt.tmp-11-0",
@@ -1652,7 +1658,7 @@ mod tests {
             FullOutcome::Created(report) => report,
             FullOutcome::Empty { .. } => panic!("expected a created archive"),
         };
-        assert_eq!(report.files, 3);
+        assert_eq!(report.files, 4);
         assert!(report.compressed_bytes > 0);
         assert!(partial_siblings(home).is_empty(), "no partial left");
 
@@ -1683,9 +1689,15 @@ mod tests {
         }
         assert_eq!(
             names,
-            ["auth.json.corrupt", "config.yaml", "skills/demo/SKILL.md"]
+            [
+                "auth.json.corrupt",
+                "auth.json.corrupt.1",
+                "config.yaml",
+                "skills/demo/SKILL.md"
+            ]
         );
         assert_eq!(contents["auth.json.corrupt"], b"preserved bytes");
+        assert_eq!(contents["auth.json.corrupt.1"], b"second preserved copy");
         assert_eq!(contents["config.yaml"], b"model: x\n");
         assert_eq!(contents["skills/demo/SKILL.md"], b"# demo\n");
         assert!(
@@ -1928,6 +1940,8 @@ mod tests {
         seed_quick_home(home);
         write_file(home, "auth.json", b"{}");
         write_file(home, "auth.json.corrupt", b"invalid auth fixture");
+        write_file(home, "auth.json.corrupt.1", b"later invalid auth fixture");
+        write_file(home, "auth.json.corrupt.1.import-tmp", b"staged import");
         seed_old_snapshots(home, 25);
         let outcome = run_quick_snapshot(home, Some("test1"), 0).expect("quick snapshot");
         let snap_id = outcome.snap_id.expect("snapshot created");
@@ -1951,6 +1965,7 @@ mod tests {
             "config.yaml",
             "auth.json",
             "auth.json.corrupt",
+            "auth.json.corrupt.1",
             "cron/jobs.json",
             "kanban/boards/b1/board.db",
         ] {
@@ -1971,6 +1986,9 @@ mod tests {
             fs::read(snap_dir.join("config.yaml")).expect("snap config"),
             b"model: x\n"
         );
+        assert!(!files.contains_key("auth.json.corrupt.1.import-tmp"));
+        let numbered = snap_dir.join("auth.json.corrupt.1");
+        assert_eq!(fs::read(&numbered).unwrap(), b"later invalid auth fixture");
         let preserved = snap_dir.join("auth.json.corrupt");
         assert_eq!(
             fs::read(&preserved).expect("saved auth bytes"),
@@ -1979,10 +1997,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                fs::metadata(preserved).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            for path in [preserved, numbered] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
         }
         assert_eq!(
             read_state_meta_value(&snap_dir.join("state.db"), "backup_probe").as_deref(),

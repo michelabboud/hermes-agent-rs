@@ -509,11 +509,13 @@ fn read_block_error(canonical: &Path, input: &str) -> Option<String> {
     ];
     const CREDENTIAL_BASENAMES: &[&str] = &[
         "auth.json",
-        "auth.json.corrupt",
         "auth.lock",
         ".anthropic_oauth.json",
         "webhook_subscriptions.json",
     ];
+    // Preserved corrupt stores keep their credentials: the original
+    // copy, its numbered successors, and their staging files.
+    const CORRUPT_AUTH_STORE_PREFIX: &str = "auth.json.corrupt";
     const DENIED_DIR_COMPONENTS: &[&str] = &["mcp-tokens", "browser-profile", "vault", "webapp"];
     const DID_SUFFIX: &str =
         " (Defense-in-depth \u{2014} not a security boundary; the terminal tool can still bypass.)";
@@ -527,7 +529,9 @@ fn read_block_error(canonical: &Path, input: &str) -> Option<String> {
              leakage. If you need to check the file structure, read .env.example instead."
                 .to_string(),
         )
-    } else if CREDENTIAL_BASENAMES.contains(&basename.as_str()) {
+    } else if CREDENTIAL_BASENAMES.contains(&basename.as_str())
+        || basename.starts_with(CORRUPT_AUTH_STORE_PREFIX)
+    {
         Some(
             "is a Hermes credential store and cannot be read directly. Provider tools \
              consume these credentials through internal channels."
@@ -775,6 +779,26 @@ mod tests {
     use std::collections::VecDeque;
     use std::net::IpAddr;
     use std::sync::Mutex;
+
+    #[test]
+    fn preserved_corrupt_auth_stores_are_refused_under_every_name() {
+        for name in [
+            "auth.json",
+            "auth.json.corrupt",
+            "auth.json.corrupt.1",
+            "auth.json.corrupt.7",
+            "auth.json.corrupt.tmp-42-0",
+            "AUTH.JSON.CORRUPT.2",
+        ] {
+            let path = Path::new("/profile").join(name);
+            assert!(
+                read_block_error(&path, name)
+                    .is_some_and(|message| message.contains("credential store")),
+                "{name} must be refused"
+            );
+        }
+        assert!(read_block_error(Path::new("/profile/clip.mp4"), "clip.mp4").is_none());
+    }
 
     /// Recording fake download transport with queued responses.
     /// It does not follow redirects (policy `none`): a 302 is

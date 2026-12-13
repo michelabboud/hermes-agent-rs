@@ -171,3 +171,100 @@ async fn unknown_delegation_is_not_found() {
     assert!(runner.result("nope").is_err());
     assert!(!runner.cancel("nope").unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replacement_writer_lock_cannot_settle_a_live_delegation() {
+    use hermes_cron::{CronReader, cron_writer_lock_path, try_acquire_writer_lock};
+    use tokio::sync::Notify;
+
+    const PROBE_DB: &str = "HERMES_TEST_LIVE_DELEGATION_DB";
+    if let Some(db) = std::env::var_os(PROBE_DB) {
+        let db = std::path::PathBuf::from(db);
+        let err = try_acquire_writer_lock(&db)
+            .err()
+            .expect("live task keeps the lease");
+        assert!(err.to_string().contains("held by another process"), "{err}");
+        return;
+    }
+
+    struct GateTurn {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl TurnFn for GateTurn {
+        async fn run_turn(&self, _: &str, _: CancellationToken) -> Result<String, String> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok("finished".into())
+        }
+    }
+
+    let (dir, store, runner) = setup();
+    let db = store.path().to_owned();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let id = runner
+        .spawn(
+            DelegateRequest::new("live task"),
+            Arc::new(GateTurn {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        )
+        .expect("spawn");
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("started");
+    drop(runner);
+    drop(store);
+    assert!(
+        try_acquire_writer_lock(&db).is_err(),
+        "same-process writer is excluded"
+    );
+    let probe = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "replacement_writer_lock_cannot_settle_a_live_delegation",
+        ])
+        .env(PROBE_DB, &db)
+        .output()
+        .expect("run independent lease probe");
+    assert!(
+        probe.status.success(),
+        "independent lease probe failed: {}",
+        String::from_utf8_lossy(&probe.stdout)
+    );
+
+    let sidecar = cron_writer_lock_path(&db);
+    std::fs::rename(&sidecar, dir.path().join("original-writer-lock"))
+        .expect("move fixture sidecar");
+    let rival = CronStore::open(&db).expect("opens with a newly created lock inode");
+    let row = rival.get_delegation(&id).unwrap().unwrap();
+    assert_eq!(row.state, DelegationState::Running);
+    assert_eq!(row.finished_ts, None);
+    drop(rival);
+    release.notify_one();
+    let reader = CronReader::open(&db).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = reader.get_delegation(&id).unwrap().unwrap();
+            if row.state == DelegationState::Done {
+                assert_eq!(row.result_text.as_deref(), Some("finished"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("original task can save its result");
+
+    let alias = dir.path().join("alias.db");
+    std::os::unix::fs::symlink(&db, &alias).expect("fixture alias");
+    assert!(
+        CronStore::open(&alias).is_err(),
+        "an alias cannot acquire a second lease"
+    );
+}

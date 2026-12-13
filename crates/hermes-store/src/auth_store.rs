@@ -3,13 +3,28 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
 pub const CORRUPT_AUTH_STORE_NAME: &str = "auth.json.corrupt";
+pub const CORRUPT_AUTH_STORE_PREFIX: &str = "auth.json.corrupt.";
 pub const CORRUPT_AUTH_STORE_TEMP_PREFIX: &str = "auth.json.corrupt.tmp-";
+const MAX_CORRUPT_AUTH_COPIES: usize = 8;
+
+/// The original backup and the bounded set of numbered recovery copies.
+pub fn corrupt_auth_store_names() -> impl Iterator<Item = String> {
+    std::iter::once(CORRUPT_AUTH_STORE_NAME.to_owned()).chain(
+        (1..MAX_CORRUPT_AUTH_COPIES).map(|slot| format!("{CORRUPT_AUTH_STORE_PREFIX}{slot}")),
+    )
+}
+
+/// Temporary credential copies left by preservation or an interrupted import.
+pub fn is_corrupt_auth_staging_name(name: &str) -> bool {
+    name.starts_with(CORRUPT_AUTH_STORE_TEMP_PREFIX)
+        || (name.starts_with(CORRUPT_AUTH_STORE_PREFIX) && name.ends_with(".import-tmp"))
+}
 
 static PRESERVE_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
@@ -47,7 +62,7 @@ pub fn read_for_update(home: &Path) -> io::Result<Option<Value>> {
     }
 }
 
-fn verify_preserved_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn preserved_copy_matches(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let mut existing = crate::portability::open_regular_file_no_follow(path)?;
     let meta = existing.metadata()?;
     #[cfg(unix)]
@@ -68,16 +83,40 @@ fn verify_preserved_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if preserved == bytes {
             #[cfg(unix)]
             existing.sync_all()?;
-            return Ok(());
+            return Ok(true);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "a different preserved copy already exists",
-    ))
+    Ok(false)
 }
 
-fn preserve_corrupt(home: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn preserve_corrupt(home: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let mut vacant = None;
+    for name in corrupt_auth_store_names() {
+        let path = home.join(name);
+        match preserved_copy_matches(&path, bytes) {
+            Ok(true) => {
+                #[cfg(unix)]
+                fs::File::open(home)?.sync_all()?;
+                return Ok(path);
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                vacant.get_or_insert(path);
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot verify {}: {error}", path.display()),
+                ));
+            }
+        }
+    }
+    let path = vacant.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("all {MAX_CORRUPT_AUTH_COPIES} corrupt auth backup slots are occupied"),
+        )
+    })?;
     let (staged, mut file) = loop {
         let attempt = PRESERVE_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let staged = home.join(format!(
@@ -107,19 +146,14 @@ fn preserve_corrupt(home: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
         // An exclusive link publishes the complete copy without replacing
         // an earlier copy or following a symlink at the destination.
-        match fs::hard_link(&staged, path) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                verify_preserved_copy(path, bytes)
-            }
-            result => result,
-        }
+        fs::hard_link(&staged, &path)
     })();
     drop(file);
     let cleanup = fs::remove_file(staged);
     result.and(cleanup)?;
     #[cfg(unix)]
     fs::File::open(home)?.sync_all()?;
-    Ok(())
+    Ok(path)
 }
 
 /// Read the store before saving new credentials. If decoding fails, durably
@@ -130,13 +164,12 @@ pub fn read_for_credential_save(home: &Path) -> io::Result<Option<Value>> {
         AuthStore::Missing => Ok(None),
         AuthStore::Valid(store) => Ok(Some(store)),
         AuthStore::Corrupt(bytes) => {
-            let path = home.join(CORRUPT_AUTH_STORE_NAME);
-            preserve_corrupt(home, &path, &bytes).map_err(|error| {
+            let path = preserve_corrupt(home, &bytes).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!(
-                        "cannot preserve corrupt auth.json at {}: {error}",
-                        path.display()
+                        "cannot preserve corrupt auth.json in {}: {error}",
+                        home.display()
                     ),
                 )
             })?;
@@ -146,5 +179,52 @@ pub fn read_for_credential_save(home: &Path) -> io::Result<Option<Value>> {
             );
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_bounded_copies_and_reuses_an_identical_copy_at_capacity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let names: Vec<_> = corrupt_auth_store_names().collect();
+        for (index, name) in names.iter().enumerate() {
+            let bytes = [b'{', index as u8];
+            fs::write(&path, bytes).expect("seed corrupt auth");
+            assert!(read_for_credential_save(home).expect("preserve").is_none());
+            assert_eq!(
+                fs::read(home.join(name)).expect("read preserved copy"),
+                bytes
+            );
+        }
+
+        fs::write(&path, b"{one-too-many").expect("seed new corruption");
+        let err = read_for_credential_save(home).expect_err("all slots occupied");
+        assert!(
+            err.to_string()
+                .contains("all 8 corrupt auth backup slots are occupied")
+        );
+        assert_eq!(fs::read(&path).expect("original bytes"), b"{one-too-many");
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(
+                fs::read(home.join(name)).expect("read preserved copy"),
+                [b'{', index as u8]
+            );
+        }
+
+        fs::write(&path, [b'{', 1]).expect("repeat a numbered corruption");
+        assert!(
+            read_for_credential_save(home)
+                .expect("reuse at capacity")
+                .is_none()
+        );
+        assert_eq!(
+            fs::read_dir(home).expect("list copies").count(),
+            names.len() + 1
+        );
     }
 }

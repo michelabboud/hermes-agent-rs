@@ -2272,16 +2272,7 @@ impl AgentCronRunner {
     /// platform and never run a turn.
     pub async fn tick_profile(&self, home: &Path, now: &Zoned) -> CronResult<Vec<TurnDueJob>> {
         let started = Instant::now();
-        let due: Vec<Job> = {
-            let store = Self::open_store(home)?;
-            let mut jobs = Vec::new();
-            for job_id in store.due_job_ids(now)? {
-                if let Some(job) = store.get_job(&job_id)? {
-                    jobs.push(job);
-                }
-            }
-            jobs
-        };
+        let due = crate::CronReader::open(&home.join("cron.db"))?.due_jobs(now)?;
         // Emergency-stop fence BEFORE any claim (operator pause):
         // skip the whole tick honestly — no attempt booked, no
         // schedule advanced, the slot fires on a later tick once
@@ -2890,7 +2881,7 @@ fn attempt_temp_attempt_id(name: &str) -> Option<&str> {
 
 /// Fresh snapshot of one job in a short-lived store scope.
 fn jobs_fresh(home: &Path, job_id: &str) -> CronResult<Job> {
-    AgentCronRunner::open_store(home)?
+    crate::CronReader::open(&home.join("cron.db"))?
         .get_job(job_id)?
         .ok_or_else(|| CronError::NotFound(format!("job {job_id} vanished")))
 }

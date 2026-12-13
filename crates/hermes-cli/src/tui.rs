@@ -9047,12 +9047,28 @@ pub(crate) fn cron_resolve_id(
     if store.get_job(token).map_err(|e| e.to_string())?.is_some() {
         return Ok(token.to_owned());
     }
-    let matches: Vec<String> = store
-        .list_jobs()
-        .map_err(|e| e.to_string())?
+    cron_job_by_prefix(store.list_jobs().map_err(|e| e.to_string())?, token).map(|job| job.id)
+}
+
+pub(crate) fn cron_read_job(
+    path: &std::path::Path,
+    token: &str,
+) -> Result<hermes_cron::Job, String> {
+    let reader = hermes_cron::CronReader::open(path)
+        .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
+    if let Some(job) = reader.get_job(token).map_err(|e| e.to_string())? {
+        return Ok(job);
+    }
+    cron_job_by_prefix(reader.list_jobs().map_err(|e| e.to_string())?, token)
+}
+
+fn cron_job_by_prefix(
+    jobs: Vec<hermes_cron::Job>,
+    token: &str,
+) -> Result<hermes_cron::Job, String> {
+    let matches: Vec<_> = jobs
         .into_iter()
-        .map(|job| job.id)
-        .filter(|id| id.starts_with(token))
+        .filter(|job| job.id.starts_with(token))
         .collect();
     match matches.len() {
         1 => Ok(matches.into_iter().next().expect("len checked")),
@@ -9061,7 +9077,7 @@ pub(crate) fn cron_resolve_id(
             "Ambiguous job prefix {token}; matches: {}",
             matches
                 .iter()
-                .map(|id| id.chars().take(8).collect::<String>())
+                .map(|job| job.id.chars().take(8).collect::<String>())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -9200,31 +9216,14 @@ fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
         app.push_system(&["No scheduled jobs yet. Nothing was changed.".to_owned()]);
         return SlashOutcome::Handled;
     }
-    let store = match hermes_cron::CronStore::open(&db_path) {
-        Ok(store) => store,
-        Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let id = match cron_resolve_id(&store, token) {
-        Ok(id) => id,
+    let job = match cron_read_job(&db_path, token) {
+        Ok(job) => job,
         Err(e) => {
             app.push_system(&[e]);
             return SlashOutcome::Handled;
         }
     };
-    let job = match store.get_job(&id) {
-        Ok(Some(job)) => job,
-        Ok(None) => {
-            app.push_system(&[format!("No such job {token}.")]);
-            return SlashOutcome::Handled;
-        }
-        Err(e) => {
-            app.push_system(&[format!("Cannot read cron job: {e}")]);
-            return SlashOutcome::Handled;
-        }
-    };
+    let id = job.id.clone();
     let short: String = id.chars().take(8).collect();
     if job.platform != "local" {
         app.push_system(&[format!(
@@ -9260,6 +9259,13 @@ fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
         }
     };
     let now = jiff::ZonedDateTime::now();
+    let store = match hermes_cron::CronStore::open(&db_path) {
+        Ok(store) => store,
+        Err(e) => {
+            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
+            return SlashOutcome::Handled;
+        }
+    };
     let claim = match store.claim_manual(&id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
     {
         Ok(claim) => claim,
@@ -9477,15 +9483,9 @@ pub(crate) fn format_cron_lines(jobs: &[hermes_cron::Job], include_all: bool) ->
 /// already exists (never creates one on read) and lists its jobs.
 /// Mutations stay honest sub-notices in the arm.
 fn cron_lines(profile_home: &std::path::Path) -> Vec<String> {
-    let db = profile_home.join("cron.db");
-    if !db.exists() {
-        return vec!["No scheduled jobs.".to_owned()];
-    }
-    let store = match hermes_cron::CronStore::open(&db) {
-        Ok(store) => store,
-        Err(e) => return vec![format!("Cannot open cron store: {e}")],
-    };
-    match store.list_jobs() {
+    match hermes_cron::CronReader::open(&profile_home.join("cron.db"))
+        .and_then(|reader| reader.list_jobs())
+    {
         Err(e) => vec![format!("Cannot list cron jobs: {e}")],
         Ok(jobs) => format_cron_lines(&jobs, true),
     }
@@ -12979,23 +12979,16 @@ pub(crate) fn curator_save_state(
 /// Skill names referenced by any cron job — its structured
 /// `skills` list first, plus whole-word payload matches for legacy
 /// rows — treated as pinned by curator transitions (upstream
-/// `_cron_referenced_skills`). Best-effort: a missing or unreadable
-/// cron store yields an empty set.
+/// `_cron_referenced_skills`). Missing stores are empty. An unreadable
+/// store prevents the curator from establishing which skills are protected.
 pub(crate) fn cron_referenced_skill_names(
     home: &std::path::Path,
     known: &[String],
-) -> std::collections::HashSet<String> {
-    let db = home.join("cron.db");
-    if !db.is_file() {
-        return std::collections::HashSet::new();
-    }
-    let Ok(store) = hermes_cron::CronStore::open(&db) else {
-        return std::collections::HashSet::new();
-    };
-    let Ok(jobs) = store.list_jobs() else {
-        return std::collections::HashSet::new();
-    };
-    known
+) -> Result<std::collections::HashSet<String>, String> {
+    let jobs = hermes_cron::CronReader::open(&home.join("cron.db"))
+        .and_then(|reader| reader.list_jobs())
+        .map_err(|e| format!("cannot list cron jobs for referenced skills: {e}"))?;
+    Ok(known
         .iter()
         .filter(|name| {
             jobs.iter().any(|job| {
@@ -13007,7 +13000,7 @@ pub(crate) fn cron_referenced_skill_names(
             })
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// `(enabled, keep)` from `curator.backup.*` (defaults true / 2,
@@ -13280,7 +13273,13 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         }
     };
     let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
-    let protected = cron_referenced_skill_names(home, &known_names);
+    let protected = match cron_referenced_skill_names(home, &known_names) {
+        Ok(protected) => protected,
+        Err(e) => {
+            app.push_system(&[format!("curator: {e}. Nothing was changed.")]);
+            return;
+        }
+    };
     let now_epoch = now_epoch_s() as i64;
     let started = std::time::Instant::now();
     // Pre-change snapshot on real runs (never dry-run). Failure

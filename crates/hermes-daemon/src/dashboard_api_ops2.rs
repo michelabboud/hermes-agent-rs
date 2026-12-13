@@ -3160,15 +3160,9 @@ pub async fn list_delegations(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let db = home.join("cron.db");
-    if !db.exists() {
-        return Json(json!({ "delegations": [] })).into_response();
-    }
-    let store = match hermes_cron::CronStore::open(&db) {
-        Ok(s) => s,
-        Err(e) => return server_err(format!("open own cron.db: {e}")),
-    };
-    match store.list_delegations() {
+    let records = hermes_cron::CronReader::open(&home.join("cron.db"))
+        .and_then(|reader| reader.list_delegations());
+    match records {
         Ok(records) => {
             let delegations: Vec<Value> = records.iter().map(delegation_json).collect();
             Json(json!({ "delegations": delegations })).into_response()
@@ -3186,15 +3180,9 @@ pub async fn get_delegation(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let db = home.join("cron.db");
-    if !db.exists() {
-        return not_found("no such delegation");
-    }
-    let store = match hermes_cron::CronStore::open(&db) {
-        Ok(s) => s,
-        Err(e) => return server_err(format!("open own cron.db: {e}")),
-    };
-    match store.get_delegation(&id) {
+    let records = hermes_cron::CronReader::open(&home.join("cron.db"))
+        .and_then(|reader| reader.get_delegation(&id));
+    match records {
         Ok(Some(record)) => Json(delegation_json(&record)).into_response(),
         Ok(None) => not_found("no such delegation"),
         Err(e) => server_err(format!("get delegation: {e}")),
@@ -4025,8 +4013,7 @@ mod tests {
         assert_eq!(body["delegations"].as_array().expect("rows").len(), 0);
         let db = dir.path().join("cron.db");
         {
-            // The store holds a writer flock; drop it before the handlers
-            // open their own short-lived store on the same file.
+            // Keep the persisted pending row after the seeding store closes.
             let store = hermes_cron::CronStore::open(&db).expect("cron store");
             let now = jiff::ZonedDateTime::now();
             store
@@ -4050,6 +4037,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["prompt"], "summarize the inbox");
+        assert_eq!(body["state"], "pending");
         let (status, _) = body_json(
             get_delegation(
                 State(state.clone()),
@@ -4060,6 +4048,59 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delegation_gets_bypass_a_live_writer_lease() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("writer");
+        let now = jiff::ZonedDateTime::now();
+        store
+            .create_delegation("live", "in flight", None, &now)
+            .expect("create");
+        store
+            .transition_delegation(
+                "live",
+                hermes_cron::DelegationState::Pending,
+                hermes_cron::DelegationState::Running,
+                None,
+                None,
+                &now,
+            )
+            .expect("start");
+
+        let runtime = tokio::runtime::Handle::current();
+        let requests = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move {
+                let list = body_json(
+                    list_delegations(State(state.clone()), uri("/api/delegations")).await,
+                )
+                .await;
+                let detail = body_json(
+                    get_delegation(
+                        State(state),
+                        uri("/api/delegations/live"),
+                        AxPath("live".to_owned()),
+                    )
+                    .await,
+                )
+                .await;
+                (list, detail)
+            })
+        });
+        let responses = tokio::time::timeout(std::time::Duration::from_secs(5), requests).await;
+        let recorded = store.get_delegation("live").unwrap().unwrap();
+        drop(store);
+        let ((list_status, list), (detail_status, detail)) = responses
+            .expect("both GETs finish while the writer still holds its lease")
+            .expect("requests complete");
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(detail_status, StatusCode::OK);
+        assert_eq!(list["delegations"][0]["state"], "running");
+        assert_eq!(detail["state"], "running");
+        assert_eq!(recorded.state, hermes_cron::DelegationState::Running);
+        assert_eq!(recorded.finished_ts, None);
     }
 
     #[tokio::test]

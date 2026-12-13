@@ -629,18 +629,12 @@ fn measured_idle_secs(info: &ProfileInfo, now_epoch: i64, process_start_epoch: i
 /// Skill names referenced by any cron job (structured `skills`
 /// list, plus whole-word payload matches) — treated as protected
 /// by the transitions (upstream `_cron_referenced_skills`; the
-/// CLI's `cron_referenced_skill_names` composition). Best-effort:
-/// a missing/unreadable cron store yields an empty set (warned
-/// once by the caller on failure). Never creates `cron.db`.
+/// CLI's `cron_referenced_skill_names` composition). A missing
+/// store yields an empty set, and unreadable stores report errors.
 fn cron_referenced_skill_names(home: &Path, known: &[String]) -> Result<HashSet<String>, String> {
     let db = home.join("cron.db");
-    if !db.is_file() {
-        return Ok(HashSet::new());
-    }
-    let store =
-        hermes_cron::CronStore::open(&db).map_err(|e| format!("cannot open cron store: {e}"))?;
-    let jobs = store
-        .list_jobs()
+    let jobs = hermes_cron::CronReader::open(&db)
+        .and_then(|reader| reader.list_jobs())
         .map_err(|e| format!("cannot list cron jobs: {e}"))?;
     Ok(known
         .iter()

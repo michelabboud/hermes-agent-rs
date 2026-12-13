@@ -4364,6 +4364,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn oauth_saves_rotated_tokens_after_two_different_corruptions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        let first = b"{first-invalid-fixture";
+        let second = b"{second-invalid-fixture";
+        std::fs::write(&path, first).expect("first corruption");
+        save_codex_tokens(&auth, "initial-access", "initial-refresh").expect("first save");
+        std::fs::write(&path, second).expect("second corruption");
+        save_codex_tokens(&auth, "rotated-access", "rotated-refresh").expect("second save");
+        let store = load_auth_store(home).unwrap().unwrap();
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "rotated-refresh"
+        );
+        let original = home.join("auth.json.corrupt");
+        let numbered = home.join("auth.json.corrupt.1");
+        assert_eq!(std::fs::read(&original).unwrap(), first);
+        assert_eq!(std::fs::read(&numbered).unwrap(), second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for copy in [&original, &numbered] {
+                assert_eq!(
+                    std::fs::metadata(copy).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        std::fs::write(&path, second).expect("repeat the second corruption");
+        save_codex_tokens(&auth, "retry-access", "retry-refresh").expect("reuse numbered copy");
+        assert!(!home.join("auth.json.corrupt.2").exists());
+        assert_eq!(std::fs::read(&original).unwrap(), first);
+        assert_eq!(std::fs::read(&numbered).unwrap(), second);
+    }
+
     #[cfg(unix)]
     #[test]
     fn oauth_save_refuses_a_preserved_copy_symlink_without_modifying_auth() {

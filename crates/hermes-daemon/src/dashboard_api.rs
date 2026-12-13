@@ -3800,19 +3800,20 @@ pub async fn list_cron_jobs(State(state): State<DashboardState>, uri: axum::http
     };
     let mut jobs = Vec::new();
     for (name, home) in profiles {
-        let db = cron_db_of(&home);
-        if !db.exists() {
-            continue;
-        }
-        if let Ok(store) = hermes_cron::CronStore::open(&db)
-            && let Ok(listed) = store.list_jobs()
+        let listed = match hermes_cron::CronReader::open(&cron_db_of(&home))
+            .and_then(|reader| reader.list_jobs())
         {
-            jobs.extend(
-                listed
-                    .iter()
-                    .map(|job| job_json(job, &name, state.scheduler_active())),
-            );
-        }
+            Ok(listed) => listed,
+            Err(e) => {
+                eprintln!("hermes-agent dashboard: cannot list cron jobs for profile {name}: {e}");
+                continue;
+            }
+        };
+        jobs.extend(
+            listed
+                .iter()
+                .map(|job| job_json(job, &name, state.scheduler_active())),
+        );
     }
     // SPA getCronJobs expects a bare CronJob[] array (see list_skills).
     Json(json!(jobs)).into_response()
@@ -3822,17 +3823,14 @@ fn find_job_profile(
     state: &DashboardState,
     job_id: &str,
     requested: Option<&str>,
-) -> ApiResult<(String, PathBuf, hermes_cron::CronStore)> {
+) -> ApiResult<(String, PathBuf, hermes_cron::Job)> {
     let profiles = cron_profiles(state, requested.or(Some("all")))?;
     for (name, home) in profiles {
-        let db = cron_db_of(&home);
-        if !db.exists() {
-            continue;
-        }
-        let store = hermes_cron::CronStore::open(&db)
-            .map_err(|e| server_err(format!("open cron.db: {e}")))?;
-        if let Ok(Some(_)) = store.get_job(job_id) {
-            return Ok((name, home, store));
+        let job = hermes_cron::CronReader::open(&cron_db_of(&home))
+            .and_then(|reader| reader.get_job(job_id))
+            .map_err(|e| server_err(format!("get cron job: {e}")))?;
+        if let Some(job) = job {
+            return Ok((name, home, job));
         }
     }
     Err(not_found("no such cron job"))
@@ -3845,11 +3843,7 @@ pub async fn get_cron_job(
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     match find_job_profile(&state, &id, query.profile.as_deref()) {
-        Ok((name, _, store)) => match store.get_job(&id) {
-            Ok(Some(job)) => Json(job_json(&job, &name, state.scheduler_active())).into_response(),
-            Ok(None) => not_found("no such cron job"),
-            Err(e) => server_err(format!("get cron job: {e}")),
-        },
+        Ok((name, _, job)) => Json(job_json(&job, &name, state.scheduler_active())).into_response(),
         Err(e) => e,
     }
 }
@@ -3950,9 +3944,13 @@ pub async fn pause_cron_job(
     pause: bool,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (name, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, _) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
+    };
+    let store = match hermes_cron::CronStore::open(&cron_db_of(&home)) {
+        Ok(store) => store,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
     };
     let now = jiff::ZonedDateTime::now();
     let result = if pause {
@@ -3972,9 +3970,13 @@ pub async fn delete_cron_job(
     AxPath(id): AxPath<String>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (_, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (_, home, _) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
+    };
+    let store = match hermes_cron::CronStore::open(&cron_db_of(&home)) {
+        Ok(store) => store,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
     };
     match store.delete_job(&id) {
         Ok(true) => Json(json!({ "ok": true })).into_response(),
@@ -4016,9 +4018,13 @@ pub async fn update_cron_job(
     Json(body): Json<Value>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (name, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, _) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
+    };
+    let store = match hermes_cron::CronStore::open(&cron_db_of(&home)) {
+        Ok(store) => store,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
     };
     let job = match store.get_job(&id) {
         Ok(Some(job)) => job,
@@ -4270,16 +4276,10 @@ pub async fn trigger_cron_job(
         Ok(extra) => extra,
         Err(refusal) => return refusal,
     };
-    let (name, home, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, job) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return trigger_envelope(e).await,
     };
-    let job = match store.get_job(&id) {
-        Ok(Some(job)) => job,
-        Ok(None) => return trigger_envelope(not_found("no such cron job")).await,
-        Err(e) => return trigger_envelope(server_err(format!("get cron job: {e}"))).await,
-    };
-    drop(store);
     let port = state.cron_turn_port().unwrap_or_else(|| {
         crate::cron_ticker::production_port(
             &root_of(&state),

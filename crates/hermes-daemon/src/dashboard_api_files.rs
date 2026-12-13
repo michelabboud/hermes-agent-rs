@@ -145,7 +145,7 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lowered.starts_with("config.yaml.hermes-")
         || lowered.starts_with("config.yaml.tmp-")
         || lowered.starts_with("auth.json.tmp-")
-        || lowered.starts_with(hermes_store::auth_store::CORRUPT_AUTH_STORE_TEMP_PREFIX)
+        || lowered.starts_with(hermes_store::auth_store::CORRUPT_AUTH_STORE_PREFIX)
         || lowered.starts_with(".anthropic_oauth.json.tmp-")
         || lowered.starts_with(".anthropic_oauth.json.tmp.")
         || lowered.starts_with(".upload.tmp-")
@@ -4228,6 +4228,9 @@ mod tests {
         let state = test_state(dir.path());
         for name in [
             "auth.json.corrupt",
+            "auth.json.corrupt.1",
+            "AUTH.JSON.CORRUPT.2",
+            "auth.json.corrupt.1.import-tmp",
             "auth.json.corrupt.tmp-1-0",
             "auth.json.tmp-1-0",
             ".anthropic_oauth.json.tmp-1-1",
