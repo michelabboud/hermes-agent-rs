@@ -786,12 +786,21 @@ async fn security_audit(State(state): State<DashboardState>, uri: Uri) -> Respon
 // Python shape: {enabled,paused,interval_hours,last_run_at,
 // min_idle_hours,stale_after_days,archive_after_days}. Settings come
 // from the config `curator:` section (Python defaults when absent);
-// paused/last_run_at also honor <home>/skills/.curator_state, the
-// Python scheduler state file. PUT paused writes both places.
+// both curator runners read paused from <home>/skills/.curator_state.
 
-fn curator_state(home: &Path) -> Value {
-    let text = read_text_opt(&home.join("skills").join(".curator_state"));
-    serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}))
+fn curator_state(home: &Path) -> ApiResult<Value> {
+    let path = crate::curator_driver::curator_state_path(home);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(server_err(format!("cannot read curator state: {e}"))),
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    match serde_json::from_str(text) {
+        Ok(state @ Value::Object(_)) => Ok(state),
+        Ok(_) => Err(server_err("curator state is not a JSON object")),
+        Err(e) => Err(server_err(format!("cannot decode curator state: {e}"))),
+    }
 }
 
 fn bounded_count(config: &Value, key: &str, default: i64) -> i64 {
@@ -809,12 +818,11 @@ async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
         Err(resp) => return resp,
     };
     let section = config.get("curator").cloned().unwrap_or_else(|| json!({}));
-    let state_file = curator_state(&home);
-    let paused = section
-        .get("paused")
-        .and_then(Value::as_bool)
-        .or_else(|| state_file.get("paused").and_then(Value::as_bool))
-        .unwrap_or(false);
+    let state_file = match curator_state(&home) {
+        Ok(state_file) => state_file,
+        Err(resp) => return resp,
+    };
+    let paused = state_file.get("paused").and_then(Value::as_bool) == Some(true);
     let last_run_at = state_file
         .get("last_run_at")
         .cloned()
@@ -899,46 +907,53 @@ async fn set_curator_paused(
     let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
         return bad("paused must be a boolean");
     };
-    let _lock = match lock_profile_config(&home) {
-        Ok(lock) => lock,
-        Err(e) => return e,
+    let state_path = crate::curator_driver::curator_state_path(&home);
+    if let Some(parent) = state_path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        return server_err(format!("cannot create curator state directory: {e}"));
+    }
+    // Keep simultaneous dashboard writers serialized without
+    // running recovery for unrelated profile config files.
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        lock_options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let lock_file = match lock_options.open(state_path.with_extension("lock")) {
+        Ok(file) => file,
+        Err(e) => return server_err(format!("cannot open curator pause lock: {e}")),
     };
-    let mut config = match read_config(&home) {
-        Ok(c) => c,
+    let mut lock = fd_lock::RwLock::new(lock_file);
+    let _guard = match lock.try_write() {
+        Ok(guard) => guard,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return err(
+                StatusCode::CONFLICT,
+                "Another curator pause request is in progress",
+            );
+        }
+        Err(e) => return server_err(format!("cannot lock curator pause state: {e}")),
+    };
+    let mut state_file = match curator_state(&home) {
+        Ok(state_file) => state_file,
         Err(resp) => return resp,
     };
-    if !config.is_object() {
-        config = json!({});
-    }
+    state_file["paused"] = json!(paused);
+    let mut text = match serde_json::to_string_pretty(&state_file) {
+        Ok(text) => text,
+        Err(e) => return server_err(format!("cannot encode curator state: {e}")),
+    };
+    text.push('\n');
+    if let Err(e) = hermes_config::atomic_write_preserving_mode(&state_path, text.as_bytes(), 0o644)
     {
-        let obj = config.as_object_mut().expect("object config");
-        let section = obj.entry("curator".to_owned()).or_insert_with(|| json!({}));
-        if !section.is_object() {
-            *section = json!({});
-        }
-        section
-            .as_object_mut()
-            .expect("object curator section")
-            .insert("paused".to_owned(), json!(paused));
-    }
-    if let Err(resp) = write_config_locked(&home, &config) {
-        return resp;
-    }
-    // Mirror into Python's scheduler state file when present in shape.
-    let mut state_file = curator_state(&home);
-    if !state_file.is_object() {
-        state_file = json!({});
-    }
-    state_file
-        .as_object_mut()
-        .expect("object curator state")
-        .insert("paused".to_owned(), json!(paused));
-    let state_path = home.join("skills").join(".curator_state");
-    if let Some(parent) = state_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&state_file) {
-        let _ = hermes_config::atomic_write_preserving_mode(&state_path, text.as_bytes(), 0o644);
+        return server_err(format!("cannot write curator state: {e}"));
     }
     Json(json!({ "ok": true, "paused": paused })).into_response()
 }
@@ -1806,6 +1821,124 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(run_body["ok"], true);
         assert_eq!(run_body["status"], "skipped_disabled");
+    }
+
+    #[tokio::test]
+    async fn curator_pause_failure_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = b"curator:\n  enabled: true\n  paused: false\n";
+        std::fs::write(home.join("config.yaml"), config).unwrap();
+        // A directory at the state-file path prevents replacing it
+        // with an atomically written state file.
+        std::fs::create_dir_all(home.join("skills/.curator_state")).unwrap();
+        let state = test_state(home);
+        let response = set_curator_paused(
+            State(state.clone()),
+            uri("/api/curator/paused"),
+            Json(json!({"paused": true})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+        assert!(home.join("skills/.curator_state").is_dir());
+        assert!(!home.join("config.yaml.lock").exists());
+        let response = get_curator(State(state), uri("/api/curator")).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn curator_pause_write_error_keeps_the_previous_effective_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Root can publish into a read-only directory. The directory
+        // collision test also covers state I/O failure under root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = b"curator:\n  enabled: true\n";
+        std::fs::write(home.join("config.yaml"), config).unwrap();
+        let skills = home.join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        let state_path = skills.join(".curator_state");
+        let original_state = br#"{"paused":false,"run_count":7}"#;
+        std::fs::write(&state_path, original_state).unwrap();
+        // The pause lock remains writable, so failure happens while
+        // creating the temp file for the state publication itself.
+        std::fs::File::create(state_path.with_extension("lock")).unwrap();
+        let original_mode = std::fs::metadata(&skills).unwrap().permissions();
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let state = test_state(home);
+        let response = set_curator_paused(
+            State(state.clone()),
+            uri("/api/curator/paused"),
+            Json(json!({"paused": true})),
+        )
+        .await;
+        std::fs::set_permissions(&skills, original_mode).unwrap();
+
+        let (status, body) = body_and_status(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cannot write curator state")
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), original_state);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+        let get = body_json(get_curator(State(state), uri("/api/curator")).await).await;
+        assert_eq!(get["paused"], false);
+    }
+
+    #[tokio::test]
+    async fn curator_pause_state_governs_get_manual_run_and_ticker() {
+        use crate::curator_driver::{CuratorDriver, CuratorProfileOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = b"curator:\n  enabled: true\n  paused: false\n  consolidate: false\n";
+        std::fs::write(home.join("config.yaml"), config).unwrap();
+        std::fs::create_dir(home.join("skills")).unwrap();
+        std::fs::write(
+            home.join("skills/.curator_state"),
+            br#"{"paused":true,"run_count":7}"#,
+        )
+        .unwrap();
+        let state = test_state(home);
+        let get = body_json(get_curator(State(state.clone()), uri("/api/curator")).await).await;
+        assert_eq!(get["paused"], true);
+        let manual =
+            body_json(run_curator(State(state.clone()), uri("/api/curator/run")).await).await;
+        assert_eq!(manual["status"], "skipped_paused");
+        let mut driver = CuratorDriver::production_with_env_snapshot(
+            home.to_path_buf(),
+            None,
+            state.env_snapshot(),
+        );
+        let report = driver.tick_cycle_at(now_unix_s() as i64);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedPaused)
+        );
+
+        let response = set_curator_paused(
+            State(state.clone()),
+            uri("/api/curator/paused"),
+            Json(json!({"paused": false})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let get = body_json(get_curator(State(state), uri("/api/curator")).await).await;
+        assert_eq!(get["paused"], false);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(home.join("skills/.curator_state")).unwrap())
+                .unwrap();
+        assert_eq!(saved["run_count"], 7);
+        assert_eq!(saved["paused"], false);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
     }
 
     #[tokio::test]

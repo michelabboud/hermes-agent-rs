@@ -540,25 +540,33 @@ impl WhatsAppAdapter {
             .map_err(AdapterError::Unavailable)?;
         let addrs = self.resolve_bridge_addrs(&url).await?;
         let proof_url = bridge_url(&url, "auth-proof");
-        let (addr, challenge, resp) = tokio::time::timeout(BRIDGE_PROOF_TIMEOUT, async {
-            let mut addrs = addrs.into_iter().peekable();
-            loop {
-                let addr = addrs
-                    .next()
-                    .expect("resolver returned at least one address");
-                let challenge = bridge_challenge()?;
-                let request = HttpRequest::new("GET", &proof_url)
-                    .header("X-Hermes-Bridge-Challenge", &challenge)
-                    .pinned(vec![addr]);
-                match self.transport.request(request).await {
-                    Ok(resp) => return Ok((addr, challenge, resp)),
-                    Err(TransportError::Network(_)) if addrs.peek().is_some() => continue,
-                    Err(err) => return Err(self.tx_err(&err)),
-                }
+        let deadline = tokio::time::Instant::now() + BRIDGE_PROOF_TIMEOUT;
+        let timed_out = || AdapterError::Unavailable("whatsapp bridge auth-proof timed out".into());
+        let mut addrs = addrs.into_iter();
+        let (addr, challenge, resp) = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
             }
-        })
-        .await
-        .map_err(|_| AdapterError::Unavailable("whatsapp bridge auth-proof timed out".into()))??;
+            // Reserve a share of the remaining time for every address,
+            // including when the current listener accepts but never replies.
+            let candidates = u32::try_from(addrs.len()).unwrap_or(u32::MAX);
+            let addr = addrs
+                .next()
+                .expect("resolver returned at least one address");
+            let attempt = remaining / candidates;
+            let challenge = bridge_challenge()?;
+            let request = HttpRequest::new("GET", &proof_url)
+                .header("X-Hermes-Bridge-Challenge", &challenge)
+                .pinned(vec![addr]);
+            let attempt_deadline = deadline - (remaining - attempt);
+            match tokio::time::timeout_at(attempt_deadline, self.transport.request(request)).await {
+                Ok(Ok(resp)) => break (addr, challenge, resp),
+                Ok(Err(TransportError::Network(_))) | Err(_) if addrs.len() > 0 => continue,
+                Ok(Err(err)) => return Err(self.tx_err(&err)),
+                Err(_) => return Err(timed_out()),
+            }
+        };
         if resp.status != 200 {
             return Err(AdapterError::Unavailable(format!(
                 "whatsapp bridge auth-proof refused with HTTP {}; {BRIDGE_PROVISIONING_REFUSAL}",
@@ -1812,10 +1820,20 @@ mod tests {
 
     #[tokio::test]
     async fn proof_can_try_another_address_after_a_network_failure() {
+        assert_proof_tries_second_address(false).await;
+    }
+
+    #[tokio::test]
+    async fn proof_can_try_another_address_after_a_timeout() {
+        assert_proof_tries_second_address(true).await;
+    }
+
+    async fn assert_proof_tries_second_address(first_hangs: bool) {
         let unavailable = std::net::SocketAddr::from(([127, 0, 0, 2], 3000));
         let available = std::net::SocketAddr::from(([127, 0, 0, 1], 3000));
         struct Bridge {
             unavailable: std::net::SocketAddr,
+            first_hangs: bool,
             received: Mutex<Vec<(Vec<std::net::SocketAddr>, bool)>>,
         }
         #[async_trait::async_trait]
@@ -1826,6 +1844,9 @@ mod tests {
                     req.header_value("authorization").is_some(),
                 ));
                 if req.connect_addrs == [self.unavailable] {
+                    if self.first_hangs {
+                        return std::future::pending().await;
+                    }
                     return Err(TransportError::Network(
                         "unavailable fixture address".into(),
                     ));
@@ -1839,6 +1860,7 @@ mod tests {
         }
         let transport = Arc::new(Bridge {
             unavailable,
+            first_hangs,
             received: Mutex::new(Vec::new()),
         });
         let adapter = WhatsAppAdapter::with_resolver(

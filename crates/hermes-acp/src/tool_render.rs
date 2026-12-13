@@ -38,6 +38,7 @@
 //!   builders/formatters instead of invented diffs. The
 //!   [`crate::types::ToolCallContent::Diff`] wire variant exists.
 
+use hermes_agent::turn_factory::base64url_decode;
 use serde_json::{Map, Value};
 
 use crate::types::{AgentPlanUpdate, PlanEntry, ToolCallContent, ToolCallLocation};
@@ -1198,7 +1199,7 @@ fn run_end(chars: &[char], start: usize) -> usize {
     k
 }
 
-/// Mask a JWT-shaped `a.b.c` triple at `i` (upstream JWT pass).
+/// Mask a compact JWT at `i` only when its JOSE header decodes.
 fn try_mask_jwt(chars: &[char], i: usize) -> Option<usize> {
     if i > 0 {
         let p = chars[i - 1];
@@ -1212,12 +1213,15 @@ fn try_mask_jwt(chars: &[char], i: usize) -> Option<usize> {
     }
     let s2 = e1 + 1;
     let e2 = run_end(chars, s2);
-    if e2 - s2 < 8 || chars.get(e2) != Some(&'.') {
+    if e2 == s2 || chars.get(e2) != Some(&'.') {
         return None;
     }
     let s3 = e2 + 1;
     let e3 = run_end(chars, s3);
-    if e3 - s3 < 8 {
+    let encoded: String = chars[i..e1].iter().collect();
+    let header: Value = serde_json::from_slice(&base64url_decode(&encoded)?).ok()?;
+    let alg = header.get("alg")?.as_str()?;
+    if alg.is_empty() || (e3 == s3 && alg != "none") {
         return None;
     }
     Some(e3)
@@ -2016,6 +2020,10 @@ pub fn extract_locations(arguments: &Args) -> Vec<ToolCallLocation> {
     let Some(path_value) = arguments.get("path").filter(|v| truthy(v)) else {
         return Vec::new();
     };
+    let path = py_str(path_value);
+    if mask_credentials(&path) != path {
+        return Vec::new();
+    }
     let line = ["offset", "line"]
         .iter()
         .filter_map(|k| arguments.get(*k))
@@ -2023,12 +2031,7 @@ pub fn extract_locations(arguments: &Args) -> Vec<ToolCallLocation> {
         .and_then(as_int)
         .filter(|n| *n > 0)
         .map(|n| n as u64);
-    vec![ToolCallLocation {
-        // Locations are an emitted field class: mask credential
-        // shapes even when a caller passes unredacted arguments.
-        path: mask_credentials(&py_str(path_value)),
-        line,
-    }]
+    vec![ToolCallLocation { path, line }]
 }
 
 // --- start content (upstream _START_CONTENT_BUILDERS) ------------------------
@@ -2280,9 +2283,15 @@ fn has_start_builder(tool_name: &str) -> bool {
 /// `_build_tool_start` without the edit-diff branch): title,
 /// content, locations, raw input.
 pub fn build_start_render(tool_name: &str, arguments: &Value) -> StartRender {
-    // Redact field-aware BEFORE builders, previews, locations, or
-    // truncation see the arguments — live and replay share this.
-    let args = redact_args_for_tool(tool_name, &coerce_tool_args(arguments));
+    let original_args = coerce_tool_args(arguments);
+    let args = redact_args_for_tool(tool_name, &original_args);
+    // A location must point to the original file. A redacted path
+    // can still appear as text in the preview.
+    let locations = if original_args.get("path") == args.get("path") {
+        extract_locations(&args)
+    } else {
+        Vec::new()
+    };
     let args_value = Value::Object(args.clone());
     let (content, raw_input) = if has_start_builder(tool_name) {
         // read_file / web_extract builders are None upstream:
@@ -2310,7 +2319,7 @@ pub fn build_start_render(tool_name: &str, arguments: &Value) -> StartRender {
     StartRender {
         title: build_tool_title(tool_name, &args),
         content,
-        locations: extract_locations(&args),
+        locations,
         raw_input,
     }
 }
@@ -3942,11 +3951,47 @@ mod tests {
     }
 
     #[test]
+    fn locations_preserve_dotted_filenames_and_omit_redacted_paths() {
+        let path = "snapshot.20261213.20261214.json";
+        let render = build_start_render("read_file", &serde_json::json!({"path": path, "line": 4}));
+        assert_eq!(
+            render.locations,
+            vec![ToolCallLocation {
+                path: path.into(),
+                line: Some(4)
+            }]
+        );
+
+        let no_alg = "eyJ0eXAiOiJKV1QifQ.20261213.20261214";
+        assert_eq!(mask_credentials(no_alg), no_alg);
+
+        let jwt = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiJmaXh0dXJlIn0",
+            "fixturesignature",
+        ]
+        .join(".");
+        assert_eq!(mask_credentials(&jwt), "***");
+        for basename in [jwt, ["ghp_", "syntheticfixtureonly"].concat()] {
+            let path = format!("/work/{basename}.txt");
+            let render = build_start_render("read_file", &serde_json::json!({"path": path}));
+            assert!(render.locations.is_empty());
+            assert!(!start_blob(&render).contains(&basename));
+            assert!(extract_locations(&args(&[("path", &path)])).is_empty());
+        }
+    }
+
+    #[test]
     fn generic_tool_masks_secret_keys_and_shapes_in_start_and_complete() {
         let api_key = ["generic", "-", "s3cr3t", "-", "value", "-", "123"].concat();
         let auth = ["auth", "-", "s3cr3t", "-", "value", "-", "456"].concat();
         let akia = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
-        let jwt = ["aaaaaaaa", "bbbbbbbb", "cccccccc"].join(".");
+        let jwt = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiJmaXh0dXJlIn0",
+            "fixturesignature",
+        ]
+        .join(".");
         let args = serde_json::json!({
             "api_key": api_key,
             "count": 3,

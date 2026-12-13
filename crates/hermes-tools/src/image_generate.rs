@@ -702,7 +702,8 @@ pub(crate) fn safe_prefix(provider: &str, model: &str, fallback: &str) -> String
 ///   returned no addresses (`validation-incomplete`), a private
 ///   or non-public resolution, userinfo, non-https scheme,
 ///   IP-literal or loopback/metadata host, credentialed redirect,
-///   a transport pin refusal, or a transport-level DNS failure.
+///   a transport pin refusal, a transport-level DNS failure, or
+///   an exhausted redirect budget.
 ///   Fail closed: never echo the URL (it may carry credentials).
 ///   Reasons are static guard-class strings, never URL content.
 #[derive(Debug)]
@@ -940,7 +941,7 @@ pub(crate) async fn download_best_effort(
         };
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if hop >= IMAGE_MAX_REDIRECTS {
-                return DownloadOutcome::FetchFailed("too many redirects".into());
+                break;
             }
             let Some(location) = resp.header("location") else {
                 return DownloadOutcome::FetchFailed("redirect without location".into());
@@ -967,7 +968,7 @@ pub(crate) async fn download_best_effort(
         let ext = extension_for(kind, resp.header("content-type"), &current);
         return DownloadOutcome::Delivered(resp.body, ext);
     }
-    DownloadOutcome::FetchFailed("too many redirects".into())
+    DownloadOutcome::GuardRefused("validation-incomplete: too many redirects".into())
 }
 /// Upstream `_handle_image_generate` order: prompt check -> source
 /// confinement/inlining -> provider dispatch -> materialise -> envelope.
@@ -1596,6 +1597,34 @@ mod tests {
             "refused URLs must never be fetched: {:?}",
             fake.captured()
         );
+    }
+
+    #[tokio::test]
+    async fn exhausted_delivery_redirect_budget_is_a_guard_refusal() {
+        let fake = ScriptedTransport::new(
+            (0..=IMAGE_MAX_REDIRECTS)
+                .map(|hop| hermes_media::transport::HttpResponse {
+                    status: 302,
+                    headers: vec![("location".into(), format!("/image-{}.png", hop + 1))],
+                    body: vec![],
+                })
+                .collect(),
+        );
+        let resolver = public_resolver();
+        let got = download_best_effort(
+            &*fake,
+            "https://cdn.example.test/image-0.png",
+            IMAGE_SOURCE_MAX_BYTES,
+            Duration::from_secs(5),
+            "image",
+            Some(resolver.as_ref()),
+        )
+        .await;
+        assert!(matches!(
+            got,
+            DownloadOutcome::GuardRefused(reason) if reason.starts_with("validation-incomplete")
+        ));
+        assert_eq!(fake.captured().len(), IMAGE_MAX_REDIRECTS + 1);
     }
 
     #[tokio::test]

@@ -1597,7 +1597,14 @@ fn stage_handoff_artifacts(
     let store = if persist {
         let (_, canon_dir) = verified_task_attachment_dir(ctx, tid).map_err(refuse)?;
         let staging_dir = verified_staging_dir(&canon_dir).map_err(refuse)?;
-        Some((canon_dir, staging_dir))
+        let committed: HashSet<PathBuf> = ctx
+            .db
+            .list_attachments(tid)
+            .map_err(|e| refuse(format!("cannot read committed attachments ({e})")))?
+            .into_iter()
+            .map(|attachment| PathBuf::from(attachment.stored_path))
+            .collect();
+        Some((canon_dir, staging_dir, committed))
     } else {
         None
     };
@@ -1620,11 +1627,16 @@ fn stage_handoff_artifacts(
                     KANBAN_ATTACHMENT_MAX_BYTES / (1024 * 1024)
                 )));
             }
-            let Some((canon_dir, staging_dir)) = &store else {
+            let Some((canon_dir, staging_dir, committed)) = &store else {
                 durable.push(canon_src.to_string_lossy().into_owned());
                 continue;
             };
-            if canon_src.starts_with(canon_dir) && !canon_src.starts_with(staging_dir) {
+            // Another handoff can publish a file before its transaction
+            // commits, then unlink it if the transition is refused.
+            if canon_src.starts_with(canon_dir)
+                && !canon_src.starts_with(staging_dir)
+                && committed.contains(&canon_src)
+            {
                 durable.push(canon_src.to_string_lossy().into_owned());
                 continue;
             }
@@ -4762,6 +4774,53 @@ mod tests {
                 .exists(),
             "dry-run must not persist artifacts"
         );
+    }
+
+    #[tokio::test]
+    async fn handoff_copies_uncommitted_store_blob_and_reuses_committed_copy() {
+        let (_dir, home, registry) = setup();
+        let tid = create_task(&registry, "Race two handoffs").await;
+        let ctx = open_ctx(&KanbanToolConfig::new(&home)).unwrap();
+        let scratch = home.join("report.txt");
+        std::fs::write(&scratch, b"report bytes").unwrap();
+        let (first_paths, first_staged) = stage_handoff_artifacts(
+            &ctx,
+            "kanban_request_review",
+            &tid,
+            &[scratch.to_str().unwrap().to_owned()],
+            true,
+        )
+        .unwrap();
+
+        // The second handoff sees the published file before the first
+        // handoff commits. The first can still roll its publication back.
+        let (second_paths, second_staged) =
+            stage_handoff_artifacts(&ctx, "kanban_request_review", &tid, &first_paths, true)
+                .unwrap();
+        assert_ne!(first_paths, second_paths);
+        assert_eq!(second_staged.len(), 1);
+        let second = &second_staged[0];
+        ctx.db
+            .store_attachment(
+                &tid,
+                &hermes_kanban::StoreAttachment {
+                    filename: &second.filename,
+                    stored_path: &second.stored_path,
+                    content_type: None,
+                    size: second.size,
+                    uploaded_by: None,
+                },
+                ctx.now(),
+            )
+            .unwrap();
+        let _ = cleanup_staged(&first_staged, "first handoff refused".into());
+        assert!(!Path::new(&first_paths[0]).exists());
+        assert_eq!(std::fs::read(&second.dest).unwrap(), b"report bytes");
+
+        let (reused_paths, staged) =
+            stage_handoff_artifacts(&ctx, "kanban_complete", &tid, &second_paths, true).unwrap();
+        assert_eq!(reused_paths, second_paths);
+        assert!(staged.is_empty());
     }
 
     #[tokio::test]

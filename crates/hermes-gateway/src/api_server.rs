@@ -684,6 +684,7 @@ struct ChatIdempotencyEntry {
     fingerprint: String,
     response: Option<CachedChatResponse>,
     outcome: Option<TurnOutcome>,
+    stream_session_headers: Option<HeaderMap>,
     pending: bool,
     owner_token: Option<String>,
 }
@@ -694,6 +695,7 @@ impl ChatIdempotencyEntry {
             fingerprint,
             response: None,
             outcome: None,
+            stream_session_headers: None,
             pending: true,
             owner_token: Some(owner_token),
         }
@@ -708,6 +710,7 @@ impl ChatIdempotencyEntry {
             fingerprint,
             response,
             outcome,
+            stream_session_headers: None,
             pending: false,
             owner_token: None,
         }
@@ -1860,6 +1863,7 @@ struct ChatSettlement {
     scoped_key: String,
     owner_token: String,
     fingerprint: String,
+    session_headers: HeaderMap,
 }
 
 /// Spawn a turn execution for a chat request and return its event
@@ -1897,11 +1901,14 @@ fn spawn_turn(
                     settlement.state.settle_chat_idempotency(
                         &settlement.scoped_key,
                         &settlement.owner_token,
-                        ChatIdempotencyEntry::completed(
-                            settlement.fingerprint.clone(),
-                            None,
-                            Some(outcome.clone()),
-                        ),
+                        ChatIdempotencyEntry {
+                            stream_session_headers: Some(settlement.session_headers.clone()),
+                            ..ChatIdempotencyEntry::completed(
+                                settlement.fingerprint.clone(),
+                                None,
+                                Some(outcome.clone()),
+                            )
+                        },
                     );
                 }
                 Err(_) => {
@@ -2247,6 +2254,10 @@ async fn chat_completions_inner(
 
     if stream {
         let cancel = CancelFlag::new();
+        let session_headers = chat_replay
+            .as_ref()
+            .and_then(|entry| entry.stream_session_headers.clone())
+            .unwrap_or_else(|| chat_session_headers(&session_id, session_key.as_deref()));
         // Idempotent replay: synthesize the same SSE sequence from
         // the cached outcome (role chunk, fallback content, finish
         // chunk) without running the starter again.
@@ -2279,6 +2290,7 @@ async fn chat_completions_inner(
                         scoped_key: scoped.clone(),
                         owner_token: owner_token.clone(),
                         fingerprint: chat_fingerprint.clone(),
+                        session_headers: session_headers.clone(),
                     }),
                     _ => None,
                 };
@@ -2511,10 +2523,7 @@ async fn chat_completions_inner(
                 .text("keepalive"),
         );
         let mut response = sse.into_response();
-        let echo = provided_session_id.unwrap_or_else(|| session_id.clone());
-        response
-            .headers_mut()
-            .extend(chat_session_headers(&echo, session_key.as_deref()));
+        response.headers_mut().extend(session_headers);
         return Ok(response);
     }
 
@@ -5300,6 +5309,7 @@ mod tests {
                     scoped_key: key.into(),
                     owner_token,
                     fingerprint: "fp".into(),
+                    session_headers: chat_session_headers("session", None),
                 }),
             );
         }
@@ -5310,6 +5320,37 @@ mod tests {
             state.decide_chat_idempotency(key, "fp", true),
             Ok(ChatIdempotencyDecision::Reserved(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn settled_stream_replay_echoes_the_original_session_headers() {
+        let starter = ScriptedTurnStarter::with_session_id("a-different-outcome-session");
+        let state = keyed_state(starter.clone());
+        let mut headers = HeaderMap::new();
+        insert_header(&mut headers, "authorization", &bearer());
+        insert_header(&mut headers, "idempotency-key", "stream-session");
+        let body = Bytes::from_static(
+            br#"{"stream":true,"messages":[{"role":"user","content":"noevents"}]}"#,
+        );
+        let original = chat_completions_inner(state.clone(), headers.clone(), body.clone())
+            .await
+            .map_err(|err| err.status)
+            .expect("original stream");
+        let original_session = original.headers()["x-hermes-session-id"].clone();
+        let original_body = axum::body::to_bytes(original.into_body(), usize::MAX)
+            .await
+            .expect("settled stream body");
+        assert!(String::from_utf8_lossy(&original_body).contains("[DONE]"));
+
+        let replay = chat_completions_inner(state, headers, body)
+            .await
+            .map_err(|err| err.status)
+            .expect("replayed stream");
+        assert_eq!(replay.headers()["x-hermes-session-id"], original_session);
+        assert!(!replay.headers().contains_key("x-hermes-session-key"));
+        let seen = starter.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].session_id, original_session.to_str().unwrap());
     }
 
     #[test]
