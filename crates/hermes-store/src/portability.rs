@@ -705,6 +705,10 @@ fn same_source_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// Open a backup source for streaming. A final symlink is refused, and
 /// on Unix a replacement FIFO cannot block the open before the type check.
 pub fn open_backup_source(path: &Path) -> std::io::Result<fs::File> {
+    open_regular_file_no_follow(path)
+}
+
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -712,17 +716,35 @@ pub fn open_backup_source(path: &Path) -> std::io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "backup source is not a regular file",
+            "path is not a regular file",
         ));
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is a reparse point",
+            ));
+        }
+    }
+    if !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "opened backup source is not a regular file",
+            "opened path is not a regular file",
         ));
     }
     Ok(file)

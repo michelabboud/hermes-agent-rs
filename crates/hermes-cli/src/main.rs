@@ -3144,7 +3144,7 @@ struct ImportArgs {
     /// the backup's copies at publish time (upstream `--keep-host`).
     #[arg(
         long = "keep-host",
-        help = "keep this host's config.yaml, .env, and auth.json instead of the backup's copies (applies at publish)"
+        help = "keep this host's config.yaml, .env, auth.json, and auth.json.corrupt when present (applies at publish)"
     )]
     keep_host: bool,
     /// With `--keep-host`: switch every messaging bot in the backup
@@ -12934,8 +12934,10 @@ fn doctor_ack(profile: &str, advisory_id: &str) -> Result<ExitCode, String> {
     }
     let paths = cli_command_paths(profile)?;
     guard_doctor_paths(&paths)?;
-    let config_path = paths.config.clone();
-    let mut value: serde_json::Value = match std::fs::read_to_string(&config_path) {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(&paths.profile_home).map_err(|e| e.to_string())?;
+    let config_path = &paths.config;
+    let mut value: serde_json::Value = match std::fs::read_to_string(config_path) {
         Ok(text) if !text.trim().is_empty() => {
             hermes_yaml::parse_yaml_to_value(&text).map_err(|e| {
                 format!(
@@ -12984,28 +12986,8 @@ fn doctor_ack(profile: &str, advisory_id: &str) -> Result<ExitCode, String> {
     }
     let rendered = hermes_yaml::emit_yaml(&value)
         .map_err(|e| format!("cannot serialize config: {e}; nothing was changed"))?;
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "cannot create {}: {e}; nothing was changed",
-                parent.display()
-            )
-        })?;
-    }
-    let tmp_path = config_path.with_extension(format!("yaml.tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, rendered.as_bytes()).map_err(|e| {
-        format!(
-            "cannot write {}: {e}; nothing was changed",
-            tmp_path.display()
-        )
-    })?;
-    std::fs::rename(&tmp_path, &config_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "cannot write {}: {e}; nothing was changed",
-            config_path.display()
-        )
-    })?;
+    hermes_config::atomic_write_config_file(config_path, rendered.as_bytes())
+        .map_err(|e| format!("{e}; nothing was changed"))?;
     println!("Acknowledged advisory {id}. It will no longer trigger startup banners.");
     Ok(ExitCode::SUCCESS)
 }
@@ -14672,7 +14654,12 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
 /// the restored database.
 /// Root-level files `--keep-host` preserves from the live
 /// profile instead of overwriting with the backup's copies.
-const KEEP_HOST_FILES: [&str; 3] = ["config.yaml", ".env", "auth.json"];
+const KEEP_HOST_FILES: &[&str] = &[
+    "config.yaml",
+    ".env",
+    "auth.json",
+    hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME,
+];
 
 /// Swap one staged database temp (`cron.db` or `state.db`)
 /// into its live target while the caller holds the live
@@ -14820,26 +14807,28 @@ fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
 }
 
 /// Whether one staged relative path belongs to the publish
-/// set: never the `backups/` subtree, never `--keep-host`
-/// files the host already has, never WAL/SHM/journal
-/// sidecars, and never any `*.lock` file — a staged
-/// `config.yaml.lock` (or any other lockfile) must not
-/// replace the live lock inode another writer still holds.
-fn import_member_publishable(rel: &Path, keep_host: bool, profile_home: &Path) -> bool {
+/// set: excludes the `backups/` subtree, WAL/SHM/journal
+/// sidecars, auxiliary recovery artifacts and `*.lock` files. A staged
+/// `config.yaml.lock` must not replace a held lock inode. Pair
+/// recovery artifacts belong exclusively to the live writer.
+fn import_member_publishable(rel: &Path) -> bool {
     let first = rel.components().next().map(|c| c.as_os_str());
     if first == Some(std::ffi::OsStr::new("backups")) {
         return false;
     }
-    // `--keep-host`: the host's own root files win over the
-    // backup's (only when the host file actually exists —
-    // a host with no config still receives the backup's).
-    if keep_host
-        && rel.parent().is_none_or(|p| p.as_os_str().is_empty())
-        && KEEP_HOST_FILES
-            .iter()
-            .any(|name| rel.as_os_str() == std::ffi::OsStr::new(name))
-        && profile_home.join(rel).is_file()
-    {
+    if rel.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        matches!(
+            name.as_ref(),
+            hermes_config::AUX_MANIFEST_NAME | hermes_config::AUX_MANIFEST_TEMP
+        ) || name.starts_with(hermes_store::auth_store::CORRUPT_AUTH_STORE_TEMP_PREFIX)
+            || [".env", "config.yaml"].iter().any(|base| {
+                matches!(
+                    name.strip_prefix(base),
+                    Some(".hermes-staged" | ".hermes-bak" | ".hermes-rollback")
+                )
+            })
+    }) {
         return false;
     }
     let name = rel
@@ -14872,20 +14861,58 @@ fn verify_staged_state_db(staged_db: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct PublishedImport {
+    files: usize,
+    kept_host_files: Vec<&'static str>,
+}
+
 fn publish_staged_import(
     profile_home: &Path,
     staging_dir: &Path,
     keep_host: bool,
-) -> Result<usize, String> {
+) -> Result<PublishedImport, String> {
     let mut members: Vec<PathBuf> = Vec::new();
     collect_relative_files(staging_dir, staging_dir, &mut members)?;
-    let publishable: Vec<PathBuf> = members
+    members.retain(|rel| import_member_publishable(rel));
+    // Backups can contain named profiles. Always take the root lock
+    // first and the affected profile locks in sorted order. Recovery
+    // can restore a file that --keep-host needs to check for.
+    let mut homes = std::collections::BTreeSet::from([profile_home.to_path_buf()]);
+    for rel in &members {
+        if let Ok(under_profiles) = rel.strip_prefix("profiles") {
+            let mut parts = under_profiles.components();
+            if let (Some(name), Some(_)) = (parts.next(), parts.next()) {
+                homes.insert(profile_home.join("profiles").join(name));
+            }
+        }
+    }
+    let _config_locks = homes
         .iter()
-        .filter(|rel| import_member_publishable(rel, keep_host, profile_home))
-        .cloned()
-        .collect();
-    if publishable.is_empty() {
-        return Err("staged backup contains no publishable files; nothing was changed".to_owned());
+        .map(|home| hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut kept_host_files = Vec::new();
+    if keep_host {
+        for &name in KEEP_HOST_FILES {
+            let path = profile_home.join(name);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => kept_host_files.push(name),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot check host file {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        members.retain(|rel| !kept_host_files.iter().any(|name| rel == Path::new(name)));
+    }
+    if members.is_empty() {
+        return Err(
+            "staged backup contains no publishable files; nothing was published".to_owned(),
+        );
     }
     // Integrity gate on the staged database before anything moves.
     let staged_db = staging_dir.join("state.db");
@@ -14894,15 +14921,14 @@ fn publish_staged_import(
     }
     // Write every temp first (state.db last), then rename in the
     // same order, so a failed copy publishes nothing.
-    let mut ordered = publishable.clone();
-    ordered.sort_by_key(|rel| rel.as_path() == Path::new("state.db"));
+    members.sort_by_key(|rel| rel.as_path() == Path::new("state.db"));
     let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new();
     let cleanup = |temps: &[(PathBuf, PathBuf)]| {
         for (tmp, _) in temps {
             let _ = std::fs::remove_file(tmp);
         }
     };
-    for rel in &ordered {
+    for rel in &members {
         let src = staging_dir.join(rel);
         let target = profile_home.join(rel);
         if let Some(parent) = target.parent() {
@@ -14989,7 +15015,10 @@ fn publish_staged_import(
     // the writer locks lets a waiting writer open the freshly
     // published stores.
     drop(db_locks);
-    Ok(published)
+    Ok(PublishedImport {
+        files: published,
+        kept_host_files,
+    })
 }
 
 /// Pause every RUNNABLE job in the cron store at `db` (the
@@ -15133,15 +15162,6 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
         println!("Aborted. Live profile untouched.");
         return ExitCode::SUCCESS;
     }
-    let kept_host_files: Vec<&str> = if args.keep_host {
-        KEEP_HOST_FILES
-            .iter()
-            .copied()
-            .filter(|name| home.join(name).is_file())
-            .collect()
-    } else {
-        Vec::new()
-    };
     // `--routines-paused`: pause in the STAGED store before
     // anything publishes, so a live ticker can never observe (or
     // fire) a restored enabled job. A staged-store failure
@@ -15175,9 +15195,12 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
         }
     }
     match publish_staged_import(&home, &staging, args.keep_host) {
-        Ok(published) => {
+        Ok(PublishedImport {
+            files,
+            kept_host_files,
+        }) => {
             println!(
-                "Backup publish complete: {published} file(s) published into {}. Restart any running Hermes processes to pick up the restored profile.",
+                "Backup publish complete: {files} file(s) published into {}. Restart any running Hermes processes to pick up the restored profile.",
                 home.display()
             );
             if args.keep_host {
@@ -17514,10 +17537,13 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
                 eprintln!("error: hermes setup model needs a MODEL argument");
                 return ExitCode::from(2);
             }
-            if let Err(e) = std::fs::create_dir_all(home) {
-                eprintln!("Cannot save setup: {e}. Nothing was changed.");
-                return ExitCode::FAILURE;
-            }
+            let lock = match hermes_config::ConfigWriteLock::acquire(home) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    eprintln!("Cannot save setup: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let base = resolve_chat_model(
                 home,
                 paths.python_root.as_deref(),
@@ -17539,7 +17565,9 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
             if let Some(terminal) = &args.terminal {
                 draft.terminal = terminal.clone();
             }
-            match tui::apply_setup_draft(home, &draft) {
+            let result = tui::apply_setup_draft_locked(&lock, &draft);
+            drop(lock);
+            match result {
                 Ok(applied) => {
                     println!("Setup saved.");
                     for backup in &applied.backups {
@@ -17764,17 +17792,16 @@ fn config_unset_dotted(doc: &mut serde_json::Value, segments: &[String]) -> bool
 /// earlier valid ones; a failed entry leaves the trial at its
 /// last valid state). `Ok(())` only when all entries applied;
 /// the error names each invalid key with its reason.
-fn config_validate_sets(
-    doc: &serde_json::Value,
+fn config_apply_sets(
+    doc: &mut serde_json::Value,
     sets: &[(Vec<String>, serde_json::Value)],
     force: bool,
 ) -> Result<(), String> {
-    let mut trial = doc.clone();
     let mut failures: Vec<String> = Vec::new();
     for (segments, value) in sets {
-        let mut next = trial.clone();
+        let mut next = doc.clone();
         match config_set_dotted(&mut next, segments, value.clone(), force) {
-            Ok(()) => trial = next,
+            Ok(()) => *doc = next,
             Err(e) => failures.push(format!("{}: {e}", segments.join("."))),
         }
     }
@@ -17790,65 +17817,28 @@ fn config_validate_sets(
 /// entry is validated against the document re-read UNDER the
 /// shared config write lock before anything is applied. On
 /// any invalid entry nothing is written and the error names
-/// every invalid key. The locked apply itself works on a
-/// trial clone for the same reason — a late failure from a
-/// concurrent edit landing between validation and apply
-/// leaves the document value-unchanged (the writer still
-/// rewrites identical content; see unresolved note in the
-/// wave report — a fallible patch closure in
-/// `tui::update_profile_config` would avoid even that).
+/// every invalid key.
 fn config_write_sets(
     home: &Path,
     sets: &[(Vec<String>, serde_json::Value)],
     force: bool,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
-    {
-        let _lock = hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())?;
-        let doc = tui::read_profile_config(home)?;
-        config_validate_sets(&doc, sets, force)?;
-    }
-    let mut late_err: Option<String> = None;
-    let result = tui::update_profile_config(home, |root| {
-        let mut trial = root.clone();
-        let mut failures: Vec<String> = Vec::new();
-        for (segments, value) in sets {
-            let mut next = trial.clone();
-            match config_set_dotted(&mut next, segments, value.clone(), force) {
-                Ok(()) => trial = next,
-                Err(e) => failures.push(format!("{}: {e}", segments.join("."))),
-            }
-        }
-        if failures.is_empty() {
-            *root = trial;
-        } else {
-            late_err = Some(format!("invalid config set(s): {}", failures.join("; ")));
-        }
-    });
-    match late_err {
-        Some(e) => Err(e),
-        None => result,
-    }
+    tui::try_update_profile_config(home, |root| {
+        config_apply_sets(root, sets, force)?;
+        Ok(tui::ConfigEdit::Write(()))
+    })
 }
 
 /// Remove one dotted key through the locked atomic writer;
 /// an absent key refuses before any write.
 fn config_remove_key(home: &Path, segments: &[String]) -> Result<(), String> {
-    let snapshot = tui::read_profile_config(home)?;
-    let mut probe = snapshot.clone();
-    if !config_unset_dotted(&mut probe, segments) {
-        return Err(format!("Config key not set: {}", segments.join(".")));
-    }
-    let mut late_err: Option<String> = None;
-    let result = tui::update_profile_config(home, |root| {
-        if !config_unset_dotted(root, segments) {
-            late_err = Some(format!("Config key not set: {}", segments.join(".")));
+    tui::try_update_profile_config(home, |root| {
+        if config_unset_dotted(root, segments) {
+            Ok(tui::ConfigEdit::Write(()))
+        } else {
+            Err(format!("Config key not set: {}", segments.join(".")))
         }
-    });
-    match late_err {
-        Some(e) => Err(e),
-        None => result,
-    }
+    })
 }
 
 /// One `.env` value by exact name from the profile home
@@ -22202,6 +22192,24 @@ async fn serve_acp_stdio(server: hermes_acp::AcpServer) -> ExitCode {
 mod tests {
     use super::*;
 
+    pub(super) fn seed_config_recovery(home: &Path, previous: &str, interrupted: Option<&str>) {
+        std::fs::write(home.join("config.yaml.hermes-bak"), previous).expect("previous config");
+        if let Some(interrupted) = interrupted {
+            std::fs::write(home.join("config.yaml"), interrupted).expect("interrupted config");
+        }
+        std::fs::write(
+            home.join(hermes_config::AUX_MANIFEST_NAME),
+            serde_json::json!({
+                "generation": "cli-unit-regression",
+                "state": "prepared",
+                "env_existed": false,
+                "config_existed": true,
+            })
+            .to_string(),
+        )
+        .expect("prepared journal");
+    }
+
     #[cfg(unix)]
     #[test]
     fn doctor_paths_guard_refuses_symlink_to_python_live_db() {
@@ -23860,9 +23868,25 @@ mod tests {
         assert!(pool[0]["last_status"].is_null(), "{}", pool[0]);
         assert_eq!(pool[1]["access_token"], "new-access"); // aliased entry follows
         assert_eq!(pool[2]["access_token"], "someone-else"); // unrelated entry untouched
-        // Corrupt store: persist rebuilds a fresh parseable store.
-        std::fs::write(dir.path().join("auth.json"), "{broken").expect("corrupt");
+        // Save the rotated tokens only after preserving the corrupt bytes.
+        let original = b"{broken";
+        std::fs::write(dir.path().join("auth.json"), original).expect("corrupt");
         persist_codex_tokens(dir.path(), "a2", "r2").expect("persist over corrupt");
+        let preserved = dir
+            .path()
+            .join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        assert_eq!(
+            std::fs::read(&preserved).expect("preserved store"),
+            original
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(preserved).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let store: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).unwrap())
                 .unwrap();
@@ -24800,7 +24824,7 @@ mod tests {
         std::fs::write(staging.join("backups/old.zip"), b"nested").expect("nested member");
 
         let published = publish_staged_import(&home, &staging, false).expect("publish");
-        assert_eq!(published, 2, "state.db + config.yaml only");
+        assert_eq!(published.files, 2, "state.db + config.yaml only");
         assert_eq!(
             std::fs::read_to_string(home.join("config.yaml")).expect("config"),
             "model: staged\n"
@@ -24852,8 +24876,6 @@ mod tests {
 
     #[test]
     fn import_member_excludes_lockfiles() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path();
         for rel in [
             "config.yaml.lock",
             "state.db.writer.lock",
@@ -24866,7 +24888,7 @@ mod tests {
             "backups/old.zip",
         ] {
             assert!(
-                !import_member_publishable(Path::new(rel), false, home),
+                !import_member_publishable(Path::new(rel)),
                 "{rel} must never publish"
             );
         }
@@ -24877,9 +24899,70 @@ mod tests {
             "profiles/work/state.db",
         ] {
             assert!(
-                import_member_publishable(Path::new(rel), false, home),
+                import_member_publishable(Path::new(rel)),
                 "{rel} must publish"
             );
+        }
+    }
+
+    #[test]
+    fn import_member_excludes_aux_recovery_artifacts_at_every_depth() {
+        for parent in ["", "profiles/work", "nested/deeper"] {
+            for name in [
+                hermes_config::AUX_MANIFEST_NAME,
+                hermes_config::AUX_MANIFEST_TEMP,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .chain([".env", "config.yaml"].into_iter().flat_map(|file| {
+                ["hermes-staged", "hermes-bak", "hermes-rollback"]
+                    .map(|suffix| format!("{file}.{suffix}"))
+            })) {
+                let rel = Path::new(parent).join(name);
+                assert!(!import_member_publishable(&rel), "{rel:?}");
+                assert!(
+                    !import_member_publishable(&rel.join("child")),
+                    "{rel:?} subtree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn publish_staged_import_recovers_root_and_named_profiles_before_publish() {
+        let home = tempfile::tempdir().expect("profile root");
+        let staging = tempfile::tempdir().expect("staging");
+        let named = home.path().join("profiles/work");
+        let named_stage = staging.path().join("profiles/work");
+        std::fs::create_dir_all(&named).expect("named profile");
+        std::fs::create_dir_all(&named_stage).expect("staged named profile");
+        seed_config_recovery(home.path(), "model: recovered-root\n", None);
+        seed_config_recovery(
+            &named,
+            "model: recovered-named\n",
+            Some("model: interrupted\n"),
+        );
+        std::fs::write(staging.path().join("config.yaml"), "model: archive\n")
+            .expect("staged root");
+        std::fs::write(named_stage.join("marker.txt"), "imported").expect("staged marker");
+
+        let published = publish_staged_import(home.path(), staging.path(), true).unwrap();
+        assert_eq!(published.files, 1);
+        assert_eq!(published.kept_host_files, ["config.yaml"]);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: recovered-root\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(named.join("config.yaml")).unwrap(),
+            "model: recovered-named\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(named.join("marker.txt")).unwrap(),
+            "imported"
+        );
+        for profile in [home.path(), &named] {
+            assert!(!hermes_config::ConfigWriteLock::recovery_pending(profile).unwrap());
         }
     }
 
@@ -24888,7 +24971,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("profile");
         std::fs::create_dir_all(&home).expect("profile dir");
-        std::fs::write(home.join("config.yaml.lock"), "live-lock\n").expect("live lock");
+        let lock_path = home.join("config.yaml.lock");
+        std::fs::write(&lock_path, "live-lock\n").expect("live lock");
+        #[cfg(unix)]
+        let lock_before = std::fs::metadata(&lock_path).expect("live lock metadata");
         let staging = dir.path().join("staging");
         std::fs::create_dir_all(&staging).expect("staging");
         std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
@@ -24897,12 +24983,20 @@ mod tests {
             .expect("staged writer lock");
 
         let published = publish_staged_import(&home, &staging, false).expect("publish");
-        assert_eq!(published, 1, "only config.yaml publishes");
+        assert_eq!(published.files, 1, "only config.yaml publishes");
         assert_eq!(
-            std::fs::read_to_string(home.join("config.yaml.lock")).expect("live lock after"),
-            "live-lock\n",
-            "live lockfile inode/content must never be replaced by a staged lock"
+            std::fs::read_to_string(&lock_path).expect("live lock after"),
+            std::process::id().to_string(),
+            "acquisition stamps the existing lock instead of publishing the staged one"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::metadata(&lock_path).unwrap().ino(),
+                lock_before.ino()
+            );
+        }
         assert!(
             !home.join("state.db.writer.lock").exists(),
             "staged writer lock never publishes"
@@ -29509,10 +29603,13 @@ mod tests {
         std::fs::write(staging.path().join("config.yaml"), "backup-config").expect("write");
         std::fs::write(staging.path().join(".env"), "backup-env").expect("write");
         std::fs::write(staging.path().join("marker.txt"), "from-backup").expect("write");
+        let corrupt_name = hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME;
+        std::fs::write(staging.path().join(corrupt_name), "backup-copy").expect("write");
         let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join(corrupt_name), "host-copy").expect("write");
         std::fs::write(home.path().join("config.yaml"), "host-config").expect("write");
         let published = publish_staged_import(home.path(), staging.path(), true).expect("publish");
-        assert_eq!(published, 2);
+        assert_eq!(published.files, 2);
         assert_eq!(
             std::fs::read_to_string(home.path().join("config.yaml")).expect("config"),
             "host-config"
@@ -29525,10 +29622,18 @@ mod tests {
             std::fs::read_to_string(home.path().join("marker.txt")).expect("marker"),
             "from-backup"
         );
+        assert_eq!(
+            std::fs::read(home.path().join(corrupt_name)).unwrap(),
+            b"host-copy"
+        );
         // Without --keep-host the backup's config wins.
         let published =
             publish_staged_import(home.path(), staging.path(), false).expect("publish plain");
-        assert_eq!(published, 3);
+        assert_eq!(published.files, 4);
+        assert_eq!(
+            std::fs::read(home.path().join(corrupt_name)).unwrap(),
+            b"backup-copy"
+        );
         assert_eq!(
             std::fs::read_to_string(home.path().join("config.yaml")).expect("config"),
             "backup-config"

@@ -114,6 +114,7 @@ const EXCLUDED_PREFIXES: &[&str] = &[
     "state.db.replaced-",
     "state.db.retired-wal-",
     ".backup-db-stage-",
+    hermes_store::auth_store::CORRUPT_AUTH_STORE_TEMP_PREFIX,
 ];
 
 /// Prefix of staged-backup sibling directories pruned during the
@@ -146,6 +147,7 @@ pub const QUICK_STATE_FILES: &[&str] = &[
     "config.yaml",
     ".env",
     "auth.json",
+    hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME,
     "cron/jobs.json",
     "cron/executions.db",
     "cron.db",
@@ -1633,18 +1635,24 @@ mod tests {
     }
 
     #[test]
-    fn full_backup_zip_readback_is_deflated() {
+    fn full_backup_zips_files_privately_and_omits_auth_staging() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         write_file(home, "config.yaml", b"model: x\n");
         write_file(home, "skills/demo/SKILL.md", b"# demo\n");
+        write_file(home, "auth.json.corrupt", b"preserved bytes");
+        write_file(
+            home,
+            "auth.json.corrupt.tmp-11-0",
+            b"interrupted staging bytes",
+        );
         let dest = home.join("out.zip");
         let outcome = run_full_backup(home, &dest, 3).expect("backup");
         let report = match outcome {
             FullOutcome::Created(report) => report,
             FullOutcome::Empty { .. } => panic!("expected a created archive"),
         };
-        assert_eq!(report.files, 2);
+        assert_eq!(report.files, 3);
         assert!(report.compressed_bytes > 0);
         assert!(partial_siblings(home).is_empty(), "no partial left");
 
@@ -1673,7 +1681,11 @@ mod tests {
             names.push(name.clone());
             contents.insert(name, data);
         }
-        assert_eq!(names, vec!["config.yaml", "skills/demo/SKILL.md"]);
+        assert_eq!(
+            names,
+            ["auth.json.corrupt", "config.yaml", "skills/demo/SKILL.md"]
+        );
+        assert_eq!(contents["auth.json.corrupt"], b"preserved bytes");
         assert_eq!(contents["config.yaml"], b"model: x\n");
         assert_eq!(contents["skills/demo/SKILL.md"], b"# demo\n");
         assert!(
@@ -1914,6 +1926,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         seed_quick_home(home);
+        write_file(home, "auth.json", b"{}");
+        write_file(home, "auth.json.corrupt", b"invalid auth fixture");
         seed_old_snapshots(home, 25);
         let outcome = run_quick_snapshot(home, Some("test1"), 0).expect("quick snapshot");
         let snap_id = outcome.snap_id.expect("snapshot created");
@@ -1935,6 +1949,8 @@ mod tests {
         for expected in [
             "state.db",
             "config.yaml",
+            "auth.json",
+            "auth.json.corrupt",
             "cron/jobs.json",
             "kanban/boards/b1/board.db",
         ] {
@@ -1955,6 +1971,19 @@ mod tests {
             fs::read(snap_dir.join("config.yaml")).expect("snap config"),
             b"model: x\n"
         );
+        let preserved = snap_dir.join("auth.json.corrupt");
+        assert_eq!(
+            fs::read(&preserved).expect("saved auth bytes"),
+            b"invalid auth fixture"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(preserved).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(
             read_state_meta_value(&snap_dir.join("state.db"), "backup_probe").as_deref(),
             Some("wal-row"),

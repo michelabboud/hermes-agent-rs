@@ -106,6 +106,7 @@ const FS_READDIR_HIDDEN: &[&str] = &[
 /// `_SENSITIVE_MANAGED_FILE_BASENAMES` covering Hermes' own stores).
 const SENSITIVE_BASENAMES: &[&str] = &[
     "auth.json",
+    hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME,
     "auth.lock",
     "credentials",
     "credentials.db",
@@ -144,6 +145,7 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lowered.starts_with("config.yaml.hermes-")
         || lowered.starts_with("config.yaml.tmp-")
         || lowered.starts_with("auth.json.tmp-")
+        || lowered.starts_with(hermes_store::auth_store::CORRUPT_AUTH_STORE_TEMP_PREFIX)
         || lowered.starts_with(".anthropic_oauth.json.tmp-")
         || lowered.starts_with(".anthropic_oauth.json.tmp.")
         || lowered.starts_with(".upload.tmp-")
@@ -4221,10 +4223,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_write_temporary_files_are_hidden_and_unreadable() {
+    async fn preserved_auth_and_write_temps_are_hidden_and_unreadable() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
-        for name in ["auth.json.tmp-1-0", ".anthropic_oauth.json.tmp-1-1"] {
+        for name in [
+            "auth.json.corrupt",
+            "auth.json.corrupt.tmp-1-0",
+            "auth.json.tmp-1-0",
+            ".anthropic_oauth.json.tmp-1-1",
+        ] {
             std::fs::write(dir.path().join(name), b"fixture").expect("auth staging fixture");
             let response = read_file(
                 State(state.clone()),

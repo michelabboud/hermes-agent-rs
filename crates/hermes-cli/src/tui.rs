@@ -908,6 +908,7 @@ struct SetupModelListing {
 #[derive(Debug)]
 struct SetupWizard {
     step: SetupStep,
+    initial_draft: SetupDraft,
     draft: SetupDraft,
     /// Profile home every write targets (own profile only).
     home: PathBuf,
@@ -7311,16 +7312,35 @@ pub(crate) fn update_profile_config(
     home: &std::path::Path,
     patch: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), String> {
-    // Serialize the read-modify-write and re-read under the
-    // lock, so a concurrent writer's edits survive ours.
+    try_update_profile_config(home, |root| {
+        patch(root);
+        Ok(ConfigEdit::Write(()))
+    })
+}
+
+pub(crate) enum ConfigEdit<T> {
+    Write(T),
+    Unchanged(T),
+}
+
+/// Validate and edit the recovered profile document in one transaction.
+/// A refused or unchanged edit does not serialize or rewrite the file.
+pub(crate) fn try_update_profile_config<T>(
+    home: &std::path::Path,
+    patch: impl FnOnce(&mut serde_json::Value) -> Result<ConfigEdit<T>, String>,
+) -> Result<T, String> {
     let _lock = config_write_lock(home)?;
     let mut root = read_profile_config_value(home)?;
-    patch(&mut root);
+    let result = match patch(&mut root)? {
+        ConfigEdit::Write(result) => result,
+        ConfigEdit::Unchanged(result) => return Ok(result),
+    };
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
     let config_path = home.join("config.yaml");
     let mode = config_mode_for_write(&config_path);
-    atomic_write_file(&config_path, &emitted, mode)
+    atomic_write_file(&config_path, &emitted, mode)?;
+    Ok(result)
 }
 
 /// Apply `section.key = value` to the profile config (read,
@@ -8173,7 +8193,17 @@ fn build_setup_wizard(
     effective_model: &str,
     section: Option<&str>,
 ) -> Result<SetupWizard, String> {
-    let draft = current_setup_draft(home, effective_model)?;
+    // Recover a pending generation before prefilling the wizard, then
+    // release the lock before showing the first prompt or fetching models.
+    let draft = {
+        let _lock =
+            if hermes_config::ConfigWriteLock::recovery_pending(home).map_err(|e| e.to_string())? {
+                Some(config_write_lock(home)?)
+            } else {
+                None
+            };
+        current_setup_draft(home, effective_model)?
+    };
     let model_values = vec![SETUP_MODEL_CUSTOM.to_owned(), SETUP_MODEL_KEEP.to_owned()];
     let model_selected = if draft.custom_model { 0 } else { 1 };
     let terminal_items = setup_terminal_items(&draft.terminal);
@@ -8189,6 +8219,7 @@ fn build_setup_wizard(
     };
     Ok(SetupWizard {
         step,
+        initial_draft: draft.clone(),
         draft,
         home: home.to_path_buf(),
         text,
@@ -8293,18 +8324,49 @@ pub(crate) struct SetupApplyOk {
 /// restore both byte-for-byte when a later write fails.
 /// `Err` carries the exact user-facing failure line (the
 /// wizard and the CLI both print it verbatim).
-pub(crate) fn apply_setup_draft(
+fn apply_setup_draft(
     home: &std::path::Path,
+    initial: &SetupDraft,
+    edited: &SetupDraft,
+) -> Result<SetupApplyOk, String> {
+    let lock = config_write_lock(home)
+        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
+    // The wizard does not hold a writer lock while awaiting input. Use
+    // the current settings for fields the user left as prefilled.
+    let mut draft = current_setup_draft(home, &initial.model)
+        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
+    for (field, before, after) in [
+        (&mut draft.model, &initial.model, &edited.model),
+        (&mut draft.base_url, &initial.base_url, &edited.base_url),
+        (&mut draft.terminal, &initial.terminal, &edited.terminal),
+        (&mut draft.max_turns, &initial.max_turns, &edited.max_turns),
+        (
+            &mut draft.compression,
+            &initial.compression,
+            &edited.compression,
+        ),
+        (
+            &mut draft.tool_progress,
+            &initial.tool_progress,
+            &edited.tool_progress,
+        ),
+    ] {
+        if after != before {
+            field.clone_from(after);
+        }
+    }
+    draft.api_key.clone_from(&edited.api_key);
+    apply_setup_draft_locked(&lock, &draft)
+}
+
+/// Apply a draft while the caller's profile writer lock is held.
+pub(crate) fn apply_setup_draft_locked(
+    lock: &hermes_config::ConfigWriteLock,
     draft: &SetupDraft,
 ) -> Result<SetupApplyOk, String> {
-    let home = home.to_path_buf();
+    let home = lock.path().parent().expect("config lock has a parent");
     let config_path = home.join("config.yaml");
     let env_path = home.join(".env");
-    // Serialize the whole setup read-modify-write (existing reads,
-    // backups, .env + config writes, failure restores) under the
-    // shared config flock, re-reading under the lock.
-    let _write_lock = config_write_lock(&home)
-        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
 
     let restore = |backups: &[(PathBuf, PathBuf)], created: &[&PathBuf]| -> Vec<String> {
         let mut failed = Vec::new();
@@ -8319,7 +8381,7 @@ pub(crate) fn apply_setup_draft(
         failed
     };
 
-    let existing = match read_profile_config_value(&home) {
+    let existing = match read_profile_config_value(home) {
         Ok(value) => value,
         Err(e) => {
             return Err(format!(
@@ -8430,7 +8492,7 @@ pub(crate) fn apply_setup_draft(
 /// override). The wizard is closed either way.
 fn apply_setup_wizard(app: &mut App) -> Option<String> {
     let wizard = app.setup.take()?;
-    match apply_setup_draft(&wizard.home, &wizard.draft) {
+    match apply_setup_draft(&wizard.home, &wizard.initial_draft, &wizard.draft) {
         Ok(applied) => {
             let mut lines = vec!["Setup saved.".to_owned()];
             for backup in &applied.backups {
@@ -16251,41 +16313,33 @@ fn handle_tui_command(
                     }
                 }
             }
-            match read_profile_config_value(home) {
-                Err(e) => {
-                    app.push_system(&[format!("Cannot read dashboard theme: {e}")]);
-                }
-                Ok(config) => {
-                    let active = config_get_str(&config, "dashboard", "theme")
-                        .unwrap_or_else(|| "default".to_owned());
-                    let wanted = arg.split_whitespace().next().unwrap_or("");
-                    if wanted.is_empty() {
+            let wanted = arg.split_whitespace().next().unwrap_or("");
+            if wanted.is_empty() {
+                match read_profile_config_value(home) {
+                    Ok(config) => {
+                        let active = config_get_str(&config, "dashboard", "theme")
+                            .unwrap_or_else(|| "default".to_owned());
                         app.push_system(&[
                             format!("Dashboard theme: {active}"),
                             format!("Themes: {}", available.join(", ")),
                             "This changes the dashboard theme only; it does not repaint this TUI (see /skin)."
                                 .to_owned(),
                         ]);
-                    } else if available.iter().any(|name| name == wanted) {
-                        match write_config_patch(
-                            home,
-                            "dashboard",
-                            "theme",
-                            serde_json::json!(wanted),
-                        ) {
-                            Ok(()) => app.push_system(&[format!(
-                                "Dashboard theme set to {wanted}. (This TUI does not repaint; see /skin.)"
-                            )]),
-                            Err(e) => app
-                                .push_system(&[format!("Cannot set dashboard theme: {e}")]),
-                        }
-                    } else {
-                        app.push_system(&[format!(
-                            "Unknown theme {wanted}. Available: {}",
-                            available.join(", ")
-                        )]);
                     }
+                    Err(e) => app.push_system(&[format!("Cannot read dashboard theme: {e}")]),
                 }
+            } else if available.iter().any(|name| name == wanted) {
+                match write_config_patch(home, "dashboard", "theme", serde_json::json!(wanted)) {
+                    Ok(()) => app.push_system(&[format!(
+                        "Dashboard theme set to {wanted}. (This TUI does not repaint; see /skin.)"
+                    )]),
+                    Err(e) => app.push_system(&[format!("Cannot set dashboard theme: {e}")]),
+                }
+            } else {
+                app.push_system(&[format!(
+                    "Unknown theme {wanted}. Available: {}",
+                    available.join(", ")
+                )]);
             }
         }
         "skin" => {
@@ -23807,6 +23861,46 @@ mod tests {
     }
 
     #[test]
+    fn setup_wizard_prefills_from_recovery_and_releases_the_lock_before_prompting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        crate::tests::seed_config_recovery(
+            home,
+            "model: gpt-4o\nagent: {max_turns: 42}\n",
+            Some("model: [unclosed\n"),
+        );
+
+        let wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("recovered draft");
+
+        assert_eq!(wizard.draft.model, "gpt-4o");
+        assert_eq!(wizard.draft.max_turns, "42");
+        let _lock = config_write_lock(home).expect("opening the wizard releases the guard");
+    }
+
+    #[test]
+    fn setup_wizard_keeps_recovered_settings_the_user_did_not_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let interrupted = "model: gpt-4o-mini\nagent: {max_turns: 7}\n";
+        std::fs::write(home.join("config.yaml"), interrupted).expect("config the wizard sees");
+        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
+        wizard.draft.model = "gpt-4o".to_owned();
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        crate::tests::seed_config_recovery(
+            home,
+            "model: gpt-4o-mini\nagent: {max_turns: 42}\n",
+            Some(interrupted),
+        );
+
+        assert_eq!(apply_setup_wizard(&mut app).as_deref(), Some("gpt-4o"));
+
+        let config = read_profile_config_value(home).expect("saved config");
+        assert_eq!(config["model"], "gpt-4o");
+        assert_eq!(config["agent"]["max_turns"], 42);
+    }
+
+    #[test]
     fn setup_confirm_failure_leaves_existing_files_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -23834,30 +23928,10 @@ mod tests {
     fn setup_key_step_masks_the_secret_in_render() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = App::new("default");
-        app.setup = Some(SetupWizard {
-            step: SetupStep::ApiKey,
-            draft: SetupDraft {
-                model: "gpt-4o".to_owned(),
-                custom_model: false,
-                base_url: String::new(),
-                api_key: None,
-                terminal: "local".to_owned(),
-                max_turns: String::new(),
-                compression: String::new(),
-                tool_progress: String::new(),
-            },
-            home: dir.path().to_path_buf(),
-            text: "sk-secret999".to_owned(),
-            model_values: vec!["gpt-4o".to_owned()],
-            model_selected: 0,
-            model_touched: false,
-            model_rx: None,
-            model_loading: false,
-            model_notice: None,
-            model_deadline: None,
-            terminal_selected: 0,
-            error: None,
-        });
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        wizard.step = SetupStep::ApiKey;
+        wizard.text = "sk-secret999".to_owned();
+        app.setup = Some(wizard);
         let text = buffer_text(&render_terminal(&app, 80, 24));
         assert!(text.contains("••••••••••••"), "{text}");
         assert!(!text.contains("sk-secret999"), "{text}");
@@ -24191,6 +24265,26 @@ mod tests {
             "{}",
             joined(&app)
         );
+    }
+
+    #[test]
+    fn theme_set_recovers_before_parsing_the_current_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        crate::tests::seed_config_recovery(
+            home,
+            "dashboard: {theme: default, marker: recovered}\n",
+            Some("dashboard: [unclosed\n"),
+        );
+        let mut app = App::new("default");
+
+        run_cmd(&mut app, &ctx, "/theme midnight");
+
+        let config = read_profile_config_value(home).expect("recovered config");
+        assert_eq!(config["dashboard"]["marker"], "recovered");
+        assert_eq!(config["dashboard"]["theme"], "midnight");
+        assert!(joined(&app).contains("Dashboard theme set to midnight."));
     }
 
     #[test]
@@ -24585,30 +24679,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = App::new("default");
-        app.setup = Some(SetupWizard {
-            step: SetupStep::ApiKey,
-            draft: SetupDraft {
-                model: "gpt-4o".to_owned(),
-                custom_model: false,
-                base_url: String::new(),
-                api_key: None,
-                terminal: "local".to_owned(),
-                max_turns: String::new(),
-                compression: String::new(),
-                tool_progress: String::new(),
-            },
-            home: dir.path().to_path_buf(),
-            text: String::new(),
-            model_values: vec!["gpt-4o".to_owned()],
-            model_selected: 0,
-            model_touched: false,
-            model_rx: None,
-            model_loading: false,
-            model_notice: None,
-            model_deadline: None,
-            terminal_selected: 0,
-            error: None,
-        });
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        wizard.step = SetupStep::ApiKey;
+        wizard.text = String::new();
+        app.setup = Some(wizard);
         assert_ne!(app.handle_key(shift_tab), Action::ToggleYolo);
         assert!(app.setup.is_some(), "wizard stays open");
     }
