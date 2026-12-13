@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
-use hermes_store::portability::{open_backup_source, snapshot_db_readonly_checked};
+use hermes_store::portability::{PortabilityResult, open_backup_source};
 
 /// Directory names pruned at any depth (Python `_EXCLUDED_DIRS`),
 /// except `hermes-agent`, which is pruned only at the archive root.
@@ -114,7 +114,6 @@ const EXCLUDED_PREFIXES: &[&str] = &[
     "state.db.pre-update-emergency-",
     "state.db.replaced-",
     "state.db.retired-wal-",
-    ".backup-db-stage-",
 ];
 
 /// Prefix of staged-backup sibling directories pruned during the
@@ -128,6 +127,30 @@ const BACKUP_STAGE_DIR_PREFIX: &str = ".hermes-backup-stage-";
 /// stale stage files and any stage directory carrying the prefix
 /// are excluded from both walks, never archived.
 const DB_STAGE_PREFIX: &str = ".backup-db-stage-";
+const PARTIAL_PREFIX: &str = ".hermes-partial-";
+
+/// Recognize both current staging names and siblings left by older backups
+/// and restores. Each can contain a private archive or an individual secret.
+pub(super) fn is_backup_temp_name(name: &str) -> bool {
+    if [PARTIAL_PREFIX, DB_STAGE_PREFIX, BACKUP_STAGE_DIR_PREFIX]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return true;
+    }
+    let legacy_name = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    legacy_name
+        .rsplit_once(".partial-")
+        .and_then(|(_, suffix)| suffix.split_once('-'))
+        .is_some_and(|(pid, counter)| {
+            [pid, counter]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
 
 /// Default archive name prefix (Python `_RUN_BACKUP_PREFIX`).
 pub const RUN_BACKUP_PREFIX: &str = "hermes-backup-";
@@ -243,6 +266,7 @@ fn should_exclude_file(parts: &[String]) -> bool {
         return true;
     };
     EXCLUDED_NAMES.contains(&name.as_str())
+        || is_backup_temp_name(name)
         || hermes_store::auth_store::is_corrupt_auth_staging_name(name)
         || EXCLUDED_PREFIXES.iter().any(|p| name.starts_with(p))
         || EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
@@ -252,9 +276,7 @@ fn should_exclude_file(parts: &[String]) -> bool {
 /// descent (the walk half of Python `_iter_backup_files` plus
 /// `_in_excluded_root_dir`).
 fn is_pruned_dir(parts: &[String]) -> bool {
-    if let Some(leaf) = parts.last()
-        && (leaf.starts_with(BACKUP_STAGE_DIR_PREFIX) || leaf.starts_with(DB_STAGE_PREFIX))
-    {
+    if parts.last().is_some_and(|leaf| is_backup_temp_name(leaf)) {
         return true;
     }
     if in_excluded_root_dir(parts) {
@@ -359,33 +381,16 @@ fn absolute_lexical(path: &Path) -> PathBuf {
     }
 }
 
-/// True when `path` is the would-be output archive (or a leftover
-/// staging sibling of one), by canonical path when both sides
+/// True when `path` is the would-be output archive, by canonical path when both sides
 /// exist and by absolute lexical path otherwise (Python compares
 /// resolved paths in `_iter_backup_files`).
-fn is_output_or_staging_path(path: &Path, out_abs: &Path, out_canon: Option<&Path>) -> bool {
+fn is_output_path(path: &Path, out_abs: &Path, out_canon: Option<&Path>) -> bool {
     if let (Ok(file_canon), Some(out_canon)) = (fs::canonicalize(path), out_canon)
         && file_canon == out_canon
     {
         return true;
     }
-    if absolute_lexical(path) == out_abs {
-        return true;
-    }
-    // Staging sibling from an interrupted earlier run beside a
-    // would-be `.zip` destination (`<name>.zip.partial-<pid>-<n>`).
-    if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
-        && let Some(at) = name.find(".zip.partial-")
-    {
-        let tail = &name[at + ".zip.partial-".len()..];
-        if !tail.is_empty()
-            && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
-            && tail.contains('-')
-        {
-            return true;
-        }
-    }
-    false
+    absolute_lexical(path) == out_abs
 }
 
 /// The one owner of the backup walk (Python `_iter_backup_files`):
@@ -453,7 +458,7 @@ fn collect_walk(
             }
         } else if meta.is_file()
             && !should_exclude_file(rel_parts)
-            && !is_output_or_staging_path(&path, out_abs, out_canon)
+            && !is_output_path(&path, out_abs, out_canon)
         {
             let _ = root;
             result.entries.push(BackupEntry {
@@ -662,22 +667,36 @@ pub(super) fn create_exclusive_0600(path: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("cannot create {}: {e}", path.display()))
 }
 
-/// Sibling staging path for the partial archive beside `dest`:
-/// `<name>.partial-<pid>-<counter>` in the destination directory.
+/// Short staging name in the destination directory. Callers create it
+/// exclusively before writing any data.
 pub(super) fn partial_sibling_path(dest: &Path) -> PathBuf {
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "hermes-backup.zip".to_owned());
-    let staged_name = format!(
-        "{name}.partial-{}-{}",
-        std::process::id(),
-        next_staging_id()
-    );
-    match dest.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
-        _ => PathBuf::from(staged_name),
-    }
+    dest.with_file_name(format!(
+        "{PARTIAL_PREFIX}{}",
+        hermes_contracts::Uuid::new_v4().simple()
+    ))
+}
+
+/// The snapshot helper checks the source's confinement and opens its
+/// resolved path. Resolve the destination directory too, leaving its
+/// new leaf to the helper's exclusive creation and NOFOLLOW checks.
+pub(super) fn snapshot_db_readonly_checked(
+    home: &Path,
+    src: &Path,
+    dst: &Path,
+    matches_capture: impl FnOnce(&fs::Metadata) -> bool,
+) -> PortabilityResult<u64> {
+    let parent = dst
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let leaf = dst.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing snapshot filename",
+        )
+    })?;
+    let dst = parent.canonicalize()?.join(leaf);
+    hermes_store::portability::snapshot_db_readonly_checked(home, src, &dst, matches_capture)
 }
 
 /// Publish an in-memory export through an exclusive owner-only sibling.
@@ -1185,7 +1204,7 @@ fn collect_quick_dir_files(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if name.starts_with(DB_STAGE_PREFIX) || name.starts_with(BACKUP_STAGE_DIR_PREFIX) {
+        if is_backup_temp_name(&name) {
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {
@@ -1573,8 +1592,55 @@ mod tests {
             .expect("list dir")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".partial"))
+            .filter(|name| is_backup_temp_name(name))
             .collect()
+    }
+
+    #[test]
+    fn backup_handles_long_output_names_and_omits_private_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write_file(home, "config.yaml", b"model: fixture");
+        let out = home.join(format!("{}.zip", "a".repeat(240)));
+        let stale = partial_sibling_path(&home.join("kanban/boards/private-note"));
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        create_exclusive_0600(&stale).unwrap();
+        assert!(
+            create_exclusive_0600(&stale).is_err(),
+            "existing sibling cannot be reopened"
+        );
+        write_file(
+            home,
+            "kanban/boards/config.yaml.partial-1234-5",
+            b"old partial",
+        );
+        write_file(
+            home,
+            "kanban/boards/cron.db.partial-1234-5-wal",
+            b"old partial sidecar",
+        );
+
+        let entries = collect_backup_entries(home, &out).unwrap();
+        assert_eq!(
+            rel_set(&entries),
+            BTreeSet::from(["config.yaml".to_owned()])
+        );
+        run_full_backup(home, &out, 0).unwrap();
+        assert!(out.is_file());
+        let snapshot = run_quick_snapshot(home, None, 0).unwrap().snap_id.unwrap();
+        let snapshot = home.join(QUICK_SNAPSHOTS_DIR).join(snapshot);
+        assert!(!snapshot.join(stale.strip_prefix(home).unwrap()).exists());
+        assert!(
+            !snapshot
+                .join("kanban/boards/config.yaml.partial-1234-5")
+                .exists()
+        );
+        assert!(
+            !snapshot
+                .join("kanban/boards/cron.db.partial-1234-5-wal")
+                .exists()
+        );
+        assert!(stale.exists());
     }
 
     #[test]
