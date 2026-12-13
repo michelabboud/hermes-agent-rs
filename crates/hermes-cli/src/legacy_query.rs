@@ -74,7 +74,7 @@
 //!    today, then `opts.apply_to_transport_config(&mut cfg,
 //!    &registry)`; build `AgentConfig`, then
 //!    `opts.apply_to_agent_config(&mut agent_cfg, &registry)`.
-//!    Both strip a known provider prefix the same way.
+//!    Both keep the model spelling until the transport builds the request.
 //!    Choosing the Anthropic/Codex/OpenAI wire from
 //!    `split_provider_model(...).provider` is integrator
 //!    dispatch and is intentionally not done here.
@@ -410,10 +410,8 @@ impl LegacyRunOptions {
     /// - `base_url`, when set, replaces `cfg.base_url`;
     /// - `api_key`, when set, replaces `cfg.api_key`
     ///   (wrapped as a `SecretString`);
-    /// - the wire model id from [`Self::model_route`], when
-    ///   the selector named one, becomes `cfg.default_model`
-    ///   (known provider prefixes are stripped; unknown
-    ///   prefixes are kept whole).
+    /// - the model selector, when it names a model, becomes `cfg.default_model`;
+    ///   the wire builder normalizes it for the resolved endpoint.
     ///
     /// Unset overrides leave the corresponding field
     /// untouched. Selecting a non-OpenAI wire transport from
@@ -429,8 +427,8 @@ impl LegacyRunOptions {
         if let Some(api_key) = &self.api_key {
             cfg.api_key = Some(SecretString::from(api_key.clone()));
         }
-        if let Some(model) = self.model_route(registry).model {
-            cfg.default_model = Some(model);
+        if self.model_route(registry).model.is_some() {
+            cfg.default_model = self.model.clone();
         }
     }
 
@@ -446,14 +444,16 @@ impl LegacyRunOptions {
     /// saturate to `usize::MAX`; `0` stays `0` (immediate
     /// budget exhaustion on the first call). `budget_total`
     /// is left untouched: the legacy flags carry no value
-    /// for it. When the selector named a wire model id
-    /// (known prefixes stripped, consistently with
-    /// [`Self::apply_to_transport_config`]), `cfg.model` is
-    /// set to it; otherwise `cfg.model` is left untouched.
+    /// for it. A selector that names a model is kept as entered
+    /// (see [`Self::apply_to_transport_config`]).
     pub fn apply_to_agent_config(&self, cfg: &mut AgentConfig, registry: &ProviderRegistry) {
         cfg.max_iterations = usize::try_from(self.max_turns).unwrap_or(usize::MAX);
-        if let Some(model) = self.model_route(registry).model {
-            cfg.model = model;
+        if let Some(model) = self
+            .model
+            .as_ref()
+            .filter(|_| self.model_route(registry).model.is_some())
+        {
+            cfg.model.clone_from(model);
         }
     }
 }
@@ -811,7 +811,10 @@ mod tests {
             cfg.api_key.as_ref().expect("key set").expose_secret(),
             "key-value-distinctive-98765"
         );
-        assert_eq!(cfg.default_model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(
+            cfg.default_model.as_deref(),
+            Some("anthropic/claude-sonnet")
+        );
 
         // Unknown prefix: whole selector becomes the model.
         let o = opts(LegacyClapFields {
@@ -862,7 +865,7 @@ mod tests {
         })
         .apply_to_agent_config(&mut agent_cfg, &registry);
         assert_eq!(agent_cfg.max_iterations, 7);
-        assert_eq!(agent_cfg.model, "claude-sonnet");
+        assert_eq!(agent_cfg.model, "anthropic/claude-sonnet");
         assert_eq!(agent_cfg.budget_total, budget_before);
 
         // Zero stays zero; huge values saturate.

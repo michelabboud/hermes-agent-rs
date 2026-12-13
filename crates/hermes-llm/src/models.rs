@@ -154,18 +154,20 @@ enum LiveWire {
 
 fn live_wire_for(provider_slug: &str) -> Option<LiveWire> {
     match provider_slug {
-        "openai" => Some(LiveWire::OpenAi),
+        "openai" | "openai-api" => Some(LiveWire::OpenAi),
         "anthropic" | "claude" => Some(LiveWire::Anthropic),
         _ => None,
     }
 }
 
 /// Models-endpoint URL for a provider base: strip a trailing
-/// `/chat/completions` (the OpenAI transport's full endpoint),
-/// then append `/models` to a `/v1` base or `/v1/models` otherwise.
+/// `/chat/completions` or `/responses`, then append `/models` to a `/v1` base or `/v1/models` otherwise.
 fn models_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let base = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+    let base = trimmed
+        .strip_suffix("/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/responses"))
+        .unwrap_or(trimmed);
     if base.ends_with("/v1") {
         format!("{base}/models")
     } else {
@@ -362,7 +364,7 @@ fn curated_listing(
     current_model: &str,
 ) -> (ModelSource, Vec<ListedModel>, Option<String>) {
     match provider_slug {
-        "openai" => (
+        "openai" | "openai-api" => (
             ModelSource::Curated,
             OPENAI_CURATED_MODELS
                 .iter()
@@ -1392,6 +1394,11 @@ mod tests {
             models_url("https://api.openai.com/v1/"),
             "https://api.openai.com/v1/models"
         );
+        assert_eq!(
+            models_url("https://api.openai.com/v1/responses"),
+            "https://api.openai.com/v1/models"
+        );
+
         assert_eq!(
             models_url("https://gateway.example"),
             "https://gateway.example/v1/models"

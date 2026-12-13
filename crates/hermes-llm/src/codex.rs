@@ -6,12 +6,10 @@
 //! assembler in `agent/codex_runtime.py`), trimmed to what the frozen
 //! [`NormalizedRequest`](crate::NormalizedRequest) contract can express:
 //!
-//! - Request body is `{model, instructions, input, store: false[, tools,
-//!   tool_choice: "auto", parallel_tool_calls: true][, max_output_tokens]
-//!   [, stream: true]}`. `instructions` comes from a leading system
-//!   message when present (Python `build_kwargs` extraction), falling
-//!   back to Python's default agent identity. `tools` is omitted when
-//!   empty (the SDK iterates it without a None guard).
+//! - Request bodies carry stateless input and optional tools, reasoning,
+//!   service tier, and output cap. The leading system prompt becomes
+//!   instructions, or a developer item on GPT-6.2 and later. The direct
+//!   OpenAI API leaves instructions unset when the caller supplies none.
 //! - Input conversion: user/assistant turns become `message` items
 //!   (typed `input_text`/`output_text` parts for list content),
 //!   assistant `tool_calls` become `function_call` items, tool-role
@@ -33,8 +31,7 @@
 //!   (`output_text` and `refusal` parts) joins per Python's scan,
 //!   commentary/analysis phases route away from the answer text,
 //!   `function_call`/`custom_tool_call` items become tool calls, and
-//!   `reasoning`/`compaction` items are tolerated and skipped (they
-//!   carry no frozen field). Status folds completed->stop,
+//!   `reasoning` items can be retained as opaque request metadata. Status folds completed->stop,
 //!   incomplete->length (or content_filter), failed/cancelled ->
 //!   provider error; a response whose only signal is a commentary
 //!   phase or incomplete items finishes `incomplete`, as in Python.
@@ -45,17 +42,14 @@
 //!   `refusal.delta`, `function_call_arguments.delta/done`,
 //!   `response.completed/incomplete/failed`), mirroring the Python
 //!   `_CodexResponseAssembler` fold into the frozen event vocabulary.
-//!   Reasoning deltas have no frozen event and are dropped. The
+//!   Reasoning deltas are delivered separately from answer text. The
 //!   terminal frame's `response.output` is never read — output items
 //!   come from item events, as in Python (the SDK helper crashes on
 //!   `output: null`).
 //! - Call-id clamping uses truncation at the API's 64-char cap
 //!   instead of Python's sha256 surrogate (both sides of a replayed
 //!   pair clamp identically, which is the property that matters), and
-//!   the no-id fallback hash is FNV-1a instead of sha256. Prompt-cache
-//!   keys, reasoning effort fields, and session headers need request
-//!   fields the frozen contract does not carry and stay with the
-//!   agent layer.
+//!   the no-id fallback hash is FNV-1a instead of sha256.
 
 use std::collections::{HashMap, HashSet};
 
@@ -63,16 +57,19 @@ use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
+use crate::model_route::{hostname_of, is_openai_api_host, normalize_model_for_provider};
 use crate::sse::parse_arguments;
 use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
 use crate::types::{
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
+    EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
+    TransportError,
 };
 
 /// Python `prompt_builder.DEFAULT_AGENT_IDENTITY`, verbatim.
 const DEFAULT_AGENT_IDENTITY: &str = "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" \"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default.";
 
 const MAX_ITEM_ID_LENGTH: usize = 64;
+const OPENAI_MIN_OUTPUT_TOKENS: u64 = 16;
 const ASSISTANT_IMAGE_PLACEHOLDER: &str = "[Assistant image omitted during replay]";
 
 /// Configuration for [`CodexTransport`].
@@ -128,6 +125,19 @@ impl CodexConfig {
     /// Responses endpoint URL for this config.
     pub fn endpoint(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
+        if let Ok(mut url) = reqwest::Url::parse(base) {
+            let path = url.path().trim_end_matches('/');
+            if path.ends_with("/responses") && url.path() == path {
+                return url.into();
+            }
+            let path = if path.ends_with("/responses") {
+                path.to_owned()
+            } else {
+                format!("{path}/responses")
+            };
+            url.set_path(&path);
+            return url.into();
+        }
         if base.ends_with("/responses") {
             base.to_string()
         } else {
@@ -193,29 +203,74 @@ impl CodexTransport {
         req: &NormalizedRequest,
         stream: bool,
     ) -> Result<(Value, HashMap<String, String>), TransportError> {
-        let model = self.resolve_model(req)?;
-        let mut instructions = String::new();
-        let mut payload: &[Value] = &req.messages;
-        if let Some(first) = req.messages.first()
-            && first.get("role").and_then(Value::as_str) == Some("system")
-        {
-            instructions = crate::sse::flatten_text(first.get("content").unwrap_or(&Value::Null))
-                .trim()
-                .to_string();
-            payload = &req.messages[1..];
-        }
-        if instructions.is_empty() {
-            instructions = DEFAULT_AGENT_IDENTITY.to_string();
-        }
-        let input = convert_messages(&normalize_tool_calls(payload))?;
+        let host = hostname_of(&self.config.base_url);
+        let direct_openai = is_openai_api_host(&host);
+        let codex_backend = host == "chatgpt.com";
+        let provider = if direct_openai {
+            "openai"
+        } else if codex_backend {
+            "openai-codex"
+        } else {
+            "custom"
+        };
+        let requested_model = self.resolve_model(req)?;
+        let model = normalize_model_for_provider(&requested_model, provider);
+        let accepts_reasoning = !direct_openai || !openai_model_rejects_reasoning(&model);
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .filter(|_| accepts_reasoning);
+        let effort = if direct_openai || codex_backend {
+            effort.and_then(|effort| openai_responses_effort(&model, effort))
+        } else {
+            effort
+        };
+
+        let (instructions, payload) = match req.messages.split_first() {
+            Some((first, rest)) if first.get("role").and_then(Value::as_str) == Some("system") => {
+                (crate::sse::flatten_text(&first["content"]), rest)
+            }
+            _ => (String::new(), req.messages.as_slice()),
+        };
+        let instructions = instructions.trim();
+        let instructions = if !direct_openai && instructions.is_empty() {
+            DEFAULT_AGENT_IDENTITY
+        } else {
+            instructions
+        };
+        let issuer = direct_openai.then_some((host.as_str(), model.as_ref()));
+        let mut input = convert_messages(&normalize_tool_calls(payload), issuer)?;
         let converted_tools = convert_tools(&req.tools);
         let (response_tools, aliases) = alias_wire_tools(converted_tools, &self.config.base_url);
-        let mut body = json!({
-            "model": model,
-            "instructions": instructions,
-            "input": input,
-            "store": false,
-        });
+        if !aliases.is_empty() {
+            let wire_names: HashMap<&str, &str> = aliases
+                .iter()
+                .map(|(alias, original)| (original.as_str(), alias.as_str()))
+                .collect();
+            for item in &mut input {
+                if item["type"] == "function_call"
+                    && let Some(alias) = item["name"].as_str().and_then(|name| wire_names.get(name))
+                {
+                    item["name"] = json!(alias);
+                }
+            }
+        }
+        let mut body = json!({"model": model, "store": false});
+        if !instructions.is_empty() {
+            if uses_developer_instructions(&model) {
+                input.insert(
+                    0,
+                    json!({
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": instructions}],
+                    }),
+                );
+            } else {
+                body["instructions"] = json!(instructions);
+            }
+        }
+        body["input"] = json!(input);
         if !response_tools.is_empty() {
             body["tools"] = Value::Array(response_tools);
             body["tool_choice"] = json!("auto");
@@ -229,14 +284,23 @@ impl CodexTransport {
             .map(u64::from)
             .or(self.config.max_output_tokens)
         {
+            let cap = if direct_openai {
+                cap.max(OPENAI_MIN_OUTPUT_TOKENS)
+            } else {
+                cap
+            };
             body["max_output_tokens"] = json!(cap);
         }
-        if let Some(effort) = &req.reasoning_effort {
+        if let Some(effort) = effort {
             body["reasoning"] = if effort == "none" {
                 json!({"effort": "none"})
             } else {
                 json!({"effort": effort, "summary": "auto"})
             };
+        }
+        if direct_openai && accepts_reasoning && effort != Some("none") {
+            // Stateless requests need the opaque reasoning items back on tool follow-ups.
+            body["include"] = json!(["reasoning.encrypted_content"]);
         }
         if let Some(tier) = &req.service_tier
             && !tier.is_empty()
@@ -247,6 +311,43 @@ impl CodexTransport {
             body["stream"] = json!(true);
         }
         Ok((body, aliases))
+    }
+
+    fn publish_metadata(
+        &self,
+        observer: &dyn EventObserver,
+        model: &str,
+        usage: Option<&Value>,
+        items: impl IntoIterator<Item = (usize, Value)>,
+    ) {
+        let host = hostname_of(&self.config.base_url);
+        let reasoning: Vec<_> = if is_openai_api_host(&host) {
+            items
+                .into_iter()
+                .filter_map(|(index, item)| {
+                    let encrypted = item["encrypted_content"].as_str()?;
+                    let id = item["id"].as_str().unwrap_or_default();
+                    if item["type"] != "reasoning"
+                        || encrypted.trim().is_empty()
+                        || id.starts_with("rs_tmp_")
+                    {
+                        return None;
+                    }
+                    Some(json!({
+                        "type": "reasoning",
+                        "id": id,
+                        "summary": item["summary"].as_array().cloned().unwrap_or_default(),
+                        "encrypted_content": encrypted,
+                        "_issuer_kind": host,
+                        "_issuer_model": model,
+                        "_codex_output_index": index,
+                    }))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        observer.on_response_metadata(usage, &reasoning);
     }
 
     fn post(&self, body: Value) -> reqwest::RequestBuilder {
@@ -262,19 +363,66 @@ impl CodexTransport {
     }
 }
 
-/// Lowercased hostname of a base URL (scheme, port, and path stripped).
-pub(crate) fn hostname_of(base_url: &str) -> String {
-    let after_scheme = base_url
-        .split_once("://")
-        .map_or(base_url, |(_, rest)| rest);
-    let host = after_scheme
-        .split(['/', ':', '?', '#'])
+/// Chat-era models and their fine-tunes reject the whole reasoning object.
+fn openai_model_rejects_reasoning(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
         .next()
-        .unwrap_or("");
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_lowercase()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let name = name.strip_prefix("ft:").unwrap_or(&name);
+    let is_gpt4 = name
+        .strip_prefix("gpt-4")
+        .is_some_and(|suffix| !suffix.as_bytes().first().is_some_and(u8::is_ascii_digit));
+    name.starts_with("gpt-3.5") || is_gpt4 || name.starts_with("chatgpt-")
+}
+
+/// OpenAI's generation-specific effort vocabulary from upstream
+/// `agent/reasoning_effort.py`. An unsupported disable leaves the model's
+/// default effort in place. Other requested levels round down when possible.
+fn openai_responses_effort(model: &str, requested: &str) -> Option<&'static str> {
+    const LEVELS: [&str; 8] = [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ];
+    let bare = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let mandatory = matches!(
+        bare.as_str(),
+        "gpt-6-astra" | "gpt-6.2-astra" | "gpt-6.2-sol"
+    ) || bare.starts_with("gpt-6.1-sol");
+    let accepts_max = mandatory
+        || bare.contains("gpt-5.6")
+        || bare.starts_with("gpt-6-sol")
+        || bare.starts_with("gpt-6-luna")
+        || bare == "gpt-daybreak-blue-latest";
+    let effort = requested.trim();
+    if effort.eq_ignore_ascii_case("none") {
+        return (!mandatory).then_some("none");
+    }
+    let index = LEVELS
+        .iter()
+        .position(|level| level.eq_ignore_ascii_case(effort))?;
+    Some(LEVELS[index.clamp(2, if accepts_max { 6 } else { 5 })])
+}
+
+/// GPT-6.2 and later append top-level instructions after the conversation.
+/// A leading developer item keeps the system prompt in the stable prefix.
+fn uses_developer_instructions(model: &str) -> bool {
+    let lower = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let Some(version) = lower.strip_prefix("gpt-") else {
+        return false;
+    };
+    let mut version = version.split('-').next().unwrap_or_default().split('.');
+    let major = version.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = version.next().and_then(|part| part.parse::<u32>().ok());
+    major.is_some_and(|major| major >= 7 || major == 6 && minor.is_some_and(|minor| minor >= 2))
 }
 
 const OPENCODE_RESERVED: [&str; 2] = ["web_search", "search_files"];
@@ -298,13 +446,11 @@ fn alias_wire_tools(tools: Vec<Value>, base_url: &str) -> (Vec<Value>, HashMap<S
     if host == "api.perplexity.ai" {
         reserved.extend(PERPLEXITY_RESERVED);
     }
-    if [
-        "api.openai.com",
-        "chatgpt.com",
-        "api.x.ai",
-        "cli-chat-proxy.grok.com",
-    ]
-    .contains(&host.as_str())
+    if is_openai_api_host(&host)
+        || matches!(
+            host.as_str(),
+            "chatgpt.com" | "api.x.ai" | "cli-chat-proxy.grok.com"
+        )
     {
         reserved.extend(TOOL_SEARCH_RESERVED);
     }
@@ -685,10 +831,11 @@ fn normalize_message_status(value: Option<&Value>) -> String {
     }
 }
 
-/// Python `_chat_messages_to_responses_input` (issuer guards,
-/// native-compaction pruning, and developer-instruction rewriting
-/// omitted; see module docs). Returns input items in wire order.
-fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
+/// Convert chat history to Responses input items in wire order.
+fn convert_messages(
+    messages: &[Value],
+    issuer: Option<(&str, &str)>,
+) -> Result<Vec<Value>, TransportError> {
     let mut items: Vec<Value> = Vec::new();
     let mut seen_item_ids: HashSet<String> = HashSet::new();
     let mut wire_ids = WireCallIds::default();
@@ -733,6 +880,13 @@ fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
         let mut has_encrypted_reasoning = false;
         if let Some(reasoning) = msg.get("codex_reasoning_items").and_then(Value::as_array) {
             for ri in reasoning {
+                let stamped_host = ri["_issuer_kind"].as_str().unwrap_or_default();
+                let stamped_model = ri["_issuer_model"].as_str().unwrap_or_default();
+                if (issuer.is_some() || is_openai_api_host(stamped_host))
+                    && issuer != Some((stamped_host, stamped_model))
+                {
+                    continue;
+                }
                 let encrypted = ri
                     .get("encrypted_content")
                     .and_then(Value::as_str)
@@ -745,18 +899,18 @@ fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
                 if !item_id.is_empty() && seen_item_ids.contains(item_id) {
                     continue;
                 }
-                if ri.get("type").and_then(Value::as_str) == Some("compaction") {
+                if ri["type"] != "reasoning" {
                     continue;
                 }
-                let mut wire = ri.as_object().cloned().unwrap_or_default();
-                wire.remove("id");
-                wire.remove("_issuer_kind");
-                wire.remove("_issuer_model");
-                wire.remove("_codex_output_index");
+                let wire = json!({
+                    "type": "reasoning",
+                    "summary": ri["summary"].as_array().cloned().unwrap_or_default(),
+                    "encrypted_content": encrypted,
+                });
                 if !item_id.is_empty() {
                     seen_item_ids.insert(item_id.to_string());
                 }
-                replay.push((replay_position(ri, -1.0), seq, Value::Object(wire)));
+                replay.push((replay_position(ri, -1.0), seq, wire));
                 seq += 1;
             }
         }
@@ -850,11 +1004,10 @@ fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
                 tool_items.push(item);
             }
         }
-        // Fallback follower message (Python): needed when emitting
-        // from plain content, or a blank spacer before tool calls.
+        // A function call already follows its reasoning. A blank spacer
+        // is needed only when a reasoning item has no other follower.
         let has_text = !content_parts.is_empty() || !content_text.trim().is_empty();
-        let needs_follower = has_text
-            || message_items.is_empty() && (has_encrypted_reasoning || tool_items.is_empty());
+        let needs_follower = has_text || (has_encrypted_reasoning && tool_items.is_empty());
         if message_items.is_empty() && needs_follower {
             let follower: Value = if has_text && !content_parts.is_empty() {
                 Value::Array(content_parts.clone())
@@ -1146,7 +1299,16 @@ impl Transport for CodexTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
         let (body, aliases) = self.build_wire(req, false)?;
+        let model = observer.map(|_| body["model"].as_str().unwrap_or_default().to_owned());
         let resp = self
             .post(body)
             .send()
@@ -1163,14 +1325,34 @@ impl Transport for CodexTransport {
             .map_err(|e| TransportError::Transport(e.to_string()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
-        parse_complete_body(&value, &aliases)
+        let response = parse_complete_body(&value, &aliases)?;
+        if let Some((observer, model)) = observer.zip(model.as_deref()) {
+            let items = value["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .enumerate();
+            self.publish_metadata(observer, model, response.usage.as_ref(), items);
+        }
+        Ok(response)
     }
 
     async fn stream(
         &self,
         req: &NormalizedRequest,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.stream_observed(req, None).await
+    }
+
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let (body, aliases) = self.build_wire(req, true)?;
+        let model = observer.map(|_| body["model"].as_str().unwrap_or_default().to_owned());
+        let capture_reasoning = observer.is_some() && body.get("include").is_some();
         let resp = self
             .post(body)
             .send()
@@ -1182,16 +1364,40 @@ impl Transport for CodexTransport {
             return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
         }
         let mut acc = CodexStreamAccumulator::new(aliases);
+        if capture_reasoning {
+            acc.reasoning_items = Some(Vec::new());
+        }
         let mut events = Vec::new();
         let mut byte_stream = resp.bytes_stream();
         while let Some(chunk) = byte_stream.next().await {
             let chunk = chunk.map_err(|e| TransportError::Transport(e.to_string()))?;
-            events.extend(acc.push_bytes(&chunk));
+            let chunk_events = acc.push_bytes(&chunk);
+            if let Some(observer) = observer {
+                for event in &chunk_events {
+                    if !matches!(event, NormalizedEvent::Finish { .. })
+                        || acc.stream_error().is_none()
+                    {
+                        observer.on_event(event);
+                    }
+                }
+            }
+            events.extend(chunk_events);
+            if acc.finish_emitted {
+                break;
+            }
         }
-        events.extend(acc.finish());
+        let tail = acc.finish();
         if let Some(err) = acc.stream_error() {
             return Err(TransportError::Provider(err.to_string()));
         }
+        if let Some((observer, model)) = observer.zip(model.as_deref()) {
+            for event in &tail {
+                observer.on_event(event);
+            }
+            let items = acc.reasoning_items.take().unwrap_or_default();
+            self.publish_metadata(observer, model, acc.usage(), items);
+        }
+        events.extend(tail);
         Ok(events)
     }
 }
@@ -1244,6 +1450,7 @@ pub struct CodexStreamAccumulator {
     active_phase: Option<String>,
     text_parts: Vec<String>,
     usage: Option<Value>,
+    reasoning_items: Option<Vec<(usize, Value)>>,
     stream_error: Option<String>,
     skipped_lines: usize,
     finish_emitted: bool,
@@ -1266,6 +1473,7 @@ impl CodexStreamAccumulator {
             active_phase: None,
             text_parts: Vec::new(),
             usage: None,
+            reasoning_items: None,
             stream_error: None,
             skipped_lines: 0,
             finish_emitted: false,
@@ -1584,6 +1792,15 @@ impl CodexStreamAccumulator {
             "response.output_item.done" => {
                 let item = payload.get("item").cloned().unwrap_or(Value::Null);
                 let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                if itype == "reasoning"
+                    && let Some(items) = &mut self.reasoning_items
+                {
+                    let index = output_index
+                        .and_then(|index| usize::try_from(index).ok())
+                        .unwrap_or(items.len());
+                    items.push((index, item));
+                    return events;
+                }
                 if itype.contains("function_call") {
                     let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                     let idx = self.slot_index(id, output_index);
@@ -1718,6 +1935,159 @@ mod tests {
     }
 
     #[test]
+    fn direct_responses_strict_schema_for_both_requests_of_a_tool_turn() {
+        let transport = transport();
+        let image_url = "https://images.example/fixture.png";
+        let user = json!({
+            "type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "Read the picture."},
+                {"type": "input_image", "image_url": image_url, "detail": "high"}
+            ]
+        });
+        let parameters = json!({"type": "object", "properties": {}, "additionalProperties": false});
+        for (selector, model, developer) in [
+            ("openai/gpt-6-luna", "gpt-6-luna", false),
+            ("openai-api:gpt-6.2-sol", "gpt-6.2-sol", true),
+        ] {
+            for stream in [false, true] {
+                let mut request = NormalizedRequest::new(
+                    selector,
+                    vec![
+                        json!({"role": "system", "content": "Be terse."}),
+                        json!({"role": "user", "content": [
+                            {"type": "text", "text": "Read the picture."},
+                            {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}
+                        ]}),
+                    ],
+                )
+                .with_tools(vec![json!({
+                    "type": "function",
+                    "function": {
+                        "name": "tool_search", "description": "Find tools.",
+                        "strict": true, "parameters": parameters
+                    }
+                })])
+                .with_reasoning_effort(Some("high".into()))
+                .with_service_tier(Some("priority".into()))
+                .with_temperature(Some(0.4))
+                .with_max_tokens(Some(256));
+                let mut expected = json!({
+                    "model": model,
+                    "input": [user],
+                    "tools": [{
+                        "type": "function", "name": "hermes_tool_search", "description": "Find tools.",
+                        "strict": true, "parameters": parameters
+                    }],
+                    "tool_choice": "auto",
+                    "parallel_tool_calls": true,
+                    "store": false,
+                    "reasoning": {"effort": "high", "summary": "auto"},
+                    "include": ["reasoning.encrypted_content"],
+                    "service_tier": "priority",
+                    "max_output_tokens": 256
+                });
+                if stream {
+                    expected["stream"] = json!(true);
+                }
+                if developer {
+                    expected["input"].as_array_mut().unwrap().insert(
+                        0,
+                        json!({
+                            "type": "message", "role": "developer",
+                            "content": [{"type": "input_text", "text": "Be terse."}]
+                        }),
+                    );
+                } else {
+                    expected["instructions"] = json!("Be terse.");
+                }
+
+                let (first, aliases) = transport.build_wire(&request, stream).unwrap();
+                assert_eq!(first, expected);
+                assert_eq!(aliases["hermes_tool_search"], "tool_search");
+                let post = transport.post(first).build().unwrap();
+                assert_eq!(post.url().as_str(), "https://api.openai.com/v1/responses");
+                for header in post.headers().keys() {
+                    assert!(
+                        matches!(header.as_str(), "authorization" | "content-type" | "accept"),
+                        "{header}"
+                    );
+                }
+
+                let response = json!({"status": "completed", "output": [{
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "hermes_tool_search", "arguments": "{}"
+                }]});
+                let call = &parse_complete_body(&response, &aliases).unwrap().tool_calls[0];
+                request.messages.extend([
+                    json!({"role": "assistant", "content": null, "tool_calls": [{
+                        "id": call.id, "name": call.name, "arguments": call.arguments
+                    }], "codex_reasoning_items": [{
+                        "type": "reasoning", "summary": [], "encrypted_content": "opaque",
+                        "id": "rs_1", "_issuer_model": model, "_issuer_kind": "api.openai.com"
+                    }, {
+                        "type": "reasoning", "summary": [], "encrypted_content": "other_route",
+                        "id": "rs_2", "_issuer_model": model, "_issuer_kind": "chatgpt.com"
+                    }]}),
+                    json!({"role": "tool", "tool_call_id": call.id, "content": "tool result"}),
+                ]);
+                expected["input"].as_array_mut().unwrap().extend([
+                    json!({"type": "reasoning", "summary": [], "encrypted_content": "opaque"}),
+                    json!({
+                        "type": "function_call", "call_id": "call_1",
+                        "name": "hermes_tool_search", "arguments": "{}"
+                    }),
+                    json!({"type": "function_call_output", "call_id": "call_1", "output": "tool result"}),
+                ]);
+                assert_eq!(transport.build_wire(&request, stream).unwrap().0, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_gpt_4o_mini_accepts_a_call_without_reasoning_or_codex_instructions() {
+        let transport = transport();
+        for model in ["gpt-4o-mini", "openai/gpt-4o-mini"] {
+            let req = NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                .with_reasoning_effort(Some("high".into()))
+                .with_max_tokens(Some(1));
+            let (body, _) = transport.build_wire(&req, false).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "model": "gpt-4o-mini",
+                    "input": [{"type": "message", "role": "user", "content": "hi"}],
+                    "store": false,
+                    "max_output_tokens": 16,
+                })
+            );
+        }
+        assert!(openai_model_rejects_reasoning("ft:gpt-4.1-mini:org::model"));
+        assert!(!openai_model_rejects_reasoning("gpt-6-luna"));
+    }
+
+    #[test]
+    fn direct_openai_reasoning_efforts_respect_model_generation() {
+        for (model, requested, expected) in [
+            ("gpt-6-luna", "none", Some("none")),
+            ("gpt-6-luna", "minimal", Some("low")),
+            ("gpt-6-luna", "ultra", Some("max")),
+            ("gpt-6.2-sol", "none", None),
+            ("gpt-6.2-sol", "minimal", Some("low")),
+            ("gpt-6.2-sol", "max", Some("max")),
+            ("gpt-5.4", "max", Some("xhigh")),
+        ] {
+            let req = NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                .with_reasoning_effort(Some(requested.into()));
+            let (body, _) = transport().build_wire(&req, false).unwrap();
+            assert_eq!(
+                body["reasoning"]["effort"].as_str(),
+                expected,
+                "{model} / {requested}"
+            );
+        }
+    }
+
+    #[test]
     fn config_debug_redacts_key() {
         let cfg = CodexConfig::new(
             "https://example.invalid/v1",
@@ -1802,12 +2172,22 @@ mod tests {
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["parallel_tool_calls"], true);
 
-        // No leading system -> default identity; stream flag on stream().
+        // The direct API receives no synthetic instructions; a Codex login
+        // request with no system prompt still gets the default identity.
         let mut no_system = sample_messages();
         no_system.remove(0);
         let req2 = NormalizedRequest::new("gpt-5-codex", no_system);
         let (body2, _) = transport().build_wire(&req2, true).unwrap();
-        assert_eq!(body2["instructions"], DEFAULT_AGENT_IDENTITY);
+        assert!(body2.get("instructions").is_none());
+        let codex = CodexTransport::new(CodexConfig::new(
+            "https://chatgpt.com/backend-api/codex",
+            None,
+            None,
+        ));
+        assert_eq!(
+            codex.build_wire(&req2, true).unwrap().0["instructions"],
+            DEFAULT_AGENT_IDENTITY
+        );
         assert_eq!(body2["stream"], true);
         assert!(body2.get("tools").is_none(), "empty tools omitted");
     }
@@ -1855,7 +2235,12 @@ mod tests {
             }),
         ];
         let req = NormalizedRequest::new("gpt-5-codex", messages);
-        let (body, _) = transport().build_wire(&req, false).unwrap();
+        let codex = CodexTransport::new(CodexConfig::new(
+            "https://chatgpt.com/backend-api/codex",
+            None,
+            None,
+        ));
+        let (body, _) = codex.build_wire(&req, false).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 3, "user + reasoning + follower: {input:?}");
         assert_eq!(input[1]["type"], "reasoning");
@@ -2048,6 +2433,51 @@ mod tests {
             Some(json!({"input_tokens": 30, "output_tokens": 12}))
         );
         assert!(acc.finish().is_empty(), "Finish emitted exactly once");
+    }
+
+    #[test]
+    fn stream_captures_usage_and_encrypted_reasoning_from_event_items() {
+        #[derive(Default)]
+        struct Observer(std::sync::Mutex<(Option<Value>, Vec<Value>)>);
+        impl EventObserver for Observer {
+            fn on_event(&self, _: &NormalizedEvent) {}
+            fn on_response_metadata(&self, usage: Option<&Value>, items: &[Value]) {
+                *self.0.lock().unwrap() = (usage.cloned(), items.to_vec());
+            }
+        }
+
+        let mut accumulator = CodexStreamAccumulator::new(HashMap::new());
+        accumulator.reasoning_items = Some(vec![]);
+        let fixture = concat!(
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]}}"#,
+            "\n\n",
+            r#"data: {"type":"response.completed","response":{"output":null,"usage":{"input_tokens":13,"output_tokens":4}}}"#,
+            "\n\n",
+        );
+        let events = feed_all(&mut accumulator, fixture);
+        assert_eq!(
+            events.last(),
+            Some(&NormalizedEvent::Finish {
+                reason: Some("stop".into())
+            })
+        );
+        let observer = Observer::default();
+        let items = accumulator.reasoning_items.take().unwrap();
+        transport().publish_metadata(&observer, "gpt-6-luna", accumulator.usage(), items);
+        let (usage, reasoning) = observer.0.into_inner().unwrap();
+        assert_eq!(usage, Some(json!({"input_tokens": 13, "output_tokens": 4})));
+        assert_eq!(
+            reasoning,
+            vec![json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": "opaque",
+                "_issuer_kind": "api.openai.com",
+                "_issuer_model": "gpt-6-luna",
+                "_codex_output_index": 1,
+            })]
+        );
     }
 
     #[test]

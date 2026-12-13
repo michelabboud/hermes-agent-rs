@@ -231,6 +231,16 @@ pub trait Transport: Send + Sync {
     async fn complete(&self, req: &NormalizedRequest)
     -> Result<NormalizedResponse, TransportError>;
 
+    /// Complete a request and report any response metadata to the caller.
+    /// The default delegates to the usual non-streaming path.
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        _observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.complete(req).await
+    }
+
     /// Run one streaming request and collect every normalized event in
     /// order, ending with exactly one [`NormalizedEvent::Finish`].
     async fn stream(&self, req: &NormalizedRequest)
@@ -262,6 +272,15 @@ pub trait Transport: Send + Sync {
 /// and non-blocking: they run inline on the streaming task.
 pub trait EventObserver: Send + Sync {
     fn on_event(&self, event: &NormalizedEvent);
+
+    /// Metadata from a successful request. Encrypted reasoning can be
+    /// replayed within the same turn, and is never assistant text.
+    fn on_response_metadata(
+        &self,
+        _usage: Option<&serde_json::Value>,
+        _reasoning_items: &[serde_json::Value],
+    ) {
+    }
 }
 
 #[cfg(test)]

@@ -200,13 +200,47 @@ pub trait TurnObserver: Send + Sync {
 /// Transport-side adapter: forwards live stream events to the
 /// turn observer, tracking call ids to names for arg fragments.
 struct ObserverAdapter {
-    observer: Arc<dyn TurnObserver>,
-    names: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    observer: Option<Arc<dyn TurnObserver>>,
+    names: std::sync::Mutex<HashMap<String, String>>,
+    metadata: std::sync::Mutex<ResponseMetadata>,
+}
+
+#[derive(Default)]
+struct ResponseMetadata {
+    usage: Option<serde_json::Value>,
+    reasoning_items: Vec<serde_json::Value>,
+}
+
+impl ObserverAdapter {
+    fn outcome(self, mut response: NormalizedResponse, was_stream: bool) -> ModelOutcome {
+        let metadata = self.metadata.into_inner().expect("response metadata lock");
+        if response.usage.is_none() {
+            response.usage = metadata.usage;
+        }
+        ModelOutcome::Ok {
+            response,
+            was_stream,
+            reasoning_items: metadata.reasoning_items,
+        }
+    }
 }
 
 impl hermes_llm::EventObserver for ObserverAdapter {
     fn on_event(&self, event: &NormalizedEvent) {
-        forward_event(self.observer.as_ref(), &self.names, event);
+        if let Some(observer) = &self.observer {
+            forward_event(observer.as_ref(), &self.names, event);
+        }
+    }
+
+    fn on_response_metadata(
+        &self,
+        usage: Option<&serde_json::Value>,
+        reasoning: &[serde_json::Value],
+    ) {
+        *self.metadata.lock().expect("response metadata lock") = ResponseMetadata {
+            usage: usage.cloned(),
+            reasoning_items: reasoning.to_vec(),
+        };
     }
 }
 
@@ -586,7 +620,7 @@ impl Agent {
             // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
             let mut retry = TurnRetryState::new(self.config.max_retries);
-            let (response, was_stream) = loop {
+            let (response, was_stream, reasoning_items) = loop {
                 // API-boundary interrupt check.
                 if self.cancel.is_cancelled() {
                     return Ok(TurnResult::interrupted(
@@ -610,7 +644,8 @@ impl Agent {
                     ModelOutcome::Ok {
                         response,
                         was_stream,
-                    } => break (response, was_stream),
+                        reasoning_items,
+                    } => break (response, was_stream, reasoning_items),
                     ModelOutcome::Failed {
                         error,
                         partial_text,
@@ -946,7 +981,11 @@ impl Agent {
             if !response.text.is_empty() {
                 last_assistant_text = Some(response.text.clone());
             }
-            messages.push(assistant_tool_calls_json(&response));
+            let mut assistant = assistant_tool_calls_json(&response);
+            if !reasoning_items.is_empty() {
+                assistant["codex_reasoning_items"] = serde_json::Value::Array(reasoning_items);
+            }
+            messages.push(assistant);
             if let Err(err) = self
                 .append_record(session_id, assistant_tool_calls_record(&response))
                 .await
@@ -1065,70 +1104,54 @@ impl Agent {
     }
 
     async fn call_model_inner(&self, req: &NormalizedRequest) -> ModelOutcome {
-        if self.config.stream {
-            if let Some(partial_transport) = &self.partial_transport {
-                return match partial_transport.stream_partial(req).await {
-                    Ok(events) => {
-                        self.replay_events(&events);
-                        ModelOutcome::Ok {
-                            response: accumulate_events(events),
-                            was_stream: true,
-                        }
-                    }
-                    Err(failure) => {
-                        self.replay_events(&failure.partial_events);
-                        let partial_text = accumulate_events(failure.partial_events).text;
-                        ModelOutcome::Failed {
-                            error: failure.error,
-                            partial_text: if partial_text.is_empty() {
-                                None
-                            } else {
-                                Some(partial_text)
-                            },
-                        }
-                    }
-                };
-            }
-            let adapter = self.observer.clone().map(|observer| ObserverAdapter {
-                observer,
-                names: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            });
-            let observed: Option<&dyn hermes_llm::EventObserver> = adapter
-                .as_ref()
-                .map(|a| a as &dyn hermes_llm::EventObserver);
-            match self.transport.stream_observed(req, observed).await {
-                Ok(events) => ModelOutcome::Ok {
-                    response: accumulate_events(events),
-                    was_stream: true,
-                },
-                Err(stream_err) => match self.transport.complete(req).await {
-                    Ok(response) => {
-                        self.emit_response(&response);
-                        ModelOutcome::Ok {
-                            response,
-                            was_stream: false,
-                        }
-                    }
-                    Err(_) => ModelOutcome::Failed {
-                        error: stream_err,
-                        partial_text: None,
-                    },
-                },
-            }
-        } else {
-            match self.transport.complete(req).await {
-                Ok(response) => {
-                    self.emit_response(&response);
+        if self.config.stream
+            && let Some(partial_transport) = &self.partial_transport
+        {
+            return match partial_transport.stream_partial(req).await {
+                Ok(events) => {
+                    self.replay_events(&events);
                     ModelOutcome::Ok {
-                        response,
-                        was_stream: false,
+                        response: accumulate_events(events),
+                        was_stream: true,
+                        reasoning_items: Vec::new(),
                     }
                 }
-                Err(error) => ModelOutcome::Failed {
-                    error,
-                    partial_text: None,
-                },
+                Err(failure) => {
+                    self.replay_events(&failure.partial_events);
+                    let partial_text = accumulate_events(failure.partial_events).text;
+                    ModelOutcome::Failed {
+                        error: failure.error,
+                        partial_text: if partial_text.is_empty() {
+                            None
+                        } else {
+                            Some(partial_text)
+                        },
+                    }
+                }
+            };
+        }
+        let adapter = ObserverAdapter {
+            observer: self.observer.clone(),
+            names: std::sync::Mutex::new(HashMap::new()),
+            metadata: std::sync::Mutex::new(ResponseMetadata::default()),
+        };
+        let stream_error = if self.config.stream {
+            match self.transport.stream_observed(req, Some(&adapter)).await {
+                Ok(events) => return adapter.outcome(accumulate_events(events), true),
+                Err(error) => Some(error),
             }
+        } else {
+            None
+        };
+        match self.transport.complete_observed(req, Some(&adapter)).await {
+            Ok(response) => {
+                self.emit_response(&response);
+                adapter.outcome(response, false)
+            }
+            Err(error) => ModelOutcome::Failed {
+                error: stream_error.unwrap_or(error),
+                partial_text: None,
+            },
         }
     }
 
@@ -1179,6 +1202,7 @@ enum ModelOutcome {
     Ok {
         response: NormalizedResponse,
         was_stream: bool,
+        reasoning_items: Vec<serde_json::Value>,
     },
     Failed {
         error: hermes_llm::TransportError,

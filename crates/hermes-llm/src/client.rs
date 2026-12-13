@@ -29,12 +29,16 @@ use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
+use crate::model_route::{
+    chat_provider_for_host, hostname_of, is_openai_api_host, normalize_model_for_provider,
+};
 use crate::sse::{SseAccumulator, flatten_text, normalize_finish_reason, parse_arguments};
 use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
 use crate::types::{
     EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
     TransportError,
 };
+use crate::{CodexConfig, CodexTransport};
 
 /// Configuration for [`OpenAiChatTransport`].
 ///
@@ -83,6 +87,43 @@ impl OpenAiChatConfig {
         } else {
             format!("{base}/chat/completions")
         }
+    }
+
+    /// Select the wire from the resolved endpoint, including per-credential
+    /// endpoints. The direct API key is forwarded only as a bearer token.
+    pub fn into_transport(self) -> std::sync::Arc<dyn Transport> {
+        if let Some(config) = self.responses_config() {
+            std::sync::Arc::new(CodexTransport::new(config))
+        } else {
+            std::sync::Arc::new(OpenAiChatTransport::new(self))
+        }
+    }
+
+    fn responses_config(&self) -> Option<CodexConfig> {
+        let mut url = reqwest::Url::parse(self.base_url.trim()).ok()?;
+        let host = hostname_of(&self.base_url);
+        let openai = is_openai_api_host(&host);
+        if !openai && !matches!(host.as_str(), "api.meta.ai" | "api.router.com") {
+            return None;
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = path.strip_suffix("/chat/completions").unwrap_or(path);
+        let path = if openai && path.is_empty() {
+            "/v1"
+        } else {
+            path
+        };
+        let path = if path.ends_with("/responses") {
+            path.to_owned()
+        } else {
+            format!("{path}/responses")
+        };
+        url.set_path(&path);
+        Some(CodexConfig::new(
+            url.to_string(),
+            self.api_key.clone(),
+            self.default_model.clone(),
+        ))
     }
 }
 
@@ -142,7 +183,11 @@ impl OpenAiChatTransport {
         req: &NormalizedRequest,
         stream: bool,
     ) -> Result<Value, TransportError> {
-        let model = self.resolve_model(req)?;
+        let requested_model = self.resolve_model(req)?;
+        let model = normalize_model_for_provider(
+            &requested_model,
+            chat_provider_for_host(&hostname_of(&self.config.base_url)),
+        );
         let mut body = json!({
             "model": model,
             "messages": chat_messages(&req.messages),
@@ -233,6 +278,7 @@ fn chat_messages(messages: &[Value]) -> Vec<Value> {
             Some("assistant") => {
                 obj.remove("_partial");
                 obj.remove("finish_reason");
+                obj.remove("codex_reasoning_items");
             }
             _ => {}
         }
@@ -278,11 +324,6 @@ fn openai_default_temperature_only(model: &str) -> bool {
 /// `max_tokens` field (upstream `provider_route_hooks.py`
 /// `model_forces_max_completion_tokens`).
 const MAX_COMPLETION_TOKEN_PREFIXES: [&str; 6] = ["gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4"];
-/// Hostname of the direct OpenAI endpoint, which takes
-/// `max_completion_tokens` (upstream `auxiliary_client.py`
-/// `auxiliary_max_tokens_param` hostname leg).
-const OPENAI_API_HOSTNAME: &str = "api.openai.com";
-
 /// Wire field name for a per-request output cap on the chat wire:
 /// `max_completion_tokens` for the direct OpenAI endpoint or a
 /// forced-prefix model, else the legacy `max_tokens`. (Upstream's
@@ -290,7 +331,7 @@ const OPENAI_API_HOSTNAME: &str = "api.openai.com";
 /// provider route profiles in the CLI.)
 fn max_tokens_field_name(model: &str, base_url: &str) -> &'static str {
     let bare = model.rsplit('/').next().unwrap_or(model).to_lowercase();
-    if crate::codex::hostname_of(base_url) == OPENAI_API_HOSTNAME
+    if is_openai_api_host(&hostname_of(base_url))
         || MAX_COMPLETION_TOKEN_PREFIXES
             .iter()
             .any(|prefix| bare.starts_with(prefix))
@@ -614,6 +655,220 @@ mod tests {
             cfg("http://127.0.0.1:0/v1/chat/completions"),
             "http://127.0.0.1:0/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn chat_request_omits_empty_assistant_tool_calls() {
+        let messages = vec![
+            json!({"role": "user", "content": "Hello"}),
+            json!({"role": "assistant", "content": "Hi", "tool_calls": []}),
+            json!({"role": "user", "content": "Continue"}),
+        ];
+        let request = NormalizedRequest::new("gpt-4o-mini", messages);
+        let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://relay.example/v1",
+            None,
+            None,
+        ));
+        let body = transport.build_body(&request, false).unwrap();
+        assert_eq!(
+            body["messages"][1],
+            json!({"role": "assistant", "content": "Hi"})
+        );
+        assert_eq!(request.messages[1]["tool_calls"], json!([]));
+    }
+
+    #[test]
+    fn resolved_route_uses_the_providers_model_namespace_and_endpoint() {
+        use crate::{AnthropicConfig, AnthropicTransport};
+        let cases = [
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6-luna",
+                "gpt-6-luna",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "openai/gpt-6-luna",
+                "gpt-6-luna",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1/",
+                "openai-api:gpt-6.2-sol-900k",
+                "gpt-6.2-sol",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com",
+                "gpt-4o-mini",
+                "gpt-4o-mini",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1/chat/completions",
+                "openai/gpt-4o-mini",
+                "gpt-4o-mini",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://us.api.openai.com/v1",
+                "openai:gpt-6-luna",
+                "gpt-6-luna",
+                "https://us.api.openai.com/v1/responses",
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "google/gemini-test",
+                "google/gemini-test",
+                "https://api.openai.com/v1/responses",
+            ),
+            (
+                "openai-codex",
+                "https://chatgpt.com/backend-api/codex",
+                "codex:gpt-6-luna",
+                "gpt-6-luna",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "openai-codex",
+                "https://chatgpt.com/backend-api/codex",
+                "openai/gpt-6-luna",
+                "gpt-6-luna",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                "claude/claude-sonnet-4.5",
+                "claude-sonnet-4-5",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "anthropic",
+                "https://messages.example/v1",
+                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-sonnet-4.5",
+                "https://messages.example/v1/messages",
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
+            (
+                "nous",
+                "https://inference-api.nousresearch.com/v1",
+                "anthropic/claude-sonnet-4.5",
+                "anthropic/claude-sonnet-4.5",
+                "https://inference-api.nousresearch.com/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/v1",
+                "ollama/qwen3:8b",
+                "ollama/qwen3:8b",
+                "https://relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/v1",
+                "custom:qwen3:8b",
+                "qwen3:8b",
+                "https://relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://api.openai.com.relay.example/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://api.openai.com.relay.example/v1/chat/completions",
+            ),
+            (
+                "custom",
+                "https://relay.example/api.openai.com/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://relay.example/api.openai.com/v1/chat/completions",
+            ),
+            (
+                "meta",
+                "https://api.meta.ai/v1",
+                "meta-llama/llama-model",
+                "meta-llama/llama-model",
+                "https://api.meta.ai/v1/responses",
+            ),
+            (
+                "ramp",
+                "https://api.router.com/v1",
+                "openai/gpt-6-luna",
+                "openai/gpt-6-luna",
+                "https://api.router.com/v1/responses",
+            ),
+        ];
+        for (provider, base, spelling, wire_model, wire_endpoint) in cases {
+            let req =
+                NormalizedRequest::new(spelling, vec![json!({"role": "user", "content": "hi"})]);
+            let (endpoint, body) = match provider {
+                "anthropic" => {
+                    let config = AnthropicConfig::new(base, None, None);
+                    let endpoint = config.endpoint();
+                    let body = AnthropicTransport::new(config)
+                        .build_body(&req, false)
+                        .unwrap();
+                    (endpoint, body)
+                }
+                "openai-codex" => {
+                    let config = CodexConfig::new(base, None, None);
+                    let endpoint = config.endpoint();
+                    let (body, _) = CodexTransport::new(config).build_wire(&req, false).unwrap();
+                    (endpoint, body)
+                }
+                _ => {
+                    let config = OpenAiChatConfig::new(base, None, None);
+                    if let Some(responses) = config.responses_config() {
+                        let endpoint = responses.endpoint();
+                        let (body, _) = CodexTransport::new(responses)
+                            .build_wire(&req, false)
+                            .unwrap();
+                        (endpoint, body)
+                    } else {
+                        let endpoint = config.endpoint();
+                        let body = OpenAiChatTransport::new(config)
+                            .build_body(&req, false)
+                            .unwrap();
+                        (endpoint, body)
+                    }
+                }
+            };
+            assert_eq!(endpoint, wire_endpoint, "{provider} / {spelling}");
+            assert_eq!(body["model"], wire_model, "{provider} / {spelling}");
+            assert_eq!(req.model, spelling);
+        }
     }
 
     #[test]

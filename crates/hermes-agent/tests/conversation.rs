@@ -737,6 +737,7 @@ struct RecordingWire {
     encode: EncodeRequest,
     responses: FakeTransport,
     requests: Mutex<Vec<serde_json::Value>>,
+    reasoning: Vec<serde_json::Value>,
 }
 
 #[async_trait::async_trait]
@@ -750,6 +751,20 @@ impl Transport for RecordingWire {
         self.responses.complete(req).await
     }
 
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn hermes_llm::EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let response = self.complete(req).await?;
+        if !response.tool_calls.is_empty()
+            && let Some(observer) = observer
+        {
+            observer.on_response_metadata(None, &self.reasoning);
+        }
+        Ok(response)
+    }
+
     async fn stream(
         &self,
         req: &NormalizedRequest,
@@ -757,6 +772,26 @@ impl Transport for RecordingWire {
         let body = (self.encode)(req, true)?;
         self.requests.lock().unwrap().push(body);
         self.responses.stream(req).await
+    }
+
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn hermes_llm::EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let events = self.stream(req).await?;
+        if let Some(observer) = observer {
+            for event in &events {
+                observer.on_event(event);
+            }
+            if events
+                .iter()
+                .any(|event| matches!(event, NormalizedEvent::ToolCallStarted { .. }))
+            {
+                observer.on_response_metadata(None, &self.reasoning);
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -943,16 +978,19 @@ mod provider_tool_wire {
             body,
             &[
                 "model",
-                "instructions",
                 "input",
                 "store",
                 "tools",
                 "tool_choice",
                 "parallel_tool_calls",
             ],
-            &["stream"],
+            &["instructions", "stream", "reasoning", "include"],
         );
-        string(&body["instructions"]);
+        if body["model"] == "gpt-6-luna" {
+            assert!(body.get("instructions").is_none());
+        } else {
+            string(&body["instructions"]);
+        }
         assert_eq!(body["store"], false);
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["parallel_tool_calls"], true);
@@ -973,6 +1011,11 @@ mod provider_tool_wire {
                     fields(item, &["type", "call_id", "output"], &[]);
                     history.result(&item["call_id"], &item["output"]);
                 }
+                "reasoning" => {
+                    fields(item, &["type", "summary", "encrypted_content"], &[]);
+                    assert_eq!(item["summary"], json!([]));
+                    assert_eq!(item["encrypted_content"], "opaque-fixture");
+                }
                 "message" => {
                     history.end_batch();
                     fields(item, &["type", "role", "content"], &[]);
@@ -987,6 +1030,8 @@ mod provider_tool_wire {
     }
 
     async fn exercise(model: &str, encode: EncodeRequest, validate: fn(&Value) -> Exchanges) {
+        let direct_openai = model.starts_with("openai/");
+        let wire_model = model.strip_prefix("openai/").unwrap_or(model);
         for stream in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let session = Arc::new(
@@ -1056,11 +1101,33 @@ mod provider_tool_wire {
                 encode,
                 responses,
                 requests: Mutex::new(Vec::new()),
+                reasoning: if direct_openai {
+                    vec![json!({
+                        "type": "reasoning", "summary": [], "encrypted_content": "opaque-fixture",
+                        "id": "rs_fixture", "_issuer_kind": "api.openai.com", "_issuer_model": wire_model,
+                    })]
+                } else {
+                    vec![]
+                },
             });
             let registry = Arc::new(FakeRegistry::echo(None));
             let mut config = AgentConfig::new(model);
             config.stream = stream;
-            let agent = Agent::new(wire.clone(), session.clone(), registry.clone(), config);
+            if direct_openai {
+                config.reasoning_effort = Some("high".to_owned());
+            }
+            let transport: Arc<dyn Transport> = if direct_openai {
+                Arc::new(
+                    hermes_providers::PoolTransport::new(vec![hermes_providers::PoolEntry::new(
+                        "openai",
+                        wire.clone(),
+                    )])
+                    .unwrap(),
+                )
+            } else {
+                wire.clone()
+            };
+            let agent = Agent::new(transport, session.clone(), registry.clone(), config);
             let result = agent.run_conversation(&sid, "Continue").await.unwrap();
             assert!(result.completed, "{result:?}");
             assert_eq!(result.final_response.as_deref(), Some("Done"));
@@ -1074,8 +1141,25 @@ mod provider_tool_wire {
                 let requests = wire.requests.lock().unwrap();
                 assert_eq!(requests.len(), 2);
                 for (index, body) in requests.iter().enumerate() {
-                    assert_eq!(body["model"], model);
+                    assert_eq!(body["model"], wire_model);
                     assert_eq!(body["stream"].as_bool().unwrap_or(false), stream);
+                    if direct_openai {
+                        assert_eq!(
+                            body["reasoning"],
+                            json!({"effort": "high", "summary": "auto"})
+                        );
+                        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                        let input = body["input"].as_array().unwrap();
+                        let reasoning = input.iter().position(|item| item["type"] == "reasoning");
+                        if index == 0 {
+                            assert!(reasoning.is_none());
+                        } else {
+                            let position = reasoning.expect("the follow-up replays reasoning");
+                            assert_eq!(input[position + 1]["call_id"], "call_live");
+                            assert_eq!(input[position + 2]["type"], "function_call_output");
+                            assert_eq!(input[position + 2]["call_id"], "call_live");
+                        }
+                    }
                     let history = validate(body);
                     assert_eq!(history.finished.len(), 2 + index);
                     history.assert_result("call_stored", json!({"old": true}), "stored result");
@@ -1130,6 +1214,20 @@ mod provider_tool_wire {
             "gpt-5-codex",
             |req, stream| {
                 CodexTransport::new(CodexConfig::new(URL, None, None))
+                    .build_wire(req, stream)
+                    .map(|(body, _)| body)
+            },
+            validate_responses,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn direct_openai_tool_round_replays_reasoning_across_the_credential_pool() {
+        exercise(
+            "openai/gpt-6-luna",
+            |req, stream| {
+                CodexTransport::new(CodexConfig::new("https://api.openai.com/v1", None, None))
                     .build_wire(req, stream)
                     .map(|(body, _)| body)
             },
