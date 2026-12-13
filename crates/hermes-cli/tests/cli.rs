@@ -797,6 +797,117 @@ fn raw_global_flags_refuse_send_before_dispatch() {
 }
 
 #[test]
+fn raw_lsp_refuses_missing_or_invalid_trailing_profile_before_mutation() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config = home.path().join("config.yaml");
+    let original = b"lsp:\n  servers:\n    pyright:\n      disabled: true\n";
+    std::fs::write(&config, original).expect("config");
+    for flags in [
+        &["--profile"][..],
+        &["-p"],
+        &["--profile=Uppercase"],
+        &["--profile", "--"],
+    ] {
+        let mut args = vec!["lsp", "enable", "pyright"];
+        args.extend(flags);
+        let out = run(home.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(std::fs::read(&config).expect("default config"), original);
+    }
+    let out = run(
+        home.path(),
+        &["-p", "default", "-p", "--tui", "lsp", "enable", "pyright"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read(&config).expect("default config"), original);
+}
+
+#[test]
+fn raw_lsp_trailing_profile_routes_writes_and_leading_selection_wins() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let default = home.path().join("config.yaml");
+    let leading = home.path().join("profiles/leading");
+    let trailing = home.path().join("profiles/trailing");
+    let original = b"lsp:\n  servers:\n    pyright:\n      disabled: true\n";
+    std::fs::write(&default, original).expect("default config");
+    for profile in [&leading, &trailing] {
+        std::fs::create_dir_all(profile).expect("profile");
+        std::fs::write(profile.join("config.yaml"), original).expect("profile config");
+    }
+
+    let out = run(
+        home.path(),
+        &["lsp", "enable", "pyright", "--profile=trailing"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trailing_after = std::fs::read(trailing.join("config.yaml")).expect("trailing config");
+    assert_ne!(trailing_after, original);
+    let out = run(
+        home.path(),
+        &[
+            "-p",
+            "leading",
+            "lsp",
+            "enable",
+            "pyright",
+            "--profile",
+            "trailing",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read(leading.join("config.yaml")).expect("leading config"),
+        trailing_after
+    );
+    assert_eq!(
+        std::fs::read(trailing.join("config.yaml")).expect("trailing config"),
+        trailing_after
+    );
+    assert_eq!(std::fs::read(default).expect("default config"), original);
+}
+
+#[test]
+fn raw_quiet_send_honors_trailing_profile_and_preserves_option_values() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let other = home.path().join("profiles/other");
+    std::fs::create_dir_all(&other).expect("other");
+    for (profile, chat) in [(home.path(), 11), (&other, 22)] {
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!("platforms:\n  telegram:\n    home_channel: '{chat}'\n"),
+        )
+        .expect("config");
+    }
+    for flags in [&["--profile=other"][..], &["-p", "other"]] {
+        let mut args = vec!["send", "-q"];
+        args.extend(flags);
+        args.extend([
+            "--to",
+            "telegram",
+            "--subject",
+            "-pliteral",
+            "--dry-run",
+            "--json",
+            "--",
+            "hello",
+            "--profile=literal",
+        ]);
+        let out = run_with_env(
+            home.path(),
+            &args,
+            &[
+                ("TELEGRAM_BOT_TOKEN", "test-token"),
+                ("TELEGRAM_HOME_CHANNEL", ""),
+            ],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let payload: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dry-run JSON");
+        assert_eq!(payload["chat_id"], "22");
+        assert_eq!(payload["text"], "-pliteral\n\nhello --profile=literal");
+    }
+}
+
+#[test]
 fn message_resume_preflight_precedes_resume_lookup() {
     // Hexe #6 R11: keyless --resume refuses on the missing key
     // before any resume lookup or DB open; with a key, the

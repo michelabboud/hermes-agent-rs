@@ -382,17 +382,35 @@ impl TempExportGuard {
 impl Drop for TempExportGuard {
     fn drop(&mut self) {
         if self.armed {
-            remove_db_files(&self.path);
+            let _ = remove_db_files(&self.path);
         }
     }
 }
 
-/// Remove a database file plus its `-wal`/`-shm`/`-journal` sidecars.
-fn remove_db_files(path: &Path) {
-    let _ = fs::remove_file(path);
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-        let _ = fs::remove_file(sidecar);
+const DB_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn db_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Remove an owned database file plus its sidecars, attempting each path.
+fn remove_db_files(path: &Path) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for path in std::iter::once(path.to_path_buf())
+        .chain(DB_SIDECAR_SUFFIXES.map(|suffix| db_sidecar(path, suffix)))
+    {
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!("cannot remove {}: {err}", path.display()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -680,8 +698,34 @@ fn same_source_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
     #[cfg(not(unix))]
     {
-        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+        a.is_file() && b.is_file() && a.len() == b.len() && a.modified().ok() == b.modified().ok()
     }
+}
+
+/// Open a backup source for streaming. A final symlink is refused, and
+/// on Unix a replacement FIFO cannot block the open before the type check.
+pub fn open_backup_source(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "backup source is not a regular file",
+        ));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened backup source is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// WAL-safe snapshot of any SQLite database file `src` into a fresh
@@ -696,9 +740,9 @@ fn same_source_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// lease. Owning-component discipline is enforced here instead:
 /// `src` must lie lexically under `profile_home` with no symlink
 /// component (the final component included), its canonical form
-/// must stay under the canonical profile home, and the opened
-/// header handle must still be the file captured by `lstat`
-/// (device/inode/size/mtime) — a swapped or symlinked source is
+/// must stay under the canonical profile home, and the SQLite connection
+/// is checked against the validated source (device/inode on Unix). A
+/// swapped or symlinked source is
 /// refused by name. The Python live database path itself is also
 /// refused. Databases named as another component's store are
 /// snapshotted too — a profile backup covers every `*.db` it
@@ -708,6 +752,17 @@ fn same_source_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// created it — a pre-existing `dst` is never deleted. Returns the
 /// staged file size in bytes.
 pub fn snapshot_db_readonly(profile_home: &Path, src: &Path, dst: &Path) -> PortabilityResult<u64> {
+    snapshot_db_readonly_checked(profile_home, src, dst, |_| true)
+}
+
+/// Snapshot a profile database after checking its metadata against a
+/// caller's earlier capture, such as a whole-profile backup walk.
+pub fn snapshot_db_readonly_checked(
+    profile_home: &Path,
+    src: &Path,
+    dst: &Path,
+    matches_capture: impl FnOnce(&fs::Metadata) -> bool,
+) -> PortabilityResult<u64> {
     if is_python_live_db_path(src) {
         return Err(PortabilityError::RefusedPath {
             path: src.to_path_buf(),
@@ -737,6 +792,15 @@ pub fn snapshot_db_readonly(profile_home: &Path, src: &Path, dst: &Path) -> Port
             reason: "source is the profile home itself, not a database file",
         });
     }
+    if rel
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "source path contains a parent directory component",
+        });
+    }
     let mut walked = abs_home;
     for component in rel.components() {
         walked.push(component.as_os_str());
@@ -748,51 +812,58 @@ pub fn snapshot_db_readonly(profile_home: &Path, src: &Path, dst: &Path) -> Port
             });
         }
     }
-    let captured = fs::symlink_metadata(src)?;
+    let captured = fs::symlink_metadata(&abs_src)?;
     if !captured.is_file() {
         return Err(PortabilityError::RefusedPath {
             path: src.to_path_buf(),
             reason: "source is not a regular file",
         });
     }
+    if !matches_capture(&captured) {
+        return Err(changed_snapshot_source(src));
+    }
     let canonical_home = fs::canonicalize(profile_home)?;
     let canonical_src = fs::canonicalize(src)?;
-    if !canonical_src.starts_with(&canonical_home) {
+    if is_python_live_db_path(&canonical_src) {
         return Err(PortabilityError::RefusedPath {
             path: src.to_path_buf(),
-            reason: "source canonical path escapes the profile home",
+            reason: "source resolves to the Python live database",
+        });
+    }
+    if canonical_src != canonical_home.join(rel) {
+        return Err(PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "source canonical path differs from the validated profile-relative path",
         });
     }
     let mut created_dst = false;
     let mut snapshot = || -> PortabilityResult<u64> {
-        // Reject non-databases up front: the backup API would fail
-        // mid-copy, and an explicit header check names the file.
-        // A zero-byte file is a valid empty database to SQLite.
-        let mut header = [0u8; 16];
-        {
-            use std::io::Read as _;
-            let mut file = fs::File::open(src)?;
-            let opened = file.metadata()?;
-            if !same_source_identity(&captured, &opened) {
-                return Err(PortabilityError::InvalidSnapshot {
-                    path: src.to_path_buf(),
-                    reason: "source changed while opening it (identity mismatch); refusing to snapshot a swapped file".to_owned(),
-                });
+        // Linux can pin the inode without opening a data handle. Closing a
+        // regular descriptor would release any POSIX locks held by SQLite
+        // on this inode elsewhere in the process, even on another connection.
+        #[cfg(target_os = "linux")]
+        let _source_path = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                .open(&canonical_src)?;
+            if !same_source_identity(&captured, &file.metadata()?) {
+                return Err(changed_snapshot_source(src));
             }
-            let read = file.read(&mut header)?;
-            if read == 16 && &header != b"SQLite format 3\0" {
-                return Err(PortabilityError::InvalidSnapshot {
-                    path: src.to_path_buf(),
-                    reason: "not a SQLite database (bad header)".to_owned(),
-                });
-            }
-            if read != 0 && read != 16 {
-                return Err(PortabilityError::InvalidSnapshot {
-                    path: src.to_path_buf(),
-                    reason: "not a SQLite database (truncated header)".to_owned(),
-                });
-            }
-        }
+            file
+        };
+
+        let src_conn = open_snapshot_connection(&canonical_src, &captured)?;
+        src_conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // Use SQLite's own source handle to validate the file header,
+        // including its supported zero-byte, empty-database case.
+        src_conn
+            .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+            .map_err(|err| PortabilityError::InvalidSnapshot {
+                path: src.to_path_buf(),
+                reason: format!("cannot read SQLite schema: {err}"),
+            })?;
         // Create the staged inode owner-only (and exclusively)
         // before SQLite writes to it, mirroring Python's
         // `O_CREAT|O_EXCL, 0600` staging create.
@@ -803,17 +874,31 @@ pub fn snapshot_db_readonly(profile_home: &Path, src: &Path, dst: &Path) -> Port
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
+        for suffix in DB_SIDECAR_SUFFIXES {
+            let path = db_sidecar(dst, suffix);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    return Err(PortabilityError::RefusedPath {
+                        path,
+                        reason: "snapshot destination already has a database sidecar",
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         options.open(dst)?;
         created_dst = true;
-        let src_conn = Connection::open_with_flags(
-            src,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        let mut dst_conn = Connection::open_with_flags(
+            dst,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        src_conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        let mut dst_conn = Connection::open(dst)?;
         let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
         backup.run_to_completion(256, std::time::Duration::from_millis(100), None)?;
         drop(backup);
+        verify_snapshot_source(&src_conn, &canonical_src, &captured)?;
         drop(dst_conn);
         drop(src_conn);
         sync_file(dst)?;
@@ -822,12 +907,173 @@ pub fn snapshot_db_readonly(profile_home: &Path, src: &Path, dst: &Path) -> Port
     match snapshot() {
         Ok(size) => Ok(size),
         Err(err) => {
-            if created_dst {
-                remove_db_files(dst);
+            if created_dst && let Err(cleanup) = remove_db_files(dst) {
+                return Err(PortabilityError::InvalidSnapshot {
+                    path: dst.to_path_buf(),
+                    reason: format!("{err}. Staging cleanup failed: {cleanup}"),
+                });
             }
             Err(err)
         }
     }
+}
+
+fn changed_snapshot_source(path: &Path) -> PortabilityError {
+    PortabilityError::InvalidSnapshot {
+        path: path.to_path_buf(),
+        reason: "source changed during backup (file identity mismatch)".to_owned(),
+    }
+}
+
+fn open_snapshot_connection(path: &Path, pinned: &fs::Metadata) -> PortabilityResult<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    verify_snapshot_source(&conn, path, pinned)?;
+    Ok(conn)
+}
+
+fn verify_snapshot_source(
+    _conn: &Connection,
+    path: &Path,
+    pinned: &fs::Metadata,
+) -> PortabilityResult<()> {
+    if !same_source_identity(pinned, &fs::symlink_metadata(path)?) {
+        return Err(changed_snapshot_source(path));
+    }
+    // Compare SQLite's own open file to the path as well. Linux holds
+    // a path descriptor so its inode cannot be recycled mid-snapshot.
+    #[cfg(unix)]
+    {
+        let mut moved = 0;
+        _conn.file_control(
+            rusqlite::DEFAULT_NAME,
+            rusqlite::FileControl::HasMoved(&mut moved),
+        )?;
+        if moved != 0 || !same_source_identity(pinned, &fs::symlink_metadata(path)?) {
+            return Err(changed_snapshot_source(path));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn snapshot_connection_must_match_the_pinned_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = dir.path().join("first.db");
+    let second = dir.path().join("second.db");
+    for path in [&first, &second] {
+        Connection::open(path)
+            .expect("database")
+            .execute_batch("CREATE TABLE item(id INTEGER)")
+            .expect("seed database");
+    }
+    let pin = fs::symlink_metadata(&first).expect("source identity");
+    assert!(open_snapshot_connection(&first, &pin).is_ok());
+    assert!(matches!(
+        open_snapshot_connection(&second, &pin),
+        Err(PortabilityError::InvalidSnapshot { path, .. }) if path == second
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_keeps_existing_destination_sidecars() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.db");
+    Connection::open(&source)
+        .expect("database")
+        .execute_batch("CREATE TABLE item(id INTEGER)")
+        .expect("seed database");
+    let destination = dir.path().join("destination.db");
+    let sidecar = db_sidecar(&destination, "-wal");
+    fs::write(&sidecar, b"existing sidecar").expect("seed sidecar");
+    assert!(matches!(
+        snapshot_db_readonly(dir.path(), &source, &destination),
+        Err(PortabilityError::RefusedPath { path, .. }) if path == sidecar
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read(sidecar).expect("sidecar"), b"existing sidecar");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn snapshot_refuses_python_store_through_a_profile_alias() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let python = dir.path().join(".hermes");
+    fs::create_dir(&python).expect("fixture directory");
+    let source = python.join("state.db");
+    Connection::open(&source)
+        .expect("database")
+        .execute_batch("CREATE TABLE item(id INTEGER)")
+        .expect("seed database");
+    let profile = dir.path().join("profile-link");
+    std::os::unix::fs::symlink(&python, &profile).expect("profile alias");
+    let destination = dir.path().join("destination.db");
+    assert!(matches!(
+        snapshot_db_readonly(&profile, &profile.join("state.db"), &destination),
+        Err(PortabilityError::RefusedPath { .. })
+    ));
+    assert!(!destination.exists());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn online_snapshot_preserves_another_connections_posix_lock() {
+    use std::os::fd::AsRawFd as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source.db");
+    let connection = Connection::open(&source).expect("existing connection");
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+         CREATE TABLE item (id INTEGER);
+         INSERT INTO item VALUES (7);",
+        )
+        .expect("WAL database");
+    let probe = fs::File::open(&source).expect("lock probe");
+    connection
+        .execute_batch("BEGIN; SELECT id FROM item;")
+        .expect("active read transaction");
+    let assert_main_db_locked = || {
+        let mut lock = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: probe owns an open fd and lock has the ABI and lifetime
+        // expected by F_OFD_GETLK. The query does not acquire a lock.
+        let rc = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+        assert_eq!(
+            rc,
+            0,
+            "inspect POSIX locks: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(lock.l_type, libc::F_RDLCK as libc::c_short);
+        assert_eq!(lock.l_pid as u32, std::process::id());
+    };
+    assert_main_db_locked();
+    let destination = dir.path().join("snapshot.db");
+    snapshot_db_readonly(dir.path(), &source, &destination).expect("online snapshot");
+    assert_main_db_locked();
+    let staged = Connection::open(destination).expect("staged copy");
+    assert_eq!(
+        staged
+            .query_row("SELECT id FROM item", [], |row| row.get::<_, i64>(0))
+            .expect("read snapshot"),
+        7
+    );
+    connection
+        .execute_batch("COMMIT;")
+        .expect("end active transaction");
 }
 
 /// Snapshot one session and its whole descendant subtree to a fresh

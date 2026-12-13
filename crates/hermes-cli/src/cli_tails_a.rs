@@ -64,100 +64,43 @@ pub async fn run_tails_a_verb(
     }
 }
 
-/// Extract a trailing GLOBAL profile selection from tails-A
-/// handler args (Hexe #7 raw-profile): clap's `--profile` is a
-/// global arg, so `hermes lsp enable pyright --profile=other`
-/// selects profile `other` — but the raw handlers receive argv
-/// verbatim and skip option-looking words, silently applying to
-/// the default profile. This scan runs on the handler args with
-/// the shared role model (`crate::scan_arg_roles`' token roles,
-/// via `LEGACY_PROMPT_VALUE_FLAGS` plus the tails-A verbs' own
-/// value flags): `--profile`/`-p` in FLAG position (separate,
-/// `=`-joined, or `-pVALUE` attached; first wins) is removed
-/// with its value and returned for the dispatch to resolve;
-/// the same spellings as an option VALUE (e.g. `send --file
-/// -pfoo`, `send --to -p ...`) pass through untouched, as does
-/// everything after `--`. Returns `(profile, cleaned_args)`.
+/// Extract the first trailing global profile selection. Each raw verb
+/// gives its own value flags priority, and `--` ends profile scanning.
 pub(crate) fn extract_global_profile(
     head: &str,
     args: &[String],
 ) -> Result<(Option<String>, Vec<String>), String> {
-    // Separate-token value flags whose following token is data,
-    // never a profile flag: this module's own verbs (`send
-    // --to/-t/--file/-f/--subject/-s/--mention`, `worktree
-    // --repo/...`, `fallback --base-url/--api-mode`). Note: `-q` on
-    // `send` is boolean `--quiet`, NOT legacy `--query`.
-    const TAILS_VALUE_FLAGS: &[&str] = &[
-        "--to",
-        "-t",
-        "--file",
-        "--subject",
-        "--mention",
-        "-f",
-        "-s",
-        "--repo",
-        "--older-than",
-        "--branch",
-        "--base",
-        "--path",
-        "--base-url",
-        "--api-mode",
-    ];
-    let _ = head;
-    let mut profile: Option<String> = None;
-    let mut cleaned: Vec<String> = Vec::with_capacity(args.len());
-    let mut stopped = false;
-    let mut i = 0;
-    while i < args.len() {
-        let token = &args[i];
-        if stopped {
-            cleaned.push(token.clone());
-            i += 1;
-            continue;
-        }
+    let value_flags: &[&str] = match head {
+        "send" => &["--to", "-t", "--file", "-f", "--subject", "-s", "--mention"],
+        "worktree" => &["--repo", "--older-than", "--branch", "--base", "--path"],
+        "fallback" => &["--base-url", "--api-mode"],
+        _ => &[],
+    };
+    let mut profile = None;
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut args = args.iter();
+    while let Some(token) = args.next() {
         if token == "--" {
-            stopped = true;
             cleaned.push(token.clone());
-            i += 1;
-            continue;
+            cleaned.extend(args.cloned());
+            break;
         }
-        let flag = token.split('=').next().unwrap_or(token.as_str());
+        let (flag, joined) = token
+            .split_once('=')
+            .map_or((token.as_str(), None), |(flag, value)| (flag, Some(value)));
         if flag == "--profile" || flag == "-p" {
-            if let Some((_, value)) = token.split_once('=') {
-                if profile.is_none() {
-                    profile = Some(value.to_owned());
-                }
-                i += 1;
-            } else if i + 1 < args.len() {
-                if profile.is_none() {
-                    profile = Some(args[i + 1].clone());
-                }
-                i += 2;
-            } else {
-                return Err(format!("error: {flag} requires a profile name"));
-            }
-            continue;
-        }
-        if !token.starts_with("--")
-            && token.len() > 2
-            && token.strip_prefix("-p").is_some_and(|v| !v.is_empty())
-        {
-            if profile.is_none() {
-                let value = token.strip_prefix("-p").unwrap_or_default();
-                profile = Some(value.strip_prefix('=').unwrap_or(value).to_owned());
-            }
-            i += 1;
-            continue;
-        }
-        cleaned.push(token.clone());
-        // A separate-token value flag consumes its value verbatim:
-        // the value token is never re-read as a profile flag.
-        let takes_value = !token.contains('=') && TAILS_VALUE_FLAGS.contains(&flag);
-        if takes_value && i + 1 < args.len() {
-            cleaned.push(args[i + 1].clone());
-            i += 2;
+            let value = joined
+                .or_else(|| args.next().map(String::as_str))
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .ok_or_else(|| format!("error: {flag} requires a profile name"))?;
+            profile.get_or_insert_with(|| value.to_owned());
+        } else if let Some(value) = token.strip_prefix("-p") {
+            profile.get_or_insert_with(|| value.to_owned());
         } else {
-            i += 1;
+            cleaned.push(token.clone());
+            if joined.is_none() && value_flags.contains(&flag) {
+                cleaned.extend(args.next().cloned());
+            }
         }
     }
     Ok((profile, cleaned))
@@ -1344,6 +1287,10 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
             v
         };
         match arg {
+            "--" => {
+                message_words.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             "-t" | "--to" => match take_value(&mut i, arg) {
                 Some(v) => to = Some(v),
                 None => return usage(),

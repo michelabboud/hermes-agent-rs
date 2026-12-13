@@ -20,7 +20,9 @@ use std::time::Duration;
 use jiff::ZonedDateTime as Zoned;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{CronStore, DelegationRecord, DelegationStamps, DelegationState};
+use crate::store::{
+    CronStore, DelegationContinueClaim, DelegationRecord, DelegationStamps, DelegationState,
+};
 use crate::{CronError, CronResult};
 
 /// Re-exported so callers reaching this crate through
@@ -226,8 +228,8 @@ pub fn record_owned_by(record: &DelegationRecord, caller_session: &str) -> bool 
         || record.root_session.as_deref() == Some(caller_session)
 }
 
-/// Latest row (first in the store's newest-first listing:
-/// `created_ts DESC, rowid DESC`) carrying stable `subagent_id`,
+/// Latest inserted row (first in the store's newest-first listing)
+/// carrying stable `subagent_id`,
 /// or `None`. The in-memory twin of
 /// `CronStore::get_latest_delegation_by_subagent_id` for callers
 /// holding a record list (read-only listing paths).
@@ -337,110 +339,52 @@ impl DelegateRunner {
     /// or [`Self::wait`] for the outcome (background semantics: the spawner
     /// never blocks on the child).
     pub fn spawn(&self, request: DelegateRequest, turn: Arc<dyn TurnFn>) -> CronResult<String> {
+        self.spawn_with_claim(request, turn, None)
+    }
+
+    /// Publish a resumed generation only while the source claim still belongs
+    /// to this caller. The claim is consumed in the same transaction that
+    /// inserts the new generation.
+    pub fn spawn_claimed_continuation(
+        &self,
+        source_id: &str,
+        claim_token: &str,
+        request: DelegateRequest,
+        turn: Arc<dyn TurnFn>,
+    ) -> CronResult<String> {
+        self.spawn_with_claim(request, turn, Some((source_id, claim_token)))
+    }
+
+    fn spawn_with_claim(
+        &self,
+        mut request: DelegateRequest,
+        turn: Arc<dyn TurnFn>,
+        claim: Option<(&str, &str)>,
+    ) -> CronResult<String> {
         let id = request
             .id
-            .clone()
+            .take()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
-        let now = Zoned::now();
-        self.store.create_delegation(
-            &id,
-            &request.prompt,
-            request.parent_session.as_deref(),
-            &now,
-        )?;
-        if let Some(child_session_id) = &request.child_session_id {
-            // Stamp before the task spawns: a `continue` after this
-            // child finishes reads the session from the row, never
-            // from memory. Failure refuses the spawn by name and
-            // settles the row cancelled so no orphan `pending` remains.
-            if let Err(err) = self
-                .store
-                .set_delegation_child_session(&id, child_session_id)
-            {
-                let _ = self.store.transition_delegation(
-                    &id,
-                    DelegationState::Pending,
-                    DelegationState::Cancelled,
-                    None,
-                    Some(&format!("child session stamp failed at spawn: {err}")),
-                    &Zoned::now(),
-                );
-                return Err(err);
-            }
-        }
-        if let Some(stamps) = &request.stamps {
-            // Phase-1 resume stamps land before the task spawns,
-            // under the same refuse-and-settle contract as the
-            // child-session stamp above.
-            if let Err(err) = self.store.set_delegation_stamps(&id, stamps) {
-                let _ = self.store.transition_delegation(
-                    &id,
-                    DelegationState::Pending,
-                    DelegationState::Cancelled,
-                    None,
-                    Some(&format!("delegation stamps failed at spawn: {err}")),
-                    &Zoned::now(),
-                );
-                return Err(err);
-            }
-        }
-        // Phase-2 identity stamps, same refuse-and-settle contract:
-        // the stable subagent id (request > stamps > freshly
-        // minted at this first spawn) and the ancestor root
-        // (request > stamps > inherited from the parent child's
-        // row > the parent session itself).
-        let effective_subagent_id = request
-            .subagent_id
-            .clone()
-            .or_else(|| {
-                request
-                    .stamps
-                    .as_ref()
-                    .and_then(|stamps| stamps.subagent_id.clone())
-            })
-            .unwrap_or_else(mint_subagent_id);
-        if let Err(err) = self
-            .store
-            .set_delegation_subagent_id(&id, &effective_subagent_id)
-        {
-            let _ = self.store.transition_delegation(
-                &id,
-                DelegationState::Pending,
-                DelegationState::Cancelled,
-                None,
-                Some(&format!("subagent id stamp failed at spawn: {err}")),
-                &Zoned::now(),
-            );
-            return Err(err);
-        }
-        let effective_root_session = request
+        let mut stamps = request.stamps.take().unwrap_or_default();
+        stamps.subagent_id = Some(
+            request
+                .subagent_id
+                .take()
+                .or(stamps.subagent_id)
+                .unwrap_or_else(mint_subagent_id),
+        );
+        stamps.root_session = request
             .root_session
-            .clone()
-            .or_else(|| {
-                request
-                    .stamps
-                    .as_ref()
-                    .and_then(|stamps| stamps.root_session.clone())
-            })
+            .take()
+            .or(stamps.root_session)
             .or_else(|| {
                 request
                     .parent_session
                     .as_deref()
                     .map(|parent| self.root_session_for(parent))
             });
-        if let Some(root_session) = &effective_root_session
-            && let Err(err) = self.store.set_delegation_root_session(&id, root_session)
-        {
-            let _ = self.store.transition_delegation(
-                &id,
-                DelegationState::Pending,
-                DelegationState::Cancelled,
-                None,
-                Some(&format!("root session stamp failed at spawn: {err}")),
-                &Zoned::now(),
-            );
-            return Err(err);
-        }
+        self.store
+            .insert_pending_delegation(&id, &request, &stamps, claim, &Zoned::now())?;
         let token = CancellationToken::new();
         self.tokens
             .lock()
@@ -529,14 +473,20 @@ impl DelegateRunner {
     /// `child_session_id` may claim, and no generation of that
     /// child may be pending/running while a claim is taken (see
     /// `CronStore::claim_delegation_continue`). Exactly one caller
-    /// wins `true`; the winner holds a lease-stamped claim
-    /// ([`crate::store::DELEGATION_CONTINUE_CLAIM_TTL_SECONDS`])
-    /// until it releases it (a pre-run refusal) or clears it after
-    /// the resumed run spawns and settles — both via
-    /// [`Self::release_claim`]. An expired lease is reclaimable, so
-    /// a crashed holder cannot wedge the child.
+    /// wins `true`; the winner holds the claim until it releases it,
+    /// the lease expires, or the new generation is published.
     pub fn claim_continue(&self, id: &str, token: &str) -> CronResult<bool> {
-        self.store.claim_delegation_continue(
+        self.claim_continue_status(id, token)
+            .map(|claim| claim == DelegationContinueClaim::Claimed)
+    }
+
+    /// Claim continuation with the reason a request was refused.
+    pub fn claim_continue_status(
+        &self,
+        id: &str,
+        token: &str,
+    ) -> CronResult<DelegationContinueClaim> {
+        self.store.claim_delegation_continue_status(
             id,
             token,
             &Zoned::now(),

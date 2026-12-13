@@ -2475,14 +2475,21 @@ fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
         // flags are consumed by their own branches below and never
         // reach here, and the `--` break above ends the scan.
         if before_head && (flag == "-p" || flag == "--profile") {
-            if scan.profile.is_none() {
-                scan.profile = if let Some((_, value)) = token.split_once('=') {
-                    Some(value.to_owned())
-                } else {
-                    raw.get(i + 1).cloned()
-                };
-            }
-            i += if token.contains('=') { 1 } else { 2 };
+            let (value, consumed) = if let Some((_, value)) = token.split_once('=') {
+                (Some(value), 1)
+            } else {
+                (raw.get(i + 1).map(String::as_str), 2)
+            };
+            let Some(value) = value.filter(|value| !value.is_empty() && !value.starts_with('-'))
+            else {
+                // Leave invalid leading flags to clap rather than letting a
+                // later raw verb run after a global flag was consumed as data.
+                scan.leading_deferred = true;
+                scan.deferred = true;
+                break;
+            };
+            scan.profile.get_or_insert_with(|| value.to_owned());
+            i += consumed;
             continue;
         }
         if before_head
@@ -6100,6 +6107,12 @@ enum ChatTransportPreflight {
     LegacyOpenAi { flag_key: bool, flag_base_url: bool },
 }
 
+struct PreparedChatContext {
+    paths: EffectivePaths,
+    secrets: Arc<ProfileSecrets>,
+    model: String,
+}
+
 /// Credential preflight WITHOUT opening any store (Hexe #7
 /// resume precedence): resolves the profile paths/secrets/model
 /// in memory and runs the transport-credential check only —
@@ -6118,7 +6131,7 @@ fn credential_preflight_only<E: hermes_home::EnvSource>(
     resolver: &HomeResolver<E>,
     profile: &str,
     preflight: &Option<ChatTransportPreflight>,
-) -> Result<(), String> {
+) -> Result<PreparedChatContext, String> {
     let paths = effective_profile_paths(resolver, profile)?;
     if paths.python_root.is_some() {
         // Mirror the builder's home creation; the fallback NOTICE
@@ -6166,7 +6179,11 @@ fn credential_preflight_only<E: hermes_home::EnvSource>(
             }
         }
     }
-    Ok(())
+    Ok(PreparedChatContext {
+        paths,
+        secrets,
+        model,
+    })
 }
 
 fn build_chat_context_preflight<E: hermes_home::EnvSource>(
@@ -6174,32 +6191,22 @@ fn build_chat_context_preflight<E: hermes_home::EnvSource>(
     profile: &str,
     preflight: Option<ChatTransportPreflight>,
 ) -> Result<ChatContext, String> {
-    // The shared credential gate runs first (and again inline
-    // below, in memory, before the writer opens), so every
-    // builder caller keeps the refuse-before-store-open order.
-    credential_preflight_only(resolver, profile, &preflight)?;
-    // Default-profile home resolution lands on ~/.hermes, the Python
-    // install home, whose state.db the store rightly refuses to open.
-    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
-    // root instead of failing bare `hermes` on a Python machine.
-    let paths = effective_profile_paths(resolver, profile)?;
+    let prepared = credential_preflight_only(resolver, profile, &preflight)?;
+    build_prepared_chat_context(profile, prepared)
+}
+
+fn build_prepared_chat_context(
+    profile: &str,
+    prepared: PreparedChatContext,
+) -> Result<ChatContext, String> {
+    let PreparedChatContext {
+        paths,
+        secrets,
+        model,
+    } = prepared;
     if let Some(python_root) = &paths.python_root {
-        std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
         note_python_live_fallback(python_root, &paths.root);
-    } else {
-        resolver
-            .ensure_profile_home(profile)
-            .map_err(|e| e.to_string())?;
     }
-    // Layered defaults as an in-memory snapshot (no process-env
-    // mutation): captured shell env wins, then the Rust profile's
-    // own `.env`, then the Python home's `.env` fills whatever is
-    // still unset (keys only; the Python DB is never touched).
-    let secrets = Arc::new(ProfileSecrets::load_from_process_env(
-        &paths.profile_home,
-        paths.python_root.as_deref(),
-    ));
-    let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref(), &secrets);
     let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
@@ -9147,10 +9154,7 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             ctx.model = model.clone();
         }
         if let Some(cwd) = &replay.cwd {
-            let dir = PathBuf::from(cwd);
-            if dir.is_dir() {
-                ctx.gate_workspace = Some(dir);
-            }
+            ctx.gate_workspace = Some(PathBuf::from(cwd));
         }
         let mut overrides = self.overrides.clone();
         if replay.provider.is_some() {
@@ -9506,20 +9510,26 @@ fn delegate_records_readonly(
         .map_err(|e| format!("delegate_task: cannot open delegation store read-only: {e}"))?;
     let rows = store
         .with_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let has_claim_expiry: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delegations') \
+                 WHERE name = 'claim_expires_ts')",
+                [],
+                |row| row.get(0),
+            )?;
+            let claim_expiry = if has_claim_expiry {
+                "claim_expires_ts"
+            } else {
+                "NULL"
+            };
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, prompt, parent_session, state, result_text, error, \
                         created_ts, started_ts, finished_ts, child_session_id, goal, \
                         context, toolsets_json, model, provider, endpoint_sha256, \
-                        route_json, cwd, claim_owner, subagent_id, root_session, claim_expires_ts \
+                        route_json, cwd, claim_owner, subagent_id, root_session, {claim_expiry} \
                         FROM delegations \
-                        ORDER BY created_ts DESC, rowid DESC",
-            )?;
+                        ORDER BY rowid DESC",
+            ))?;
             let mapped = stmt.query_map([], |row| {
-                // Read-only mirror of hermes-cron's row decoder
-                // (stamp columns included so ownership/claim reads
-                // see the same record the writer store would return;
-                // a database predating the stamp columns errors here
-                // exactly as the old select did for child_session_id).
                 let toolsets: Option<Vec<String>> = row
                     .get::<_, Option<String>>(12)?
                     .and_then(|json| serde_json::from_str(&json).ok());
@@ -10022,19 +10032,6 @@ async fn delegate_continue_payload(
         Err(e) => return delegate_action_error(e.to_string()),
     };
     let source_id = source.id.clone();
-    // Legacy backfill: a source row predating stable identity
-    // mints + persists its subagent_id on this first continue, so
-    // the resumed generation (and every later one) shares it.
-    let effective_sid = match runner.ensure_subagent_id(&source_id) {
-        Ok(Some(sa)) => sa,
-        Ok(None) => {
-            return delegate_action_error(format!(
-                "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
-                 (unknown id, not yours, or no longer retained). Spawn a new task instead."
-            ));
-        }
-        Err(e) => return delegate_action_error(e.to_string()),
-    };
     // Resume spec for the resolved source row (claim semantics
     // below still gate on that row's CAS claim_owner).
     let spec = match runner.resume_spec(&source_id) {
@@ -10049,37 +10046,53 @@ async fn delegate_continue_payload(
         }
         Err(e) => return delegate_action_error(e.to_string()),
     };
-    // Claim FIRST (upstream `resumable.claim`): one guarded UPDATE
-    // on the terminal source row. The token is minted per call and
-    // never printed.
+    use hermes_cron::store::DelegationContinueClaim as Claim;
     let claim_token = delegate_child_session_id();
-    let claimed = match runner.claim_continue(&source_id, &claim_token) {
-        Ok(claimed) => claimed,
+    match runner.claim_continue_status(&source_id, &claim_token) {
+        Ok(Claim::Claimed) => {}
+        Ok(Claim::Superseded) => {
+            let guidance = if source.subagent_id.as_deref() == Some(sid.as_str()) {
+                "The newer generation is unavailable from this conversation."
+            } else {
+                "Continue the child using its stable subagent id."
+            };
+            let mut payload = delegate_action_error(format!(
+                "Delegation '{sid}' has a newer generation. {guidance}"
+            ));
+            payload["reason"] = serde_json::json!("superseded");
+            payload["subagent_id"] = serde_json::json!(source.subagent_id);
+            return payload;
+        }
+        Ok(Claim::Missing) => {
+            return delegate_action_error(format!("Delegation '{sid}' is no longer retained."));
+        }
+        Ok(Claim::Active(state)) => {
+            return delegate_action_error(format!(
+                "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
+                 to finished children; steer the live child with action='steer' or stop it \
+                 first (action='stop').",
+                state.as_str()
+            ));
+        }
+        Ok(Claim::Busy) => {
+            let mut payload = delegate_action_error(format!(
+                "Subagent '{sid}' is already being continued. Try again once that run settles."
+            ));
+            payload["reason"] = serde_json::json!("busy");
+            return payload;
+        }
         Err(e) => {
             return delegate_action_error(format!(
                 "action='continue' refused for '{sid}': could not claim the finished \
                  child for continuation: {e}. Nothing was run."
             ));
         }
-    };
-    if !claimed {
-        if !spec.state.is_terminal() {
-            return delegate_action_error(format!(
-                "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
-                 to finished children; steer the live child with action='steer' or stop it \
-                 first (action='stop').",
-                spec.state.as_str()
-            ));
-        }
-        return delegate_action_error(format!(
-            "Subagent '{sid}' is already being continued: another continue holds its \
-             claim, so this conversation cannot run twice at once. Try again shortly; \
-             if this persists, spawn a new task."
-        ));
     }
-    // From here the claim is held: every refusal releases it.
-    let release_claim = |runner: &hermes_cron::DelegateRunner| {
-        let _ = runner.release_claim(&source_id, &claim_token);
+    let refuse = |mut payload: serde_json::Value| {
+        if let Err(e) = runner.release_claim(&source_id, &claim_token) {
+            payload["claim_release_error"] = serde_json::json!(e.to_string());
+        }
+        payload
     };
     // Ownership re-check on the claimed source (exact parent OR
     // stamped ancestor root, the spec's two ownership fields):
@@ -10089,17 +10102,15 @@ async fn delegate_continue_payload(
     if spec.parent_session.as_deref() != Some(parent_session)
         && spec.root_session.as_deref() != Some(parent_session)
     {
-        release_claim(&runner);
-        return delegate_action_error(format!(
+        return refuse(delegate_action_error(format!(
             "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
              (unknown id, not yours, or no longer retained). Spawn a new task instead."
-        ));
+        )));
     }
     let Some(factory) = delegate_turn.clone() else {
-        release_claim(&runner);
-        return delegate_tool_error(format!(
+        return refuse(delegate_tool_error(format!(
             "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
-        ));
+        )));
     };
     let probe = factory(spec.child_session_id.clone());
     if probe
@@ -10107,11 +10118,10 @@ async fn delegate_continue_payload(
         .await
         == Some(false)
     {
-        release_claim(&runner);
-        return delegate_action_error(format!(
+        return refuse(delegate_action_error(format!(
             "Subagent '{sid}' has no saved transcript to continue from. \
              Spawn a new task instead."
-        ));
+        )));
     }
     // Endpoint check (upstream `spawn.py` expect_endpoint refusal).
     // Only stamped rows are comparable; legacy rows and seams that
@@ -10142,14 +10152,13 @@ async fn delegate_continue_payload(
             })
         };
         if mismatch {
-            release_claim(&runner);
-            return delegate_action_error(format!(
+            return refuse(delegate_action_error(format!(
                 "Subagent '{sid}' ran on provider '{}', and its route now resolves to a \
                  different provider or endpoint (the parent switched since), so its \
                  conversation cannot continue on the same backend. \
                  Spawn a new task instead.",
                 spec.provider.as_deref().unwrap_or("unknown")
-            ));
+            )));
         }
     }
     let replay_toolsets = intersect_delegate_toolsets(
@@ -10174,35 +10183,32 @@ async fn delegate_continue_payload(
             let stamped_path = PathBuf::from(stamped);
             match stamped_path.canonicalize() {
                 Err(_) => {
-                    release_claim(&runner);
-                    return delegate_action_error(format!(
+                    return refuse(delegate_action_error(format!(
                         "Subagent '{sid}' cannot continue: its stamped cwd {} no longer \
                          exists (missing stamped cwd), so resuming there would run tools \
                          in the wrong workspace. Nothing was run. Spawn a new task \
                          instead.",
                         stamped_path.display()
-                    ));
+                    )));
                 }
                 Ok(canonical) if canonical != stamped_path => {
-                    release_claim(&runner);
-                    return delegate_action_error(format!(
+                    return refuse(delegate_action_error(format!(
                         "Subagent '{sid}' cannot continue: its stamped cwd {} now \
                          resolves to a different directory (changed-workspace: the \
                          spelling no longer canonicalizes to itself, e.g. a swapped \
                          symlink), so the workspace changed since spawn. Nothing was \
                          run. Spawn a new task instead.",
                         stamped_path.display()
-                    ));
+                    )));
                 }
                 Ok(canonical) if !canonical.is_dir() => {
-                    release_claim(&runner);
-                    return delegate_action_error(format!(
+                    return refuse(delegate_action_error(format!(
                         "Subagent '{sid}' cannot continue: its stamped cwd {} is no \
                          longer a directory (changed-workspace), so resuming there would \
                          fall back to another workspace. Nothing was run. Spawn a new \
                          task instead.",
                         stamped_path.display()
-                    ));
+                    )));
                 }
                 Ok(canonical) => Some(canonical.to_string_lossy().into_owned()),
             }
@@ -10224,6 +10230,10 @@ async fn delegate_continue_payload(
     // stable subagent_id (backfilled above when legacy), same
     // ancestor root (the caller's own session when the source
     // row was unstamped — a top-level parent continuing here).
+    let effective_sid = spec
+        .subagent_id
+        .clone()
+        .unwrap_or_else(hermes_cron::delegate::mint_subagent_id);
     let effective_root = spec
         .root_session
         .clone()
@@ -10249,14 +10259,13 @@ async fn delegate_continue_payload(
         subagent_id: Some(effective_sid.clone()),
         root_session: Some(effective_root),
     };
-    let new_id = match runner.spawn(request, turn) {
+    let new_id = match runner.spawn_claimed_continuation(&source_id, &claim_token, request, turn) {
         Ok(id) => id,
         Err(e) => {
-            release_claim(&runner);
-            return delegate_action_error(format!(
+            return refuse(delegate_action_error(format!(
                 "action='continue' refused for '{sid}': resumed spawn failed: {e}. \
                  The finished child was not resumed."
-            ));
+            )));
         }
     };
     let timeout = Duration::from_secs(DELEGATE_TASK_TIMEOUT_SECS);
@@ -10310,20 +10319,12 @@ async fn delegate_continue_payload(
                     delegate_drop_runner_if_idle(cell);
                 }
             }
-            // The resumed run has spawned and settled: hand the
-            // original row's claim back so it can be continued
-            // again later (a double-continue during the run above
-            // was refused by the held claim).
-            release_claim(&runner);
             payload
         }
-        Err(e) => {
-            release_claim(&runner);
-            delegate_action_error(format!(
-                "action='continue' for '{sid}': resumed delegation {new_id} result \
+        Err(e) => delegate_action_error(format!(
+            "action='continue' for '{sid}': resumed delegation {new_id} result \
                  unavailable: {e}"
-            ))
-        }
+        )),
     }
 }
 
@@ -14035,29 +14036,21 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         flag_key: opts.api_key.is_some(),
         flag_base_url: opts.base_url.is_some(),
     };
-    if let Err(e) = credential_preflight_only(
-        &resolver,
-        profile,
-        &Some(ChatTransportPreflight::LegacyOpenAi {
-            flag_key: opts.api_key.is_some(),
-            flag_base_url: opts.base_url.is_some(),
-        }),
-    ) {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
+    let prepared = match credential_preflight_only(&resolver, profile, &Some(legacy_preflight)) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let pre_resolved_session = match &request.resume_request {
         None => None,
         Some(resume) => {
-            let paths = match effective_profile_paths(&resolver, profile) {
-                Ok(paths) => paths,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match resolve_resume_session(&paths.state_db, resume, request.resume_in_dir.as_deref())
-            {
+            match resolve_resume_session(
+                &prepared.paths.state_db,
+                resume,
+                request.resume_in_dir.as_deref(),
+            ) {
                 Ok(session_id) => Some(session_id),
                 Err(e) => {
                     eprintln!("{e}");
@@ -14066,7 +14059,7 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
             }
         }
     };
-    let mut ctx = match build_chat_context_preflight(&resolver, profile, Some(legacy_preflight)) {
+    let mut ctx = match build_prepared_chat_context(profile, prepared) {
         Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("error: {e}");
@@ -21078,17 +21071,14 @@ async fn main() -> ExitCode {
                 // work (Python resolves resume before its
                 // credential gate — divergence retained, see
                 // `credential_preflight_only`).
-                if let Err(e) = credential_preflight_only(&resolver, &profile, &preflight) {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-                let resume_db = match effective_profile_paths(&resolver, &profile) {
-                    Ok(paths) => paths.state_db,
+                let prepared = match credential_preflight_only(&resolver, &profile, &preflight) {
+                    Ok(prepared) => prepared,
                     Err(e) => {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
                     }
                 };
+                let resume_db = prepared.paths.state_db.clone();
                 let pre_resolved_session =
                     match resolve_resume_read_only(&resume_db, &resolved_flags) {
                         Ok(id) => id,
@@ -21097,7 +21087,7 @@ async fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                let mut ctx = match build_chat_context_preflight(&resolver, &profile, preflight) {
+                let mut ctx = match build_prepared_chat_context(&profile, prepared) {
                     Ok(ctx) => ctx,
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -23637,6 +23627,43 @@ mod tests {
             !paths.state_db.exists(),
             "state.db must not be created by a bad resume (writer never opened)"
         );
+    }
+
+    #[test]
+    fn chat_context_uses_the_model_validated_before_resume_lookup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let config = home.join("config.yaml");
+        std::fs::write(&config, "model:\n  default: gpt-4o-mini\n").expect("original config");
+        let env = ScopedEnv::cleared(&TRANSPORT_ENV_KEYS);
+        env.set("HERMES_LLM_API_KEY", "test-preflight-key");
+        let resolver = HomeResolver::new(FakeEnv {
+            home: home.to_path_buf(),
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+        });
+        let prepared = credential_preflight_only(
+            &resolver,
+            "default",
+            &Some(ChatTransportPreflight::Standard {
+                model_override: None,
+                provider_override: None,
+            }),
+        )
+        .expect("credential preflight");
+        assert!(!prepared.paths.state_db.exists());
+        let flags = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::ByName("new-session".to_owned())),
+            create_if_missing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_resume_read_only(&prepared.paths.state_db, &flags).expect("resume"),
+            None
+        );
+        std::fs::write(&config, "model:\n  default: gpt-4o\n").expect("updated config");
+        let context = build_prepared_chat_context("default", prepared).expect("open writer");
+        assert_eq!(context.model, "gpt-4o-mini");
+        assert!(home.join("state.db").exists());
     }
 
     #[test]
@@ -26636,15 +26663,55 @@ mod tests {
             .find(|out| out["success"] == false)
             .expect("one named refusal");
         assert!(
-            loser["error"]
-                .as_str()
-                .expect("error")
-                .contains("already being continued"),
+            matches!(loser["reason"].as_str(), Some("busy" | "superseded")),
             "{loser}"
         );
         // Spawn row + exactly one resumed row; claim cleared.
         assert_eq!(probe_row_count(home), 2);
         assert_eq!(probe_row(home, &sid).claim_owner, None);
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_superseded_id_points_to_latest_stable_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let original = probe_spawn(&registry, "first turn", "").await;
+        let first = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": original, "message": "second turn",
+            }),
+        )
+        .await;
+        assert_eq!(first["success"], true);
+        let stale = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": original, "message": "stale address",
+            }),
+        )
+        .await;
+        assert_eq!(stale["success"], false);
+        assert_eq!(stale["reason"], "superseded");
+        assert_eq!(stale["subagent_id"], first["subagent_id"]);
+        assert_eq!(probe_row_count(home), 2);
+        let latest = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": stale["subagent_id"], "message": "third turn",
+            }),
+        )
+        .await;
+        assert_eq!(latest["success"], true);
+        assert_eq!(latest["child_session_id"], first["child_session_id"]);
+        assert_eq!(probe_row_count(home), 3);
+        assert_eq!(
+            control.prompts.lock().expect("prompts")[1..],
+            ["second turn", "third turn"]
+        );
     }
 
     #[tokio::test]
@@ -27213,7 +27280,7 @@ mod tests {
         let control = ProbeControl::new(stamps);
         let registry = probe_registry(home, "parent-session", control.clone());
         let sid = probe_spawn(&registry, "cwd file task", "").await;
-        std::fs::remove_dir_all(&real_a).expect("remove real a");
+        std::fs::rename(&real_a, root.path().join("original-workspace")).expect("move fixture");
         std::fs::write(&real_a, b"not a directory").expect("replace with file");
         let out = probe_dispatch(
             &registry,
@@ -27223,15 +27290,39 @@ mod tests {
         )
         .await;
         assert_eq!(out["success"], false, "{out}");
-        assert!(
-            out["error"]
-                .as_str()
-                .expect("error")
-                .contains("changed-workspace"),
-            "refusal names changed-workspace: {out}"
-        );
+        assert!(control.replays.lock().expect("replays").is_empty());
+        assert_eq!(control.prompts.lock().expect("prompts").len(), 1);
         assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
         assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegate_continue_legacy_noncanonical_workspace_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let workspace = home.join("workspace");
+        let alias = home.join("old-workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::os::unix::fs::symlink(&workspace, &alias).expect("workspace alias");
+
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(alias.to_string_lossy().into_owned());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let id = probe_spawn(&registry, "legacy child", "").await;
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": id, "message": "continue work",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false);
+        assert!(control.replays.lock().expect("replays").is_empty());
+        assert_eq!(probe_row_count(home), 1);
+        assert_eq!(probe_row(home, &id).claim_owner, None);
     }
 
     #[test]
@@ -27555,6 +27646,50 @@ mod tests {
             delegate_cached_runner(&cell).is_none(),
             "runner released only after the child actually exited"
         );
+    }
+
+    #[test]
+    fn delegate_list_and_status_read_pre_claim_expiry_schema_without_migration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let db = home.join("cron.db");
+        {
+            let fixture = home.join("fixture.db");
+            let holder = StoreHolder::open_own_db(&fixture).expect("legacy fixture");
+            holder.with_connection(|conn| {
+                conn.execute_batch(
+                "CREATE TABLE delegations (
+                    id TEXT PRIMARY KEY, prompt TEXT, parent_session TEXT, state TEXT,
+                    result_text TEXT, error TEXT, created_ts INTEGER, started_ts INTEGER,
+                    finished_ts INTEGER, child_session_id TEXT, goal TEXT, context TEXT,
+                    toolsets_json TEXT, model TEXT, provider TEXT, endpoint_sha256 TEXT,
+                    route_json TEXT, cwd TEXT, claim_owner TEXT, subagent_id TEXT, root_session TEXT
+                );
+                INSERT INTO delegations (
+                    id, prompt, parent_session, state, created_ts, child_session_id, claim_owner,
+                    subagent_id, root_session
+                ) VALUES ('original', 'task', 'parent', 'done', 1, 'child', 'legacy-token', 'sa-old', 'parent');",
+                )?;
+                Ok(())
+            }).expect("seed pre-migration delegation");
+            drop(holder);
+            std::fs::rename(fixture, &db).expect("publish legacy fixture");
+        }
+        let before = std::fs::read(&db).expect("database");
+        let cell = Arc::new(std::sync::Mutex::new(None));
+        let rows = delegate_records_readonly(home, &cell).expect("list legacy rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].claim_expires_ts, None);
+        let row = delegate_owned_row(home, "parent", &cell, "sa-old")
+            .expect("resolve status")
+            .expect("owned generation");
+        assert_eq!(row.id, "original");
+        assert_eq!(row.state, hermes_cron::DelegationState::Done);
+        assert_eq!(
+            std::fs::read(&db).expect("database after list/status"),
+            before
+        );
+        assert!(cell.lock().expect("runner cell").is_none());
     }
 
     #[test]
