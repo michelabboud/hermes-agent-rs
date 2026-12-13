@@ -286,7 +286,7 @@ pub enum Action {
     Submit(String),
     /// Quit the TUI.
     Quit,
-    /// Interrupt the running turn (Ctrl-C/Esc while busy, `/stop`).
+    /// Interrupt a running turn or pending cron claim (Ctrl-C/Esc, `/stop`).
     Interrupt,
     /// An overlay picker confirmed this value.
     OverlaySelect(OverlayKind, String),
@@ -3626,13 +3626,13 @@ impl App {
                 _ => {}
             }
         }
-        if key.code == KeyCode::Esc && !self.busy && self.detail_focus.is_some() {
+        if key.code == KeyCode::Esc && !self.is_busy() && self.detail_focus.is_some() {
             self.detail_focus = None;
             return Action::None;
         }
         // Ctrl-K force-sends the front queued draft immediately
-        // (busy: interrupt-and-resubmit in the runner; idle:
-        // dispatch now). With an empty queue it is swallowed.
+        // (the runner cancels a pending claim or interrupts a live
+        // turn first). With an empty queue it is swallowed.
         if matches!(key.code, KeyCode::Char('k' | 'K'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
@@ -3716,7 +3716,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
-                if self.busy {
+                if self.is_busy() {
                     Action::Interrupt
                 } else {
                     Action::Quit
@@ -3740,7 +3740,7 @@ impl App {
             }
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
             KeyCode::Esc => {
-                if self.busy {
+                if self.is_busy() {
                     Action::Interrupt
                 } else {
                     Action::Quit
@@ -6988,6 +6988,23 @@ fn apply_pending_rewind(
             app,
             format!("Cannot rewind: {e} — your edit is back in the composer."),
         ),
+    }
+}
+
+fn defer_busy_force_send(
+    app: &mut App,
+    text: String,
+    pending_submit: &mut Option<String>,
+    force_pending: &mut Option<String>,
+) {
+    if let Some((_, cancelled)) = &mut app.cron_starting {
+        *cancelled = true;
+    }
+    // Only a running turn has an exchange for the drain to undo.
+    if app.busy {
+        *force_pending = Some(text);
+    } else if let Some(previous) = pending_submit.replace(text) {
+        app.queue.push_front(previous);
     }
 }
 
@@ -21259,11 +21276,13 @@ async fn run_loop<W: Write>(
                                 // edit (its composer draft is gone).
                                 app.pending_rewind = None;
                                 if app.is_busy() {
-                                    if let Some((_, cancelled)) = &mut app.cron_starting {
-                                        *cancelled = true;
-                                    }
                                     pending_steer = None;
-                                    force_pending = Some(text);
+                                    defer_busy_force_send(
+                                        &mut app,
+                                        text,
+                                        &mut pending_submit,
+                                        &mut force_pending,
+                                    );
                                     if let Some(token) = current_cancel.take() {
                                         token.cancel();
                                     }
@@ -22311,6 +22330,57 @@ mod tests {
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Interrupt);
         app.append_reply("done");
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    fn start_pending_cron_claim(app: &mut App) {
+        let mut tasks = tokio::task::JoinSet::new();
+        let claim = tasks.spawn(std::future::pending());
+        app.cron_starting = Some((claim.id(), false));
+        app.cron_work = Some(tasks);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_and_escape_interrupt_pending_cron_claim_without_losing_draft() {
+        let mut app = App::new("default");
+        start_pending_cron_claim(&mut app);
+        type_str(&mut app, "keep this draft");
+
+        let ctrl_c = app.handle_key(ctrl('c'));
+        let escape = app.handle_key(key(KeyCode::Esc));
+        app.detail_focus = Some(DetailRowId::Stored(1));
+        let focused_escape = app.handle_key(key(KeyCode::Esc));
+
+        assert_eq!(
+            [ctrl_c, escape, focused_escape],
+            [Action::Interrupt, Action::Interrupt, Action::Interrupt]
+        );
+        assert_eq!(app.input(), "keep this draft");
+    }
+
+    #[tokio::test]
+    async fn force_send_during_pending_cron_claim_queues_submit_without_undo() {
+        let mut app = App::new("default");
+        app.begin_turn("completed prompt");
+        app.append_reply("completed reply");
+        start_pending_cron_claim(&mut app);
+
+        type_str(&mut app, "force this draft");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        let Action::ForceSend(text) = app.handle_key(ctrl('k')) else {
+            panic!("Ctrl+K must force-send the queued draft");
+        };
+        let mut pending_submit = Some("already pending".to_owned());
+        let mut force_pending = None;
+        defer_busy_force_send(&mut app, text, &mut pending_submit, &mut force_pending);
+
+        assert!(app.cron_starting.is_some_and(|(_, cancelled)| cancelled));
+        assert_eq!(force_pending, None, "no interrupted turn to undo");
+        assert_eq!(pending_submit.as_deref(), Some("force this draft"));
+        assert_eq!(app.dequeue_queued().as_deref(), Some("already pending"));
+        assert_eq!(
+            app.transcript(),
+            ["You: completed prompt", "Assistant: completed reply"]
+        );
     }
 
     #[test]
