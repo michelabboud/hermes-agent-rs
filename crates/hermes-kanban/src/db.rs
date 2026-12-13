@@ -648,56 +648,57 @@ pub(crate) fn latest_review_requested_event(
     }))
 }
 
-/// Start-of-cycle boundary for the review cycle opened by event
-/// `cycle_event_id`: the greatest event id below it that ended a
-/// previous review cycle (an earlier `review_requested`,
-/// `changes_requested`, `review_reopened`, or `completed` event, or
-/// a `claimed` event whose run was claimed from `review`), or 0
-/// when the cycle is the first. Evidence recorded at or before this
-/// boundary belongs to an earlier cycle and is stale for the
-/// current one; `attached` events after it (including the ones
-/// committed in the same transaction as the cycle's
-/// `review_requested` event, which precede it) belong to the
-/// current cycle.
+/// Start of the implementation phase for a new review request. A
+/// dependency wait can resume the existing review automatically. A
+/// manual promotion into Ready ends any outstanding review cycle.
+/// Attachments committed with the new handoff precede its request event
+/// and must remain after this boundary.
 pub(crate) fn review_cycle_boundary(
     conn: &Connection,
     task_id: &str,
     cycle_event_id: i64,
 ) -> KanbanResult<i64> {
-    let boundary: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(id), 0) FROM task_events \
+    let (mut boundary, mut review_pending): (i64, bool) = conn
+        .query_row(
+            "SELECT id, kind = 'review_requested' FROM task_events \
          WHERE task_id = ?1 AND id < ?2 \
            AND kind IN ('review_requested', 'changes_requested', \
-                        'review_reopened', 'completed')",
-        rusqlite::params![task_id, cycle_event_id],
-        |row| row.get(0),
-    )?;
+                        'review_reopened', 'completed', 'archived') \
+         ORDER BY id DESC LIMIT 1",
+            rusqlite::params![task_id, cycle_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
     let mut stmt = conn.prepare(
-        "SELECT id, payload FROM task_events \
-         WHERE task_id = ?1 AND kind IN ('claimed', 'dependency_wait') AND id < ?2 \
-         ORDER BY id DESC",
+        "SELECT id, kind, payload FROM task_events \
+         WHERE task_id = ?1 AND id > ?2 AND id < ?3 \
+           AND kind IN ('claimed', 'dependency_wait', 'promoted_manual') ORDER BY id",
     )?;
-    let mut rows = stmt.query(rusqlite::params![task_id, cycle_event_id])?;
-    let mut claimed_boundary = 0i64;
+    let mut rows = stmt.query(rusqlite::params![task_id, boundary, cycle_event_id])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let payload: Option<String> = row.get(1)?;
+        let kind: String = row.get(1)?;
+        if kind == "promoted_manual" {
+            if review_pending {
+                boundary = id;
+                review_pending = false;
+            }
+            continue;
+        }
+        let payload: Option<String> = row.get(2)?;
         let from_review = payload
             .as_deref()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .and_then(|v| {
-                v.get("source_status")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .as_deref()
-            == Some("review");
+            .is_some_and(|value| {
+                value.get("source_status").and_then(|v| v.as_str()) == Some("review")
+            });
         if from_review {
-            claimed_boundary = id;
-            break;
+            boundary = id;
+            review_pending = true;
         }
     }
-    Ok(boundary.max(claimed_boundary))
+    Ok(boundary)
 }
 
 /// True when the newest `blocked`/`unblocked` event is `blocked`, or a
@@ -843,4 +844,68 @@ pub(crate) fn live_claim_blocks(
     claim_is_live(task, now)
         && !force
         && !matches!(expected_run_id, Some(run) if Some(run) == task.current_run_id)
+}
+
+#[cfg(test)]
+mod review_write_tests {
+    use super::*;
+    use crate::{CompleteOpts, CreateTask};
+    use std::sync::mpsc;
+
+    #[test]
+    fn completion_checks_the_review_cycle_after_acquiring_its_write_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("kanban.db");
+        let db = KanbanDb::open(&path).unwrap();
+        let task = db
+            .create_task(
+                &CreateTask {
+                    title: "Review replaced while approval waits".into(),
+                    assignee: Some("worker".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        assert!(
+            db.request_review(&task.id, Some("initial report"), None, None, false, 2)
+                .unwrap()
+        );
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        db.conn
+            .lock()
+            .unwrap()
+            .busy_handler(Some(move |_| {
+                waiting_tx.send(()).is_ok()
+                    && committed_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            }))
+            .unwrap();
+
+        let mut other = Connection::open(&path).unwrap();
+        let handoff = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        // The task's latest committed cycle still has evidence while this
+        // writer closes that cycle and requests a new review without evidence.
+        append_event(&handoff, &task.id, "review_reopened", None, None, 3).unwrap();
+        append_event(&handoff, &task.id, "review_requested", None, None, 4).unwrap();
+
+        std::thread::scope(|scope| {
+            let approval = scope.spawn(|| db.complete_task(&task.id, &CompleteOpts::default(), 5));
+            waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            handoff.commit().unwrap();
+            committed_tx.send(()).unwrap();
+
+            assert!(matches!(
+                approval.join().unwrap(),
+                Err(KanbanError::EmptyCompletion { .. })
+            ));
+        });
+        assert_eq!(
+            db.get_task(&task.id).unwrap().unwrap().status,
+            TaskStatus::Review
+        );
+    }
 }
