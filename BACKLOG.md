@@ -19,3 +19,7 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-13 | Git-dependent tests edit an enclosing checkout's `.gitignore` when `TMPDIR` lies inside one | 0.19.36 checks | open |
 | 2026-12-13 | The repository has no continuous integration workflow | 0.19.36 close-out | open |
 | 2026-12-13 | `chrono` is marked unmaintained (RUSTSEC-2026-0543, a warning and not a vulnerability); it comes in through `irc`, `oauth2` and `rmcp`, so wait for or help their updates | dependency audit | open |
+| 2026-12-13 | `gateway start` and the process check recognise only a file named `hermes-agent`; an install under another name starts but is reported as failed, and is left running | 0.19.36 deployment | open |
+| 2026-12-13 | When the troll port registry is invalid, the gateway silently starts on random ports instead of saying why | 0.19.36 deployment | open |
+| 2026-12-13 | `gateway install` is not ported, so the services do not start again after a reboot | 0.19.36 deployment | open |
+| 2026-12-13 | `/health` reports version 0.1.0 instead of the release version | 0.19.36 deployment | open |

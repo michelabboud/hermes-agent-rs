@@ -37,7 +37,9 @@ Rules that hold everywhere:
 
 ## Trust boundaries
 
-The dashboard listens on loopback only and requires a token plus Host and Origin checks. Downloads of model-supplied URLs
+The dashboard listens on loopback only and has no login: any program running on the same machine can use it. Host and
+Origin checks stop websites from reaching it or changing anything through a browser. Live chat and terminal sockets also
+need a per-run token. Do not expose the ports beyond the machine. Downloads of model-supplied URLs
 go through a guard that checks every redirect and pins the address it checked. Output shown to editors and platforms
 passes through credential redaction.
 
