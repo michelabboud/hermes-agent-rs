@@ -4,7 +4,8 @@
 //! precedes creation of backups, and a prepared manifest precedes replacement
 //! of either destination. Recovery can discard interrupted staging or restore
 //! the previous pair. Committed and rolled-back generations can lose any subset
-//! of their artifacts safely. Cooperating readers take the shared lock.
+//! of their artifacts safely. Readers that need a consistent pair acquire
+//! the exclusive config writer lock and read both files under that guard.
 
 use std::path::Path;
 
@@ -355,8 +356,7 @@ pub(super) fn publish_aux_pair(
         }
         sync_aux_dir(home)?;
         generation.phase = AuxPhase::Committed;
-        write_aux_manifest(home, &generation)?;
-        cleanup_aux_artifacts(home)
+        write_aux_manifest(home, &generation)
     })();
     if let Err(cause) = result {
         // The durable manifest determines whether recovery can keep the
@@ -370,6 +370,12 @@ pub(super) fn publish_aux_pair(
             message,
         });
     }
+    if let Err(error) = cleanup_aux_artifacts(home) {
+        eprintln!(
+            "warning: auxiliary configuration was published in {}, but generation cleanup failed: {error}. Cleanup will retry on the next config lock acquire.",
+            home.display()
+        );
+    }
     Ok(())
 }
 
@@ -377,6 +383,35 @@ pub(super) fn publish_aux_pair(
 mod tests {
     use super::*;
     use crate::ConfigWriteLock;
+
+    #[test]
+    fn committed_aux_publish_succeeds_when_cleanup_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let lock = ConfigWriteLock::acquire(home).expect("lock profile");
+        // This path is unused by successful publication until cleanup tries
+        // to remove it as a regular file.
+        let blocked = home.join(aux_rollback_name(".env"));
+        std::fs::create_dir(&blocked).expect("block cleanup");
+        let env = b"TEST_PAIR_VALUE=new\n";
+        let config = b"auxiliary:\n  curator:\n    provider: openai\n";
+
+        lock.publish_aux_pair(env, config)
+            .expect("committed publish");
+        assert_eq!(std::fs::read(home.join(".env")).unwrap(), env);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+        assert!(
+            read_aux_manifest(home)
+                .unwrap()
+                .is_some_and(|generation| { generation.phase == AuxPhase::Committed })
+        );
+
+        std::fs::rename(&blocked, home.join("cleanup-blocker")).expect("unblock cleanup");
+        let _lock = ConfigWriteLock::acquire(home).expect("retry cleanup on acquire");
+        assert_no_aux_artifacts(home);
+        assert_eq!(std::fs::read(home.join(".env")).unwrap(), env);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+    }
 
     /// Pair publish (G): a failure between the two renames (fault
     /// seam) restores BOTH files byte-identical, leaves no staged

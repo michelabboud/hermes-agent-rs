@@ -812,9 +812,20 @@ pub fn judge_env_key(envs: &[&str], secrets: &ProfileSecrets) -> Option<String> 
 /// profile declares no env vars). Absent or unreadable means no
 /// judge — never a fake credential, and no refresh dance here.
 pub fn codex_oauth_key(profile_home: &Path) -> Option<String> {
+    let value = read_codex_store(profile_home)?;
+    codex_access_token(codex_provider_state(&value)?).map(str::to_owned)
+}
+
+fn read_codex_store(profile_home: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(profile_home.join("auth.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let state = value.get("providers")?.get("openai-codex")?;
+    serde_json::from_str(&text).ok()
+}
+
+fn codex_provider_state(store: &serde_json::Value) -> Option<&serde_json::Value> {
+    store.get("providers")?.get("openai-codex")
+}
+
+fn codex_access_token(state: &serde_json::Value) -> Option<&str> {
     for object in [state.get("tokens"), Some(state)].into_iter().flatten() {
         for field in ["access_token", "accessToken", "api_key"] {
             if let Some(token) = object
@@ -822,7 +833,7 @@ pub fn codex_oauth_key(profile_home: &Path) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .filter(|k| !k.trim().is_empty())
             {
-                return Some(token.to_owned());
+                return Some(token);
             }
         }
     }
@@ -1030,20 +1041,23 @@ pub fn codex_jwt_expiring(token: &str, skew_secs: i64, now_unix: i64) -> bool {
 /// `providers.openai-codex` state — top-level or nested under
 /// `tokens` (the daemon's `state_refresh_token` shape).
 pub fn read_codex_refresh_token(profile_home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(profile_home.join("auth.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let state = value.get("providers")?.get("openai-codex")?;
-    fn pick(o: &serde_json::Value) -> Option<String> {
+    let value = read_codex_store(profile_home)?;
+    codex_refresh_token(codex_provider_state(&value)?).map(str::to_owned)
+}
+
+fn codex_refresh_token(state: &serde_json::Value) -> Option<&str> {
+    fn pick(o: &serde_json::Value) -> Option<&str> {
         // Blank preferred spelling falls through to the next one.
         ["refresh_token", "refreshToken"].iter().find_map(|f| {
             o.get(*f)
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .map(ToOwned::to_owned)
         })
     }
-    pick(state).or_else(|| state.get("tokens").and_then(pick))
+    // Writers publish under tokens. Older states can carry top-level aliases
+    // that must not mask a later login or refresh.
+    state.get("tokens").and_then(pick).or_else(|| pick(state))
 }
 
 /// Persist refreshed Codex tokens to the profile's `auth.json`,
@@ -1057,19 +1071,28 @@ pub fn persist_codex_tokens(
     access_token: &str,
     refresh_token: &str,
 ) -> std::io::Result<()> {
-    use serde_json::{Map, Value, json};
     // Same single-transaction flock as pool persistence and the
     // dashboard auth store: a token refresh can never overwrite a
     // concurrent pool/dashboard update (or vice versa).
     let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
         .map_err(|e| std::io::Error::other(format!("codex token persistence lock: {e}")))?;
+    let store = hermes_store::auth_store::read_for_credential_save(profile_home)?.unwrap_or_else(
+        || serde_json::json!({ "version": 1, "providers": {}, "credential_pool": {} }),
+    );
+    write_codex_tokens(profile_home, store, access_token, refresh_token)
+}
+
+/// Write the auth store loaded under the caller's writer lock.
+fn write_codex_tokens(
+    profile_home: &Path,
+    mut store: serde_json::Value,
+    access_token: &str,
+    refresh_token: &str,
+) -> std::io::Result<()> {
+    use serde_json::{Map, Value, json};
     let last_refresh = iso_from_unix_local(now_unix_secs().max(0) as u64);
     let path = profile_home.join("auth.json");
-    let mut store = hermes_store::auth_store::read_for_credential_save(profile_home)?
-        .unwrap_or_else(|| json!({ "version": 1, "providers": {}, "credential_pool": {} }));
-    let mut state = store
-        .get("providers")
-        .and_then(|p| p.get("openai-codex"))
+    let mut state = codex_provider_state(&store)
         .filter(|v| v.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
@@ -1125,19 +1148,64 @@ pub fn persist_codex_tokens(
 
 /// One Codex refresh attempt end to end: read the stored refresh
 /// token, exchange it at the token endpoint, persist the rotated
-/// pair (keeping the old refresh token when the endpoint returns
-/// none). Returns the new access token. Every failure is `None`
-/// (fail-closed: callers surface the original error and never
-/// fabricate a credential). Token values never appear in logs or
-/// errors.
+/// pair if the stored grant still matches. If another writer changed
+/// the login, return its access token instead. Token values never
+/// appear in logs or errors.
 pub async fn refresh_codex_judge_key(profile_home: &Path) -> Option<String> {
-    let old_refresh = read_codex_refresh_token(profile_home)?;
-    let tokens =
-        hermes_llm::post_codex_refresh_token(CODEX_TOKEN_URL, CODEX_CLIENT_ID, &old_refresh)
-            .await?;
-    let refresh = tokens.refresh_token.clone().unwrap_or(old_refresh);
-    persist_codex_tokens(profile_home, &tokens.access_token, &refresh).ok()?;
-    Some(tokens.access_token)
+    refresh_codex_judge_key_with(profile_home, async |refresh| {
+        hermes_llm::post_codex_refresh_token(CODEX_TOKEN_URL, CODEX_CLIENT_ID, refresh).await
+    })
+    .await
+}
+
+async fn refresh_codex_judge_key_with(
+    profile_home: &Path,
+    exchange: impl AsyncFnOnce(&str) -> Option<hermes_llm::CodexRefreshTokens>,
+) -> Option<String> {
+    let (old_refresh, old_access) = {
+        let store = read_codex_store(profile_home)?;
+        let login = codex_provider_state(&store)?;
+        (
+            codex_refresh_token(login)?.to_owned(),
+            codex_access_token(login).map(str::to_owned),
+        )
+    };
+    let tokens = exchange(&old_refresh).await;
+    match install_refreshed_codex_tokens(profile_home, &old_refresh, old_access.as_deref(), tokens)
+    {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("notice: Codex refresh could not update the profile auth store: {error}");
+            None
+        }
+    }
+}
+
+fn install_refreshed_codex_tokens(
+    profile_home: &Path,
+    old_refresh: &str,
+    old_access: Option<&str>,
+    tokens: Option<hermes_llm::CodexRefreshTokens>,
+) -> std::io::Result<Option<String>> {
+    let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
+        .map_err(|e| std::io::Error::other(format!("codex token persistence lock: {e}")))?;
+    let Some(store) = hermes_store::auth_store::read_for_update(profile_home)? else {
+        return Ok(None);
+    };
+    let Some(state) = codex_provider_state(&store) else {
+        return Ok(None);
+    };
+    let current_access = codex_access_token(state);
+    // A concurrent login may reuse the same refresh token.
+    if codex_refresh_token(state) != Some(old_refresh) || current_access != old_access {
+        return Ok(current_access.map(str::to_owned));
+    }
+    let Some(tokens) = tokens else {
+        return Ok(None);
+    };
+    let refresh = tokens.refresh_token.as_deref().unwrap_or(old_refresh);
+    write_codex_tokens(profile_home, store, &tokens.access_token, refresh)?;
+    Ok(Some(tokens.access_token))
 }
 
 /// One-shot Codex refresh seam: produces the replacement access
@@ -2256,7 +2324,15 @@ fn merge_pool_model_cooldowns(
     }
     for (model, until) in &state.model_cooldowns {
         let changed_expiry = Some(until) != baseline.model_cooldowns.get(model);
-        if changed_expiry && until.is_finite() {
+        if changed_expiry {
+            if !until.is_finite()
+                || cooldowns
+                    .get(model)
+                    .and_then(serde_json::Value::as_f64)
+                    .is_some_and(|current| current >= *until)
+            {
+                continue;
+            }
             cooldowns.insert(model.clone(), serde_json::json!(*until));
         }
         let kind = state.model_cooldown_kinds.get(model);
@@ -8437,6 +8513,45 @@ mod tests {
     }
 
     #[test]
+    fn pool_model_cooldown_merge_keeps_the_later_pair_and_clears_an_observed_expiry() {
+        let model = "claude-x";
+        let mut baseline = PoolEntryState::new("pool-row", 0);
+        baseline.model_cooldowns.insert(model.to_owned(), 100.0);
+        baseline
+            .model_cooldown_kinds
+            .insert(model.to_owned(), CooldownKind::Window);
+        let mut stale = baseline.clone();
+        stale.model_cooldowns.insert(model.to_owned(), 200.0);
+        stale
+            .model_cooldown_kinds
+            .insert(model.to_owned(), CooldownKind::Transient);
+        let mut disk = serde_json::json!({
+            "model_cooldowns": { model: 300.0 },
+            "model_cooldown_kinds": { model: "entitlement" },
+        });
+        let row = disk.as_object_mut().unwrap();
+
+        merge_pool_model_cooldowns(row, &stale, &baseline);
+        assert_eq!(row["model_cooldowns"][model], 300.0);
+        assert_eq!(row["model_cooldown_kinds"][model], "entitlement");
+
+        // A later proposal supersedes both fields of that pair.
+        stale.model_cooldowns.insert(model.to_owned(), 400.0);
+        merge_pool_model_cooldowns(row, &stale, &baseline);
+        assert_eq!(row["model_cooldowns"][model], 400.0);
+        assert_eq!(row["model_cooldown_kinds"][model], "transient");
+
+        let mut cleared = stale.clone();
+        cleared.model_cooldowns.clear();
+        cleared.model_cooldown_kinds.clear();
+        merge_pool_model_cooldowns(row, &cleared, &baseline);
+        assert_eq!(row["model_cooldowns"][model], 400.0, "stale clear");
+        merge_pool_model_cooldowns(row, &cleared, &stale);
+        assert!(!row.contains_key("model_cooldowns"));
+        assert!(!row.contains_key("model_cooldown_kinds"));
+    }
+
+    #[test]
     fn pool_persist_deletes_expired_model_cooldown_while_keeping_concurrent_models() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pool_auth(
@@ -8839,11 +8954,90 @@ mod tests {
         );
 
         std::fs::write(&path, b"null").unwrap();
-        let error = persist_codex_tokens(home, "test-token", "test-refresh")
-            .expect_err("refuse to overwrite a different preserved copy");
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&path).unwrap(), b"null");
+        persist_codex_tokens(home, "test-token", "test-refresh").expect("rebuild again");
+        let second_copy = home.join("auth.json.corrupt.1");
         assert_eq!(std::fs::read(&preserved).unwrap(), b"[]");
+        assert_eq!(std::fs::read(&second_copy).unwrap(), b"null");
+        assert_eq!(mode(&preserved), 0o600);
+        assert_eq!(mode(&second_copy), 0o600);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            read_codex_refresh_token(home).as_deref(),
+            Some("test-refresh")
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_leaves_disconnect_and_new_login_intact() {
+        for (replacement, exchange_succeeds) in [
+            (None, true),
+            (Some("replacement-refresh"), true),
+            (Some("replacement-refresh"), false),
+            (Some("old-refresh"), true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            let path = home.join("auth.json");
+            // A legacy grant can leave a top-level alias after a new login.
+            let initial = serde_json::json!({
+                "providers": {
+                    "openai-codex": { "accessToken": "old-access", "refreshToken": "old-refresh" },
+                    "other": { "note": "preserve" },
+                },
+            });
+            std::fs::write(&path, initial.to_string()).unwrap();
+            let mut changed_bytes = Vec::new();
+            let access = refresh_codex_judge_key_with(home, async |old_refresh| {
+                assert_eq!(old_refresh, "old-refresh");
+                if let Some(refresh) = replacement {
+                    persist_codex_tokens(home, "replacement-access", refresh)
+                        .expect("new login under the writer lock");
+                } else {
+                    let _lock = hermes_config::ConfigWriteLock::acquire(home).unwrap();
+                    let mut disconnected = initial;
+                    disconnected["providers"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("openai-codex");
+                    hermes_config::atomic_write_with_mode(
+                        &path,
+                        disconnected.to_string().as_bytes(),
+                        0o600,
+                    )
+                    .expect("disconnect under the writer lock");
+                }
+                changed_bytes = std::fs::read(&path).unwrap();
+                exchange_succeeds.then(|| hermes_llm::CodexRefreshTokens {
+                    access_token: "stale-exchange-access".to_owned(),
+                    refresh_token: Some("stale-exchange-refresh".to_owned()),
+                })
+            })
+            .await;
+            assert_eq!(access.as_deref(), replacement.map(|_| "replacement-access"));
+            assert_eq!(std::fs::read(&path).unwrap(), changed_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_installs_tokens_when_the_grant_is_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        persist_codex_tokens(home, "old-access", "old-refresh").unwrap();
+
+        let access = refresh_codex_judge_key_with(home, async |old_refresh| {
+            assert_eq!(old_refresh, "old-refresh");
+            Some(hermes_llm::CodexRefreshTokens {
+                access_token: "new-access".to_owned(),
+                refresh_token: None,
+            })
+        })
+        .await;
+        assert_eq!(access.as_deref(), Some("new-access"));
+        assert_eq!(codex_oauth_key(home).as_deref(), Some("new-access"));
+        assert_eq!(
+            read_codex_refresh_token(home).as_deref(),
+            Some("old-refresh")
+        );
     }
 
     #[test]

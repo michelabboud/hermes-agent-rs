@@ -1147,13 +1147,13 @@ fn full_catalog() -> Vec<CatalogCard> {
 /// Mutable object section of the auth store (`providers`,
 /// `credential_pool`), created when absent.
 fn section_mut<'a>(store: &'a mut Value, name: &str) -> &'a mut serde_json::Map<String, Value> {
-    if !store.get(name).is_some_and(Value::is_object) {
+    if store.get(name).is_none() {
         store[name] = json!({});
     }
     store
         .get_mut(name)
         .and_then(Value::as_object_mut)
-        .expect("section object just ensured")
+        .expect("section was validated when loading the auth store")
 }
 
 fn empty_auth_store() -> Value {
@@ -1530,6 +1530,36 @@ async fn submit_anthropic_pkce(
     token_urls: &[String],
     client: &reqwest::Client,
 ) -> PkceSubmitVerdict {
+    submit_anthropic_pkce_with(sess, raw_code, async |config, authorization, code| {
+        anthropic_exchange_code(client, token_urls, config, authorization, code).await
+    })
+    .await
+}
+
+/// Once the exchange starts, the code stays spent even if the submit
+/// future is dropped before the endpoint's verdict arrives.
+struct PkceExchangeClaim<'a>(&'a SessionRef);
+
+impl Drop for PkceExchangeClaim<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if s.status == "pending" {
+            if s.cancelled.load(Ordering::SeqCst) {
+                s.status = "cancelled".to_owned();
+            } else {
+                s.status = "error".to_owned();
+                s.error_message =
+                    Some("OAuth exchange was interrupted. Start a new login.".to_owned());
+            }
+        }
+    }
+}
+
+async fn submit_anthropic_pkce_with(
+    sess: &SessionRef,
+    raw_code: &str,
+    exchange: impl AsyncFnOnce(&PkceConfig, &PkceAuthorization, &str) -> Result<Value, String>,
+) -> PkceSubmitVerdict {
     let (authorization, config, home) = {
         let mut s = sess.lock().expect("oauth session lock");
         if s.cancelled.load(Ordering::SeqCst) {
@@ -1565,7 +1595,7 @@ async fn submit_anthropic_pkce(
             let mut s = sess.lock().expect("oauth session lock");
             if s.cancelled.load(Ordering::SeqCst) {
                 s.status = "cancelled".to_owned();
-            } else if s.status == "pending" {
+            } else if s.status == "pending" && !s.exchange_claimed {
                 s.status = "error".to_owned();
                 s.error_message = Some(e.to_string());
             }
@@ -1590,7 +1620,8 @@ async fn submit_anthropic_pkce(
         }
         s.exchange_claimed = true;
     }
-    match anthropic_exchange_code(client, token_urls, &config, &authorization, &code).await {
+    let _claim = PkceExchangeClaim(sess);
+    match exchange(&config, &authorization, &code).await {
         Ok(payload) => {
             let access_token = json_str(&payload, "access_token").unwrap_or("").to_owned();
             let refresh_token = json_str(&payload, "refresh_token").map(str::to_owned);
@@ -2209,6 +2240,9 @@ async fn save_unless_cancelled(
         let mut s = session.lock().expect("oauth session lock");
         if s.cancelled.load(Ordering::SeqCst) {
             s.status = "cancelled".to_owned();
+            return false;
+        }
+        if s.status != "pending" {
             return false;
         }
         let result = match auth {
@@ -4329,6 +4363,26 @@ mod tests {
     }
 
     #[test]
+    fn oauth_login_refuses_malformed_auth_sections_without_writing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        for section in ["providers", "credential_pool"] {
+            let original = format!(r#"{{"{section}": ["recoverable data"], "extension": true}}"#);
+            std::fs::write(&path, &original).expect("seed malformed section");
+
+            let error = save_codex_tokens(&auth, "access-fixture", "refresh-fixture")
+                .expect_err("refuse malformed section");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(section));
+            assert!(save_anthropic_pkce_credentials(&auth, "access-fixture", None, 100).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+            assert!(!home.join(".anthropic_oauth.json").exists());
+        }
+    }
+
+    #[test]
     fn oauth_credential_save_preserves_malformed_bytes_before_rebuilding() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -4740,6 +4794,45 @@ mod tests {
             config,
         );
         (session_id, sess, authorization)
+    }
+
+    #[tokio::test]
+    async fn dropped_anthropic_pkce_submit_settles_without_reusing_code() {
+        use std::future::Future as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, sess, authorization) =
+            anthropic_test_session(dir.path(), "https://example.invalid/token".to_owned());
+        let paste = format!("paste-code#{}", authorization.state);
+        let mut submit = Box::pin(submit_anthropic_pkce_with(
+            &sess,
+            &paste,
+            async |_, _, _| std::future::pending().await,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(submit.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(sess.lock().unwrap().exchange_claimed);
+
+        drop(submit);
+
+        let message = {
+            let session = sess.lock().unwrap();
+            assert_eq!(session.status, "error");
+            assert!(session.exchange_claimed);
+            session
+                .error_message
+                .clone()
+                .expect("settled error message")
+        };
+        assert!(message.contains("interrupted"));
+        let retry = submit_anthropic_pkce_with(&sess, &paste, async |_, _, _| {
+            panic!("a spent authorization code must not be exchanged again");
+        })
+        .await;
+        assert!(matches!(retry, PkceSubmitVerdict::Failed(detail) if detail == message));
+        assert!(!dir.path().join(".anthropic_oauth.json").exists());
     }
 
     #[tokio::test]

@@ -552,24 +552,24 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandleEx(
+        file: *mut std::ffi::c_void,
+        class: i32,
+        data: *mut std::ffi::c_void,
+        bytes: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
 fn windows_file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
-    use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle as _;
 
     #[repr(C)]
     struct FileIdInfo {
         volume_serial_number: u64,
         file_id: [u8; 16],
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: *mut c_void,
-            class: i32,
-            data: *mut c_void,
-            bytes: u32,
-        ) -> i32;
     }
 
     const FILE_ID_INFO_CLASS: i32 = 18;
@@ -591,6 +591,38 @@ fn windows_file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
         return Err(io::Error::last_os_error());
     }
     Ok((info.volume_serial_number, info.file_id))
+}
+
+#[cfg(windows)]
+fn windows_file_link_count(file: &File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+
+    const FILE_STANDARD_INFO_CLASS: i32 = 1;
+    let mut info = FileStandardInfo::default();
+    // SAFETY: Borrow the live handle and pass a buffer with the layout and
+    // size required for FILE_STANDARD_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO_CLASS,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FileStandardInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.number_of_links)
 }
 
 fn verify_opened_file(path: &Path, file: &File) -> io::Result<Metadata> {
@@ -802,6 +834,10 @@ fn open_rooted_file(
         if opened.nlink() != 1 {
             return Err(refused("writing through a hard link is refused"));
         }
+    }
+    #[cfg(windows)]
+    if write && windows_file_link_count(&file)? != 1 {
+        return Err(refused("writing through a hard link is refused"));
     }
     Ok((file, created_parent))
 }
@@ -1564,6 +1600,26 @@ mod tests {
             std::fs::read_to_string(staging.join("draft.md")).unwrap(),
             "draft"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn curator_refuses_windows_hard_link_write_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = dir.path().join("staging");
+        fs::create_dir(&staging).expect("staging directory");
+        let outside = dir.path().join("outside.md");
+        fs::write(&outside, "preserve").expect("outside file");
+        let relative = Path::new("hard.md");
+        fs::hard_link(&outside, staging.join(relative)).expect("hard link");
+        let root = PinnedRoot::open(&staging).expect("pin staging");
+        open_rooted_file(&root, relative, false, false).expect("read handle");
+
+        let error = open_rooted_file(&root, relative, true, false)
+            .expect_err("refuse the in-place write handle");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("hard link"));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "preserve");
     }
 
     #[cfg(unix)]
