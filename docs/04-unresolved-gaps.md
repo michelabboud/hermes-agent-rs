@@ -74,6 +74,11 @@ Canonical-owner designations for the duplicated areas (prompt caching, usage pri
 - No code was executed and no tests were run in any pass (read-only research). Spot-checked citations held in every pass.
 - The first-pass gap list this document replaced is preserved in git history at commit `7a2e4b9`.
 
+## Status note — 2026-12-13 (0.19.36)
+
+The hardening pass after wave 12a closed defects in ported code. It ported no new upstream surface, so the lists below stand.
+Deferred defects are in the [backlog](../BACKLOG.md).
+
 ## Reconciliation — 2026-12-12, updated for wave 12a (Rust HEAD `d9e561f`, 0.19.34, plus uncommitted wave-12a workers A/B/D/E)
 
 Corrections applied above: the corrupt former-line-46 bullet (a session-log path presented as a gap item) is struck; the status line no longer claims tool-slice completion; `gap-kanban` and `deep-browser-media` parentheticals now state the corrected port status (kanban tools and browser tools registered); the GoalGate/GoalState dual-copy rows are marked stale-fixed on the Rust side (one canonical implementation); the `tui_gateway`/`ui-tui`, `web/`, `terminal_backends/`, and `speech/` top-level entries are narrowed (wire inventory owned but Ink frontend unported; built SPA served but TS source unported; local terminal real but remote refused; speech traits present but `text_to_speech` tool and most providers absent).
