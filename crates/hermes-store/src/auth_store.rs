@@ -1,5 +1,5 @@
-//! Read and preserve the profile auth store while its writer holds the
-//! shared configuration lock.
+//! Read the profile auth store and preserve corrupt data under the shared
+//! configuration write lock.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -12,6 +12,10 @@ pub const CORRUPT_AUTH_STORE_NAME: &str = "auth.json.corrupt";
 pub const CORRUPT_AUTH_STORE_PREFIX: &str = "auth.json.corrupt.";
 pub const CORRUPT_AUTH_STORE_TEMP_PREFIX: &str = "auth.json.corrupt.tmp-";
 const MAX_CORRUPT_AUTH_COPIES: usize = 8;
+const AUTH_OBJECT_SECTIONS: &[&str] = &["providers", "credential_pool"];
+// Codex saves can update pool entries when they are present as an array, but
+// otherwise preserve the pool as it was, even if it is malformed.
+const CODEX_OBJECT_SECTIONS: &[&str] = &["providers"];
 
 /// The original backup and the bounded set of numbered recovery copies.
 pub fn corrupt_auth_store_names() -> impl Iterator<Item = String> {
@@ -34,7 +38,7 @@ enum AuthStore {
     Corrupt(Vec<u8>),
 }
 
-fn read(home: &Path) -> io::Result<AuthStore> {
+fn read(home: &Path, object_sections: &[&str]) -> io::Result<AuthStore> {
     let path = home.join("auth.json");
     let mut file = match crate::portability::open_regular_file_no_follow(&path) {
         Ok(file) => file,
@@ -45,7 +49,7 @@ fn read(home: &Path) -> io::Result<AuthStore> {
     file.read_to_end(&mut bytes)?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(mut store)) => {
-            for section in ["providers", "credential_pool"] {
+            for &section in object_sections {
                 match store.get(section) {
                     Some(Value::Null) => {
                         store.remove(section);
@@ -68,7 +72,34 @@ fn read(home: &Path) -> io::Result<AuthStore> {
 /// Read the store for updates that do not write new credentials.
 /// The caller must hold the profile writer lock.
 pub fn read_for_update(home: &Path) -> io::Result<Option<Value>> {
-    match read(home)? {
+    read_existing(home, AUTH_OBJECT_SECTIONS)
+}
+
+/// Read a Codex refresh candidate without modifying the store. Also used to
+/// recheck the store under the profile writer lock before installing tokens.
+pub fn read_for_codex_refresh(home: &Path) -> io::Result<Option<Value>> {
+    read_existing(home, CODEX_OBJECT_SECTIONS)
+}
+
+/// Read the refresh token of a Codex provider state. If a login explicitly
+/// has no nested refresh token, any top-level alias belongs to an older grant.
+pub fn codex_refresh_token(state: &Value) -> Option<&str> {
+    const FIELDS: &[&str] = &["refresh_token", "refreshToken"];
+    let source = state
+        .get("tokens")
+        .filter(|tokens| FIELDS.iter().any(|field| tokens.get(*field).is_some()))
+        .unwrap_or(state);
+    FIELDS.iter().find_map(|field| {
+        source
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    })
+}
+
+fn read_existing(home: &Path, object_sections: &[&str]) -> io::Result<Option<Value>> {
+    match read(home, object_sections)? {
         AuthStore::Missing => Ok(None),
         AuthStore::Valid(store) => Ok(Some(store)),
         AuthStore::Corrupt(_) => Err(io::Error::new(
@@ -185,7 +216,17 @@ fn preserve_corrupt(home: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// Refuse malformed sections in an object, which may contain usable credentials.
 /// The caller must hold the profile writer lock through the subsequent save.
 pub fn read_for_credential_save(home: &Path) -> io::Result<Option<Value>> {
-    match read(home)? {
+    read_for_save(home, AUTH_OBJECT_SECTIONS)
+}
+
+/// Read for a Codex credential save under the profile writer lock, preserving
+/// undecodable stores the same way as other credential saves.
+pub fn read_for_codex_save(home: &Path) -> io::Result<Option<Value>> {
+    read_for_save(home, CODEX_OBJECT_SECTIONS)
+}
+
+fn read_for_save(home: &Path, object_sections: &[&str]) -> io::Result<Option<Value>> {
+    match read(home, object_sections)? {
         AuthStore::Missing => Ok(None),
         AuthStore::Valid(store) => Ok(Some(store)),
         AuthStore::Corrupt(bytes) => {

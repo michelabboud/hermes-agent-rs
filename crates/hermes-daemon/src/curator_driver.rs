@@ -367,6 +367,12 @@ fn procfs_available() -> bool {
     std::fs::read_to_string("/proc/self/stat").is_ok()
 }
 
+fn active_claim_ids() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    static ACTIVE: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+    ACTIVE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// Whether a claim owner still runs: `Some(true)` alive,
 /// `Some(false)` provably dead, `None` unprovable (upstream
 /// `_owner_alive`).
@@ -378,10 +384,11 @@ fn claim_owner_alive(owner: Option<&serde_json::Value>, image: &str) -> Option<b
     }
     let our_pid = pid == std::process::id();
     let recorded_image = owner.get("image").and_then(serde_json::Value::as_str);
-    // The per-image token proves a claim belongs to this running process
-    // even where procfs cannot supply a boot ID or start time.
+    // Our process can outlive a claim it failed to remove. The ID tells us
+    // whether the run still holds it, even without procfs.
     if our_pid && recorded_image == Some(image) {
-        return Some(true);
+        let id = owner.get("claim_id").and_then(serde_json::Value::as_str)?;
+        return Some(active_claim_ids().contains(id));
     }
     let start = owner.get("start").and_then(serde_json::Value::as_str)?;
     let machine = owner
@@ -448,22 +455,17 @@ struct ClaimHandle {
 }
 
 impl ClaimHandle {
-    fn release(&self) {
+    fn release(&self) -> std::io::Result<()> {
         let Some(id) = self.id.as_deref() else {
-            return;
+            return Ok(());
         };
         let guard_path = guard_lock_path(&self.lock_path);
-        let Ok(guard_file) = std::fs::OpenOptions::new()
+        let guard_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&guard_path)
-        else {
-            return;
-        };
+            .open(&guard_path)?;
         let mut guard = fd_lock::RwLock::new(guard_file);
-        let Ok(_held) = guard.write() else {
-            return;
-        };
+        let _held = guard.write()?;
         let owner = read_claim_owner(&self.lock_path);
         let recorded = owner
             .as_ref()
@@ -473,17 +475,25 @@ impl ClaimHandle {
             && let Err(error) = std::fs::remove_file(&self.lock_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!(
-                "hermes-agent gateway: curator: cannot release claim {} ({error})",
-                self.lock_path.display()
-            );
+            return Err(error);
         }
+        Ok(())
     }
 }
 
 impl Drop for ClaimHandle {
     fn drop(&mut self) {
-        self.release();
+        if let Some(id) = self.id.as_deref() {
+            // Never hold the registry mutex while acquiring the file guard.
+            // If a takeover wins the guard, release checks the new owner's ID.
+            active_claim_ids().remove(id);
+        }
+        if let Err(error) = self.release() {
+            eprintln!(
+                "hermes-agent gateway: curator: cannot release claim {} ({error})",
+                self.lock_path.display()
+            );
+        }
     }
 }
 
@@ -513,8 +523,12 @@ fn try_create_claim(lock_path: &Path, image: &str, claim_id: &str) -> bool {
         "claim_id": claim_id,
     });
     let body = format!("{owner}\n");
+    // Register before publishing the record so a concurrent contender
+    // cannot see a new file with a seemingly abandoned local owner.
+    active_claim_ids().insert(claim_id.to_owned());
     if file.write_all(body.as_bytes()).is_err() {
         let _ = std::fs::remove_file(lock_path);
+        active_claim_ids().remove(claim_id);
         return false;
     }
     true
@@ -2732,15 +2746,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let lock_path = curator_claim_path(home);
-        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         let image = process_image_token();
-        let mut owner = serde_json::json!({
-            "pid": std::process::id(),
-            "start": "",
-            "machine": "",
-            "image": image,
-            "claim_id": "fixture-claim",
-        });
+        let ClaimOutcome::Held(claim) = claim_run(home, NOW, &image) else {
+            panic!("first claim refused");
+        };
+        let mut owner = read_claim_owner(&lock_path).expect("owner record");
+        owner["start"] = serde_json::json!("");
+        owner["machine"] = serde_json::json!("");
         std::fs::write(&lock_path, owner.to_string()).unwrap();
         let now = hermes_agent::turn_factory::now_unix_secs();
         let stale_time = now + CURATOR_CLAIM_STALE_SECS + 60;
@@ -2754,6 +2766,40 @@ mod tests {
         std::fs::write(&lock_path, owner.to_string()).unwrap();
         assert!(!claim_abandoned(&lock_path, now, &image));
         assert!(claim_abandoned(&lock_path, stale_time, &image));
+        drop(claim);
+    }
+
+    #[test]
+    fn finished_same_process_claim_can_be_reclaimed_without_procfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let lock_path = curator_claim_path(home);
+        let guard_path = guard_lock_path(&lock_path);
+        let image = process_image_token();
+        let ClaimOutcome::Held(claim) = claim_run(home, NOW, &image) else {
+            panic!("first claim refused");
+        };
+        let mut owner = read_claim_owner(&lock_path).expect("owner record");
+        owner["start"] = serde_json::json!("");
+        owner["machine"] = serde_json::json!("");
+        std::fs::write(&lock_path, owner.to_string()).unwrap();
+        assert!(matches!(
+            claim_run(home, NOW, &image),
+            ClaimOutcome::Refused
+        ));
+
+        // Replace the guard file with a directory so Drop cannot release
+        // the claim. Restore access before the next run attempts takeover.
+        std::fs::rename(&guard_path, home.join("claim-guard-fixture")).unwrap();
+        std::fs::create_dir(&guard_path).unwrap();
+        drop(claim);
+        assert_eq!(read_claim_owner(&lock_path), Some(owner));
+        std::fs::rename(&guard_path, home.join("blocked-guard-fixture")).unwrap();
+
+        let ClaimOutcome::Held(replacement) = claim_run(home, NOW, &image) else {
+            panic!("finished claim should be immediately reclaimable");
+        };
+        assert!(replacement.id.is_some());
     }
 
     #[test]
@@ -2765,7 +2811,7 @@ mod tests {
         let ClaimOutcome::Held(first) = claim_run(home, NOW, &image) else {
             panic!("first claim refused");
         };
-        first.release();
+        first.release().expect("release first claim");
         let ClaimOutcome::Held(second) = claim_run(home, NOW, &image) else {
             panic!("replacement claim refused");
         };
@@ -2796,19 +2842,15 @@ mod tests {
         assert_eq!(a.image, process_image_token());
         // A claim recorded by this pid with the shared image is
         // alive (never the abandoned pre-exec shape).
-        let owner = serde_json::json!({
-            "pid": std::process::id(),
-            "start": proc_start_token(std::process::id()).unwrap_or_default(),
-            "machine": machine_token(),
-            "image": a.image,
-        });
-        if !machine_token().is_empty() {
-            assert_eq!(
-                claim_owner_alive(Some(&owner), &b.image),
-                Some(true),
-                "same-process manual driver must see the live claim as alive"
-            );
-        }
+        let ClaimOutcome::Held(_claim) = claim_run(home, NOW, &a.image) else {
+            panic!("first claim refused");
+        };
+        let owner = read_claim_owner(&curator_claim_path(home)).expect("owner record");
+        assert_eq!(
+            claim_owner_alive(Some(&owner), &b.image),
+            Some(true),
+            "same-process manual driver must see the live claim as alive"
+        );
     }
 
     #[test]

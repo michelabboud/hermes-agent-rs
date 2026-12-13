@@ -433,8 +433,19 @@ fn refuse_sensitive(target: &Path) -> ApiResult<()> {
     Ok(())
 }
 
-/// Refuse writes/deletes on credential names and the daemon's own DBs.
-fn refuse_sensitive_write(target: &Path) -> ApiResult<()> {
+/// Refuse writes/deletes on credentials, daemon databases and chat staging.
+fn refuse_sensitive_write(root: &Path, target: &Path) -> ApiResult<()> {
+    if target
+        .strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.iter().next())
+        .and_then(|part| part.to_str())
+        .is_some_and(|part| part.eq_ignore_ascii_case(CHAT_UPLOAD_DIR))
+    {
+        return Err(forbidden(
+            "Writing to the chat upload directory is not allowed",
+        ));
+    }
     if is_sensitive_path(target) {
         return Err(forbidden("Writing sensitive files is not allowed"));
     }
@@ -742,7 +753,7 @@ fn resolve_write_target(
 ) -> ApiResult<(PathBuf, PathBuf)> {
     let root = canonical_root(state, profile)?;
     let target = resolve_under(&root, Some(raw_path), true)?;
-    refuse_sensitive_write(&target)?;
+    refuse_sensitive_write(&root, &target)?;
     if target.exists() && target.is_dir() {
         return Err(err(
             StatusCode::CONFLICT,
@@ -874,20 +885,20 @@ pub async fn upload_stream(
 
 /// `POST /api/chat/file-upload` — upstream `web_routers/uploads.py`:
 /// stage one browser-picked file under the active profile's
-/// `uploads/` dir as `web-<random>-<safe-name>` (0600 file, 0700
+/// reserved `.chat-uploads/` dir as `web-<random>-<safe-name>` (0600 file, 0700
 /// dir), never at a client-chosen path. Cap is upstream
 /// `WEBAPP_ATTACHMENT_MAX_BYTES` (16 MiB); over-cap bytes abort
-/// the stage and remove the partial file. The `uploads/` dir is
-/// canonicalized under the canonical profile home and refused when
-/// it resolves outside it; exactly one `file` part is accepted (a
-/// second removes the staged first file); the reported `size` is
-/// the staged file's actual size. No `staged_upload`
+/// the stage and remove the partial file. The staging directory is
+/// pinned beneath the canonical profile home. Only one `file` part is
+/// accepted. A second part removes the first file. The reported `size`
+/// is the staged file's actual size. No `staged_upload`
 /// descriptor is returned: this build has no install identity,
 /// which upstream also treats as the legacy path-only flow.
 /// A named profile whose home is missing is a 404 (an upload
 /// never recreates a deleted home).
 const CHAT_UPLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const CHAT_UPLOAD_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+const CHAT_UPLOAD_DIR: &str = ".chat-uploads";
 const UPLOAD_NONCE_BYTES: usize = 8;
 
 struct ChatUploadName;
@@ -993,7 +1004,7 @@ struct UploadsDirHandle;
 
 /// Prune stale staged uploads relative to the pinned uploads dir
 /// handle, never by pathname: the handler opens the handle first
-/// and prunes through it, so a swapped `uploads` pathname cannot
+/// and prunes through it, so a swapped staging pathname cannot
 /// redirect the prune into an outside directory.
 #[cfg(unix)]
 fn prune_stale_chat_uploads(dir_handle: &UploadsDirHandle, _canonical_uploads: &Path) {
@@ -1733,31 +1744,14 @@ pub async fn chat_file_upload(
     if named.is_some() && !home.is_dir() {
         return not_found("Profile home is unavailable");
     }
-    // Confine staging to the canonical profile home (M8/G): an
-    // existing `uploads` entry is canonicalized and refused when it
-    // resolves outside the home, so a symlinked `uploads` dir cannot
-    // redirect staged files (and the stale-prune) elsewhere. The
-    // canonical dir is then pinned open once (see
-    // `open_uploads_dir_handle`); the stale prune, creates, the
-    // size fstat, and cleanups go through that handle, and the
-    // reported path is
-    // re-verified before success. `canonical_root`
-    // creates a missing home (default profile only here; named
-    // profiles already 404'd above when their home is absent).
+    // Keep staging at a fixed path the Files page cannot populate or rename.
+    // Open it without following symlinks, including aliases within the profile,
+    // so pruning cannot reach legacy uploads or user-managed directories.
     let canonical_home = match canonical_root(&state, profile.as_deref()) {
         Ok(h) => h,
         Err(e) => return e,
     };
-    let uploads_candidate = canonical_home.join("uploads");
-    let uploads = match std::fs::symlink_metadata(&uploads_candidate) {
-        Ok(_) => match uploads_candidate.canonicalize() {
-            Ok(path) if path.starts_with(&canonical_home) => path,
-            Ok(_) => return forbidden("Upload directory is outside the profile home"),
-            Err(e) => return server_err(format!("Could not resolve upload directory: {e}")),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => uploads_candidate,
-        Err(e) => return server_err(format!("Could not inspect upload directory: {e}")),
-    };
+    let uploads = canonical_home.join(CHAT_UPLOAD_DIR);
     let uploads_handle =
         match open_pinned_upload_parent(&canonical_home, &uploads, Some(0o700), |_| {}) {
             Ok(handle) => handle,
@@ -1820,7 +1814,7 @@ pub async fn chat_file_upload(
         for _attempt in 0..16 {
             let candidate_name = ChatUploadName::generate(&filename);
             // Create relative to the pinned dir handle (openat on
-            // Unix), never by pathname: a swapped `uploads` path
+            // Unix), never by pathname: a swapped staging directory
             // cannot redirect the staged file (G).
             match create_staged_upload_file(&uploads_handle, &uploads, &candidate_name, 0o600) {
                 Ok(file) => {
@@ -1942,7 +1936,7 @@ pub async fn create_directory(
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = refuse_sensitive_write(&target) {
+    if let Err(e) = refuse_sensitive_write(&root, &target) {
         return e;
     }
     if target.exists() && !target.is_dir() {
@@ -1972,7 +1966,7 @@ pub async fn delete_file(State(state): State<DashboardState>, Json(body): Json<V
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = refuse_sensitive_write(&target) {
+    if let Err(e) = refuse_sensitive_write(&root, &target) {
         return e;
     }
     if target == root {
@@ -2150,7 +2144,7 @@ pub async fn fs_write_text(
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = refuse_sensitive_write(&target) {
+    if let Err(e) = refuse_sensitive_write(&root, &target) {
         return e;
     }
     if content.len() > FS_TEXT_WRITE_MAX_BYTES {
@@ -2206,12 +2200,12 @@ pub async fn fs_rename(
     if target == root {
         return bad("Cannot rename the managed files root");
     }
-    if let Err(e) = refuse_sensitive_write(&target) {
+    if let Err(e) = refuse_sensitive_write(&root, &target) {
         return e;
     }
     let parent = target.parent().expect("file inside root has a parent");
     let dest = parent.join(name);
-    if let Err(e) = refuse_sensitive_write(&dest) {
+    if let Err(e) = refuse_sensitive_write(&root, &dest) {
         return e;
     }
     if dest.exists() {
@@ -4680,7 +4674,7 @@ mod tests {
         assert_eq!(payload["ok"], true, "{payload}");
         assert_eq!(payload["size"], 12);
         let staged = StdPath::new(payload["path"].as_str().expect("path")).to_path_buf();
-        let uploads = dir.path().join("uploads");
+        let uploads = dir.path().canonicalize().unwrap().join(CHAT_UPLOAD_DIR);
         assert_eq!(staged.parent(), Some(uploads.as_path()), "{staged:?}");
         let staged_name = staged
             .file_name()
@@ -5030,7 +5024,7 @@ mod tests {
         assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{payload}");
         let detail = payload["detail"].as_str().expect("named detail");
         assert!(detail.contains("exactly one file"), "{detail}");
-        let uploads = dir.path().join("uploads");
+        let uploads = dir.path().join(CHAT_UPLOAD_DIR);
         let leftovers: Vec<_> = std::fs::read_dir(&uploads).expect("uploads dir").collect();
         assert!(
             leftovers.is_empty(),
@@ -5038,7 +5032,7 @@ mod tests {
         );
     }
 
-    /// Regression (M8): a symlinked `uploads/` dir resolving outside
+    /// Regression (M8): a symlinked staging dir resolving outside
     /// the profile home is refused (403) and nothing is staged at
     /// the outside target.
     #[cfg(unix)]
@@ -5046,7 +5040,7 @@ mod tests {
     async fn chat_file_upload_symlinked_uploads_escaping_home_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let outside = tempfile::tempdir().expect("outside tempdir");
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("uploads"))
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(CHAT_UPLOAD_DIR))
             .expect("symlink uploads");
         let state = test_state(dir.path());
         let addr = spawn_upload_server(state).await;
@@ -5517,15 +5511,136 @@ mod tests {
         }
     }
 
+    async fn upload_fixture_multipart(state: &DashboardState, path: Option<&str>) -> Multipart {
+        use axum::extract::FromRequest as _;
+
+        let boundary = "upload-boundary";
+        let fields = path.map_or_else(String::new, |path| {
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{path}\r\n"
+            )
+        });
+        let body = format!(
+            "{fields}--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"report.txt\"\r\n\r\nfixture\r\n--{boundary}--\r\n"
+        );
+        let request = axum::http::Request::builder()
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        Multipart::from_request(request, state).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_upload_prunes_only_its_reserved_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let state = test_state(&home);
+        let user_file = "uploads/web-0123456789abcdef-report.txt";
+        let old_chat_file = home.join("uploads/web-fedcba9876543210-old.txt");
+        let upload = upload_fixture_multipart(&state, Some(user_file)).await;
+        assert_eq!(
+            upload_stream(State(state.clone()), upload).await.status(),
+            StatusCode::OK
+        );
+        std::fs::write(&old_chat_file, b"base upload").unwrap();
+
+        let stale =
+            std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS + 60);
+        let age_file = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        };
+        age_file(&home.join(user_file));
+        age_file(&old_chat_file);
+
+        let chat_uri = "/api/chat/file-upload";
+        let upload = upload_fixture_multipart(&state, None).await;
+        let response = chat_file_upload(State(state.clone()), uri(chat_uri), upload).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(std::fs::read(home.join(user_file)).unwrap(), b"fixture");
+        assert_eq!(std::fs::read(&old_chat_file).unwrap(), b"base upload");
+        let staged = Path::new(body["path"].as_str().unwrap());
+        let reserved = home.join(CHAT_UPLOAD_DIR);
+        assert_eq!(staged.parent(), Some(reserved.as_path()));
+
+        let download = download_file(
+            State(state.clone()),
+            uri(&format!("/api/files/download?path={}", enc(staged))),
+        )
+        .await;
+        assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(download.into_body(), 32)
+                .await
+                .unwrap(),
+            &b"fixture"[..]
+        );
+
+        let protected = format!("{CHAT_UPLOAD_DIR}/web-0123456789abcdef-other.txt");
+        let upload = upload_fixture_multipart(&state, Some(&protected)).await;
+        assert_eq!(
+            upload_stream(State(state.clone()), upload).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&reserved, home.join("staging-alias")).unwrap();
+            let upload = upload_fixture_multipart(
+                &state,
+                Some("staging-alias/web-0123456789abcdef-other.txt"),
+            )
+            .await;
+            assert_eq!(
+                upload_stream(State(state.clone()), upload).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        age_file(staged);
+        let upload = upload_fixture_multipart(&state, None).await;
+        assert_eq!(
+            chat_file_upload(State(state), uri(chat_uri), upload)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(home.join(user_file)).unwrap(), b"fixture");
+        assert_eq!(std::fs::read(old_chat_file).unwrap(), b"base upload");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chat_upload_refuses_staging_symlink_into_managed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let uploads = home.join("uploads");
+        std::fs::create_dir(&uploads).unwrap();
+        std::os::unix::fs::symlink(&uploads, home.join(CHAT_UPLOAD_DIR)).unwrap();
+        let state = test_state(home);
+        let upload = upload_fixture_multipart(&state, None).await;
+
+        let response = chat_file_upload(State(state), uri("/api/chat/file-upload"), upload).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(std::fs::read_dir(uploads).unwrap().count(), 0);
+    }
+
     #[test]
-    fn stale_prune_preserves_files_page_uploads_and_recognizes_base_chat_uploads() {
+    fn stale_chat_upload_prune_requires_a_generated_filename() {
         let dir = tempfile::tempdir().unwrap();
         let uploads = dir.path().canonicalize().unwrap();
         let dir_handle = open_uploads_dir_handle(&uploads).unwrap();
         let stale =
             std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS + 60);
-        // The base release used an eight-byte lowercase hex nonce and
-        // the same sanitized leaf, including punctuation at the cap.
+        // A sanitized leaf can have trailing punctuation at the cap.
         let capped_leaf = format!("{}-", "a".repeat(119));
         let staged = [
             "web-0123456789abcdef-report.txt".to_owned(),
