@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{ApiQuery, DashboardState, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -799,7 +800,7 @@ fn bounded_count(config: &Value, key: &str, default: i64) -> i64 {
 }
 
 async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response {
-    let (_, home) = match resolve(&state, &uri) {
+    let (_, home) = match resolve_curator_profile(state, uri).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -830,34 +831,60 @@ async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
     .into_response()
 }
 
-/// Alias confinement (stricter than `profile_home`'s canonical
-/// containment): the resolved home must canonicalize to exactly the
-/// home `enumerate_profiles` admits for this name.
-fn verify_profile_not_alias(
-    state: &DashboardState,
-    name: &str,
-    home: &Path,
-) -> Result<(), Response> {
-    let python_root_for_enum = state.python_root();
-    if let Ok(canonical_home) = home.canonicalize() {
-        let admitted =
-            crate::cron_ticker::enumerate_profiles(state.home(), python_root_for_enum.as_deref())
-                .iter()
-                .any(|info| {
-                    info.name == name
-                        && info
-                            .home
-                            .canonicalize()
-                            .is_ok_and(|canonical| canonical == canonical_home)
-                });
-        if !admitted {
-            return Err(err(
-                StatusCode::FORBIDDEN,
-                "Profile directory does not match the enumerated profile home (symlinked alias refused)",
-            ));
+/// Validate the same canonical profile layout as the scheduler. Resolve
+/// only the requested home, so a curator request need not scan all profiles.
+async fn resolve_curator_profile(state: DashboardState, uri: Uri) -> ApiResult<(String, PathBuf)> {
+    tokio::task::spawn_blocking(move || {
+        let (name, home) = resolve(&state, &uri)?;
+        let (root, canonical_home) = match (state.home().canonicalize(), home.canonicalize()) {
+            (Ok(root), Ok(canonical_home)) => (root, canonical_home),
+            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Keep the existing missing-home semantics, but refuse
+                // dangling aliases rather than letting a writer follow one.
+                for path in home.ancestors().take(if name == "default" { 1 } else { 2 }) {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(curator_profile_alias_refused());
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(server_err(format!("inspect curator profile: {e}"))),
+                    }
+                }
+                return Ok((name, home));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                return Err(server_err(format!("resolve curator profile: {e}")));
+            }
+        };
+        if name == "default" {
+            let (_, python_home) =
+                crate::cron_ticker::effective_home(&canonical_home).map_err(server_err)?;
+            if python_home.is_some() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "api_error",
+                        "code": "python_live_profile",
+                        "detail": "The curator cannot access the Python live profile",
+                    })),
+                )
+                    .into_response());
+            }
+        } else if canonical_home != root.join("profiles").join(&name) {
+            return Err(curator_profile_alias_refused());
         }
-    }
-    Ok(())
+        Ok((name, canonical_home))
+    })
+    .await
+    .map_err(|e| server_err(format!("curator profile resolution task failed: {e}")))?
+}
+
+fn curator_profile_alias_refused() -> Response {
+    err(
+        StatusCode::FORBIDDEN,
+        "Profile directory resolves through a symlinked alias",
+    )
 }
 
 async fn set_curator_paused(
@@ -865,19 +892,16 @@ async fn set_curator_paused(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let (name, home) = match resolve(&state, &uri) {
+    let (_, home) = match resolve_curator_profile(state, uri).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = verify_profile_not_alias(&state, &name, &home) {
-        return resp;
-    }
     let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
         return bad("paused must be a boolean");
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config(&home) {
         Ok(c) => c,
@@ -923,13 +947,10 @@ async fn run_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
     use crate::cron_ticker::ProfileInfo;
     use crate::curator_driver::{CuratorDriver, CuratorProfileOutcome};
 
-    let (name, home) = match resolve(&state, &uri) {
+    let (name, home) = match resolve_curator_profile(state.clone(), uri).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(resp) = verify_profile_not_alias(&state, &name, &home) {
-        return resp;
-    }
     let root = if name == "default" {
         home.clone()
     } else {
@@ -1413,9 +1434,9 @@ async fn set_memory_provider(
         return bad("provider must be a string");
     };
     let provider = provider.trim().to_owned();
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config(&home) {
         Ok(c) => c,
@@ -1853,6 +1874,12 @@ mod tests {
             StatusCode::FORBIDDEN,
             "pause alias refused: {pause_body}"
         );
+        let alias_get = get_curator(State(state.clone()), uri("/api/curator?profile=alias")).await;
+        assert_eq!(alias_get.status(), StatusCode::FORBIDDEN);
+        assert!(!real.join("skills/.curator_state").exists());
+        assert!(!real.join("config.yaml.lock").exists());
+        let real_get = get_curator(State(state), uri("/api/curator?profile=real")).await;
+        assert_eq!(real_get.status(), StatusCode::OK);
         // The enumerated real profile itself still runs manually.
         let state = test_state(root);
         let (status, body) = body_and_status(
@@ -1861,6 +1888,30 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "real profile runs: {body}");
         assert_eq!(body["status"], "ran");
+    }
+
+    #[tokio::test]
+    async fn curator_routes_identify_python_live_profile_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join(".hermes");
+        std::fs::create_dir_all(home.join("skills")).unwrap();
+        let state = test_state(&home);
+        for response in [
+            get_curator(State(state.clone()), uri("/api/curator")).await,
+            set_curator_paused(
+                State(state.clone()),
+                uri("/api/curator/paused"),
+                Json(json!({ "paused": true })),
+            )
+            .await,
+            run_curator(State(state), uri("/api/curator/run")).await,
+        ] {
+            let (status, body) = body_and_status(response).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["code"], "python_live_profile");
+        }
+        assert!(!home.join("config.yaml.lock").exists());
+        assert!(!home.join("skills/.curator_state").exists());
     }
 
     #[tokio::test]

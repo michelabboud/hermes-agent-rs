@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 use crate::pid_lock::{
     GatewayReady, PID_FILENAME, PidRecord, ProcIdentity, SERVICE_ARGV1, gateway_ready_poll_once,
     read_pid_record, record_pid_is_live, signal_verified,
@@ -417,9 +418,9 @@ pub async fn enable_webhooks(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
@@ -2865,9 +2866,9 @@ pub async fn select_delegation_backend(
     if name != DEFAULT_BACKEND {
         return bad(format!("unknown delegation backend: {name}"));
     }
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
@@ -2916,9 +2917,9 @@ pub async fn save_delegation_model_map(
     let Some(options) = body.get("options").and_then(Value::as_array) else {
         return bad("missing options");
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,
@@ -3106,9 +3107,9 @@ pub async fn save_delegation_profile_routes(
     {
         return bad(format!("Default profile '{default}' is not in the list."));
     }
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(v) => v,

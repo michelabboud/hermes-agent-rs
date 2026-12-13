@@ -800,6 +800,7 @@ fn emit_masked_value(
     start: usize,
     value_start: usize,
     password_class: bool,
+    record_secret: &mut impl FnMut(&[char]),
 ) -> bool {
     let Some(span) = scan_value(chars, value_start) else {
         return false;
@@ -817,6 +818,7 @@ fn emit_masked_value(
         *i = span.end;
         return true;
     }
+    record_secret(&chars[span.inner_start..span.inner_end]);
     push_range(out, chars, start..span.inner_start);
     out.push_str("***");
     *i = span.inner_end;
@@ -849,7 +851,12 @@ fn has_login_prefix(chars: &[char], flag_start: usize) -> bool {
 
 /// Mask a CLI secret flag value (`--password=…`, `--token …`,
 /// `docker login -p …`; upstream `_CLI_SECRET_FLAG_RE` subset).
-fn try_mask_flag(chars: &[char], out: &mut String, i: &mut usize) -> bool {
+fn try_mask_flag(
+    chars: &[char],
+    out: &mut String,
+    i: &mut usize,
+    record_secret: &mut impl FnMut(&[char]),
+) -> bool {
     let start = *i;
     if start > 0 {
         let p = chars[start - 1];
@@ -884,7 +891,7 @@ fn try_mask_flag(chars: &[char], out: &mut String, i: &mut usize) -> bool {
         if k == j {
             return false;
         }
-        return emit_masked_value(chars, out, i, start, k, true);
+        return emit_masked_value(chars, out, i, start, k, true, record_secret);
     }
     const FLAG_NAMES: [&str; 14] = [
         "password",
@@ -918,12 +925,17 @@ fn try_mask_flag(chars: &[char], out: &mut String, i: &mut usize) -> bool {
     } else if k == j {
         return false;
     }
-    emit_masked_value(chars, out, i, start, k, password_class)
+    emit_masked_value(chars, out, i, start, k, password_class, record_secret)
 }
 
 /// Mask `Authorization: …` / `Bearer …` / `Basic …` values
 /// (upstream header + bearer passes).
-fn try_mask_bearer(chars: &[char], out: &mut String, i: &mut usize) -> bool {
+fn try_mask_bearer(
+    chars: &[char],
+    out: &mut String,
+    i: &mut usize,
+    record_secret: &mut impl FnMut(&[char]),
+) -> bool {
     let start = *i;
     if start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
         return false;
@@ -937,7 +949,7 @@ fn try_mask_bearer(chars: &[char], out: &mut String, i: &mut usize) -> bool {
         if word_at(chars, j, "bearer") || word_at(chars, j, "basic") {
             return false; // the scheme arm below owns this value
         }
-        return emit_masked_value(chars, out, i, start, j, false);
+        return emit_masked_value(chars, out, i, start, j, false, record_secret);
     }
     let scheme_len = if word_at(chars, start, "bearer") {
         6
@@ -951,7 +963,7 @@ fn try_mask_bearer(chars: &[char], out: &mut String, i: &mut usize) -> bool {
         return false;
     }
     let j = skip_spaces_tabs(chars, after);
-    emit_masked_value(chars, out, i, start, j, false)
+    emit_masked_value(chars, out, i, start, j, false, record_secret)
 }
 
 /// Secret-name classification for assignment keys (upstream
@@ -1021,7 +1033,12 @@ fn secret_key_class(key: &[char]) -> Option<bool> {
 
 /// Mask `NAME=value` / `NAME: value` / `"name": "value"` secret
 /// assignments (upstream env/config assignment passes).
-fn try_mask_assignment(chars: &[char], out: &mut String, i: &mut usize) -> bool {
+fn try_mask_assignment(
+    chars: &[char],
+    out: &mut String,
+    i: &mut usize,
+    record_secret: &mut impl FnMut(&[char]),
+) -> bool {
     let start = *i;
     let c = chars[start];
     if !(c.is_ascii_alphabetic() || c == '_') {
@@ -1055,7 +1072,7 @@ fn try_mask_assignment(chars: &[char], out: &mut String, i: &mut usize) -> bool 
     let Some(password_class) = secret_key_class(&chars[start..key_end]) else {
         return false;
     };
-    emit_masked_value(chars, out, i, start, k, password_class)
+    emit_masked_value(chars, out, i, start, k, password_class, record_secret)
 }
 
 /// Body charset for vendor-prefix patterns.
@@ -1209,6 +1226,12 @@ fn try_mask_jwt(chars: &[char], i: usize) -> Option<usize> {
 /// Replace credentials in a command string with `***` (see
 /// [`sanitize_command_for_display`] for the layering).
 fn mask_credentials(text: &str) -> String {
+    mask_and_record_credentials(text, &mut |_| {})
+}
+
+/// Use the same credential spans for input display and for scrubbing
+/// tool output that echoes just the value, without its assignment or flag.
+fn mask_and_record_credentials(text: &str, record_secret: &mut impl FnMut(&[char])) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1231,6 +1254,7 @@ fn mask_credentials(text: &str) -> String {
             {
                 let pass = &chars[colon + 1..k];
                 if !pass.is_empty() && !pass.iter().all(|c| *c == '*') {
+                    record_secret(pass);
                     out.push_str("://");
                     push_range(&mut out, &chars, start..colon + 1);
                     out.push_str("***@");
@@ -1244,23 +1268,25 @@ fn mask_credentials(text: &str) -> String {
             }
             continue;
         }
-        if chars[i] == '-' && try_mask_flag(&chars, &mut out, &mut i) {
+        if chars[i] == '-' && try_mask_flag(&chars, &mut out, &mut i, record_secret) {
             continue;
         }
-        if try_mask_bearer(&chars, &mut out, &mut i) {
+        if try_mask_bearer(&chars, &mut out, &mut i, record_secret) {
             continue;
         }
         if let Some(end) = try_mask_prefix(&chars, i) {
+            record_secret(&chars[i..end]);
             out.push_str("***");
             i = end;
             continue;
         }
         if let Some(end) = try_mask_jwt(&chars, i) {
+            record_secret(&chars[i..end]);
             out.push_str("***");
             i = end;
             continue;
         }
-        if try_mask_assignment(&chars, &mut out, &mut i) {
+        if try_mask_assignment(&chars, &mut out, &mut i, record_secret) {
             continue;
         }
         out.push(chars[i]);
@@ -1440,7 +1466,7 @@ fn redact_args_for_tool(tool_name: &str, args: &Args) -> Args {
 fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => {
-            if s.chars().count() >= 4 && s != REDACTED {
+            if !s.is_empty() && s != REDACTED {
                 out.push(s.clone());
             }
         }
@@ -1459,9 +1485,8 @@ fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
 }
 
 /// Walk arguments mirroring [`redact_value_for_tool`]'s decisions,
-/// collecting the exact secret strings (browser fill values,
-/// secret-named values, whole terminal commands / execute_code
-/// programs) so completion text can be scrubbed of echoes.
+/// collecting browser fill and credential values so completion
+/// text can be scrubbed of echoes.
 fn collect_arg_secrets(tool_name: &str, value: &Value, key: Option<&str>, out: &mut Vec<String>) {
     if let Some(k) = key
         && (is_browser_suppressed_arg(tool_name, k) || is_sensitive_key(k))
@@ -1480,6 +1505,16 @@ fn collect_arg_secrets(tool_name: &str, value: &Value, key: Option<&str>, out: &
                 collect_arg_secrets(tool_name, item, key, out);
             }
         }
+        Value::String(text)
+            if matches!(
+                (tool_name, key),
+                ("terminal", Some("command")) | ("execute_code", Some("code"))
+            ) =>
+        {
+            mask_and_record_credentials(text, &mut |span| {
+                out.push(span.iter().collect());
+            });
+        }
         _ => {}
     }
 }
@@ -1489,7 +1524,7 @@ fn collect_arg_secrets(tool_name: &str, value: &Value, key: Option<&str>, out: &
 fn arg_secret_values(tool_name: &str, args: &Args) -> Vec<String> {
     let mut out = Vec::new();
     collect_arg_secrets(tool_name, &Value::Object(args.clone()), None, &mut out);
-    out.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    out.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out.dedup();
     out
 }
@@ -1516,7 +1551,14 @@ fn sanitize_json_value(value: Value, secrets: &[String]) -> Value {
         ),
         Value::Object(map) => Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, sanitize_json_value(v, secrets)))
+                .map(|(key, value)| {
+                    let value = if is_sensitive_key(&key) && !value.is_null() {
+                        Value::String(REDACTED.to_owned())
+                    } else {
+                        sanitize_json_value(value, secrets)
+                    };
+                    (key, value)
+                })
                 .collect(),
         ),
         other => other,
@@ -1530,10 +1572,16 @@ fn sanitize_json_value(value: Value, secrets: &[String]) -> Value {
 /// leaves so JSON structure, keys, and escaped characters survive
 /// intact.
 fn sanitize_result_text(result: &str, secrets: &[String]) -> String {
-    if let Ok(parsed) = serde_json::from_str::<Value>(result)
-        && let Ok(serialized) = serde_json::to_string(&sanitize_json_value(parsed, secrets))
+    let trimmed = result.trim_start();
+    let mut stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+    if let Some(Ok(parsed @ (Value::Object(_) | Value::Array(_) | Value::String(_)))) =
+        stream.next()
     {
-        return serialized;
+        let sanitized = sanitize_json_value(parsed, secrets);
+        let mut text = sanitized.to_string();
+        let suffix = &trimmed[stream.byte_offset()..];
+        text.push_str(&mask_credentials(&scrub_secret_values(suffix, secrets)));
+        return text;
     }
     mask_credentials(&scrub_secret_values(result, secrets))
 }
@@ -3591,6 +3639,7 @@ pub fn build_tool_complete(
     // arguments (formatters echo fields such as memory previews
     // and process commands) and the result text itself (masked
     // shapes plus exact secret values echoed back by the tool).
+    let failed = is_error || tool_result_failed(result, Some(tool_name));
     let secrets = arg_secret_values(tool_name, &args);
     let args = redact_args_for_tool(tool_name, &args);
     let sanitized_result = result.map(|r| sanitize_result_text(r, &secrets));
@@ -3610,7 +3659,7 @@ pub fn build_tool_complete(
         result.map(|r| Value::String(r.to_string()))
     };
     CompleteRender {
-        failed: is_error || tool_result_failed(result, Some(tool_name)),
+        failed,
         content,
         raw_output,
     }
@@ -3622,11 +3671,18 @@ pub fn build_tool_complete(
 /// entries stay visible with a `[cancelled]` prefix and ACP
 /// `completed` status (ACP plans have no cancelled state).
 pub fn build_plan_update(result: Option<&str>) -> Option<AgentPlanUpdate> {
-    let text = result?;
+    build_plan_update_with_args(result, &Value::Null)
+}
+
+pub(crate) fn build_plan_update_with_args(
+    result: Option<&str>,
+    args: &Value,
+) -> Option<AgentPlanUpdate> {
+    let text = sanitize_result_text(result?, &arg_secret_values("todo", &coerce_tool_args(args)));
     if text.trim().is_empty() {
         return None;
     }
-    let Value::Object(data) = json_loads_maybe(text)? else {
+    let Value::Object(data) = json_loads_maybe(&text)? else {
         return None;
     };
     let Some(Value::Array(todos)) = data.get("todos") else {
@@ -3920,6 +3976,72 @@ mod tests {
     }
 
     #[test]
+    fn result_with_trailing_hint_stays_structured_and_redacts_decoded_values() {
+        let secret = "start\\middle\n\"end";
+        let args = serde_json::json!({ "text": secret, "value": "error" });
+        let result = format!(
+            "{}\n\n[Hint: {secret}]",
+            serde_json::json!({ "success": false, "error": format!("Could not type {secret}") })
+        );
+        let complete = build_tool_complete("browser_exec", Some(&result), Some(&args), false);
+        assert!(complete.failed);
+        assert!(complete.raw_output.is_none());
+        let displayed = complete_blob(&complete);
+        assert!(displayed.contains("Could not type"));
+        assert!(!displayed.contains("middle"));
+        assert!(!displayed.contains("end"));
+    }
+
+    #[test]
+    fn terminal_and_code_completions_mask_just_credential_values() {
+        let secret = "synthetic phrase";
+        for (tool, args) in [
+            (
+                "terminal",
+                serde_json::json!({ "command": format!("PASS='{secret}' ./app") }),
+            ),
+            (
+                "execute_code",
+                serde_json::json!({ "code": format!("password = \"{secret}\"\nprint(password)") }),
+            ),
+        ] {
+            let result = serde_json::json!({
+                "success": true,
+                "output": format!("Started and echoed {secret}"),
+            })
+            .to_string();
+            let complete = build_tool_complete(tool, Some(&result), Some(&args), false);
+            let displayed = complete_blob(&complete);
+            assert!(displayed.contains("Started and echoed"), "{tool}");
+            assert!(!displayed.contains(secret), "{tool}");
+        }
+    }
+
+    #[test]
+    fn malformed_browser_args_and_short_fill_echoes_are_redacted() {
+        let malformed = Value::String(r#"{"prompt_text":"synthetic fragment"#.into());
+        let render = build_start_render("browser_dialog", &malformed);
+        assert!(!start_blob(&render).contains("synthetic fragment"));
+        assert_eq!(render.raw_input.expect("raw input")["raw"], "***");
+
+        let args = serde_json::json!({"text": "7"});
+        let result = r#"{"success":true,"output":"Entered digit 7"}"#;
+        let complete = build_tool_complete("browser_exec", Some(result), Some(&args), false);
+        assert!(complete_blob(&complete).contains("Entered digit ***"));
+    }
+
+    #[test]
+    fn structured_result_redacts_named_credentials_without_dropping_other_fields() {
+        let result =
+            r#"{"success":true,"credentials":{"password":"opaque fixture"},"token_count":4}"#;
+        let complete = build_tool_complete("custom_probe", Some(result), None, false);
+        let displayed = complete_blob(&complete);
+        assert!(displayed.contains("token_count"));
+        assert!(!displayed.contains("opaque fixture"));
+        assert!(complete.raw_output.is_none());
+    }
+
+    #[test]
     fn browser_cdp_dialog_camel_case_keys_and_json_escaping_redacted_cleanly() {
         // browser_cdp & browser_dialog suppress sensitive fields; plain `key` stays readable.
         let cdp_args = serde_json::json!({
@@ -3937,19 +4059,30 @@ mod tests {
         let dialog_start = build_start_render("browser_dialog", &dialog_args);
         assert!(!start_blob(&dialog_start).contains("dialog-secret-answer"));
 
-        // *_key and camelCase keys redact, while tokenCount and plain key do not.
-        let key_args = serde_json::json!({
-            "private_key": "priv-val",
-            "accessKey": "acc-val",
-            "authHeader": "Bearer header-val",
-            "tokenCount": 42,
-            "key": "Enter"
-        });
+        let vault_args = serde_json::json!({"action": "fill", "value": "vault-fixture"});
+        let vault_start = build_start_render("browser_vault", &vault_args);
+        assert!(!start_blob(&vault_start).contains("vault-fixture"));
+        assert_eq!(vault_start.raw_input.unwrap()["value"], "***");
+
+        let credential_fields = [
+            "private_key",
+            "access_key",
+            "signing_key",
+            "encryption_key",
+            "ssh_key",
+            "authHeader",
+            "secretValue",
+            "tokenValue",
+        ];
+        let mut key_args = serde_json::json!({"tokenCount": 42, "key": "Enter"});
+        for field in credential_fields {
+            key_args[field] = serde_json::json!("synthetic opaque value");
+        }
         let key_start = build_start_render("custom_probe", &key_args);
         let raw = key_start.raw_input.expect("rawInput");
-        assert_eq!(raw["private_key"], "***");
-        assert_eq!(raw["accessKey"], "***");
-        assert_eq!(raw["authHeader"], "***");
+        for field in credential_fields {
+            assert_eq!(raw[field], "***", "credential field {field}");
+        }
         assert_eq!(raw["tokenCount"], 42);
         assert_eq!(raw["key"], "Enter");
 
@@ -3958,7 +4091,7 @@ mod tests {
         let browser_tricky = serde_json::json!({ "text": tricky_secret, "value": "true" });
         let json_res = serde_json::json!({
             "success": true,
-            "output": format!("typed {tricky_secret}")
+            "output": format!("typed {tricky_secret}, then true")
         })
         .to_string();
         let complete = build_tool_complete(
@@ -3972,6 +4105,11 @@ mod tests {
         assert!(!blob.contains("suffix"), "compound suffix leaked: {blob}");
         assert!(!blob.contains("sk-123456"), "sk secret leaked: {blob}");
         assert!(!complete.failed, "valid JSON bool `true` must stay intact");
+        assert!(
+            complete.raw_output.is_none(),
+            "structured result must stay structured"
+        );
+        assert!(blob.contains("then ***"));
 
         // Benign terminal command echoes must NOT be scrubbed from stdout.
         let term_args = serde_json::json!({ "command": "cargo test" });

@@ -31,7 +31,8 @@ use crate::framing::{
 };
 use crate::responder::{AcpResponder, CancelToken, RespondRequest, TurnEvent, short_error_detail};
 use crate::tool_render::{
-    ABANDONED_TEXT, build_plan_update, build_start_render, build_tool_complete, coerce_tool_args,
+    ABANDONED_TEXT, build_plan_update_with_args, build_start_render, build_tool_complete,
+    coerce_tool_args,
 };
 use crate::types::{
     AVAILABLE_COMMANDS, AgentCapabilities, AgentInfo, AgentMessageChunk, AuthenticateParams,
@@ -1810,7 +1811,7 @@ where
                         // plan (upstream step callback order:
                         // close first, then plan).
                         if name == "todo"
-                            && let Some(plan) = build_plan_update(Some(&result))
+                            && let Some(plan) = build_plan_update_with_args(Some(&result), &args_value)
                         {
                             let envelope = json!({
                                 "jsonrpc": "2.0",
@@ -2110,7 +2111,7 @@ fn replay_envelopes(
                 envelopes.push(update_envelope(session_id, value));
             }
             if tool_name == "todo"
-                && let Some(plan) = build_plan_update(result_text)
+                && let Some(plan) = build_plan_update_with_args(result_text, &args_value)
                 && let Ok(value) = serde_json::to_value(plan)
             {
                 envelopes.push(update_envelope(session_id, value));
@@ -2372,6 +2373,37 @@ mod tests {
             flush["content"][0]["content"]["text"], ABANDONED_TEXT,
             "replay flush must carry the abandoned text"
         );
+    }
+
+    #[test]
+    fn replayed_todo_plan_filters_exact_secret_echoes() {
+        let secret = "synthetic plan fixture";
+        let result = json!({
+            "todos": [{"content": format!("Review {secret}"), "status": "in_progress"}],
+        })
+        .to_string();
+        let records = [
+            replay_record(
+                "assistant",
+                None,
+                None,
+                Some(json!([{
+                    "id": "todo-1",
+                    "name": "todo",
+                    "arguments": {"access_key": secret},
+                }])),
+                None,
+            ),
+            replay_record("tool", Some(&result), Some("todo"), None, Some("todo-1")),
+        ];
+        let envelopes = replay_all(&records);
+        let plan = envelopes
+            .iter()
+            .map(update_of)
+            .find(|update| update["sessionUpdate"] == "plan")
+            .expect("native plan");
+        assert_eq!(plan["entries"][0]["content"], "Review ***");
+        assert_eq!(plan["entries"][0]["status"], "in_progress");
     }
 
     #[test]
