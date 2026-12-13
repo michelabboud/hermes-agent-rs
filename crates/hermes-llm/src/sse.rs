@@ -68,7 +68,7 @@ pub fn normalize_finish_reason(raw: &str) -> String {
 }
 
 /// Summary of a provider error value, truncated to 512 chars.
-fn error_summary(err: &Value) -> String {
+pub(crate) fn error_summary(err: &Value) -> String {
     let text = match err {
         Value::String(s) => s.clone(),
         Value::Object(map) => match map.get("message").and_then(Value::as_str) {
@@ -231,7 +231,7 @@ impl SseAccumulator {
         }
         self.finish_emitted = true;
         vec![NormalizedEvent::Finish {
-            reason: self.finish_reason.clone(),
+            reason: self.finish_reason().map(str::to_owned),
         }]
     }
 
@@ -242,7 +242,23 @@ impl SseAccumulator {
 
     /// Normalized finish reason from the chunks seen so far.
     pub fn finish_reason(&self) -> Option<&str> {
-        self.finish_reason.as_deref()
+        if self.stream_error.is_some() {
+            return Some("failed");
+        }
+        let calls_complete = !self.slots.is_empty()
+            && self.slots.iter().all(|slot| {
+                let arguments = slot.joined_arguments();
+                !slot.name.is_empty()
+                    && arguments_complete(&arguments)
+                    // Without a finish reason or `[DONE]`, absent arguments mean
+                    // that the stream dropped before they arrived.
+                    && (self.finish_reason.is_some() || self.done || !arguments.trim().is_empty())
+            });
+        tool_round_finish(
+            self.finish_reason.as_deref(),
+            !self.slots.is_empty(),
+            calls_complete,
+        )
     }
 
     /// Last usage object seen (including choiceless usage chunks).
@@ -379,6 +395,10 @@ impl SseAccumulator {
             .get("finish_reason")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
+            && !matches!(
+                self.finish_reason.as_deref(),
+                Some("length" | "content_filter")
+            )
         {
             self.finish_reason = Some(normalize_finish_reason(fr));
         }
@@ -533,7 +553,7 @@ impl SseAccumulator {
                 arguments: parse_arguments(&slot.joined_arguments()),
             });
         }
-        let mut finish_reason = self.finish_reason.clone();
+        let mut finish_reason = self.finish_reason().map(str::to_owned);
         let refusal: String = self.refusal_parts.concat();
         if text.is_empty() && !refusal.is_empty() && tool_calls.is_empty() {
             // Python normalize_response: sole-payload refusal becomes the
@@ -569,6 +589,34 @@ pub(crate) fn parse_arguments(raw: &str) -> Value {
         return serde_json::json!({});
     }
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+}
+
+/// Distinguish a complete argument payload from a cut-off JSON fragment.
+/// Malformed text that was not cut off counts as complete: the tool then
+/// reports the error and the model can correct the call.
+pub(crate) fn arguments_complete(raw: &str) -> bool {
+    raw.trim().is_empty()
+        || match serde_json::from_str::<Value>(raw) {
+            Ok(_) => true,
+            Err(error) => !error.is_eof(),
+        }
+}
+
+/// Chat Completions finish for a response that may hold tool calls. Relays end
+/// complete tool rounds with `stop` or without a reason, so complete calls
+/// decide, except after an output cap or a filter.
+pub(crate) fn tool_round_finish(
+    finish: Option<&str>,
+    has_calls: bool,
+    calls_complete: bool,
+) -> Option<&str> {
+    match finish {
+        Some("length" | "content_filter") => finish,
+        _ if has_calls && calls_complete => Some("tool_calls"),
+        Some(_) if has_calls => Some("incomplete"),
+        Some("tool_calls") => Some("incomplete"),
+        _ => finish,
+    }
 }
 
 /// Visible text from a wire content value, mirroring Python

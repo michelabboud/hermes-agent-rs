@@ -203,6 +203,7 @@ struct ObserverAdapter {
     observer: Option<Arc<dyn TurnObserver>>,
     names: std::sync::Mutex<HashMap<String, String>>,
     metadata: std::sync::Mutex<ResponseMetadata>,
+    stream_text: std::sync::Mutex<String>,
 }
 
 #[derive(Default)]
@@ -260,6 +261,12 @@ impl ObserverAdapter {
 
 impl hermes_llm::EventObserver for ObserverAdapter {
     fn on_event(&self, event: &NormalizedEvent) {
+        if let NormalizedEvent::TextDelta(text) = event {
+            self.stream_text
+                .lock()
+                .expect("stream text lock")
+                .push_str(text);
+        }
         if let Some(observer) = &self.observer {
             forward_event(observer.as_ref(), &self.names, event);
         }
@@ -316,6 +323,7 @@ fn preview_text(text: &str) -> String {
 pub struct Agent {
     transport: Arc<dyn Transport>,
     session: Arc<dyn SessionPort>,
+    usage_store: Option<Arc<hermes_store::StoreHolder>>,
     tools: Arc<dyn ToolRegistry>,
     budget: IterationBudget,
     cancel: CancellationToken,
@@ -338,6 +346,7 @@ impl Agent {
         Self {
             transport,
             session,
+            usage_store: None,
             tools,
             budget,
             cancel: CancellationToken::new(),
@@ -347,6 +356,12 @@ impl Agent {
             observer: None,
             steer_inbox: None,
         }
+    }
+
+    /// Persist usage to the store that owns this turn's session row.
+    pub fn with_usage_store(mut self, store: Arc<hermes_store::StoreHolder>) -> Self {
+        self.usage_store = Some(store);
+        self
     }
 
     /// Builder: replace the cancellation token (e.g. one shared with a
@@ -523,6 +538,21 @@ impl Agent {
         user_message: &str,
         images: &[std::path::PathBuf],
     ) -> AgentResult<TurnResult> {
+        let mut usage = hermes_providers::CanonicalUsage::default();
+        let mut result = self
+            .run_turn(session_id, user_message, images, &mut usage)
+            .await?;
+        result.usage = usage;
+        Ok(result)
+    }
+
+    async fn run_turn(
+        &self,
+        session_id: &SessionId,
+        user_message: &str,
+        images: &[std::path::PathBuf],
+        usage: &mut hermes_providers::CanonicalUsage,
+    ) -> AgentResult<TurnResult> {
         let persisted_text = persisted_user_text(user_message, images);
         // Persist-before-execute fence: session row + user message are
         // durable before the first model call below.
@@ -624,6 +654,7 @@ impl Agent {
                             .clone()
                             .or_else(|| last_assistant_text.clone()),
                         api_calls,
+                        usage: Default::default(),
                         completed: false,
                         failed: false,
                         interrupted: false,
@@ -793,6 +824,7 @@ impl Agent {
                                     return Ok(TurnResult {
                                         final_response: joined_partial(),
                                         api_calls,
+                                        usage: Default::default(),
                                         completed: false,
                                         failed: true,
                                         interrupted: false,
@@ -819,11 +851,23 @@ impl Agent {
                 response,
                 mut reasoning,
             } = *model;
+            if let Some(raw_usage) = &response.usage {
+                let shape = hermes_providers::UsageShape::from_raw_usage(raw_usage);
+                let call_usage = hermes_providers::normalize_usage(raw_usage, shape);
+                self.persist_usage(session_id, &call_usage);
+                *usage = std::mem::take(usage) + call_usage;
+            }
             let finish = response
                 .finish_reason
                 .as_deref()
                 .map(|reason| reason.to_ascii_lowercase());
-            let is_length = finish.as_deref() == Some("length");
+            let is_unfinished = matches!(finish.as_deref(), Some("length" | "incomplete"));
+            let unconfirmed_tools = !response.tool_calls.is_empty()
+                && (finish.as_deref() != Some("tool_calls")
+                    || response
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.name.trim().is_empty()));
             // Stream ended with visible text but no finish reason: fence it
             // as a partial-stream stub (Python _finish_chat_stream subset).
             let is_stub_finish = was_stream
@@ -845,22 +889,20 @@ impl Agent {
                 ));
             }
 
-            if is_length || is_stub_finish {
-                if !response.tool_calls.is_empty() {
-                    // Length-cut tool call: never dispatch incomplete
-                    // arguments; restart the same call bounded, then fail.
-                    if length_continuations < self.config.max_length_continuations {
-                        length_continuations += 1;
-                        continue;
-                    }
-                    return Ok(TurnResult::failed(
-                        "truncated tool call: refusing to execute incomplete tool arguments"
-                            .to_owned(),
-                        api_calls,
-                        REASON_TRUNCATED,
-                        messages.len(),
-                    ));
+            if unconfirmed_tools {
+                // A tool preview can arrive before the provider commits the round.
+                if length_continuations < self.config.max_length_continuations {
+                    length_continuations += 1;
+                    continue;
                 }
+                return Ok(TurnResult::failed(
+                    "truncated tool call: refusing to execute incomplete tool arguments".to_owned(),
+                    api_calls,
+                    REASON_TRUNCATED,
+                    messages.len(),
+                ));
+            }
+            if is_unfinished || is_stub_finish {
                 if !response.text.is_empty() {
                     fragments.push((response.text.clone(), is_stub_finish));
                 }
@@ -900,6 +942,7 @@ impl Agent {
                         Some(joined)
                     },
                     api_calls,
+                    usage: Default::default(),
                     completed: false,
                     failed: false,
                     interrupted: false,
@@ -1011,6 +1054,7 @@ impl Agent {
                 return Ok(TurnResult {
                     final_response: Some(candidate),
                     api_calls,
+                    usage: Default::default(),
                     completed: true,
                     failed: false,
                     interrupted: false,
@@ -1116,9 +1160,9 @@ impl Agent {
         self.budget.take_grace()
     }
 
-    /// Stream-preferred model call with `complete` fallback on stream error.
-    /// With a partial-aware transport installed, streaming failures report
-    /// their partial text instead of falling back (the fence decides).
+    /// Stream-preferred model call with `complete` fallback before text starts.
+    /// Streaming failures after text was delivered carry the visible partial
+    /// response into the recovery loop.
     /// One model call, raced against the cancel token so `/stop`
     /// (and UI interrupts) land mid-stream, not just at loop
     /// boundaries. Dropping the in-flight future closes the
@@ -1170,11 +1214,22 @@ impl Agent {
             observer: self.observer.clone(),
             names: std::sync::Mutex::new(HashMap::new()),
             metadata: std::sync::Mutex::new(ResponseMetadata::default()),
+            stream_text: std::sync::Mutex::new(String::new()),
         };
         let stream_error = if self.config.stream {
             match self.transport.stream_observed(req, Some(&adapter)).await {
                 Ok(events) => return adapter.outcome(accumulate_model_response(events), true),
-                Err(error) => Some(error),
+                Err(error) => {
+                    let partial =
+                        std::mem::take(&mut *adapter.stream_text.lock().expect("stream text lock"));
+                    if !partial.is_empty() {
+                        return ModelOutcome::Failed {
+                            error,
+                            partial_text: Some(partial),
+                        };
+                    }
+                    Some(error)
+                }
             }
         } else {
             None
@@ -1194,6 +1249,43 @@ impl Agent {
                 error: stream_error.unwrap_or(error),
                 partial_text: None,
             },
+        }
+    }
+
+    /// Commit each response's additive delta, including rounds before a timeout.
+    fn persist_usage(&self, session_id: &SessionId, usage: &hermes_providers::CanonicalUsage) {
+        let Some(store) = &self.usage_store else {
+            return;
+        };
+        if usage.request_count == 0 {
+            return;
+        }
+        let count = |value| i64::try_from(value).unwrap_or(i64::MAX);
+        let result = store.with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET
+                    input_tokens = MIN(9223372036854775807, COALESCE(input_tokens, 0) + ?2),
+                    output_tokens = MIN(9223372036854775807, COALESCE(output_tokens, 0) + ?3),
+                    cache_read_tokens = MIN(9223372036854775807, COALESCE(cache_read_tokens, 0) + ?4),
+                    cache_write_tokens = MIN(9223372036854775807, COALESCE(cache_write_tokens, 0) + ?5),
+                    reasoning_tokens = MIN(9223372036854775807, COALESCE(reasoning_tokens, 0) + ?6),
+                    api_call_count = MIN(9223372036854775807, COALESCE(api_call_count, 0) + ?7)
+                 WHERE id = ?1",
+                (
+                    session_id.as_str(),
+                    count(usage.input_tokens),
+                    count(usage.output_tokens),
+                    count(usage.cache_read_tokens),
+                    count(usage.cache_write_tokens),
+                    count(usage.reasoning_tokens),
+                    count(usage.request_count),
+                ),
+            )?)
+        });
+        match result {
+            Ok(1) => {}
+            Ok(_) => eprintln!("warning: could not persist model usage: session row is missing"),
+            Err(error) => eprintln!("warning: could not persist model usage: {error}"),
         }
     }
 
@@ -1252,6 +1344,7 @@ impl Agent {
         TurnResult {
             final_response: partial_response,
             api_calls,
+            usage: Default::default(),
             completed: false,
             failed: true,
             interrupted: false,

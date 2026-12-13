@@ -84,12 +84,14 @@ impl CanonicalUsage {
     /// Prompt tokens: input + cache read + cache write (cache buckets
     /// stay separate fields; this sum is only the tier selector).
     pub fn prompt_tokens(&self) -> u64 {
-        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
     }
 
     /// Total tokens: prompt + output.
     pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens() + self.output_tokens
+        self.prompt_tokens().saturating_add(self.output_tokens)
     }
 
     /// Cache buckets split out of this usage.
@@ -109,12 +111,14 @@ impl std::ops::Add for CanonicalUsage {
     /// `request_count` adds (Python `CanonicalUsage.__add__`).
     fn add(self, rhs: CanonicalUsage) -> CanonicalUsage {
         CanonicalUsage {
-            input_tokens: self.input_tokens + rhs.input_tokens,
-            output_tokens: self.output_tokens + rhs.output_tokens,
-            cache_read_tokens: self.cache_read_tokens + rhs.cache_read_tokens,
-            cache_write_tokens: self.cache_write_tokens + rhs.cache_write_tokens,
-            reasoning_tokens: self.reasoning_tokens + rhs.reasoning_tokens,
-            request_count: self.request_count + rhs.request_count,
+            input_tokens: self.input_tokens.saturating_add(rhs.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(rhs.output_tokens),
+            cache_read_tokens: self.cache_read_tokens.saturating_add(rhs.cache_read_tokens),
+            cache_write_tokens: self
+                .cache_write_tokens
+                .saturating_add(rhs.cache_write_tokens),
+            reasoning_tokens: self.reasoning_tokens.saturating_add(rhs.reasoning_tokens),
+            request_count: self.request_count.saturating_add(rhs.request_count),
             cache_write_by_ttl: Vec::new(),
         }
     }
@@ -321,6 +325,19 @@ pub enum UsageShape {
 }
 
 impl UsageShape {
+    /// Identify the wire from its usage fields when a fallback can switch providers.
+    pub fn from_raw_usage(value: &serde_json::Value) -> Self {
+        if value.get("prompt_tokens").is_some() || value.get("completion_tokens").is_some() {
+            Self::ChatCompletions
+        } else if value.get("cache_read_input_tokens").is_some()
+            || value.get("cache_creation_input_tokens").is_some()
+        {
+            Self::AnthropicMessages
+        } else {
+            Self::CodexResponses
+        }
+    }
+
     /// Pick the shape Python picks: Anthropic mode/provider, then
     /// Codex mode, else Chat.
     pub fn from_provider_and_mode(provider: &str, api_mode: &str) -> Self {
@@ -1142,7 +1159,7 @@ pub fn normalize_usage(value: &serde_json::Value, shape: UsageShape) -> Canonica
     let input_tokens = if shape == UsageShape::AnthropicMessages {
         prompt_total
     } else {
-        prompt_total.saturating_sub(cache_read_tokens + cache_write_tokens)
+        prompt_total.saturating_sub(cache_read_tokens.saturating_add(cache_write_tokens))
     };
     CanonicalUsage {
         input_tokens,

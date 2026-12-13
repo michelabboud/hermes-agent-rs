@@ -148,8 +148,21 @@ impl CodexConfig {
 
 /// `Transport` for OpenAI Responses (Codex) endpoints.
 pub struct CodexTransport {
-    client: reqwest::Client,
+    client: Result<reqwest::Client, TransportError>,
     config: CodexConfig,
+    profile_oauth: bool,
+}
+
+/// The profile's Codex login is scoped to the official HTTPS endpoint.
+pub fn is_official_codex_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("chatgpt.com")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && (url.path() == "/backend-api/codex" || url.path().starts_with("/backend-api/codex/"))
+    })
 }
 
 impl std::fmt::Debug for CodexTransport {
@@ -163,15 +176,30 @@ impl std::fmt::Debug for CodexTransport {
 impl CodexTransport {
     /// Build with a default `reqwest` client (rustls).
     pub fn new(config: CodexConfig) -> Self {
-        CodexTransport {
-            client: reqwest::Client::new(),
+        Self::with_client(config, reqwest::Client::new())
+    }
+
+    /// Build with a profile login. Redirects cannot carry it to another endpoint.
+    pub fn with_profile_oauth(config: CodexConfig) -> Self {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| TransportError::Transport(err.to_string()));
+        Self {
+            client,
             config,
+            profile_oauth: true,
         }
     }
 
     /// Build with a caller-provided client (timeouts, proxies).
     pub fn with_client(config: CodexConfig, client: reqwest::Client) -> Self {
-        CodexTransport { client, config }
+        Self {
+            client: Ok(client),
+            config,
+            profile_oauth: false,
+        }
     }
 
     /// Borrow the config (key stays redacted in its `Debug`).
@@ -203,6 +231,11 @@ impl CodexTransport {
         req: &NormalizedRequest,
         stream: bool,
     ) -> Result<(Value, HashMap<String, String>), TransportError> {
+        if self.profile_oauth && !is_official_codex_base_url(&self.config.base_url) {
+            return Err(TransportError::InvalidResponse(
+                "a Codex relay requires its own explicitly configured API key".to_owned(),
+            ));
+        }
         let host = hostname_of(&self.config.base_url);
         let direct_openai = is_openai_api_host(&host);
         let codex_backend = host == "chatgpt.com";
@@ -276,9 +309,7 @@ impl CodexTransport {
             body["tool_choice"] = json!("auto");
             body["parallel_tool_calls"] = json!(true);
         }
-        // Per-request cap wins over config; `temperature` is never
-        // emitted on the Responses wire (upstream strips it on the
-        // official route, `agent/transports/codex.py`).
+        // Per-request cap wins over config.
         if let Some(cap) = req
             .max_tokens
             .map(u64::from)
@@ -290,6 +321,14 @@ impl CodexTransport {
                 cap
             };
             body["max_output_tokens"] = json!(cap);
+        }
+        // The direct API accepts sampling on its chat model families.
+        if let Some(temperature) = req.temperature
+            && direct_openai
+            && (openai_model_rejects_reasoning(&model)
+                || model.to_ascii_lowercase().starts_with("gpt-5-chat"))
+        {
+            body["temperature"] = json!(temperature);
         }
         if let Some(effort) = effort {
             body["reasoning"] = if effort == "none" {
@@ -372,16 +411,18 @@ impl CodexTransport {
         Ok(response)
     }
 
-    fn post(&self, body: Value) -> reqwest::RequestBuilder {
+    fn post(&self, body: Value) -> Result<reqwest::RequestBuilder, TransportError> {
         let mut request = self
             .client
+            .as_ref()
+            .map_err(Clone::clone)?
             .post(self.config.endpoint())
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&body);
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key.expose_secret());
         }
-        request
+        Ok(request)
     }
 }
 
@@ -1141,19 +1182,25 @@ fn format_responses_error(error_obj: Option<&Value>, status: &str) -> String {
     }
 }
 
-/// Python `ResponsesApiTransport._STOP_REASON_MAP` plus the
-/// queued/in_progress spellings Python folds to `incomplete`.
-fn map_response_status(status: &str) -> String {
+/// Keep non-terminal statuses distinct from a completed answer.
+fn map_response_status(status: &str, incomplete_reason: Option<&str>) -> String {
     match status {
         "completed" => "stop".to_string(),
-        "incomplete" => "length".to_string(),
-        "failed" | "cancelled" => "stop".to_string(),
+        "incomplete" => match incomplete_reason {
+            Some("content_filter") => "content_filter".to_string(),
+            Some("max_output_tokens" | "length") => "length".to_string(),
+            _ => "incomplete".to_string(),
+        },
         "queued" | "in_progress" => "incomplete".to_string(),
-        _ => "stop".to_string(),
+        _ => status.to_owned(),
     }
 }
 
 const INCOMPLETE_STATUSES: [&str; 3] = ["queued", "in_progress", "incomplete"];
+
+fn tool_item_can_be_complete(item: &Value) -> bool {
+    lower_opt(item.get("status")).is_none_or(|status| status == "completed")
+}
 
 /// Python `_response_tool_call` (function_call / custom_tool_call):
 /// resolve the call id, parse arguments, un-alias the name.
@@ -1228,8 +1275,9 @@ pub(crate) fn parse_complete_body(
         )));
     }
     let incomplete_reason = lower_opt(body.get("incomplete_details").and_then(|d| d.get("reason")));
-    let incomplete_content_filter = status.as_deref() == Some("incomplete")
-        && incomplete_reason.as_deref() == Some("content_filter");
+    let response_finish = status
+        .as_deref()
+        .map(|s| map_response_status(s, incomplete_reason.as_deref()));
     let usage = body.get("usage").filter(|v| !v.is_null()).cloned();
     let output = body.get("output").and_then(Value::as_array);
     let empty_output = output.is_none_or(|o| o.is_empty());
@@ -1240,15 +1288,18 @@ pub(crate) fn parse_complete_body(
             return Ok(NormalizedResponse {
                 text: out_text.trim().to_string(),
                 tool_calls: Vec::new(),
-                finish_reason: status.as_ref().map(|s| map_response_status(s)),
+                finish_reason: response_finish,
                 usage,
             });
         }
-        if incomplete_content_filter {
+        if matches!(
+            response_finish.as_deref(),
+            Some("length" | "content_filter")
+        ) {
             return Ok(NormalizedResponse {
                 text: String::new(),
                 tool_calls: Vec::new(),
-                finish_reason: Some("content_filter".to_string()),
+                finish_reason: response_finish,
                 usage,
             });
         }
@@ -1259,9 +1310,8 @@ pub(crate) fn parse_complete_body(
     let output = output.unwrap();
     let mut content_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ToolCallReq> = Vec::new();
-    let mut has_incomplete_items = status
-        .as_deref()
-        .is_some_and(|s| INCOMPLETE_STATUSES.contains(&s));
+    let mut has_incomplete_items = false;
+    let mut has_incomplete_tool = false;
     let mut saw_commentary_phase = false;
     let mut saw_final_answer_phase = false;
     for item in output {
@@ -1305,41 +1355,31 @@ pub(crate) fn parse_complete_body(
                     content_parts.push(trimmed.to_string());
                 }
             }
-            "function_call" => {
-                if item_status
-                    .as_deref()
-                    .is_some_and(|s| INCOMPLETE_STATUSES.contains(&s))
-                {
-                    continue;
-                }
-                tool_calls.push(response_tool_call(
-                    item,
-                    "function_call",
-                    tool_calls.len(),
-                    aliases,
-                ));
-            }
-            "custom_tool_call" => {
-                tool_calls.push(response_tool_call(
-                    item,
-                    "custom_tool_call",
-                    tool_calls.len(),
-                    aliases,
-                ));
+            "function_call" | "custom_tool_call" => {
+                let call = response_tool_call(item, item_type, tool_calls.len(), aliases);
+                has_incomplete_tool |= !tool_item_can_be_complete(item)
+                    || call.name.is_empty()
+                    || (item_type == "function_call"
+                        && !item["arguments"]
+                            .as_str()
+                            .is_some_and(crate::sse::arguments_complete));
+                tool_calls.push(call);
             }
             // reasoning / compaction / unknown items: tolerated and
             // skipped (no frozen field carries them).
             _ => {}
         }
     }
-    let finish_reason = if !tool_calls.is_empty() {
+    let finish_reason = if status.as_deref() != Some("completed") {
+        response_finish
+    } else if has_incomplete_tool {
+        Some("incomplete".to_string())
+    } else if !tool_calls.is_empty() {
         Some("tool_calls".to_string())
-    } else if incomplete_content_filter {
-        Some("content_filter".to_string())
     } else if (has_incomplete_items || saw_commentary_phase) && !saw_final_answer_phase {
-        status.as_ref().map(|_| "incomplete".to_string())
+        Some("incomplete".to_string())
     } else {
-        status.as_ref().map(|s| map_response_status(s))
+        response_finish
     };
     Ok(NormalizedResponse {
         text: content_parts.join("\n").trim().to_string(),
@@ -1366,7 +1406,7 @@ impl Transport for CodexTransport {
         let (body, aliases) = self.build_wire(req, false)?;
         let model = observer.map(|_| body["model"].as_str().unwrap_or_default().to_owned());
         let resp = self
-            .post(body)
+            .post(body)?
             .send()
             .await
             .map_err(|e| TransportError::Transport(e.to_string()))?;
@@ -1405,7 +1445,7 @@ impl Transport for CodexTransport {
         let model = observer.map(|_| body["model"].as_str().unwrap_or_default().to_owned());
         let capture_reasoning = observer.is_some() && body.get("include").is_some();
         let resp = self
-            .post(body)
+            .post(body)?
             .send()
             .await
             .map_err(|e| TransportError::Transport(e.to_string()))?;
@@ -1465,6 +1505,7 @@ struct CodexCallSlot {
     arg_parts: Vec<String>,
     done_arguments: Option<String>,
     notified: bool,
+    completed: bool,
 }
 
 impl CodexCallSlot {
@@ -1569,18 +1610,28 @@ impl CodexStreamAccumulator {
     }
 
     fn computed_finish_reason(&self) -> Option<String> {
-        if self.slots.iter().any(|s| !s.name.is_empty()) {
-            return Some("tool_calls".to_string());
+        if self.stream_error.is_some() {
+            return Some("failed".to_string());
         }
-        match self.terminal_status.as_deref() {
-            Some("incomplete")
-                if self.terminal_incomplete_reason.as_deref() == Some("content_filter") =>
-            {
-                Some("content_filter".to_string())
-            }
-            Some(status) => Some(map_response_status(status)),
-            None => None,
+        let status = self.terminal_status.as_deref()?;
+        if status == "completed" && !self.slots.is_empty() {
+            let all_completed = self
+                .slots
+                .iter()
+                .all(|slot| slot.completed && slot.notified);
+            return Some(
+                if all_completed {
+                    "tool_calls"
+                } else {
+                    "incomplete"
+                }
+                .into(),
+            );
         }
+        Some(map_response_status(
+            status,
+            self.terminal_incomplete_reason.as_deref(),
+        ))
     }
 
     fn emit_finish(&mut self) -> Vec<NormalizedEvent> {
@@ -1751,6 +1802,53 @@ impl CodexStreamAccumulator {
         }
     }
 
+    fn confirm_tool_item(
+        &mut self,
+        item: &Value,
+        output_index: Option<i64>,
+        events: &mut Vec<NormalizedEvent>,
+    ) {
+        let args_field = match item["type"].as_str() {
+            Some("function_call") => "arguments",
+            Some("custom_tool_call") => "input",
+            _ => return,
+        };
+        let id = item["id"].as_str().unwrap_or("");
+        let idx = self.slot_index(id, output_index);
+        let prior_name = &self.slots[idx].name;
+        let name_changed =
+            !prior_name.is_empty() && item["name"].as_str().is_some_and(|name| name != prior_name);
+        self.note_call_identity(idx, item, events);
+        let slot = &mut self.slots[idx];
+        slot.completed = false;
+        let Some(args) = item[args_field].as_str().or(slot.done_arguments.as_deref()) else {
+            return;
+        };
+        if name_changed
+            || !tool_item_can_be_complete(item)
+            || (args_field == "arguments" && !crate::sse::arguments_complete(args))
+        {
+            return;
+        }
+        let streamed = slot.arg_parts.concat();
+        if let Some(suffix) = args.strip_prefix(&streamed) {
+            if !suffix.is_empty() {
+                let fragment = suffix.to_owned();
+                slot.arg_parts.push(fragment.clone());
+                events.push(NormalizedEvent::ToolCallArgsDelta {
+                    id: self.event_id(idx),
+                    fragment,
+                });
+            }
+        } else if args_field != "arguments"
+            || !crate::sse::arguments_complete(&streamed)
+            || parse_arguments(&streamed) != parse_arguments(args)
+        {
+            return;
+        }
+        self.slots[idx].completed = true;
+    }
+
     fn handle_payload(
         &mut self,
         payload: &Value,
@@ -1794,7 +1892,7 @@ impl CodexStreamAccumulator {
                 } else {
                     self.active_phase = None;
                 }
-                if itype.contains("function_call") {
+                if matches!(itype, "function_call" | "custom_tool_call") {
                     let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                     let idx = self.slot_index(id, output_index);
                     self.note_call_identity(idx, &item, &mut events);
@@ -1842,6 +1940,7 @@ impl CodexStreamAccumulator {
                 let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
                 if !delta.is_empty() {
                     let idx = self.slot_index(&item_id, output_index);
+                    self.slots[idx].completed = false;
                     self.slots[idx].arg_parts.push(delta.to_string());
                     let event_id = self.event_id(idx);
                     events.push(NormalizedEvent::ToolCallArgsDelta {
@@ -1868,36 +1967,19 @@ impl CodexStreamAccumulator {
                     items.push((index, item));
                     return events;
                 }
-                if itype.contains("function_call") {
-                    let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                    let idx = self.slot_index(id, output_index);
-                    let had_args = !self.slots[idx].arg_parts.is_empty();
-                    self.note_call_identity(idx, &item, &mut events);
-                    let args_field = if itype == "custom_tool_call" {
-                        "input"
-                    } else {
-                        "arguments"
-                    };
-                    let done_args = item
-                        .get(args_field)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if !done_args.is_empty() {
-                        if !had_args {
-                            events.push(NormalizedEvent::ToolCallArgsDelta {
-                                id: self.event_id(idx),
-                                fragment: done_args.clone(),
-                            });
-                        }
-                        self.slots[idx].done_arguments = Some(done_args);
-                    }
-                }
+                self.confirm_tool_item(&item, output_index, &mut events);
             }
-            "response.completed" | "response.incomplete" | "response.failed" => {
+            "response.completed"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.cancelled" => {
                 let resp = payload.get("response").cloned().unwrap_or(Value::Null);
-                let status = lower_opt(resp.get("status"))
-                    .unwrap_or_else(|| event_type.trim_start_matches("response.").to_string());
+                let event_status = event_type.trim_start_matches("response.");
+                let status = if event_status == "completed" {
+                    lower_opt(resp.get("status")).unwrap_or_else(|| event_status.to_owned())
+                } else {
+                    event_status.to_owned()
+                };
                 self.terminal_incomplete_reason =
                     lower_opt(resp.get("incomplete_details").and_then(|d| d.get("reason")));
                 if let Some(usage) = resp.get("usage").filter(|v| !v.is_null()) {
@@ -1917,10 +1999,20 @@ impl CodexStreamAccumulator {
                         }
                     }
                 }
-                self.terminal_status = Some(status.clone());
-                if status == "failed" && self.stream_error.is_none() {
+                if status == "completed"
+                    && let Some(output) = resp["output"].as_array()
+                {
+                    for (index, item) in output.iter().enumerate() {
+                        self.confirm_tool_item(item, i64::try_from(index).ok(), &mut events);
+                    }
+                }
+                if (matches!(status.as_str(), "failed" | "cancelled")
+                    || resp.get("error").is_some_and(|error| !error.is_null()))
+                    && self.stream_error.is_none()
+                {
                     self.stream_error = Some(format_responses_error(resp.get("error"), &status));
                 }
+                self.terminal_status = Some(status);
                 events.extend(self.emit_finish());
             }
             // reasoning deltas, lifecycle frames, unknown events: no
@@ -1989,10 +2081,53 @@ mod tests {
             json!(16),
             "request wins over config"
         );
-        // Temperature is never emitted on the Responses wire.
+        // This reasoning model requires the provider's default temperature.
         let req = base.with_temperature(Some(0.0));
         let (body, _) = transport.build_wire(&req, false).unwrap();
         assert!(body.get("temperature").is_none(), "{body}");
+    }
+
+    #[test]
+    fn direct_responses_sends_temperature_only_for_chat_model_families() {
+        let direct = transport();
+        for stream in [false, true] {
+            let request = NormalizedRequest::new("openai-api:gpt-4o-mini", sample_messages())
+                .with_temperature(Some(0.25));
+            let (body, _) = direct.build_wire(&request, stream).unwrap();
+            assert_eq!(body["model"], "gpt-4o-mini");
+            assert_eq!(body["temperature"], json!(0.25));
+            let request = NormalizedRequest::new("openai-api:gpt-6-luna", sample_messages())
+                .with_temperature(Some(0.25));
+            let (body, _) = direct.build_wire(&request, stream).unwrap();
+            assert_eq!(body["model"], "gpt-6-luna");
+            assert!(body.get("temperature").is_none());
+        }
+    }
+
+    #[test]
+    fn profile_oauth_requires_the_official_https_codex_endpoint() {
+        for base_url in [
+            "http://chatgpt.com/backend-api/codex",
+            "https://chatgpt.com:444/backend-api/codex",
+            "https://chatgpt.com/api",
+            "https://chatgpt.example.invalid/backend-api/codex",
+        ] {
+            let transport =
+                CodexTransport::with_profile_oauth(CodexConfig::new(base_url, None, None));
+            assert!(
+                matches!(
+                    transport.build_wire(
+                        &NormalizedRequest::new("gpt-5-codex", sample_messages()),
+                        false
+                    ),
+                    Err(TransportError::InvalidResponse(_))
+                ),
+                "{base_url}"
+            );
+        }
+        assert!(is_official_codex_base_url(
+            "https://CHATGPT.com:443/backend-api/codex/responses"
+        ));
     }
 
     #[test]
@@ -2082,7 +2217,7 @@ mod tests {
                 let (first, aliases) = transport.build_wire(&request, stream).unwrap();
                 assert_eq!(first, expected);
                 assert_eq!(aliases["hermes_tool_search"], "tool_search");
-                let post = transport.post(first).build().unwrap();
+                let post = transport.post(first).unwrap().build().unwrap();
                 assert_eq!(post.url().as_str(), "https://api.openai.com/v1/responses");
                 for header in post.headers().keys() {
                     assert!(

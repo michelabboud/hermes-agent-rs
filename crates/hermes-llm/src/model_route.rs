@@ -26,6 +26,16 @@ pub(crate) fn is_openai_api_host(host: &str) -> bool {
     host_matches(host, OPENAI_API_HOST)
 }
 
+/// Whether an endpoint uses the native model namespace for the selected wire.
+pub fn is_native_model_endpoint(base_url: &str, provider: &str) -> bool {
+    match provider {
+        "openai" => is_openai_api_host(&hostname_of(base_url)),
+        "anthropic" => hostname_of(base_url) == "api.anthropic.com",
+        "openai-codex" => crate::codex::is_official_codex_base_url(base_url),
+        _ => false,
+    }
+}
+
 pub(crate) fn chat_provider_for_host(host: &str) -> &'static str {
     match host {
         "openrouter.ai" => "openrouter",

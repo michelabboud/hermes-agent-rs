@@ -47,10 +47,11 @@ pub use anthropic::{
 pub use client::{
     CodexRefreshTokens, OpenAiChatConfig, OpenAiChatTransport, post_codex_refresh_token,
 };
-pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport};
+pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport, is_official_codex_base_url};
 pub use fake::{FakeStep, FakeTransport};
 pub use model_route::{
-    native_provider_slug, normalize_model_for_provider, split_model_prefix, strip_context_variant,
+    is_native_model_endpoint, native_provider_slug, normalize_model_for_provider,
+    split_model_prefix, strip_context_variant,
 };
 pub use models::{
     ANTHROPIC_CURATED_MODELS, ANTHROPIC_MODELS_MAX_PAGES, CODEX_CURATED_MODELS, ListedModel,

@@ -1521,6 +1521,423 @@ mod provider_tool_wire {
         }
     }
 
+    // Network-free framing fixtures use the same incremental wire decoders
+    // as the live transports, including their terminal frames and usage.
+    struct StreamFixture {
+        provider: Provider,
+        replies: Mutex<std::collections::VecDeque<String>>,
+        requests: Mutex<Vec<NormalizedRequest>>,
+        complete_calls: AtomicUsize,
+    }
+
+    impl StreamFixture {
+        fn new(provider: Provider, replies: impl IntoIterator<Item = String>) -> Arc<Self> {
+            Arc::new(Self {
+                provider,
+                replies: Mutex::new(replies.into_iter().collect()),
+                requests: Mutex::new(Vec::new()),
+                complete_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for StreamFixture {
+        async fn complete(
+            &self,
+            _: &NormalizedRequest,
+        ) -> Result<NormalizedResponse, TransportError> {
+            self.complete_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(NormalizedResponse::text("non-streaming fallback"))
+        }
+
+        async fn stream(
+            &self,
+            req: &NormalizedRequest,
+        ) -> Result<Vec<NormalizedEvent>, TransportError> {
+            self.stream_observed(req, None).await
+        }
+
+        async fn stream_observed(
+            &self,
+            req: &NormalizedRequest,
+            observer: Option<&dyn hermes_llm::EventObserver>,
+        ) -> Result<Vec<NormalizedEvent>, TransportError> {
+            self.requests.lock().unwrap().push(req.clone());
+            let frames = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected stream");
+            let (events, usage, error) = match self.provider {
+                Provider::Chat(_) => {
+                    let mut decoder = hermes_llm::SseAccumulator::new();
+                    let mut events = decoder.push_bytes(frames.as_bytes());
+                    events.extend(decoder.finish());
+                    (
+                        events,
+                        decoder.usage().cloned(),
+                        decoder.stream_error().map(str::to_owned),
+                    )
+                }
+                Provider::Messages(_) => {
+                    let mut decoder = hermes_llm::AnthropicStreamAccumulator::new();
+                    let mut events = decoder.push_bytes(frames.as_bytes());
+                    events.extend(decoder.finish());
+                    (
+                        events,
+                        decoder.usage().cloned(),
+                        decoder.stream_error().map(str::to_owned),
+                    )
+                }
+                Provider::Responses(_) => {
+                    let mut decoder = hermes_llm::CodexStreamAccumulator::new(HashMap::new());
+                    let mut events = decoder.push_bytes(frames.as_bytes());
+                    events.extend(decoder.finish());
+                    (
+                        events,
+                        decoder.usage().cloned(),
+                        decoder.stream_error().map(str::to_owned),
+                    )
+                }
+            };
+            if let Some(observer) = observer {
+                for event in &events {
+                    observer.on_event(event);
+                }
+                if error.is_none() {
+                    observer.on_response_metadata(usage.as_ref(), &[]);
+                }
+            }
+            match error {
+                Some(error) => Err(TransportError::Provider(error)),
+                None => Ok(events),
+            }
+        }
+    }
+
+    fn sse(frames: impl IntoIterator<Item = Value>) -> String {
+        frames
+            .into_iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect()
+    }
+
+    fn responses_tool_item(arguments: &str, status: &str) -> Value {
+        json!({
+            "type": "function_call", "id": "fc_echo", "call_id": "call_echo",
+            "name": "echo", "arguments": arguments, "status": status,
+        })
+    }
+
+    fn responses_text_frame(text: &str) -> Value {
+        json!({"type": "response.output_text.delta", "delta": text})
+    }
+
+    #[tokio::test]
+    async fn provider_streams_do_not_dispatch_unfinished_tool_rounds() {
+        let announced = json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": responses_tool_item("", "in_progress"),
+        });
+        let complete = json!({
+            "type": "response.output_item.done", "output_index": 0,
+            "item": responses_tool_item("{}", "completed"),
+        });
+        let anthropic_announcement = json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type":"tool_use", "id":"toolu_echo", "name":"echo", "input":{}},
+        });
+        let anthropic_tool_finish =
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}});
+        let chat_announcement = json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0, "id":"call_echo", "function":{"name":"echo","arguments":"{\"x\":"}
+        }]}}]});
+        let cases = [
+            (Provider::Responses(URL), sse([announced.clone()])),
+            (
+                Provider::Responses(URL),
+                sse([
+                    announced.clone(),
+                    complete.clone(),
+                    json!({"type":"response.incomplete","response":{
+                        "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}
+                    }}),
+                ]),
+            ),
+            (
+                Provider::Responses(URL),
+                sse([
+                    announced,
+                    json!({"type":"response.completed","response":{"status":"completed"}}),
+                ]),
+            ),
+            (
+                Provider::Messages(URL),
+                sse([
+                    anthropic_announcement.clone(),
+                    anthropic_tool_finish.clone(),
+                    json!({"type":"message_stop"}),
+                ]),
+            ),
+            (
+                Provider::Messages(URL),
+                sse([
+                    anthropic_announcement,
+                    json!({"type":"content_block_stop","index":0}),
+                    anthropic_tool_finish,
+                ]),
+            ),
+            (Provider::Chat(URL), sse([chat_announcement.clone()])),
+            (
+                Provider::Chat(URL),
+                sse([
+                    chat_announcement,
+                    json!({"choices":[{"finish_reason":"tool_calls"}]}),
+                ]),
+            ),
+        ];
+        for (provider, reply) in cases {
+            let wire = StreamFixture::new(provider, [reply]);
+            let session = Arc::new(FakeSessionPort::new());
+            let mut config = AgentConfig::new("fixture");
+            config.max_length_continuations = 0;
+            let result = make_agent(
+                wire.clone(),
+                session.clone(),
+                Arc::new(FakeRegistry::echo(None)),
+                config,
+            )
+            .run_conversation(&SessionId::new("truncated-tool"), "Run echo.")
+            .await
+            .unwrap();
+            assert!(result.failed, "{result:?}");
+            assert_eq!(result.turn_exit_reason, hermes_agent::REASON_TRUNCATED);
+            assert_eq!(wire.complete_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(session.roles(), ["user"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_complete_bodies_do_not_dispatch_unfinished_tool_rounds() {
+        let cases = [
+            (
+                Provider::Responses(URL),
+                json!({
+                    "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[responses_tool_item("{}", "completed")]
+                }),
+            ),
+            (
+                Provider::Responses(URL),
+                json!({
+                    "status":"completed","output":[responses_tool_item("{", "in_progress"),
+                        responses_tool_item("{}", "completed")]
+                }),
+            ),
+            (
+                Provider::Messages(URL),
+                json!({"stop_reason":"max_tokens","content":[{
+                    "type":"tool_use","id":"toolu_echo","name":"echo","input":{}
+                }]}),
+            ),
+            (
+                Provider::Chat(URL),
+                json!({"choices":[{"finish_reason":"length","message":{
+                    "tool_calls":[{"id":"call_echo","function":{"name":"echo","arguments":"{}"}}]
+                }}]}),
+            ),
+        ];
+        for (provider, reply) in cases {
+            let wire = ProviderFixture::new(provider, [reply]);
+            let session = Arc::new(FakeSessionPort::new());
+            let mut config = AgentConfig::new("fixture");
+            config.stream = false;
+            config.max_length_continuations = 0;
+            let result = make_agent(
+                wire,
+                session.clone(),
+                Arc::new(FakeRegistry::echo(None)),
+                config,
+            )
+            .run_conversation(&SessionId::new("truncated-tool"), "Run echo.")
+            .await
+            .unwrap();
+            assert_eq!(result.turn_exit_reason, hermes_agent::REASON_TRUNCATED);
+            assert_eq!(session.roles(), ["user"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_relays_may_finish_a_complete_tool_round_with_stop_or_nothing() {
+        let call = |arguments: &str| {
+            json!([{"index":0,"id":"call_echo","type":"function",
+                "function":{"name":"echo","arguments":arguments}}])
+        };
+        for (arguments, finish) in [
+            ("{\"x\":1}", json!("stop")),
+            ("", json!("stop")),
+            ("{\"x\":1}", Value::Null),
+            // Malformed, but not cut off: the tool reports it and the model corrects it.
+            ("{'x': 1}", json!("tool_calls")),
+        ] {
+            let frames = sse([
+                json!({"choices":[{"delta":{"tool_calls":call(arguments)}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":finish}]}),
+            ]) + "data: [DONE]\n\n";
+            let done =
+                sse([json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]})]);
+            let wire = StreamFixture::new(Provider::Chat(URL), [frames, done]);
+            let session = Arc::new(FakeSessionPort::new());
+            let result = make_agent(
+                wire,
+                session.clone(),
+                Arc::new(FakeRegistry::echo(None)),
+                AgentConfig::new("fixture"),
+            )
+            .run_conversation(&SessionId::new("relay-stream"), "Run echo.")
+            .await
+            .unwrap();
+            assert!(result.completed, "{arguments} {finish}: {result:?}");
+            assert_eq!(session.roles(), ["user", "assistant", "tool", "assistant"]);
+
+            let wire = ProviderFixture::new(
+                Provider::Chat(URL),
+                [
+                    json!({"choices":[{"finish_reason":finish,
+                        "message":{"tool_calls":call(arguments)}}]}),
+                    chat_reply("Done."),
+                ],
+            );
+            let session = Arc::new(FakeSessionPort::new());
+            let result = offline_agent(wire, session.clone(), "fixture")
+                .run_conversation(&SessionId::new("relay-complete"), "Run echo.")
+                .await
+                .unwrap();
+            assert!(result.completed, "{arguments} {finish}: {result:?}");
+            assert_eq!(session.roles(), ["user", "assistant", "tool", "assistant"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_output_cap_continues_the_nonstreaming_answer() {
+        let wire = ProviderFixture::new(
+            Provider::Responses(URL),
+            [
+                json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                "output":[{"type":"message","status":"incomplete",
+                    "content":[{"type":"output_text","text":"First part."}]}]}),
+                responses_reply("Second part."),
+            ],
+        );
+        let result = offline_agent(wire.clone(), Arc::new(FakeSessionPort::new()), "fixture")
+            .run_conversation(&SessionId::new("capped-answer"), "Explain.")
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        let text = result.final_response.unwrap();
+        assert!(
+            text.contains("First part.") && text.contains("Second part."),
+            "{text}"
+        );
+        let requests = wire.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]["input"].as_array().unwrap().iter().any(|item| {
+            item["role"] == "assistant" && item["content"].to_string().contains("First part.")
+        }));
+    }
+
+    #[tokio::test]
+    async fn streaming_failure_preserves_visible_text_and_does_not_replay_the_request() {
+        let wire = StreamFixture::new(
+            Provider::Responses(URL),
+            [
+                sse([
+                    responses_text_frame("Visible first part."),
+                    json!({"type":"response.output_item.added","output_index":0,
+                    "item":responses_tool_item("", "in_progress")}),
+                    json!({"type":"response.failed","response":{
+                        "status":"failed","error":{"message":"server error"}
+                    }}),
+                ]),
+                sse([
+                    responses_text_frame("Recovered answer."),
+                    json!({"type":"response.completed","response":{"status":"completed"}}),
+                ]),
+            ],
+        );
+        let session = Arc::new(FakeSessionPort::new());
+        let agent = make_agent(
+            wire.clone(),
+            session.clone(),
+            Arc::new(FakeRegistry::echo(None)),
+            AgentConfig::new("fixture"),
+        );
+        let result = agent
+            .run_conversation(&SessionId::new("visible-partial"), "Explain.")
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        assert_eq!(wire.complete_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(session.roles(), ["user", "assistant", "assistant"]);
+        let requests = wire.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|row| { row["_partial"] == true && row["content"] == "Visible first part." })
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_responses_usage_accumulates_and_persists_across_tool_rounds() {
+        let wire = StreamFixture::new(
+            Provider::Responses(URL),
+            [
+                sse([json!({"type":"response.completed","response":{
+                    "status":"completed","output":[responses_tool_item("{\"x\":1}", "completed")],
+                    "usage":{"input_tokens":30,"output_tokens":7,"input_tokens_details":{"cached_tokens":10}}
+                }})]),
+                sse([
+                    responses_text_frame("Done."),
+                    json!({"type":"response.completed","response":{
+                        "status":"completed","usage":{"input_tokens":50,"output_tokens":3,
+                            "input_tokens_details":{"cached_tokens":15,"cache_write_tokens":4}}
+                    }}),
+                ]),
+            ],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db")).unwrap());
+        let agent = Agent::new(
+            wire.clone(),
+            store.clone(),
+            Arc::new(FakeRegistry::echo(None)),
+            AgentConfig::new("fixture"),
+        )
+        .with_usage_store(store.clone());
+        let session_id = SessionId::new("response-usage");
+        let result = agent
+            .run_conversation(&session_id, "Use echo.")
+            .await
+            .unwrap();
+        assert!(result.completed, "{result:?}");
+        assert_eq!(wire.requests.lock().unwrap().len(), 2);
+        assert_eq!(result.usage.total_tokens(), 90);
+        let tokens = store.with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, api_call_count
+                 FROM sessions WHERE id = ?1", [session_id.as_str()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                          row.get::<_, i64>(3)?, row.get::<_, i64>(4)?)),
+            )?)
+        }).unwrap();
+        assert_eq!(tokens, (51, 10, 25, 4, 2));
+    }
+
     fn offline_agent(
         transport: Arc<dyn Transport>,
         session: Arc<dyn SessionPort>,

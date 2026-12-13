@@ -297,7 +297,8 @@ impl GoalJudgeTransport {
         request.max_tokens = Some(self.max_tokens);
         let timeout = Duration::from_secs_f64(self.timeout_secs.max(0.0));
         match tokio::time::timeout(timeout, self.transport.complete(&request)).await {
-            Ok(Ok(response)) => Ok(response.text),
+            Ok(Ok(response)) if response.has_complete_text_finish() => Ok(response.text),
+            Ok(Ok(_)) => Err("goal judge returned an unfinished answer".to_owned()),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err(format!(
                 "goal judge timed out after {:.1}s",
@@ -318,8 +319,7 @@ pub fn make_goal_judge(
     secrets: &hermes_agent::turn_factory::ProfileSecrets,
 ) -> Option<Arc<GoalJudgeTransport>> {
     use hermes_agent::turn_factory::{
-        VALID_REASONING_EFFORTS, judge_wire_for, make_judge_transport, resolve_judge_base,
-        resolve_judge_key,
+        VALID_REASONING_EFFORTS, judge_wire_for, make_aux_judge_transport, resolve_judge_base,
     };
     let cfg = config_aux_goal_judge_at(profile_home);
     let model = if cfg.model.is_empty() {
@@ -336,13 +336,13 @@ pub fn make_goal_judge(
         );
         return None;
     };
-    let key = resolve_judge_key(wire, &cfg.api_key, profile_home, secrets)?;
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
         .contains(&effort_word.as_str())
         .then(|| effort_word.clone());
-    let transport = make_judge_transport(wire, base_url, key, &model, profile_home);
+    let transport =
+        make_aux_judge_transport(wire, base_url, &cfg.api_key, &model, profile_home, secrets)?;
     Some(Arc::new(GoalJudgeTransport {
         transport,
         model,

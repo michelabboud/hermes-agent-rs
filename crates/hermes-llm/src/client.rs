@@ -571,7 +571,10 @@ pub async fn post_codex_refresh_token(
         form_urlencode_value(refresh_token),
         form_urlencode_value(client_id),
     );
-    let resp = reqwest::Client::new()
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?
         .post(token_url)
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -651,6 +654,9 @@ pub(crate) async fn error_body(resp: reqwest::Response, api_key: Option<&SecretS
 
 /// Parse a non-streaming chat-completions JSON body.
 pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, TransportError> {
+    if let Some(error) = body.get("error").filter(|error| !error.is_null()) {
+        return Err(TransportError::Provider(crate::sse::error_summary(error)));
+    }
     let choice = body
         .get("choices")
         .and_then(Value::as_array)
@@ -660,18 +666,23 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
     let mut text = message.get("content").map(flatten_text).unwrap_or_default();
 
     let mut tool_calls = Vec::new();
+    let mut incomplete_tool = false;
     if let Some(wire_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for tc in wire_calls {
             let function = tc.get("function");
             let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) else {
-                continue; // Python _normalize_tool_call: nameless -> dropped
+                continue;
             };
+            incomplete_tool |= name.trim().is_empty();
             let arguments = match function
                 .and_then(|f| f.get("arguments"))
                 .filter(|v| !v.is_null())
             {
                 None => json!({}),
-                Some(Value::String(s)) => parse_arguments(s),
+                Some(Value::String(s)) => {
+                    incomplete_tool |= !crate::sse::arguments_complete(s);
+                    parse_arguments(s)
+                }
                 Some(other) => other.clone(),
             };
             let id = match tc.get("id") {
@@ -692,6 +703,12 @@ pub(crate) fn parse_complete_body(body: &Value) -> Result<NormalizedResponse, Tr
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(normalize_finish_reason);
+    finish_reason = crate::sse::tool_round_finish(
+        finish_reason.as_deref(),
+        !tool_calls.is_empty(),
+        !incomplete_tool,
+    )
+    .map(str::to_owned);
 
     // Python normalize_response: a sole-payload refusal becomes the
     // content and (from stop/none) a content_filter finish.

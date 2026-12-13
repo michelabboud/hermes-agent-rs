@@ -143,6 +143,12 @@ pub struct NormalizedResponse {
 }
 
 impl NormalizedResponse {
+    /// Whether a non-streaming call returned a finished text answer.
+    /// Some compatible endpoints omit the reason on complete bodies.
+    pub fn has_complete_text_finish(&self) -> bool {
+        matches!(self.finish_reason.as_deref(), None | Some("stop")) && self.tool_calls.is_empty()
+    }
+
     /// Text-only response with `finish_reason = "stop"` (test helper).
     pub fn text(text: impl Into<String>) -> Self {
         NormalizedResponse {
