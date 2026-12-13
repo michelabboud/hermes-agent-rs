@@ -11638,17 +11638,7 @@ async fn run_single_turn_output(
         match outcome {
             Ok(result) => {
                 let exit_code = if result.failed { 1 } else { 0 };
-                let failure = if result.failed {
-                    Some(
-                        result
-                            .final_response
-                            .clone()
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| result.turn_exit_reason.clone()),
-                    )
-                } else {
-                    None
-                };
+                let failure = turn_failure_detail(&result);
                 let mut event = serde_json::json!({
                     "type": "result",
                     "session_id": ctx.session_id,
@@ -12268,10 +12258,23 @@ async fn run_one_turn_with_usage_depth(
     Ok((result, used, evidence, attempted, blocked))
 }
 
-/// Final reply text of a finished turn, or the honest
-/// no-response error (the pre-typed-outcome extraction every
-/// text-returning wrapper shares).
+/// The turn diagnostic is error output when the agent flagged a failure.
+fn turn_failure_detail(result: &hermes_agent::TurnResult) -> Option<String> {
+    result.failed.then(|| {
+        result
+            .final_response
+            .as_ref()
+            .filter(|text| !text.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| result.turn_exit_reason.clone())
+    })
+}
+
+/// Extract reply text for the text-returning turn wrappers.
 fn final_reply(result: &hermes_agent::TurnResult) -> Result<String, String> {
+    if let Some(error) = turn_failure_detail(result) {
+        return Err(error);
+    }
     result
         .final_response
         .clone()
@@ -18735,6 +18738,33 @@ fn sessions_show_lines(db: &Path, needle: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Durable transcript for TUI gateway session resumption.
+fn tui_gateway_history(db: &Path, session_id: &str) -> Option<Vec<serde_json::Value>> {
+    let reader = hermes_store::ReadOnlyStore::open_read_only(db).ok()?;
+    let sid = SessionId::new(session_id.to_owned());
+    reader.load_session(&sid).ok()??;
+    let messages = reader.load_messages(&sid).ok()?;
+    Some(
+        messages
+            .into_iter()
+            .map(|record| {
+                let mut message =
+                    serde_json::json!({"role": record.role, "content": record.content});
+                if let Some(calls) = record.tool_calls {
+                    message["tool_calls"] = calls;
+                }
+                if let Some(id) = record.tool_call_id {
+                    message["tool_call_id"] = serde_json::Value::String(id);
+                }
+                if let Some(name) = record.tool_name {
+                    message["tool_name"] = serde_json::Value::String(name);
+                }
+                message
+            })
+            .collect(),
+    )
+}
+
 /// JSONL export lines: one JSON object per message of every
 /// exported session (`needle` selects one session by id or
 /// unique prefix; `None` exports all, in id order).
@@ -21511,18 +21541,7 @@ async fn main() -> ExitCode {
                         token.cancel();
                     }
                 })
-                .with_history(move |session_id: &str| {
-                    let reader = hermes_store::ReadOnlyStore::open_read_only(&history_db).ok()?;
-                    let sid = SessionId::new(session_id.to_owned());
-                    reader.load_session(&sid).ok()??;
-                    let messages = reader.load_messages(&sid).ok()?;
-                    Some(
-                        messages
-                            .into_iter()
-                            .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
-                            .collect(),
-                    )
-                });
+                .with_history(move |session_id| tui_gateway_history(&history_db, session_id));
                 Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)))
             })();
             match startup {
@@ -31558,6 +31577,57 @@ mod tests {
             },
         )
         .expect("append seed messages");
+    }
+
+    #[test]
+    fn gateway_resume_and_session_export_retain_flat_calls_and_result_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let holder = StoreHolder::open_own_db(&db).unwrap();
+        let session_id = "alpha-session";
+        let calls = serde_json::json!([{"id": "c1", "name": "echo", "arguments": {"x": 1}}]);
+        hermes_store::MessageRepo::append_messages(
+            &holder,
+            &AppendMessagesRequest {
+                session_id: SessionId::new(session_id),
+                messages: vec![
+                    MessageRecord {
+                        role: "assistant".to_owned(),
+                        content: None,
+                        tool_name: None,
+                        tool_calls: Some(calls.clone()),
+                        tool_call_id: None,
+                        timestamp: 3.0,
+                        message_uid: None,
+                    },
+                    MessageRecord {
+                        role: "tool".to_owned(),
+                        content: Some("result".to_owned()),
+                        tool_name: Some("echo".to_owned()),
+                        tool_calls: None,
+                        tool_call_id: Some("c1".to_owned()),
+                        timestamp: 4.0,
+                        message_uid: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let history = tui_gateway_history(&db, session_id).unwrap();
+        assert_eq!(history[2]["tool_calls"], calls);
+        assert_eq!(
+            history[3],
+            serde_json::json!({
+                "role": "tool", "content": "result", "tool_name": "echo", "tool_call_id": "c1"
+            })
+        );
+        let export = sessions_export_jsonl_lines(&db, Some(session_id)).unwrap();
+        let call: serde_json::Value = serde_json::from_str(&export[2]).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&export[3]).unwrap();
+        assert_eq!(call["tool_calls"], calls);
+        assert_eq!(result["tool_call_id"], "c1");
     }
 
     #[test]

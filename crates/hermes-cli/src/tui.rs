@@ -7202,6 +7202,7 @@ fn render_save(
                         "content": m.content,
                         "tool_name": m.tool_name,
                         "tool_calls": m.tool_calls,
+                        "tool_call_id": m.tool_call_id,
                     })
                 })
                 .collect();
@@ -22829,6 +22830,22 @@ mod tests {
             timestamp: 0.0,
             message_uid: None,
         }
+    }
+
+    #[test]
+    fn save_json_preserves_tool_result_call_id() {
+        let mut assistant = msg("assistant", None);
+        assistant.tool_calls = Some(serde_json::json!([{
+            "id": "c1", "name": "echo", "arguments": {}
+        }]));
+        let mut result = msg("tool", Some("result"));
+        result.tool_name = Some("echo".to_owned());
+        result.tool_call_id = Some("c1".to_owned());
+        let exported: serde_json::Value =
+            serde_json::from_str(&render_save("json", "test", &[assistant, result])).unwrap();
+        let messages = exported["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "c1");
+        assert_eq!(messages[1]["tool_call_id"], "c1");
     }
 
     #[test]
