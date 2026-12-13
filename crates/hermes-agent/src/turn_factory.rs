@@ -1050,8 +1050,8 @@ pub fn read_codex_refresh_token(profile_home: &Path) -> Option<String> {
 /// mirroring the daemon's `save_codex_tokens` exactly (singleton
 /// state plus credential-pool sync: the `device_code` entry
 /// always follows; a `manual:device_code` entry follows only when
-/// it previously aliased the singleton token). Atomic
-/// tmp-file-plus-rename, same filename shape.
+/// it previously aliased the singleton token). The replacement is
+/// created with private permissions under the shared writer lock.
 pub fn persist_codex_tokens(
     profile_home: &Path,
     access_token: &str,
@@ -1064,10 +1064,8 @@ pub fn persist_codex_tokens(
     let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
         .map_err(|e| std::io::Error::other(format!("codex token persistence lock: {e}")))?;
     let last_refresh = iso_from_unix_local(now_unix_secs().max(0) as u64);
-    let mut store: Value = std::fs::read_to_string(profile_home.join("auth.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|v| v.is_object())
+    let path = profile_home.join("auth.json");
+    let mut store = read_auth_store_for_update(&path)?
         .unwrap_or_else(|| json!({ "version": 1, "providers": {}, "credential_pool": {} }));
     let mut state = store
         .get("providers")
@@ -1092,7 +1090,9 @@ pub fn persist_codex_tokens(
         .entry("providers".to_owned())
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .expect("providers object ensured")
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid auth providers")
+        })?
         .insert("openai-codex".to_owned(), state);
     store["active_provider"] = Value::String("openai-codex".to_owned());
     let entries = store
@@ -1118,10 +1118,25 @@ pub fn persist_codex_tokens(
             }
         }
     }
-    std::fs::create_dir_all(profile_home)?;
-    let text = serde_json::to_string_pretty(&store).unwrap_or_else(|_| "{}".to_owned());
-    hermes_config::atomic_write_with_mode(&profile_home.join("auth.json"), text.as_bytes(), 0o600)
+    let bytes = serde_json::to_vec_pretty(&store)?;
+    hermes_config::atomic_write_with_mode(&path, &bytes, 0o600)
         .map_err(|e| std::io::Error::other(format!("codex token write: {e}")))
+}
+
+fn read_auth_store_for_update(path: &Path) -> std::io::Result<Option<serde_json::Value>> {
+    let contents = match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let store = serde_json::from_slice::<serde_json::Value>(&contents)?;
+    if !store.is_object() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "auth store must be an object",
+        ));
+    }
+    Ok(Some(store))
 }
 
 /// One Codex refresh attempt end to end: read the stored refresh
@@ -1489,7 +1504,7 @@ impl PoolCredential {
 
     /// Stable identity for locked persistence (`None` for
     /// env-seeded entries with no disk row): the row's raw `id`
-    /// when present, else label + source + a secret fingerprint
+    /// when present, else source + a secret fingerprint
     /// (in-memory equality key only, never persisted), plus the
     /// as-loaded baseline state.
     fn row_identity(&self) -> Option<PoolRowIdentity> {
@@ -1511,7 +1526,7 @@ impl PoolCredential {
 /// lets locked persistence recognize the same row after a reorder
 /// without ever persisting or logging secret material. `None` for
 /// an empty secret (secret-less `env:` reference rows match on
-/// label + source instead).
+/// source instead).
 fn pool_secret_fingerprint(secret: &str) -> Option<String> {
     let secret = secret.trim();
     if secret.is_empty() {
@@ -1952,6 +1967,18 @@ fn pool_candidates_at(
     wire: JudgeWire,
     secrets: &ProfileSecrets,
 ) -> Vec<PoolCredential> {
+    let disk = hydrated_pool_credentials_at(profile_home, provider_slug, secrets);
+    let seeded = env_seeded_credentials(wire, secrets, &disk);
+    let mut candidates: Vec<PoolCredential> = disk.into_iter().chain(seeded).collect();
+    sort_pool_credentials(provider_slug, &mut candidates);
+    candidates
+}
+
+fn hydrated_pool_credentials_at(
+    profile_home: &Path,
+    provider_slug: &str,
+    secrets: &ProfileSecrets,
+) -> Vec<PoolCredential> {
     let mut disk = pool_credentials_at(profile_home, provider_slug);
     for credential in &mut disk {
         if credential.secret.is_empty()
@@ -1964,14 +1991,8 @@ fn pool_candidates_at(
             credential.secret = secret.to_owned();
         }
     }
-    let seeded = env_seeded_credentials(wire, secrets, &disk);
-    let mut candidates: Vec<PoolCredential> = disk
-        .into_iter()
-        .chain(seeded)
-        .filter(|c| !c.secret.is_empty())
-        .collect();
-    sort_pool_credentials(provider_slug, &mut candidates);
-    candidates
+    disk.retain(|credential| !credential.secret.is_empty());
+    disk
 }
 
 /// Prepared primary pool for one turn: credentials and their
@@ -2004,13 +2025,11 @@ fn prepare_pool(
         .zip(fingerprints)
         .map(|(credential, fingerprint)| credential.state(fingerprint))
         .collect();
-    let sole = hermes_providers::is_sole_credential(&states);
     let mut credentials = credentials;
-    let mut cleared = false;
-    for (index, state) in states.iter_mut().enumerate() {
-        if state.clear_if_expired(now, sole) {
-            credentials[index].apply_state(state);
-            cleared = true;
+    let cleared = clear_expired_pool_state(&mut states, now);
+    if cleared {
+        for (credential, state) in credentials.iter_mut().zip(&states) {
+            credential.apply_state(state);
         }
     }
     let ordered = hermes_providers::ordered_indices(&states, now, model, strategy);
@@ -2020,6 +2039,23 @@ fn prepare_pool(
         ordered,
         cleared,
     }
+}
+
+fn clear_expired_pool_state(states: &mut [PoolEntryState], now: f64) -> bool {
+    let sole = hermes_providers::is_sole_credential(states);
+    let mut cleared = false;
+    for state in states {
+        cleared |= state.clear_if_expired(now, sole);
+        let count = state.model_cooldowns.len();
+        state.model_cooldowns.retain(|_, until| *until > now);
+        if state.model_cooldowns.len() != count {
+            state
+                .model_cooldown_kinds
+                .retain(|model, _| state.model_cooldowns.contains_key(model));
+            cleared = true;
+        }
+    }
+    cleared
 }
 
 /// State indices that become rungs, in strategy order: the first
@@ -2081,8 +2117,9 @@ fn pool_persist_message(value: Option<&str>) -> serde_json::Value {
 fn pool_row_from_state(
     row: &mut serde_json::Map<String, serde_json::Value>,
     state: &PoolEntryState,
-    baseline: &PoolEntryState,
+    identity: &PoolRowIdentity,
 ) {
+    let baseline = &identity.baseline;
     if state.priority != baseline.priority {
         row.insert(
             "priority".to_owned(),
@@ -2101,6 +2138,35 @@ fn pool_row_from_state(
             serde_json::Value::Number(merged.into()),
         );
     }
+    let disk_secret = row
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|secret| !secret.trim().is_empty())
+        .or_else(|| row.get("api_key").and_then(serde_json::Value::as_str));
+    if disk_secret.and_then(pool_secret_fingerprint) != identity.secret_fingerprint {
+        // A refreshed secret keeps its row statistics. Failures of
+        // the superseded secret must not cool down or kill its replacement.
+        return;
+    }
+    // An expired snapshot cannot clear a new credential-wide
+    // failure recorded while that snapshot was live.
+    let stale_clear = state.status == CredentialStatus::Ok
+        && baseline.status == CredentialStatus::Exhausted
+        && (row.get("last_status").and_then(serde_json::Value::as_str) != Some("exhausted")
+            || pool_timestamp_of(row.get("last_status_at")) != baseline.last_status_at
+            || pool_timestamp_of(row.get("last_error_reset_at")) != baseline.last_error_reset_at);
+    let disk_is_dead = row.get("last_status").and_then(serde_json::Value::as_str) == Some("dead");
+    if !stale_clear && (!disk_is_dead || state.status == CredentialStatus::Dead) {
+        merge_pool_failure(row, state, baseline);
+    }
+    merge_pool_model_cooldowns(row, state, baseline);
+}
+
+fn merge_pool_failure(
+    row: &mut serde_json::Map<String, serde_json::Value>,
+    state: &PoolEntryState,
+    baseline: &PoolEntryState,
+) {
     if state.status != baseline.status {
         row.insert(
             "last_status".to_owned(),
@@ -2170,92 +2236,91 @@ fn pool_row_from_state(
             pool_number_or_null(state.transient_at),
         );
     }
-    if state.model_cooldowns != baseline.model_cooldowns {
-        // Merge this turn's model benches onto the current row
-        // map (this turn wins per model); benches another writer
-        // added for other models survive, while keys that were in
-        // `baseline` and cleared in `state` are deleted.
-        let mut merged = row
-            .get("model_cooldowns")
-            .and_then(serde_json::Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for model in baseline.model_cooldowns.keys() {
-            if !state.model_cooldowns.contains_key(model) {
-                merged.remove(model);
-            }
-        }
-        for (model, until) in &state.model_cooldowns {
-            if until.is_finite() {
-                merged.insert(model.clone(), serde_json::json!(*until));
-            }
-        }
-        if merged.is_empty() {
-            row.remove("model_cooldowns");
-        } else {
-            row.insert(
-                "model_cooldowns".to_owned(),
-                serde_json::Value::Object(merged),
-            );
+}
+
+fn merge_pool_model_cooldowns(
+    row: &mut serde_json::Map<String, serde_json::Value>,
+    state: &PoolEntryState,
+    baseline: &PoolEntryState,
+) {
+    if state.model_cooldowns == baseline.model_cooldowns
+        && state.model_cooldown_kinds == baseline.model_cooldown_kinds
+    {
+        return;
+    }
+
+    let mut cooldowns = row
+        .get("model_cooldowns")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut kinds = row
+        .get("model_cooldown_kinds")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Remove only the expiry we observed and leave any renewal
+    // and its paired kind intact.
+    for (model, until) in &baseline.model_cooldowns {
+        if !state.model_cooldowns.contains_key(model)
+            && cooldowns.get(model).and_then(serde_json::Value::as_f64) == Some(*until)
+        {
+            cooldowns.remove(model);
+            kinds.remove(model);
         }
     }
-    if state.model_cooldown_kinds != baseline.model_cooldown_kinds {
-        let mut merged = row
-            .get("model_cooldown_kinds")
-            .and_then(serde_json::Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for model in baseline.model_cooldown_kinds.keys() {
-            if !state.model_cooldown_kinds.contains_key(model) {
-                merged.remove(model);
-            }
+    for (model, until) in &state.model_cooldowns {
+        let changed_expiry = Some(until) != baseline.model_cooldowns.get(model);
+        if changed_expiry && until.is_finite() {
+            cooldowns.insert(model.clone(), serde_json::json!(*until));
         }
-        for (model, kind) in &state.model_cooldown_kinds {
-            merged.insert(model.clone(), serde_json::json!(kind.as_str()));
+        let kind = state.model_cooldown_kinds.get(model);
+        if (changed_expiry || kind != baseline.model_cooldown_kinds.get(model))
+            && cooldowns.get(model).and_then(serde_json::Value::as_f64) == Some(*until)
+        {
+            match kind {
+                Some(kind) => kinds.insert(model.clone(), serde_json::json!(kind.as_str())),
+                None => kinds.remove(model),
+            };
         }
+    }
+    for (field, merged) in [
+        ("model_cooldowns", cooldowns),
+        ("model_cooldown_kinds", kinds),
+    ] {
         if merged.is_empty() {
-            row.remove("model_cooldown_kinds");
+            row.remove(field);
         } else {
-            row.insert(
-                "model_cooldown_kinds".to_owned(),
-                serde_json::Value::Object(merged),
-            );
+            row.insert(field.to_owned(), serde_json::Value::Object(merged));
         }
     }
 }
 
-/// Locate the CURRENT row for `identity` in the locked re-read:
-/// by raw `id` when the row carries one, else by label + source +
-/// secret fingerprint (the label rule mirrors
-/// `pool_credentials_at`: id, else source, else `pool-<index>`).
+/// Find one current row by explicit ID or the identity of a
+/// legacy ID-less row. If a reorder makes the choice ambiguous,
+/// leave the rows alone instead of choosing one by position.
 fn find_pool_row(rows: &[serde_json::Value], identity: &PoolRowIdentity) -> Option<usize> {
-    if let Some(row_id) = &identity.row_id {
-        return rows.iter().position(|row| {
-            row.get("id").and_then(serde_json::Value::as_str) == Some(row_id.as_str())
-        });
-    }
-    rows.iter().enumerate().position(|(index, row)| {
-        if pool_text_of(row, &["id"]).is_some() {
+    let mut matching = rows.iter().enumerate().filter(|(_, row)| {
+        if !row.is_object() {
             return false;
+        }
+        let row_id = pool_text_of(row, &["id"]);
+        if row_id != identity.row_id {
+            return false;
+        }
+        if row_id.is_some() {
+            return true;
         }
         let source = pool_text_of(row, &["source"]).unwrap_or_else(|| "manual".to_owned());
-        if source != identity.source {
-            return false;
-        }
-        let row_fp = pool_text_of(row, &["access_token", "api_key"])
-            .as_deref()
-            .and_then(pool_secret_fingerprint);
-        if row_fp != identity.secret_fingerprint {
-            return false;
-        }
-        if identity.secret_fingerprint.is_none() {
-            let label = pool_text_of(row, &["id"])
-                .or_else(|| pool_text_of(row, &["source"]))
-                .unwrap_or_else(|| format!("pool-{index}"));
-            return label == identity.label;
-        }
-        true
-    })
+        source == identity.source
+            && pool_text_of(row, &["access_token", "api_key"])
+                .as_deref()
+                .and_then(pool_secret_fingerprint)
+                == identity.secret_fingerprint
+    });
+    let (index, _) = matching.next()?;
+    matching.next().is_none().then_some(index)
 }
 
 /// Persist `states` back to the profile's own `auth.json` —
@@ -2268,12 +2333,12 @@ fn find_pool_row(rows: &[serde_json::Value], identity: &PoolRowIdentity) -> Opti
 /// atomic write, serializing against the dashboard auth store
 /// (`dashboard_api_oauth::update_auth_store`) and Codex token
 /// persistence ([`persist_codex_tokens`]), which take the same
-/// lock. Rows are matched by stable identity (raw `id`, else
-/// label + source + secret fingerprint — never the captured row
+/// lock. Rows are matched by stable identity (explicit `id`, else
+/// source + secret fingerprint — never the captured row
 /// index, so a concurrent reorder cannot misdirect the write),
 /// and only fields this turn changed are applied onto the
 /// current rows (see [`pool_row_from_state`]): a vanished row is
-/// skipped with a named notice, never recreated. Env-seeded
+/// skipped with a named notice. Env-seeded
 /// entries (no identity) are skipped: no row is created for them
 /// and no env secret is ever written into a pool row. Unknown
 /// row fields survive because the whole store is re-read under
@@ -2281,90 +2346,79 @@ fn find_pool_row(rows: &[serde_json::Value], identity: &PoolRowIdentity) -> Opti
 /// Callers snapshot states first and release any in-process lock
 /// before calling: in-process state lock (released) -> file
 /// flock -> atomic rename.
-fn persist_pool_states(
+fn persist_pool_states<'a>(
     profile_home: &Path,
     provider_slug: &str,
-    states: &[PoolEntryState],
+    states: &'a [PoolEntryState],
     row_identities: &HashMap<String, Option<PoolRowIdentity>>,
-) -> std::io::Result<()> {
-    let has_disk_row = states.iter().any(|state| {
-        row_identities
-            .get(&state.id)
-            .is_some_and(|identity| identity.is_some())
-    });
-    if !has_disk_row {
-        return Ok(());
+) -> std::io::Result<Vec<&'a PoolEntryState>> {
+    let mut pending = states
+        .iter()
+        .filter_map(|state| {
+            row_identities
+                .get(&state.id)?
+                .as_ref()
+                .map(|id| (state, id))
+        })
+        .peekable();
+    if pending.peek().is_none() {
+        return Ok(Vec::new());
     }
     let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
         .map_err(|e| std::io::Error::other(format!("pool persistence lock: {e}")))?;
     let auth_path = profile_home.join("auth.json");
-    let mut store: serde_json::Value = std::fs::read_to_string(&auth_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(
-            || serde_json::json!({ "version": 1, "providers": {}, "credential_pool": {} }),
-        );
-    let rows = store
+    let mut store = read_auth_store_for_update(&auth_path)?.unwrap_or(serde_json::Value::Null);
+    let mut rows = store
         .get_mut("credential_pool")
         .and_then(serde_json::Value::as_object_mut)
         .and_then(|pool| pool.get_mut(provider_slug))
         .and_then(serde_json::Value::as_array_mut);
-    let Some(rows) = rows else {
-        for state in states {
-            if let Some(Some(identity)) = row_identities.get(&state.id) {
-                eprintln!(
-                    "notice: credential pool row {} for {provider_slug} no longer \
-                     exists in {}; skipping its persisted state",
-                    identity.label,
-                    auth_path.display()
-                );
-            }
-        }
-        return Ok(());
-    };
-    for state in states {
-        let Some(Some(identity)) = row_identities.get(&state.id) else {
-            continue;
-        };
-        match find_pool_row(rows, identity) {
-            Some(row_index) => {
-                if let Some(row) = rows[row_index].as_object_mut() {
-                    pool_row_from_state(row, state, &identity.baseline);
-                }
-            }
-            None => {
-                eprintln!(
-                    "notice: credential pool row {} for {provider_slug} no longer \
-                     exists in {}; skipping its persisted state",
-                    identity.label,
-                    auth_path.display()
-                );
-            }
+    let mut persisted = Vec::new();
+    for (state, identity) in pending {
+        let row = rows.as_mut().and_then(|rows| {
+            let index = find_pool_row(rows, identity)?;
+            rows[index].as_object_mut()
+        });
+        if let Some(row) = row {
+            pool_row_from_state(row, state, identity);
+            persisted.push(state);
+        } else {
+            eprintln!(
+                "notice: credential pool row {} for {provider_slug} is missing or ambiguous in {}; \
+                 skipping its persisted state",
+                identity.label,
+                auth_path.display()
+            );
         }
     }
-    let text = serde_json::to_string_pretty(&store).unwrap_or_else(|_| "{}".to_owned());
-    hermes_config::atomic_write_config_file(&auth_path, text.as_bytes())
-        .map_err(|e| std::io::Error::other(format!("pool persistence write: {e}")))
+    if !persisted.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&store)?;
+        hermes_config::atomic_write_config_file(&auth_path, &bytes)
+            .map_err(|e| std::io::Error::other(format!("pool persistence write: {e}")))?;
+    }
+    Ok(persisted)
 }
 
-/// Best-effort pool persistence with a names-only stderr notice on
-/// failure (never a credential value): a failed counter/marking
-/// write must surface, but it must not fail a turn already served.
+/// Surface a failed write without failing a request already
+/// served. Keep its baseline so the next write can retry.
 fn persist_pool_states_best_effort(
     profile_home: &Path,
     provider_slug: &str,
     states: &[PoolEntryState],
-    row_identities: &HashMap<String, Option<PoolRowIdentity>>,
-) -> bool {
-    if let Err(error) = persist_pool_states(profile_home, provider_slug, states, row_identities) {
-        eprintln!(
+    row_identities: &mut HashMap<String, Option<PoolRowIdentity>>,
+) {
+    match persist_pool_states(profile_home, provider_slug, states, row_identities) {
+        Ok(persisted) => {
+            for state in persisted {
+                if let Some(Some(identity)) = row_identities.get_mut(&state.id) {
+                    identity.baseline = state.clone();
+                }
+            }
+        }
+        Err(error) => eprintln!(
             "notice: credential pool state for {provider_slug} was not persisted to {}: {error}",
             profile_home.join("auth.json").display()
-        );
-        false
-    } else {
-        true
+        ),
     }
 }
 
@@ -2427,32 +2481,47 @@ fn pool_failure_marks(
         )
 }
 
-/// Live serving state for one constructed pool group (the
-/// primary credential ladder, or one fallback provider slug's
-/// rungs): the pure states (mutex-guarded), their `auth.json`
-/// row identities, and the `(ladder rung index, state id)` pairs
-/// this group owns in the constructed `PoolTransport`. Recording
-/// happens on SERVE (first request through the transport), never
-/// on construction — a peeked/constructed-only transport counts
-/// nothing, mirroring Python `choose` vs `commit`
-/// (`credential_pool_selection.py:466`).
+/// Live credential state shared by every rung for one provider slug.
 struct PoolServingState {
     profile_home: PathBuf,
     slug: String,
-    /// Turn model for the primary group (fallback groups key
-    /// availability/picks off each attempt's own model).
-    model: String,
     strategy: PoolStrategy,
     states: std::sync::Mutex<Vec<PoolEntryState>>,
-    /// Protected by a mutex so each successful persist advances
-    /// each row's `baseline` to the just-persisted state (lock
-    /// order: `row_identities` -> brief `states` snapshot ->
-    /// `ConfigWriteLock`).
+    // Lock this before taking the state snapshot. Keep it held
+    // through the file write and baseline advance, so a later
+    // persist cannot duplicate a delta or publish an older snapshot.
     row_identities: std::sync::Mutex<HashMap<String, Option<PoolRowIdentity>>>,
-    rung_map: Vec<(usize, String)>,
 }
 
 impl PoolServingState {
+    fn from_prepared(
+        profile_home: &Path,
+        slug: &str,
+        strategy: PoolStrategy,
+        prepared: &PreparedPool,
+    ) -> Self {
+        let mut row_identities = prepared
+            .credentials
+            .iter()
+            .map(|c| (c.id.clone(), c.row_identity()))
+            .collect();
+        if prepared.cleared {
+            persist_pool_states_best_effort(
+                profile_home,
+                slug,
+                &prepared.states,
+                &mut row_identities,
+            );
+        }
+        Self {
+            profile_home: profile_home.to_path_buf(),
+            slug: slug.to_owned(),
+            strategy,
+            states: std::sync::Mutex::new(prepared.states.clone()),
+            row_identities: std::sync::Mutex::new(row_identities),
+        }
+    }
+
     fn persist_latest(&self) {
         let mut row_identities = self
             .row_identities
@@ -2463,52 +2532,80 @@ impl PoolServingState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        if persist_pool_states_best_effort(&self.profile_home, &self.slug, &states, &row_identities)
-        {
-            for state in &states {
-                if let Some(Some(identity)) = row_identities.get_mut(&state.id) {
-                    identity.baseline = state.clone();
-                }
-            }
-        }
+        persist_pool_states_best_effort(
+            &self.profile_home,
+            &self.slug,
+            &states,
+            &mut row_identities,
+        );
+    }
+}
+
+/// The rungs of the primary ladder or one configured fallback entry.
+/// Entries for the same provider share credential-wide state and
+/// each polls availability for the model it actually sends.
+struct PoolServingRungs {
+    pool: Arc<PoolServingState>,
+    model: Option<String>,
+    rung_map: Vec<(usize, String)>,
+}
+
+impl PoolServingRungs {
+    fn state_id(&self, rung_index: usize) -> Option<&str> {
+        self.rung_map
+            .iter()
+            .find_map(|(index, state_id)| (*index == rung_index).then_some(state_id.as_str()))
     }
 
-    /// This group's currently eligible rungs, in strategy order:
-    /// `ordered_indices` over live states for the group model
-    /// (DEAD / cooling / model-cooled entries excluded at call
-    /// time), restricted to rung representatives. Empty when no
-    /// owned rung may serve right now — callers must surface a
-    /// named error, never try a rung anyway.
-    fn eligible_rungs(&self) -> Vec<(usize, String)> {
-        let states = self
-            .states
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let now = now_unix_secs() as f64;
-        let ordered =
-            hermes_providers::ordered_indices(&states, now, Some(&self.model), self.strategy);
-        let mut eligible = Vec::new();
-        for index in ordered {
-            let id = &states[index].id;
-            if let Some((ladder_index, _)) = self.rung_map.iter().find(|(_, rung_id)| rung_id == id)
-                && !eligible
-                    .iter()
-                    .any(|(existing, _)| existing == ladder_index)
-            {
-                eligible.push((*ladder_index, id.clone()));
-            }
-        }
-        eligible
-    }
-
-    /// Record one rung's pick by state id (count++ every strategy;
-    /// round-robin renumber) and persist when the pure logic says
-    /// persistence is needed. Called at serve time; the state lock
-    /// is released before the file flock is taken (see
-    /// [`persist_pool_states`]).
-    fn record_pick_for(&self, state_id: &str) {
-        let needs = {
+    fn eligible_rungs(&self, request_model: &str, record_pick: bool) -> Vec<usize> {
+        let (eligible, changed) = {
             let mut states = self
+                .pool
+                .states
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let now = now_unix_secs() as f64;
+            let cleared = clear_expired_pool_state(&mut states, now);
+            let model = self.model.as_deref().unwrap_or(request_model);
+            let ordered =
+                hermes_providers::ordered_indices(&states, now, Some(model), self.pool.strategy);
+            let eligible: Vec<_> = ordered
+                .iter()
+                .flat_map(|&index| {
+                    let id = states[index].id.as_str();
+                    self.rung_map
+                        .iter()
+                        .filter(move |(_, state_id)| state_id == id)
+                        .map(move |(rung, _)| (*rung, index))
+                })
+                .collect();
+            // Choose and rotate under one lock. Concurrent requests
+            // must see the pick before computing their own order.
+            let picked = record_pick
+                && eligible.first().is_some_and(|&(_, index)| {
+                    hermes_providers::record_pick(
+                        &mut states,
+                        index,
+                        ordered.len(),
+                        self.pool.strategy,
+                        true,
+                    )
+                });
+            (eligible, cleared || picked)
+        };
+        if changed {
+            self.pool.persist_latest();
+        }
+        eligible.into_iter().map(|(rung, _)| rung).collect()
+    }
+
+    fn record_fallback_pick(&self, rung_index: usize, model: &str) {
+        let Some(state_id) = self.state_id(rung_index) else {
+            return;
+        };
+        let changed = {
+            let mut states = self
+                .pool
                 .states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
@@ -2517,15 +2614,21 @@ impl PoolServingState {
             };
             let now = now_unix_secs() as f64;
             let available_len =
-                hermes_providers::available_indices(&states, now, Some(&self.model)).len();
-            hermes_providers::record_pick(&mut states, picked, available_len, self.strategy, true)
+                hermes_providers::available_indices(&states, now, Some(model)).len();
+            hermes_providers::record_pick(
+                &mut states,
+                picked,
+                available_len,
+                self.pool.strategy,
+                true,
+            )
         };
-        if needs {
-            self.persist_latest();
+        if changed {
+            self.pool.persist_latest();
         }
     }
 
-    /// Mark every bench-worthy failure among `attempts[from..]`
+    /// Mark every bench-worthy failure for these rungs in this call.
     /// (credential-wide, plus same-secret siblings via the pure
     /// fingerprint grouping; model-scoped where
     /// [`pool_failure_is_model_scoped`] says so) and persist the
@@ -2534,23 +2637,16 @@ impl PoolServingState {
     /// Lock ordering: the state mutex is released before the
     /// file flock (snapshot pattern in [`persist_pool_states`]);
     /// turn construction never holds either lock while reading.
-    fn mark_attempts(
-        &self,
-        attempts: &[hermes_providers::AttemptRecord],
-        from: usize,
-        _total_rungs: usize,
-    ) {
-        if from >= attempts.len() {
-            return;
-        }
+    fn mark_attempts(&self, attempts: &[hermes_providers::AttemptRecord]) {
         let marked = {
             let mut states = self
+                .pool
                 .states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let now = now_unix_secs() as f64;
             let mut marked = false;
-            for (offset, attempt) in attempts[from..].iter().enumerate() {
+            for (offset, attempt) in attempts.iter().enumerate() {
                 let (reason, status_code, advanced) = match &attempt.outcome {
                     AttemptOutcome::Advanced {
                         reason,
@@ -2562,21 +2658,17 @@ impl PoolServingState {
                     } => (*reason, *status_code, false),
                     AttemptOutcome::Success => continue,
                 };
-                let Some((_, target_id)) = self
-                    .rung_map
-                    .iter()
-                    .find(|(ladder_index, _)| *ladder_index == attempt.rung_index)
-                else {
+                let Some(target_id) = self.state_id(attempt.rung_index) else {
                     continue;
                 };
                 // "Last rung" is the last rung TRIED in this call
                 // (the eligible order may exclude trailing ladder
                 // rungs), i.e. the final attempt in the slice.
-                let is_last_rung = from + offset + 1 == attempts.len();
+                let is_last_rung = offset + 1 == attempts.len();
                 if !pool_failure_marks(reason, advanced, is_last_rung) {
                     continue;
                 }
-                let Some(target) = states.iter().position(|state| &state.id == target_id) else {
+                let Some(target) = states.iter().position(|state| state.id == target_id) else {
                     continue;
                 };
                 // The outcome is built from the attempt's derived
@@ -2595,7 +2687,7 @@ impl PoolServingState {
                     failure_reason: Some(reason.as_str().to_owned()),
                 };
                 if pool_failure_is_model_scoped(
-                    &self.slug,
+                    &self.pool.slug,
                     status_code,
                     outcome.failure_reason.as_deref().unwrap_or(""),
                     attempt.account_window_spent,
@@ -2615,117 +2707,63 @@ impl PoolServingState {
             marked
         };
         if marked {
-            self.persist_latest();
+            self.pool.persist_latest();
         }
     }
 }
 
-/// Pool ladder wrapper covering every rung group of the
-/// constructed transport: the primary credential ladder
-/// (`primary`, when pooled) plus one serving state per fallback
-/// provider slug (`fallbacks`). Before each serve it re-picks the
-/// primary starting rung from live availability (Python selects
-/// per call) and records that pick; afterwards it marks
-/// bench-worthy failures on their owning groups — fallback rungs
-/// included, under their own slug states — and records the pick
-/// of each fallback group the call actually reached.
+/// Select per-request rungs from live state, and persist the
+/// starting pick and outcomes observed while serving that request.
 struct PoolRecordingTransport {
     inner: Arc<hermes_providers::PoolTransport>,
-    primary: Option<Arc<PoolServingState>>,
-    fallbacks: Vec<Arc<PoolServingState>>,
+    primary: Option<PoolServingRungs>,
+    fallbacks: Vec<PoolServingRungs>,
 }
 
 impl PoolRecordingTransport {
-    /// Recompute this call's rung order from LIVE pool states and
-    /// hand it to the inner pool as an explicit call order:
-    /// primary eligible rungs in strategy order, then each
-    /// fallback group's eligible rungs in its strategy order.
-    /// Rungs no group owns (the single Codex rung when there is
-    /// no primary group) keep their ladder head position.
-    /// When nothing is eligible the call fails with a named
-    /// error and no rung is tried — never a first-anyway rung.
-    /// Also records the primary pick (first eligible rung).
-    fn before_serve(&self) -> Result<(), TransportError> {
-        let mut owned: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut order: Vec<usize> = Vec::new();
-        let mut primary_pick: Option<String> = None;
-        if let Some(primary) = &self.primary {
-            for (ladder_index, state_id) in primary.eligible_rungs() {
-                if primary_pick.is_none() {
-                    primary_pick = Some(state_id);
-                }
-                owned.insert(ladder_index);
-                order.push(ladder_index);
+    fn before_serve(&self, model: &str) -> Result<Vec<usize>, TransportError> {
+        let mut order = match &self.primary {
+            Some(primary) => primary.eligible_rungs(model, true),
+            None => {
+                // Any unpooled primary (Codex) precedes the configured fallback chain.
+                let first_fallback = self
+                    .fallbacks
+                    .first()
+                    .and_then(|rungs| rungs.rung_map.first());
+                (0..first_fallback.map_or(self.inner.len(), |(index, _)| *index)).collect()
             }
-            for (ladder_index, _) in &primary.rung_map {
-                owned.insert(*ladder_index);
-            }
+        };
+        for fallback in &self.fallbacks {
+            order.extend(fallback.eligible_rungs(model, false));
         }
-        let mut fallback_order: Vec<usize> = Vec::new();
-        for group in &self.fallbacks {
-            for (ladder_index, _) in group.eligible_rungs() {
-                owned.insert(ladder_index);
-                fallback_order.push(ladder_index);
-            }
-            for (ladder_index, _) in &group.rung_map {
-                owned.insert(*ladder_index);
-            }
-        }
-        if self.primary.is_none() {
-            // Unowned rungs (single Codex rung) lead the ladder.
-            let unowned: Vec<usize> = (0..self.inner.len())
-                .filter(|index| !owned.contains(index))
-                .collect();
-            order = unowned;
-        }
-        order.extend(fallback_order);
         if order.is_empty() {
-            self.inner.set_call_order(Some(Vec::new()));
             let slug = self
                 .primary
                 .as_ref()
                 .or_else(|| self.fallbacks.first())
-                .map(|group| group.slug.as_str())
-                .unwrap_or("pool");
+                .map_or("pool", |rungs| rungs.pool.slug.as_str());
             return Err(TransportError::Provider(format!(
                 "credential pool for {slug}: no eligible credential available \
                  (every credential is dead or cooling down)"
             )));
         }
-        self.inner.set_call_order(Some(order));
-        self.inner.set_preferred_start(None);
-        if let (Some(primary), Some(state_id)) = (&self.primary, primary_pick) {
-            primary.record_pick_for(&state_id);
-        }
-        Ok(())
+        Ok(order)
     }
 
-    fn after_serve(&self, attempts_before: usize) {
-        let attempts = self.inner.attempts();
-        let total_rungs = self.inner.len();
+    fn after_serve(&self, attempts: &[hermes_providers::AttemptRecord]) {
         if let Some(primary) = &self.primary {
-            primary.mark_attempts(&attempts, attempts_before, total_rungs);
+            primary.mark_attempts(attempts);
         }
-        for group in &self.fallbacks {
-            group.mark_attempts(&attempts, attempts_before, total_rungs);
-            // The group's first reached rung in this call was its
-            // pick (the pool only gets there when earlier rungs
-            // failed): count it like a starting pick.
-            let reached = attempts[attempts_before.min(attempts.len())..]
+        let mut picked_providers = HashSet::new();
+        for fallback in &self.fallbacks {
+            fallback.mark_attempts(attempts);
+            // Count the first rung reached for each fallback provider.
+            if let Some(attempt) = attempts
                 .iter()
-                .find(|attempt| {
-                    group
-                        .rung_map
-                        .iter()
-                        .any(|(ladder_index, _)| *ladder_index == attempt.rung_index)
-                });
-            if let Some(attempt) = reached
-                && let Some((_, state_id)) = group
-                    .rung_map
-                    .iter()
-                    .find(|(ladder_index, _)| *ladder_index == attempt.rung_index)
+                .find(|attempt| fallback.state_id(attempt.rung_index).is_some())
+                && picked_providers.insert(fallback.pool.slug.as_str())
             {
-                group.record_pick_for(state_id);
+                fallback.record_fallback_pick(attempt.rung_index, &attempt.model);
             }
         }
     }
@@ -2737,10 +2775,13 @@ impl Transport for PoolRecordingTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
-        self.before_serve()?;
-        let attempts_before = self.inner.attempts().len();
-        let result = self.inner.complete(req).await;
-        self.after_serve(attempts_before);
+        let order = self.before_serve(&req.model)?;
+        let mut attempts = Vec::new();
+        let result = self
+            .inner
+            .complete_in_order(req, &order, &mut attempts)
+            .await;
+        self.after_serve(&attempts);
         result
     }
 
@@ -2748,26 +2789,21 @@ impl Transport for PoolRecordingTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
-        self.before_serve()?;
-        let attempts_before = self.inner.attempts().len();
-        let result = self.inner.stream(req).await;
-        self.after_serve(attempts_before);
-        result
+        self.stream_observed(req, None).await
     }
 
-    /// Incremental streaming: events reach `observer` as the
-    /// serving rung produces them (the inner pool drives each
-    /// rung's own `stream_observed` through a counting relay;
-    /// failover happens only before first output).
     async fn stream_observed(
         &self,
         req: &NormalizedRequest,
         observer: Option<&dyn hermes_llm::EventObserver>,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
-        self.before_serve()?;
-        let attempts_before = self.inner.attempts().len();
-        let result = self.inner.stream_observed(req, observer).await;
-        self.after_serve(attempts_before);
+        let order = self.before_serve(&req.model)?;
+        let mut attempts = Vec::new();
+        let result = self
+            .inner
+            .stream_observed_in_order(req, observer, &order, &mut attempts)
+            .await;
+        self.after_serve(&attempts);
         result
     }
 }
@@ -3011,10 +3047,8 @@ struct FallbackCandidate {
 /// stderr notice — never silently dropped, never with
 /// credential or endpoint values.
 ///
-/// Returns one serving state per fallback slug that runged,
-/// owning its rungs' picks and failure markings under that
-/// slug's own pool rows (pooled candidates) or ephemeral states
-/// (inline/env keys, never persisted).
+/// Returns rung sets in configured fallback order. Rungs with the
+/// same provider share state even when configured for different models.
 fn append_fallback_rungs(
     entries: &mut Vec<hermes_providers::PoolEntry>,
     seen: &mut HashSet<(String, String, String, String)>,
@@ -3022,21 +3056,11 @@ fn append_fallback_rungs(
     secrets: &ProfileSecrets,
     primary_wire: JudgeWire,
     primary_base: &str,
-) -> Vec<Arc<PoolServingState>> {
-    // Per-slug group builders and pooled-row inits, filled as
-    // rungs push (ladder indices are known only then).
-    struct GroupBuilder {
-        model: String,
-        states: Vec<PoolEntryState>,
-        row_identities: HashMap<String, Option<PoolRowIdentity>>,
-        rung_map: Vec<(usize, String)>,
-    }
-    type PooledInit = (
-        Vec<PoolEntryState>,
-        HashMap<String, Option<PoolRowIdentity>>,
-    );
-    let mut groups: HashMap<String, GroupBuilder> = HashMap::new();
-    let mut pooled_inits: HashMap<String, PooledInit> = HashMap::new();
+    primary: Option<(&PoolServingRungs, &[PoolCredential])>,
+) -> Vec<PoolServingRungs> {
+    let mut fallbacks = Vec::new();
+    let mut pools = HashMap::new();
+    let mut ephemeral_ids = HashMap::new();
     let (chain, mut skipped) = fallback_chain_at(profile_home, secrets);
     for entry in &chain {
         let wire = match named_chat_wire(Some(&entry.provider)) {
@@ -3090,72 +3114,86 @@ fn append_fallback_rungs(
                 })
             })
             .or_else(|| resolve_judge_key(wire, "", profile_home, secrets));
+        let (pool, pool_rows) = match primary {
+            Some((rungs, rows)) if rungs.pool.slug == slug => (&rungs.pool, rows),
+            _ => {
+                let (pool, rows) = pools.entry(slug).or_insert_with(|| {
+                    let rows = if wire == JudgeWire::Codex {
+                        Vec::new()
+                    } else {
+                        hydrated_pool_credentials_at(profile_home, slug, secrets)
+                    };
+                    let fingerprints = pool_secret_fingerprints(&rows);
+                    let states = rows
+                        .iter()
+                        .zip(fingerprints)
+                        .map(|(row, fingerprint)| row.state(fingerprint))
+                        .collect();
+                    let identities = rows
+                        .iter()
+                        .map(|row| (row.id.clone(), row.row_identity()))
+                        .collect();
+                    let pool = Arc::new(PoolServingState {
+                        profile_home: profile_home.to_path_buf(),
+                        slug: slug.to_owned(),
+                        strategy: pool_strategy_at(profile_home, slug),
+                        states: std::sync::Mutex::new(states),
+                        row_identities: std::sync::Mutex::new(identities),
+                    });
+                    (pool, rows)
+                });
+                (&*pool, rows.as_slice())
+            }
+        };
+        let pool_states = pool
+            .states
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = now_unix_secs() as f64;
+        let sole = hermes_providers::is_sole_credential(&pool_states);
+        let available = |row: &PoolCredential| {
+            pool_states
+                .iter()
+                .find(|state| state.id == row.id)
+                .is_some_and(|state| state.is_available_at(now, sole, Some(&entry.model)))
+        };
         let mut candidates: Vec<FallbackCandidate> = Vec::new();
         if let Some(key) = &resolved_key {
-            match base_for(None) {
-                Some(base) => candidates.push(FallbackCandidate {
-                    label: None,
-                    secret: key.clone(),
-                    base,
-                    pooled_id: None,
-                }),
-                None => no_endpoint(&mut skipped),
+            let pooled = pool_rows.iter().find(|row| row.secret == *key);
+            if pooled.is_none_or(available) {
+                match base_for(None) {
+                    Some(base) => candidates.push(FallbackCandidate {
+                        label: pooled.map(|row| row.label.clone()),
+                        secret: key.clone(),
+                        base,
+                        pooled_id: pooled.map(|row| row.id.clone()),
+                    }),
+                    None => no_endpoint(&mut skipped),
+                }
             }
         }
-        if wire != JudgeWire::Codex {
-            // Fallback pool rungs honor the same availability as
-            // the primary ladder (DEAD / unexpired bench /
-            // model-cooled for this entry's model never rung);
-            // expired benches read available here and are cleared
-            // + persisted by the primary preparation when the
-            // slug is also the primary's.
-            let pool_now = now_unix_secs() as f64;
-            let pool_rows = pool_credentials_at(profile_home, slug);
-            let fingerprints = pool_secret_fingerprints(&pool_rows);
-            let pool_states: Vec<PoolEntryState> = pool_rows
+        for credential in pool_rows
+            .iter()
+            .filter(|row| row.row_index.is_some() && available(row))
+        {
+            if candidates
                 .iter()
-                .zip(fingerprints)
-                .map(|(credential, fingerprint)| credential.state(fingerprint))
-                .collect();
-            let pool_sole = hermes_providers::is_sole_credential(&pool_states);
-            // Serving-state seed for this slug: every pool row's
-            // state (siblings included for marking) and row map.
-            pooled_inits.entry(slug.to_owned()).or_insert_with(|| {
-                (
-                    pool_states.clone(),
-                    pool_rows
-                        .iter()
-                        .map(|c| (c.id.clone(), c.row_identity()))
-                        .collect(),
-                )
-            });
-            for (credential, state) in pool_rows.into_iter().zip(pool_states.iter()) {
-                if credential.secret.is_empty()
-                    || !state.is_available_at(pool_now, pool_sole, Some(&entry.model))
-                {
-                    continue;
-                }
-                if resolved_key.as_deref() == Some(credential.secret.as_str()) {
-                    continue;
-                }
-                if candidates
-                    .iter()
-                    .any(|candidate| candidate.secret == credential.secret)
-                {
-                    continue;
-                }
-                let Some(base) = base_for(credential.base_url.clone()) else {
-                    no_endpoint(&mut skipped);
-                    continue;
-                };
-                candidates.push(FallbackCandidate {
-                    label: Some(credential.label.clone()),
-                    pooled_id: Some(credential.id.clone()),
-                    secret: credential.secret,
-                    base,
-                });
+                .any(|candidate| candidate.secret == credential.secret)
+            {
+                continue;
             }
+            let Some(base) = base_for(credential.base_url.clone()) else {
+                no_endpoint(&mut skipped);
+                continue;
+            };
+            candidates.push(FallbackCandidate {
+                label: Some(credential.label.clone()),
+                pooled_id: Some(credential.id.clone()),
+                secret: credential.secret.clone(),
+                base,
+            });
         }
+        drop(pool_states);
         if candidates.is_empty() {
             skipped.push(format!(
                 "{}/{}: no credential configured for this provider",
@@ -3163,6 +3201,7 @@ fn append_fallback_rungs(
             ));
             continue;
         }
+        let mut rung_map = Vec::new();
         for candidate in candidates {
             if !seen.insert((
                 slug.to_owned(),
@@ -3186,49 +3225,38 @@ fn append_fallback_rungs(
                 pool_entry = pool_entry.with_credential_label(label.clone());
             }
             entries.push(pool_entry);
-            // Own the rung in its slug's serving group: pooled
-            // candidates mark their disk row (siblings included
-            // via the seeded states); inline/env keys get an
-            // ephemeral state that never persists.
-            let group = groups.entry(slug.to_owned()).or_insert_with(|| {
-                let (states, row_identities) = pooled_inits.remove(slug).unwrap_or_default();
-                GroupBuilder {
-                    model: entry.model.clone(),
-                    states,
-                    row_identities,
-                    rung_map: Vec::new(),
-                }
-            });
-            let state_id = match &candidate.pooled_id {
-                Some(id) => id.clone(),
-                None => {
-                    let id = format!("fallback-{slug}-{ladder_index}");
-                    group.states.push(PoolEntryState::new(id.clone(), 0));
-                    group.row_identities.insert(id.clone(), None);
-                    id
-                }
+            let state_id = match candidate.pooled_id {
+                Some(id) => id,
+                None => ephemeral_ids
+                    .entry((slug, candidate.secret))
+                    .or_insert_with(|| {
+                        let mut states = pool
+                            .states
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        let mut id = format!("fallback-{slug}-{ladder_index}");
+                        while states.iter().any(|state| state.id == id) {
+                            id.push('_');
+                        }
+                        states.push(PoolEntryState::new(id.clone(), 0));
+                        id
+                    })
+                    .clone(),
             };
-            group.rung_map.push((ladder_index, state_id));
+            rung_map.push((ladder_index, state_id));
+        }
+        if !rung_map.is_empty() {
+            fallbacks.push(PoolServingRungs {
+                pool: Arc::clone(pool),
+                model: Some(entry.model.clone()),
+                rung_map,
+            });
         }
     }
     if !skipped.is_empty() {
         notice_fallback_skipped(profile_home, &skipped);
     }
-    groups
-        .into_iter()
-        .filter(|(_, builder)| !builder.rung_map.is_empty())
-        .map(|(slug, builder)| {
-            Arc::new(PoolServingState {
-                profile_home: profile_home.to_path_buf(),
-                strategy: pool_strategy_at(profile_home, &slug),
-                slug,
-                model: builder.model,
-                states: std::sync::Mutex::new(builder.states),
-                row_identities: std::sync::Mutex::new(builder.row_identities),
-                rung_map: builder.rung_map,
-            })
-        })
-        .collect()
+    fallbacks
 }
 
 /// Real chat transport for the resolved provider wire when a
@@ -3361,7 +3389,8 @@ pub fn make_transport_with_provider(
     // only on the pooled (non-Codex) path when at least one rung
     // survived availability filtering. Codex keeps its explicit
     // single-rung exclusion from pooled ladders.
-    let mut primary_serving: Option<Arc<PoolServingState>> = None;
+    let mut primary_serving = None;
+    let mut primary_pool_rows = Vec::new();
     if wire == JudgeWire::Codex {
         match codex_oauth_key(profile_home) {
             Some(key) => {
@@ -3413,25 +3442,7 @@ pub fn make_transport_with_provider(
         let strategy = pool_strategy_at(profile_home, slug);
         let candidates = pool_candidates_at(profile_home, slug, wire, secrets);
         let prepared = prepare_pool(candidates, strategy, Some(model), now_unix_secs() as f64);
-        let mut init_identities: HashMap<String, Option<PoolRowIdentity>> = prepared
-            .credentials
-            .iter()
-            .map(|c| (c.id.clone(), c.row_identity()))
-            .collect();
-        if prepared.cleared
-            && persist_pool_states_best_effort(
-                profile_home,
-                slug,
-                &prepared.states,
-                &init_identities,
-            )
-        {
-            for state in &prepared.states {
-                if let Some(Some(identity)) = init_identities.get_mut(&state.id) {
-                    identity.baseline = state.clone();
-                }
-            }
-        }
+        let pool = PoolServingState::from_prepared(profile_home, slug, strategy, &prepared);
         let rung_indices = rung_indices_in_order(&prepared);
         let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
         // Primary rungs ladder first (appended at index 0): the
@@ -3458,15 +3469,12 @@ pub fn make_transport_with_provider(
             String::new()
         };
         if !rung_map.is_empty() {
-            primary_serving = Some(Arc::new(PoolServingState {
-                profile_home: profile_home.to_path_buf(),
-                slug: slug.to_owned(),
-                model: model.to_owned(),
-                strategy,
-                states: std::sync::Mutex::new(prepared.states.clone()),
-                row_identities: std::sync::Mutex::new(init_identities),
+            primary_serving = Some(PoolServingRungs {
+                pool: Arc::new(pool),
+                model: None,
                 rung_map,
-            }));
+            });
+            primary_pool_rows = prepared.credentials;
         }
         for (label, secret, rung_base) in rungs {
             seen.insert((
@@ -3483,7 +3491,7 @@ pub fn make_transport_with_provider(
             entries.push(entry);
         }
     }
-    let mut fallback_servings: Vec<Arc<PoolServingState>> = Vec::new();
+    let mut fallback_servings = Vec::new();
     if !explicit_override {
         fallback_servings = append_fallback_rungs(
             &mut entries,
@@ -3492,6 +3500,9 @@ pub fn make_transport_with_provider(
             secrets,
             wire,
             &base_url,
+            primary_serving
+                .as_ref()
+                .map(|rungs| (rungs, primary_pool_rows.as_slice())),
         );
     }
     if entries.is_empty() {
@@ -6781,19 +6792,11 @@ mod tests {
             .collect();
         PoolRecordingTransport {
             inner: Arc::new(hermes_providers::PoolTransport::new(entries).expect("pool builds")),
-            primary: Some(Arc::new(PoolServingState {
-                profile_home: home.to_path_buf(),
-                slug: slug.to_owned(),
-                model: model.to_owned(),
-                strategy,
-                states: std::sync::Mutex::new(prepared.states.clone()),
-                row_identities: std::sync::Mutex::new(
-                    prepared
-                        .credentials
-                        .iter()
-                        .map(|c| (c.id.clone(), c.row_identity()))
-                        .collect(),
-                ),
+            primary: Some(PoolServingRungs {
+                pool: Arc::new(PoolServingState::from_prepared(
+                    home, slug, strategy, prepared,
+                )),
+                model: Some(model.to_owned()),
                 rung_map: rung_indices
                     .iter()
                     .enumerate()
@@ -6801,7 +6804,7 @@ mod tests {
                         (ladder_index, prepared.credentials[index].id.clone())
                     })
                     .collect(),
-            })),
+            }),
             fallbacks: Vec::new(),
         }
     }
@@ -8019,9 +8022,10 @@ mod tests {
 
         // Mark a DEAD mid-session: the NEXT call must skip it
         // entirely (no wrap-to-dead), even though it would succeed.
-        let primary = transport.primary.clone().expect("primary serving state");
+        let primary = transport.primary.as_ref().expect("primary serving state");
         {
             let mut states = primary
+                .pool
                 .states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
@@ -8042,6 +8046,7 @@ mod tests {
         // Every rung dead/cooling: named error, nothing tried.
         {
             let mut states = primary
+                .pool
                 .states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
@@ -8394,52 +8399,25 @@ mod tests {
             now_unix_secs() as f64,
         );
         assert!(prepared.cleared);
-        let mut init_identities: HashMap<String, Option<PoolRowIdentity>> = prepared
-            .credentials
-            .iter()
-            .map(|c| (c.id.clone(), c.row_identity()))
-            .collect();
-        assert!(persist_pool_states_best_effort(
+        let transport = recording_transport_for_test(
             dir.path(),
             "openai",
-            &prepared.states,
-            &init_identities
-        ));
-        for state in &prepared.states {
-            if let Some(Some(identity)) = init_identities.get_mut(&state.id) {
-                identity.baseline = state.clone();
-            }
-        }
-        let rung_indices = rung_indices_in_order(&prepared);
-        let entries = vec![
-            hermes_providers::PoolEntry::new("openai", fake_complete_err("HTTP 500: boom"))
-                .with_credential_label("a".to_owned()),
-            hermes_providers::PoolEntry::new(
-                "openai",
-                Arc::new(hermes_llm::FakeTransport::from_steps(vec![
-                    hermes_llm::FakeStep::Complete(hermes_llm::NormalizedResponse::text("ok-1")),
-                    hermes_llm::FakeStep::Complete(hermes_llm::NormalizedResponse::text("ok-2")),
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![
+                fake_complete_err("HTTP 500: boom"),
+                Arc::new(hermes_llm::FakeTransport::from_responses(vec![
+                    NormalizedResponse::text("ok-1"),
+                    NormalizedResponse::text("ok-2"),
+                    NormalizedResponse::text("ok-3"),
                 ])),
-            )
-            .with_credential_label("b".to_owned()),
-        ];
-        let transport = PoolRecordingTransport {
-            inner: Arc::new(hermes_providers::PoolTransport::new(entries).expect("pool builds")),
-            primary: Some(Arc::new(PoolServingState {
-                profile_home: dir.path().to_path_buf(),
-                slug: "openai".to_owned(),
-                model: "gpt-4o".to_owned(),
-                strategy: PoolStrategy::FillFirst,
-                states: std::sync::Mutex::new(prepared.states.clone()),
-                row_identities: std::sync::Mutex::new(init_identities),
-                rung_map: rung_indices
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, &i)| (idx, prepared.credentials[i].id.clone()))
-                    .collect(),
-            })),
-            fallbacks: Vec::new(),
-        };
+            ],
+        );
+        assert_eq!(
+            pool_row_by_id(&read_pool_rows(dir.path(), "openai"), "a")["last_status"],
+            "ok"
+        );
         // Call 1: a is picked and fails over to b.
         transport
             .complete(&pool_request("gpt-4o"))
@@ -8465,6 +8443,12 @@ mod tests {
         assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 1);
         assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 1);
         assert_eq!(pool_row_by_id(&rows, "a")["last_status"], "exhausted");
+
+        let response = transport.complete(&pool_request("gpt-4o")).await.unwrap();
+        assert_eq!(response.text, "ok-3");
+        let rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&rows, "a")["request_count"], 1);
+        assert_eq!(pool_row_by_id(&rows, "b")["request_count"], 2);
     }
 
     #[test]
@@ -8473,61 +8457,58 @@ mod tests {
         write_pool_auth(
             dir.path(),
             "anthropic",
-            serde_json::json!([
-                {
-                    "id": "a",
-                    "priority": 0,
-                    "access_token": "key-a",
-                    "model_cooldowns": {"claude-old": 100.0},
-                    "model_cooldown_kinds": {"claude-old": "window"}
-                }
-            ]),
+            serde_json::json!([{
+                "id": "a",
+                "access_token": "test-key",
+                "last_status": "exhausted",
+                "last_status_at": 50.0,
+                "last_error_reset_at": 100.0,
+                "model_cooldowns": {"expired": 100.0, "renewed": 200.0, "active": 2000.0},
+                "model_cooldown_kinds": {"expired": "window", "renewed": "window", "active": "window"}
+            }]),
         );
         let secrets = secrets_with(&[], dir.path());
-        let candidates =
-            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
-        let mut prepared = prepare_pool(
-            candidates,
+        let prepared = prepare_pool(
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets),
             PoolStrategy::FillFirst,
-            Some("claude-new"),
+            Some("new"),
             1000.0,
         );
-        let identities: HashMap<String, Option<PoolRowIdentity>> = prepared
+        assert!(prepared.cleared);
+        let identities = prepared
             .credentials
             .iter()
             .map(|c| (c.id.clone(), c.row_identity()))
             .collect();
-        // Remove the old model cooldown in-memory before persisting.
-        prepared.states[0].model_cooldowns.remove("claude-old");
-        prepared.states[0].model_cooldown_kinds.remove("claude-old");
-        // Simulate a concurrent process adding a fresh cooldown for claude-other.
+        // A writer renews one expiry, edits an active one, and adds a new model.
         write_pool_auth(
             dir.path(),
             "anthropic",
-            serde_json::json!([
-                {
-                    "id": "a",
-                    "priority": 0,
-                    "access_token": "key-a",
-                    "model_cooldowns": {"claude-old": 100.0, "claude-other": 9999.0},
-                    "model_cooldown_kinds": {"claude-old": "window", "claude-other": "window"}
-                }
-            ]),
+            serde_json::json!([{
+                "id": "a",
+                "access_token": "test-key",
+                "last_status": "exhausted",
+                "last_status_at": 950.0,
+                "last_error_reset_at": 2222.0,
+                "model_cooldowns": {"expired": 100.0, "renewed": 2222.0, "active": 3333.0, "added": 4444.0},
+                "model_cooldown_kinds": {"expired": "window", "renewed": "transient", "active": "entitlement", "added": "window"}
+            }]),
         );
         persist_pool_states(dir.path(), "anthropic", &prepared.states, &identities)
             .expect("persist succeeds");
         let rows = read_pool_rows(dir.path(), "anthropic");
-        let row_a = pool_row_by_id(&rows, "a");
-        assert!(
-            row_a["model_cooldowns"].get("claude-old").is_none(),
-            "expired model cooldown must be deleted: {row_a}"
+        let row = pool_row_by_id(&rows, "a");
+        assert_eq!(row["last_status"], "exhausted");
+        assert_eq!(row["last_status_at"], 950.0);
+        assert_eq!(row["last_error_reset_at"], 2222.0);
+        assert_eq!(
+            row["model_cooldowns"],
+            serde_json::json!({"renewed": 2222.0, "active": 3333.0, "added": 4444.0})
         );
-        assert_eq!(row_a["model_cooldowns"]["claude-other"], 9999.0);
-        assert!(
-            row_a["model_cooldown_kinds"].get("claude-old").is_none(),
-            "expired model cooldown kind must be deleted: {row_a}"
+        assert_eq!(
+            row["model_cooldown_kinds"],
+            serde_json::json!({"renewed": "transient", "active": "entitlement", "added": "window"})
         );
-        assert_eq!(row_a["model_cooldown_kinds"]["claude-other"], "window");
     }
 
     #[tokio::test]
@@ -8537,6 +8518,7 @@ mod tests {
             dir.path(),
             "openai",
             serde_json::json!([
+                {"id": "explicit", "source": "env:OPENAI_API_KEY", "priority": 2, "request_count": 41},
                 {"source": "env:OPENAI_API_KEY", "priority": 0, "request_count": 2},
                 {"id": "other", "source": "manual", "priority": 1, "access_token": "other-key"}
             ]),
@@ -8557,12 +8539,307 @@ mod tests {
             .await
             .expect("hydrated id-less env row serves");
         let rows = read_pool_rows(dir.path(), "openai");
-        assert_eq!(rows[0]["source"], "env:OPENAI_API_KEY");
-        assert_eq!(
-            rows[0]["request_count"], 3,
-            "id-less secret-less env row must match and persist: {rows:?}"
+        assert_eq!(rows[0]["request_count"], 41);
+        assert_eq!(rows[1]["source"], "env:OPENAI_API_KEY");
+        assert_eq!(rows[1]["request_count"], 3);
+        assert!(rows[1].get("access_token").is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_models_share_rows_and_respect_configured_order_and_model_cooldowns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: anthropic\n    model: claude-sonnet\n  - provider: openai\n    model: gpt-next\n    key_env: FALLBACK_KEY\n  - provider: anthropic\n    model: claude-haiku\n",
+        ).unwrap();
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "shared", "access_token": "pooled-test-key"}
+            ]),
         );
-        assert!(rows[0].get("access_token").is_none());
+        let secrets = secrets_with(&[("FALLBACK_KEY", "other-test-key")], dir.path());
+        let mut entries = Vec::new();
+        let fallbacks = append_fallback_rungs(
+            &mut entries,
+            &mut HashSet::new(),
+            dir.path(),
+            &secrets,
+            JudgeWire::OpenAi,
+            "https://api.openai.com/v1",
+            None,
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter_map(|entry| entry.model.as_deref())
+                .collect::<Vec<_>>(),
+            ["claude-sonnet", "gpt-next", "claude-haiku"]
+        );
+        let sonnet = Arc::new(hermes_llm::FakeTransport::from_steps(vec![
+            hermes_llm::FakeStep::Error(TransportError::Provider(
+                "HTTP 429: rate limit exceeded".to_owned(),
+            )),
+        ]));
+        let openai = Arc::new(hermes_llm::FakeTransport::from_steps(vec![
+            hermes_llm::FakeStep::Error(TransportError::Provider("HTTP 500: retry".to_owned())),
+        ]));
+        entries[0].transport = sonnet.clone();
+        entries[1].transport = openai.clone();
+        entries[2].transport = Arc::new(hermes_llm::FakeTransport::from_responses(vec![
+            NormalizedResponse::text("first haiku"),
+            NormalizedResponse::text("second haiku"),
+        ]));
+        let transport = PoolRecordingTransport {
+            inner: Arc::new(hermes_providers::PoolTransport::new(entries).unwrap()),
+            primary: None,
+            fallbacks,
+        };
+        let request = pool_request("main-model");
+        assert_eq!(
+            transport.complete(&request).await.unwrap().text,
+            "first haiku"
+        );
+        assert_eq!(
+            transport.complete(&request).await.unwrap().text,
+            "second haiku"
+        );
+        assert_eq!(sonnet.request_count(), 1);
+        assert_eq!(openai.request_count(), 1);
+        let attempts = transport.inner.attempts();
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|attempt| attempt.model.as_str())
+                .collect::<Vec<_>>(),
+            ["claude-sonnet", "gpt-next", "claude-haiku", "claude-haiku"]
+        );
+        let rows = read_pool_rows(dir.path(), "anthropic");
+        let row = pool_row_by_id(&rows, "shared");
+        assert_eq!(row["request_count"], 2);
+        assert!(row["model_cooldowns"]["claude-sonnet"].as_f64().is_some());
+        assert!(row["model_cooldowns"].get("claude-haiku").is_none());
+    }
+
+    #[tokio::test]
+    async fn overlapping_requests_persist_only_their_own_fallback_picks() {
+        struct InterleavedPrimary {
+            slow_entered: tokio::sync::Notify,
+            release_slow: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for InterleavedPrimary {
+            async fn complete(
+                &self,
+                req: &NormalizedRequest,
+            ) -> Result<NormalizedResponse, TransportError> {
+                if req.model == "slow" {
+                    self.slow_entered.notify_one();
+                    self.release_slow.notified().await;
+                    Ok(NormalizedResponse::text("slow answered"))
+                } else {
+                    Err(TransportError::Provider(
+                        "HTTP 500: primary failed".to_owned(),
+                    ))
+                }
+            }
+
+            async fn stream(
+                &self,
+                req: &NormalizedRequest,
+            ) -> Result<Vec<NormalizedEvent>, TransportError> {
+                self.complete(req)
+                    .await
+                    .map(|response| vec![NormalizedEvent::TextDelta(response.text)])
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: anthropic\n    model: claude-fallback\n",
+        )
+        .unwrap();
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "fallback", "access_token": "fallback-test-key"}
+            ]),
+        );
+        let primary = Arc::new(InterleavedPrimary {
+            slow_entered: tokio::sync::Notify::new(),
+            release_slow: tokio::sync::Notify::new(),
+        });
+        let mut entries = vec![hermes_providers::PoolEntry::new("openai", primary.clone())];
+        let fallbacks = append_fallback_rungs(
+            &mut entries,
+            &mut HashSet::new(),
+            dir.path(),
+            &secrets_with(&[], dir.path()),
+            JudgeWire::OpenAi,
+            "https://api.openai.com/v1",
+            None,
+        );
+        entries[1].transport = fake_complete_ok();
+        let transport = PoolRecordingTransport {
+            inner: Arc::new(hermes_providers::PoolTransport::new(entries).unwrap()),
+            primary: None,
+            fallbacks,
+        };
+
+        let slow_request = pool_request("slow");
+        let (slow, fast) = tokio::join!(transport.complete(&slow_request), async {
+            primary.slow_entered.notified().await;
+            let response = transport.complete(&pool_request("fast")).await;
+            primary.release_slow.notify_one();
+            response
+        });
+        assert_eq!(slow.unwrap().text, "slow answered");
+        assert_eq!(fast.unwrap().text, "ok");
+        let rows = read_pool_rows(dir.path(), "anthropic");
+        assert_eq!(pool_row_by_id(&rows, "fallback")["request_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn pool_persist_retries_unwritten_counts_after_missing_row_and_bad_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rows = serde_json::json!([
+            {"id": "a", "priority": 0, "access_token": "first-test-key"},
+            {"id": "b", "priority": 1, "access_token": "second-test-key"}
+        ]);
+        write_pool_auth(dir.path(), "openai", rows.clone());
+        let prepared = prepare_pool(
+            pool_candidates_at(
+                dir.path(),
+                "openai",
+                JudgeWire::OpenAi,
+                &secrets_with(&[], dir.path()),
+            ),
+            PoolStrategy::FillFirst,
+            Some("gpt-4o"),
+            now_unix_secs() as f64,
+        );
+        let transport = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![
+                Arc::new(hermes_llm::FakeTransport::from_responses(vec![
+                    NormalizedResponse::text("one"),
+                    NormalizedResponse::text("two"),
+                    NormalizedResponse::text("three"),
+                ])),
+                fake_complete_ok(),
+            ],
+        );
+        let request = pool_request("gpt-4o");
+        write_pool_auth(dir.path(), "openai", serde_json::json!([rows[1].clone()]));
+        assert_eq!(transport.complete(&request).await.unwrap().text, "one");
+        assert_eq!(read_pool_rows(dir.path(), "openai").len(), 1);
+
+        let auth = dir.path().join("auth.json");
+        std::fs::write(&auth, b"{").unwrap();
+        assert_eq!(transport.complete(&request).await.unwrap().text, "two");
+        assert_eq!(std::fs::read(&auth).unwrap(), b"{");
+
+        write_pool_auth(dir.path(), "openai", rows);
+        assert_eq!(transport.complete(&request).await.unwrap().text, "three");
+        let final_rows = read_pool_rows(dir.path(), "openai");
+        assert_eq!(pool_row_by_id(&final_rows, "a")["request_count"], 3);
+        assert!(
+            pool_row_by_id(&final_rows, "b")
+                .get("request_count")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_pool_failures_preserve_revocation_and_rotated_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth = |key: &str| {
+            serde_json::json!([
+                {"id": "a", "access_token": key},
+            ])
+        };
+        write_pool_auth(dir.path(), "openai", auth("old-key"));
+        let prepared = prepare_pool(
+            pool_candidates_at(
+                dir.path(),
+                "openai",
+                JudgeWire::OpenAi,
+                &secrets_with(&[], dir.path()),
+            ),
+            PoolStrategy::FillFirst,
+            Some("gpt-4o"),
+            now_unix_secs() as f64,
+        );
+        let terminal = || {
+            recording_transport_for_test(
+                dir.path(),
+                "openai",
+                "gpt-4o",
+                PoolStrategy::FillFirst,
+                &prepared,
+                vec![fake_complete_err(
+                    r#"HTTP 401: {"error":{"code":"token_revoked"}}"#,
+                )],
+            )
+        };
+        let late = recording_transport_for_test(
+            dir.path(),
+            "openai",
+            "gpt-4o",
+            PoolStrategy::FillFirst,
+            &prepared,
+            vec![fake_complete_err("HTTP 500: temporary provider failure")],
+        );
+        let request = pool_request("gpt-4o");
+        terminal()
+            .complete(&request)
+            .await
+            .expect_err("old key revoked");
+        late.complete(&request)
+            .await
+            .expect_err("late result from stale pool");
+        let rows = read_pool_rows(dir.path(), "openai");
+        let row = pool_row_by_id(&rows, "a");
+        assert_eq!(row["last_status"], "dead");
+        assert_eq!(row["last_error_code"], 401);
+        assert_eq!(row["request_count"], 2);
+
+        write_pool_auth(dir.path(), "openai", auth("replacement-key"));
+        terminal()
+            .complete(&request)
+            .await
+            .expect_err("superseded key revoked");
+        let rows = read_pool_rows(dir.path(), "openai");
+        let row = pool_row_by_id(&rows, "a");
+        assert!(pool_row_is_healthy(&row));
+        assert_eq!(row["request_count"], 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_codex_tokens_writes_private_mode_and_preserves_invalid_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        persist_codex_tokens(dir.path(), "test-token", "test-refresh").expect("refresh succeeds");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(persist_codex_tokens(dir.path(), "test-token", "test-refresh").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
     }
 
     #[test]
