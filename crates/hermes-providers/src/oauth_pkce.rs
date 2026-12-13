@@ -40,8 +40,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -360,7 +359,10 @@ fn normalize_url_host(host: &str) -> String {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    unbracketed.to_ascii_lowercase()
+    unbracketed.parse::<Ipv6Addr>().map_or_else(
+        |_| unbracketed.to_ascii_lowercase(),
+        |address| address.to_string(),
+    )
 }
 
 fn parse_endpoint(raw: &str, name: &str) -> Result<ParsedEndpoint, PkceError> {
@@ -450,7 +452,7 @@ fn parse_allow_entry(raw: &str) -> Option<AllowEntry> {
     } else {
         (entry, None)
     };
-    let host = host.trim().to_ascii_lowercase();
+    let host = normalize_url_host(host);
     if host.is_empty() {
         return None;
     }
@@ -767,9 +769,8 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// state validation and a won exchange claim, and any
 /// state/provider error is terminal too. The browser is answered
 /// 200 only when the session claim wins the exchange slot; a loser
-/// gets 409 and the loop reports
-/// [`PkceError::AlreadyExchanged`], so success is never shown
-/// before the claim is won. The listener is consumed and dropped
+/// gets 409 and the loop reports [`PkceError::AlreadyExchanged`]
+/// or [`PkceError::Cancelled`]. The listener is consumed and dropped
 /// (closed) on EVERY exit.
 async fn serve_until_callback<F>(
     listener: TcpListener,
@@ -861,7 +862,7 @@ where
         match validate_callback_params(&params, expected_state) {
             Ok(code) => {
                 let claim = match session {
-                    Some(session) => session.try_claim(Some(code.clone())),
+                    Some(session) => session.claim_callback(&code),
                     None => Ok(()),
                 };
                 match claim {
@@ -1296,40 +1297,34 @@ pub struct PkceSession {
     redirect_path: String,
     local_addr: SocketAddr,
     state: Mutex<SessionState>,
-    closed_flag: AtomicBool,
 }
 
-/// Session lifecycle: `Listening` (no claim yet) → `Claimed`
-/// (exactly one of callback/paste won the exchange slot) →
-/// `Exchanged` (the winning exchange ran); `Closed` is reached
-/// from `Listening` by an explicit close or the deadline. A
-/// claimed session is never clobbered back to `Closed` by a
-/// losing path — its winner still completes the exchange.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionPhase {
+/// A callback reservation carries the code that may spend it.
+/// Direct and pasted exchanges take the slot before any await.
+enum SessionState {
     Listening,
-    Claimed,
-    Exchanged,
+    CallbackClaimed(String),
+    ExchangeStarted,
     Closed,
 }
 
-impl SessionPhase {
-    fn as_str(self) -> &'static str {
+impl SessionState {
+    fn as_str(&self) -> &'static str {
         match self {
-            SessionPhase::Listening => "listening",
-            SessionPhase::Claimed => "claimed",
-            SessionPhase::Exchanged => "exchanged",
-            SessionPhase::Closed => "closed",
+            Self::Listening => "listening",
+            Self::CallbackClaimed(_) => "callback claimed",
+            Self::ExchangeStarted => "exchange started",
+            Self::Closed => "closed",
         }
     }
-}
 
-struct SessionState {
-    phase: SessionPhase,
-    /// Code carried by the winning callback claim, when the
-    /// claim came from the loopback listener; `complete_exchange`
-    /// refuses any other code against a claimed session.
-    claimed_code: Option<String>,
+    fn abort_poll(&self) -> Option<ServePoll> {
+        match self {
+            Self::Listening => None,
+            Self::CallbackClaimed(_) | Self::ExchangeStarted => Some(ServePoll::AlreadyExchanged),
+            Self::Closed => Some(ServePoll::Cancelled),
+        }
+    }
 }
 
 impl fmt::Debug for PkceSession {
@@ -1345,8 +1340,7 @@ impl fmt::Debug for PkceSession {
             .field("redirect_path", &self.redirect_path)
             .field("local_addr", &self.local_addr)
             .field("listener_open", &has_listener)
-            .field("phase", &self.phase().as_str())
-            .field("closed", &self.closed_flag.load(Ordering::SeqCst))
+            .field("phase", &self.lock_state().as_str())
             .finish()
     }
 }
@@ -1375,11 +1369,7 @@ impl PkceSession {
             authorization,
             listener: Mutex::new(Some(listener)),
             local_addr: addr,
-            state: Mutex::new(SessionState {
-                phase: SessionPhase::Listening,
-                claimed_code: None,
-            }),
-            closed_flag: AtomicBool::new(false),
+            state: Mutex::new(SessionState::Listening),
         })
     }
 
@@ -1410,10 +1400,6 @@ impl PkceSession {
         }
     }
 
-    fn phase(&self) -> SessionPhase {
-        self.lock_state().phase
-    }
-
     fn drop_listener(&self) {
         let mut guard = match self.listener.lock() {
             Ok(guard) => guard,
@@ -1424,81 +1410,51 @@ impl PkceSession {
         }
     }
 
-    /// `Listening` → `Claimed`: win the single exchange slot for
-    /// a validated callback code (`Some`) or a paste (`None`,
-    /// exchanged immediately by the claimer). Every later claim
-    /// observes [`PkceError::AlreadyExchanged`]; a closed session
-    /// observes [`PkceError::Cancelled`].
-    fn try_claim(&self, code: Option<String>) -> Result<(), PkceError> {
+    fn claim_callback(&self, code: &str) -> Result<(), PkceError> {
         let mut state = self.lock_state();
-        match state.phase {
-            SessionPhase::Listening => {
-                state.phase = SessionPhase::Claimed;
-                state.claimed_code = code;
-                Ok(())
-            }
-            SessionPhase::Claimed | SessionPhase::Exchanged => Err(PkceError::AlreadyExchanged),
-            SessionPhase::Closed => Err(PkceError::Cancelled),
+        if let Some(abort) = state.abort_poll() {
+            return Err(abort.error());
         }
+        *state = SessionState::CallbackClaimed(code.to_owned());
+        Ok(())
     }
 
-    /// The claim transition behind
-    /// [`complete_exchange`](PkceSession::complete_exchange):
-    /// `Listening` claims and finishes in one step (a direct
-    /// caller that never waited), `Claimed` finishes — refusing
-    /// a code other than the claimed callback's — and
-    /// `Exchanged` refuses a second exchange.
-    fn complete_claim(&self, code: &str) -> Result<(), PkceError> {
-        let mut state = self.lock_state();
-        match state.phase {
-            SessionPhase::Listening => {
-                state.phase = SessionPhase::Exchanged;
-                state.claimed_code = Some(code.to_owned());
-                Ok(())
-            }
-            SessionPhase::Claimed => {
-                let Some(claimed) = state.claimed_code.as_deref() else {
-                    return Err(PkceError::AlreadyExchanged);
-                };
-                if claimed != code {
+    /// `callback_code` is absent for paste, which may only claim
+    /// a still-listening session. A callback reservation can only
+    /// be spent by completing it with the reserved code.
+    fn start_exchange(&self, callback_code: Option<&str>) -> Result<(), PkceError> {
+        {
+            let mut state = self.lock_state();
+            match &*state {
+                SessionState::Listening => {}
+                SessionState::CallbackClaimed(claimed)
+                    if callback_code == Some(claimed.as_str()) => {}
+                SessionState::CallbackClaimed(_) if callback_code.is_some() => {
                     return Err(PkceError::MalformedCallback(
                         "authorization code does not match the claimed callback".to_owned(),
                     ));
                 }
-                state.phase = SessionPhase::Exchanged;
-                Ok(())
+                SessionState::CallbackClaimed(_) | SessionState::ExchangeStarted => {
+                    return Err(PkceError::AlreadyExchanged);
+                }
+                SessionState::Closed => return Err(PkceError::Cancelled),
             }
-            SessionPhase::Exchanged => Err(PkceError::AlreadyExchanged),
-            SessionPhase::Closed => Err(PkceError::Cancelled),
+            *state = SessionState::ExchangeStarted;
         }
-    }
-
-    /// After a paste-claimed exchange ran: `Claimed` →
-    /// `Exchanged`, flag set, listener dropped.
-    fn finish_exchange(&self) {
-        {
-            let mut state = self.lock_state();
-            if state.phase == SessionPhase::Claimed {
-                state.phase = SessionPhase::Exchanged;
-            }
-        }
-        self.closed_flag.store(true, Ordering::SeqCst);
+        // Close before the HTTP request can suspend, including
+        // when the caller drops the exchange future in flight.
         self.drop_listener();
+        Ok(())
     }
 
-    /// Close the loopback listener. Idempotent; a wait in
-    /// progress observes the close and exits
-    /// [`PkceError::Cancelled`] (or
-    /// [`PkceError::AlreadyExchanged`] if the exchange slot was
-    /// already claimed by a paste). Closing never clobbers a
-    /// `Claimed`/`Exchanged` session — the winning path still
-    /// completes its exchange.
+    /// Close the listener. An outstanding unclaimed wait is
+    /// cancelled. A previously reserved or started exchange
+    /// keeps its slot.
     pub fn close(&self) {
-        self.closed_flag.store(true, Ordering::SeqCst);
         {
             let mut state = self.lock_state();
-            if state.phase == SessionPhase::Listening {
-                state.phase = SessionPhase::Closed;
+            if matches!(*state, SessionState::Listening) {
+                *state = SessionState::Closed;
             }
         }
         self.drop_listener();
@@ -1519,13 +1475,8 @@ impl PkceSession {
     /// [`complete_exchange`](PkceSession::complete_exchange)
     /// exactly once. The listener is closed on every exit.
     pub async fn wait_for_callback(&self) -> Result<String, PkceError> {
-        match self.phase() {
-            SessionPhase::Claimed | SessionPhase::Exchanged => {
-                self.close();
-                return Err(PkceError::AlreadyExchanged);
-            }
-            SessionPhase::Closed => return Err(PkceError::Cancelled),
-            SessionPhase::Listening => {}
+        if let Some(abort) = self.lock_state().abort_poll() {
+            return Err(abort.error());
         }
         let listener = {
             let mut guard = match self.listener.lock() {
@@ -1535,23 +1486,17 @@ impl PkceSession {
             guard.take()
         };
         let Some(listener) = listener else {
-            return Err(match self.phase() {
-                SessionPhase::Claimed | SessionPhase::Exchanged => PkceError::AlreadyExchanged,
-                _ => PkceError::Cancelled,
-            });
+            return Err(self
+                .lock_state()
+                .abort_poll()
+                .map_or(PkceError::Cancelled, ServePoll::error));
         };
         let result = serve_until_callback(
             listener,
             &self.authorization.state,
             &self.redirect_path,
             Instant::now() + self.config.timeout,
-            &|| match self.phase() {
-                SessionPhase::Listening => None,
-                SessionPhase::Claimed | SessionPhase::Exchanged => {
-                    Some(ServePoll::AlreadyExchanged)
-                }
-                SessionPhase::Closed => Some(ServePoll::Cancelled),
-            },
+            &|| self.lock_state().abort_poll(),
             Some(self),
         )
         .await;
@@ -1588,11 +1533,8 @@ impl PkceSession {
     where
         C: for<'c> oauth2::AsyncHttpClient<'c>,
     {
-        self.complete_claim(code)?;
-        let result = exchange_code(http_client, &self.config, &self.authorization, code).await;
-        self.closed_flag.store(true, Ordering::SeqCst);
-        self.drop_listener();
-        result
+        self.start_exchange(Some(code))?;
+        exchange_code(http_client, &self.config, &self.authorization, code).await
     }
 
     /// Serve until a valid callback arrives, then exchange its
@@ -1613,10 +1555,8 @@ impl PkceSession {
     /// claimed it, returns [`PkceError::AlreadyExchanged`] and
     /// exchanges nothing; if the session was closed first,
     /// returns [`PkceError::Cancelled`] and exchanges nothing.
-    /// The listener is closed on every exit, success or refusal
-    /// (mirrors Python `submit_code`'s `finally: close()`),
-    /// without clobbering a session another path claimed — its
-    /// winner still completes the exchange.
+    /// The winner closes the listener before starting the HTTP
+    /// request. A parse refusal closes an unclaimed session.
     pub async fn submit_code<C>(
         &self,
         http_client: &C,
@@ -1625,31 +1565,15 @@ impl PkceSession {
     where
         C: for<'c> oauth2::AsyncHttpClient<'c>,
     {
-        let result = match parse_pasted_code(raw_code_or_url, &self.authorization.state) {
-            Ok(code) => match self.try_claim(None) {
-                Ok(()) => {
-                    let exchanged =
-                        exchange_code(http_client, &self.config, &self.authorization, &code).await;
-                    self.finish_exchange();
-                    exchanged
-                }
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
+        let code = match parse_pasted_code(raw_code_or_url, &self.authorization.state) {
+            Ok(code) => code,
+            Err(error) => {
+                self.close();
+                return Err(error);
+            }
         };
-        self.close();
-        result
-    }
-}
-
-impl Drop for PkceSession {
-    fn drop(&mut self) {
-        self.closed_flag.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.listener.lock()
-            && let Some(listener) = guard.take()
-        {
-            drop(listener);
-        }
+        self.start_exchange(None)?;
+        exchange_code(http_client, &self.config, &self.authorization, &code).await
     }
 }
 
@@ -2821,9 +2745,14 @@ mod tests {
             "http://[::1]:8080/authorize",
             "http://[::1]:8080/token",
         );
-        cfg.allowed_hosts = vec!["[::1]:8080".to_owned()];
-        cfg.validate_config()
-            .expect("bracketed IPv6 loopback allowed");
+        for allow in ["[::1]:8080", "http://[::1]:8080", "[0:0:0:0:0:0:0:1]:8080"] {
+            cfg.allowed_hosts = vec![allow.to_owned()];
+            cfg.validate_config()
+                .expect("equivalent IPv6 origins match");
+        }
+        cfg.token_url = "http://[::1]:8081/token".to_owned();
+        assert!(cfg.validate_config().is_err());
+        cfg.token_url = "http://[::1]:8080/token".to_owned();
         assert_loopback_redirect("http://[::1]:9000/callback")
             .expect("IPv6 loopback redirect allowed");
         begin_pkce(&cfg, "http://[::1]:9000/callback").expect("IPv6 begin_pkce succeeds");
@@ -2888,6 +2817,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_paste_exchange_closes_listener_and_keeps_slot_spent() {
+        let session = start_session(Duration::from_secs(5)).await;
+        let addr = session.local_addr();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let in_exchange = entered.clone();
+        let paste_session = session.clone();
+        let paste = tokio::spawn(async move {
+            let client = move |_: oauth2::HttpRequest| {
+                in_exchange.notify_one();
+                std::future::pending::<Result<oauth2::HttpResponse, std::convert::Infallible>>()
+            };
+            paste_session.submit_code(&client, "paste-code").await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("paste reached token exchange");
+        paste.abort();
+        assert!(paste.await.unwrap_err().is_cancelled());
+        match TcpStream::connect(addr).await {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused),
+            Ok(_) => panic!("exchange left its listener open"),
+        }
+        let counter = Counter::default();
+        let client = FakeTokenClient::respond(counter.clone(), 500, None, Vec::new());
+        assert!(matches!(
+            session.complete_exchange(&client, "second-code").await,
+            Err(PkceError::AlreadyExchanged)
+        ));
+        assert_eq!(*counter.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn callback_after_close_returns_cancelled_not_already_exchanged() {
         let (listener, redirect_uri) = bind_loopback().await.unwrap();
         let session = start_session(Duration::from_secs(5)).await;
@@ -2906,7 +2867,13 @@ mod tests {
         .await
         .expect_err("closed session must reject callback as Cancelled");
         assert!(matches!(err, PkceError::Cancelled), "{err:?}");
-        let resp = drive.await.expect("drive");
-        assert!(resp.contains("cancelled"), "{resp}");
+        let response = drive.await.expect("drive");
+        assert_eq!(
+            response
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1)),
+            Some("409")
+        );
     }
 }

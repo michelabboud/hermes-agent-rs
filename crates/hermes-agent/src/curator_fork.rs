@@ -26,7 +26,9 @@
 //! ensure/append/load from memory, which is all the loop needs.)
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -241,65 +243,42 @@ impl CuratorTransport {
     }
 }
 
-/// Env-var name referenced by a whole-value `api_key` reference
-/// (`env:<VAR>`, `${env:<VAR>}`, or `${<VAR>}`), when the value is
-/// such a reference. Dashboard-saved configs store `env:<VAR>`
-/// references instead of literal credentials; the raw string must
-/// never be sent as the credential itself.
+/// Return the variable name in a whole-value environment reference.
 pub fn aux_api_key_env_var(raw: &str) -> Option<String> {
-    let value = raw.trim();
-    let var = value
-        .strip_prefix("env:")
-        .or_else(|| {
-            value
-                .strip_prefix("${env:")
-                .and_then(|rest| rest.strip_suffix('}'))
-        })
-        .or_else(|| {
-            value
-                .strip_prefix("${")
-                .and_then(|rest| rest.strip_suffix('}'))
-        })?;
-    let var = var.trim();
-    (!var.is_empty()).then(|| var.to_owned())
+    aux_api_key_reference(raw)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
-fn is_empty_aux_env_ref(raw: &str) -> bool {
+fn aux_api_key_reference(raw: &str) -> Option<&str> {
     let value = raw.trim();
-    value.starts_with("env:") || (value.starts_with("${") && value.ends_with('}'))
+    if let Some(name) = value.strip_prefix("env:") {
+        return Some(name.trim());
+    }
+    let name = value.strip_prefix("${")?.strip_suffix('}')?;
+    Some(name.strip_prefix("env:").unwrap_or(name).trim())
 }
 
-/// Resolve an `auxiliary.curator` `api_key` against the profile
-/// secrets snapshot: a whole-value env reference resolves through
-/// `secrets` (never the literal reference string), a literal passes
-/// through trimmed, and an unresolved (or empty `env:`/`${}`) reference
-/// is `Err(var_name)` (never a value) so the caller can skip before
-/// any model request.
+/// Resolve a whole-value reference against the profile snapshot.
+/// An error names the missing variable, with a marker for an empty reference.
 pub(crate) fn expand_aux_api_key(raw: &str, secrets: &ProfileSecrets) -> Result<String, String> {
-    match aux_api_key_env_var(raw) {
-        Some(var) => secrets
-            .get(&var)
+    match aux_api_key_reference(raw) {
+        Some("") => Err("<empty>".to_owned()),
+        Some(name) => secrets
+            .get(name)
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
-            .ok_or(var),
-        None if is_empty_aux_env_ref(raw) => Err("<empty>".to_owned()),
+            .ok_or_else(|| name.to_owned()),
         None => Ok(raw.trim().to_owned()),
     }
 }
 
-/// The env-var name of an unresolved `api_key` env reference in
-/// `auxiliary.curator` at `home` against `secrets`, when one
-/// exists. `None` for literal keys and resolving references.
+/// Report the unresolved environment reference in the curator configuration.
 pub fn unresolved_aux_api_key_env_ref(home: &Path, secrets: &ProfileSecrets) -> Option<String> {
     let cfg = config_aux_curator_at(home);
-    let Some(var) = aux_api_key_env_var(&cfg.api_key) else {
-        return is_empty_aux_env_ref(&cfg.api_key).then(|| "<empty>".to_owned());
-    };
-    match secrets.get(&var).map(str::trim).filter(|v| !v.is_empty()) {
-        Some(_) => None,
-        None => Some(var),
-    }
+    aux_api_key_reference(&cfg.api_key)?;
+    expand_aux_api_key(&cfg.api_key, secrets).err()
 }
 
 /// Build the consolidation judge from `auxiliary.curator`
@@ -328,22 +307,19 @@ pub fn make_curator_consolidator(
         );
         return None;
     };
-    // An `env:<VAR>` api_key is a reference, not a credential:
-    // resolve it through the profile secrets snapshot, and skip
-    // the judge entirely (named by variable name only) when the
-    // reference does not resolve — the literal reference string
-    // is never used as a key, and no other credential substitutes.
-    let aux_key = match expand_aux_api_key(&cfg.api_key, secrets) {
-        Ok(key) => key,
-        Err(var) => {
-            eprintln!(
-                "warning: auxiliary.curator api_key references env:{var}, which is not set \
-                 for this profile; curator consolidation is unavailable."
-            );
-            return None;
+    let key = if cfg.api_key.trim().is_empty() {
+        resolve_judge_key(wire, "", profile_home, secrets)?
+    } else {
+        match expand_aux_api_key(&cfg.api_key, secrets) {
+            Ok(key) => key,
+            Err(var) => {
+                eprintln!(
+                    "warning: auxiliary.curator api_key references env:{var}, which is not set                      for this profile; curator consolidation is unavailable."
+                );
+                return None;
+            }
         }
     };
-    let key = resolve_judge_key(wire, &aux_key, profile_home, secrets)?;
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
     let effort_word = cfg.reasoning_effort.trim().to_lowercase();
     let reasoning_effort = VALID_REASONING_EFFORTS
@@ -373,252 +349,480 @@ pub fn curator_staging_registry(
     read_roots: &[PathBuf],
 ) -> Result<hermes_tools::HermesToolRegistry, String> {
     let registry = hermes_tools::HermesToolRegistry::with_base_dir(staging_dir.to_path_buf());
-    let staging_pin = pin_root(staging_dir);
-    let mut read_pins: Vec<PathBuf> = read_roots.iter().map(|r| pin_root(r)).collect();
-    if !read_pins.contains(&staging_pin) {
-        read_pins.push(staging_pin.clone());
+    let staging = PinnedRoot::open(staging_dir).map_err(|e| {
+        format!(
+            "cannot open curator staging directory {}: {e}",
+            staging_dir.display()
+        )
+    })?;
+    let mut read_pins = pin_read_roots(read_roots).map_err(|e| e.to_string())?;
+    if !read_pins
+        .iter()
+        .any(|root| root.declared == staging.declared)
+    {
+        read_pins.push(staging.clone());
     }
+    let base = staging.declared.clone();
     registry
         .register_with_handler(
             hermes_tools::read_file_spec(),
-            rooted_read_handler(read_pins, staging_pin.clone()),
+            rooted_read_handler(read_pins, base.clone()),
         )
         .map_err(|e| e.to_string())?;
-    let staging_only = vec![staging_pin.clone()];
+    let staging_only = vec![staging];
     registry
         .register_with_handler(
             hermes_tools::file_write_spec(),
-            rooted_write_handler(staging_only.clone(), staging_pin.clone()),
+            rooted_write_handler(staging_only.clone(), base.clone()),
         )
         .map_err(|e| e.to_string())?;
     registry
         .register_with_handler(
             hermes_tools::file_patch_spec(),
-            rooted_patch_handler(staging_only, staging_pin),
+            rooted_patch_handler(staging_only, base),
         )
         .map_err(|e| e.to_string())?;
     Ok(registry)
 }
 
-/// Canonical form of `path` (lexical fallback when it does not
-/// exist yet): the pinned root identity every rooted op checks
-/// against.
-fn pin_root(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+#[derive(Clone)]
+struct PinnedRoot {
+    declared: PathBuf,
+    canonical: PathBuf,
+    directory: Arc<File>,
 }
 
-fn matching_root(roots: &[PathBuf], resolved: &Path) -> Option<PathBuf> {
-    roots
-        .iter()
-        .find(|root| resolved.starts_with(root))
-        .cloned()
+impl PinnedRoot {
+    fn open(path: &Path) -> io::Result<Self> {
+        let declared = normalize_tool_path(&std::path::absolute(path)?);
+        let canonical = fs::canonicalize(&declared)?;
+        let directory = Arc::new(open_directory(&canonical)?);
+        Ok(Self {
+            declared,
+            canonical,
+            directory,
+        })
+    }
 }
 
-/// Resolve `candidate` inside the pinned `roots` (relative paths
-/// join `base`) and refuse any symlinked component at or below
-/// the matched root. Returns `(matched root, resolved path)`.
-/// A symlinked subdir pointing outside resolves outside in
-/// [`hermes_skills::ensure_path_within_roots`] and is refused
-/// there; a dangling or in-root symlink component the prefix
-/// canonicalization cannot see is refused by the walk.
-fn resolve_rooted(
-    roots: &[PathBuf],
-    base: &Path,
-    candidate: &Path,
-) -> Result<(PathBuf, PathBuf), String> {
-    let resolved = hermes_skills::ensure_path_within_roots(roots, base, candidate)?;
-    let root = matching_root(roots, &resolved).ok_or_else(|| {
-        format!(
-            "path {} resolves outside the allowed roots",
-            candidate.display()
-        )
-    })?;
-    let mut cur = root.clone();
-    if let Ok(relative) = resolved.strip_prefix(&root) {
-        for component in relative.components() {
-            cur.push(component.as_os_str());
-            match std::fs::symlink_metadata(&cur) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!(
-                        "path {} has a symlinked component at {}; refusing to follow it",
-                        candidate.display(),
-                        cur.display()
-                    ));
-                }
-                Ok(_) => {}
-                // Missing component: nothing deeper can exist yet.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(format!("cannot inspect {}: {e}", cur.display())),
+fn pin_read_roots(roots: &[PathBuf]) -> io::Result<Vec<PinnedRoot>> {
+    let mut pinned = Vec::new();
+    for path in roots {
+        match PinnedRoot::open(path) {
+            Ok(root) => pinned.push(root),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot open {}: {error}", path.display()),
+                ));
             }
         }
     }
-    Ok((root, resolved))
+    Ok(pinned)
 }
 
-/// Verify an opened file still is the confined target: its
-/// canonical path sits under a pinned root and (unix) its
-/// dev/inode match the canonical path's, so a component swapped
-/// between the walk and the open is refused before bytes move.
-/// Residual: a swap between this verification and the read/write
-/// itself is not observable without `openat`; the fork model has
-/// no code-execution tool to race it, so it needs a concurrent
-/// local writer against the staging dir.
-fn verify_opened_file(path: &Path, roots: &[PathBuf], file: &std::fs::File) -> Result<(), String> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|e| format!("cannot resolve opened path {}: {e}", path.display()))?;
-    if matching_root(roots, &canonical).is_none() {
-        return Err(format!(
-            "path {} resolves outside the allowed roots",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let opened = file
-            .metadata()
-            .map_err(|e| format!("cannot stat opened file: {e}"))?;
-        let canonical_meta = std::fs::metadata(&canonical)
-            .map_err(|e| format!("cannot stat {}: {e}", canonical.display()))?;
-        if (opened.dev(), opened.ino()) != (canonical_meta.dev(), canonical_meta.ino()) {
-            return Err(format!(
-                "path {} changed while it was being opened; refusing the operation",
-                path.display()
-            ));
+fn normalize_tool_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
         }
     }
-    #[cfg(not(unix))]
-    let _ = file;
+    normalized
+}
+
+fn resolve_rooted<'a>(
+    roots: &'a [PinnedRoot],
+    base: &Path,
+    candidate: &Path,
+) -> io::Result<(&'a PinnedRoot, PathBuf)> {
+    let joined = normalize_tool_path(&base.join(candidate));
+    roots
+        .iter()
+        .filter_map(|root| {
+            let relative = joined
+                .strip_prefix(&root.declared)
+                .or_else(|_| joined.strip_prefix(&root.canonical))
+                .ok()?;
+            Some((root, relative))
+        })
+        .min_by_key(|(_, relative)| relative.components().count())
+        .map(|(root, relative)| (root, relative.to_path_buf()))
+        .ok_or_else(|| refused("path resolves outside the allowed roots"))
+}
+
+fn refused(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn checked_metadata(path: &Path) -> io::Result<Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_link(&metadata) {
+        return Err(refused("symbolic links and reparse points are refused"));
+    }
+    Ok(metadata)
+}
+
+fn safe_open_options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Linux UAPI values for O_NOFOLLOW and O_NONBLOCK. Nonblocking
+        // open also protects against a regular file swapped for a FIFO.
+        let no_follow = if cfg!(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )) {
+            0x8000
+        } else {
+            0x20000
+        };
+        let nonblock = if cfg!(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )) {
+            0x80
+        } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+            0x4000
+        } else {
+            0x800
+        };
+        opts.custom_flags(no_follow | nonblock);
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        const O_NOFOLLOW: i32 = 0x100;
+        const O_NONBLOCK: i32 = 0x4;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.read(true);
+    opts
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    if !checked_metadata(path)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let mut opts = safe_open_options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.read(true).open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    verify_opened_file(path, &file)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            data: *mut c_void,
+            bytes: u32,
+        ) -> i32;
+    }
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let mut info = FileIdInfo {
+        volume_serial_number: 0,
+        file_id: [0; 16],
+    };
+    // The live handle is borrowed for the call and the output
+    // buffer has the layout and size of Windows FILE_ID_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.volume_serial_number, info.file_id))
+}
+
+fn verify_opened_file(path: &Path, file: &File) -> io::Result<Metadata> {
+    let opened = file.metadata()?;
+    if is_link(&opened) {
+        return Err(refused("opened a symbolic link or reparse point"));
+    }
+    let current = checked_metadata(path)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt as _;
+        (opened.dev(), opened.ino()) == (current.dev(), current.ino())
+    };
+    #[cfg(windows)]
+    let same = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        let by_name = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        !is_link(&by_name.metadata()?) && windows_file_id(&by_name)? == windows_file_id(file)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let same = false;
+
+    if !same || opened.is_dir() != current.is_dir() || opened.is_file() != current.is_file() {
+        return Err(refused("path changed while it was being opened"));
+    }
+    Ok(opened)
+}
+
+fn child_path(directory: &File, named_parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        let _ = named_parent;
+        PathBuf::from("/proc/self/fd")
+            .join(directory.as_raw_fd().to_string())
+            .join(name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = directory;
+        named_parent.join(name)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod darwin_at {
+    use std::ffi::{CString, OsStr, c_char, c_int};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    unsafe extern "C" {
+        fn openat(dir: c_int, name: *const c_char, flags: c_int, ...) -> c_int;
+        fn mkdirat(dir: c_int, name: *const c_char, mode: u16) -> c_int;
+    }
+
+    const O_RDWR: c_int = 0x2;
+    const O_NONBLOCK: c_int = 0x4;
+    const O_NOFOLLOW: c_int = 0x100;
+    const O_CREAT: c_int = 0x200;
+    const O_EXCL: c_int = 0x800;
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    const O_CLOEXEC: c_int = 0x0100_0000;
+
+    fn name_to_c(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+
+    fn open(parent: &File, name: &OsStr, flags: c_int) -> io::Result<File> {
+        let name = name_to_c(name)?;
+        // The parent descriptor and child name are live. The Darwin
+        // mode_t (u16) is passed as a C int in the variadic argument.
+        let fd = unsafe {
+            openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0o666_i32,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat just returned this owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn open_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+        open(parent, name, O_DIRECTORY)
+    }
+
+    pub(super) fn mkdir(parent: &File, name: &OsStr) -> io::Result<()> {
+        let name = name_to_c(name)?;
+        // SAFETY: parent and the C string are valid for the call.
+        let status = unsafe { mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_file(
+        parent: &File,
+        name: &OsStr,
+        write: bool,
+        create_new: bool,
+    ) -> io::Result<File> {
+        let access = if write { O_RDWR } else { 0 };
+        let creation = if create_new { O_CREAT | O_EXCL } else { 0 };
+        open(parent, name, access | creation)
+    }
+}
+
+fn open_rooted_file(
+    root: &PinnedRoot,
+    relative: &Path,
+    write: bool,
+    create: bool,
+) -> io::Result<(File, bool)> {
+    let parent = relative
+        .parent()
+        .ok_or_else(|| refused("expected a path to a file"))?;
+    let name = relative
+        .file_name()
+        .ok_or_else(|| refused("expected a path to a file"))?;
+    #[cfg(windows)]
+    if relative
+        .components()
+        .any(|part| part.as_os_str().to_string_lossy().contains(':'))
+    {
+        return Err(refused("alternate data streams are refused"));
+    }
+
+    verify_opened_file(&root.canonical, &root.directory)?;
+    // Hold each ancestor open through leaf lookup. On Linux each
+    // lookup is relative to the already opened parent descriptor.
+    // Windows directory handles deny concurrent rename and write sharing.
+    let mut directories = Vec::new();
+    let mut dir = root.directory.as_ref();
+    let mut named_dir = root.canonical.clone();
+    let mut created_parent = false;
+    for component in parent.components() {
+        let name = component.as_os_str();
+        let child = child_path(dir, &named_dir, name);
+        #[cfg(target_vendor = "apple")]
+        let open_child = || darwin_at::open_dir(dir, name);
+        #[cfg(not(target_vendor = "apple"))]
+        let open_child = || open_directory(&child);
+        let next = match open_child() {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
+                #[cfg(target_vendor = "apple")]
+                let created = darwin_at::mkdir(dir, name);
+                #[cfg(not(target_vendor = "apple"))]
+                let created = fs::create_dir(&child);
+                match created {
+                    Ok(()) => created_parent = true,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                open_child()?
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(target_vendor = "apple")]
+        verify_opened_file(&child, &next)?;
+        named_dir.push(name);
+        directories.push(next);
+        dir = directories.last().expect("directory just opened");
+    }
+
+    let path = child_path(dir, &named_dir, name);
+    let create_new = match checked_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => false,
+        Ok(_) => return Err(refused("expected a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && create => true,
+        Err(error) => return Err(error),
+    };
+    #[cfg(target_vendor = "apple")]
+    let file = darwin_at::open_file(dir, name, write, create_new)?;
+    #[cfg(not(target_vendor = "apple"))]
+    let file = safe_open_options()
+        .write(write)
+        .create_new(create_new)
+        .open(&path)?;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        windows,
+        target_vendor = "apple"
+    )))]
+    if !fs::canonicalize(&path)?.starts_with(&root.canonical) {
+        return Err(refused("opened file resolves outside the pinned root"));
+    }
+    let opened = verify_opened_file(&path, &file)?;
+    if !opened.is_file() {
+        return Err(refused("opened target is not a regular file"));
+    }
+    #[cfg(unix)]
+    if write {
+        use std::os::unix::fs::MetadataExt as _;
+        if opened.nlink() != 1 {
+            return Err(refused("writing through a hard link is refused"));
+        }
+    }
+    Ok((file, created_parent))
+}
+
+fn overwrite_verified_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.rewind()?;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    file.rewind()?;
+    let mut actual = Vec::new();
+    file.read_to_end(&mut actual)?;
+    if actual != bytes {
+        return Err(io::Error::other(
+            "written file content differs from the requested content",
+        ));
+    }
     Ok(())
 }
 
-/// Create `resolved`'s parent chain component-wise under `root`,
-/// refusing symlinked components; returns whether any directory
-/// was created.
-fn create_parents_rooted(root: &Path, resolved: &Path) -> Result<bool, String> {
-    let Some(parent) = resolved.parent() else {
-        return Ok(false);
-    };
-    let Ok(relative) = parent.strip_prefix(root) else {
-        return Err(format!(
-            "path {} resolves outside the allowed roots",
-            resolved.display()
-        ));
-    };
-    let mut cur = root.to_path_buf();
-    let mut created = false;
-    for component in relative.components() {
-        cur.push(component.as_os_str());
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "path {} has a symlinked component at {}; refusing to follow it",
-                    resolved.display(),
-                    cur.display()
-                ));
-            }
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(format!(
-                    "cannot create {}: component is not a directory",
-                    cur.display()
-                ));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur)
-                    .map_err(|e| format!("cannot create {}: {e}", cur.display()))?;
-                created = true;
-            }
-            Err(e) => return Err(format!("cannot inspect {}: {e}", cur.display())),
-        }
-    }
-    Ok(created)
-}
-
-/// Open `resolved` read-only as a verified regular file and read
-/// its bytes from the verified handle.
-fn rooted_read_bytes(roots: &[PathBuf], resolved: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let meta =
-        std::fs::symlink_metadata(resolved).map_err(|e| format!("Failed to read file: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "Cannot read '{}': not a regular file",
-            resolved.display()
-        ));
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .open(resolved)
-        .map_err(|e| format!("Failed to read file: {e}"))?;
-    verify_opened_file(resolved, roots, &file)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read file: {e}"))?;
-    Ok(bytes)
-}
-
-/// Write `bytes` to `resolved` under `root`: parents are created
-/// component-wise, a final-component symlink is refused, and the
-/// opened file is verified confined before truncation/writing.
-/// Returns whether parent directories were created.
-fn rooted_write_bytes(
-    roots: &[PathBuf],
-    root: &Path,
-    resolved: &Path,
-    bytes: &[u8],
-) -> Result<bool, String> {
-    use std::io::Write as _;
-    let existed = match std::fs::symlink_metadata(resolved) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "path {} is a symlink; refusing to write through it",
-                    resolved.display()
-                ));
-            }
-            if meta.is_dir() {
-                return Err(format!(
-                    "Failed to write file: {}: Is a directory",
-                    resolved.display()
-                ));
-            }
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("Failed to stat file: {e}")),
-    };
-    let dirs_created = create_parents_rooted(root, resolved)?;
-    // Never open with `create(true)` without `O_EXCL`: an existing
-    // target opens with `create(false)` (fails if swapped to a
-    // dangling symlink), and a missing target opens with
-    // `create_new(true)` (`O_CREAT|O_EXCL`, which refuses dangling
-    // symlinks atomically). Truncation happens only after
-    // `verify_opened_file` confirms the confined target.
-    let mut file = if existed {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(false)
-            .truncate(false)
-            .open(resolved)
-    } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(resolved)
-    }
-    .map_err(|e| format!("Failed to write file: {e}"))?;
-    verify_opened_file(resolved, roots, &file)?;
-    file.set_len(0)
-        .map_err(|e| format!("Failed to write file: {e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("Failed to write file: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("Failed to write file: {e}"))?;
-    Ok(dirs_created)
-}
-
-fn rooted_read_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::ToolHandler {
+fn rooted_read_handler(roots: Vec<PinnedRoot>, base: PathBuf) -> hermes_tools::ToolHandler {
     hermes_tools::handler_fn(move |args: serde_json::Value| {
         let roots = roots.clone();
         let base = base.clone();
@@ -629,63 +833,106 @@ fn rooted_read_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::Tool
                 }));
             };
             let path_text = path_text.to_owned();
-            let resolved = match resolve_rooted(&roots, &base, Path::new(&path_text)) {
-                Ok((_, resolved)) => resolved,
-                Err(e) => {
-                    return Ok(serde_json::json!({"error": format!("read_file: {e}")}));
+            let (root, relative) = match resolve_rooted(&roots, &base, Path::new(&path_text)) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return Ok(serde_json::json!({"error": format!("read_file: {error}")}));
                 }
             };
-            let bytes = match rooted_read_bytes(&roots, &resolved) {
-                Ok(bytes) => bytes,
-                Err(e)
-                    if e.starts_with("Failed to read file:")
-                        && std::fs::symlink_metadata(&resolved).is_err() =>
-                {
+            let mut file = match open_rooted_file(root, &relative, false, false) {
+                Ok((file, _)) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(serde_json::json!({
                         "error": format!("File not found: {path_text}"),
                         "not_found": true,
                     }));
                 }
-                Err(e) => return Ok(serde_json::json!({"error": e})),
+                Err(error) => {
+                    return Ok(
+                        serde_json::json!({"error": format!("Failed to open file: {error}")}),
+                    );
+                }
             };
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut bytes = Vec::new();
+            if let Err(error) = file.read_to_end(&mut bytes) {
+                return Ok(serde_json::json!({"error": format!("Failed to read file: {error}")}));
+            }
+            let sample = &bytes[..bytes.len().min(8192)];
+            let invalid_sample = std::str::from_utf8(sample)
+                .is_err_and(|error| error.error_len().is_some() || sample.len() == bytes.len());
+            if sample.contains(&0) || invalid_sample {
+                return Ok(serde_json::json!({
+                    "error": format!("Cannot read binary file '{path_text}'"),
+                    "file_size": bytes.len(),
+                    "is_binary": true,
+                    "not_found": false,
+                }));
+            }
+            let text = String::from_utf8_lossy(&bytes);
             let offset = args
                 .get("offset")
                 .and_then(serde_json::Value::as_i64)
-                .unwrap_or(1)
-                .max(1);
+                .unwrap_or(1);
             let limit = args
                 .get("limit")
                 .and_then(serde_json::Value::as_i64)
-                .unwrap_or(2000)
-                .clamp(1, 2000);
+                .unwrap_or(hermes_tools::DEFAULT_READ_LIMIT)
+                .clamp(1, hermes_tools::MAX_READ_LINES) as usize;
             let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let lines: Vec<&str> = body.lines().collect();
-            let total_lines = lines.len() as u64;
-            let from = ((offset - 1).max(0) as usize).min(lines.len());
-            let to = (from + limit as usize).min(lines.len());
+            let total_lines = body.lines().count();
+            let (from, count) = if offset < 0 {
+                let tail = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
+                (total_lines.saturating_sub(tail), limit.min(tail))
+            } else {
+                let from = usize::try_from(offset.saturating_sub(1).max(0))
+                    .unwrap_or(usize::MAX)
+                    .min(total_lines);
+                (from, limit)
+            };
             let mut formatted = String::new();
-            for (index, line) in lines[from..to].iter().enumerate() {
-                if index > 0 {
+            let mut used_chars = 0;
+            let mut next = from;
+            let mut truncated_lines = false;
+            for (index, line) in body.lines().enumerate().skip(from).take(count) {
+                let mut page_line = format!("{}|", index + 1);
+                let mut chars = line.chars();
+                page_line.extend(chars.by_ref().take(hermes_tools::MAX_LINE_LENGTH));
+                let clipped = chars.next().is_some();
+                if clipped {
+                    page_line.push_str("... [truncated]");
+                }
+                let needed = page_line.chars().count() + usize::from(next > from);
+                if used_chars + needed > hermes_tools::MAX_READ_CHARS {
+                    break;
+                }
+                if next > from {
                     formatted.push('\n');
                 }
-                formatted.push_str(&format!("{}|{}", offset as usize + index, line));
+                formatted.push_str(&page_line);
+                used_chars += needed;
+                truncated_lines |= clipped;
+                next = index + 1;
             }
-            let truncated = (to as u64) < total_lines;
-            Ok(serde_json::json!({
+            let truncated = next < total_lines;
+            let mut payload = serde_json::json!({
                 "content": formatted,
                 "total_lines": total_lines,
                 "file_size": bytes.len(),
                 "truncated": truncated,
+                "truncated_lines": truncated_lines,
                 "is_binary": false,
                 "is_image": false,
                 "not_found": false,
-            }))
+            });
+            if truncated {
+                payload["next_offset"] = serde_json::json!(next + 1);
+            }
+            Ok(payload)
         }
     })
 }
 
-fn rooted_write_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::ToolHandler {
+fn rooted_write_handler(roots: Vec<PinnedRoot>, base: PathBuf) -> hermes_tools::ToolHandler {
     hermes_tools::handler_fn(move |args: serde_json::Value| {
         let roots = roots.clone();
         let base = base.clone();
@@ -709,20 +956,27 @@ fn rooted_write_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::Too
             };
             let path_text = path_text.to_owned();
             let content = content.to_owned();
-            let (root, resolved) = match resolve_rooted(&roots, &base, Path::new(&path_text)) {
+            let (root, relative) = match resolve_rooted(&roots, &base, Path::new(&path_text)) {
                 Ok(pair) => pair,
-                Err(e) => return Ok(err_payload(format!("write_file: {e}"))),
+                Err(error) => return Ok(err_payload(format!("write_file: {error}"))),
             };
-            // Preserve BOM / CRLF of an existing target (the
-            // `hermes-tools` write semantics the fork prompts
-            // were written against), read through the rooted door.
-            let (has_bom, crlf) = match rooted_read_bytes(&roots, &resolved) {
-                Ok(existing) => (
-                    existing.starts_with(&[0xEF, 0xBB, 0xBF]),
-                    String::from_utf8_lossy(&existing).contains("\r\n"),
-                ),
-                Err(_) => (false, false),
+            let (mut file, dirs_created) = match open_rooted_file(root, &relative, true, true) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    return Ok(err_payload(format!(
+                        "Failed to open file for writing: {error}"
+                    )));
+                }
             };
+            // Preserve the encoding conventions of the very file being written.
+            let mut existing = Vec::new();
+            if let Err(error) = file.read_to_end(&mut existing) {
+                return Ok(err_payload(format!(
+                    "Failed to read existing file: {error}"
+                )));
+            }
+            let has_bom = existing.starts_with(&[0xEF, 0xBB, 0xBF]);
+            let crlf = existing.windows(2).any(|pair| pair == b"\r\n");
             let mut body = content;
             if crlf {
                 body = body
@@ -734,19 +988,10 @@ fn rooted_write_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::Too
                 body.insert(0, '\u{feff}');
             }
             let bytes = body.as_bytes();
-            let dirs_created = match rooted_write_bytes(&roots, &root, &resolved, bytes) {
-                Ok(created) => created,
-                Err(e) => return Ok(err_payload(e)),
-            };
-            match rooted_read_bytes(&roots, &resolved) {
-                Ok(on_disk) if on_disk.as_slice() == bytes => {}
-                _ => {
-                    return Ok(err_payload(format!(
-                        "Write verification failed for {}: on-disk content differs from intended write",
-                        resolved.display()
-                    )));
-                }
+            if let Err(error) = overwrite_verified_file(&mut file, bytes) {
+                return Ok(err_payload(format!("Failed to write file: {error}")));
             }
+            let resolved = root.canonical.join(relative);
             Ok(serde_json::json!({
                 "bytes_written": bytes.len(),
                 "dirs_created": dirs_created,
@@ -758,7 +1003,7 @@ fn rooted_write_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::Too
     })
 }
 
-fn rooted_patch_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::ToolHandler {
+fn rooted_patch_handler(roots: Vec<PinnedRoot>, base: PathBuf) -> hermes_tools::ToolHandler {
     hermes_tools::handler_fn(move |args: serde_json::Value| {
         let roots = roots.clone();
         let base = base.clone();
@@ -786,16 +1031,22 @@ fn rooted_patch_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::Too
             let path_text = path_text.to_owned();
             let old_string = old_string.to_owned();
             let new_string = new_string.to_owned();
-            let (root, resolved) = match resolve_rooted(&roots, &base, Path::new(&path_text)) {
+            let (root, relative) = match resolve_rooted(&roots, &base, Path::new(&path_text)) {
                 Ok(pair) => pair,
-                Err(e) => return Ok(err_payload(format!("patch: {e}"))),
+                Err(error) => return Ok(err_payload(format!("patch: {error}"))),
             };
-            let data = match rooted_read_bytes(&roots, &resolved) {
-                Ok(data) => data,
-                Err(_) => {
-                    return Ok(err_payload(format!("Failed to read file: {path_text}")));
+            let (mut file, _) = match open_rooted_file(root, &relative, true, false) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    return Ok(err_payload(format!(
+                        "Failed to open file for patching: {error}"
+                    )));
                 }
             };
+            let mut data = Vec::new();
+            if let Err(error) = file.read_to_end(&mut data) {
+                return Ok(err_payload(format!("Failed to read file: {error}")));
+            }
             let has_bom = data.starts_with(&[0xEF, 0xBB, 0xBF]);
             let raw = String::from_utf8_lossy(&data).into_owned();
             let bomless = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -820,9 +1071,10 @@ fn rooted_patch_handler(roots: Vec<PathBuf>, base: PathBuf) -> hermes_tools::Too
             } else {
                 replaced
             };
-            if let Err(e) = rooted_write_bytes(&roots, &root, &resolved, body.as_bytes()) {
-                return Ok(err_payload(format!("Failed to write changes: {e}")));
+            if let Err(error) = overwrite_verified_file(&mut file, body.as_bytes()) {
+                return Ok(err_payload(format!("Failed to write changes: {error}")));
             }
+            let resolved = root.canonical.join(relative);
             Ok(serde_json::json!({
                 "success": true,
                 "files_modified": [resolved.display().to_string()],
@@ -861,14 +1113,27 @@ pub fn confined_tool_handler(
                     "error": format!("{label}: missing required field 'path'")
                 }));
             };
-            let pinned: Vec<PathBuf> = allowed_roots.iter().map(|r| pin_root(r)).collect();
-            let base_pin = pin_root(&relative_base);
-            match resolve_rooted(&pinned, &base_pin, Path::new(&path_text)) {
-                Ok((_, resolved)) => {
+            let checked = (|| {
+                let roots = pin_read_roots(&allowed_roots)?;
+                let base = std::path::absolute(relative_base)?;
+                let (root, relative) = resolve_rooted(&roots, &base, Path::new(&path_text))?;
+                let mut path = root.canonical.clone();
+                for component in relative.components() {
+                    path.push(component.as_os_str());
+                    match checked_metadata(&path) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok::<_, io::Error>(path)
+            })();
+            match checked {
+                Ok(resolved) => {
                     args["path"] = serde_json::Value::String(resolved.display().to_string());
                     inner(args).await
                 }
-                Err(e) => Ok(serde_json::json!({"error": format!("{label}: {e}")})),
+                Err(error) => Ok(serde_json::json!({"error": format!("{label}: {error}")})),
             }
         }
     })
@@ -1064,7 +1329,6 @@ mod tests {
 
     #[test]
     fn env_ref_resolved_key_reaches_transport_authorization() {
-        use std::io::{Read as _, Write as _};
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         // One-shot fake provider on loopback only: captures the
@@ -1117,13 +1381,15 @@ mod tests {
         std::fs::write(
             home.join("config.yaml"),
             format!(
-                "auxiliary:\n  curator:\n    provider: openai\n    model: fake-judge\n    base_url: http://127.0.0.1:{port}/v1\n    api_key: env:CURATOR_TEST_KEY\n"
+                "auxiliary:\n  curator:\n    provider: openai\n    model: fake-judge\n    base_url: http://127.0.0.1:{port}/v1\n    api_key: ${{env:CURATOR_TEST_KEY}}\n"
             ),
         )
         .expect("config");
-        std::fs::write(home.join(".env"), "CURATOR_TEST_KEY=fake-env-ref-key-123\n")
-            .expect("profile env");
-        let secrets = ProfileSecrets::load(&no_secrets_env(), home, None);
+        // Environment values are credentials even when they happen to
+        // have the spelling of another reference.
+        let credential = "env:REFERENCE_SHAPED_VALUE";
+        let env = ProcessEnvSnapshot::from_vars([("CURATOR_TEST_KEY", credential)]);
+        let secrets = ProfileSecrets::load(&env, home, None);
         let judge = make_curator_consolidator(home, "chat-model", &secrets)
             .expect("resolved env: reference builds a judge");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1140,18 +1406,10 @@ mod tests {
         let head = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("captured request head");
-        let _ = server.join();
+        server.join().expect("provider thread");
         // Assert by variable name only: the expected header value
         // is compared privately and never appears in the message.
-        let expected_header = format!(
-            "Authorization: Bearer {}",
-            std::fs::read_to_string(home.join(".env"))
-                .expect("env")
-                .split('=')
-                .nth(1)
-                .expect("value")
-                .trim()
-        );
+        let expected_header = format!("Authorization: Bearer {credential}");
         let authorization_ok = head
             .lines()
             .any(|line| line.eq_ignore_ascii_case(&expected_header));
@@ -1162,8 +1420,150 @@ mod tests {
         );
     }
 
-    fn no_secrets_env() -> ProcessEnvSnapshot {
-        ProcessEnvSnapshot::from_vars(Vec::<(&str, &str)>::new())
+    #[test]
+    fn curator_judge_resolves_each_env_syntax_and_rejects_empty_refs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = ProcessEnvSnapshot::from_vars([
+            ("CURATOR_TEST_KEY", "private-synthetic-value"),
+            ("OPENAI_API_KEY", "irrelevant-fallback"),
+        ]);
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        for (key, expected) in [
+            ("env:CURATOR_TEST_KEY", None),
+            ("${env:CURATOR_TEST_KEY}", None),
+            ("${CURATOR_TEST_KEY}", None),
+            ("env:   ", Some("<empty>")),
+            ("${}", Some("<empty>")),
+            ("${env:}", Some("<empty>")),
+            ("${MISSING_CURATOR_KEY}", Some("MISSING_CURATOR_KEY")),
+        ] {
+            std::fs::write(
+                dir.path().join("config.yaml"),
+                format!("auxiliary:\n  curator:\n    provider: openai\n    model: test-model\n    api_key: '{key}'\n"),
+            ).expect("config");
+            assert_eq!(
+                unresolved_aux_api_key_env_ref(dir.path(), &secrets).as_deref(),
+                expected
+            );
+            assert_eq!(
+                make_curator_consolidator(dir.path(), "chat-model", &secrets).is_some(),
+                expected.is_none()
+            );
+        }
+    }
+
+    async fn call_staging_tool(
+        registry: &hermes_tools::HermesToolRegistry,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        registry
+            .dispatch(hermes_contracts::ToolCall {
+                name: name.into(),
+                arguments,
+            })
+            .await
+            .expect("dispatch")
+    }
+
+    #[tokio::test]
+    async fn curator_read_distinguishes_missing_binary_and_nonregular_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("binary.txt"), [b'x', 0, b'y']).unwrap();
+        std::fs::write(dir.path().join("text.md"), "plain text").unwrap();
+        std::fs::create_dir(dir.path().join("directory")).unwrap();
+        let registry = curator_staging_registry(dir.path(), &[]).unwrap();
+        let read = |path: &str| {
+            call_staging_tool(&registry, "read_file", serde_json::json!({"path": path}))
+        };
+        let payload = read("binary.txt").await;
+        assert_eq!(payload["is_error"], true);
+        assert_eq!(payload["is_binary"], true);
+        assert_eq!(payload["not_found"], false);
+        let payload = read("absent/notes.md").await;
+        assert_eq!(payload["is_error"], true);
+        assert_eq!(payload["not_found"], true);
+        for path in ["text.md/notes.md", "directory"] {
+            let payload = read(path).await;
+            assert_eq!(payload["is_error"], true);
+            assert_ne!(payload["not_found"], true);
+        }
+        let payload = read("text.md").await;
+        assert_eq!(payload["content"], "1|plain text");
+    }
+
+    #[tokio::test]
+    async fn curator_read_paginates_with_the_file_tool_output_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let line = "é".repeat(hermes_tools::MAX_LINE_LENGTH + 1);
+        let text = format!("{line}\n").repeat(100);
+        std::fs::write(dir.path().join("draft.md"), text).unwrap();
+        let registry = curator_staging_registry(dir.path(), &[]).unwrap();
+        let first = call_staging_tool(
+            &registry,
+            "read_file",
+            serde_json::json!({"path": "draft.md"}),
+        )
+        .await;
+        let content = first["content"].as_str().expect("page");
+        assert!(content.chars().count() <= hermes_tools::MAX_READ_CHARS);
+        assert_eq!(first["truncated_lines"], true);
+        let next = first["next_offset"].as_u64().expect("pagination offset");
+        assert_eq!(next, 1 + content.lines().count() as u64);
+        let last = call_staging_tool(
+            &registry,
+            "read_file",
+            serde_json::json!({"path": "draft.md", "offset": -1}),
+        )
+        .await;
+        assert!(last["content"].as_str().unwrap().starts_with("100|"));
+        assert_eq!(last["truncated"], false);
+    }
+
+    #[test]
+    fn curator_rejects_handle_for_a_different_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        std::fs::write(&a, "same size").unwrap();
+        std::fs::write(&b, "same size").unwrap();
+        let opened = File::open(a).unwrap();
+        assert_eq!(
+            verify_opened_file(&b, &opened).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn curator_refuses_dangling_internal_symlink_and_hard_link_targets() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let external_file = dir.path().join("preserve.md");
+        std::fs::write(&external_file, "preserve").unwrap();
+        std::fs::hard_link(&external_file, staging.join("hard.md")).unwrap();
+        let missing = dir.path().join("must-not-be-created.md");
+        symlink(&missing, staging.join("dangling.md")).unwrap();
+        std::fs::write(staging.join("draft.md"), "draft").unwrap();
+        symlink("draft.md", staging.join("internal.md")).unwrap();
+        let registry = curator_staging_registry(&staging, &[]).unwrap();
+        for path in ["dangling.md", "internal.md", "hard.md"] {
+            let result = call_staging_tool(
+                &registry,
+                "write_file",
+                serde_json::json!({"path": path, "content": "replacement"}),
+            )
+            .await;
+            assert_eq!(result["is_error"], true, "unexpected write through {path}");
+        }
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_to_string(&external_file).unwrap(), "preserve");
+        assert_eq!(
+            std::fs::read_to_string(staging.join("draft.md")).unwrap(),
+            "draft"
+        );
     }
 
     #[cfg(unix)]
@@ -1282,17 +1682,5 @@ mod tests {
         .expect("dispatch inside patch");
         assert!(!is_error(&patched), "inside patch ok: {patched}");
         assert_eq!(std::fs::read_to_string(&inside).expect("staged"), "patched");
-        // Empty env-ref forms fail closed instead of passing through literally.
-        let empty_secrets = ProfileSecrets::load(
-            &crate::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
-            staging.dir(),
-            None,
-        );
-        for empty_ref in ["env:", "env:   ", "${}", "${env:}"] {
-            assert!(
-                expand_aux_api_key(empty_ref, &empty_secrets).is_err(),
-                "{empty_ref} must fail closed"
-            );
-        }
     }
 }
