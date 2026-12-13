@@ -30,3 +30,4 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-13 | When the output cap cuts a tool call off after visible text, the round is requested again and its text is shown twice (as in the Python version) | 0.19.37 review | open |
 | 2026-12-13 | Several reasoning items in one Responses round are replayed before all its calls, not between them | 0.19.37 review | open |
 | 2026-12-13 | Streamed Chat Completions do not ask for usage (`stream_options.include_usage`), so some relays report zero tokens | 0.19.37 review | open |
+| 2026-12-13 | Resuming a conversation in the full-screen chat does not show its earlier messages; the Python version prints them (`display.resume_display`) | 0.19.37 live check | open |
