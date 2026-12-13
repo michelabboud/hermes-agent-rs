@@ -145,18 +145,45 @@ fn env_remove_locked(home: &Path, key: &str) -> ApiResult<()> {
 //
 // `put_auxiliary` must never publish the switched credential in
 // `.env` while `config.yaml` still points at the old state (or
-// the reverse). Both files are staged to fixed sibling names,
-// fsynced, backed up, then renamed in order (`.env` first,
-// `config.yaml` second). A failure between the renames restores
-// both destinations from their backups and removes every staged
-// artifact. Recovery semantics are restore-backup: at the start
-// of the next publish, any still-staged file beside a backup
-// means the previous publish died mid-renames, so both backups
-// are restored and staged files dropped before publishing anew;
-// leftovers with no staged sibling are a completed publish whose
-// backup cleanup was interrupted, so they are simply removed.
-// Fixed sibling names are safe because callers hold the config
-// write flock across the whole publish.
+// the reverse). The publish is generation-based: both files are
+// staged to fixed sibling names and fsynced, prior destinations
+// are backed up (absence recorded in the generation manifest),
+// the manifest `aux-pair-generation.json` is written `prepared`
+// and fsynced, and only then are the staged files renamed over
+// the destinations (`.env` first, `config.yaml` second). The
+// manifest is then rewritten `committed` (fsynced) and backups
+// plus manifest are cleaned up. Fixed sibling names are safe
+// because callers hold the config write flock across the whole
+// publish.
+//
+// Recovery runs at `put_auxiliary` start and before aux reads
+// (`get_auxiliary`), always under the same config flock:
+// - Manifest `prepared`: the publish died before commit, so the
+//   pair is rolled back to the generation-recorded prior state
+//   (backup contents, or deletion of a file that did not exist
+//   before). Each restore is verified (destinations re-read and
+//   byte-compared) before its backup is dropped; any failure
+//   retains every artifact and returns a named error instead of
+//   deleting evidence the next attempt needs.
+// - Manifest `committed`: the publish completed; leftover
+//   backups/staged files are cleanup debris and are removed.
+// - No manifest (legacy crash before this scheme): staged beside
+//   backup means died mid-renames, so present backups are
+//   restored (verified, fail-closed as above); absence cannot be
+//   inferred without a manifest, so a file with no backup is left
+//   as-is. Staged-only leftovers never reached the renames
+//   (destinations untouched) and backup-only leftovers mean the
+//   renames either never started or both landed, so both are
+//   simply removed.
+// - Unparsable manifest: fail closed — retain everything and
+//   return a named error rather than guess at the prior pair.
+//
+// Between the two renames a lock-free observer could still see a
+// mixed pair; every aux handler in this file recovers under the
+// flock first, and the publish itself holds the flock across the
+// window, so routed readers always observe a repaired pair.
+// Error details name IO failures only; file contents (including
+// any secret) are never included.
 
 fn aux_staged_name(file_name: &str) -> String {
     format!("{file_name}.hermes-staged")
@@ -166,11 +193,182 @@ fn aux_backup_name(file_name: &str) -> String {
     format!("{file_name}.hermes-bak")
 }
 
+fn aux_rollback_name(file_name: &str) -> String {
+    format!("{file_name}.hermes-rollback")
+}
+
+const AUX_MANIFEST_NAME: &str = "aux-pair-generation.json";
+
 fn remove_aux_artifact(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-fn recover_aux_pair_artifacts(home: &Path) {
+fn sync_aux_file(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+/// One recorded aux-publish generation, as persisted in
+/// `aux-pair-generation.json`. `env_existed`/`config_existed`
+/// record whether each destination existed before the publish;
+/// `committed` is false while the pair renames are in flight.
+struct AuxGeneration {
+    generation: String,
+    env_existed: bool,
+    config_existed: bool,
+    committed: bool,
+}
+
+fn aux_generation_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos}-{}", std::process::id())
+}
+
+fn write_aux_manifest(home: &Path, generation: &AuxGeneration) -> std::io::Result<()> {
+    let text = json!({
+        "generation": generation.generation,
+        "env_existed": generation.env_existed,
+        "config_existed": generation.config_existed,
+        "state": if generation.committed { "committed" } else { "prepared" },
+    })
+    .to_string();
+    let tmp = home.join(format!(".{AUX_MANIFEST_NAME}.tmp-{}", std::process::id()));
+    if let Err(e) = stage_aux_file(&tmp, text.as_bytes(), 0o644) {
+        remove_aux_artifact(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, home.join(AUX_MANIFEST_NAME)) {
+        remove_aux_artifact(&tmp);
+        return Err(e);
+    }
+    sync_aux_dir(home);
+    Ok(())
+}
+
+/// `None` when no manifest exists. A present-but-invalid manifest
+/// is an error: recovery must fail closed, never guess.
+fn read_aux_manifest(home: &Path) -> Result<Option<AuxGeneration>, String> {
+    let path = home.join(AUX_MANIFEST_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read generation manifest: {e}")),
+    };
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse generation manifest: {e}"))?;
+    let generation = value
+        .get("generation")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "generation manifest missing generation id".to_owned())?;
+    let env_existed = value
+        .get("env_existed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "generation manifest missing env_existed".to_owned())?;
+    let config_existed = value
+        .get("config_existed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "generation manifest missing config_existed".to_owned())?;
+    let committed = match value.get("state").and_then(Value::as_str) {
+        Some("committed") => true,
+        Some("prepared") => false,
+        _ => return Err("generation manifest has unknown state".to_owned()),
+    };
+    Ok(Some(AuxGeneration {
+        generation,
+        env_existed,
+        config_existed,
+        committed,
+    }))
+}
+
+fn aux_recovery_err(detail: String) -> Response {
+    server_err(format!(
+        "auxiliary publish recovery failed (artifacts retained): {detail}"
+    ))
+}
+
+/// Restore one prior destination from its backup, verified:
+/// backup bytes are staged to a rollback sibling, renamed over
+/// the destination, and the destination is re-read and compared.
+/// The caller (`cleanup_aux_artifacts`) drops the backups only
+/// after the full pair rollback succeeds, keeping recovery
+/// retryable if the second file fails after the first restores.
+/// Errors are IO failures only (no file contents).
+fn restore_aux_backup(home: &Path, name: &str) -> Result<(), String> {
+    let dest = home.join(name);
+    let backup = home.join(aux_backup_name(name));
+    let rollback = home.join(aux_rollback_name(name));
+    let bytes = std::fs::read(&backup).map_err(|e| format!("read backup for {name}: {e}"))?;
+    let default_mode = if name == ".env" { 0o600 } else { 0o644 };
+    let mode = aux_target_mode(&backup, default_mode);
+    stage_aux_file(&rollback, &bytes, mode)
+        .map_err(|e| format!("stage rollback for {name}: {e}"))?;
+    std::fs::rename(&rollback, &dest).map_err(|e| format!("rollback rename for {name}: {e}"))?;
+    let landed = std::fs::read(&dest).map_err(|e| format!("verify rollback for {name}: {e}"))?;
+    if landed != bytes {
+        return Err(format!("rollback verification mismatch for {name}"));
+    }
+    Ok(())
+}
+
+/// Roll both destinations back to the recorded prior state:
+/// backup contents where the file existed, deletion where it
+/// did not. `existed` is `[env_existed, config_existed]`.
+fn rollback_aux_pair(home: &Path, existed: [bool; 2]) -> Result<(), String> {
+    for (index, name) in [".env", "config.yaml"].iter().enumerate() {
+        if existed[index] {
+            if !home.join(aux_backup_name(name)).exists() {
+                return Err(format!("missing backup for {name}"));
+            }
+            restore_aux_backup(home, name)?;
+        } else {
+            let dest = home.join(name);
+            if dest.exists() {
+                std::fs::remove_file(&dest)
+                    .map_err(|e| format!("remove newly-created {name}: {e}"))?;
+            }
+        }
+    }
+    sync_aux_dir(home);
+    Ok(())
+}
+
+fn cleanup_aux_artifacts(home: &Path) {
+    for name in [".env", "config.yaml"] {
+        remove_aux_artifact(&home.join(aux_staged_name(name)));
+        remove_aux_artifact(&home.join(aux_backup_name(name)));
+        remove_aux_artifact(&home.join(aux_rollback_name(name)));
+    }
+    remove_aux_artifact(&home.join(AUX_MANIFEST_NAME));
+    sync_aux_dir(home);
+}
+
+/// Recover any interrupted aux publish (see the block comment
+/// above). Callers hold the config write flock. On failure every
+/// artifact is retained and a named error is returned; callers
+/// must surface it rather than publish or read on top.
+fn recover_aux_pair_artifacts(home: &Path) -> ApiResult<()> {
+    let manifest = match read_aux_manifest(home) {
+        Ok(manifest) => manifest,
+        Err(detail) => return Err(aux_recovery_err(detail)),
+    };
+    if let Some(generation) = manifest {
+        if generation.committed {
+            cleanup_aux_artifacts(home);
+            return Ok(());
+        }
+        if let Err(detail) =
+            rollback_aux_pair(home, [generation.env_existed, generation.config_existed])
+        {
+            return Err(aux_recovery_err(detail));
+        }
+        cleanup_aux_artifacts(home);
+        return Ok(());
+    }
+    // Legacy crash state with no manifest (see block comment).
     let names = [".env", "config.yaml"];
     let any_staged = names
         .iter()
@@ -179,18 +377,17 @@ fn recover_aux_pair_artifacts(home: &Path) {
         .iter()
         .any(|name| home.join(aux_backup_name(name)).exists());
     if any_staged && any_backup {
-        // Died mid-publish: restore both previous files.
         for name in names {
             let backup = home.join(aux_backup_name(name));
-            if backup.exists() {
-                let _ = std::fs::rename(&backup, home.join(name));
+            if backup.exists()
+                && let Err(detail) = restore_aux_backup(home, name)
+            {
+                return Err(aux_recovery_err(detail));
             }
         }
     }
-    for name in names {
-        remove_aux_artifact(&home.join(aux_staged_name(name)));
-        remove_aux_artifact(&home.join(aux_backup_name(name)));
-    }
+    cleanup_aux_artifacts(home);
+    Ok(())
 }
 
 /// Unix mode for a staged pair file: the destination's existing
@@ -251,7 +448,7 @@ fn publish_aux_pair_inner(
     config_bytes: &[u8],
     fail_second_rename: bool,
 ) -> ApiResult<()> {
-    recover_aux_pair_artifacts(home);
+    recover_aux_pair_artifacts(home)?;
     let pair: [(&str, &[u8], u32); 2] = [
         (".env", env_bytes, 0o600),
         ("config.yaml", config_bytes, 0o644),
@@ -268,14 +465,17 @@ fn publish_aux_pair_inner(
             return Err(server_err(format!("stage auxiliary publish: {e}")));
         }
     }
-    // Back up both current destinations (absence recorded: a file
-    // that did not exist is removed again on restore).
+    // Back up both current destinations (absence recorded in the
+    // generation manifest below: a file that did not exist is
+    // removed again on rollback).
     let mut existed = [false; 2];
     for (index, (name, _, _)) in pair.iter().enumerate() {
         let dest = home.join(name);
         if dest.exists() {
             existed[index] = true;
-            if let Err(e) = std::fs::copy(&dest, home.join(aux_backup_name(name))) {
+            let backup = home.join(aux_backup_name(name));
+            let copied = std::fs::copy(&dest, &backup).and_then(|_| sync_aux_file(&backup));
+            if let Err(e) = copied {
                 for (name, _, _) in &pair {
                     remove_aux_artifact(&home.join(aux_staged_name(name)));
                     remove_aux_artifact(&home.join(aux_backup_name(name)));
@@ -284,7 +484,30 @@ fn publish_aux_pair_inner(
             }
         }
     }
-    // Rename in order; on any failure restore both destinations.
+    sync_aux_dir(home);
+    // Record the generation durably BEFORE any rename: after a
+    // crash, `prepared` + the existed flags are the only record
+    // of the prior pair (contents in backups, absence by flag).
+    let mut generation = AuxGeneration {
+        generation: aux_generation_id(),
+        env_existed: existed[0],
+        config_existed: existed[1],
+        committed: false,
+    };
+    if let Err(e) = write_aux_manifest(home, &generation) {
+        for (name, _, _) in &pair {
+            remove_aux_artifact(&home.join(aux_staged_name(name)));
+            remove_aux_artifact(&home.join(aux_backup_name(name)));
+        }
+        sync_aux_dir(home);
+        return Err(server_err(format!(
+            "stage auxiliary generation manifest: {e}"
+        )));
+    }
+    // Rename in order; on any failure roll back to the recorded
+    // prior pair. Verified rollback cleans up every artifact;
+    // failed rollback retains backups, staged files, and the
+    // `prepared` manifest so the next recovery can retry.
     let mut failure: Option<std::io::Error> = None;
     for (index, (name, _, _)) in pair.iter().enumerate() {
         if fail_second_rename && index == 1 {
@@ -300,26 +523,41 @@ fn publish_aux_pair_inner(
         }
     }
     if let Some(e) = failure {
-        for (index, (name, _, _)) in pair.iter().enumerate() {
-            let dest = home.join(name);
-            let backup = home.join(aux_backup_name(name));
-            if existed[index] {
-                let _ = std::fs::rename(&backup, &dest);
-            } else {
-                let _ = std::fs::remove_file(&dest);
+        return Err(match rollback_aux_pair(home, existed) {
+            Ok(()) => {
+                cleanup_aux_artifacts(home);
+                server_err(format!(
+                    "auxiliary publish failed; previous files restored: {e}"
+                ))
             }
-            remove_aux_artifact(&home.join(aux_staged_name(name)));
-            remove_aux_artifact(&backup);
-        }
-        sync_aux_dir(home);
-        return Err(server_err(format!(
-            "auxiliary publish failed; previous files restored: {e}"
-        )));
-    }
-    for (name, _, _) in &pair {
-        remove_aux_artifact(&home.join(aux_backup_name(name)));
+            Err(detail) => server_err(format!(
+                "auxiliary publish failed and rollback incomplete \
+                 (artifacts retained): {e}; rollback: {detail}"
+            )),
+        });
     }
     sync_aux_dir(home);
+    // Both renames landed: commit the generation durably, then
+    // clean up. A crash before cleanup leaves a `committed`
+    // manifest whose backups recovery simply drops; a crash
+    // before the commit lands still reads `prepared` and rolls
+    // back, which is the safe side.
+    generation.committed = true;
+    if let Err(e) = write_aux_manifest(home, &generation) {
+        return Err(match rollback_aux_pair(home, existed) {
+            Ok(()) => {
+                cleanup_aux_artifacts(home);
+                server_err(format!(
+                    "auxiliary publish failed; previous files restored: {e}"
+                ))
+            }
+            Err(detail) => server_err(format!(
+                "auxiliary publish failed and rollback incomplete \
+                 (artifacts retained): {e}; rollback: {detail}"
+            )),
+        });
+    }
+    cleanup_aux_artifacts(home);
     Ok(())
 }
 
@@ -483,6 +721,22 @@ pub async fn get_auxiliary(State(state): State<DashboardState>, uri: axum::http:
         Ok(h) => h,
         Err(e) => return e,
     };
+    if !home.exists() {
+        return match read_config_file(&home) {
+            Ok(cfg) => Json(auxiliary_response(&cfg)).into_response(),
+            Err(e) => e,
+        };
+    }
+    // Recover any interrupted aux publish before reading the
+    // pair, under the config flock the publish itself holds, so
+    // a reader never observes (or serves) a half-switched pair.
+    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    if let Err(e) = recover_aux_pair_artifacts(&home) {
+        return e;
+    }
     match read_config_file(&home) {
         Ok(cfg) => Json(auxiliary_response(&cfg)).into_response(),
         Err(e) => e,
@@ -647,6 +901,13 @@ pub async fn put_auxiliary(
         Ok(lock) => lock,
         Err(e) => return server_err(e.to_string()),
     };
+    // Roll back any interrupted previous publish before re-reading
+    // (also covers the reset and no-key paths below, which never
+    // reach `publish_aux_pair`'s own recovery). A failed recovery
+    // retains its artifacts and surfaces as a named error.
+    if let Err(e) = recover_aux_pair_artifacts(&home) {
+        return e;
+    }
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1220,6 +1481,9 @@ pub async fn put_moa(
         Ok(lock) => lock,
         Err(e) => return server_err(e.to_string()),
     };
+    if let Err(e) = recover_aux_pair_artifacts(&home) {
+        return e;
+    }
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -1960,6 +2224,9 @@ pub async fn upsert_custom_endpoint(
         Ok(lock) => lock,
         Err(e) => return server_err(e.to_string()),
     };
+    if let Err(e) = recover_aux_pair_artifacts(&home) {
+        return e;
+    }
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -2294,6 +2561,9 @@ pub async fn activate_custom_endpoint(
         Ok(lock) => lock,
         Err(e) => return server_err(e.to_string()),
     };
+    if let Err(e) = recover_aux_pair_artifacts(&home) {
+        return e;
+    }
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -2386,6 +2656,9 @@ pub async fn delete_custom_endpoint(
         Ok(lock) => lock,
         Err(e) => return server_err(e.to_string()),
     };
+    if let Err(e) = recover_aux_pair_artifacts(&home) {
+        return e;
+    }
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
         Err(e) => return e,
@@ -3175,6 +3448,9 @@ mod tests {
             ".env.hermes-bak",
             "config.yaml.hermes-staged",
             "config.yaml.hermes-bak",
+            ".env.hermes-rollback",
+            "config.yaml.hermes-rollback",
+            "aux-pair-generation.json",
         ] {
             assert!(
                 !home.join(artifact).exists(),
@@ -3224,12 +3500,422 @@ mod tests {
             ".env.hermes-bak",
             "config.yaml.hermes-staged",
             "config.yaml.hermes-bak",
+            ".env.hermes-rollback",
+            "config.yaml.hermes-rollback",
+            "aux-pair-generation.json",
         ] {
             assert!(
                 !home.join(artifact).exists(),
                 "no leftover publish artifact: {artifact}"
             );
         }
+    }
+
+    fn assert_no_aux_artifacts(home: &Path) {
+        for artifact in [
+            ".env.hermes-staged",
+            ".env.hermes-bak",
+            ".env.hermes-rollback",
+            "config.yaml.hermes-staged",
+            "config.yaml.hermes-bak",
+            "config.yaml.hermes-rollback",
+            "aux-pair-generation.json",
+        ] {
+            assert!(
+                !home.join(artifact).exists(),
+                "no leftover publish artifact: {artifact}"
+            );
+        }
+    }
+
+    fn seed_prepared_manifest(home: &Path, env_existed: bool, config_existed: bool) {
+        write_aux_manifest(
+            home,
+            &AuxGeneration {
+                generation: "test-generation".to_owned(),
+                env_existed,
+                config_existed,
+                committed: false,
+            },
+        )
+        .expect("seed manifest");
+    }
+
+    /// Generation recovery (H7): every crash-state combination
+    /// rolls back to the exact prior pair, including recorded
+    /// absence. Legacy no-manifest shapes keep their semantics:
+    /// staged+backup restores backups, staged-only and
+    /// backup-only leave destinations authoritative.
+    #[test]
+    fn aux_recovery_crash_state_combinations() {
+        let env_prior: &[u8] = b"HERMES_AUX_VISION_API_KEY=prior-key\n";
+        let config_prior: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
+        let env_new: &[u8] = b"HERMES_AUX_VISION_API_KEY=half-switched-key\n";
+        let config_new: &[u8] = b"auxiliary:\n  vision:\n    provider: google\n";
+
+        // Staged-only: crash before backups/manifest; the renames
+        // never started, so destinations stay byte-identical.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), env_prior).expect("seed env");
+        std::fs::write(home.join("config.yaml"), config_prior).expect("seed config");
+        std::fs::write(home.join(".env.hermes-staged"), env_new).expect("staged env");
+        std::fs::write(home.join("config.yaml.hermes-staged"), config_new).expect("staged config");
+        recover_aux_pair_artifacts(home).expect("staged-only recovery");
+        assert_eq!(std::fs::read(home.join(".env")).expect("env"), env_prior);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            config_prior
+        );
+        assert_no_aux_artifacts(home);
+
+        // Backup-only, legacy (no manifest): crash after backups,
+        // before any rename; destinations are still the prior pair.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), env_prior).expect("seed env");
+        std::fs::write(home.join("config.yaml"), config_prior).expect("seed config");
+        std::fs::write(home.join(".env.hermes-bak"), env_prior).expect("env backup");
+        std::fs::write(home.join("config.yaml.hermes-bak"), config_prior).expect("config backup");
+        recover_aux_pair_artifacts(home).expect("backup-only recovery");
+        assert_eq!(std::fs::read(home.join(".env")).expect("env"), env_prior);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            config_prior
+        );
+        assert_no_aux_artifacts(home);
+
+        // Both artifacts, legacy (no manifest): `.env` renamed,
+        // config staged; backups restore the prior pair.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), env_new).expect("half-switched env");
+        std::fs::write(home.join("config.yaml"), config_prior).expect("seed config");
+        std::fs::write(home.join(".env.hermes-bak"), env_prior).expect("env backup");
+        std::fs::write(home.join("config.yaml.hermes-bak"), config_prior).expect("config backup");
+        std::fs::write(home.join("config.yaml.hermes-staged"), config_new).expect("staged config");
+        recover_aux_pair_artifacts(home).expect("legacy both recovery");
+        assert_eq!(std::fs::read(home.join(".env")).expect("env"), env_prior);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            config_prior
+        );
+        assert_no_aux_artifacts(home);
+
+        // Prepared manifest, both renames landed, crash before
+        // commit: the new pair is on disk but uncommitted, so
+        // recovery restores the prior pair from backups.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), env_new).expect("new env");
+        std::fs::write(home.join("config.yaml"), config_new).expect("new config");
+        std::fs::write(home.join(".env.hermes-bak"), env_prior).expect("env backup");
+        std::fs::write(home.join("config.yaml.hermes-bak"), config_prior).expect("config backup");
+        seed_prepared_manifest(home, true, true);
+        recover_aux_pair_artifacts(home).expect("prepared recovery");
+        assert_eq!(std::fs::read(home.join(".env")).expect("env"), env_prior);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            config_prior
+        );
+        assert_no_aux_artifacts(home);
+
+        // Prepared manifest with `.env` previously absent: the
+        // half-published `.env` is deleted, prior config restored.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), env_new).expect("new env");
+        std::fs::write(home.join("config.yaml"), config_prior).expect("seed config");
+        std::fs::write(home.join("config.yaml.hermes-bak"), config_prior).expect("config backup");
+        std::fs::write(home.join("config.yaml.hermes-staged"), config_new).expect("staged config");
+        seed_prepared_manifest(home, false, true);
+        recover_aux_pair_artifacts(home).expect("prepared-absent recovery");
+        assert!(
+            !home.join(".env").exists(),
+            "previously-absent .env removed by rollback"
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            config_prior
+        );
+        assert_no_aux_artifacts(home);
+
+        // Committed manifest: the new pair stands; leftover
+        // backups are cleanup debris.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), env_new).expect("new env");
+        std::fs::write(home.join("config.yaml"), config_new).expect("new config");
+        std::fs::write(home.join(".env.hermes-bak"), env_prior).expect("env backup");
+        std::fs::write(home.join("config.yaml.hermes-bak"), config_prior).expect("config backup");
+        write_aux_manifest(
+            home,
+            &AuxGeneration {
+                generation: "test-generation".to_owned(),
+                env_existed: true,
+                config_existed: true,
+                committed: true,
+            },
+        )
+        .expect("seed committed manifest");
+        recover_aux_pair_artifacts(home).expect("committed recovery");
+        assert_eq!(std::fs::read(home.join(".env")).expect("env"), env_new);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            config_new
+        );
+        assert_no_aux_artifacts(home);
+    }
+
+    /// Generation recovery (H7): a rollback rename that cannot
+    /// land (destination replaced by a non-empty directory) fails
+    /// closed — named error, every artifact retained for a later
+    /// retry, and no secret in the error body.
+    #[tokio::test]
+    async fn aux_recovery_failed_rollback_retains_artifacts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join(".env.hermes-bak"),
+            b"HERMES_AUX_VISION_API_KEY=backup-secret-value\n",
+        )
+        .expect("env backup");
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n",
+        )
+        .expect("config backup");
+        std::fs::write(
+            home.join(".env.hermes-staged"),
+            b"HERMES_AUX_VISION_API_KEY=staged-secret-value\n",
+        )
+        .expect("staged env");
+        std::fs::write(
+            home.join("config.yaml"),
+            b"auxiliary:\n  vision:\n    provider: google\n",
+        )
+        .expect("seed config");
+        // Fault: `.env` destination is now a non-empty directory,
+        // so the rollback rename onto it must fail.
+        std::fs::create_dir(home.join(".env")).expect("env dest dir");
+        std::fs::write(home.join(".env").join("blocker"), b"x").expect("blocker file");
+        seed_prepared_manifest(home, true, true);
+        let err = recover_aux_pair_artifacts(home)
+            .expect_err("blocked rollback rename must fail recovery");
+        let bytes = axum::body::to_bytes(err.into_body(), usize::MAX)
+            .await
+            .expect("error body bytes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("auxiliary publish recovery failed (artifacts retained)"),
+            "named recovery error: {text}"
+        );
+        assert!(
+            !text.contains("backup-secret-value"),
+            "error must never echo the backup secret"
+        );
+        assert!(
+            !text.contains("staged-secret-value"),
+            "error must never echo the staged secret"
+        );
+        for artifact in [
+            ".env.hermes-bak",
+            "config.yaml.hermes-bak",
+            ".env.hermes-staged",
+            "aux-pair-generation.json",
+        ] {
+            assert!(
+                home.join(artifact).exists(),
+                "artifact retained after failed rollback: {artifact}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aux_recovery_second_file_rollback_failure_remains_retryable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join(".env.hermes-bak"),
+            b"HERMES_AUX_VISION_API_KEY=prior-env\n",
+        )
+        .expect("env backup");
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n",
+        )
+        .expect("config backup");
+        std::fs::write(home.join(".env"), b"HERMES_AUX_VISION_API_KEY=staged-env\n")
+            .expect("new env");
+        // Fault: `config.yaml` (second file) is blocked by a non-empty directory
+        // after `.env` (first file) succeeds.
+        std::fs::create_dir(home.join("config.yaml")).expect("config blocker dir");
+        std::fs::write(home.join("config.yaml").join("blocker"), b"x").expect("blocker");
+        seed_prepared_manifest(home, true, true);
+        assert!(
+            recover_aux_pair_artifacts(home).is_err(),
+            "second file failure must fail closed"
+        );
+        assert!(
+            home.join(".env.hermes-bak").exists(),
+            "first backup must survive when second file fails"
+        );
+        // Clear the blocker and retry recovery: both files restore and clean up.
+        std::fs::remove_dir_all(home.join("config.yaml")).expect("clear blocker");
+        recover_aux_pair_artifacts(home).expect("retry recovery succeeds");
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("env"),
+            b"HERMES_AUX_VISION_API_KEY=prior-env\n"
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n"
+        );
+        assert_no_aux_artifacts(home);
+    }
+
+    #[tokio::test]
+    async fn get_auxiliary_nonexistent_profile_does_not_create_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let resp = get_auxiliary(
+            State(state),
+            uri("/api/model/auxiliary?profile=ghost_profile"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            !dir.path().join("profiles").join("ghost_profile").exists(),
+            "GET must not create absent profile directories"
+        );
+    }
+
+    /// Generation recovery (H7): a normal publish lands both
+    /// files and leaves no artifacts behind — the committed
+    /// manifest is cleaned up with the backups.
+    #[test]
+    fn aux_normal_publish_leaves_no_artifacts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), b"EXISTING=keep-me\n").expect("seed env");
+        std::fs::write(home.join("config.yaml"), b"auxiliary: {}\n").expect("seed config");
+        publish_aux_pair_inner(
+            home,
+            b"HERMES_AUX_VISION_API_KEY=published-secret\nEXISTING=keep-me\n",
+            b"auxiliary:\n  vision:\n    provider: google\n",
+            false,
+        )
+        .expect("publish succeeds");
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("env"),
+            b"HERMES_AUX_VISION_API_KEY=published-secret\nEXISTING=keep-me\n"
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config"),
+            b"auxiliary:\n  vision:\n    provider: google\n"
+        );
+        assert_no_aux_artifacts(home);
+    }
+
+    /// Generation recovery (H7): `get_auxiliary` recovers under
+    /// the config flock before reading, so a reader after a
+    /// crashed publish serves the restored prior pair, not the
+    /// half-switched one.
+    #[tokio::test]
+    async fn aux_get_recovers_prepared_generation_before_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Both renames landed but the publish never committed:
+        // on-disk config says google, backups say anthropic.
+        std::fs::write(
+            home.join(".env"),
+            b"HERMES_AUX_VISION_API_KEY=uncommitted-secret\n",
+        )
+        .expect("new env");
+        std::fs::write(
+            home.join("config.yaml"),
+            b"auxiliary:\n  vision:\n    provider: google\n    model: gemini-x\n",
+        )
+        .expect("new config");
+        std::fs::write(
+            home.join(".env.hermes-bak"),
+            b"HERMES_AUX_VISION_API_KEY=prior-secret\n",
+        )
+        .expect("env backup");
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n    model: claude-x\n",
+        )
+        .expect("config backup");
+        seed_prepared_manifest(home, true, true);
+        let state = test_state(home);
+        let got = body_json(get_auxiliary(State(state), uri("/api/model/auxiliary")).await).await;
+        let tasks = got["tasks"].as_array().expect("tasks");
+        assert_eq!(
+            find_task(tasks, "vision")["provider"],
+            "anthropic",
+            "reader observes the recovered prior config: {got}"
+        );
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("env"),
+            b"HERMES_AUX_VISION_API_KEY=prior-secret\n",
+            ".env rolled back on disk"
+        );
+        assert_no_aux_artifacts(home);
+    }
+
+    /// Generation recovery (H7): `put_auxiliary` recovers at
+    /// handler start under the flock, so even a no-key put (which
+    /// never reaches the pair publish) applies onto the restored
+    /// prior pair — including deleting a `.env` the crashed
+    /// publish created over prior absence.
+    #[tokio::test]
+    async fn aux_put_recovers_at_start_without_api_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join(".env"),
+            b"HERMES_AUX_VISION_API_KEY=uncommitted-secret\n",
+        )
+        .expect("new env");
+        std::fs::write(
+            home.join("config.yaml"),
+            b"auxiliary:\n  vision:\n    provider: google\n    model: gemini-x\n",
+        )
+        .expect("new config");
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n    model: claude-x\n",
+        )
+        .expect("config backup");
+        seed_prepared_manifest(home, false, true);
+        let state = test_state(home);
+        let put = body_json(
+            put_auxiliary(
+                State(state),
+                uri("/api/model/auxiliary"),
+                Json(json!({ "tasks": [
+                    { "task": "vision", "provider": "openrouter", "model": "m2" },
+                ] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(put["ok"], true, "put after recovery: {put}");
+        let on_disk = std::fs::read_to_string(home.join("config.yaml")).expect("config");
+        assert!(
+            on_disk.contains("openrouter"),
+            "put applied onto recovered config: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("gemini-x"),
+            "uncommitted config rolled back, not merged: {on_disk}"
+        );
+        assert!(
+            !home.join(".env").exists(),
+            "previously-absent .env removed by put-start recovery"
+        );
+        assert_no_aux_artifacts(home);
     }
 
     /// Regression (B6-1/M3 residual): `upsert_custom_endpoint`

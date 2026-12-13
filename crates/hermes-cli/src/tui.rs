@@ -19565,17 +19565,49 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
     ))
 }
 
-/// Max backup-zip import size in bytes (512 MiB): stored-format
-/// imports are read whole into memory before publish; larger
-/// archives are refused honestly instead of exhausting RAM.
+/// Max backup-zip import size in bytes (512 MiB), checked
+/// against the archive file's metadata before any bytes are
+/// read; larger archives are refused honestly instead of
+/// exhausting RAM or disk. Members stream to staging files
+/// under the per-member and aggregate expanded caps below.
 const BACKUP_ZIP_IMPORT_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Max members in an imported backup archive.
+const BACKUP_IMPORT_MAX_MEMBERS: usize = 10_000;
+/// Max expanded size of one imported member (512 MiB).
+const BACKUP_IMPORT_MAX_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
+/// Max aggregate expanded size of one imported archive (2 GiB).
+const BACKUP_IMPORT_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Counter making import staging directory names unique within
+/// the process (paired with pid + nanos across processes).
+static BACKUP_IMPORT_STAGE_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Import size caps (injectable for tests; production uses
+/// [`BackupImportCaps::DEFAULT`]).
+#[derive(Clone, Copy)]
+struct BackupImportCaps {
+    max_members: usize,
+    max_member_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl BackupImportCaps {
+    const DEFAULT: Self = Self {
+        max_members: BACKUP_IMPORT_MAX_MEMBERS,
+        max_member_bytes: BACKUP_IMPORT_MAX_MEMBER_BYTES,
+        max_total_bytes: BACKUP_IMPORT_MAX_TOTAL_BYTES,
+    };
+}
 /// DOS date lower bound year (1980) for zip timestamps.
 const ZIP_DOS_MIN_YEAR: i64 = 1980;
 /// DOS date upper bound year (2107) for zip timestamps.
 const ZIP_DOS_MAX_YEAR: i64 = 2107;
 
-/// CRC-32 (IEEE) of `data`, table-driven (no new dependency).
-fn crc32_ieee(data: &[u8]) -> u32 {
+/// Running CRC-32 (IEEE) state update, table-driven (no new
+/// dependency). Start from `0xFFFF_FFFF`; the final digest is
+/// the returned state XOR `0xFFFF_FFFF`.
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     const fn build_table() -> [u32; 256] {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -19596,11 +19628,16 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         table
     }
     static TABLE: [u32; 256] = build_table();
-    let mut crc = 0xFFFF_FFFFu32;
+    let mut crc = crc;
     for &byte in data {
         crc = TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    crc ^ 0xFFFF_FFFF
+    crc
+}
+
+/// CRC-32 (IEEE) of `data`.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
 }
 
 /// DOS `(time, date)` fields for zip headers from epoch seconds.
@@ -19720,67 +19757,337 @@ fn validate_zip_member_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Read a backup zip archive via `ZipArchive`: stored and
-/// deflated members (what upstream Python and `hermes backup`
-/// write) are accepted; any other compression method is refused
-/// by name. Names pass [`validate_zip_member_name`], symlink
-/// members are refused, and each member's CRC and size are
-/// verified (the zip reader checks CRC at end of stream; the
-/// explicit CRC-32 comparison here keeps the refusal wording
-/// stable). The caller enforces the archive-size cap.
-fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    use std::io::Read as _;
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| format!("not a readable zip archive: {e}"))?;
-    let mut entries = Vec::new();
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|e| format!("corrupt zip archive (entry {index}): {e}"))?;
-        let name = entry
-            .name()
-            .map_err(|e| format!("corrupt zip entry {index} (bad name): {e}"))?
-            .into_owned();
-        // Directory records carry no data; validation below would
-        // reject their trailing slash, so skip them explicitly.
-        if entry.is_dir() {
+/// One validated import member: central-directory index and
+/// the normalized, prefix-stripped relative POSIX destination
+/// path inside the staging directory.
+struct PlannedImportMember {
+    index: usize,
+    rel: String,
+}
+
+/// Normalize a validated member path for plan/dedup/destination
+/// use: `.` components collapse away (empty components and `..`
+/// were already refused by [`validate_zip_member_name`]).
+fn normalize_import_rel(name: &str) -> String {
+    name.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Raw central-directory member names of the archive behind
+/// `file`, parsed directly from the EOCD (or Zip64 EOCD) record.
+/// The `zip` crate indexes members by name and silently collapses
+/// duplicate central entries, so count caps and duplicate
+/// detection cannot rely on `ZipArchive` alone — this scan
+/// sees every central record exactly as written (including with
+/// prepended bytes or Zip64 sentinels) and fails closed if the
+/// central directory cannot be verified.
+/// Names are lossy UTF-8: two distinct non-UTF-8 names with the
+/// same lossy form fail closed as a duplicate (acceptable —
+/// real Hermes backups use UTF-8 names).
+fn scan_central_directory_names(
+    mut file: &std::fs::File,
+    file_len: u64,
+    max_members: usize,
+) -> Result<Vec<String>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
+    const CENTRAL_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    let bad_zip = || {
+        "not a readable zip archive: could not verify central directory; nothing was restored"
+            .to_owned()
+    };
+    if file_len < 22 {
+        return Err(bad_zip());
+    }
+    let tail_len = usize::try_from(file_len.min(22 + 65_535)).map_err(|_| bad_zip())?;
+    let mut tail = vec![0u8; tail_len];
+    file.seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(|_| bad_zip())?;
+    file.read_exact(&mut tail).map_err(|_| bad_zip())?;
+    let mut eocd: Option<usize> = None;
+    for pos in (0..=tail.len() - 22).rev() {
+        if tail[pos..pos + 4] != EOCD_SIG {
             continue;
         }
-        validate_zip_member_name(&name)?;
-        if entry.is_symlink() {
+        let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+        if pos + 22 + comment_len == tail.len() {
+            eocd = Some(pos);
+            break;
+        }
+    }
+    let pos = eocd.ok_or_else(bad_zip)?;
+    let eocd_abs = file_len
+        .checked_sub(tail_len as u64)
+        .and_then(|base| base.checked_add(pos as u64))
+        .ok_or_else(bad_zip)?;
+    let total_32 = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
+    let cd_size_32 = u32::from_le_bytes([
+        tail[pos + 12],
+        tail[pos + 13],
+        tail[pos + 14],
+        tail[pos + 15],
+    ]);
+    let cd_offset_32 = u32::from_le_bytes([
+        tail[pos + 16],
+        tail[pos + 17],
+        tail[pos + 18],
+        tail[pos + 19],
+    ]);
+    let (total, cd_start): (usize, u64) = if total_32 == u16::MAX
+        || cd_size_32 == u32::MAX
+        || cd_offset_32 == u32::MAX
+    {
+        let loc_abs = eocd_abs.checked_sub(20).ok_or_else(bad_zip)?;
+        let mut loc = [0u8; 20];
+        file.seek(SeekFrom::Start(loc_abs)).map_err(|_| bad_zip())?;
+        file.read_exact(&mut loc).map_err(|_| bad_zip())?;
+        if loc[0..4] != ZIP64_LOCATOR_SIG {
+            return Err(bad_zip());
+        }
+        let z64_rel = u64::from_le_bytes(loc[8..16].try_into().map_err(|_| bad_zip())?);
+        let mut z64 = [0u8; 56];
+        let z64_abs = if file.seek(SeekFrom::Start(z64_rel)).is_ok()
+            && file.read_exact(&mut z64).is_ok()
+            && z64[0..4] == ZIP64_EOCD_SIG
+        {
+            z64_rel
+        } else {
+            let fallback = loc_abs.checked_sub(56).ok_or_else(bad_zip)?;
+            file.seek(SeekFrom::Start(fallback))
+                .map_err(|_| bad_zip())?;
+            file.read_exact(&mut z64).map_err(|_| bad_zip())?;
+            if z64[0..4] != ZIP64_EOCD_SIG {
+                return Err(bad_zip());
+            }
+            fallback
+        };
+        let total_64 = u64::from_le_bytes(z64[32..40].try_into().map_err(|_| bad_zip())?);
+        let cd_size_64 = u64::from_le_bytes(z64[40..48].try_into().map_err(|_| bad_zip())?);
+        let cd_offset_64 = u64::from_le_bytes(z64[48..56].try_into().map_err(|_| bad_zip())?);
+        if total_64 > max_members as u64 {
             return Err(format!(
-                "backup entry '{name}' is a symlink; refusing to import it"
+                "backup archive has {total_64} entries, over the {max_members}-entry import limit; nothing was restored"
             ));
         }
-        match entry.compression() {
-            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated => {}
-            other => {
+        let total = usize::try_from(total_64).map_err(|_| bad_zip())?;
+        let mut sig = [0u8; 4];
+        let cd_start = if file.seek(SeekFrom::Start(cd_offset_64)).is_ok()
+            && file.read_exact(&mut sig).is_ok()
+            && sig == CENTRAL_SIG
+        {
+            cd_offset_64
+        } else {
+            z64_abs.checked_sub(cd_size_64).ok_or_else(bad_zip)?
+        };
+        (total, cd_start)
+    } else {
+        let total = usize::from(total_32);
+        if total > max_members {
+            return Err(format!(
+                "backup archive has {total} entries, over the {max_members}-entry import limit; nothing was restored"
+            ));
+        }
+        let cd_size = u64::from(cd_size_32);
+        let cd_off = u64::from(cd_offset_32);
+        let mut sig = [0u8; 4];
+        let cd_start = if file.seek(SeekFrom::Start(cd_off)).is_ok()
+            && file.read_exact(&mut sig).is_ok()
+            && sig == CENTRAL_SIG
+        {
+            cd_off
+        } else {
+            eocd_abs.checked_sub(cd_size).ok_or_else(bad_zip)?
+        };
+        (total, cd_start)
+    };
+    file.seek(SeekFrom::Start(cd_start))
+        .map_err(|_| bad_zip())?;
+    let mut names = Vec::with_capacity(total.min(10_000));
+    for _ in 0..total {
+        let mut header = [0u8; 46];
+        file.read_exact(&mut header).map_err(|_| bad_zip())?;
+        if header[0..4] != CENTRAL_SIG {
+            return Err(bad_zip());
+        }
+        let name_len = usize::from(u16::from_le_bytes([header[28], header[29]]));
+        let extra_len = usize::from(u16::from_le_bytes([header[30], header[31]]));
+        let comment_len = usize::from(u16::from_le_bytes([header[32], header[33]]));
+        let mut name_bytes = vec![0u8; name_len];
+        file.read_exact(&mut name_bytes).map_err(|_| bad_zip())?;
+        names.push(String::from_utf8_lossy(&name_bytes).into_owned());
+        file.seek(SeekFrom::Current((extra_len + comment_len) as i64))
+            .map_err(|_| bad_zip())?;
+    }
+    Ok(names)
+}
+
+/// Create the unique import staging directory under `backups`
+/// (`restored-<ts>-<pid>-<counter>-<nanos>`, `0700` on Unix via
+/// `DirBuilder::mode`, created with a single exclusive
+/// `create_dir` — never a second-resolution `create_dir_all`
+/// collision). On Windows there is no mode equivalent in std:
+/// the directory inherits the ACLs of `backups/` (residual risk
+/// documented here rather than claimed away); the operator's
+/// profile directory permissions are the boundary there.
+fn create_import_staging_dir(backups_dir: &std::path::Path) -> Result<PathBuf, String> {
+    use std::sync::atomic::Ordering;
+    for _ in 0..100 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!(
+            "restored-{}-{}-{}-{nanos}",
+            backup_timestamp(now_epoch_s()),
+            std::process::id(),
+            BACKUP_IMPORT_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        );
+        let path = backups_dir.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
                 return Err(format!(
-                    "backup entry '{name}' uses unsupported compression method {other}; only stored and deflated backups can be imported"
+                    "cannot create import staging directory {}: {err}",
+                    path.display()
                 ));
             }
         }
+    }
+    Err(format!(
+        "cannot create a unique import staging directory under {}",
+        backups_dir.display()
+    ))
+}
+
+/// Extract planned members of `archive` (already opened over the
+/// archive `File`, so nothing is buffered whole in memory) into
+/// the staging tree at `dest`. Each member streams through a
+/// bounded copy loop into an exclusively created file (`0600` on
+/// Unix — extracted files, `.env`/`auth.json` included, are
+/// owner-only; the `0700` staging root is the second boundary),
+/// verifying expanded size against the caps and the header
+/// size, and CRC-32 against the header digest. Parent
+/// directories are created under `dest` and their canonical
+/// form verified inside the canonical staging root before the
+/// confined create; `create_new` (exclusive create) refuses any
+/// pre-existing target, symlink included. Any failure aborts
+/// extraction; the caller removes the whole staging tree, so a
+/// mid-extraction failure leaves no partial writes behind.
+fn extract_planned_import_members(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    plans: &[PlannedImportMember],
+    dest: &std::path::Path,
+    canonical_dest: &std::path::Path,
+    caps: &BackupImportCaps,
+) -> Result<usize, String> {
+    use std::io::{Read as _, Write as _};
+    let mut count = 0usize;
+    let mut total_written: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    for plan in plans {
+        let mut entry = archive
+            .by_index(plan.index)
+            .map_err(|e| format!("corrupt zip archive (entry {}): {e}", plan.index))?;
         let expected_crc = entry.crc32();
         let expected_size = entry.size();
-        let mut data = Vec::new();
-        entry
-            .read_to_end(&mut data)
-            .map_err(|e| format!("backup entry '{name}' failed to read (corrupt archive): {e}"))?;
-        if data.len() as u64 != expected_size {
+        let target = dest.join(&plan.rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let parent = target.parent().unwrap_or(dest);
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "backup entry '{}' parent cannot be resolved: {e}; nothing was restored",
+                plan.rel
+            )
+        })?;
+        if !canonical_parent.starts_with(canonical_dest) {
             return Err(format!(
-                "corrupt zip entry '{name}' (size mismatch: read {} bytes, header says {expected_size})",
-                data.len()
+                "unsafe backup entry '{}': resolved parent escapes the staging directory; nothing was restored",
+                plan.rel
             ));
         }
-        if crc32_ieee(&data) != expected_crc {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut walked = dest.to_path_buf();
+            let parts: Vec<&str> = plan.rel.split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                walked.push(part);
+                std::fs::set_permissions(&walked, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot secure {}: {e}", walked.display()))?;
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut out = options
+            .open(&target)
+            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+        let mut written: u64 = 0;
+        let mut crc = 0xFFFF_FFFFu32;
+        loop {
+            let read = entry.read(&mut buffer).map_err(|e| {
+                format!(
+                    "backup entry '{}' failed to read (corrupt archive): {e}",
+                    plan.rel
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            written += read as u64;
+            if written > caps.max_member_bytes {
+                return Err(format!(
+                    "backup entry '{}' expands beyond the {}-byte per-member import limit; nothing was restored",
+                    plan.rel, caps.max_member_bytes
+                ));
+            }
+            if total_written + written > caps.max_total_bytes {
+                return Err(format!(
+                    "backup archive expands beyond the {}-byte aggregate import limit at entry '{}'; nothing was restored",
+                    caps.max_total_bytes, plan.rel
+                ));
+            }
+            crc = crc32_update(crc, &buffer[..read]);
+            out.write_all(&buffer[..read])
+                .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+        }
+        if written != expected_size {
             return Err(format!(
-                "backup entry '{name}' failed its CRC check; nothing was restored"
+                "corrupt zip entry '{}' (size mismatch: read {written} bytes, header says {expected_size})",
+                plan.rel
             ));
         }
-        entries.push((name, data));
+        if crc ^ 0xFFFF_FFFF != expected_crc {
+            return Err(format!(
+                "backup entry '{}' failed its CRC check; nothing was restored",
+                plan.rel
+            ));
+        }
+        out.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", target.display()))?;
+        drop(out);
+        total_written += written;
+        count += 1;
     }
-    Ok(entries)
+    Ok(count)
 }
 
 /// Collect `(relative-posix-name, bytes)` for every regular file
@@ -19880,82 +20187,217 @@ fn backup_import_sync(
     backup_import_stage(&ctx.profile_home, zip_path)
 }
 
-/// Stage a backup zip into `<profile>/backups/restored-<ts>/`
+/// Stage a backup zip into `<profile>/backups/restored-<ts>-…/`
 /// (shared by the TUI `/backup import` and the `hermes import`
 /// CLI subcommand; live files are never touched here).
+///
+/// The archive is opened as a `File` and capped by metadata
+/// before any member bytes are read: archive file size, member
+/// count, per-member expanded size (header-declared pre-check
+/// plus the bounded copy loop), and aggregate expanded size are
+/// all enforced, so a zip bomb is refused instead of expanding
+/// unboundedly in memory or on disk. The whole plan (names,
+/// strip prefix, marker, duplicates, caps) is validated before
+/// the unique `0700` staging directory is created; extraction
+/// then streams member-by-member into it, and any failure
+/// removes the staging tree entirely — a failed import leaves
+/// no partial writes in the profile.
 pub(crate) fn backup_import_stage(
     profile_home: &std::path::Path,
     zip_path: &std::path::Path,
 ) -> Result<(PathBuf, usize), String> {
-    let bytes =
-        std::fs::read(zip_path).map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
-    if bytes.len() > BACKUP_ZIP_IMPORT_MAX_BYTES {
+    backup_import_stage_with_caps(profile_home, zip_path, &BackupImportCaps::DEFAULT)
+}
+
+/// [`backup_import_stage`] with injectable caps (tests exercise
+/// the refusal paths with small caps instead of multi-hundred-
+/// MiB fixtures; production always uses the defaults above).
+fn backup_import_stage_with_caps(
+    profile_home: &std::path::Path,
+    zip_path: &std::path::Path,
+    caps: &BackupImportCaps,
+) -> Result<(PathBuf, usize), String> {
+    let mut file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
+    let archive_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", zip_path.display()))?
+        .len();
+    if archive_len > BACKUP_ZIP_IMPORT_MAX_BYTES as u64 {
         return Err(format!(
-            "backup archive is {} bytes, over the {}-byte import limit; nothing was restored",
-            bytes.len(),
-            BACKUP_ZIP_IMPORT_MAX_BYTES
+            "backup archive is {archive_len} bytes, over the {BACKUP_ZIP_IMPORT_MAX_BYTES}-byte import limit; nothing was restored"
         ));
     }
-    let entries = read_stored_zip(&bytes)?;
-    // Strip one common leading directory (snapshot-folder zips).
-    let firsts: Vec<String> = entries
+    // Raw central-directory pre-checks (count + duplicates the
+    // zip crate's name index would collapse): fail closed here,
+    // before the archive is even opened for extraction.
+    let cd_names = scan_central_directory_names(&file, archive_len, caps.max_members)?;
+    if cd_names.len() > caps.max_members {
+        return Err(format!(
+            "backup archive has {} entries, over the {}-entry import limit; nothing was restored",
+            cd_names.len(),
+            caps.max_members
+        ));
+    }
+    let cd_files: Vec<&String> = cd_names
         .iter()
-        .map(|(name, _)| name.split('/').next().unwrap_or("").to_owned())
+        .filter(|name| !name.ends_with('/'))
         .collect();
-    let strip_prefix: Option<String> = match firsts.first() {
+    let cd_firsts: Vec<String> = cd_files
+        .iter()
+        .map(|name| name.split('/').next().unwrap_or("").to_owned())
+        .collect();
+    let cd_strip: Option<String> = match cd_firsts.first() {
         Some(first)
             if !first.is_empty()
-                && firsts.iter().all(|f| f == first)
-                && entries.iter().any(|(name, _)| name.contains('/')) =>
+                && cd_firsts.iter().all(|f| f == first)
+                && cd_files.iter().any(|name| name.contains('/')) =>
         {
             Some(format!("{first}/"))
         }
         _ => None,
     };
-    let stripped: Vec<(String, Vec<u8>)> = entries
-        .into_iter()
-        .map(|(name, data)| {
-            let name = match &strip_prefix {
-                Some(prefix) => name
-                    .strip_prefix(prefix.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or(name),
-                None => name,
-            };
-            (name, data)
-        })
-        .filter(|(name, _)| !name.is_empty())
-        .collect();
-    let has_marker = stripped
+    let mut cd_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw_name in &cd_files {
+        let stripped = match &cd_strip {
+            Some(prefix) => raw_name
+                .strip_prefix(prefix.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| (*raw_name).clone()),
+            None => (*raw_name).clone(),
+        };
+        let rel = normalize_import_rel(&stripped);
+        if rel.is_empty() {
+            continue;
+        }
+        if !cd_seen.insert(rel.clone()) {
+            return Err(format!(
+                "duplicate backup entry '{rel}'; refusing to import an archive with duplicate member paths; nothing was restored"
+            ));
+        }
+    }
+    // Always rewind the handle before ZipArchive::new.
+    {
+        use std::io::Seek as _;
+        let _ = file.seek(std::io::SeekFrom::Start(0));
+    }
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("not a readable zip archive: {e}"))?;
+    if archive.len() > caps.max_members {
+        return Err(format!(
+            "backup archive has {} entries, over the {}-entry import limit; nothing was restored",
+            archive.len(),
+            caps.max_members
+        ));
+    }
+    let mut raw: Vec<(usize, String, u64)> = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("corrupt zip archive (entry {index}): {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|e| format!("corrupt zip entry {index} (bad name): {e}"))?
+            .into_owned();
+        validate_zip_member_name(&name)?;
+        if entry.is_symlink() {
+            return Err(format!(
+                "backup entry '{name}' is a symlink; refusing to import it"
+            ));
+        }
+        match entry.compression() {
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated => {}
+            other => {
+                return Err(format!(
+                    "backup entry '{name}' uses unsupported compression method {other}; only stored and deflated backups can be imported"
+                ));
+            }
+        }
+        raw.push((index, name, entry.size()));
+    }
+    let firsts: Vec<String> = raw
         .iter()
-        .any(|(name, _)| matches!(name.as_str(), "config.yaml" | ".env" | "state.db"));
+        .map(|(_, name, _)| name.split('/').next().unwrap_or("").to_owned())
+        .collect();
+    let strip_prefix: Option<String> = match firsts.first() {
+        Some(first)
+            if !first.is_empty()
+                && firsts.iter().all(|f| f == first)
+                && raw.iter().any(|(_, name, _)| name.contains('/')) =>
+        {
+            Some(format!("{first}/"))
+        }
+        _ => None,
+    };
+    let mut plans: Vec<PlannedImportMember> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_expanded: u64 = 0;
+    for (index, name, size) in &raw {
+        let stripped = match &strip_prefix {
+            Some(prefix) => name
+                .strip_prefix(prefix.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| name.clone()),
+            None => name.clone(),
+        };
+        let rel = normalize_import_rel(&stripped);
+        if rel.is_empty() {
+            continue;
+        }
+        validate_zip_member_name(&rel)?;
+        if !seen.insert(rel.clone()) {
+            return Err(format!(
+                "duplicate backup entry '{rel}'; refusing to import an archive with duplicate member paths; nothing was restored"
+            ));
+        }
+        if *size > caps.max_member_bytes {
+            return Err(format!(
+                "backup entry '{rel}' expands to {size} bytes, over the {}-byte per-member import limit; nothing was restored",
+                caps.max_member_bytes
+            ));
+        }
+        total_expanded = total_expanded.saturating_add(*size);
+        if total_expanded > caps.max_total_bytes {
+            return Err(format!(
+                "backup archive expands beyond the {}-byte aggregate import limit at entry '{rel}'; nothing was restored",
+                caps.max_total_bytes
+            ));
+        }
+        plans.push(PlannedImportMember { index: *index, rel });
+    }
+    let has_marker = plans
+        .iter()
+        .any(|p| matches!(p.rel.as_str(), "config.yaml" | ".env" | "state.db"));
     if !has_marker {
         return Err(
             "not a Hermes profile backup: no config.yaml, .env or state.db entry found; nothing was restored"
                 .to_owned(),
         );
     }
-    for (name, _) in &stripped {
-        validate_zip_member_name(name)?;
-    }
-    let dest = profile_home
-        .join("backups")
-        .join(format!("restored-{}", backup_timestamp(now_epoch_s())));
-    std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
-    let mut count = 0usize;
-    for (name, data) in &stripped {
-        let target = dest.join(name);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let backups_dir = profile_home.join("backups");
+    std::fs::create_dir_all(&backups_dir)
+        .map_err(|e| format!("cannot create {}: {e}", backups_dir.display()))?;
+    let dest = create_import_staging_dir(&backups_dir)?;
+    let canonical_dest = match std::fs::canonicalize(&dest) {
+        Ok(canonical) => canonical,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(format!(
+                "cannot resolve import staging directory {}: {err}",
+                dest.display()
+            ));
         }
-        let tmp = target.with_extension("import.tmp");
-        std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &target)
-            .map_err(|e| format!("cannot publish {}: {e}", target.display()))?;
-        count += 1;
+    };
+    match extract_planned_import_members(&mut archive, &plans, &dest, &canonical_dest, caps) {
+        Ok(count) => Ok((dest, count)),
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            Err(err)
+        }
     }
-    Ok((dest, count))
 }
 
 /// `/backup zip` background task (notice-channel report).
@@ -28651,6 +29093,34 @@ mod tests {
         );
     }
 
+    /// Test-local whole-archive reader (tiny fixtures only; the
+    /// production import path streams via
+    /// `extract_planned_import_members`).
+    fn read_zip_for_test(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|e| format!("not a readable zip archive: {e}"))?;
+        let mut entries = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|e| format!("corrupt zip archive (entry {index}): {e}"))?;
+            let name = entry
+                .name()
+                .map_err(|e| format!("corrupt zip entry {index} (bad name): {e}"))?
+                .into_owned();
+            if entry.is_dir() {
+                continue;
+            }
+            let mut data = Vec::new();
+            entry
+                .read_to_end(&mut data)
+                .map_err(|e| format!("backup entry '{name}' failed to read: {e}"))?;
+            entries.push((name, data));
+        }
+        Ok(entries)
+    }
+
     #[test]
     fn backup_zip_roundtrip_crc_traversal_and_deflated() {
         // CRC known vector: crc32("123456789") = 0xCBF43926.
@@ -28662,13 +29132,16 @@ mod tests {
         ];
         let (time, date) = zip_dos_datetime(0);
         let bytes = write_stored_zip(&entries, time, date).expect("zip");
-        let back = read_stored_zip(&bytes).expect("unzip");
+        let back = read_zip_for_test(&bytes).expect("unzip");
         assert_eq!(back, entries);
         // Corrupted payload fails CRC; nothing is returned.
         let mut corrupt = bytes.clone();
         let at = corrupt.windows(4).position(|w| w == b"name").expect("name");
         corrupt[at] ^= 0xFF;
-        assert!(read_stored_zip(&corrupt).is_err(), "crc corruption refused");
+        assert!(
+            read_zip_for_test(&corrupt).is_err(),
+            "crc corruption refused"
+        );
         // Traversal member refused at validation.
         assert!(validate_zip_member_name("../evil").is_err());
         assert!(validate_zip_member_name("/abs/path").is_err());
@@ -28685,7 +29158,7 @@ mod tests {
             writer.start_file("config.yaml", options).expect("entry");
             writer.write_all(b"name: deflated\n").expect("content");
             let deflated_bytes = writer.finish().expect("finish").into_inner();
-            let back = read_stored_zip(&deflated_bytes).expect("deflated unzip");
+            let back = read_zip_for_test(&deflated_bytes).expect("deflated unzip");
             assert_eq!(
                 back,
                 vec![("config.yaml".to_owned(), b"name: deflated\n".to_vec())]
@@ -28704,7 +29177,7 @@ mod tests {
             .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
             .expect("central");
         deflated[central_at + 10] = 8;
-        let err = read_stored_zip(&deflated).expect_err("fake deflated refused");
+        let err = read_zip_for_test(&deflated).expect_err("fake deflated refused");
         assert!(err.contains("config.yaml"), "{err}");
         // DOS clamp: epoch 0 -> 1980-01-01.
         let (time0, date0) = zip_dos_datetime(0);
@@ -28746,6 +29219,288 @@ mod tests {
         std::fs::write(&bad_path, bad_bytes).expect("write bad zip");
         let err = backup_import_sync(&dst, &bad_path).expect_err("marker required");
         assert!(err.contains("not a Hermes profile backup"), "{err}");
+    }
+
+    fn write_deflated_zip_for_test(path: &std::path::Path, members: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("zip fixture");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(6));
+        for (name, data) in members {
+            writer.start_file(*name, options).expect("entry");
+            writer.write_all(data).expect("member bytes");
+        }
+        writer.finish().expect("finish zip fixture");
+    }
+
+    fn restored_staging_names(home: &std::path::Path) -> Vec<String> {
+        let backups = home.join("backups");
+        match std::fs::read_dir(&backups) {
+            Ok(read) => read
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("restored-"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn backup_import_oversized_member_refused_without_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+        let payload = b"SECRET-MARKER-DO-NOT-PRINT ".repeat(200);
+        let zip_path = dir.path().join("big.zip");
+        write_deflated_zip_for_test(&zip_path, &[("config.yaml", &payload)]);
+        let caps = BackupImportCaps {
+            max_members: BACKUP_IMPORT_MAX_MEMBERS,
+            max_member_bytes: 1024,
+            max_total_bytes: BACKUP_IMPORT_MAX_TOTAL_BYTES,
+        };
+        let err = backup_import_stage_with_caps(&home, &zip_path, &caps)
+            .expect_err("oversized member refused");
+        assert!(err.contains("config.yaml"), "names the member: {err}");
+        assert!(err.contains("per-member"), "names the cap: {err}");
+        assert!(
+            !err.contains("SECRET-MARKER"),
+            "member bytes never appear in diagnostics: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "live profile untouched"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "no staging directory created or left behind"
+        );
+    }
+
+    #[test]
+    fn backup_import_duplicate_members_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+        let zip_path = dir.path().join("dup.zip");
+        // The zip crate's writer refuses duplicates, so craft the
+        // archive with the hand-rolled stored writer (other zip
+        // tools happily produce duplicate member names).
+        let (time, date) = zip_dos_datetime(0);
+        let dup_bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"one\n".to_vec()),
+                ("config.yaml".to_owned(), b"two\n".to_vec()),
+            ],
+            time,
+            date,
+        )
+        .expect("dup zip");
+        std::fs::write(&zip_path, dup_bytes).expect("dup zip fixture");
+        let err = backup_import_stage(&home, &zip_path).expect_err("duplicate refused");
+        assert!(err.contains("duplicate"), "names the refusal: {err}");
+        assert!(err.contains("config.yaml"), "names the member: {err}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "live profile untouched"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "no staging directory created or left behind"
+        );
+    }
+
+    #[test]
+    fn backup_import_corrupt_member_leaves_no_partial_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+        let (time, date) = zip_dos_datetime(0);
+        let mut bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"name: good\n".to_vec()),
+                (
+                    ".env".to_owned(),
+                    b"KEY=TOPSECRETVALUE-DO-NOT-PRINT\n".to_vec(),
+                ),
+            ],
+            time,
+            date,
+        )
+        .expect("zip");
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"TOPS")
+            .expect("payload");
+        bytes[at] ^= 0xFF;
+        let zip_path = dir.path().join("corrupt.zip");
+        std::fs::write(&zip_path, bytes).expect("corrupt zip");
+        let err = backup_import_stage(&home, &zip_path).expect_err("crc corruption refused");
+        assert!(err.contains(".env"), "names the corrupt member: {err}");
+        assert!(
+            !err.contains("TOPSECRETVALUE"),
+            "secret bytes never appear in diagnostics: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "live profile untouched"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "partial staging tree removed after mid-extraction failure"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn backup_import_staging_unique_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        let (time, date) = zip_dos_datetime(0);
+        let bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"name: x\n".to_vec()),
+                (".env".to_owned(), b"KEY=value\n".to_vec()),
+                ("skills/demo/SKILL.md".to_owned(), b"# demo\n".to_vec()),
+            ],
+            time,
+            date,
+        )
+        .expect("zip");
+        let zip_path = dir.path().join("ok.zip");
+        std::fs::write(&zip_path, bytes).expect("zip fixture");
+        let (first, count1) = backup_import_stage(&home, &zip_path).expect("first import");
+        let (second, count2) = backup_import_stage(&home, &zip_path).expect("second import");
+        assert_eq!((count1, count2), (3, 3));
+        assert_ne!(first, second, "staging dirs must be unique");
+        for staging in [&first, &second] {
+            assert!(staging.join("config.yaml").is_file(), "staged config");
+            assert_eq!(
+                std::fs::metadata(staging)
+                    .expect("staging meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "staging root owner-only"
+            );
+            assert_eq!(
+                std::fs::metadata(staging.join(".env"))
+                    .expect(".env meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "extracted secret file owner-only"
+            );
+            assert_eq!(
+                std::fs::read_to_string(staging.join("skills/demo/SKILL.md"))
+                    .expect("staged skill"),
+                "# demo\n"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_import_prepended_bytes_duplicate_and_caps_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+
+        // 1. Prepended bytes + duplicate entries in CD must still be refused.
+        let (time, date) = zip_dos_datetime(0);
+        let dup_bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"one\n".to_vec()),
+                ("config.yaml".to_owned(), b"two\n".to_vec()),
+            ],
+            time,
+            date,
+        )
+        .expect("dup zip");
+        let mut prepended = b"PREPENDED_PREFIX_BYTES".to_vec();
+        prepended.extend_from_slice(&dup_bytes);
+        let prepended_zip = dir.path().join("prepended_dup.zip");
+        std::fs::write(&prepended_zip, prepended).expect("write prepended");
+        let err = backup_import_stage(&home, &prepended_zip)
+            .expect_err("prepended-bytes duplicate must be refused");
+        assert!(err.contains("duplicate"), "{err}");
+
+        // 2. max_members cap refused before extraction.
+        let members_zip = dir.path().join("many.zip");
+        write_deflated_zip_for_test(
+            &members_zip,
+            &[("config.yaml", b"a"), ("one.txt", b"b"), ("two.txt", b"c")],
+        );
+        let member_cap = BackupImportCaps {
+            max_members: 2,
+            max_member_bytes: 1024 * 1024,
+            max_total_bytes: 1024 * 1024,
+        };
+        let err = backup_import_stage_with_caps(&home, &members_zip, &member_cap)
+            .expect_err("member count over cap refused");
+        assert!(err.contains("entry import limit"), "{err}");
+
+        // 3. Aggregate max_total_bytes cap across multiple members refused.
+        let agg_cap = BackupImportCaps {
+            max_members: 100,
+            max_member_bytes: 600,
+            max_total_bytes: 1000,
+        };
+        let agg_zip = dir.path().join("agg.zip");
+        let chunk = vec![b'x'; 550];
+        write_deflated_zip_for_test(&agg_zip, &[("config.yaml", &chunk), ("other.txt", &chunk)]);
+        let err = backup_import_stage_with_caps(&home, &agg_zip, &agg_cap)
+            .expect_err("aggregate expanded size over cap refused");
+        assert!(err.contains("aggregate import limit"), "{err}");
+
+        // 4. Spoofed-header deflated zip bomb hits streaming loop cap (or size mismatch).
+        let bomb_zip = dir.path().join("bomb.zip");
+        let real_payload = vec![b'A'; 4096];
+        write_deflated_zip_for_test(&bomb_zip, &[("config.yaml", &real_payload)]);
+        let mut bomb_bytes = std::fs::read(&bomb_zip).expect("read bomb");
+        let needle = 4096u32.to_le_bytes();
+        let patch = 16u32.to_le_bytes();
+        let mut patched = 0;
+        let mut i = 0;
+        while i + 4 <= bomb_bytes.len() {
+            if bomb_bytes[i..i + 4] == needle {
+                bomb_bytes[i..i + 4].copy_from_slice(&patch);
+                patched += 1;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(patched >= 2, "patched local and CD sizes: {patched}");
+        std::fs::write(&bomb_zip, bomb_bytes).expect("write spoofed bomb");
+        let stream_cap = BackupImportCaps {
+            max_members: 100,
+            max_member_bytes: 512,
+            max_total_bytes: 1024 * 1024,
+        };
+        let err = backup_import_stage_with_caps(&home, &bomb_zip, &stream_cap)
+            .expect_err("spoofed zip bomb refused");
+        assert!(
+            err.contains("per-member import limit")
+                || err.contains("size mismatch")
+                || err.contains("corrupt"),
+            "{err}"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "no partial staging left behind: {err}"
+        );
     }
 
     #[test]

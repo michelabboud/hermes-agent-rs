@@ -614,6 +614,92 @@ pub(crate) fn latest_event_payload(
         .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)))
 }
 
+/// The newest `review_requested` event: the current review
+/// cycle's handoff record. `run_id` links the cycle to the
+/// closing implementer run row carrying the handoff
+/// summary/metadata.
+pub(crate) struct ReviewRequestedEvent {
+    pub event_id: i64,
+    pub run_id: Option<i64>,
+    pub payload: Option<serde_json::Value>,
+}
+
+/// Newest `review_requested` event for a task, if any. Payload
+/// parsing is lenient, like [`latest_event_payload`].
+pub(crate) fn latest_review_requested_event(
+    conn: &Connection,
+    task_id: &str,
+) -> KanbanResult<Option<ReviewRequestedEvent>> {
+    let row: Option<(i64, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT id, run_id, payload FROM task_events \
+             WHERE task_id = ?1 AND kind = 'review_requested' \
+             ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(event_id, run_id, payload)| ReviewRequestedEvent {
+        event_id,
+        run_id,
+        payload: payload.map(|s| {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+        }),
+    }))
+}
+
+/// Start-of-cycle boundary for the review cycle opened by event
+/// `cycle_event_id`: the greatest event id below it that ended a
+/// previous review cycle (an earlier `review_requested`,
+/// `changes_requested`, `review_reopened`, or `completed` event, or
+/// a `claimed` event whose run was claimed from `review`), or 0
+/// when the cycle is the first. Evidence recorded at or before this
+/// boundary belongs to an earlier cycle and is stale for the
+/// current one; `attached` events after it (including the ones
+/// committed in the same transaction as the cycle's
+/// `review_requested` event, which precede it) belong to the
+/// current cycle.
+pub(crate) fn review_cycle_boundary(
+    conn: &Connection,
+    task_id: &str,
+    cycle_event_id: i64,
+) -> KanbanResult<i64> {
+    let boundary: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM task_events \
+         WHERE task_id = ?1 AND id < ?2 \
+           AND kind IN ('review_requested', 'changes_requested', \
+                        'review_reopened', 'completed')",
+        rusqlite::params![task_id, cycle_event_id],
+        |row| row.get(0),
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT id, payload FROM task_events \
+         WHERE task_id = ?1 AND kind IN ('claimed', 'dependency_wait') AND id < ?2 \
+         ORDER BY id DESC",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![task_id, cycle_event_id])?;
+    let mut claimed_boundary = 0i64;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let payload: Option<String> = row.get(1)?;
+        let from_review = payload
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| {
+                v.get("source_status")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .as_deref()
+            == Some("review");
+        if from_review {
+            claimed_boundary = id;
+            break;
+        }
+    }
+    Ok(boundary.max(claimed_boundary))
+}
+
 /// True when the newest `blocked`/`unblocked` event is `blocked`, or a
 /// sticky `gave_up` trip postdates the last `unblocked` (Python
 /// `_has_sticky_block`). Sticky blocks wait for an operator.

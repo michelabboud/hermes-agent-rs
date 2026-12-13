@@ -2657,6 +2657,15 @@ macro_rules! delete_sessions_loop {
     }};
 }
 
+/// Test seam for the bulk-delete fence race (X11): when set,
+/// invoked inside the delete transaction after partitioning but
+/// before the registry recheck, simulating a session that
+/// registers between the in-transaction snapshot and the
+/// deletes. Test-only; production passes through with no hook.
+#[cfg(test)]
+static BULK_DELETE_TEST_SEAM: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
 /// `POST /api/sessions/bulk-delete` — upstream
 /// `web_routers/sessions.py` `bulk_delete_sessions_endpoint`:
 /// delete every requested session in one transaction; unknown ids
@@ -2670,7 +2679,17 @@ macro_rules! delete_sessions_loop {
 /// in-flight turn in the daemon state's per-session registry
 /// (`RuntimeState::track_inflight_session`). The global inflight
 /// counter alone never fences: an unrelated handler running in
-/// another session or profile must not block this delete.
+/// another session or profile must not block this delete. The
+/// registry is snapshotted INSIDE the `BEGIN IMMEDIATE`
+/// transaction (after the write lock is held, before
+/// partitioning) and rechecked after partitioning, so a
+/// registration landing after the handler started — but before
+/// the recheck — still fences its session. Residual window
+/// (documented): there is no shared lock between the registry
+/// mutex and this transaction (that would live in `state.rs`),
+/// so a registration landing between the recheck and the
+/// deletes themselves can still lose; cross-process turns stay
+/// covered by the write lock plus the 300s DB predicate.
 pub async fn bulk_delete_sessions(
     State(state): State<DashboardState>,
     Json(body): Json<Value>,
@@ -2707,10 +2726,16 @@ pub async fn bulk_delete_sessions(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let inflight_sessions = state.inflight_session_ids_for(&home);
     let result = holder.with_connection(|conn| {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let work = (|| -> Result<(usize, Vec<String>), hermes_store::StoreError> {
+            // Snapshot the in-flight registry INSIDE the
+            // transaction, after `BEGIN IMMEDIATE` holds the
+            // write lock and before partitioning (X11): a
+            // snapshot taken before the transaction could miss a
+            // registration that landed while the handler opened
+            // the store or waited for the lock.
+            let inflight_sessions = state.inflight_session_ids_for(&home);
             // Partition inside the transaction (M8 fence): a row is
             // active when it has not ended and its last activity
             // (latest active message, else `started_at`) is within
@@ -2750,7 +2775,44 @@ pub async fn bulk_delete_sessions(
                     deletable.push(id.clone());
                 }
             }
-            let deleted = delete_sessions_loop!(conn, &deletable);
+            // Recheck the registry after partitioning (X11): a
+            // session that registered between the in-transaction
+            // snapshot and this point fences now, before any row
+            // is deleted. The union with the snapshot ensures a
+            // registration that landed and already dropped (turn
+            // finished) is still honoured by the snapshot side.
+            #[cfg(test)]
+            {
+                let hook = {
+                    BULK_DELETE_TEST_SEAM
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let inflight_recheck = state.inflight_session_ids_for(&home);
+            let inflight_after: std::collections::BTreeSet<String> = inflight_sessions
+                .union(&inflight_recheck)
+                .cloned()
+                .collect();
+            let mut still_deletable: Vec<String> = Vec::new();
+            for id in deletable {
+                if inflight_after.contains(&id) {
+                    skipped_active.push(id);
+                } else {
+                    still_deletable.push(id);
+                }
+            }
+            // Keep `skipped_active` in request-id order.
+            skipped_active.sort_by_key(|id| {
+                ids.iter()
+                    .position(|existing| existing == id)
+                    .unwrap_or(usize::MAX)
+            });
+            let deleted = delete_sessions_loop!(conn, &still_deletable);
             Ok((deleted, skipped_active))
         })();
         match work {
@@ -6322,6 +6384,71 @@ mod tests {
         assert_eq!(body["deleted"], 1, "{body}");
         assert_eq!(body["skipped_active"], json!([]), "{body}");
         assert!(store_session_ids(&other_home).is_empty());
+    }
+
+    /// Recheck fence (X11): a session registered between the
+    /// in-transaction snapshot and the deletes (simulated by the
+    /// test seam firing inside the transaction, after
+    /// partitioning) is fenced by the recheck — never deleted —
+    /// while an unregistered sibling still deletes.
+    #[tokio::test]
+    async fn session_bulk_delete_recheck_fences_session_registered_mid_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("race", "tui"), ("idle", "tui")],
+            &[("race", "user", "hi race"), ("idle", "user", "hi idle")],
+        );
+        // End every row long ago so only the registry can fence.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs_f64();
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET ended_at = ?1", [now - 3600.0])?;
+                    Ok(())
+                })
+                .expect("end sessions");
+        }
+        assert!(!state.has_inflight_session(dir.path(), "race"));
+        let seam_state = state.clone();
+        let seam_home = dir.path().to_path_buf();
+        struct SeamGuard;
+        impl Drop for SeamGuard {
+            fn drop(&mut self) {
+                *BULK_DELETE_TEST_SEAM
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+        let _seam_guard = SeamGuard;
+        *BULK_DELETE_TEST_SEAM
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(std::sync::Arc::new(move || {
+                seam_state.register_inflight_session(&seam_home, "race");
+            }));
+        let resp = bulk_delete_sessions(
+            State(state.clone()),
+            Json(json!({ "ids": ["race", "idle"] })),
+        )
+        .await;
+        drop(_seam_guard);
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(body["skipped_active"], json!(["race"]), "{body}");
+        assert_eq!(
+            store_session_ids(dir.path()),
+            vec!["race".to_owned()],
+            "the mid-transaction registration fences its session"
+        );
     }
 
     /// Named-profile symlink confinement (G): a `profiles/<name>`

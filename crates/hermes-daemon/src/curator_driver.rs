@@ -61,7 +61,6 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::ShutdownReceiver;
@@ -301,17 +300,31 @@ fn save_curator_state(home: &Path, state: &serde_json::Value) -> Result<(), Stri
 // ---------------------------------------------------------------------
 
 /// Per-process-image token for claim owner records (upstream
-/// `_IMAGE`): unique per driver construction.
+/// `_IMAGE`): minted once per process and shared by every driver
+/// in the process, so a manual run (a fresh driver per dashboard
+/// request) sees a live same-process scheduled pass as alive —
+/// never as this pid's abandoned pre-exec claim. An exec image
+/// change still differs across processes: a new process mints a
+/// new token from its pid and start-of-process clock.
+fn process_image_token() -> String {
+    static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mixed = nanos ^ ((std::process::id() as u128) << 64);
+            format!("{mixed:032x}")
+        })
+        .clone()
+}
+
+/// Backwards-compatible alias: every caller in this process
+/// shares the one process image token (see
+/// [`process_image_token`]).
 fn new_image_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mixed = nanos
-        ^ ((std::process::id() as u128) << 64)
-        ^ ((COUNTER.fetch_add(1, Ordering::SeqCst) as u128) << 32);
-    format!("{mixed:032x}")
+    process_image_token()
 }
 
 /// This machine's boot identity: the kernel boot id where procfs
@@ -806,37 +819,44 @@ impl CuratorDriver {
     /// support-file packages excluded and named) → staging →
     /// fork runner (injected in tests, else the shared
     /// restricted turn over an ephemeral session) → applier.
-    #[allow(clippy::too_many_arguments)]
     fn consolidation_stage(
         &mut self,
         info: &ProfileInfo,
         roots: &[hermes_skills::SkillRoot],
         ledger: &mut hermes_skills::UsageLedger,
-        protected: &HashSet<String>,
-        cron_error: Option<&str>,
         now_epoch: i64,
     ) -> (Option<String>, serde_json::Value, Vec<String>) {
         let home = &info.home;
-        if cron_error.is_some() {
-            let note = "cron references unreadable; consolidation skipped, prune-only";
-            let segment = format!("llm: error ({note})");
+        // Judge resolution per profile (shared builder; a `None`
+        // judge is prune-only with a named notice — never the
+        // Python main-model fallback).
+        let secrets = info.secrets(&self.env_snapshot);
+        // An `env:<VAR>` judge api_key must resolve through this
+        // profile's secrets snapshot before any model request;
+        // unresolved is a named skip (variable name only).
+        if let Some(var) =
+            hermes_agent::curator_fork::unresolved_aux_api_key_env_ref(home, &secrets)
+        {
+            let segment = format!(
+                "llm: skipped (auxiliary.curator api_key env reference unresolved: env:{var})"
+            );
+            self.warn_once(
+                home,
+                &format!("auxiliary.curator api_key env reference env:{var} is not set for this profile; prune-only this pass"),
+            );
             return (
                 Some(segment.clone()),
                 serde_json::json!({
-                    "status": "error",
+                    "status": "skipped",
                     "model": "",
                     "applied": [],
                     "refused": [],
-                    "errors": [note],
+                    "errors": [],
                     "note": segment,
                 }),
                 vec![segment],
             );
         }
-        // Judge resolution per profile (shared builder; a `None`
-        // judge is prune-only with a named notice — never the
-        // Python main-model fallback).
-        let secrets = info.secrets(&self.env_snapshot);
         let chat_model = hermes_agent::turn_factory::resolve_chat_model(
             home,
             info.python_root.as_deref(),
@@ -981,15 +1001,59 @@ impl CuratorDriver {
             }
         };
         let scanner = hermes_security::RegexSecretScanner::new();
+        // Refresh the cron-referenced set under the claim right
+        // before the consolidation apply, and wrap the runner so
+        // a job created *during* the fork turn also refuses the
+        // apply (the applier reads the set after the runner
+        // returns): changed or unreadable at apply => named
+        // refusal, staging cleaned, prune transitions stand.
+        let known_now: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
+        let protected_now = match cron_referenced_skill_names(home, &known_now) {
+            Ok(set) => set,
+            Err(error) => {
+                return error_outcome(format!(
+                    "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                ));
+            }
+        };
+        let pre_turn_protected = protected_now.clone();
+        let known_for_wrap = known_now.clone();
+        let home_for_wrap = home.clone();
+        let inner_runner = runner.clone();
+        let wrapped_runner: Arc<hermes_skills::ConsolidationForkRunner> = Arc::new(
+            move |req: &hermes_skills::ConsolidationForkRequest| {
+                inner_runner(req)?;
+                match cron_referenced_skill_names(&home_for_wrap, &known_for_wrap) {
+                    Ok(set) => {
+                        let mut newly: Vec<&str> = set
+                            .difference(&pre_turn_protected)
+                            .map(String::as_str)
+                            .collect();
+                        if newly.is_empty() {
+                            Ok(())
+                        } else {
+                            newly.sort_unstable();
+                            Err(format!(
+                                "cron references changed during consolidation turn (newly protected: {}); consolidation refused",
+                                newly.join(", ")
+                            ))
+                        }
+                    }
+                    Err(error) => Err(format!(
+                        "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                    )),
+                }
+            },
+        );
         // `run_consolidation_fork` deletes the staging dir on
         // every path (success, runner failure, malformed manifest).
         let fork = match hermes_skills::run_consolidation_fork(
             ledger,
             &discovered,
-            protected,
+            &protected_now,
             &profile_skills,
             &staging,
-            &*runner,
+            &*wrapped_runner,
             now_epoch,
             false,
             Some(&scanner),
@@ -1074,21 +1138,14 @@ impl CuratorDriver {
             .map_err(|e| format!("cannot scan skills: {e}; nothing was changed"))?
             .entries;
         let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
-        // Cron-reference failure leaves the prune pass running
-        // unprotected (warned once, as before) but fails closed
-        // for consolidation below: the applier's cron-referenced
-        // refusal is kept, and with no readable reference set it
-        // cannot be honored — so the fork is skipped, named.
-        let (protected, cron_error) = match cron_referenced_skill_names(home, &known_names) {
-            Ok(set) => (set, None),
-            Err(error) => {
-                self.warn_once(
-                    home,
-                    &format!("{error}; cron-referenced skills unprotected this pass"),
-                );
-                (HashSet::new(), Some(error))
-            }
-        };
+        // Verify the cron-referenced set under the claim BEFORE any
+        // snapshot or transition: an unreadable cron store aborts the
+        // pass fail-closed with nothing changed.
+        if let Err(error) = cron_referenced_skill_names(home, &known_names) {
+            return Err(format!(
+                "cron references unreadable at apply ({error}); run aborted before any transition"
+            ));
+        }
         let started = std::time::Instant::now();
         // Pre-change snapshot (never on a failed run): failure
         // aborts BEFORE any transition (CLI parity).
@@ -1108,6 +1165,16 @@ impl CuratorDriver {
                 }
             }
         }
+        // Re-read immediately before transitions in case a cron job
+        // was added while the snapshot ran.
+        let protected = match cron_referenced_skill_names(home, &known_names) {
+            Ok(set) => set,
+            Err(error) => {
+                return Err(format!(
+                    "cron references unreadable at apply ({error}); run aborted before any transition"
+                ));
+            }
+        };
         let outcome = hermes_skills::apply_automatic_transitions(
             &mut ledger,
             &discovered,
@@ -1124,14 +1191,7 @@ impl CuratorDriver {
         // in tick_profile already passed, so no model call can
         // happen before this point). Duration below includes it.
         let (llm_segment, consolidation_json, consolidation_lines) = if cfg.consolidate {
-            self.consolidation_stage(
-                info,
-                &roots,
-                &mut ledger,
-                &protected,
-                cron_error.as_deref(),
-                now_epoch,
-            )
+            self.consolidation_stage(info, &roots, &mut ledger, now_epoch)
         } else {
             (None, serde_json::json!({"status": "off"}), Vec::new())
         };
@@ -1473,6 +1533,7 @@ impl CuratorDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     const NOW: i64 = 1_800_000_000;
 
@@ -2373,14 +2434,16 @@ mod tests {
     }
 
     #[test]
-    fn consolidate_with_unreadable_cron_store_skips_fork_named() {
+    fn unreadable_cron_store_at_apply_aborts_pass_named() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         seed_recent_pair(home);
         write_consolidate_judge_config(home);
         write_due_state(home);
         // The profile's own cron.db as garbage bytes: opening /
-        // listing it fails, so consolidation must fail closed.
+        // listing it fails, so the refreshed cron set at apply is
+        // unreadable and the pass refuses its pruning — named
+        // failure, no transition, no state advance.
         std::fs::write(home.join("cron.db"), b"not a database at all").expect("corrupt cron.db");
         let calls = spy();
         let mut driver = fork_driver(
@@ -2391,21 +2454,20 @@ mod tests {
         );
         let report = driver.tick_cycle_at(NOW);
         let outcome = report.outcome_for("default").expect("outcome");
-        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
-            panic!("expected Ran (prune stands), got {outcome:?}");
+        let CuratorProfileOutcome::Failed { error } = outcome else {
+            panic!("expected Failed (unreadable cron set at apply), got {outcome:?}");
         };
         assert!(
-            summary.contains(
-                "llm: error (cron references unreadable; consolidation skipped, prune-only)"
-            ),
-            "{summary}"
+            error.contains("cron references unreadable at apply"),
+            "{error}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fork never ran");
         assert!(home.join("skills/src-a/SKILL.md").exists());
-        let run_json = read_run_json(home);
+        assert_eq!(ledger_state(home, "src-a"), "active");
         assert_eq!(
-            run_json["consolidation"]["status"],
-            serde_json::json!("error")
+            read_state(home)["run_count"],
+            serde_json::json!(0),
+            "state not advanced as clean"
         );
     }
 
@@ -2503,5 +2565,249 @@ mod tests {
         )
         .expect("REPORT.md");
         assert!(report_md.contains("src-pkg"), "{report_md}");
+    }
+
+    #[test]
+    fn drivers_share_one_process_image_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let a = CuratorDriver::production(home.to_path_buf(), None);
+        let b = CuratorDriver::production(home.to_path_buf(), None);
+        assert_eq!(a.image, b.image, "one process image for every driver");
+        assert_eq!(a.image, process_image_token());
+        // A claim recorded by this pid with the shared image is
+        // alive (never the abandoned pre-exec shape).
+        let owner = serde_json::json!({
+            "pid": std::process::id(),
+            "start": proc_start_token(std::process::id()).unwrap_or_default(),
+            "machine": machine_token(),
+            "image": a.image,
+        });
+        if !machine_token().is_empty() {
+            assert_eq!(
+                claim_owner_alive(Some(&owner), &b.image),
+                Some(true),
+                "same-process manual driver must see the live claim as alive"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_manual_and_scheduled_refused_while_claim_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        seed_recent_pair(&home);
+        write_consolidate_judge_config(&home);
+        write_due_state(&home);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let entered_runner = entered.clone();
+        let release_runner = release.clone();
+        let blocking: Arc<hermes_skills::ConsolidationForkRunner> =
+            Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+                entered_runner.wait();
+                release_runner.wait();
+                let dir = req.staging_dir.join("umbrella");
+                std::fs::create_dir_all(&dir).expect("staging umbrella dir");
+                std::fs::write(dir.join("SKILL.md"), "# Umbrella\nmerged body\n")
+                    .expect("stage body");
+                std::fs::write(
+                    req.staging_dir
+                        .join(hermes_skills::CONSOLIDATION_MANIFEST_NAME),
+                    "[{\"from\":\"src-a\",\"into\":\"umbrella\",\"reason\":\"same topic\"}]",
+                )
+                .expect("stage manifest");
+                Ok(())
+            });
+        let info = ProfileInfo {
+            name: "default".to_owned(),
+            home: home.clone(),
+            root: home.clone(),
+            python_root: None,
+        };
+        let mut first = fork_driver(&home, env_with_key(), blocking, f64::INFINITY);
+        let first_info = info.clone();
+        let handle = std::thread::spawn(move || first.run_now(&first_info, NOW));
+        entered.wait();
+        // Dashboard-style second manual run: a fresh driver in
+        // this same process must be refused while the first pass
+        // holds the claim.
+        let second_calls = spy();
+        let mut second = fork_driver(
+            &home,
+            env_with_key(),
+            staging_runner(second_calls.clone()),
+            f64::INFINITY,
+        );
+        assert_eq!(
+            second.run_now(&info, NOW),
+            CuratorProfileOutcome::SkippedLocked,
+            "concurrent manual run refused"
+        );
+        assert_eq!(
+            second_calls.load(Ordering::SeqCst),
+            0,
+            "second fork never ran"
+        );
+        // A scheduled tick in this process is refused too.
+        let mut scheduled =
+            fork_driver(&home, env_with_key(), staging_runner(spy()), f64::INFINITY);
+        let report = scheduled.tick_cycle_at(NOW);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedLocked),
+            "scheduled tick refused while claim held: {report:?}"
+        );
+        release.wait();
+        let first_outcome = handle.join().expect("first pass thread");
+        assert!(
+            matches!(first_outcome, CuratorProfileOutcome::Ran { .. }),
+            "first pass completes after release: {first_outcome:?}"
+        );
+        // A sequential manual run works after release (no false
+        // takeover, no stuck claim).
+        let mut third = fork_driver(&home, env_with_key(), staging_runner(spy()), f64::INFINITY);
+        let third_outcome = third.run_now(&info, NOW);
+        assert!(
+            matches!(third_outcome, CuratorProfileOutcome::Ran { .. }),
+            "sequential manual run after release works: {third_outcome:?}"
+        );
+        assert!(!curator_claim_path(&home).exists(), "claim released");
+    }
+
+    #[test]
+    fn cron_job_added_during_fork_turn_refuses_consolidation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+        let calls = spy();
+        let base_calls = calls.clone();
+        let home_for_runner = home.to_path_buf();
+        let runner: Arc<hermes_skills::ConsolidationForkRunner> =
+            Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+                base_calls.fetch_add(1, Ordering::SeqCst);
+                // A cron job referencing src-a lands while the
+                // fork turn is in flight.
+                let store = hermes_cron::CronStore::open(&home_for_runner.join("cron.db"))
+                    .expect("cron store");
+                let mut job = hermes_cron::NewJob::prompt(
+                    hermes_cron::Schedule::interval(60).expect("schedule"),
+                    "nightly review",
+                );
+                job.skills = vec!["src-a".to_owned()];
+                let now = jiff::Timestamp::new(NOW, 0)
+                    .expect("ts")
+                    .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+                store.create_job(&job, &now).expect("create cron job");
+                drop(store);
+                let dir = req.staging_dir.join("umbrella");
+                std::fs::create_dir_all(&dir).expect("staging umbrella dir");
+                std::fs::write(dir.join("SKILL.md"), "# Umbrella\nmerged body\n")
+                    .expect("stage body");
+                std::fs::write(
+                    req.staging_dir
+                        .join(hermes_skills::CONSOLIDATION_MANIFEST_NAME),
+                    "[{\"from\":\"src-a\",\"into\":\"umbrella\",\"reason\":\"same topic\"}]",
+                )
+                .expect("stage manifest");
+                Ok(())
+            });
+        let mut driver = fork_driver(home, env_with_key(), runner, f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran (prune stands), got {outcome:?}");
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "fork turn ran");
+        assert!(
+            summary.contains("cron references changed during consolidation turn"),
+            "{summary}"
+        );
+        assert!(summary.contains("newly protected: src-a"), "{summary}");
+        assert!(
+            home.join("skills/src-a/SKILL.md").exists(),
+            "src-a archive refused"
+        );
+        assert_eq!(ledger_state(home, "src-a"), "active");
+        assert!(!home.join("skills/umbrella").exists());
+    }
+
+    #[test]
+    fn env_ref_unresolved_skips_before_fork() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_config(
+            home,
+            "curator:\n  consolidate: true\nauxiliary:\n  curator:\n    provider: openai\n    model: fake-judge\n    api_key: env:CURATOR_TEST_KEY_UNSET\n",
+        );
+        write_due_state(home);
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_empty(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran (prune stands), got {outcome:?}");
+        };
+        assert!(
+            summary.contains(
+                "llm: skipped (auxiliary.curator api_key env reference unresolved: env:CURATOR_TEST_KEY_UNSET)"
+            ),
+            "{summary}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no model request on unresolved ref"
+        );
+        assert!(home.join("skills/src-a/SKILL.md").exists());
+    }
+
+    #[test]
+    fn env_ref_resolved_from_profile_env_runs_fork() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_config(
+            home,
+            "curator:\n  consolidate: true\nauxiliary:\n  curator:\n    provider: openai\n    model: fake-judge\n    api_key: env:CURATOR_TEST_KEY\n",
+        );
+        // The referenced credential lives only in this profile's
+        // own .env; the process snapshot has no fallback key.
+        std::fs::write(home.join(".env"), "CURATOR_TEST_KEY=fake-profile-key\n")
+            .expect("profile env");
+        write_due_state(home);
+        let calls = spy();
+        let mut driver = fork_driver(
+            home,
+            env_empty(),
+            staging_runner(calls.clone()),
+            f64::INFINITY,
+        );
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+            panic!("expected Ran, got {outcome:?}");
+        };
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "resolved ref reaches the fork"
+        );
+        assert!(
+            summary.contains("llm: 1 consolidated, 0 refused"),
+            "{summary}"
+        );
+        assert!(
+            !summary.contains("fake-profile-key"),
+            "diagnostics never carry the credential value"
+        );
     }
 }

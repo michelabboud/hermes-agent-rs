@@ -830,15 +830,48 @@ async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
     .into_response()
 }
 
+/// Alias confinement (stricter than `profile_home`'s canonical
+/// containment): the resolved home must canonicalize to exactly the
+/// home `enumerate_profiles` admits for this name.
+fn verify_profile_not_alias(
+    state: &DashboardState,
+    name: &str,
+    home: &Path,
+) -> Result<(), Response> {
+    let python_root_for_enum = state.python_root();
+    if let Ok(canonical_home) = home.canonicalize() {
+        let admitted =
+            crate::cron_ticker::enumerate_profiles(state.home(), python_root_for_enum.as_deref())
+                .iter()
+                .any(|info| {
+                    info.name == name
+                        && info
+                            .home
+                            .canonicalize()
+                            .is_ok_and(|canonical| canonical == canonical_home)
+                });
+        if !admitted {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "Profile directory does not match the enumerated profile home (symlinked alias refused)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn set_curator_paused(
     State(state): State<DashboardState>,
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let (_, home) = match resolve(&state, &uri) {
+    let (name, home) = match resolve(&state, &uri) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(resp) = verify_profile_not_alias(&state, &name, &home) {
+        return resp;
+    }
     let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
         return bad("paused must be a boolean");
     };
@@ -894,6 +927,9 @@ async fn run_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(resp) = verify_profile_not_alias(&state, &name, &home) {
+        return resp;
+    }
     let root = if name == "default" {
         home.clone()
     } else {
@@ -1773,6 +1809,58 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
                 .expect("state json");
         assert_eq!(saved["run_count"], 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn curator_run_refuses_symlinked_alias_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        // Real named profile `real` with skills + due state.
+        let real = root.join("profiles/real");
+        std::fs::create_dir_all(real.join("skills")).expect("real skills");
+        std::fs::write(
+            real.join("config.yaml"),
+            "curator:\n  enabled: true\n  consolidate: false\n",
+        )
+        .expect("real config");
+        // `alias` is a symlink to `real`: canonical containment
+        // under the root passes, but enumeration canonicalizes it
+        // to profiles/real != profiles/alias, so the ticker never
+        // admits it — the manual run must refuse the alias too.
+        std::os::unix::fs::symlink(&real, root.join("profiles/alias")).expect("alias link");
+        let state = test_state(root);
+        let (status, body) = body_and_status(
+            run_curator(State(state.clone()), uri("/api/curator/run?profile=alias")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "alias refused: {body}");
+        assert!(
+            !real.join("skills/.curator_state").exists(),
+            "no pass ran through the alias"
+        );
+        let (pause_status, pause_body) = body_and_status(
+            set_curator_paused(
+                State(state.clone()),
+                uri("/api/curator/paused?profile=alias"),
+                Json(json!({ "paused": true })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            pause_status,
+            StatusCode::FORBIDDEN,
+            "pause alias refused: {pause_body}"
+        );
+        // The enumerated real profile itself still runs manually.
+        let state = test_state(root);
+        let (status, body) = body_and_status(
+            run_curator(State(state.clone()), uri("/api/curator/run?profile=real")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "real profile runs: {body}");
+        assert_eq!(body["status"], "ran");
     }
 
     #[tokio::test]

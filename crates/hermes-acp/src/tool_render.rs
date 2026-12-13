@@ -20,6 +20,17 @@
 //!   `redact_sensitive_text` keeps a token head/tail) and hidden
 //!   characters/padding are made visible, so a secret embedded in
 //!   a command can never ride the ≤80-char title preview.
+//! - Arguments are redacted field-aware before any rendering or
+//!   truncation, centrally in [`build_start_render`] /
+//!   [`build_tool_complete`] (live and replay paths share both):
+//!   `terminal` commands run through the display sanitizer,
+//!   `execute_code` code through credential masking, browser
+//!   fill/typed fields are suppressed outright, and secret-named
+//!   keys plus secret-shaped strings are masked in every emitted
+//!   field class (title, content, locations, raw input/output).
+//!   Completions also scrub exact secret argument values from the
+//!   result text, so a tool echoing its fill/key cannot ride the
+//!   completion content or `rawOutput`.
 //! - Edit diff/snapshot content blocks (`write_file`/`patch`/
 //!   `skill_manage` approval diffs, skill_manage start/completion
 //!   diffs) are a named follow-on: the Rust loop has no edit
@@ -424,6 +435,10 @@ pub fn build_tool_preview(tool_name: &str, args: &Args, max_len: usize) -> Optio
     if args.is_empty() {
         return None;
     }
+    // Title previews ride the same field-aware redaction as every
+    // other emitted field, even for direct callers of this builder.
+    let redacted = redact_args_for_tool(tool_name, args);
+    let args = &redacted;
     match tool_name {
         "browser_type" | "browser_exec" => return None,
         "read_file" => {
@@ -1254,6 +1269,275 @@ fn mask_credentials(text: &str) -> String {
     out
 }
 
+// --- field-aware argument redaction (before rendering) -----------------------
+
+/// Replacement shown wherever a value is suppressed.
+const REDACTED: &str = "***";
+
+/// Whether typed/filled content must never be emitted for a tool.
+fn is_browser_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "browser_exec" | "browser_type" | "browser_cdp" | "browser_dialog" | "browser_vault"
+    )
+}
+
+/// Argument names carrying typed/filled/code input for browser tools
+/// (upstream suppresses typing previews; the value must not ride
+/// content or raw input either). Matched case-insensitively at any
+/// nesting depth.
+fn browser_suppressed_key(key: &str) -> bool {
+    matches!(
+        key.to_lowercase().as_str(),
+        "text"
+            | "value"
+            | "values"
+            | "code"
+            | "expression"
+            | "script"
+            | "input"
+            | "typed"
+            | "typed_text"
+            | "fill"
+            | "fill_text"
+            | "fill_value"
+            | "form_values"
+            | "prompt_text"
+            | "entry_text"
+    )
+}
+
+/// Whether an argument name denotes a credential: password / token /
+/// secret / api-key / authorization / cookie-class names, including
+/// compound and camelCase forms (`accessToken`, `client_secret`).
+/// Pure metadata keys (`token_count`, `secret_total`) stay readable:
+/// their values are counts, not credentials.
+fn split_key_segments(key: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut prev_was_lower_or_digit = false;
+    for c in key.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            prev_was_lower_or_digit = false;
+            continue;
+        }
+        if prev_was_lower_or_digit && c.is_ascii_uppercase() && !current.is_empty() {
+            segments.push(std::mem::take(&mut current));
+        }
+        prev_was_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
+        current.push(c.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    const STRONG: [&str; 16] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "apikey",
+        "authorization",
+        "cookie",
+        "credential",
+        "privatekey",
+        "accesskey",
+        "signingkey",
+        "encryptionkey",
+        "sshkey",
+        "secretkey",
+        "masterkey",
+        "sessionkey",
+        "authkey",
+    ];
+    if STRONG.iter().any(|n| compact.contains(n)) {
+        return true;
+    }
+    let segments = split_key_segments(key);
+    if segments.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "count" | "total" | "usage" | "length" | "bytes" | "size"
+        )
+    }) {
+        return false;
+    }
+    segments.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "secret" | "token" | "auth" | "bearer" | "pass" | "pw"
+        )
+    }) || compact.ends_with("token")
+        || compact.ends_with("secret")
+}
+
+fn is_browser_suppressed_arg(tool_name: &str, key: &str) -> bool {
+    is_browser_tool(tool_name) && (browser_suppressed_key(key) || key.eq_ignore_ascii_case("raw"))
+}
+
+/// Redact one argument value for `tool_name` before any rendering:
+/// browser fill fields and secret-named keys collapse to `***`
+/// wholesale; `terminal` command text runs through
+/// [`sanitize_command_for_display`]; `execute_code` code through
+/// [`mask_credentials`]; every other string through
+/// [`mask_credentials`] (vendor prefixes, JWT shapes, secret
+/// assignments, bearer/basic values, URL userinfo).
+fn redact_value_for_tool(tool_name: &str, key: Option<&str>, value: &Value) -> Value {
+    if let Some(k) = key
+        && (is_browser_suppressed_arg(tool_name, k) || is_sensitive_key(k))
+    {
+        return Value::String(REDACTED.to_string());
+    }
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_value_for_tool(tool_name, Some(k), v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_value_for_tool(tool_name, key, item))
+                .collect(),
+        ),
+        Value::String(s) => {
+            if let Some(k) = key {
+                if tool_name == "terminal" && k.eq_ignore_ascii_case("command") {
+                    return Value::String(sanitize_command_for_display(s));
+                }
+                if tool_name == "execute_code" && k.eq_ignore_ascii_case("code") {
+                    return Value::String(mask_credentials(s));
+                }
+            }
+            Value::String(mask_credentials(s))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Field-aware redaction of a whole argument object (see
+/// [`redact_value_for_tool`]). Applied centrally by the start,
+/// title/preview, and completion builders so live updates and
+/// history replay emit identical, secret-free fields.
+fn redact_args_for_tool(tool_name: &str, args: &Args) -> Args {
+    match redact_value_for_tool(tool_name, None, &Value::Object(args.clone())) {
+        Value::Object(map) => map,
+        _ => args.clone(),
+    }
+}
+
+/// Collect every string leaf under a suppressed/sensitive value.
+fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => {
+            if s.chars().count() >= 4 && s != REDACTED {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_leaves(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_secret_leaves(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Walk arguments mirroring [`redact_value_for_tool`]'s decisions,
+/// collecting the exact secret strings (browser fill values,
+/// secret-named values, whole terminal commands / execute_code
+/// programs) so completion text can be scrubbed of echoes.
+fn collect_arg_secrets(tool_name: &str, value: &Value, key: Option<&str>, out: &mut Vec<String>) {
+    if let Some(k) = key
+        && (is_browser_suppressed_arg(tool_name, k) || is_sensitive_key(k))
+    {
+        collect_secret_leaves(value, out);
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                collect_arg_secrets(tool_name, v, Some(k), out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_arg_secrets(tool_name, item, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Exact secret strings carried by `args` for `tool_name`,
+/// longest first (whole-value scrubbing before fragments).
+fn arg_secret_values(tool_name: &str, args: &Args) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_arg_secrets(tool_name, &Value::Object(args.clone()), None, &mut out);
+    out.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    out.dedup();
+    out
+}
+
+/// Replace exact occurrences of `secrets` in `text` with the mask.
+fn scrub_secret_values(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret.as_str(), REDACTED);
+        }
+    }
+    out
+}
+
+fn sanitize_json_value(value: Value, secrets: &[String]) -> Value {
+    match value {
+        Value::String(s) => Value::String(mask_credentials(&scrub_secret_values(&s, secrets))),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| sanitize_json_value(v, secrets))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, sanitize_json_value(v, secrets)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Sanitize a completion result before formatters, truncation, or
+/// `rawOutput` see it: exact scrubbing of secret argument values
+/// runs BEFORE credential-shaped masking so compound secrets are
+/// removed in full, and valid JSON payloads sanitize only string
+/// leaves so JSON structure, keys, and escaped characters survive
+/// intact.
+fn sanitize_result_text(result: &str, secrets: &[String]) -> String {
+    if let Ok(parsed) = serde_json::from_str::<Value>(result)
+        && let Ok(serialized) = serde_json::to_string(&sanitize_json_value(parsed, secrets))
+    {
+        return serialized;
+    }
+    mask_credentials(&scrub_secret_values(result, secrets))
+}
+
 /// Whether a code point is invisible per upstream
 /// `_escape_approval_run` (category C*, Zl/Zp, blank glyphs,
 /// variation selectors), approximated with explicit ranges since
@@ -1692,7 +1976,9 @@ pub fn extract_locations(arguments: &Args) -> Vec<ToolCallLocation> {
         .filter(|n| *n > 0)
         .map(|n| n as u64);
     vec![ToolCallLocation {
-        path: py_str(path_value),
+        // Locations are an emitted field class: mask credential
+        // shapes even when a caller passes unredacted arguments.
+        path: mask_credentials(&py_str(path_value)),
         line,
     }]
 }
@@ -1946,7 +2232,9 @@ fn has_start_builder(tool_name: &str) -> bool {
 /// `_build_tool_start` without the edit-diff branch): title,
 /// content, locations, raw input.
 pub fn build_start_render(tool_name: &str, arguments: &Value) -> StartRender {
-    let args = coerce_tool_args(arguments);
+    // Redact field-aware BEFORE builders, previews, locations, or
+    // truncation see the arguments — live and replay share this.
+    let args = redact_args_for_tool(tool_name, &coerce_tool_args(arguments));
     let args_value = Value::Object(args.clone());
     let (content, raw_input) = if has_start_builder(tool_name) {
         // read_file / web_extract builders are None upstream:
@@ -3299,6 +3587,14 @@ pub fn build_tool_complete(
     let empty = Value::Object(Args::new());
     let args_value = function_args.unwrap_or(&empty);
     let args = coerce_tool_args(args_value);
+    // Completions redact both sides before any formatter runs:
+    // arguments (formatters echo fields such as memory previews
+    // and process commands) and the result text itself (masked
+    // shapes plus exact secret values echoed back by the tool).
+    let secrets = arg_secret_values(tool_name, &args);
+    let args = redact_args_for_tool(tool_name, &args);
+    let sanitized_result = result.map(|r| sanitize_result_text(r, &secrets));
+    let result = sanitized_result.as_deref();
     let content = if tool_name == "web_extract" {
         format_web_extract_result(result, &args).map(|text| vec![ToolCallContent::text(text)])
     } else {
@@ -3345,6 +3641,9 @@ pub fn build_plan_update(result: Option<&str>) -> Option<AgentPlanUpdate> {
         let mut content = content_raw
             .map(|v| py_str(v).trim().to_string())
             .unwrap_or_default();
+        // Plan entries are emitted content too: mask credential
+        // shapes carried in task text before they reach the wire.
+        content = mask_credentials(&content);
         if content.is_empty() {
             continue;
         }
@@ -3470,5 +3769,223 @@ mod tests {
         // Browser typed input stays suppressed entirely.
         let title = build_tool_title("browser_type", &args(&[("text", "typed secret text")]));
         assert_eq!(title, "browser_type");
+    }
+
+    fn start_blob(render: &StartRender) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            render.title,
+            serde_json::to_string(&render.content).unwrap_or_default(),
+            serde_json::to_string(&render.locations).unwrap_or_default(),
+            serde_json::to_string(&render.raw_input).unwrap_or_default()
+        )
+    }
+
+    fn complete_blob(render: &CompleteRender) -> String {
+        format!(
+            "{}|{}",
+            serde_json::to_string(&render.content).unwrap_or_default(),
+            serde_json::to_string(&render.raw_output).unwrap_or_default()
+        )
+    }
+
+    #[test]
+    fn browser_exec_start_and_complete_never_emit_fill_text() {
+        let fill_secret = ["fill", "-", "s3cr3t", "-", "value", "-", "42"].concat();
+        let code_secret = ["cod", "3", "-", "s3cr3t", "-", "value"].concat();
+        let args = serde_json::json!({
+            "action": "fill_input",
+            "selector": "#pw",
+            "text": fill_secret,
+            "value": fill_secret,
+            "code": code_secret,
+            "expression": fill_secret,
+        });
+        let render = build_start_render("browser_exec", &args);
+        let blob = start_blob(&render);
+        assert!(!blob.contains(&fill_secret), "fill secret leaked at start");
+        assert!(!blob.contains(&code_secret), "code secret leaked at start");
+        assert_eq!(render.raw_input.as_ref().unwrap()["text"], "***");
+        assert_eq!(render.raw_input.as_ref().unwrap()["code"], "***");
+
+        let result = format!("filled with {fill_secret}");
+        let complete = build_tool_complete("browser_exec", Some(&result), Some(&args), false);
+        assert!(
+            !complete_blob(&complete).contains(&fill_secret),
+            "fill secret leaked at completion"
+        );
+        let structured = serde_json::json!({ "output": fill_secret }).to_string();
+        let complete = build_tool_complete("browser_exec", Some(&structured), Some(&args), false);
+        assert!(
+            !complete_blob(&complete).contains(&fill_secret),
+            "fill secret leaked in structured completion"
+        );
+    }
+
+    #[test]
+    fn browser_type_start_and_complete_never_emit_typed_text() {
+        let typed = ["typ", "3d", "-", "s3cr3t", "-", "text"].concat();
+        let args = serde_json::json!({ "text": typed, "ref": "e1" });
+        let render = build_start_render("browser_type", &args);
+        assert_eq!(render.title, "browser_type");
+        assert!(
+            !start_blob(&render).contains(&typed),
+            "typed text leaked at start"
+        );
+        let result = format!("typed {typed}");
+        let complete = build_tool_complete("browser_type", Some(&result), Some(&args), false);
+        assert!(
+            !complete_blob(&complete).contains(&typed),
+            "typed text leaked at completion"
+        );
+    }
+
+    #[test]
+    fn terminal_start_and_complete_mask_akia_key() {
+        let key = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+        let command = format!("aws configure set aws_access_key_id {key} --region us-east-1");
+        let args = serde_json::json!({ "command": command });
+        let render = build_start_render("terminal", &args);
+        let blob = start_blob(&render);
+        assert!(!blob.contains(&key), "key leaked at start");
+        assert!(blob.contains("***"), "start content should show the mask");
+        assert!(
+            render.raw_input.is_none(),
+            "terminal start carries no rawInput"
+        );
+
+        let result =
+            serde_json::json!({ "exit_code": 0, "output": format!("printed {key}") }).to_string();
+        let complete = build_tool_complete("terminal", Some(&result), Some(&args), false);
+        assert!(
+            !complete_blob(&complete).contains(&key),
+            "key leaked at completion"
+        );
+    }
+
+    #[test]
+    fn execute_code_start_and_complete_mask_bearer_token() {
+        let token = ["opaqu", "3", "Bearer", "TokenValue", "123456"].concat();
+        let code = format!(
+            "import urllib.request\nreq.add_header('Authorization', 'Bearer {token}')\nprint('hi')"
+        );
+        let args = serde_json::json!({ "code": code });
+        let render = build_start_render("execute_code", &args);
+        let blob = start_blob(&render);
+        assert!(!blob.contains(&token), "token leaked at start");
+        assert!(blob.contains("***"), "start content should show the mask");
+
+        let result =
+            serde_json::json!({ "exit_code": 0, "output": format!("echo Bearer {token}") })
+                .to_string();
+        let complete = build_tool_complete("execute_code", Some(&result), Some(&args), false);
+        assert!(
+            !complete_blob(&complete).contains(&token),
+            "token leaked at completion"
+        );
+    }
+
+    #[test]
+    fn generic_tool_masks_secret_keys_and_shapes_in_start_and_complete() {
+        let api_key = ["generic", "-", "s3cr3t", "-", "value", "-", "123"].concat();
+        let auth = ["auth", "-", "s3cr3t", "-", "value", "-", "456"].concat();
+        let akia = ["AKIA", "IOSFODNN7", "EXAMPLE"].concat();
+        let jwt = ["aaaaaaaa", "bbbbbbbb", "cccccccc"].join(".");
+        let args = serde_json::json!({
+            "api_key": api_key,
+            "count": 3,
+            "target": "thing",
+            "nested": {
+                "Authorization": auth,
+                "note": format!("key {akia} jwt {jwt} end"),
+            },
+        });
+        let render = build_start_render("custom_probe", &args);
+        let blob = start_blob(&render);
+        assert!(!blob.contains(&api_key), "api_key leaked at start");
+        assert!(!blob.contains(&auth), "authorization leaked at start");
+        assert!(!blob.contains(&akia), "vendor key leaked at start");
+        assert!(!blob.contains(&jwt), "jwt leaked at start");
+        let raw = render.raw_input.as_ref().expect("generic rawInput");
+        assert_eq!(raw["api_key"], "***");
+        assert_eq!(raw["nested"]["Authorization"], "***");
+        assert_eq!(raw["target"], "thing");
+
+        let result = format!("api_key was {api_key}");
+        let complete = build_tool_complete("custom_probe", Some(&result), Some(&args), false);
+        assert!(
+            !complete_blob(&complete).contains(&api_key),
+            "api_key leaked at completion"
+        );
+    }
+
+    #[test]
+    fn browser_cdp_dialog_camel_case_keys_and_json_escaping_redacted_cleanly() {
+        // browser_cdp & browser_dialog suppress sensitive fields; plain `key` stays readable.
+        let cdp_args = serde_json::json!({
+            "method": "Input.insertText",
+            "params": { "text": "cdp-typed-secret" }
+        });
+        let cdp_start = build_start_render("browser_cdp", &cdp_args);
+        assert!(!start_blob(&cdp_start).contains("cdp-typed-secret"));
+        assert_eq!(cdp_start.raw_input.unwrap()["params"]["text"], "***");
+
+        let dialog_args = serde_json::json!({
+            "action": "accept",
+            "prompt_text": "dialog-secret-answer"
+        });
+        let dialog_start = build_start_render("browser_dialog", &dialog_args);
+        assert!(!start_blob(&dialog_start).contains("dialog-secret-answer"));
+
+        // *_key and camelCase keys redact, while tokenCount and plain key do not.
+        let key_args = serde_json::json!({
+            "private_key": "priv-val",
+            "accessKey": "acc-val",
+            "authHeader": "Bearer header-val",
+            "tokenCount": 42,
+            "key": "Enter"
+        });
+        let key_start = build_start_render("custom_probe", &key_args);
+        let raw = key_start.raw_input.expect("rawInput");
+        assert_eq!(raw["private_key"], "***");
+        assert_eq!(raw["accessKey"], "***");
+        assert_eq!(raw["authHeader"], "***");
+        assert_eq!(raw["tokenCount"], 42);
+        assert_eq!(raw["key"], "Enter");
+
+        // JSON-escaped secrets, compound secrets, and JSON-keyword fill values.
+        let tricky_secret = "prefix\"quote\nline sk-1234567890abcdef suffix";
+        let browser_tricky = serde_json::json!({ "text": tricky_secret, "value": "true" });
+        let json_res = serde_json::json!({
+            "success": true,
+            "output": format!("typed {tricky_secret}")
+        })
+        .to_string();
+        let complete = build_tool_complete(
+            "browser_exec",
+            Some(&json_res),
+            Some(&browser_tricky),
+            false,
+        );
+        let blob = complete_blob(&complete);
+        assert!(!blob.contains("prefix"), "compound prefix leaked: {blob}");
+        assert!(!blob.contains("suffix"), "compound suffix leaked: {blob}");
+        assert!(!blob.contains("sk-123456"), "sk secret leaked: {blob}");
+        assert!(!complete.failed, "valid JSON bool `true` must stay intact");
+
+        // Benign terminal command echoes must NOT be scrubbed from stdout.
+        let term_args = serde_json::json!({ "command": "cargo test" });
+        let term_res = serde_json::json!({
+            "exit_code": 0,
+            "output": "running cargo test ... ok"
+        })
+        .to_string();
+        let term_complete =
+            build_tool_complete("terminal", Some(&term_res), Some(&term_args), false);
+        assert!(
+            complete_blob(&term_complete).contains("running cargo test ... ok"),
+            "benign command echo must survive: {:?}",
+            term_complete.content
+        );
     }
 }

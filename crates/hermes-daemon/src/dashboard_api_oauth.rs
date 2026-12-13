@@ -1164,16 +1164,37 @@ fn load_auth_store(home: &Path) -> Value {
 
 fn save_auth_store(home: &Path, store: &Value) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
-    let tmp = home.join(format!(".auth.json.tmp.{}", std::process::id()));
     let text = serde_json::to_string_pretty(store).unwrap_or_else(|_| "{}".to_owned());
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, home.join("auth.json"))
+    hermes_config::atomic_write_with_mode(&home.join("auth.json"), text.as_bytes(), 0o600)
+        .map_err(|e| std::io::Error::other(format!("auth store write: {e}")))
 }
 
 fn update_auth_store(home: &Path, mutate: impl FnOnce(&mut Value)) -> std::io::Result<()> {
+    // Single-transaction auth-store writes: hold the shared
+    // `hermes-config` flock across load-mutate-write so a dashboard
+    // write can never interleave with a credential-pool persist
+    // (`hermes-agent` `persist_pool_states` /
+    // `persist_codex_tokens`, same lock) and silently drop either
+    // update. The store is re-read under the lock, never before it.
+    let _lock = hermes_config::ConfigWriteLock::acquire(home)
+        .map_err(|e| std::io::Error::other(format!("auth store lock: {e}")))?;
     let mut store = load_auth_store(home);
     mutate(&mut store);
     save_auth_store(home, &store)
+}
+
+fn update_auth_store_if_changed(
+    home: &Path,
+    mutate: impl FnOnce(&mut Value) -> bool,
+) -> std::io::Result<bool> {
+    let _lock = hermes_config::ConfigWriteLock::acquire(home)
+        .map_err(|e| std::io::Error::other(format!("auth store lock: {e}")))?;
+    let mut store = load_auth_store(home);
+    if !mutate(&mut store) {
+        return Ok(false);
+    }
+    save_auth_store(home, &store)?;
+    Ok(true)
 }
 
 /// Python `_store_provider_state`: write `providers.<id>`, optionally
@@ -1281,94 +1302,92 @@ fn save_xai_tokens(home: &Path, tokens: Value, discovery: Value) -> std::io::Res
     })
 }
 
+fn clear_provider_in_store(store: &mut Value, provider_id: &str) -> bool {
+    let mut cleared = false;
+    for section in ["providers", "credential_pool"] {
+        if let Some(obj) = store.get_mut(section).and_then(Value::as_object_mut)
+            && obj.remove(provider_id).is_some()
+        {
+            cleared = true;
+        }
+    }
+    if store.get("active_provider").and_then(Value::as_str) == Some(provider_id) {
+        store["active_provider"] = Value::Null;
+        cleared = true;
+    }
+    cleared
+}
+
 /// Python `clear_provider_auth` for one provider: drop its
 /// `providers` and `credential_pool` entries; reports whether
 /// anything was cleared.
 fn clear_provider_auth(home: &Path, provider_id: &str) -> Result<bool, String> {
-    // Python only writes the store when something was cleared.
-    let existing = load_auth_store(home);
-    let present = ["providers", "credential_pool"].iter().any(|section| {
-        existing
-            .get(*section)
-            .and_then(Value::as_object)
-            .is_some_and(|obj| obj.contains_key(provider_id))
-    }) || existing.get("active_provider").and_then(Value::as_str)
-        == Some(provider_id);
-    if !present {
+    if !home.join("auth.json").exists() {
         return Ok(false);
     }
-    let mut cleared = false;
-    update_auth_store(home, |store| {
-        for section in ["providers", "credential_pool"] {
-            if let Some(obj) = store.get_mut(section).and_then(Value::as_object_mut)
-                && obj.remove(provider_id).is_some()
-            {
-                cleared = true;
-            }
-        }
-        if store.get("active_provider").and_then(Value::as_str) == Some(provider_id) {
-            store["active_provider"] = Value::Null;
-            cleared = true;
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(cleared)
+    update_auth_store_if_changed(home, |store| clear_provider_in_store(store, provider_id))
+        .map_err(|e| e.to_string())
 }
 
 /// Python `_clear_anthropic_auth`: delete the profile's Hermes PKCE
 /// file and its Hermes-minted OAuth pool rows only (API-key,
 /// `claude_code`, and `env:` rows stay); when no pool rows remain,
-/// the whole auth-store entry goes.
+/// the whole auth-store entry goes. All `auth.json` reads and
+/// mutations run atomically under `ConfigWriteLock`.
 fn clear_anthropic_auth(home: &Path) -> Result<bool, String> {
     let mut cleared = false;
     let oauth_file = home.join(".anthropic_oauth.json");
-    if oauth_file.exists() {
-        std::fs::remove_file(&oauth_file).map_err(|e| e.to_string())?;
-        cleared = true;
+    match std::fs::remove_file(&oauth_file) {
+        Ok(()) => cleared = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
-    let store = load_auth_store(home);
-    let rows: Vec<Value> = store
-        .get("credential_pool")
-        .and_then(|pool| pool.get("anthropic"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let minted: Vec<String> = rows
-        .iter()
-        .filter(|row| row.is_object())
-        .filter(|row| {
-            row.get("auth_type").and_then(Value::as_str) == Some("oauth") && {
-                let source = row.get("source").and_then(Value::as_str).unwrap_or("");
-                source != "claude_code" && !source.starts_with("env:")
-            }
-        })
-        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-    let kept: Vec<Value> = rows
-        .iter()
-        .filter(|row| {
-            !(row.is_object()
-                && row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| minted.iter().any(|m| m == id)))
-        })
-        .cloned()
-        .collect();
-    if !kept.is_empty() {
-        if !minted.is_empty() {
-            let kept = kept.clone();
-            update_auth_store(home, |store| {
+    if !home.join("auth.json").exists() {
+        return Ok(cleared);
+    }
+    let store_cleared = update_auth_store_if_changed(home, |store| {
+        let rows: Vec<Value> = store
+            .get("credential_pool")
+            .and_then(|pool| pool.get("anthropic"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let minted: Vec<String> = rows
+            .iter()
+            .filter(|row| row.is_object())
+            .filter(|row| {
+                row.get("auth_type").and_then(Value::as_str) == Some("oauth") && {
+                    let source = row.get("source").and_then(Value::as_str).unwrap_or("");
+                    source != "claude_code" && !source.starts_with("env:")
+                }
+            })
+            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let kept: Vec<Value> = rows
+            .iter()
+            .filter(|row| {
+                !(row.is_object()
+                    && row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| minted.iter().any(|m| m == id)))
+            })
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            if !minted.is_empty() {
                 section_mut(store, "credential_pool")
                     .insert("anthropic".to_owned(), Value::Array(kept));
-            })
-            .map_err(|e| e.to_string())?;
-            cleared = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            clear_provider_in_store(store, "anthropic")
         }
-    } else {
-        cleared = clear_provider_auth(home, "anthropic")? || cleared;
-    }
-    Ok(cleared)
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(cleared || store_cleared)
 }
 
 // ---- Anthropic Hermes-native PKCE (manual paste) -----------------------------
@@ -4175,6 +4194,41 @@ mod tests {
         std::fs::write(home.join("auth.json"), store.to_string()).expect("write auth.json");
     }
 
+    #[test]
+    fn update_auth_store_serializes_on_the_shared_config_lock() {
+        // A held `ConfigWriteLock` (the same flock pool persistence
+        // takes) must block a dashboard auth-store update until
+        // released, then the update lands on the current store.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_auth_store(
+            dir.path(),
+            json!({ "version": 1, "providers": {}, "credential_pool": {} }),
+        );
+        let home = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = hermes_config::ConfigWriteLock::acquire(dir.path()).expect("hold lock");
+        let writer = std::thread::spawn(move || {
+            let result = update_auth_store(&home, |store| {
+                store["active_provider"] = Value::String("openai".to_owned());
+            });
+            tx.send(result).expect("report update result");
+        });
+        // Still blocked while the lock is held (patience is 2s, so
+        // 300ms proves serialization without waiting it out).
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "update must wait for the shared config lock"
+        );
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("update completes after release")
+            .expect("update succeeds");
+        writer.join().expect("writer thread");
+        let store = load_auth_store(dir.path());
+        assert_eq!(store["active_provider"], "openai");
+    }
+
     #[tokio::test]
     async fn disconnect_codex_clears_store_and_external_cards_refuse() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4459,10 +4513,17 @@ mod tests {
         token_url: String,
     ) -> (String, SessionRef, PkceAuthorization) {
         let mut config = anthropic_pkce_engine_config().expect("bundled anthropic pkce");
+        // Test-only fake on loopback: allowlist follows the fake origin
+        // (host:port, since origin checks pin the effective port).
+        let fake_authority = token_url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("127.0.0.1")
+            .to_owned();
         config.token_url = token_url;
         config.fallback_token_urls = vec![];
-        // Test-only fake on loopback: allowlist follows the fake host.
-        config.allowed_hosts = vec!["127.0.0.1".to_owned()];
+        config.allowed_hosts = vec![fake_authority];
         let authorization = begin_pkce_manual(&config).expect("begin manual pkce");
         let (session_id, sess) = register_pkce_session(
             "anthropic",
@@ -4611,5 +4672,57 @@ mod tests {
             "wrong state saves nothing"
         );
         assert_eq!(sess.lock().expect("sess").status, "error");
+    }
+
+    #[test]
+    fn clear_anthropic_auth_preserves_concurrent_pool_updates_under_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        std::fs::write(
+            home.join("auth.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "providers": {},
+                "credential_pool": {
+                    "anthropic": [
+                        {"id": "minted-1", "auth_type": "oauth", "source": "pkce"},
+                        {"id": "kept-env", "source": "env:ANTHROPIC_API_KEY", "request_count": 1}
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let lock = hermes_config::ConfigWriteLock::acquire(&home).expect("hold lock");
+        let home_for_clear = home.clone();
+        let handle = std::thread::spawn(move || clear_anthropic_auth(&home_for_clear));
+        // While clear_anthropic_auth waits on the lock, simulate a concurrent pool persist
+        // updating request_count on kept-env.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let mut store = load_auth_store(&home);
+        store["credential_pool"]["anthropic"][1]["request_count"] = json!(7);
+        save_auth_store(&home, &store).expect("concurrent save");
+        drop(lock);
+        assert!(handle.join().expect("join").expect("clear ok"));
+        let final_store = load_auth_store(&home);
+        let rows = final_store["credential_pool"]["anthropic"]
+            .as_array()
+            .expect("anthropic rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "kept-env");
+        assert_eq!(
+            rows[0]["request_count"], 7,
+            "concurrent update must not be clobbered by pre-lock read"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(home.join("auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "auth.json must stay 0600");
+        }
     }
 }

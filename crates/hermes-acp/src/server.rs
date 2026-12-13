@@ -815,6 +815,12 @@ impl AcpServer {
                     writer.write_value(&envelope).await?;
                 }
             }
+            // Stored starts whose result row never landed close
+            // as failed/abandoned, exactly like the live-path
+            // turn-end flush; closed calls flush nothing.
+            for envelope in replay_flush_envelopes(&effective_id, &mut replay_state) {
+                writer.write_value(&envelope).await?;
+            }
         }
         let session_model = {
             let sessions = self.sessions.lock().await;
@@ -1956,10 +1962,39 @@ fn update_envelope(session_id: &str, update: Value) -> Value {
 
 /// Cross-record replay state: assistant `tool_calls` remembered
 /// by id until their `tool` result rows close them (upstream
-/// `_history_replay_updates`' `active_tool_calls`).
+/// `_history_replay_updates`' `active_tool_calls`). Kept in start
+/// order so the end-of-replay flush of calls with no stored result
+/// closes bubbles in the order they opened.
 #[derive(Default)]
 struct ReplayState {
-    active: HashMap<String, (String, Value)>,
+    active: Vec<(String, String, Value)>,
+}
+
+impl ReplayState {
+    /// Remember an opened call (re-remembering an id replaces its
+    /// name/arguments in place, keeping its start position).
+    fn remember(&mut self, tool_call_id: String, tool_name: String, args: Value) {
+        if let Some(slot) = self
+            .active
+            .iter_mut()
+            .find(|(existing, _, _)| existing == &tool_call_id)
+        {
+            slot.1 = tool_name;
+            slot.2 = args;
+        } else {
+            self.active.push((tool_call_id, tool_name, args));
+        }
+    }
+
+    /// Forget a call closed by its stored `tool` result row.
+    fn take(&mut self, tool_call_id: &str) -> Option<(String, Value)> {
+        let position = self
+            .active
+            .iter()
+            .position(|(existing, _, _)| existing == tool_call_id)?;
+        let (_, tool_name, args) = self.active.remove(position);
+        Some((tool_name, args))
+    }
 }
 
 /// Stored records as `session/update` replay envelopes for
@@ -2021,9 +2056,10 @@ fn replay_envelopes(
                         continue;
                     }
                     let (tool_name, args_value) = history_tool_call_name_args(call);
-                    state.active.insert(
+                    state.remember(
                         tool_call_id.to_string(),
-                        (tool_name.clone(), args_value.clone()),
+                        tool_name.clone(),
+                        args_value.clone(),
                     );
                     // Stored arguments are known upfront, so the
                     // replayed start is rich (upstream replay
@@ -2050,7 +2086,7 @@ fn replay_envelopes(
             if tool_call_id.is_empty() {
                 return envelopes;
             }
-            let (tool_name, args_value) = match state.active.remove(tool_call_id) {
+            let (tool_name, args_value) = match state.take(tool_call_id) {
                 Some(pair) => pair,
                 None => (record.tool_name.clone().unwrap_or_default(), Value::Null),
             };
@@ -2081,6 +2117,34 @@ fn replay_envelopes(
             }
         }
         _ => {}
+    }
+    envelopes
+}
+
+/// Final replay flush for stored starts with no matching `tool`
+/// result row (the replay counterpart of the live turn-end
+/// `flush_open_tool_calls`): each still-open call closes as
+/// `failed` with the abandoned text, in start order, so a
+/// replayed bubble never spins forever on the client. Drains the
+/// state; a second call flushes nothing.
+fn replay_flush_envelopes(session_id: &str, state: &mut ReplayState) -> Vec<Value> {
+    let open = std::mem::take(&mut state.active);
+    let mut envelopes = Vec::new();
+    for (tool_call_id, tool_name, _args) in &open {
+        let update = ToolCallUpdate {
+            session_update: "tool_call_update",
+            tool_call_id: tool_call_id.clone(),
+            status: "failed",
+            title: None,
+            kind: Some(tool_kind_for(tool_name)),
+            content: Some(vec![ToolCallContent::text(ABANDONED_TEXT)]),
+            locations: None,
+            raw_input: None,
+            raw_output: None,
+        };
+        if let Ok(value) = serde_json::to_value(update) {
+            envelopes.push(update_envelope(session_id, value));
+        }
     }
     envelopes
 }
@@ -2237,5 +2301,137 @@ mod tests {
         assert!(cwd_matches("/tmp/proj", "/tmp/proj"));
         assert!(!cwd_matches("/tmp/proj", "/tmp/other"));
         assert!(!cwd_matches("", "/tmp"));
+    }
+
+    fn replay_record(
+        role: &str,
+        content: Option<&str>,
+        tool_name: Option<&str>,
+        tool_calls: Option<Value>,
+        tool_call_id: Option<&str>,
+    ) -> MessageRecord {
+        MessageRecord {
+            role: role.to_string(),
+            content: content.map(str::to_string),
+            tool_name: tool_name.map(str::to_string),
+            tool_calls,
+            tool_call_id: tool_call_id.map(str::to_string),
+            timestamp: 0.0,
+            message_uid: None,
+        }
+    }
+
+    fn replay_all(records: &[MessageRecord]) -> Vec<Value> {
+        let mut state = ReplayState::default();
+        let mut envelopes = Vec::new();
+        for record in records {
+            envelopes.extend(replay_envelopes("s1", record, &mut state));
+        }
+        envelopes.extend(replay_flush_envelopes("s1", &mut state));
+        envelopes
+    }
+
+    fn update_of(envelope: &Value) -> &Value {
+        &envelope["params"]["update"]
+    }
+
+    #[test]
+    fn replay_redacts_stored_browser_exec_and_flushes_open_start() {
+        let fill = ["fill", "-", "s3cr3t", "-", "value", "-", "99"].concat();
+        let records = vec![
+            replay_record("user", Some("log in"), None, None, None),
+            replay_record(
+                "assistant",
+                None,
+                None,
+                Some(json!([{
+                    "id": "call-9",
+                    "name": "browser_exec",
+                    "arguments": {
+                        "action": "fill_input",
+                        "selector": "#pw",
+                        "text": fill,
+                    }
+                }])),
+                None,
+            ),
+            replay_record("assistant", Some("attempted"), None, None, None),
+        ];
+        let envelopes = replay_all(&records);
+        let blob = serde_json::to_string(&envelopes).unwrap_or_default();
+        assert!(!blob.contains(&fill), "fill secret leaked in replay");
+        // user chunk, rich start, assistant chunk, failed flush.
+        assert_eq!(envelopes.len(), 4, "unexpected replay envelope count");
+        let start = update_of(&envelopes[1]);
+        assert_eq!(start["sessionUpdate"], "tool_call");
+        assert_eq!(start["rawInput"]["text"], "***");
+        let flush = update_of(envelopes.last().expect("flush envelope"));
+        assert_eq!(flush["toolCallId"], "call-9");
+        assert_eq!(flush["status"], "failed");
+        assert_eq!(
+            flush["content"][0]["content"]["text"], ABANDONED_TEXT,
+            "replay flush must carry the abandoned text"
+        );
+    }
+
+    #[test]
+    fn replay_flush_skips_calls_closed_by_a_tool_row() {
+        let fill = ["fill", "-", "s3cr3t", "-", "value", "-", "77"].concat();
+        let records = vec![
+            replay_record(
+                "assistant",
+                None,
+                None,
+                Some(json!([
+                    { "id": "c1", "name": "terminal", "arguments": { "command": "ls" } },
+                    {
+                        "id": "c2",
+                        "name": "browser_exec",
+                        "arguments": { "action": "fill_input", "text": fill }
+                    }
+                ])),
+                None,
+            ),
+            replay_record(
+                "tool",
+                Some(&json!({ "output": "done" }).to_string()),
+                Some("terminal"),
+                None,
+                Some("c1"),
+            ),
+        ];
+        let envelopes = replay_all(&records);
+        let blob = serde_json::to_string(&envelopes).unwrap_or_default();
+        assert!(!blob.contains(&fill), "fill secret leaked in replay");
+        let failed: Vec<&Value> = envelopes
+            .iter()
+            .map(update_of)
+            .filter(|u| u["status"] == "failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "only the unclosed call flushes");
+        assert_eq!(failed[0]["toolCallId"], "c2");
+    }
+
+    #[test]
+    fn replay_flush_closes_multiple_open_calls_in_start_order() {
+        let records = vec![replay_record(
+            "assistant",
+            None,
+            None,
+            Some(json!([
+                { "id": "c1", "name": "read_file", "arguments": { "path": "/tmp/x" } },
+                { "id": "c2", "name": "terminal", "arguments": { "command": "ls" } }
+            ])),
+            None,
+        )];
+        let envelopes = replay_all(&records);
+        let tail: Vec<&Value> = envelopes.iter().rev().take(2).collect();
+        assert_eq!(tail[0]["params"]["update"]["toolCallId"], "c2");
+        assert_eq!(tail[1]["params"]["update"]["toolCallId"], "c1");
+        for envelope in &tail {
+            let update = update_of(envelope);
+            assert_eq!(update["status"], "failed");
+            assert_eq!(update["content"][0]["content"]["text"], ABANDONED_TEXT);
+        }
     }
 }

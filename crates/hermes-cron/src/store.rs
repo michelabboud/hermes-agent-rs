@@ -32,6 +32,12 @@ use crate::schedule::{MAX_COUNTED_SLOTS, Schedule, job_catches_up, resolve_zone,
 use crate::{CronError, CronResult};
 
 /// File basenames owned by sibling crates; opening one here is a violation.
+/// Lease (seconds) a winning `continue` claim is held for: covers
+/// the synchronous resumed run (the CLI wait bound is 600 s, plus
+/// timeout-settle grace) with margin, after which a crashed
+/// holder's claim is reclaimable instead of wedging the child.
+pub const DELEGATION_CONTINUE_CLAIM_TTL_SECONDS: i64 = 3600;
+
 const SIBLING_DB_BASENAMES: [&str; 6] = [
     "state.db",
     "credentials.db",
@@ -118,6 +124,7 @@ CREATE TABLE IF NOT EXISTS delegations (
     route_json    TEXT,
     cwd           TEXT,
     claim_owner   TEXT,
+    claim_expires_ts INTEGER,
     subagent_id   TEXT,
     root_session  TEXT
 );
@@ -1019,19 +1026,25 @@ impl CronStore {
         // and the CAS claim owner). CREATE TABLE IF NOT EXISTS does
         // not retrofit existing tables; legacy rows keep NULL stamps
         // and continue falls back to its pre-stamp behavior for them.
-        for column in [
-            "child_session_id",
-            "goal",
-            "context",
-            "toolsets_json",
-            "model",
-            "provider",
-            "endpoint_sha256",
-            "route_json",
-            "cwd",
-            "claim_owner",
-            "subagent_id",
-            "root_session",
+        for (column, ddl) in [
+            ("child_session_id", "TEXT"),
+            ("goal", "TEXT"),
+            ("context", "TEXT"),
+            ("toolsets_json", "TEXT"),
+            ("model", "TEXT"),
+            ("provider", "TEXT"),
+            ("endpoint_sha256", "TEXT"),
+            ("route_json", "TEXT"),
+            ("cwd", "TEXT"),
+            ("claim_owner", "TEXT"),
+            // Continue-claim lease expiry (unix seconds): a claim
+            // whose lease passed is reclaimable, so a crashed
+            // continue cannot wedge the child forever. Legacy
+            // claims predate the column (NULL expiry) and read as
+            // expired/reclaimable.
+            ("claim_expires_ts", "INTEGER"),
+            ("subagent_id", "TEXT"),
+            ("root_session", "TEXT"),
         ] {
             let present: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('delegations') WHERE name = ?1",
@@ -1039,7 +1052,9 @@ impl CronStore {
                 |row| row.get(0),
             )?;
             if present == 0 {
-                tx.execute_batch(&format!("ALTER TABLE delegations ADD COLUMN {column} TEXT"))?;
+                tx.execute_batch(&format!(
+                    "ALTER TABLE delegations ADD COLUMN {column} {ddl}"
+                ))?;
             }
         }
         // Latest-by-subagent lookup index (after the ALTERs above:
@@ -2452,7 +2467,7 @@ impl CronStore {
                 "SELECT id, prompt, parent_session, state, result_text, error, \
                  created_ts, started_ts, finished_ts, child_session_id, goal, context, \
                  toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
-                 claim_owner, subagent_id, root_session FROM delegations WHERE id = ?1",
+                 claim_owner, subagent_id, root_session, claim_expires_ts FROM delegations WHERE id = ?1",
                 params![id],
                 delegation_from_row,
             )
@@ -2466,7 +2481,7 @@ impl CronStore {
                         "SELECT id, prompt, parent_session, state, result_text, error, \
                          created_ts, started_ts, finished_ts, child_session_id, goal, \
                          context, toolsets_json, model, provider, endpoint_sha256, \
-                         route_json, cwd, claim_owner, subagent_id, root_session \
+                         route_json, cwd, claim_owner, subagent_id, root_session, claim_expires_ts \
                          FROM delegations WHERE subagent_id = ?1 \
                          ORDER BY created_ts DESC, rowid DESC LIMIT 1",
                         params![id],
@@ -2492,7 +2507,7 @@ impl CronStore {
             "SELECT id, prompt, parent_session, state, result_text, error, \
              created_ts, started_ts, finished_ts, child_session_id, goal, context, \
              toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
-             claim_owner, subagent_id, root_session FROM delegations \
+             claim_owner, subagent_id, root_session, claim_expires_ts FROM delegations \
              WHERE subagent_id = ?1 ORDER BY created_ts DESC, rowid DESC LIMIT 1",
             params![subagent_id],
             delegation_from_row,
@@ -2513,7 +2528,7 @@ impl CronStore {
             "SELECT id, prompt, parent_session, state, result_text, error, \
              created_ts, started_ts, finished_ts, child_session_id, goal, context, \
              toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
-             claim_owner, subagent_id, root_session FROM delegations \
+             claim_owner, subagent_id, root_session, claim_expires_ts FROM delegations \
              WHERE child_session_id = ?1 ORDER BY created_ts DESC, rowid DESC LIMIT 1",
             params![child_session_id],
             delegation_from_row,
@@ -2529,7 +2544,7 @@ impl CronStore {
             "SELECT id, prompt, parent_session, state, result_text, error, \
              created_ts, started_ts, finished_ts, child_session_id, goal, context, \
              toolsets_json, model, provider, endpoint_sha256, route_json, cwd, \
-             claim_owner, subagent_id, root_session FROM delegations \
+             claim_owner, subagent_id, root_session, claim_expires_ts FROM delegations \
              ORDER BY created_ts DESC, rowid DESC",
         )?;
         let rows = stmt
@@ -2678,31 +2693,112 @@ impl CronStore {
         Ok(changed == 1)
     }
 
-    /// CAS-claim a finished delegation for `continue` (upstream
-    /// `resumable.claim`: one guarded UPDATE, so two continues
-    /// never run one conversation twice). Wins only on a terminal
-    /// row holding no claim; the winner alone may later release or
-    /// clear it. `false` when the row is missing, non-terminal, or
-    /// already claimed.
-    pub fn claim_delegation_continue(&self, id: &str, token: &str) -> CronResult<bool> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
-            "UPDATE delegations SET claim_owner = ?2 \
+    /// CAS-claim a finished delegation for `continue`, keyed on the
+    /// STABLE child identity (`child_session_id`), not just the one
+    /// row (Hexe #7 H9): inside one IMMEDIATE transaction the claim
+    /// resolves the LATEST generation for the target's child
+    /// session and refuses when (a) the requested row is not that
+    /// latest generation (an older delegation id must not claim
+    /// while a newer generation exists for the same child), (b)
+    /// any row for the same child is pending/running, or (c) any
+    /// row for the same child holds a live claim. The winner CASes
+    /// `claim_owner` + `claim_expires_ts = now + ttl_seconds` on
+    /// the latest row in the same transaction, so two concurrent
+    /// continues of one child produce exactly one winner. A claim
+    /// whose lease passed (or a legacy claim with NULL expiry) is
+    /// reclaimable — crash recovery for a continue that died
+    /// holding its claim. Rows with no stamped child session claim
+    /// on their own row only. `false` when the row is missing,
+    /// non-latest, non-terminal, blocked, or already live-claimed.
+    pub fn claim_delegation_continue(
+        &self,
+        id: &str,
+        token: &str,
+        now: &Zoned,
+        ttl_seconds: i64,
+    ) -> CronResult<bool> {
+        let now_s = now_ts(now);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<Option<String>> = tx
+            .query_row(
+                "SELECT child_session_id FROM delegations WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(child_session_id) = found else {
+            return Ok(false);
+        };
+        let Some(child) = child_session_id else {
+            // No stable child identity stamped: claim this row only
+            // (legacy shape), still lease-stamped.
+            let changed = tx.execute(
+                "UPDATE delegations SET claim_owner = ?2, claim_expires_ts = ?3 \
+                 WHERE id = ?1 AND state IN ('done', 'failed', 'cancelled') \
+                 AND (claim_owner IS NULL OR claim_expires_ts IS NULL \
+                      OR claim_expires_ts <= ?4)",
+                params![id, token, now_s + ttl_seconds, now_s],
+            )?;
+            if changed == 1 {
+                tx.commit()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        // The claimable row is the LATEST generation for this child.
+        let latest_id: String = tx.query_row(
+            "SELECT id FROM delegations WHERE child_session_id = ?1 \
+             ORDER BY created_ts DESC, rowid DESC LIMIT 1",
+            params![&child],
+            |row| row.get(0),
+        )?;
+        if latest_id != id {
+            return Ok(false);
+        }
+        // Blocked while any generation of this child is live
+        // (pending/running) or holds an unexpired claim.
+        let blocked: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM delegations WHERE child_session_id = ?1 \
+             AND (state IN ('pending', 'running') \
+                  OR (claim_owner IS NOT NULL AND claim_expires_ts IS NOT NULL \
+                      AND claim_expires_ts > ?2))",
+            params![&child, now_s],
+            |row| row.get(0),
+        )?;
+        if blocked > 0 {
+            return Ok(false);
+        }
+        // Clear stale (expired / legacy NULL-expiry) claims across
+        // this child's generations so no dead claim lingers.
+        tx.execute(
+            "UPDATE delegations SET claim_owner = NULL, claim_expires_ts = NULL \
+             WHERE child_session_id = ?1 AND claim_owner IS NOT NULL \
+             AND (claim_expires_ts IS NULL OR claim_expires_ts <= ?2)",
+            params![&child, now_s],
+        )?;
+        let changed = tx.execute(
+            "UPDATE delegations SET claim_owner = ?2, claim_expires_ts = ?3 \
              WHERE id = ?1 AND state IN ('done', 'failed', 'cancelled') \
              AND claim_owner IS NULL",
-            params![id, token],
+            params![id, token, now_s + ttl_seconds],
         )?;
-        Ok(changed == 1)
+        if changed == 1 {
+            tx.commit()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Hand a continue claim back (upstream `resumable.release`):
-    /// clears `claim_owner` only when `token` still owns it, leaving
-    /// the resume spec unconsumed for a later retry. `false` when
-    /// the row is missing or held by another token.
+    /// clears `claim_owner` + lease expiry only when `token` still
+    /// owns it, leaving the resume spec unconsumed for a later
+    /// retry. `false` when the row is missing or held by another
+    /// token.
     pub fn release_delegation_claim(&self, id: &str, token: &str) -> CronResult<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE delegations SET claim_owner = NULL \
+            "UPDATE delegations SET claim_owner = NULL, claim_expires_ts = NULL \
              WHERE id = ?1 AND claim_owner = ?2",
             params![id, token],
         )?;
@@ -2810,6 +2906,10 @@ pub struct DelegationRecord {
     /// Live `continue` claim owner token; `Some` only between a
     /// winning claim and its release/clear.
     pub claim_owner: Option<String>,
+    /// Continue-claim lease expiry (unix seconds); `Some` while a
+    /// claim is held under [`Self::claim_owner`]. `None` on legacy
+    /// claims predating the column (read as expired/reclaimable).
+    pub claim_expires_ts: Option<i64>,
     /// Stable subagent identity (`sa-<hex>`); `None` until minted
     /// at first spawn or backfilled on first continue.
     pub subagent_id: Option<String>,
@@ -2889,6 +2989,7 @@ fn delegation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationRe
         claim_owner: row.get(18)?,
         subagent_id: row.get(19)?,
         root_session: row.get(20)?,
+        claim_expires_ts: row.get(21)?,
     })
 }
 
@@ -3557,7 +3658,12 @@ mod tests {
         // Non-terminal rows cannot be claimed.
         assert!(
             !store
-                .claim_delegation_continue("d-claim", "tok-a")
+                .claim_delegation_continue(
+                    "d-claim",
+                    "tok-a",
+                    &at(T0 + 2),
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
                 .expect("claim pending"),
             "pending row refuses the claim"
         );
@@ -3575,13 +3681,23 @@ mod tests {
         );
         assert!(
             store
-                .claim_delegation_continue("d-claim", "tok-a")
+                .claim_delegation_continue(
+                    "d-claim",
+                    "tok-a",
+                    &at(T0 + 2),
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
                 .expect("claim a")
         );
         // Exactly one claim wins; the loser sees false, never a row change.
         assert!(
             !store
-                .claim_delegation_continue("d-claim", "tok-b")
+                .claim_delegation_continue(
+                    "d-claim",
+                    "tok-b",
+                    &at(T0 + 2),
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
                 .expect("claim b"),
             "second claim loses"
         );
@@ -3602,7 +3718,12 @@ mod tests {
         );
         assert!(
             store
-                .claim_delegation_continue("d-claim", "tok-b")
+                .claim_delegation_continue(
+                    "d-claim",
+                    "tok-b",
+                    &at(T0 + 2),
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
                 .expect("reclaim")
         );
         assert!(
@@ -3613,13 +3734,177 @@ mod tests {
         // Unknown ids claim and release false.
         assert!(
             !store
-                .claim_delegation_continue("nope", "tok")
+                .claim_delegation_continue(
+                    "nope",
+                    "tok",
+                    &at(T0 + 2),
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
                 .expect("claim nope")
         );
         assert!(
             !store
                 .release_delegation_claim("nope", "tok")
                 .expect("release nope")
+        );
+    }
+
+    #[test]
+    fn delegation_continue_claim_expires_and_is_reclaimable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        store
+            .create_delegation("d-exp", "prompt", Some("parent-1"), &at(T0))
+            .expect("create");
+        assert!(
+            store
+                .set_delegation_child_session("d-exp", "child-exp")
+                .expect("stamp child")
+        );
+        assert!(
+            store
+                .transition_delegation(
+                    "d-exp",
+                    DelegationState::Pending,
+                    DelegationState::Done,
+                    Some("result"),
+                    None,
+                    &at(T0 + 1),
+                )
+                .expect("finish"),
+        );
+        assert!(
+            store
+                .claim_delegation_continue("d-exp", "tok-a", &at(T0 + 2), 100)
+                .expect("claim a"),
+            "first claim wins and stamps its lease"
+        );
+        let row = store.get_delegation("d-exp").expect("get").expect("row");
+        assert_eq!(row.claim_owner.as_deref(), Some("tok-a"));
+        assert_eq!(row.claim_expires_ts, Some(T0 + 2 + 100));
+        // Live lease: a rival claim still loses.
+        assert!(
+            !store
+                .claim_delegation_continue("d-exp", "tok-b", &at(T0 + 50), 100)
+                .expect("claim b live"),
+            "live claim refuses rivals"
+        );
+        // Expired lease (crashed holder): reclaimable.
+        assert!(
+            store
+                .claim_delegation_continue("d-exp", "tok-b", &at(T0 + 200), 100)
+                .expect("claim b after expiry"),
+            "expired claim is reclaimable"
+        );
+        let row = store.get_delegation("d-exp").expect("get").expect("row");
+        assert_eq!(row.claim_owner.as_deref(), Some("tok-b"));
+        assert_eq!(row.claim_expires_ts, Some(T0 + 200 + 100));
+        // Owner release clears owner AND expiry together.
+        assert!(
+            store
+                .release_delegation_claim("d-exp", "tok-b")
+                .expect("release b")
+        );
+        let row = store.get_delegation("d-exp").expect("get").expect("row");
+        assert_eq!(row.claim_owner, None);
+        assert_eq!(row.claim_expires_ts, None);
+    }
+
+    #[test]
+    fn delegation_continue_claim_refuses_older_generation_for_same_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        // Generation 1 of child-1 finishes.
+        store
+            .create_delegation("d-old", "first", Some("parent-1"), &at(T0))
+            .expect("create old");
+        assert!(
+            store
+                .set_delegation_child_session("d-old", "child-1")
+                .expect("stamp old")
+        );
+        assert!(
+            store
+                .transition_delegation(
+                    "d-old",
+                    DelegationState::Pending,
+                    DelegationState::Done,
+                    Some("one"),
+                    None,
+                    &at(T0 + 1),
+                )
+                .expect("finish old"),
+        );
+        // While gen1 is the latest generation it claims normally.
+        assert!(
+            store
+                .claim_delegation_continue("d-old", "tok-a", &at(T0 + 2), 3600)
+                .expect("claim old latest"),
+        );
+        assert!(
+            store
+                .release_delegation_claim("d-old", "tok-a")
+                .expect("release old"),
+        );
+        // Generation 2 (same child session) is now running.
+        store
+            .create_delegation("d-new", "second", Some("parent-1"), &at(T0 + 10))
+            .expect("create new");
+        assert!(
+            store
+                .set_delegation_child_session("d-new", "child-1")
+                .expect("stamp new")
+        );
+        assert!(
+            store
+                .transition_delegation(
+                    "d-new",
+                    DelegationState::Pending,
+                    DelegationState::Running,
+                    None,
+                    None,
+                    &at(T0 + 11),
+                )
+                .expect("start new"),
+        );
+        // The exact older delegation id can no longer claim: the
+        // newer generation owns the child identity (and it is live).
+        assert!(
+            !store
+                .claim_delegation_continue("d-old", "tok-b", &at(T0 + 20), 3600)
+                .expect("claim old while new running"),
+            "older generation refused while newer runs the same child"
+        );
+        assert!(
+            !store
+                .claim_delegation_continue("d-new", "tok-b", &at(T0 + 20), 3600)
+                .expect("claim new running"),
+            "running latest generation refuses its own claim"
+        );
+        assert!(
+            store
+                .transition_delegation(
+                    "d-new",
+                    DelegationState::Running,
+                    DelegationState::Done,
+                    Some("two"),
+                    None,
+                    &at(T0 + 21),
+                )
+                .expect("finish new"),
+        );
+        // Even finished, only the latest generation may claim.
+        assert!(
+            !store
+                .claim_delegation_continue("d-old", "tok-b", &at(T0 + 22), 3600)
+                .expect("claim old after new done"),
+            "non-latest generation never claims"
+        );
+        assert!(
+            store
+                .claim_delegation_continue("d-new", "tok-b", &at(T0 + 22), 3600)
+                .expect("claim new latest"),
+            "latest generation claims"
         );
     }
 
@@ -3659,7 +3944,12 @@ mod tests {
         );
         assert!(
             store
-                .claim_delegation_continue("d-legacy", "tok")
+                .claim_delegation_continue(
+                    "d-legacy",
+                    "tok",
+                    &at(T0 + 2),
+                    DELEGATION_CONTINUE_CLAIM_TTL_SECONDS
+                )
                 .expect("claim")
         );
         let row = store.get_delegation("d-legacy").expect("get").expect("row");

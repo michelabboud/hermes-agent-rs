@@ -64,6 +64,105 @@ pub async fn run_tails_a_verb(
     }
 }
 
+/// Extract a trailing GLOBAL profile selection from tails-A
+/// handler args (Hexe #7 raw-profile): clap's `--profile` is a
+/// global arg, so `hermes lsp enable pyright --profile=other`
+/// selects profile `other` — but the raw handlers receive argv
+/// verbatim and skip option-looking words, silently applying to
+/// the default profile. This scan runs on the handler args with
+/// the shared role model (`crate::scan_arg_roles`' token roles,
+/// via `LEGACY_PROMPT_VALUE_FLAGS` plus the tails-A verbs' own
+/// value flags): `--profile`/`-p` in FLAG position (separate,
+/// `=`-joined, or `-pVALUE` attached; first wins) is removed
+/// with its value and returned for the dispatch to resolve;
+/// the same spellings as an option VALUE (e.g. `send --file
+/// -pfoo`, `send --to -p ...`) pass through untouched, as does
+/// everything after `--`. Returns `(profile, cleaned_args)`.
+pub(crate) fn extract_global_profile(
+    head: &str,
+    args: &[String],
+) -> Result<(Option<String>, Vec<String>), String> {
+    // Separate-token value flags whose following token is data,
+    // never a profile flag: this module's own verbs (`send
+    // --to/-t/--file/-f/--subject/-s/--mention`, `worktree
+    // --repo/...`, `fallback --base-url/--api-mode`). Note: `-q` on
+    // `send` is boolean `--quiet`, NOT legacy `--query`.
+    const TAILS_VALUE_FLAGS: &[&str] = &[
+        "--to",
+        "-t",
+        "--file",
+        "--subject",
+        "--mention",
+        "-f",
+        "-s",
+        "--repo",
+        "--older-than",
+        "--branch",
+        "--base",
+        "--path",
+        "--base-url",
+        "--api-mode",
+    ];
+    let _ = head;
+    let mut profile: Option<String> = None;
+    let mut cleaned: Vec<String> = Vec::with_capacity(args.len());
+    let mut stopped = false;
+    let mut i = 0;
+    while i < args.len() {
+        let token = &args[i];
+        if stopped {
+            cleaned.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if token == "--" {
+            stopped = true;
+            cleaned.push(token.clone());
+            i += 1;
+            continue;
+        }
+        let flag = token.split('=').next().unwrap_or(token.as_str());
+        if flag == "--profile" || flag == "-p" {
+            if let Some((_, value)) = token.split_once('=') {
+                if profile.is_none() {
+                    profile = Some(value.to_owned());
+                }
+                i += 1;
+            } else if i + 1 < args.len() {
+                if profile.is_none() {
+                    profile = Some(args[i + 1].clone());
+                }
+                i += 2;
+            } else {
+                return Err(format!("error: {flag} requires a profile name"));
+            }
+            continue;
+        }
+        if !token.starts_with("--")
+            && token.len() > 2
+            && token.strip_prefix("-p").is_some_and(|v| !v.is_empty())
+        {
+            if profile.is_none() {
+                let value = token.strip_prefix("-p").unwrap_or_default();
+                profile = Some(value.strip_prefix('=').unwrap_or(value).to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        cleaned.push(token.clone());
+        // A separate-token value flag consumes its value verbatim:
+        // the value token is never re-read as a profile flag.
+        let takes_value = !token.contains('=') && TAILS_VALUE_FLAGS.contains(&flag);
+        if takes_value && i + 1 < args.len() {
+            cleaned.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok((profile, cleaned))
+}
+
 // ---------------------------------------------------------------------
 // Shared config helpers (profile config.yaml via the TUI locked
 // atomic writer, so unknown keys survive writes untouched).
@@ -2874,6 +2973,91 @@ mod tests {
             run_lsp(&words(&["restart"]), home.path()),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn lsp_trailing_global_profile_applies_to_other_home() {
+        // Hexe #7 raw-profile: `lsp enable pyright --profile=other`
+        // (clap-global trailing form) must apply to the OTHER
+        // profile's home, never the default the handler was
+        // handed. Extraction returns the profile + cleaned args;
+        // the dispatch resolves the other home (here: a second
+        // TempDir standing in for it) and runs the handler there.
+        let (profile, cleaned) =
+            extract_global_profile("lsp", &words(&["enable", "pyright", "--profile=other"]))
+                .expect("profile extract");
+        assert_eq!(profile.as_deref(), Some("other"));
+        assert_eq!(cleaned, words(&["enable", "pyright"]));
+
+        let default_home = tempfile::TempDir::new().expect("default home");
+        let other_home = tempfile::TempDir::new().expect("other home");
+        assert_eq!(run_lsp(&cleaned, other_home.path()), ExitCode::SUCCESS);
+        let other_doc = read_config(other_home.path()).expect("read other");
+        assert_eq!(
+            other_doc
+                .pointer("/lsp/servers/pyright/disabled")
+                .and_then(Value::as_bool),
+            Some(false),
+            "enable landed in the other profile: {other_doc}"
+        );
+        let default_doc = read_config(default_home.path()).expect("read default");
+        assert_eq!(
+            default_doc.pointer("/lsp/servers/pyright/disabled"),
+            None,
+            "default profile untouched: {default_doc}"
+        );
+
+        // Separate and attached forms extract identically; an
+        // option value (`--file -pfoo`) and tokens after `--`
+        // are never read as a profile selection.
+        let (profile, cleaned) =
+            extract_global_profile("lsp", &words(&["enable", "--profile", "other", "pyright"]))
+                .expect("profile extract");
+        assert_eq!(profile.as_deref(), Some("other"));
+        assert_eq!(cleaned, words(&["enable", "pyright"]));
+        let (profile, cleaned) =
+            extract_global_profile("lsp", &words(&["enable", "pyright", "-pother"]))
+                .expect("profile extract");
+        assert_eq!(profile.as_deref(), Some("other"));
+        assert_eq!(cleaned, words(&["enable", "pyright"]));
+        let (profile, cleaned) = extract_global_profile("send", &words(&["--file", "-pfoo", "hi"]))
+            .expect("profile extract");
+        assert_eq!(profile, None);
+        assert_eq!(cleaned, words(&["--file", "-pfoo", "hi"]));
+        let (profile, cleaned) = extract_global_profile(
+            "lsp",
+            &words(&["enable", "pyright", "--", "--profile=other"]),
+        )
+        .expect("profile extract");
+        assert_eq!(profile, None);
+        assert_eq!(
+            cleaned,
+            words(&["enable", "pyright", "--", "--profile=other"])
+        );
+
+        // Dangling `--profile`/`-p` without a value must fail loudly, not
+        // silently run against the default profile.
+        let err = extract_global_profile("lsp", &words(&["enable", "pyright", "--profile"]))
+            .expect_err("dangling --profile refused");
+        assert!(err.contains("requires a profile name"), "{err}");
+        let err = extract_global_profile("lsp", &words(&["enable", "pyright", "-p"]))
+            .expect_err("dangling -p refused");
+        assert!(err.contains("requires a profile name"), "{err}");
+
+        // `send -q` is boolean `--quiet`, never consuming `--profile=other`
+        // or `-p other` as a value.
+        let (profile, cleaned) = extract_global_profile(
+            "send",
+            &words(&["-q", "--profile=other", "--to", "telegram", "hi"]),
+        )
+        .expect("send -q with =");
+        assert_eq!(profile.as_deref(), Some("other"));
+        assert_eq!(cleaned, words(&["-q", "--to", "telegram", "hi"]));
+        let (profile, cleaned) =
+            extract_global_profile("send", &words(&["-q", "-p", "other", "-t", "-pfoo", "hi"]))
+                .expect("send -q with -p");
+        assert_eq!(profile.as_deref(), Some("other"));
+        assert_eq!(cleaned, words(&["-q", "-t", "-pfoo", "hi"]));
     }
 
     #[tokio::test]

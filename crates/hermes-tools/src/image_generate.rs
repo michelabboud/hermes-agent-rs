@@ -23,9 +23,13 @@
 //! delivery-URL downloads land under `cache_dir/generated/images/`.
 //! (Upstream FAL returns the bare delivery URL; this build caches it
 //! best-effort like the OpenAI-shaped backends and falls back to the URL
-//! on fetch failure only. A guard-refused delivery URL — private or
-//! metadata resolution, userinfo, non-https, credentialed redirect —
-//! fails closed instead of echoing the unvalidated URL.)
+//! on fetch failure only — a dial/read failure after the URL fully
+//! passed validation, including an empty 2xx body. A guard-refused
+//! delivery URL — private or metadata resolution, userinfo,
+//! non-https, credentialed redirect, a transport pin refusal, or a
+//! host that did not resolve at all (`validation-incomplete`: the
+//! public-address check never completed) — fails closed instead of
+//! echoing the unvalidated URL.)
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -674,33 +678,50 @@ pub(crate) fn safe_prefix(provider: &str, model: &str, fallback: &str) -> String
     }
 }
 
-/// Outcome of a best-effort delivery download. The distinction is
-/// the fail-closed policy (hexe R1): a guard refusal means the
-/// delivery URL itself is untrusted, so callers must surface
-/// `success: false` and never fall back to the bare URL; a fetch
-/// failure means the URL passed the guard but could not be fetched
-/// or cached here, so the bare-URL fallback remains allowed.
+/// Typed outcome of a best-effort delivery download. The
+/// distinction is the fail-closed policy (hexe R1/R7): only a
+/// failure after validation *completed* may fall back to the bare
+/// URL; anything that prevented validation from completing — or
+/// that refused it — fails closed with `success: false`.
+///
+/// - [`Delivered`](DownloadOutcome::Delivered): every hop passed
+///   the SSRF guard (host resolved, every address public), the
+///   pinned dial to a validated address completed, and a non-empty
+///   2xx body was fetched.
+/// - [`FetchFailed`](DownloadOutcome::FetchFailed): the guard
+///   fully passed for the hop that failed (validation completed;
+///   the pinned dial was attempted on validated public addresses)
+///   but the fetch itself failed — dial/connect/read error,
+///   timeout, non-2xx status, an empty 2xx body, or a malformed
+///   redirect shape. This is the ONLY class allowed the bare-URL
+///   fallback in callers. The reason is retained for
+///   diagnostics/tests; callers intentionally do not surface it
+///   (the fallback URL is the user-visible result).
+/// - [`GuardRefused`](DownloadOutcome::GuardRefused): validation
+///   never completed or refused the URL — DNS did not resolve or
+///   returned no addresses (`validation-incomplete`), a private
+///   or non-public resolution, userinfo, non-https scheme,
+///   IP-literal or loopback/metadata host, credentialed redirect,
+///   a transport pin refusal, or a transport-level DNS failure.
+///   Fail closed: never echo the URL (it may carry credentials).
+///   Reasons are static guard-class strings, never URL content.
 #[derive(Debug)]
 pub(crate) enum DownloadOutcome {
     /// Bytes fetched through the pinned, guard-validated dial.
-    Fetched(Vec<u8>, String),
-    /// Network/timeout/5xx/cache-class failure (including DNS
-    /// resolution failure): bare-URL fallback allowed. The reason
-    /// is retained for diagnostics/tests; callers intentionally do
-    /// not surface it (the fallback URL is the user-visible result).
+    Delivered(Vec<u8>, String),
+    /// Post-validation fetch failure: bare-URL fallback allowed.
     #[allow(dead_code)]
     FetchFailed(String),
-    /// SSRF guard refusal naming the guard class (private or
-    /// non-public resolution, userinfo, non-https scheme, IP-literal
-    /// or loopback/metadata host, credentialed redirect). Fail
-    /// closed: never echo the URL (it may carry credentials).
+    /// Guard refusal / validation-incomplete: fail closed.
     GuardRefused(String),
 }
 
 /// Guard-class name for a `url_guard` refusal message. The classes
 /// are static strings; the URL and any userinfo in it never appear.
 fn guard_refusal_class(message: &str) -> &'static str {
-    if message.contains("userinfo") {
+    if message.contains("did not resolve") {
+        "validation-incomplete: delivery host did not resolve"
+    } else if message.contains("userinfo") {
         "userinfo in URL"
     } else if message.contains("must use https") || message.contains("must be an https URL") {
         "non-https scheme"
@@ -725,8 +746,13 @@ fn guard_refusal_class(message: &str) -> &'static str {
 /// addresses as pins for the dial, so the connection cannot be
 /// re-resolved to a different address than the one checked.
 /// `resolver` overrides the system DNS seam in tests; `None` uses
-/// the system resolver. DNS resolution failure is a fetch failure;
-/// every other guard refusal is fail-closed.
+/// the system resolver. DNS resolution failure (resolver error or
+/// no addresses, in either resolution pass) means the
+/// public-address validation never completed, so it is a
+/// fail-closed `GuardRefused` named `validation-incomplete` —
+/// never a fetch failure eligible for the bare-URL fallback:
+/// echoing the URL would return an address no guard ever checked.
+/// Every other guard refusal is likewise fail-closed.
 async fn guard_delivery_hop(
     url: &str,
     resolver: Option<&crate::url_guard::DnsResolver>,
@@ -736,26 +762,30 @@ async fn guard_delivery_hop(
         None => crate::url_guard::validate_public_https_url(url).await,
     };
     let host = validated.map_err(|message| {
-        if message.contains("did not resolve") {
-            DownloadOutcome::FetchFailed("delivery host did not resolve".into())
-        } else {
-            DownloadOutcome::GuardRefused(guard_refusal_class(&message).to_string())
-        }
+        DownloadOutcome::GuardRefused(guard_refusal_class(&message).to_string())
     })?;
     // Re-resolve for the pins and re-check every answer public (the
     // same seam web_extract/vision use): the dial then uses exactly
     // these addresses, never a fresh resolution.
     let port = crate::web_extract::url_explicit_port(url).unwrap_or(443);
-    let fetch_failed = || DownloadOutcome::FetchFailed("delivery host did not resolve".into());
+    // Second-pass resolution failure is the same
+    // validation-incomplete class as the first pass: without a
+    // complete, public-only answer set there is nothing validated
+    // to pin, so the delivery fails closed.
+    let validation_incomplete = || {
+        DownloadOutcome::GuardRefused("validation-incomplete: delivery host did not resolve".into())
+    };
     let addrs: Vec<IpAddr> = match resolver {
-        Some(resolver) => resolver(host.clone()).await.map_err(|_| fetch_failed())?,
+        Some(resolver) => resolver(host.clone())
+            .await
+            .map_err(|_| validation_incomplete())?,
         None => match tokio::net::lookup_host((host.as_str(), port)).await {
             Ok(iter) => iter.map(|addr| addr.ip()).collect(),
-            Err(_) => return Err(fetch_failed()),
+            Err(_) => return Err(validation_incomplete()),
         },
     };
     if addrs.is_empty() {
-        return Err(fetch_failed());
+        return Err(validation_incomplete());
     }
     for ip in &addrs {
         if !crate::url_guard::is_public_ip(*ip) {
@@ -840,8 +870,14 @@ fn extension_for(kind: &str, content_type: Option<&str>, url: &str) -> String {
 /// no credentials, no private/metadata resolutions), size-capped,
 /// dialed through the pinned validated addresses, and never carrying
 /// provider credentials. Outcomes are classified per
-/// [`DownloadOutcome`]: guard refusals fail closed in callers (no
-/// bare-URL success), fetch failures keep the bare-URL fallback.
+/// [`DownloadOutcome`]: `Delivered` only after a completed pinned
+/// fetch of a non-empty 2xx body; `FetchFailed` only for failures
+/// after the guard fully passed for that hop (dial/connect/read,
+/// timeout, non-2xx, empty 2xx body), which keeps the bare-URL
+/// fallback in callers; `GuardRefused` for everything that stopped
+/// validation from completing or refused it (DNS unresolved,
+/// transport pin refusal, transport DNS failure), failing closed
+/// in callers with no bare-URL success.
 pub(crate) async fn download_best_effort(
     transport: &dyn HttpTransport,
     url: &str,
@@ -869,7 +905,33 @@ pub(crate) async fn download_best_effort(
         .await
         {
             Ok(Ok(resp)) => resp,
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
+                // The guard fully passed for this hop before the
+                // dial, so an ordinary dial/connect/read failure on
+                // the validated addresses is fetch-class. Two
+                // transport errors are not: a pin refusal means the
+                // transport would not honour the validated
+                // resolutions (validation never reached the wire),
+                // and a transport DNS failure means the host was
+                // re-resolved instead of dialed as pinned — both
+                // fail closed as guard refusals. Reasons stay
+                // static class strings; the transport detail (host
+                // name and kind only) never reaches the envelope.
+                let detail = match &error {
+                    MediaError::Transport { detail, .. } => detail.clone(),
+                    other => other.to_string(),
+                };
+                if detail.contains("pinned execution refused") {
+                    return DownloadOutcome::GuardRefused(
+                        "pinned execution refused: transport refused the caller-validated pin"
+                            .into(),
+                    );
+                }
+                if detail.contains("DNS resolution failed") {
+                    return DownloadOutcome::GuardRefused(
+                        "validation-incomplete: delivery host did not resolve".into(),
+                    );
+                }
                 return DownloadOutcome::FetchFailed("delivery download failed".into());
             }
             Err(_) => {
@@ -886,14 +948,24 @@ pub(crate) async fn download_best_effort(
             current = resolve_redirect(&current, location);
             continue;
         }
-        if !(200..300).contains(&resp.status) || resp.body.is_empty() {
+        if !(200..300).contains(&resp.status) {
             return DownloadOutcome::FetchFailed(format!(
                 "delivery download returned HTTP {}",
                 resp.status
             ));
         }
+        // An empty 2xx body (e.g. content-length 0) from the
+        // validated fetch is fetch-class: the guard fully passed
+        // for this hop and the pinned dial completed, validation
+        // is complete, so the bare-URL fallback remains allowed.
+        // (An empty answer before the dial — DNS with no
+        // addresses — never reaches here; it is
+        // validation-incomplete above.)
+        if resp.body.is_empty() {
+            return DownloadOutcome::FetchFailed("delivery download returned empty body".into());
+        }
         let ext = extension_for(kind, resp.header("content-type"), &current);
-        return DownloadOutcome::Fetched(resp.body, ext);
+        return DownloadOutcome::Delivered(resp.body, ext);
     }
     DownloadOutcome::FetchFailed("too many redirects".into())
 }
@@ -1066,7 +1138,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             )
             .await;
             match downloaded {
-                DownloadOutcome::Fetched(bytes, ext) => {
+                DownloadOutcome::Delivered(bytes, ext) => {
                     let dir = config.cache_dir.join(GENERATED_IMAGE_KIND);
                     // Cache-write failures are fetch-class: the URL
                     // passed the guard, so the bare-URL fallback stands.
@@ -1558,8 +1630,10 @@ mod tests {
         );
         assert_eq!(fake.captured().len(), 1, "second hop must not be fetched");
 
-        // DNS resolution failure is fetch-class, not a guard refusal:
-        // nothing is fetched and the bare-URL fallback stays allowed.
+        // DNS resolution failure is validation-incomplete, NOT
+        // fetch-class (hexe R7): the public-address check never
+        // completed, so the delivery fails closed and the bare-URL
+        // fallback is NOT allowed. Nothing is fetched.
         let fake = ScriptedTransport::new(vec![]);
         let failing: Arc<crate::url_guard::DnsResolver> =
             Arc::new(|_host: String| Box::pin(async move { Err("nxdomain".into()) }));
@@ -1573,10 +1647,126 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(got, DownloadOutcome::FetchFailed(_)),
-            "DNS failure must be fetch-class, got {got:?}"
+            matches!(&got, DownloadOutcome::GuardRefused(reason) if reason.contains("validation-incomplete")),
+            "DNS failure must be validation-incomplete guard refusal, got {got:?}"
         );
         assert!(fake.captured().is_empty());
+
+        // An empty DNS answer set is the same validation-incomplete
+        // class (no validated addresses exist to pin).
+        let fake = ScriptedTransport::new(vec![]);
+        let empty: Arc<crate::url_guard::DnsResolver> =
+            Arc::new(|_host: String| Box::pin(async move { Ok(vec![]) }));
+        let got = download_best_effort(
+            &*fake,
+            "https://cdn.example.test/a.png",
+            IMAGE_SOURCE_MAX_BYTES,
+            Duration::from_secs(5),
+            "image",
+            Some(empty.as_ref()),
+        )
+        .await;
+        assert!(
+            matches!(&got, DownloadOutcome::GuardRefused(reason) if reason.contains("validation-incomplete")),
+            "empty DNS answer must be validation-incomplete, got {got:?}"
+        );
+        assert!(fake.captured().is_empty());
+    }
+
+    /// Transport whose pinned execution always refuses the pins,
+    /// standing in for the live transport's pre-send pin check.
+    /// Unpinned calls (provider submit/poll/result) delegate to
+    /// the scripted queue so handler-level tests can drive a full
+    /// generation up to the refused download.
+    struct PinRefusingTransport(Arc<ScriptedTransport>);
+
+    #[async_trait::async_trait]
+    impl HttpTransport for PinRefusingTransport {
+        async fn execute_pinned(
+            &self,
+            _req: &HttpRequest,
+            _resolutions: PinnedResolutions,
+        ) -> MediaResult<hermes_media::transport::HttpResponse> {
+            Err(MediaError::Transport {
+                provider: "http".into(),
+                detail: "pinned execution refused: no caller-validated resolution for request host \"cdn.example.test\"".into(),
+            })
+        }
+
+        async fn execute(
+            &self,
+            req: &HttpRequest,
+        ) -> MediaResult<hermes_media::transport::HttpResponse> {
+            HttpTransport::execute(&*self.0, req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_refusal_and_transport_dns_failure_fail_closed() {
+        // A transport pin refusal after the guard passed is NOT a
+        // fetch failure (hexe R7): the validated pin never reached
+        // the wire, so the delivery fails closed with no bare-URL
+        // fallback and no URL echoed in the reason.
+        let public = public_resolver();
+        let refusing = PinRefusingTransport(ScriptedTransport::new(vec![]));
+        let got = download_best_effort(
+            &refusing,
+            "https://cdn.example.test/a.png",
+            IMAGE_SOURCE_MAX_BYTES,
+            Duration::from_secs(5),
+            "image",
+            Some(public.as_ref()),
+        )
+        .await;
+        assert!(
+            matches!(&got, DownloadOutcome::GuardRefused(reason) if reason.contains("pinned execution refused")),
+            "pin refusal must be guard-class, got {got:?}"
+        );
+        assert!(
+            !format!("{got:?}").contains("cdn.example.test"),
+            "guard reason must not echo the URL host: {got:?}"
+        );
+
+        // A transport-level DNS failure (host re-resolved instead
+        // of dialed as pinned) is validation-incomplete, not
+        // fetch-class.
+        struct DnsFailingTransport;
+        #[async_trait::async_trait]
+        impl HttpTransport for DnsFailingTransport {
+            async fn execute_pinned(
+                &self,
+                _req: &HttpRequest,
+                _resolutions: PinnedResolutions,
+            ) -> MediaResult<hermes_media::transport::HttpResponse> {
+                Err(MediaError::Transport {
+                    provider: "http".into(),
+                    detail: "DNS resolution failed".into(),
+                })
+            }
+
+            async fn execute(
+                &self,
+                _req: &HttpRequest,
+            ) -> MediaResult<hermes_media::transport::HttpResponse> {
+                Err(MediaError::Transport {
+                    provider: "http".into(),
+                    detail: "unpinned execute must not be used".into(),
+                })
+            }
+        }
+        let got = download_best_effort(
+            &DnsFailingTransport,
+            "https://cdn.example.test/a.png",
+            IMAGE_SOURCE_MAX_BYTES,
+            Duration::from_secs(5),
+            "image",
+            Some(public.as_ref()),
+        )
+        .await;
+        assert!(
+            matches!(&got, DownloadOutcome::GuardRefused(reason) if reason.contains("validation-incomplete")),
+            "transport DNS failure must be validation-incomplete, got {got:?}"
+        );
     }
 
     #[tokio::test]
@@ -1669,6 +1859,144 @@ mod tests {
                 json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
             ),
             bytes_resp(500, "text/plain", b"boom".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("fal-key", "https://queue.example.test"),
+        );
+        let out = image_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "a cat"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["image"], "https://cdn.example.test/a.png", "{out}");
+        assert_eq!(fake.captured().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn dns_failure_result_url_fails_closed_without_bare_url() {
+        // Regression (hexe R7): a delivery host that does not
+        // resolve never completed validation, so the handler must
+        // return success:false named validation-incomplete and
+        // must NOT fall back to the bare (unvalidated) URL.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("fal-key", "https://queue.example.test"),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.dns_resolver = Some(Arc::new(|_host: String| {
+            Box::pin(async move { Err("nxdomain".into()) })
+        }));
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "guard_refused", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("validation-incomplete"),
+            "{out}"
+        );
+        assert_eq!(out["image"], Value::Null, "{out}");
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "validation-incomplete must not echo the result URL: {out}"
+        );
+        assert!(
+            !out.to_string().contains("fal-key"),
+            "key must never surface: {out}"
+        );
+        assert_eq!(
+            fake.captured().len(),
+            3,
+            "no download request may be sent: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_refusal_result_url_fails_closed_without_bare_url() {
+        // Regression (hexe R7): a transport pin refusal on the
+        // delivery dial fails closed at the handler too — never a
+        // bare-URL success.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("fal-key", "https://queue.example.test"),
+        );
+        let cfg = ImageGenToolConfig {
+            providers,
+            default_provider: None,
+            transport: Arc::new(PinRefusingTransport(fake.clone())),
+            cache_dir: dir.path().join("cache"),
+            profile_home: dir.path().to_path_buf(),
+            poll_interval: Duration::ZERO,
+            max_polls: 5,
+            dns_resolver: Some(public_resolver()),
+        };
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "guard_refused", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("pinned execution refused"),
+            "{out}"
+        );
+        assert_eq!(out["image"], Value::Null, "{out}");
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "pin refusal must not echo the result URL: {out}"
+        );
+        assert_eq!(
+            fake.captured().len(),
+            3,
+            "only provider calls may be sent: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_body_result_url_still_falls_back_to_bare_url() {
+        // An empty 200 body from a fully validated fetch is
+        // fetch-class (validation completed, dial completed), so
+        // the bare-URL fallback remains allowed — unlike the
+        // validation-incomplete DNS case above.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+            bytes_resp(200, "image/png", vec![]),
         ]);
         let mut providers = HashMap::new();
         providers.insert(

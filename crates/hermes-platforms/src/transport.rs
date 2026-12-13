@@ -23,6 +23,16 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// Raw request body bytes (empty for bodyless requests).
     pub body: Vec<u8>,
+    /// Pinned dial addresses for the URL host (empty = the
+    /// transport's normal DNS resolution). When non-empty, the
+    /// production transport dials only these socket addresses — via
+    /// reqwest `resolve_to_addrs` with proxies disabled — while
+    /// the `Host` header, TLS SNI, and certificate name stay the
+    /// URL's original host. The WhatsApp adapter captures these at
+    /// proof time so a DNS rebind between the credential-free proof
+    /// and the authenticated follow-up cannot redirect the bearer
+    /// token to a different listener (see `whatsapp.rs`).
+    pub connect_addrs: Vec<std::net::SocketAddr>,
 }
 
 impl HttpRequest {
@@ -33,7 +43,15 @@ impl HttpRequest {
             url: url.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            connect_addrs: Vec::new(),
         }
+    }
+
+    /// Pin the dial addresses for the URL host, returning `self`
+    /// for chaining (see [`HttpRequest::connect_addrs`]).
+    pub fn pinned(mut self, addrs: Vec<std::net::SocketAddr>) -> Self {
+        self.connect_addrs = addrs;
+        self
     }
 
     /// Append a header, returning `self` for chaining.
@@ -152,9 +170,124 @@ impl ReqwestTransport {
             .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| TransportError::Network(e.to_string()))?;
+            .map_err(|_| TransportError::Network("transport failure".to_owned()))?;
         Ok(Self { client })
     }
+}
+
+/// Error-kind string for a `reqwest` failure. The raw `reqwest`
+/// error is never interpolated: its `Display` embeds the request
+/// URL, which may carry userinfo credentials or (for some
+/// platforms) a token-bearing path segment.
+fn reqwest_error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_dns() {
+        "dns failure"
+    } else if e.is_connect() {
+        "connect failure"
+    } else if e.is_request() {
+        "request failure"
+    } else {
+        "transport failure"
+    }
+}
+
+/// Canonical host form shared by pinned URL verification and DNS
+/// override matching: unbracketed, lowercased, trailing dots stripped,
+/// IP literals compressed, and non-ASCII hosts IDNA-normalized via
+/// `reqwest::Url`.
+fn canonical_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unbracketed = if trimmed.starts_with('[') {
+        trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let lowered = unbracketed.to_lowercase();
+    if let Ok(ip) = lowered.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    let stripped = lowered.trim_end_matches('.');
+    if stripped.is_empty() {
+        return String::new();
+    }
+    if !stripped.is_ascii()
+        && let Ok(parsed) = reqwest::Url::parse(&format!("http://{stripped}/"))
+        && let Some(host) = parsed.host_str()
+    {
+        let host_lower = host.to_lowercase();
+        if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+            return ip.to_string();
+        }
+        return host_lower.trim_end_matches('.').to_string();
+    }
+    stripped.to_string()
+}
+
+/// Fail-on-miss DNS resolver for pinned platform requests: serves
+/// only the caller-pinned addresses for the verified canonical host
+/// and refuses every other lookup without falling back to system DNS.
+struct PinnedPlatformsResolver {
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedPlatformsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let key = canonical_host(name.as_str());
+        if key == self.host {
+            let addrs = self.addrs.clone();
+            Box::pin(async move { Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs) })
+        } else {
+            Box::pin(async move {
+                Err("pinned execution refused: host not covered by pin"
+                    .to_string()
+                    .into())
+            })
+        }
+    }
+}
+
+/// Verify pinned execution against the parsed `reqwest::Url` and
+/// return the canonical host key for pinning.
+fn validate_pinned_target(
+    url: &str,
+    connect_addrs: &[std::net::SocketAddr],
+) -> Result<String, TransportError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| TransportError::Network("pinned execution refused: invalid URL".to_owned()))?;
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| TransportError::Network("pinned execution refused: no host".to_owned()))?;
+    let host = canonical_host(raw_host);
+    if host.is_empty() {
+        return Err(TransportError::Network(
+            "pinned execution refused: empty host".to_owned(),
+        ));
+    }
+    let url_port = parsed.port_or_known_default().ok_or_else(|| {
+        TransportError::Network("pinned execution refused: unknown port".to_owned())
+    })?;
+    let ip_literal = host.parse::<std::net::IpAddr>().ok();
+    for addr in connect_addrs {
+        if addr.port() != 0 && addr.port() != url_port {
+            return Err(TransportError::Network(
+                "pinned execution refused: port mismatch".to_owned(),
+            ));
+        }
+        if let Some(ip) = ip_literal
+            && addr.ip() != ip
+        {
+            return Err(TransportError::Network(
+                "pinned execution refused: IP-literal mismatch".to_owned(),
+            ));
+        }
+    }
+    Ok(host)
 }
 
 impl Default for ReqwestTransport {
@@ -168,8 +301,32 @@ impl HttpTransport for ReqwestTransport {
     async fn request(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         use reqwest::header::{HeaderName, HeaderValue};
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
-            .map_err(|e| TransportError::Network(format!("bad method: {e}")))?;
-        let mut builder = self.client.request(method, &req.url);
+            .map_err(|_| TransportError::Network("bad method".to_owned()))?;
+        // Pinned requests build an ephemeral client that dials only
+        // the captured addresses for this URL's host (Host header,
+        // TLS SNI, and certificate name stay the URL host) and never
+        // consults environment proxies. The shared client would
+        // re-resolve DNS per connection, reopening the proof-to-
+        // authenticated-request rebind gap the pin exists to close.
+        let pinned_client;
+        let client = if req.connect_addrs.is_empty() {
+            &self.client
+        } else {
+            let host = validate_pinned_target(&req.url, &req.connect_addrs)?;
+            pinned_client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(PinnedPlatformsResolver {
+                    host: host.clone(),
+                    addrs: req.connect_addrs.clone(),
+                })
+                .resolve_to_addrs(&host, &req.connect_addrs)
+                .build()
+                .map_err(|_| TransportError::Network("transport failure".to_owned()))?;
+            &pinned_client
+        };
+        let mut builder = client.request(method, &req.url);
         for (name, value) in &req.headers {
             if let (Ok(n), Ok(v)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -184,7 +341,7 @@ impl HttpTransport for ReqwestTransport {
         let resp = builder
             .send()
             .await
-            .map_err(|e| TransportError::Network(e.to_string()))?;
+            .map_err(|e| TransportError::Network(reqwest_error_kind(&e).to_owned()))?;
         if resp.status().is_redirection() {
             return Err(TransportError::Redirect(resp.status().as_u16()));
         }
@@ -192,7 +349,7 @@ impl HttpTransport for ReqwestTransport {
         let body = resp
             .bytes()
             .await
-            .map_err(|e| TransportError::Network(e.to_string()))?
+            .map_err(|e| TransportError::Network(reqwest_error_kind(&e).to_owned()))?
             .to_vec();
         Ok(HttpResponse { status, body })
     }
@@ -274,11 +431,235 @@ impl HttpTransport for FakeTransport {
     }
 }
 
-/// Map a transport failure to the frozen adapter error type.
+/// Percent-decode `%HH` escapes lossily: the decoded form reveals
+/// tokens hidden behind percent-encoding.
+fn percent_decode_lossy(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_percent_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+/// Scrub one URL token (`scheme://...` up to a delimiter) whose
+/// credential-shaped parts must not survive display:
+///
+/// - percent-encoded bytes in path/query/fragment (an encoded token
+///   or encoded `@`/`:` separators survive a plain substring scrub)
+///   ⇒ replace the whole token with `scheme://***`;
+/// - a `user:pass@` shape inside the path (proxy credentials echoed
+///   in the path, outside the authority) ⇒ `scheme://***`;
+/// - userinfo in the authority ⇒ `scheme://***@host...` (host and
+///   path kept);
+/// - any query/fragment ⇒ dropped entirely (queries routinely carry
+///   credentials and nested URLs), host and path kept.
+///
+/// URLs with none of these shapes (including a plain `@` in a path
+/// segment) pass through unchanged. Mirrors `cli_tails_a`'s
+/// send-error scrub discipline.
+fn scrub_url_token(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(authority_end);
+    if has_percent_escape(authority) || has_percent_escape(after) {
+        return format!("{scheme}://***");
+    }
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    let (path, _query) = after.split_at(path_end);
+    // `user:pass@` smuggled into a path segment (`/.../user:pass@h/...`).
+    if path.split('/').any(|seg| {
+        seg.split_once('@')
+            .is_some_and(|(before_at, _)| before_at.contains(':'))
+    }) {
+        return format!("{scheme}://***");
+    }
+    let host_part = match authority.rfind('@') {
+        Some(at) => format!("***{}", &authority[at..]),
+        None => authority.to_owned(),
+    };
+    format!("{scheme}://{host_part}{path}")
+}
+
+/// Whether a URL token (the part after `scheme://`) carries
+/// credential-shaped material: userinfo in the authority, a
+/// `user:pass@` shape in a path segment, percent-encoded bytes in
+/// authority/path/query/fragment, or any query/fragment at all
+/// (queries routinely carry credentials).
+fn url_token_has_credentials(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(authority_end);
+    if authority.contains('@') || has_percent_escape(authority) || has_percent_escape(after) {
+        return true;
+    }
+    if after.contains(['?', '#']) {
+        return true;
+    }
+    let path_end = after.find(['?', '#']).unwrap_or(after.len());
+    let (path, _) = after.split_at(path_end);
+    path.split('/').any(|seg| {
+        seg.split_once('@')
+            .is_some_and(|(before_at, _)| before_at.contains(':'))
+    })
+}
+
+/// Whether `text` contains any URL-shaped credential material (see
+/// [`url_token_has_credentials`]). Callers surface only a status /
+/// kind when this is true, never the detail itself.
+pub(crate) fn text_has_url_credentials(text: &str) -> bool {
+    let mut search_from = 0;
+    while search_from < text.len() {
+        let Some(rel) = text[search_from..].find("://") else {
+            break;
+        };
+        let at = search_from + rel;
+        let mut scheme_start = at;
+        while scheme_start > 0 {
+            let prev = text[..scheme_start].chars().next_back().expect("non-empty");
+            if prev.is_ascii_alphanumeric() || matches!(prev, '+' | '-' | '.') {
+                scheme_start -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let rest_from = at + 3;
+        let token_end = text[rest_from..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map(|i| rest_from + i)
+            .unwrap_or(text.len());
+        if url_token_has_credentials(&text[scheme_start..token_end]) {
+            return true;
+        }
+        search_from = token_end;
+    }
+    false
+}
+
+/// Defense-in-depth scrub for provider/transport error text before
+/// it is surfaced: remove every occurrence of `token` (substring
+/// replacement; empty token scrubs nothing by itself), remove
+/// percent-encoded forms of it, strip URL userinfo
+/// (`scheme://userinfo@host` becomes `scheme://***@host`), and drop
+/// credential-shaped URL path/query material generically (see
+/// [`scrub_url_token`]). Mirrors `cli_tails_a`'s send-error scrub.
+pub(crate) fn scrub_text_credentials(text: &str, token: &str) -> String {
+    let mut out = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "***")
+    };
+    // Generic URL-token scrub.
+    let mut search_from = 0;
+    while search_from < out.len() {
+        let Some(rel) = out[search_from..].find("://") else {
+            break;
+        };
+        let at = search_from + rel;
+        let mut scheme_start = at;
+        while scheme_start > 0 {
+            let prev = out[..scheme_start].chars().next_back().expect("non-empty");
+            if prev.is_ascii_alphanumeric() || matches!(prev, '+' | '-' | '.') {
+                scheme_start -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let token_start = scheme_start;
+        let rest_from = at + 3;
+        let token_end = out[rest_from..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map(|i| rest_from + i)
+            .unwrap_or(out.len());
+        let url = out[token_start..token_end].to_owned();
+        let replacement = scrub_url_token(&url);
+        if replacement == url {
+            search_from = token_end;
+            continue;
+        }
+        out = format!(
+            "{}{}{}",
+            &out[..token_start],
+            replacement,
+            &out[token_end..]
+        );
+        search_from = token_start + replacement.len();
+    }
+    // Percent-encoded token forms: any whitespace-delimited token
+    // whose decoded form contains the configured token is dropped.
+    if !token.is_empty() && out.contains('%') {
+        out = out
+            .split_inclusive(|c: char| c.is_whitespace())
+            .map(|piece| {
+                let core = piece.trim_end();
+                let suffix = &piece[core.len()..];
+                if has_percent_escape(core) && percent_decode_lossy(core).contains(token) {
+                    format!("***{suffix}")
+                } else {
+                    piece.to_owned()
+                }
+            })
+            .collect();
+    }
+    out
+}
+
+/// Map a transport failure to the frozen adapter error type. The
+/// surfaced message is kind-only for credential-shaped detail: a
+/// redirect carries only its status, and a network detail that
+/// contains URL-shaped credentials collapses to
+/// `network error: transport failure` instead of echoing the raw
+/// provider/transport text. Benign detail is kept after the generic
+/// URL scrub ([`scrub_text_credentials`] with no known token;
+/// adapters that hold a token scrub it again at their own layer).
 pub fn transport_error(platform: &str, err: &TransportError) -> AdapterError {
+    let message = match err {
+        TransportError::Redirect(status) => format!(
+            "redirect refused: HTTP {status} (redirects are never followed with credentials)"
+        ),
+        TransportError::Network(detail) => {
+            if text_has_url_credentials(detail) {
+                "network error: transport failure".to_owned()
+            } else {
+                format!("network error: {}", scrub_text_credentials(detail, ""))
+            }
+        }
+    };
     AdapterError::Platform {
         platform: platform.to_owned(),
-        message: err.to_string(),
+        message,
     }
 }
 
@@ -287,12 +668,25 @@ pub fn transport_error(platform: &str, err: &TransportError) -> AdapterError {
 pub const ERROR_BODY_LIMIT: usize = 200;
 
 /// Return the response unchanged when it is not an HTTP error; otherwise
-/// produce a [`AdapterError::Platform`] carrying a truncated body excerpt.
+/// produce a [`AdapterError::Platform`] carrying a truncated body excerpt —
+/// status-only when the excerpt contains URL-shaped credentials, and
+/// generically URL-scrubbed otherwise (see [`scrub_text_credentials`]).
 /// A 3xx is also an error here: no platform adapter consumes a redirect
 /// body as success, and a redirect reaching this layer (e.g. via a fake
 /// transport in tests) must never be mistaken for the authenticated
 /// peer's answer.
 pub fn ensure_success(platform: &str, resp: HttpResponse) -> Result<HttpResponse, AdapterError> {
+    ensure_success_with_token(platform, resp, "")
+}
+
+/// Like [`ensure_success`], additionally scrubbing `token` over the
+/// full response body BEFORE truncating to [`ERROR_BODY_LIMIT`] so a
+/// token or URL spanning char 200 cannot leak as a truncated prefix.
+pub(crate) fn ensure_success_with_token(
+    platform: &str,
+    resp: HttpResponse,
+    token: &str,
+) -> Result<HttpResponse, AdapterError> {
     if (300..400).contains(&resp.status) {
         return Err(AdapterError::Platform {
             platform: platform.to_owned(),
@@ -304,10 +698,19 @@ pub fn ensure_success(platform: &str, resp: HttpResponse) -> Result<HttpResponse
     }
     if resp.status >= 400 {
         let body = resp.text_lossy();
-        let excerpt: String = body.chars().take(ERROR_BODY_LIMIT).collect();
+        // Check and scrub full body BEFORE truncating to ERROR_BODY_LIMIT
+        // so credentials spanning the 200-char boundary never leak as
+        // truncated prefixes.
+        let message = if text_has_url_credentials(&body) {
+            format!("HTTP {}", resp.status)
+        } else {
+            let scrubbed = scrub_text_credentials(&body, token);
+            let excerpt: String = scrubbed.chars().take(ERROR_BODY_LIMIT).collect();
+            format!("HTTP {}: {}", resp.status, excerpt)
+        };
         return Err(AdapterError::Platform {
             platform: platform.to_owned(),
-            message: format!("HTTP {}: {}", resp.status, excerpt),
+            message,
         });
     }
     Ok(resp)
@@ -413,6 +816,114 @@ mod tests {
     }
 
     #[test]
+    fn ensure_success_status_only_when_detail_has_url_credentials() {
+        let secret = "hunter2-secret";
+        for body in [
+            format!("failed https://user:{secret}@api.example.com/send?token={secret}"),
+            format!("dial https://api.example.com/%75ser%3A{secret}@x"),
+            format!("see https://api.example.com/help?key={secret}"),
+            format!("proxy http://api.example.com/a/user:{secret}@h/b"),
+        ] {
+            let err = ensure_success("demo", HttpResponse::text(500, body.clone()))
+                .expect_err("500 fails");
+            match err {
+                AdapterError::Platform { message, .. } => {
+                    assert_eq!(message, "HTTP 500", "body: {body}");
+                    assert!(!message.contains(secret), "{message}");
+                    assert!(!message.contains("user:"), "{message}");
+                }
+                other => panic!("expected Platform error, got {other:?}"),
+            }
+        }
+        // Benign detail (no URL credentials) is kept, scrubbed.
+        let err = ensure_success(
+            "demo",
+            HttpResponse::text(500, "chat not found at https://api.example.com/docs"),
+        )
+        .expect_err("500 fails");
+        assert!(err.to_string().contains("chat not found"), "{err}");
+        assert!(
+            err.to_string().contains("https://api.example.com/docs"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn transport_error_kind_only_for_credential_detail() {
+        let secret = "hunter2-secret";
+        let err = transport_error(
+            "demo",
+            &TransportError::Network(format!(
+                "error sending request for url (https://user:{secret}@api.example.com/send)"
+            )),
+        );
+        match err {
+            AdapterError::Platform { message, .. } => {
+                assert_eq!(message, "network error: transport failure");
+                assert!(!message.contains(secret), "{message}");
+            }
+            other => panic!("expected Platform error, got {other:?}"),
+        }
+        // Benign network detail survives the generic scrub.
+        let err = transport_error(
+            "demo",
+            &TransportError::Network("fake transport queue exhausted".to_owned()),
+        );
+        assert!(err.to_string().contains("queue exhausted"), "{err}");
+        // Redirects carry status only.
+        let err = transport_error("demo", &TransportError::Redirect(302));
+        assert!(err.to_string().contains("302"), "{err}");
+    }
+
+    #[test]
+    fn scrub_text_credentials_removes_token_and_url_userinfo() {
+        let token = "tok-secret-123";
+        let scrubbed = scrub_text_credentials(
+            &format!("failed https://user:{token}@api.example.com/bot{token}/send {token}"),
+            token,
+        );
+        assert!(!scrubbed.contains(token), "{scrubbed}");
+        assert!(!scrubbed.contains("user:"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("https://***@api.example.com/"),
+            "{scrubbed}"
+        );
+        // Percent-encoded token form in a bare token is dropped.
+        let encoded = token.replace('-', "%2D");
+        let bare = scrub_text_credentials(&format!("upstream echoed {encoded} back"), token);
+        assert!(!bare.contains(&encoded), "{bare}");
+        assert!(!percent_decode_lossy(&bare).contains(token), "{bare}");
+        // Plain @ in a path segment is not credential-shaped.
+        let benign = scrub_text_credentials("https://api.example.com/path@x", token);
+        assert_eq!(benign, "https://api.example.com/path@x");
+    }
+
+    #[tokio::test]
+    async fn reqwest_connect_failure_is_kind_only_never_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let secret = "hunter2-secret";
+        let transport = ReqwestTransport::new().expect("transport builds");
+        let err = transport
+            .request(HttpRequest::new(
+                "GET",
+                format!("http://user:{secret}@127.0.0.1:{port}/send"),
+            ))
+            .await
+            .expect_err("closed port must fail");
+        match err {
+            TransportError::Network(detail) => {
+                assert_eq!(detail, "connect failure", "kind only, no URL echo");
+                assert!(!detail.contains(secret), "{detail}");
+            }
+            other => panic!("expected Network error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn ensure_success_passes_2xx_and_rejects_500_with_excerpt() {
         let ok = ensure_success("demo", HttpResponse::text(200, "fine")).expect("2xx passes");
         assert_eq!(ok.status, 200);
@@ -426,5 +937,77 @@ mod tests {
             }
             other => panic!("expected Platform error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn scrub_handles_at_in_password_percent_encoded_authority_backslash_and_boundary_truncation() {
+        // Password containing `@` must scrub up to the LAST `@`.
+        let scrubbed = scrub_text_credentials("https://user:p@ssword@api.example.com/send", "");
+        assert!(!scrubbed.contains("ssword"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("https://***@api.example.com/send"),
+            "{scrubbed}"
+        );
+
+        // Percent-encoded authority credentials must be detected and scrubbed.
+        assert!(text_has_url_credentials(
+            "https://user%3Asecret%40api.example.com/path"
+        ));
+        let scrubbed = scrub_text_credentials("https://user%3Asecret%40api.example.com/path", "");
+        assert_eq!(scrubbed, "https://***");
+
+        // Backslash-delimited authority with percent-encoded secret.
+        assert!(text_has_url_credentials("https://bridge.example\\%73ecret"));
+        let scrubbed = scrub_text_credentials("https://bridge.example\\%73ecret", "");
+        assert_eq!(scrubbed, "https://***");
+
+        // Token spanning char 200 must be scrubbed BEFORE truncation.
+        let token = "very-secret-token-spanning-boundary";
+        let prefix = "x".repeat(ERROR_BODY_LIMIT - 8);
+        let body = format!("{prefix}{token}");
+        let err = ensure_success_with_token("demo", HttpResponse::text(400, body), token)
+            .expect_err("400 fails");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("very-secret"),
+            "truncated token prefix leaked: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_target_refuses_port_ip_and_url_mismatches() {
+        let transport = ReqwestTransport::new().expect("transport");
+        let port_err = transport
+            .request(
+                HttpRequest::new("GET", "https://bridge.example:8443/send")
+                    .pinned(vec!["127.0.0.1:3000".parse().unwrap()]),
+            )
+            .await
+            .expect_err("port mismatch refused");
+        assert!(port_err.to_string().contains("port mismatch"), "{port_err}");
+
+        let ip_err = transport
+            .request(
+                HttpRequest::new("GET", "http://127.0.0.1:3000/send")
+                    .pinned(vec!["127.0.0.2:3000".parse().unwrap()]),
+            )
+            .await
+            .expect_err("IP literal mismatch refused");
+        assert!(
+            ip_err.to_string().contains("IP-literal mismatch"),
+            "{ip_err}"
+        );
+
+        let bad_url = transport
+            .request(
+                HttpRequest::new("GET", "http:///path")
+                    .pinned(vec!["127.0.0.1:80".parse().unwrap()]),
+            )
+            .await
+            .expect_err("empty host refused");
+        assert!(
+            bad_url.to_string().contains("pinned execution refused"),
+            "{bad_url}"
+        );
     }
 }

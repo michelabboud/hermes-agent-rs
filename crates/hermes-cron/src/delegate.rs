@@ -188,6 +188,10 @@ pub struct DelegateResumeSpec {
     /// Live continue-claim owner at read time (`Some` only while a
     /// continue holds the claim).
     pub claim_owner: Option<String>,
+    /// Continue-claim lease expiry (unix seconds) at read time;
+    /// `Some` only while a claim is held. Past expiry the claim is
+    /// reclaimable by a rival continue.
+    pub claim_expires_ts: Option<i64>,
     /// Stable subagent id stamped on the row, when minted or
     /// backfilled (phase-2 addressing).
     pub subagent_id: Option<String>,
@@ -520,12 +524,24 @@ impl DelegateRunner {
     }
 
     /// CAS-claim a finished delegation for `continue` under
-    /// `token` (upstream `resumable.claim`): exactly one caller
-    /// wins `true`; the winner holds the claim until it releases
-    /// it (a pre-run refusal) or clears it after the resumed run
-    /// spawns and settles — both via [`Self::release_claim`].
+    /// `token` (upstream `resumable.claim`), keyed on the stable
+    /// child identity: only the LATEST generation for a stamped
+    /// `child_session_id` may claim, and no generation of that
+    /// child may be pending/running while a claim is taken (see
+    /// `CronStore::claim_delegation_continue`). Exactly one caller
+    /// wins `true`; the winner holds a lease-stamped claim
+    /// ([`crate::store::DELEGATION_CONTINUE_CLAIM_TTL_SECONDS`])
+    /// until it releases it (a pre-run refusal) or clears it after
+    /// the resumed run spawns and settles — both via
+    /// [`Self::release_claim`]. An expired lease is reclaimable, so
+    /// a crashed holder cannot wedge the child.
     pub fn claim_continue(&self, id: &str, token: &str) -> CronResult<bool> {
-        self.store.claim_delegation_continue(id, token)
+        self.store.claim_delegation_continue(
+            id,
+            token,
+            &Zoned::now(),
+            crate::store::DELEGATION_CONTINUE_CLAIM_TTL_SECONDS,
+        )
     }
 
     /// Release a `continue` claim held under `token` (upstream
@@ -563,6 +579,7 @@ impl DelegateRunner {
                 route_json: record.route_json.clone(),
                 cwd: record.cwd.clone(),
                 claim_owner: record.claim_owner.clone(),
+                claim_expires_ts: record.claim_expires_ts,
                 subagent_id: record.subagent_id.clone(),
                 root_session: record.root_session.clone(),
             }))
@@ -974,6 +991,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn older_generation_claim_refused_while_newer_generation_runs_same_child() {
+        let (_dir, _store, runner) = setup();
+        let gen1 = runner
+            .spawn(
+                DelegateRequest::new("gen one").with_child_session("child-x"),
+                Arc::new(EchoTurn),
+            )
+            .unwrap();
+        let done = runner.wait(&gen1, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(done.state, DelegationState::Done);
+        // Generation 2 of the SAME child session starts running.
+        let gen2 = runner
+            .spawn(
+                DelegateRequest::new("gen two").with_child_session("child-x"),
+                Arc::new(BlockingTurn),
+            )
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if runner.result(&gen2).unwrap().state == DelegationState::Running {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "gen2 never reached running"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The exact older delegation id cannot claim the child out
+        // from under the running newer generation (Hexe #7 H9).
+        assert!(
+            !runner.claim_continue(&gen1, "tok-old").unwrap(),
+            "older generation refused while newer runs"
+        );
+        assert!(
+            !runner.claim_continue(&gen2, "tok-new").unwrap(),
+            "running generation refuses a claim"
+        );
+        assert!(runner.cancel(&gen2).unwrap());
+        let settled = runner.wait(&gen2, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(settled.state, DelegationState::Cancelled);
+        // Even with gen2 finished, only the latest generation claims.
+        assert!(
+            !runner.claim_continue(&gen1, "tok-old").unwrap(),
+            "non-latest generation never claims"
+        );
+        assert!(runner.claim_continue(&gen2, "tok-new").unwrap());
+        assert!(runner.release_claim(&gen2, "tok-new").unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_continues_same_child_exactly_one_claims() {
+        let (_dir, store, runner) = setup();
+        let id = runner
+            .spawn(
+                DelegateRequest::new("race me").with_child_session("child-race"),
+                Arc::new(EchoTurn),
+            )
+            .unwrap();
+        let done = runner.wait(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(done.state, DelegationState::Done);
+        let rival_a = DelegateRunner::new(store.clone());
+        let rival_b = DelegateRunner::new(store.clone());
+        let (a, b) = std::thread::scope(|scope| {
+            let ha = scope.spawn(|| rival_a.claim_continue(&id, "tok-a").unwrap());
+            let hb = scope.spawn(|| rival_b.claim_continue(&id, "tok-b").unwrap());
+            (ha.join().expect("thread a"), hb.join().expect("thread b"))
+        });
+        assert!(
+            a ^ b,
+            "exactly one concurrent continue claims the child (a={a}, b={b})"
+        );
+        let winner = if a { "tok-a" } else { "tok-b" };
+        assert!(runner.release_claim(&id, winner).unwrap());
+    }
+
+    #[tokio::test]
     async fn spawn_stamps_roundtrip_through_resume_spec() {
         let (_dir, store, runner) = setup();
         let stamps = DelegationStamps {
@@ -1023,6 +1117,10 @@ mod tests {
         assert!(runner.claim_continue(&id, "tok").unwrap());
         let spec = runner.resume_spec(&id).unwrap().expect("resume spec");
         assert_eq!(spec.claim_owner.as_deref(), Some("tok"));
+        assert!(
+            spec.claim_expires_ts.is_some(),
+            "a held claim carries its lease expiry: {spec:?}"
+        );
         assert_eq!(spec.subagent_id.as_deref(), Some("sa-0123456789abcdef"));
         assert_eq!(spec.root_session.as_deref(), Some("parent-1"));
     }

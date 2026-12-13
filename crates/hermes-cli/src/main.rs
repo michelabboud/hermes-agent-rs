@@ -1094,6 +1094,45 @@ fn resolve_pending_resume(
     Ok(())
 }
 
+/// Read-only resume pre-resolution (Hexe #7 resume precedence):
+/// resolve a deferred `--resume`/`-c` request against the
+/// profile's read-only session store BEFORE any writer store is
+/// constructed, so a bad session id refuses without creating or
+/// migrating `state.db`. Callers run
+/// [`credential_preflight_only`] first (keyless protection kept —
+/// Python resolves resume before its credential gate; that
+/// divergence is retained deliberately, see the helper doc), then
+/// this lookup, then the writer-backed build.
+///
+/// Returns `Ok(Some(id))` for a found session, `Ok(None)` when no
+/// resume was requested OR when a `--create-if-missing` named
+/// miss must be created later on the writer (the request stays in
+/// `resolved.resume_request` for [`resolve_pending_resume`] to
+/// create the titled session post-open). Any other miss is
+/// `Err` with the same named message `resolve_pending_resume`
+/// would have produced.
+fn resolve_resume_read_only(
+    db_path: &Path,
+    resolved: &ResolvedChatFlags,
+) -> Result<Option<String>, String> {
+    let Some(request) = &resolved.resume_request else {
+        return Ok(None);
+    };
+    match resolve_resume_session(db_path, request, resolved.in_dir.as_deref()) {
+        Ok(id) => Ok(Some(id)),
+        Err(error) => match request {
+            ResumeRequest::ByName(_) if resolved.create_if_missing => Ok(None),
+            ResumeRequest::Latest if resolved.create_if_missing => Err(format!(
+                "--create-if-missing requires a session name: `-c <name> --create-if-missing`\n{error}"
+            )),
+            ResumeRequest::ByName(_) => Err(format!(
+                "{error} Use 'hermes sessions list' to see available sessions, or pass --create-if-missing to start a new session with that title."
+            )),
+            ResumeRequest::Latest => Err(error),
+        },
+    }
+}
+
 /// Mint a fresh session id for `--create-if-missing` (no uuid dep in
 /// this crate): time-nanos x pid x process counter, collision-checked
 /// against the store.
@@ -2919,7 +2958,8 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// the shared [`scan_arg_roles`] parser (head-position
 /// `-p`/`--profile` selections and leading legacy flags are
 /// consumed as global tokens) and return it with the remaining
-/// argv verbatim when the head is one of the delivered
+/// argv (cleaned of any trailing global profile, see below)
+/// when the head is one of the delivered
 /// raw-argv verbs (`send`, `fallback`, `worktree`, bare
 /// `migrate`, `lsp`, or `config migrate`). `--help`/`--`
 /// before the head, a query-carrying flag before the head
@@ -2927,35 +2967,53 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// flags, and non-owned heads (including other `config`
 /// sub-verbs) return `None` so the existing clap/prescan flow
 /// owns them unchanged.
-fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
-    // One shared token-role parser (see [`scan_arg_roles`]):
-    // only profile flags in head position (before the head
-    // word) are stripped. Everything after the head word is
-    // the subcommand's own argv, passed through verbatim —
-    // including `-p`/`--profile` spellings that are option
-    // values or subcommand flags there, and a `--`
-    // terminator, which stops any head-position stripping.
+/// Full tails-A raw invocation: `(head, cleaned handler args,
+/// trailing global profile)`. Leading (head-position) profile
+/// tokens are stripped by the shared scan as before; a trailing
+/// GLOBAL `--profile`/`-p` anywhere in the handler args (flag
+/// position, before `--`) is additionally extracted by
+/// [`cli_tails_a::extract_global_profile`] and returned so the
+/// dispatch resolves THAT profile's home instead of silently
+/// applying to the default (Hexe #7 raw-profile; clap's
+/// `--profile` is global). Option-value spellings (`send --file
+/// -pfoo`) and tokens after `--` pass through verbatim.
+fn tails_a_invocation_checked(
+    raw: &[String],
+) -> Result<Option<(String, Vec<String>, Option<String>)>, String> {
     let scan = scan_arg_roles(raw);
     if scan.leading_deferred || scan.query_before_head {
-        return None;
+        return Ok(None);
     }
-    let head_idx = scan.head_idx?;
+    let Some(head_idx) = scan.head_idx else {
+        return Ok(None);
+    };
     let head = raw[head_idx].to_ascii_lowercase();
     if !matches!(
         head.as_str(),
         "send" | "fallback" | "worktree" | "migrate" | "lsp" | "config"
     ) {
-        return None;
+        return Ok(None);
     }
     let rest: Vec<String> = raw[head_idx + 1..].to_vec();
+    let (trailing_profile, rest) = cli_tails_a::extract_global_profile(&head, &rest)?;
     if head == "config"
         && !rest
             .first()
             .is_some_and(|s| s.eq_ignore_ascii_case("migrate"))
     {
-        return None;
+        return Ok(None);
     }
-    Some((head, rest))
+    Ok(Some((head, rest, trailing_profile)))
+}
+
+#[cfg(test)]
+fn tails_a_invocation_full(raw: &[String]) -> Option<(String, Vec<String>, Option<String>)> {
+    tails_a_invocation_checked(raw).ok().flatten()
+}
+
+#[cfg(test)]
+fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
+    tails_a_invocation_full(raw).map(|(head, rest, _profile)| (head, rest))
 }
 
 /// Global-refusal gate for the raw (tails-A) dispatch (Hexe #6
@@ -6042,41 +6100,41 @@ enum ChatTransportPreflight {
     LegacyOpenAi { flag_key: bool, flag_base_url: bool },
 }
 
-fn build_chat_context_preflight<E: hermes_home::EnvSource>(
+/// Credential preflight WITHOUT opening any store (Hexe #7
+/// resume precedence): resolves the profile paths/secrets/model
+/// in memory and runs the transport-credential check only —
+/// no `state.db` is created, migrated, or even opened. Chat
+/// dispatch calls this first (keyless protection: a missing key
+/// refuses before ANY store work, including the read-only resume
+/// lookup), then resolves `--resume` read-only
+/// ([`resolve_resume_read_only`]), and only then builds the
+/// writer-backed context. Precedence note: Python resolves
+/// latest/named resume BEFORE its credential gate; this build
+/// deliberately keeps the credential gate first (divergence
+/// retained) so a keyless invocation never touches a store —
+/// but with credentials present a bad resume now refuses before
+/// the writer opens, instead of mutating the DB first.
+fn credential_preflight_only<E: hermes_home::EnvSource>(
     resolver: &HomeResolver<E>,
     profile: &str,
-    preflight: Option<ChatTransportPreflight>,
-) -> Result<ChatContext, String> {
-    // Default-profile home resolution lands on ~/.hermes, the Python
-    // install home, whose state.db the store rightly refuses to open.
-    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
-    // root instead of failing bare `hermes` on a Python machine.
+    preflight: &Option<ChatTransportPreflight>,
+) -> Result<(), String> {
     let paths = effective_profile_paths(resolver, profile)?;
-    if let Some(python_root) = &paths.python_root {
+    if paths.python_root.is_some() {
+        // Mirror the builder's home creation; the fallback NOTICE
+        // prints once, from the builder, on the success path.
         std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
-        note_python_live_fallback(python_root, &paths.root);
     } else {
         resolver
             .ensure_profile_home(profile)
             .map_err(|e| e.to_string())?;
     }
-    // Layered defaults as an in-memory snapshot (no process-env
-    // mutation): captured shell env wins, then the Rust profile's
-    // own `.env`, then the Python home's `.env` fills whatever is
-    // still unset (keys only; the Python DB is never touched).
     let secrets = Arc::new(ProfileSecrets::load_from_process_env(
         &paths.profile_home,
         paths.python_root.as_deref(),
     ));
     let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref(), &secrets);
-    let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
-    let context_length =
-        resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
-    let skills_roots = skills_roots_for_paths(&paths);
-    // Attended one-shot preflight (R6): the same missing-key
-    // refusal the turn would hit later, but BEFORE the state
-    // DB opens — nothing is created or touched on refusal.
-    if let Some(preflight) = &preflight {
+    if let Some(preflight) = preflight {
         match preflight {
             ChatTransportPreflight::Standard {
                 model_override,
@@ -6108,6 +6166,44 @@ fn build_chat_context_preflight<E: hermes_home::EnvSource>(
             }
         }
     }
+    Ok(())
+}
+
+fn build_chat_context_preflight<E: hermes_home::EnvSource>(
+    resolver: &HomeResolver<E>,
+    profile: &str,
+    preflight: Option<ChatTransportPreflight>,
+) -> Result<ChatContext, String> {
+    // The shared credential gate runs first (and again inline
+    // below, in memory, before the writer opens), so every
+    // builder caller keeps the refuse-before-store-open order.
+    credential_preflight_only(resolver, profile, &preflight)?;
+    // Default-profile home resolution lands on ~/.hermes, the Python
+    // install home, whose state.db the store rightly refuses to open.
+    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
+    // root instead of failing bare `hermes` on a Python machine.
+    let paths = effective_profile_paths(resolver, profile)?;
+    if let Some(python_root) = &paths.python_root {
+        std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
+        note_python_live_fallback(python_root, &paths.root);
+    } else {
+        resolver
+            .ensure_profile_home(profile)
+            .map_err(|e| e.to_string())?;
+    }
+    // Layered defaults as an in-memory snapshot (no process-env
+    // mutation): captured shell env wins, then the Rust profile's
+    // own `.env`, then the Python home's `.env` fills whatever is
+    // still unset (keys only; the Python DB is never touched).
+    let secrets = Arc::new(ProfileSecrets::load_from_process_env(
+        &paths.profile_home,
+        paths.python_root.as_deref(),
+    ));
+    let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref(), &secrets);
+    let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
+    let context_length =
+        resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
+    let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
@@ -8939,13 +9035,32 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             &self.ctx.model,
         )
         .ok()?;
-        let digest = delegate_endpoint_digest(&self.ctx, wire);
+        let effective = hermes_agent::turn_factory::effective_primary_endpoint_digest(
+            &self.ctx.model,
+            &self.ctx.profile_home,
+            &self.ctx.secrets,
+            self.overrides.provider.as_deref(),
+        );
+        let digest = effective
+            .clone()
+            .unwrap_or_else(|| delegate_endpoint_digest(&self.ctx, wire));
+        let endpoint_source = if effective.is_some() {
+            "effective-primary-rung"
+        } else {
+            "nominal-base-resolution"
+        };
         let route_json = serde_json::json!({
             "wire": wire.label(),
             "provider": wire.label(),
             "model": self.ctx.model,
             "endpoint_sha256": digest,
             "explicit_provider": self.overrides.provider.is_some(),
+            // Hexe #7 M10: the digest covers the effective first
+            // serving rung's base when a primary rung can serve
+            // (`effective-primary-rung`); only when no rung can
+            // serve does it fall back to the nominal resolution
+            // `make_transport_with_provider` starts from.
+            "endpoint_source": endpoint_source,
         })
         .to_string();
         Some(hermes_cron::store::DelegationStamps {
@@ -8956,9 +9071,21 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             provider: Some(wire.label().to_owned()),
             endpoint_sha256: Some(digest),
             route_json: Some(route_json),
-            cwd: std::env::current_dir()
-                .ok()
-                .map(|dir| dir.to_string_lossy().into_owned()),
+            // Hexe #7 M10: stamp the CANONICAL spawn cwd so a
+            // `continue` can verify the workspace is unchanged
+            // (a missing or swapped/symlink-redirected dir must
+            // refuse by name instead of silently falling back to
+            // the process cwd). When no cwd can be recorded at
+            // spawn, stamp the empty sentinel: `continue` then
+            // uses the parent cwd EXPLICITLY (recorded absent),
+            // distinct from a stamped path that went missing.
+            cwd: Some(
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|dir| dir.canonicalize().ok())
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
             // Phase-2 identity is minted/stamped by the runner at
             // spawn, never probed from the turn seam.
             subagent_id: None,
@@ -8987,6 +9114,14 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
     /// `endpoint_identity` re-resolution at continue). Only the
     /// digest leaves this function — never the URL.
     fn delegate_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
+        if let Some(digest) = hermes_agent::turn_factory::effective_primary_endpoint_digest(
+            model,
+            &self.ctx.profile_home,
+            &self.ctx.secrets,
+            Some(provider),
+        ) {
+            return Some(digest);
+        }
         let wire = judge_wire_for(provider, model)?;
         Some(delegate_endpoint_digest(&self.ctx, wire))
     }
@@ -9069,14 +9204,23 @@ fn delegate_turn_fn_for(
 }
 
 /// sha256 hex digest of the base URL the chat transport
-/// resolves for `wire` under `ctx` — the exact resolution
-/// `make_transport_with_provider` performs at construction
-/// (`turn_factory.rs`): the Anthropic wire takes the configured
-/// `model.base_url` as its aux base, then `resolve_judge_base`
-/// applies aux > env (`HERMES_LLM_BASE_URL`, OpenAI wire only) >
-/// config > provider default. Only the digest is returned; the
-/// base URL (which may carry a key) never leaves this function
-/// (upstream `resumable.endpoint_identity`).
+/// resolves for `wire` under `ctx` — the nominal resolution
+/// `make_transport_with_provider` starts from (`turn_factory.rs`):
+/// the Anthropic wire takes the configured `model.base_url` as
+/// its aux base, then `resolve_judge_base` applies aux > env
+/// (`HERMES_LLM_BASE_URL`, OpenAI wire only) > config > provider
+/// default. Only the digest is returned; the base URL (which may
+/// carry a key) never leaves this function (upstream
+/// `resumable.endpoint_identity`).
+///
+/// This NOMINAL digest is the fallback identity: at spawn and
+/// at continue, `effective_primary_endpoint_digest`
+/// (`turn_factory`) is tried first (Hexe #7 M10 — a pooled
+/// row's own `base_url` replaces the nominal base for its
+/// rung, and pool ordering picks the serving rung), and this
+/// helper supplies the digest only when that hook returns
+/// `None` (no primary rung can serve). HTTP redirects remain
+/// unknowable pre-request.
 fn delegate_endpoint_digest(ctx: &ChatContext, wire: JudgeWire) -> String {
     let aux_base = match wire {
         JudgeWire::Anthropic => {
@@ -9366,7 +9510,7 @@ fn delegate_records_readonly(
                 "SELECT id, prompt, parent_session, state, result_text, error, \
                         created_ts, started_ts, finished_ts, child_session_id, goal, \
                         context, toolsets_json, model, provider, endpoint_sha256, \
-                        route_json, cwd, claim_owner, subagent_id, root_session \
+                        route_json, cwd, claim_owner, subagent_id, root_session, claim_expires_ts \
                         FROM delegations \
                         ORDER BY created_ts DESC, rowid DESC",
             )?;
@@ -9401,6 +9545,7 @@ fn delegate_records_readonly(
                     claim_owner: row.get(18)?,
                     subagent_id: row.get(19)?,
                     root_session: row.get(20)?,
+                    claim_expires_ts: row.get(21)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -9818,10 +9963,15 @@ fn delegate_steer_payload(
 ///    slug only, never a URL or digest value) with the
 ///    spawn-a-new-task fix.
 /// 5. Replay turn: stamped model/provider with toolsets =
-///    stamped ∩ current parent expanded, cwd = stamped dir when
-///    it still exists else the process cwd — built per call
-///    through the seam's replay turn, not the registration-time
-///    cloned factory.
+///    stamped ∩ current parent expanded, cwd = the stamped
+///    canonical dir verified unchanged (missing or
+///    changed-workspace refuses by name; recorded-absent and
+///    legacy unstamped rows use the parent cwd explicitly) —
+///    built per call through the seam's replay turn, not the
+///    registration-time cloned factory. The result payload's
+///    `success` reflects the resumed child's outcome: a
+///    failed/cancelled (or unsettled) child reports
+///    `success: false` with its state, never a blanket success.
 ///
 /// System prompt: the agent loop's `seed_system_once` skips
 /// seeding when messages already exist, so with a non-empty
@@ -10008,15 +10158,56 @@ async fn delegate_continue_payload(
             .as_ref()
             .and_then(|current| current.toolsets.as_deref()),
     );
-    let restored_cwd = spec
-        .cwd
-        .clone()
-        .filter(|cwd| Path::new(cwd).is_dir())
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|dir| dir.to_string_lossy().into_owned())
-        });
+    // Stamped-cwd verification (Hexe #7 M10): a stamped path must
+    // still exist AND still canonicalize to itself. A missing dir
+    // refuses by name (never a silent process-cwd fallback), and a
+    // path that now resolves elsewhere (swapped symlink / replaced
+    // workspace) refuses as changed-workspace. The explicit
+    // exceptions are recorded-absent stamps (`Some("")`, stamped
+    // when spawn could not record a cwd) and legacy unstamped
+    // rows (`None`): both run under the parent cwd explicitly.
+    let restored_cwd = match spec.cwd.as_deref() {
+        None | Some("") => std::env::current_dir()
+            .ok()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+        Some(stamped) => {
+            let stamped_path = PathBuf::from(stamped);
+            match stamped_path.canonicalize() {
+                Err(_) => {
+                    release_claim(&runner);
+                    return delegate_action_error(format!(
+                        "Subagent '{sid}' cannot continue: its stamped cwd {} no longer \
+                         exists (missing stamped cwd), so resuming there would run tools \
+                         in the wrong workspace. Nothing was run. Spawn a new task \
+                         instead.",
+                        stamped_path.display()
+                    ));
+                }
+                Ok(canonical) if canonical != stamped_path => {
+                    release_claim(&runner);
+                    return delegate_action_error(format!(
+                        "Subagent '{sid}' cannot continue: its stamped cwd {} now \
+                         resolves to a different directory (changed-workspace: the \
+                         spelling no longer canonicalizes to itself, e.g. a swapped \
+                         symlink), so the workspace changed since spawn. Nothing was \
+                         run. Spawn a new task instead.",
+                        stamped_path.display()
+                    ));
+                }
+                Ok(canonical) if !canonical.is_dir() => {
+                    release_claim(&runner);
+                    return delegate_action_error(format!(
+                        "Subagent '{sid}' cannot continue: its stamped cwd {} is no \
+                         longer a directory (changed-workspace), so resuming there would \
+                         fall back to another workspace. Nothing was run. Spawn a new \
+                         task instead.",
+                        stamped_path.display()
+                    ));
+                }
+                Ok(canonical) => Some(canonical.to_string_lossy().into_owned()),
+            }
+        }
+    };
     let replay = hermes_cron::delegate::DelegateReplayOverrides {
         model: spec.model.clone(),
         provider: spec.provider.clone(),
@@ -10078,14 +10269,21 @@ async fn delegate_continue_payload(
             // delegation row id) alongside the stable identity:
             // `subagent_id` is the child's stable sa- id, shared
             // by every generation; `delegation_id` names this run.
+            // `success` reflects the CHILD's outcome (Hexe #7 H9):
+            // only a done child is a success — a failed/cancelled
+            // resumed run reports `success: false` with its state
+            // (and error below), never a blanket success over a
+            // failed child. The timeout-settle path below rewrites
+            // both `state` and `success` from the settled state.
+            let mut final_state = result.state;
             let mut payload = serde_json::json!({
-                "success": true,
+                "success": final_state == hermes_cron::DelegationState::Done,
                 "action": "continue",
                 "subagent_id": effective_sid,
                 "delegation_id": new_id,
                 "child_session_id": spec.child_session_id,
                 "new_subagent_id": new_id,
-                "state": result.state.as_str(),
+                "state": final_state.as_str(),
             });
             if let Some(text) = &result.text {
                 payload["summary"] = serde_json::json!(text);
@@ -10103,7 +10301,10 @@ async fn delegate_continue_payload(
                     Duration::from_secs(DELEGATE_TIMEOUT_CONFIRM_GRACE_SECS),
                 )
                 .await;
-                payload["state"] = serde_json::json!(state.as_str());
+                final_state = state;
+                payload["state"] = serde_json::json!(final_state.as_str());
+                payload["success"] =
+                    serde_json::json!(final_state == hermes_cron::DelegationState::Done);
                 payload["detail"] = serde_json::json!(detail);
                 if state.is_terminal() {
                     delegate_drop_runner_if_idle(cell);
@@ -13824,17 +14025,48 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         }
     }
     let resolver = HomeResolver::<ProcessEnv>::process();
-    // Attended one-shot (R6): refuse a missing legacy key
-    // before the state DB opens, exactly as `legacy_transport`
-    // would refuse it after the open today.
-    let mut ctx = match build_chat_context_preflight(
+    // Resume precedence (Hexe #7): refuse a missing legacy key
+    // before ANY store work, then resolve `--resume` READ-ONLY,
+    // and only then construct the writer-backed context — a bad
+    // session id with credentials present no longer creates or
+    // migrates `state.db` first (keyless protection retained;
+    // Python resolves resume before its credential gate).
+    let legacy_preflight = ChatTransportPreflight::LegacyOpenAi {
+        flag_key: opts.api_key.is_some(),
+        flag_base_url: opts.base_url.is_some(),
+    };
+    if let Err(e) = credential_preflight_only(
         &resolver,
         profile,
-        Some(ChatTransportPreflight::LegacyOpenAi {
+        &Some(ChatTransportPreflight::LegacyOpenAi {
             flag_key: opts.api_key.is_some(),
             flag_base_url: opts.base_url.is_some(),
         }),
     ) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let pre_resolved_session = match &request.resume_request {
+        None => None,
+        Some(resume) => {
+            let paths = match effective_profile_paths(&resolver, profile) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match resolve_resume_session(&paths.state_db, resume, request.resume_in_dir.as_deref())
+            {
+                Ok(session_id) => Some(session_id),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let mut ctx = match build_chat_context_preflight(&resolver, profile, Some(legacy_preflight)) {
         Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("error: {e}");
@@ -13844,24 +14076,8 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     if request.yolo {
         ctx.approvals.set_yolo(true);
     }
-    // Deferred resume lookup (R11): the credential preflight
-    // above has passed, so an unknown request now earns its
-    // named exit-1 error; keyless runs never reach here.
-    if let Some(resume) = &request.resume_request {
-        let paths = match effective_profile_paths(&resolver, profile) {
-            Ok(paths) => paths,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        match resolve_resume_session(&paths.state_db, resume, request.resume_in_dir.as_deref()) {
-            Ok(session_id) => ctx.session_id = session_id,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
+    if let Some(session_id) = pre_resolved_session {
+        ctx.session_id = session_id;
     }
     // Preloaded skills ride a fresh session's first (only) turn.
     let prompt = if request.skill_bodies.is_empty() {
@@ -19136,6 +19352,16 @@ fn run_backup_zip_or_quick(home: &Path, args: &BackupArgs) -> ExitCode {
                 for failed in &outcome.failed_dbs {
                     println!("  Snapshot: SQLite safe copy FAILED for {failed}");
                 }
+                for failed in &outcome.failed_captures {
+                    println!("  Snapshot: capture FAILED for {failed}");
+                }
+                if !outcome.complete {
+                    println!(
+                        "  Snapshot incomplete: {} capture(s) and {} database(s) failed; older snapshots were not pruned.",
+                        outcome.failed_captures.len(),
+                        outcome.failed_dbs.len()
+                    );
+                }
                 match &outcome.snap_id {
                     Some(snap_id) => {
                         println!("State snapshot created: {snap_id}");
@@ -20356,16 +20582,12 @@ async fn run_tui_subcommand(
         return ExitCode::FAILURE;
     }
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let mut ctx = match build_chat_context(&resolver, profile) {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // Deferred resume lookup (R11): validation stayed
-    // database-free; resolve `--resume` once the context (and
-    // its store) is built, before the overrides apply it.
+    // Resume precedence (Hexe #7): the TUI surface has no
+    // credential preflight (interactive fail-soft flow), but the
+    // resume lookup still runs READ-ONLY before the writer-backed
+    // context is constructed, so a bad `--resume` refuses without
+    // creating or migrating `state.db`. A `--create-if-missing`
+    // named miss stays pending and is created on the writer below.
     let resume_db = match effective_profile_paths(&resolver, profile) {
         Ok(paths) => paths.state_db,
         Err(e) => {
@@ -20373,7 +20595,28 @@ async fn run_tui_subcommand(
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, resolved) {
+    let pre_resolved_session = match resolve_resume_read_only(&resume_db, resolved) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut ctx = match build_chat_context(&resolver, profile) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(session_id) = pre_resolved_session {
+        ctx.session_id = session_id.clone();
+        resolved.session_id = Some(session_id);
+        resolved.resume_request = None;
+    }
+    if resolved.resume_request.is_some()
+        && let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, resolved)
+    {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -20429,35 +20672,53 @@ async fn main() -> ExitCode {
     // `config migrate`) run before the unknown-command prescan would
     // refuse their heads. The module claims only its heads; anything
     // else falls through to the prescan/clap flow unchanged.
-    if let Some((head, rest)) = tails_a_invocation(raw) {
-        // Leading global refusals gate the raw dispatch (Hexe #6
-        // R12): `--safe-mode`/`--tui` before the head refuse by
-        // name (exit 1/2, matching the clap path) instead of
-        // dispatching the verb live.
-        if let Some((code, line)) = raw_global_refusal(raw, &head) {
-            eprintln!("{line}");
-            return ExitCode::from(code);
+    match tails_a_invocation_checked(raw) {
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
         }
-        let profile = prescanned
-            .clone()
-            .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
-        match cli_command_paths(&profile) {
-            Ok(paths) => {
-                let secrets = ProfileSecrets::load_from_process_env(
-                    &paths.profile_home,
-                    paths.python_root.as_deref(),
-                );
-                if let Some(code) =
-                    cli_tails_a::run_tails_a_verb(&head, &rest, &paths.profile_home, &secrets).await
-                {
-                    return code;
+        Ok(Some((head, rest, trailing_profile))) => {
+            // Leading global refusals gate the raw dispatch (Hexe #6
+            // R12): `--safe-mode`/`--tui` before the head refuse by
+            // name (exit 1/2, matching the clap path) instead of
+            // dispatching the verb live.
+            if let Some((code, line)) = raw_global_refusal(raw, &head) {
+                eprintln!("{line}");
+                return ExitCode::from(code);
+            }
+            // Raw profile (Hexe #7): a trailing global `--profile`/`-p`
+            // after the head (clap-global) selects its profile home
+            // for the handler; the leading selection wins when both
+            // spellings appear (first in argv order, matching
+            // `scan_arg_roles`).
+            let profile = prescanned
+                .clone()
+                .or(trailing_profile)
+                .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
+            if let Err(e) = validate_profile_name(&profile) {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            match cli_command_paths(&profile) {
+                Ok(paths) => {
+                    let secrets = ProfileSecrets::load_from_process_env(
+                        &paths.profile_home,
+                        paths.python_root.as_deref(),
+                    );
+                    if let Some(code) =
+                        cli_tails_a::run_tails_a_verb(&head, &rest, &paths.profile_home, &secrets)
+                            .await
+                    {
+                        return code;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
                 }
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
         }
+        Ok(None) => {}
     }
 
     // 2b. Unknown-command prescan (see `prescan_unknown_command`):
@@ -20808,16 +21069,19 @@ async fn main() -> ExitCode {
                     model_override: resolved_flags.model_override.clone(),
                     provider_override: resolved_flags.provider.clone(),
                 });
-                let mut ctx = match build_chat_context_preflight(&resolver, &profile, preflight) {
-                    Ok(ctx) => ctx,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                // Deferred resume lookup (R11): credential
-                // preflight passed above, so resolve `--resume`
-                // now (named exit-1 error for unknown requests).
+                // Resume precedence (Hexe #7): credential
+                // preflight (no store opened) -> READ-ONLY resume
+                // lookup -> writer construction. A bad `--resume`
+                // with credentials present refuses BEFORE
+                // `state.db` is created or migrated; keyless runs
+                // refuse on the credential gate before any store
+                // work (Python resolves resume before its
+                // credential gate — divergence retained, see
+                // `credential_preflight_only`).
+                if let Err(e) = credential_preflight_only(&resolver, &profile, &preflight) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
                 let resume_db = match effective_profile_paths(&resolver, &profile) {
                     Ok(paths) => paths.state_db,
                     Err(e) => {
@@ -20825,7 +21089,32 @@ async fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                if let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, &mut resolved_flags)
+                let pre_resolved_session =
+                    match resolve_resume_read_only(&resume_db, &resolved_flags) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                let mut ctx = match build_chat_context_preflight(&resolver, &profile, preflight) {
+                    Ok(ctx) => ctx,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(session_id) = pre_resolved_session {
+                    ctx.session_id = session_id.clone();
+                    resolved_flags.session_id = Some(session_id);
+                    resolved_flags.resume_request = None;
+                }
+                // `--create-if-missing` named miss: the request is
+                // still pending and creates its titled session on
+                // the now-open writer.
+                if resolved_flags.resume_request.is_some()
+                    && let Err(e) =
+                        resolve_pending_resume(&ctx.store, &resume_db, &mut resolved_flags)
                 {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
@@ -23304,6 +23593,50 @@ mod tests {
             }),
         )
         .expect("key present admits standard preflight");
+    }
+
+    #[test]
+    fn resume_bad_id_with_key_refuses_before_writer_db_created() {
+        // Hexe #7 resume precedence: credential preflight (key
+        // present) -> READ-ONLY resume lookup -> writer. A bad
+        // `--resume` name must refuse on the read-only lookup
+        // WITHOUT creating/migrating state.db — the writer build
+        // is never reached. (Fresh temp home: no state.db exists
+        // yet, so absence proves no writer open happened.)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        std::fs::write(home.join("config.yaml"), "model:\n  default: gpt-4o-mini\n")
+            .expect("config");
+        let env = ScopedEnv::cleared(&TRANSPORT_ENV_KEYS);
+        let key = "test-resume-precedence-key";
+        env.set("HERMES_LLM_API_KEY", key);
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+        });
+        let preflight = ChatTransportPreflight::Standard {
+            model_override: None,
+            provider_override: None,
+        };
+        credential_preflight_only(&resolver, "default", &Some(preflight))
+            .expect("key present passes the credential preflight");
+        let paths = effective_profile_paths(&resolver, "default").expect("paths");
+        assert!(!paths.state_db.exists(), "no DB before the lookup");
+        let resolved = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::ByName("ghost-session".to_owned())),
+            ..ResolvedChatFlags::default()
+        };
+        let err = resolve_resume_read_only(&paths.state_db, &resolved)
+            .expect_err("unknown session must refuse on the read-only lookup");
+        assert!(err.contains("ghost-session"), "names the request: {err}");
+        assert!(
+            !err.contains(key),
+            "credential material never rides in diagnostics: {err}"
+        );
+        assert!(
+            !paths.state_db.exists(),
+            "state.db must not be created by a bad resume (writer never opened)"
+        );
     }
 
     #[test]
@@ -25901,6 +26234,7 @@ mod tests {
             Arc<std::sync::Mutex<Vec<(String, hermes_cron::delegate::DelegateReplayOverrides)>>>,
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
         gate: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
+        fail: Arc<std::sync::Mutex<bool>>,
     }
 
     impl ProbeControl {
@@ -25911,6 +26245,7 @@ mod tests {
                 replays: Arc::new(std::sync::Mutex::new(Vec::new())),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 gate: Arc::new(std::sync::Mutex::new(None)),
+                fail: Arc::new(std::sync::Mutex::new(false)),
             }
         }
         fn set_stamps(&self, stamps: hermes_cron::store::DelegationStamps) {
@@ -25918,6 +26253,9 @@ mod tests {
         }
         fn set_transcript(&self, nonempty: bool) {
             *self.transcript.lock().expect("transcript lock") = Some(nonempty);
+        }
+        fn set_fail(&self, fail: bool) {
+            *self.fail.lock().expect("fail lock") = fail;
         }
     }
 
@@ -25937,6 +26275,9 @@ mod tests {
                 .lock()
                 .expect("prompts lock")
                 .push(prompt.to_owned());
+            if *self.control.fail.lock().expect("fail lock") {
+                return Err("probe child failed".to_owned());
+            }
             let gate = self.control.gate.lock().expect("gate lock").clone();
             if let Some(gate) = gate {
                 tokio::select! {
@@ -26003,7 +26344,11 @@ mod tests {
                 })
                 .to_string(),
             ),
-            cwd: Some("/nonexistent-probe-cwd".to_owned()),
+            // Legacy unstamped cwd: continue falls back to the
+            // parent cwd explicitly (existing continue tests do
+            // not exercise a stamped workspace; the stamped-cwd
+            // verification has its own tests below).
+            cwd: None,
             subagent_id: None,
             root_session: None,
         }
@@ -26667,7 +27012,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let stamped = tempfile::tempdir().expect("stamped cwd");
-        let stamped_cwd = stamped.path().to_string_lossy().into_owned();
+        // Production stamps the canonical cwd; mirror that here so
+        // the strict unchanged-workspace verification accepts it.
+        let stamped_cwd = std::fs::canonicalize(stamped.path())
+            .expect("canonical stamped cwd")
+            .to_string_lossy()
+            .into_owned();
         let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
         let mut stamps = probe_stamps("openai", &digest, None);
         stamps.cwd = Some(stamped_cwd.clone());
@@ -26722,6 +27072,166 @@ mod tests {
             out.to_string().contains(&canonical),
             "terminal pwd must be the stamped cwd {canonical}: {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_failed_child_reports_success_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        // The resumed run's child turn fails: the continue payload
+        // must report the child's failure, not a blanket success.
+        control.set_fail(true);
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "will fail",
+            }),
+        )
+        .await;
+        assert_eq!(
+            out["success"], false,
+            "failed child is not a success: {out}"
+        );
+        assert_eq!(out["state"], "failed", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("child error rides in payload")
+                .contains("probe child failed"),
+            "{out}"
+        );
+        // The claim was handed back after the settled failure.
+        assert_eq!(probe_row(home, &sid).claim_owner, None);
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_missing_stamped_cwd_refuses_and_releases_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ws = tempfile::tempdir().expect("stamped workspace");
+        let stamped_cwd = std::fs::canonicalize(ws.path())
+            .expect("canonical workspace")
+            .to_string_lossy()
+            .into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd task", "").await;
+        assert_eq!(
+            probe_row(home, &sid).cwd.as_deref(),
+            Some(stamped_cwd.as_str())
+        );
+        // The stamped workspace disappears before continue.
+        std::fs::remove_dir_all(ws.path()).expect("remove stamped workspace");
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "where am i",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("missing stamped cwd"),
+            "refusal names the missing stamped cwd: {out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegate_continue_swapped_symlink_cwd_refuses_changed_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let root = tempfile::tempdir().expect("workspace root");
+        let real_a = root.path().join("real-a");
+        let real_b = root.path().join("real-b");
+        std::fs::create_dir(&real_a).expect("real a");
+        std::fs::create_dir(&real_b).expect("real b");
+        let stamped_cwd = std::fs::canonicalize(&real_a)
+            .expect("canonical a")
+            .to_string_lossy()
+            .into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd task", "").await;
+        // Swap the stamped path itself for a symlink elsewhere:
+        // it still exists and is_dir, but no longer canonicalizes
+        // to the stamped workspace.
+        std::fs::remove_dir_all(&real_a).expect("remove real a");
+        std::os::unix::fs::symlink(&real_b, &real_a).expect("swap in symlink");
+        assert!(
+            Path::new(&stamped_cwd).is_dir(),
+            "swapped path still looks usable"
+        );
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "where am i",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("changed-workspace"),
+            "refusal names the changed workspace: {out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_regular_file_replacing_cwd_refuses_changed_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let root = tempfile::tempdir().expect("workspace root");
+        let real_a = root.path().join("real-a");
+        std::fs::create_dir(&real_a).expect("real a");
+        let stamped_cwd = std::fs::canonicalize(&real_a)
+            .expect("canonical a")
+            .to_string_lossy()
+            .into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd file task", "").await;
+        std::fs::remove_dir_all(&real_a).expect("remove real a");
+        std::fs::write(&real_a, b"not a directory").expect("replace with file");
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "where am i",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("changed-workspace"),
+            "refusal names changed-workspace: {out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
     }
 
     #[test]
@@ -29060,10 +29570,12 @@ mod tests {
             Some("hooks bogus")
         );
         assert_eq!(prescan_unknown_subverb(&argv(&["hooks", "doctor"])), None);
-        // Hexe #5 M1 token roles: profile stripping happens
-        // ONLY in head position. After the head, `-p` spellings
-        // are the subcommand's own tokens (option values or
-        // flags) and pass through verbatim.
+        // Hexe #5 M1 token roles, as amended by Hexe #7
+        // raw-profile: `-p` spellings that are option VALUES
+        // after the head pass through verbatim (`--to` consumes
+        // `-p`), while a flag-position global `--profile`/`-p`
+        // after the head is extracted (clap-global) and removed
+        // from the handler args.
         assert_eq!(
             tails_a_invocation(&argv(&["send", "--to", "-p", "telegram:123", "hi"])),
             Some((
@@ -29073,7 +29585,59 @@ mod tests {
         );
         assert_eq!(
             tails_a_invocation(&argv(&["send", "-p", "coder", "hi"])),
-            Some(("send".to_owned(), argv(&["-p", "coder", "hi"])))
+            Some(("send".to_owned(), argv(&["hi"])))
+        );
+        // Trailing global profile forms (separate, `=`-joined,
+        // attached) extract from flag position anywhere before
+        // `--`, including after the sub-verb's positional.
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["lsp", "enable", "pyright", "--profile=other"])),
+            Some((
+                "lsp".to_owned(),
+                argv(&["enable", "pyright"]),
+                Some("other".to_owned())
+            ))
+        );
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["lsp", "enable", "--profile", "other", "pyright"])),
+            Some((
+                "lsp".to_owned(),
+                argv(&["enable", "pyright"]),
+                Some("other".to_owned())
+            ))
+        );
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["lsp", "enable", "pyright", "-pother"])),
+            Some((
+                "lsp".to_owned(),
+                argv(&["enable", "pyright"]),
+                Some("other".to_owned())
+            ))
+        );
+        // An option VALUE that looks like a profile flag is data,
+        // never a selection (`send --file -pfoo` unchanged).
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["send", "--file", "-pfoo", "hi"])),
+            Some(("send".to_owned(), argv(&["--file", "-pfoo", "hi"]), None))
+        );
+        assert!(
+            tails_a_invocation_checked(&argv(&["lsp", "enable", "pyright", "--profile"])).is_err(),
+            "dangling --profile must error"
+        );
+        assert_eq!(
+            tails_a_invocation_checked(&argv(&[
+                "send",
+                "-q",
+                "--profile=other",
+                "--to",
+                "telegram",
+                "hi"
+            ])),
+            Ok(Some((
+                "send".to_owned(),
+                argv(&["-q", "--to", "telegram", "hi"]),
+                Some("other".to_owned())
+            )))
         );
         // `--` stops head-position stripping: everything after
         // the head (including the terminator) is verbatim.

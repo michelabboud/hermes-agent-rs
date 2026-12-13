@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// Directory names pruned at any depth (Python `_EXCLUDED_DIRS`),
 /// except `hermes-agent`, which is pruned only at the archive root.
@@ -111,6 +111,7 @@ const EXCLUDED_PREFIXES: &[&str] = &[
     "state.db.pre-update-emergency-",
     "state.db.replaced-",
     "state.db.retired-wal-",
+    ".backup-db-stage-",
 ];
 
 /// Prefix of staged-backup sibling directories pruned during the
@@ -118,6 +119,12 @@ const EXCLUDED_PREFIXES: &[&str] = &[
 /// not directories, beside the destination, but stale stage dirs
 /// from other builds must still never be archived).
 const BACKUP_STAGE_DIR_PREFIX: &str = ".hermes-backup-stage-";
+
+/// Basename prefix of staged-database siblings
+/// (`.backup-db-stage-<pid>-<n>.db`, see [`staged_db_path`]):
+/// stale stage files and any stage directory carrying the prefix
+/// are excluded from both walks, never archived.
+const DB_STAGE_PREFIX: &str = ".backup-db-stage-";
 
 /// Default archive name prefix (Python `_RUN_BACKUP_PREFIX`).
 pub const RUN_BACKUP_PREFIX: &str = "hermes-backup-";
@@ -139,6 +146,7 @@ pub const QUICK_STATE_FILES: &[&str] = &[
     "auth.json",
     "cron/jobs.json",
     "cron/executions.db",
+    "cron.db",
     "gateway_state.json",
     "channel_directory.json",
     "channel_aliases.json",
@@ -241,7 +249,7 @@ fn should_exclude_file(parts: &[String]) -> bool {
 /// `_in_excluded_root_dir`).
 fn is_pruned_dir(parts: &[String]) -> bool {
     if let Some(leaf) = parts.last()
-        && leaf.starts_with(BACKUP_STAGE_DIR_PREFIX)
+        && (leaf.starts_with(BACKUP_STAGE_DIR_PREFIX) || leaf.starts_with(DB_STAGE_PREFIX))
     {
         return true;
     }
@@ -256,6 +264,61 @@ fn is_pruned_dir(parts: &[String]) -> bool {
     false
 }
 
+/// File identity captured at walk time (device + inode on Unix,
+/// always size and modification time). The copy step opens each
+/// source once and refuses when the opened handle's `fstat` no
+/// longer matches this pin (a swapped or replaced source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePin {
+    /// Device id (Unix; `0` elsewhere).
+    pub dev: u64,
+    /// Inode number (Unix; `0` elsewhere).
+    pub ino: u64,
+    /// File size in bytes at capture.
+    pub size: u64,
+    /// Modification time at capture (`None` when unavailable).
+    pub modified: Option<SystemTime>,
+}
+
+impl SourcePin {
+    fn capture(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0u64, 0u64);
+        Self {
+            dev,
+            ino,
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn matches(&self, meta: &fs::Metadata) -> bool {
+        Self::capture(meta) == *self
+    }
+
+    /// Inode-only pin for live SQLite databases: on Unix, verifies the
+    /// path is still a regular file on the same `(dev, ino)` so WAL
+    /// writes or checkpoints between walk and `snapshot_db_readonly`
+    /// do not abort an online backup, while symlink/file swaps still
+    /// fail closed.
+    fn matches_inode(&self, meta: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.is_file() && meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            self.matches(meta)
+        }
+    }
+}
+
 /// One file selected for the archive: absolute source path and
 /// its archive member name (relative POSIX path from the root).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +327,9 @@ pub struct BackupEntry {
     pub abs: PathBuf,
     /// Archive member name (POSIX separators, sorted by caller).
     pub rel: String,
+    /// Identity pinned at walk time; verified against the opened
+    /// handle at copy time.
+    pub pin: SourcePin,
 }
 
 /// Result of the single backup walk: selected entries (sorted by
@@ -389,6 +455,7 @@ fn collect_walk(
             result.entries.push(BackupEntry {
                 abs: path.clone(),
                 rel: rel_parts.join("/"),
+                pin: SourcePin::capture(&meta),
             });
         }
         // Non-regular entries (devices, sockets, fifos) are skipped.
@@ -613,9 +680,10 @@ fn partial_sibling_path(dest: &Path) -> PathBuf {
 /// destination archive (never in a small shared temp dir).
 fn staged_db_path(dest: &Path) -> PathBuf {
     let staged_name = format!(
-        ".backup-db-stage-{}-{}.db",
+        "{DB_STAGE_PREFIX}{}-{}{}",
         std::process::id(),
-        next_staging_id()
+        next_staging_id(),
+        ".db"
     );
     match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
@@ -738,13 +806,26 @@ pub fn prune_prefixed_zips(dir: &Path, keep: usize) -> usize {
 }
 
 /// Write one archive member from `source`, streaming (no
-/// whole-file buffering). Failures name the member.
+/// whole-file buffering). The source is opened once and the
+/// handle's `fstat` must still match the identity pinned at walk
+/// time — a source swapped (or replaced by a symlink) since the
+/// walk aborts the run instead of archiving the wrong bytes.
+/// Failures name the member. Returns bytes copied.
 fn write_member(
     writer: &mut zip::ZipWriter<fs::File>,
     rel: &str,
     source: &Path,
-) -> Result<(), String> {
+    pin: &SourcePin,
+) -> Result<u64, String> {
     let mut reader = fs::File::open(source).map_err(|e| format!("cannot read {rel}: {e}"))?;
+    let opened = reader
+        .metadata()
+        .map_err(|e| format!("cannot stat {rel} while opening it: {e}"))?;
+    if !pin.matches(&opened) {
+        return Err(format!(
+            "source changed during backup for {rel}: identity pinned at scan no longer matches the opened file; discarding the partial archive"
+        ));
+    }
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(6))
@@ -753,8 +834,9 @@ fn write_member(
     writer
         .start_file(rel, options)
         .map_err(|e| format!("cannot archive {rel}: {e}"))?;
-    std::io::copy(&mut reader, writer).map_err(|e| format!("cannot archive {rel}: {e}"))?;
-    Ok(())
+    let copied =
+        std::io::copy(&mut reader, writer).map_err(|e| format!("cannot archive {rel}: {e}"))?;
+    Ok(copied)
 }
 
 /// Run a full whole-home backup of `profile_home` to `out_path`.
@@ -799,20 +881,39 @@ pub fn run_full_backup(
                 .map(|n| n.to_string_lossy().ends_with(".db"))
                 .unwrap_or(false);
             if is_db {
+                // Re-pin against the walk capture before handing
+                // the path to the snapshot helper (which re-pins
+                // lstat against its opened handle).
+                let current = fs::symlink_metadata(&entry.abs)
+                    .map_err(|e| format!("cannot stat {}: {e}", entry.rel))?;
+                if current.file_type().is_symlink() || !entry.pin.matches_inode(&current) {
+                    return Err(format!(
+                        "source changed during backup for {}: identity pinned at scan no longer matches; discarding the partial archive",
+                        entry.rel
+                    ));
+                }
                 let staged = staged_db_path(out_path);
-                let staged_size =
-                    hermes_store::portability::snapshot_db_readonly(&entry.abs, &staged)
-                        .map_err(|e| format!("SQLite safe copy failed for {}: {e}", entry.rel))?;
-                let member = write_member(&mut writer, &entry.rel, &staged);
+                let staged_size = hermes_store::portability::snapshot_db_readonly(
+                    profile_home,
+                    &entry.abs,
+                    &staged,
+                )
+                .map_err(|e| format!("SQLite safe copy failed for {}: {e}", entry.rel))?;
+                let staged_meta = match fs::metadata(&staged) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        remove_db_sidecars(&staged);
+                        return Err(format!("cannot stat {}: {e}", entry.rel));
+                    }
+                };
+                let staged_pin = SourcePin::capture(&staged_meta);
+                let member = write_member(&mut writer, &entry.rel, &staged, &staged_pin);
                 remove_db_sidecars(&staged);
                 member?;
                 original_bytes += staged_size;
             } else {
-                let size = fs::metadata(&entry.abs)
-                    .map_err(|e| format!("cannot stat {}: {e}", entry.rel))?
-                    .len();
-                write_member(&mut writer, &entry.rel, &entry.abs)?;
-                original_bytes += size;
+                let copied = write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)?;
+                original_bytes += copied;
             }
         }
         let finished = writer
@@ -863,7 +964,9 @@ pub fn run_full_backup(
     }))
 }
 
-/// Outcome of a quick state snapshot.
+/// Outcome of a quick state snapshot. `failed_captures` and
+/// `complete` drive the CLI report line in `main.rs` and the
+/// manifest; pruning happens only when `complete`.
 #[derive(Debug)]
 pub struct QuickOutcome {
     /// Snapshot id when at least one file was captured.
@@ -872,6 +975,16 @@ pub struct QuickOutcome {
     /// (relative POSIX paths; publishing still happened, pruning
     /// was suppressed, as in Python).
     pub failed_dbs: Vec<String>,
+    /// Present non-db files that could not be captured (copy,
+    /// stat, or directory-listing failures, symlink refusals,
+    /// and identity mismatches; relative POSIX paths). Every
+    /// such failure is recorded here and in the manifest's
+    /// failed lists.
+    pub failed_captures: Vec<String>,
+    /// True only when nothing failed: no failed DB and no failed
+    /// capture. Incomplete snapshots still publish (Python
+    /// parity) but never prune older snapshots.
+    pub complete: bool,
     /// Older snapshots pruned (complete snapshots only).
     pub pruned: usize,
     /// Snapshot directories stored under `state-snapshots/`.
@@ -919,56 +1032,146 @@ pub fn prune_quick_snapshots(root: &Path, keep: usize) -> usize {
     deleted
 }
 
-/// Recursively collect regular files under `dir` (sorted,
-/// symlinks and non-regular entries skipped) as
-/// `(abs, rel-to-home parts)` pairs. Unreadable subtrees are
-/// skipped entry-wise, mirroring Python's warning-and-continue
-/// quick copy.
-fn collect_quick_dir_files(home: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
-    let Ok(read) = fs::read_dir(dir) else {
-        return;
+/// POSIX relative path of `path` under `home` (lossy; only used
+/// for manifest/report naming).
+fn rel_posix(home: &Path, path: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rel) => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Recursively collect regular files under `dir` (sorted) as
+/// `(abs, rel-to-home, pin)` triples. Every failure to list,
+/// stat, or safely classify an entry is recorded in `failed`
+/// (relative POSIX path) instead of being silently skipped;
+/// symlinked entries are refused and recorded the same way.
+/// Regenerable `workspaces`/`attachments` subtrees and stale
+/// `.backup-db-stage-` basenames are excluded silently, matching
+/// the caller's copy filter.
+fn collect_quick_dir_files(
+    home: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String, SourcePin)>,
+    failed: &mut Vec<String>,
+) {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(_) => {
+            failed.push(rel_posix(home, dir));
+            return;
+        }
     };
-    let mut paths: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in read {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(_) => failed.push(rel_posix(home, dir)),
+        }
+    }
     paths.sort();
     for path in paths {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with(DB_STAGE_PREFIX) || name.starts_with(BACKUP_STAGE_DIR_PREFIX) {
             continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                failed.push(rel_posix(home, &path));
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
+            failed.push(rel_posix(home, &path));
             continue;
         }
         if meta.is_dir() {
-            collect_quick_dir_files(home, &path, out);
-        } else if meta.is_file() {
-            let Ok(rel) = path.strip_prefix(home) else {
+            if name == "workspaces" || name == "attachments" {
                 continue;
-            };
-            let rel_string = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((path, rel_string));
+            }
+            collect_quick_dir_files(home, &path, out, failed);
+        } else if meta.is_file() {
+            out.push((
+                path.clone(),
+                rel_posix(home, &path),
+                SourcePin::capture(&meta),
+            ));
+        } else {
+            failed.push(rel_posix(home, &path));
         }
+    }
+}
+
+/// True when every intermediate component of the fixed quick
+/// path `rel` under `home` exists as a plain directory (no
+/// symlinks) and the canonical parent stays under the canonical
+/// home. Missing components pass (the caller's stat then treats
+/// the absent entry as simply not present).
+fn quick_parent_confinement_ok(home: &Path, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() < 2 {
+        return true;
+    }
+    let mut walked = home.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        walked.push(part);
+        match fs::symlink_metadata(&walked) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    match (fs::canonicalize(&walked), fs::canonicalize(home)) {
+        (Ok(canon_parent), Ok(canon_home)) => canon_parent.starts_with(&canon_home),
+        _ => false,
     }
 }
 
 /// Copy one quick-snapshot file into staging: `*.db` members go
 /// through the WAL-safe snapshot helper (failures recorded in
-/// `failed_dbs`), everything else is a plain copy secured `0600`.
-/// Returns the captured size, or `None` when skipped/failed.
+/// `failed_dbs`), everything else is streamed from the one
+/// opened handle (whose `fstat` must match the walk pin) into an
+/// exclusively created `0600` file. Every failure is recorded —
+/// DB failures in `failed_dbs`, all other failures in
+/// `failed_captures` — and any partial destination this call
+/// created is removed. Returns the captured size, or `None` when
+/// skipped/failed.
 fn copy_quick_file(
+    profile_home: &Path,
     src: &Path,
     rel: &str,
+    pin: &SourcePin,
     staging_dir: &Path,
     failed_dbs: &mut Vec<String>,
+    failed_captures: &mut Vec<String>,
 ) -> Option<u64> {
     let dst = staging_dir.join(rel);
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).ok()?;
+    if let Some(parent) = dst.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        failed_captures.push(rel.to_owned());
+        return None;
     }
     if src.extension().map(|e| e == "db").unwrap_or(false) {
-        return match hermes_store::portability::snapshot_db_readonly(src, &dst) {
+        let pinned = fs::symlink_metadata(src)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && pin.matches_inode(&meta));
+        if !pinned {
+            failed_dbs.push(rel.to_owned());
+            return None;
+        }
+        return match hermes_store::portability::snapshot_db_readonly(profile_home, src, &dst) {
             Ok(size) => Some(size),
             Err(_) => {
                 remove_db_sidecars(&dst);
@@ -977,9 +1180,58 @@ fn copy_quick_file(
             }
         };
     }
-    fs::copy(src, &dst).ok()?;
-    set_owner_only_file(&dst).ok()?;
-    fs::metadata(&dst).ok().map(|m| m.len())
+    let mut reader = match fs::File::open(src) {
+        Ok(reader) => reader,
+        Err(_) => {
+            failed_captures.push(rel.to_owned());
+            return None;
+        }
+    };
+    let opened = match reader.metadata() {
+        Ok(opened) => opened,
+        Err(_) => {
+            failed_captures.push(rel.to_owned());
+            return None;
+        }
+    };
+    if !pin.matches(&opened) {
+        failed_captures.push(rel.to_owned());
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut out = match options.open(&dst) {
+        Ok(out) => out,
+        Err(_) => {
+            failed_captures.push(rel.to_owned());
+            return None;
+        }
+    };
+    if std::io::copy(&mut reader, &mut out).is_err() {
+        drop(out);
+        let _ = fs::remove_file(&dst);
+        failed_captures.push(rel.to_owned());
+        return None;
+    }
+    drop(out);
+    if set_owner_only_file(&dst).is_err() {
+        let _ = fs::remove_file(&dst);
+        failed_captures.push(rel.to_owned());
+        return None;
+    }
+    match fs::metadata(&dst) {
+        Ok(meta) => Some(meta.len()),
+        Err(_) => {
+            let _ = fs::remove_file(&dst);
+            failed_captures.push(rel.to_owned());
+            None
+        }
+    }
 }
 
 /// Create a quick state snapshot of the profile home's critical
@@ -988,11 +1240,13 @@ fn copy_quick_file(
 /// entries are copied (`*.db` WAL-safely, `kanban/boards`
 /// recursively minus `workspaces/` and `attachments/`
 /// subtrees), a `manifest.json` records id/timestamp/label/file
-/// sizes/failed DBs, and the staged `0700` tree is published by
-/// rename with synced files and parent. Older snapshots are
-/// pruned to [`QUICK_DEFAULT_KEEP`] only when complete (no
-/// failed DBs; the CLI passes no size cap, so no file is ever
-/// oversized-skipped here). The caller holds the backup lock.
+/// sizes and every failed capture (DB and non-DB alike, plus an
+/// explicit complete/incomplete mark), and the staged `0700`
+/// tree is published by rename with synced files and parent.
+/// An incomplete snapshot still publishes (Python parity), but
+/// older snapshots are pruned to [`QUICK_DEFAULT_KEEP`] only
+/// when the capture is complete across every failure class.
+/// The caller holds the backup lock.
 pub fn run_quick_snapshot(
     profile_home: &Path,
     label: Option<&str>,
@@ -1030,44 +1284,87 @@ pub fn run_quick_snapshot(
 
     let mut manifest: BTreeMap<String, u64> = BTreeMap::new();
     let mut failed_dbs: Vec<String> = Vec::new();
+    let mut failed_captures: Vec<String> = Vec::new();
     for rel in QUICK_STATE_FILES {
         let src = profile_home.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&src) else {
+        if !quick_parent_confinement_ok(profile_home, rel) {
+            failed_captures.push((*rel).to_owned());
             continue;
+        }
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                failed_captures.push((*rel).to_owned());
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
+            failed_captures.push((*rel).to_owned());
             continue;
         }
         if meta.is_dir() {
+            let confined = match (fs::canonicalize(&src), fs::canonicalize(profile_home)) {
+                (Ok(canon_src), Ok(canon_home)) => canon_src.starts_with(&canon_home),
+                _ => false,
+            };
+            if !confined {
+                failed_captures.push((*rel).to_owned());
+                continue;
+            }
             let mut files = Vec::new();
-            collect_quick_dir_files(profile_home, &src, &mut files);
-            for (abs, sub_rel) in files {
+            collect_quick_dir_files(profile_home, &src, &mut files, &mut failed_captures);
+            for (abs, sub_rel, pin) in files {
                 let parts: Vec<&str> = sub_rel.split('/').collect();
                 if parts.contains(&"workspaces") || parts.contains(&"attachments") {
                     continue;
                 }
-                if let Some(size) = copy_quick_file(&abs, &sub_rel, &staging_dir, &mut failed_dbs) {
+                if let Some(size) = copy_quick_file(
+                    profile_home,
+                    &abs,
+                    &sub_rel,
+                    &pin,
+                    &staging_dir,
+                    &mut failed_dbs,
+                    &mut failed_captures,
+                ) {
                     manifest.insert(sub_rel, size);
                 }
             }
-        } else if meta.is_file()
-            && let Some(size) = copy_quick_file(&src, rel, &staging_dir, &mut failed_dbs)
-        {
-            manifest.insert((*rel).to_owned(), size);
+        } else if meta.is_file() {
+            let pin = SourcePin::capture(&meta);
+            if let Some(size) = copy_quick_file(
+                profile_home,
+                &src,
+                rel,
+                &pin,
+                &staging_dir,
+                &mut failed_dbs,
+                &mut failed_captures,
+            ) {
+                manifest.insert((*rel).to_owned(), size);
+            }
+        } else {
+            failed_captures.push((*rel).to_owned());
         }
     }
 
+    let complete = failed_dbs.is_empty() && failed_captures.is_empty();
     if manifest.is_empty() {
         let _ = fs::remove_dir_all(&staging_dir);
         return Ok(QuickOutcome {
             snap_id: None,
             failed_dbs,
+            failed_captures,
+            complete,
             pruned: 0,
             snapshot_count: count_quick_snapshots(&root),
         });
     }
 
     let total_size: u64 = manifest.values().sum();
+    let mut failed_all: Vec<String> = failed_dbs.clone();
+    failed_all.extend(failed_captures.iter().cloned());
     let meta = serde_json::json!({
         "id": snap_id,
         "timestamp": ts,
@@ -1075,6 +1372,10 @@ pub fn run_quick_snapshot(
         "file_count": manifest.len(),
         "total_size": total_size,
         "files": manifest,
+        "complete": complete,
+        "incomplete": !complete,
+        "failed": failed_all,
+        "failed_captures": failed_captures,
         "failed_dbs": failed_dbs,
         "oversized_skipped": Vec::<String>::new(),
     });
@@ -1097,7 +1398,6 @@ pub fn run_quick_snapshot(
     }
     sync_parent_dir(&root);
 
-    let complete = failed_dbs.is_empty();
     let pruned = if complete {
         prune_quick_snapshots(&root, QUICK_DEFAULT_KEEP)
     } else {
@@ -1106,6 +1406,8 @@ pub fn run_quick_snapshot(
     Ok(QuickOutcome {
         snap_id: Some(snap_id),
         failed_dbs,
+        failed_captures,
+        complete,
         pruned,
         snapshot_count: count_quick_snapshots(&root),
     })
@@ -1675,9 +1977,257 @@ mod tests {
         )
         .expect("manifest json");
         assert_eq!(manifest["failed_dbs"], serde_json::json!(["state.db"]));
+        assert_eq!(manifest["complete"], serde_json::json!(false));
+        assert_eq!(manifest["incomplete"], serde_json::json!(true));
         assert!(
             !snap_dir.join("state.db").exists(),
             "failed db not captured"
         );
+    }
+
+    #[test]
+    fn collect_excludes_stale_db_stage_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write_file(home, "config.yaml", b"model: x\n");
+        write_file(home, ".backup-db-stage-1-2.db", b"stale stage");
+        write_file(home, ".backup-db-stage-9/inner.txt", b"stale stage dir");
+        let out = home.join("out.zip");
+        let result = collect_backup_entries(home, &out).expect("collect");
+        let rels = rel_set(&result);
+        assert!(rels.contains("config.yaml"), "kept: {rels:?}");
+        assert!(
+            !rels.iter().any(|r| r
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(DB_STAGE_PREFIX))),
+            "stale db-stage names excluded at any depth: {rels:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn write_member_pin_mismatch_refuses_and_names_member() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write_file(home, "config.yaml", b"model: x\n");
+        write_file(dir.path(), "outside.txt", b"different bytes entirely\n");
+        let out = home.join("out.zip");
+        let collected = collect_backup_entries(home, &out).expect("collect");
+        let entry = collected
+            .entries
+            .iter()
+            .find(|e| e.rel == "config.yaml")
+            .expect("config entry")
+            .clone();
+        fs::remove_file(&entry.abs).expect("remove original");
+        std::os::unix::fs::symlink(dir.path().join("outside.txt"), &entry.abs).expect("swap in");
+        let zip_file = fs::File::create(dir.path().join("probe.zip")).expect("probe zip");
+        let mut writer = zip::ZipWriter::new(zip_file);
+        let err = write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)
+            .expect_err("swapped source must be refused");
+        assert!(err.contains("config.yaml"), "names the member: {err}");
+        assert!(err.contains("changed"), "names the reason: {err}");
+    }
+
+    #[test]
+    fn quick_includes_rust_cron_db_content() {
+        assert!(
+            QUICK_STATE_FILES.contains(&"cron.db"),
+            "Rust ticker store is a quick state file"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let cron_holder = seed_holder_db(home, "cron.db");
+        write_file(home, "config.yaml", b"model: x\n");
+        let outcome = run_quick_snapshot(home, None, 0).expect("quick");
+        assert!(outcome.complete, "clean capture: {outcome:?}");
+        let snap_dir = home
+            .join(QUICK_SNAPSHOTS_DIR)
+            .join(outcome.snap_id.expect("id"));
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(snap_dir.join("manifest.json")).expect("manifest"),
+        )
+        .expect("manifest json");
+        assert!(
+            manifest["files"]
+                .as_object()
+                .expect("files")
+                .contains_key("cron.db"),
+            "manifest lists cron.db: {manifest}"
+        );
+        assert_eq!(
+            read_state_meta_value(&snap_dir.join("cron.db"), "backup_probe").as_deref(),
+            Some("wal-row"),
+            "cron.db content captured WAL-safely"
+        );
+        drop(cron_holder);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quick_failed_non_db_capture_marks_incomplete_without_pruning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write_file(home, "config.yaml", b"model: x\n");
+        let fifo_ok = std::process::Command::new("mkfifo")
+            .arg(home.join(".env"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(fifo_ok, "mkfifo fixture");
+        seed_old_snapshots(home, 25);
+        let outcome = run_quick_snapshot(home, None, 0).expect("quick with failed capture");
+        assert!(outcome.snap_id.is_some(), "other files still captured");
+        assert!(!outcome.complete, "capture must be incomplete: {outcome:?}");
+        assert!(
+            outcome.failed_captures.iter().any(|f| f == ".env"),
+            "failed capture named: {:?}",
+            outcome.failed_captures
+        );
+        assert_eq!(outcome.pruned, 0, "incomplete snapshot must not prune");
+        assert_eq!(outcome.snapshot_count, 26, "all seeded snapshots preserved");
+        let snap_dir = home
+            .join(QUICK_SNAPSHOTS_DIR)
+            .join(outcome.snap_id.expect("id"));
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(snap_dir.join("manifest.json")).expect("manifest"),
+        )
+        .expect("manifest json");
+        assert_eq!(manifest["complete"], serde_json::json!(false));
+        assert_eq!(manifest["incomplete"], serde_json::json!(true));
+        assert!(
+            manifest["failed"]
+                .as_array()
+                .expect("failed list")
+                .iter()
+                .any(|f| f == ".env"),
+            "manifest failed list names .env: {manifest}"
+        );
+        assert!(
+            manifest["failed_captures"]
+                .as_array()
+                .expect("failed_captures list")
+                .iter()
+                .any(|f| f == ".env"),
+            "manifest failed_captures names .env: {manifest}"
+        );
+        assert!(!snap_dir.join(".env").exists(), "failed capture absent");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quick_symlink_sources_refused_and_named() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write_file(home, "config.yaml", b"model: x\n");
+        let outside_file = write_file(dir.path(), "outside.env", b"outside-bytes\n");
+        std::os::unix::fs::symlink(&outside_file, home.join(".env")).expect("link .env");
+        let outside_cron = dir.path().join("outside-cron");
+        fs::create_dir_all(&outside_cron).expect("outside cron dir");
+        fs::write(outside_cron.join("jobs.json"), b"{}\n").expect("outside jobs");
+        std::os::unix::fs::symlink(&outside_cron, home.join("cron")).expect("link cron dir");
+        seed_old_snapshots(home, 25);
+        let outcome = run_quick_snapshot(home, None, 0).expect("quick with symlink sources");
+        assert!(!outcome.complete, "must be incomplete: {outcome:?}");
+        for named in [".env", "cron/jobs.json"] {
+            assert!(
+                outcome.failed_captures.iter().any(|f| f == named),
+                "failed capture names {named}: {:?}",
+                outcome.failed_captures
+            );
+        }
+        assert_eq!(outcome.pruned, 0, "incomplete snapshot must not prune");
+        let snap_dir = home
+            .join(QUICK_SNAPSHOTS_DIR)
+            .join(outcome.snap_id.expect("snapshot still published"));
+        assert!(!snap_dir.join(".env").exists(), "linked .env not captured");
+        assert!(
+            !snap_dir.join("cron").exists(),
+            "linked cron tree not captured"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn snapshot_helper_confinement_and_dst_preservation() {
+        use hermes_store::portability::snapshot_db_readonly;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let holder = seed_holder_db(home, "state.db");
+        let dst = home.join("staged.db");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside_holder = seed_holder_db(outside_dir.path(), "state.db");
+        let err = snapshot_db_readonly(home, &outside_dir.path().join("state.db"), &dst)
+            .expect_err("outside source refused");
+        assert!(
+            err.to_string().contains("outside the profile home"),
+            "names the refusal: {err}"
+        );
+        assert!(!dst.exists(), "refusal creates no dst");
+        let link = home.join("link.db");
+        std::os::unix::fs::symlink(home.join("state.db"), &link).expect("link db");
+        let err = snapshot_db_readonly(home, &link, &dst).expect_err("symlink source refused");
+        assert!(
+            err.to_string().contains("symlink"),
+            "names the refusal: {err}"
+        );
+        assert!(!dst.exists(), "refusal creates no dst");
+        write_file(home, "bad.db", b"definitely not a sqlite database");
+        fs::write(&dst, b"pre-existing").expect("seed dst");
+        let _err = snapshot_db_readonly(home, &home.join("bad.db"), &dst)
+            .expect_err("bad header or existing dst refused");
+        assert_eq!(
+            fs::read(&dst).expect("dst after"),
+            b"pre-existing",
+            "pre-existing dst untouched"
+        );
+        drop(holder);
+        drop(outside_holder);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_wal_db_checkpoint_between_walk_and_snapshot_succeeds_while_swap_refused() {
+        use hermes_store::portability::snapshot_db_readonly;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write_file(home, "config.yaml", b"model: x\n");
+        let holder = seed_holder_db(home, "state.db");
+        let db_path = home.join("state.db");
+        let pin = SourcePin::capture(&fs::symlink_metadata(&db_path).expect("lstat"));
+        // Mutate and WAL-checkpoint state.db in place (size/mtime change, dev/ino stay same).
+        holder
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO state_meta(key, value) VALUES ('checkpoint_probe', 'updated-wal-data')",
+                    [],
+                )
+                .expect("insert");
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .expect("checkpoint");
+                Ok(())
+            })
+            .expect("wal mutate");
+        let current = fs::symlink_metadata(&db_path).expect("lstat after");
+        assert!(
+            pin.matches_inode(&current),
+            "live WAL DB must match inode pin across in-place writes/checkpoints"
+        );
+        let outcome = run_quick_snapshot(home, None, 0).expect("quick snapshot succeeds");
+        assert!(
+            outcome.complete,
+            "live WAL DB snapshot must be complete: {outcome:?}"
+        );
+        // Replacing state.db with a symlink/new inode must still refuse.
+        let other = write_file(home, "other.db", b"");
+        let _ = fs::remove_file(&db_path);
+        std::os::unix::fs::symlink(&other, &db_path).expect("swap symlink");
+        let swapped = fs::symlink_metadata(&db_path).expect("lstat swapped");
+        assert!(swapped.file_type().is_symlink() || !pin.matches_inode(&swapped));
+        let err = snapshot_db_readonly(home, &db_path, &home.join("staged2.db"))
+            .expect_err("symlink swap refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        drop(holder);
     }
 }

@@ -667,6 +667,23 @@ pub fn export_snapshot(
     })
 }
 
+/// Whether two captured metadata views still name the same file.
+/// On Unix, compares `is_file() && dev && ino` so live WAL writes or
+/// checkpoints between `lstat` and `open` do not break online SQLite
+/// snapshots, while inode/symlink swaps still fail closed. Elsewhere
+/// compares size and modification time.
+fn same_source_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
 /// WAL-safe snapshot of any SQLite database file `src` into a fresh
 /// owner-only staged file `dst`, via SQLite's online backup API from
 /// a read-only source connection (the Python `_safe_copy_db` shape,
@@ -676,22 +693,78 @@ pub fn export_snapshot(
 /// streaming the staged copy into the archive and deleting it after.
 ///
 /// Unlike [`export_snapshot`] this takes no holder and no writer
-/// lease: the caller owns path discipline (the source must already
-/// be inside the selected Rust profile home; this helper only
-/// refuses the Python live database path itself). Databases named
-/// as another component's store are snapshotted too — a profile
-/// backup covers every `*.db` it collects. `dst` must not exist; it
-/// is created `0600` on Unix before SQLite writes its first byte
-/// and removed (with sidecars) on any failure. Returns the staged
-/// file size in bytes.
-pub fn snapshot_db_readonly(src: &Path, dst: &Path) -> PortabilityResult<u64> {
+/// lease. Owning-component discipline is enforced here instead:
+/// `src` must lie lexically under `profile_home` with no symlink
+/// component (the final component included), its canonical form
+/// must stay under the canonical profile home, and the opened
+/// header handle must still be the file captured by `lstat`
+/// (device/inode/size/mtime) — a swapped or symlinked source is
+/// refused by name. The Python live database path itself is also
+/// refused. Databases named as another component's store are
+/// snapshotted too — a profile backup covers every `*.db` it
+/// collects that lies inside the profile. `dst` must not exist; it
+/// is created `0600` on Unix before SQLite writes its first byte.
+/// On failure `dst` (with sidecars) is removed only when this call
+/// created it — a pre-existing `dst` is never deleted. Returns the
+/// staged file size in bytes.
+pub fn snapshot_db_readonly(profile_home: &Path, src: &Path, dst: &Path) -> PortabilityResult<u64> {
     if is_python_live_db_path(src) {
         return Err(PortabilityError::RefusedPath {
             path: src.to_path_buf(),
             reason: "path is the Python live database; Rust owns its own profile DB and imports into it instead",
         });
     }
-    let snapshot = || -> PortabilityResult<u64> {
+    if same_path(src, dst) {
+        return Err(PortabilityError::RefusedPath {
+            path: dst.to_path_buf(),
+            reason: "snapshot destination is the source database itself",
+        });
+    }
+    // Owning-component confinement: lexical containment under the
+    // profile home with no symlinked component, then canonical
+    // containment as a belt-and-braces check.
+    let abs_home = absolute_lexical(profile_home);
+    let abs_src = absolute_lexical(src);
+    let rel = abs_src.strip_prefix(&abs_home).map_err(|_| {
+        PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "source is outside the profile home; this helper snapshots only profile-owned databases",
+        }
+    })?;
+    if rel.as_os_str().is_empty() {
+        return Err(PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "source is the profile home itself, not a database file",
+        });
+    }
+    let mut walked = abs_home;
+    for component in rel.components() {
+        walked.push(component.as_os_str());
+        let meta = fs::symlink_metadata(&walked)?;
+        if meta.file_type().is_symlink() {
+            return Err(PortabilityError::RefusedPath {
+                path: walked,
+                reason: "source path contains a symlink component; refusing to snapshot through it",
+            });
+        }
+    }
+    let captured = fs::symlink_metadata(src)?;
+    if !captured.is_file() {
+        return Err(PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "source is not a regular file",
+        });
+    }
+    let canonical_home = fs::canonicalize(profile_home)?;
+    let canonical_src = fs::canonicalize(src)?;
+    if !canonical_src.starts_with(&canonical_home) {
+        return Err(PortabilityError::RefusedPath {
+            path: src.to_path_buf(),
+            reason: "source canonical path escapes the profile home",
+        });
+    }
+    let mut created_dst = false;
+    let mut snapshot = || -> PortabilityResult<u64> {
         // Reject non-databases up front: the backup API would fail
         // mid-copy, and an explicit header check names the file.
         // A zero-byte file is a valid empty database to SQLite.
@@ -699,6 +772,13 @@ pub fn snapshot_db_readonly(src: &Path, dst: &Path) -> PortabilityResult<u64> {
         {
             use std::io::Read as _;
             let mut file = fs::File::open(src)?;
+            let opened = file.metadata()?;
+            if !same_source_identity(&captured, &opened) {
+                return Err(PortabilityError::InvalidSnapshot {
+                    path: src.to_path_buf(),
+                    reason: "source changed while opening it (identity mismatch); refusing to snapshot a swapped file".to_owned(),
+                });
+            }
             let read = file.read(&mut header)?;
             if read == 16 && &header != b"SQLite format 3\0" {
                 return Err(PortabilityError::InvalidSnapshot {
@@ -724,6 +804,7 @@ pub fn snapshot_db_readonly(src: &Path, dst: &Path) -> PortabilityResult<u64> {
             options.mode(0o600);
         }
         options.open(dst)?;
+        created_dst = true;
         let src_conn = Connection::open_with_flags(
             src,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -741,7 +822,9 @@ pub fn snapshot_db_readonly(src: &Path, dst: &Path) -> PortabilityResult<u64> {
     match snapshot() {
         Ok(size) => Ok(size),
         Err(err) => {
-            remove_db_files(dst);
+            if created_dst {
+                remove_db_files(dst);
+            }
             Err(err)
         }
     }

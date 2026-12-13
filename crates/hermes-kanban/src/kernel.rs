@@ -21,9 +21,9 @@ use serde_json::json;
 use crate::db::{
     EndRun, TASK_COLUMNS, append_event, cap_chars, claim_is_live, claimer_id, current_run_id,
     end_or_synthesize_run, end_run, event_from_row, first_line, has_sticky_block, landing_status,
-    latest_event_payload, live_claim_blocks, load_task, now_unix, parents_satisfied,
-    reclaim_dangling_run_in, resume_status, retry_status_for_run, run_from_row, substantive,
-    task_from_row,
+    latest_review_requested_event, live_claim_blocks, load_task, now_unix, parents_satisfied,
+    reclaim_dangling_run_in, resume_status, retry_status_for_run, review_cycle_boundary,
+    run_from_row, substantive, task_from_row,
 };
 use crate::error::{KanbanError, KanbanResult};
 use crate::types::{
@@ -1866,47 +1866,37 @@ impl crate::db::KanbanDb {
             });
         }
         // Empty-evidence gate. `review` approvals are exempt only
-        // when an evidence-bearing handoff was recorded (prior
-        // review-requested summary/artifacts, stored attachments, or
-        // this call's evidence): an operator Ready -> Review move
-        // without a summary must not launder an empty completion
-        // through the review exemption.
-        let has_evidence = self.with_connection(|conn| {
-            completion_has_evidence(conn, task_id, &task, opts, metadata.as_ref(), attachments)
-        })?;
-        if !has_evidence {
-            let tid = task_id.to_string();
-            let result = opts.result.clone();
-            let summary = opts.summary.clone();
-            let _ = self.write_txn(|tx| {
-                append_event(
-                    tx,
-                    &tid,
-                    "completion_blocked_empty_result",
-                    Some(json!({
-                        "result_preview": first_line(result.as_deref(), 200),
-                        "summary_preview": first_line(summary.as_deref(), 200),
-                    })),
-                    None,
-                    now,
-                )?;
-                Ok(())
-            });
-            return Err(KanbanError::EmptyCompletion {
-                task_id: task_id.to_string(),
-            });
-        }
+        // when an evidence-bearing handoff was recorded for the
+        // CURRENT review cycle (see `completion_has_evidence`): an
+        // operator Ready -> Review move without a summary must not
+        // launder an empty completion through the review exemption,
+        // and neither must a previous cycle's handoff. The gate is
+        // evaluated inside the transition transaction below, against
+        // the task row loaded there, so the evidence it reads and
+        // the CAS it guards commit (or refuse) atomically.
         let handoff_summary = opts.summary.clone().or_else(|| opts.result.clone());
         let result = opts.result.clone();
         let expected_run = opts.expected_run_id;
         let force = opts.force;
-        let done = self.write_txn(|tx| {
+        let done = match self.write_txn(|tx| {
             if !parents_satisfied(tx, task_id)? {
                 return Ok(false);
             }
             let Some(current) = load_task(tx, task_id)? else {
                 return Ok(false);
             };
+            if !completion_has_evidence(
+                tx,
+                task_id,
+                &current,
+                opts,
+                metadata.as_ref(),
+                attachments,
+            )? {
+                return Err(KanbanError::EmptyCompletion {
+                    task_id: task_id.to_string(),
+                });
+            }
             if live_claim_blocks(&current, now, expected_run, force) {
                 return Err(KanbanError::LiveClaim {
                     task_id: task_id.to_string(),
@@ -1979,7 +1969,33 @@ impl crate::db::KanbanDb {
             }
             append_event(tx, task_id, "completed", Some(event_payload), run_id, now)?;
             Ok(true)
-        })?;
+        }) {
+            Ok(done) => done,
+            Err(KanbanError::EmptyCompletion { .. }) => {
+                // The in-tx gate refused before any write; record the
+                // auditable blocked event in its own transaction,
+                // then surface the refusal.
+                let tid = task_id.to_string();
+                let _ = self.write_txn(|tx| {
+                    append_event(
+                        tx,
+                        &tid,
+                        "completion_blocked_empty_result",
+                        Some(json!({
+                            "result_preview": first_line(opts.result.as_deref(), 200),
+                            "summary_preview": first_line(opts.summary.as_deref(), 200),
+                        })),
+                        None,
+                        now,
+                    )?;
+                    Ok(())
+                });
+                return Err(KanbanError::EmptyCompletion {
+                    task_id: task_id.to_string(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         if done {
             let _ = self.recompute_ready(DEFAULT_FAILURE_LIMIT, now);
         }
@@ -2539,7 +2555,7 @@ impl crate::db::KanbanDb {
                     metadata: metadata.cloned(),
                     ..EndRun::new("review_requested", now)
                 },
-                summary.is_some(),
+                summary.is_some() || metadata.is_some(),
                 implementer.clone(),
             )?;
             let first = first_line(summary, 400);
@@ -2982,11 +2998,18 @@ fn metadata_has_artifacts(metadata: Option<&serde_json::Value>) -> bool {
 
 /// Completion evidence for the empty-evidence gate: this call's
 /// result/summary, the task's stored result, handoff artifacts
-/// (pending in-txn attachments, metadata `artifacts`, or stored
-/// attachment rows) — and, only from `review`, a recorded
-/// evidence-bearing review handoff (review-requested event summary
-/// or closing run summary/artifacts). A `review` card reached
-/// without any of those has no evidence and the gate refuses.
+/// (pending in-txn attachments or metadata `artifacts`) — and,
+/// only from `review`, an evidence-bearing handoff belonging to
+/// the CURRENT review cycle: the latest `review_requested` event's
+/// summary, the closing run row linked from that event (`run_id`
+/// on the event) with a summary or metadata artifacts, or an
+/// `attached` event recorded after the previous cycle ended (see
+/// [`review_cycle_boundary`]; every attachment row is committed in
+/// the same transaction as its `attached` event). Evidence from
+/// an earlier cycle never qualifies: a bare re-entry into
+/// `review` must not ride a previous cycle's handoff to an empty
+/// approval. A `review` card reached without any of those has no
+/// evidence and the gate refuses.
 fn completion_has_evidence(
     conn: &rusqlite::Connection,
     task_id: &str,
@@ -3006,37 +3029,47 @@ fn completion_has_evidence(
     if task.status != TaskStatus::Review {
         return Ok(false);
     }
-    if let Some(payload) = latest_event_payload(conn, task_id, "review_requested", None)?
-        && substantive(payload.get("summary").and_then(|v| v.as_str()))
+    let Some(cycle) = latest_review_requested_event(conn, task_id)? else {
+        return Ok(false);
+    };
+    if let Some(summary) = cycle
+        .payload
+        .as_ref()
+        .and_then(|p| p.get("summary"))
+        .and_then(|v| v.as_str())
+        && substantive(Some(summary))
     {
         return Ok(true);
     }
-    let mut stmt = conn.prepare(
-        "SELECT summary, metadata FROM task_runs \
-         WHERE task_id = ?1 AND outcome = 'review_requested' ORDER BY id DESC",
-    )?;
-    let mut rows = stmt.query([task_id])?;
-    while let Some(row) = rows.next()? {
-        let summary: Option<String> = row.get(0)?;
-        if substantive(summary.as_deref()) {
-            return Ok(true);
-        }
-        let meta_text: Option<String> = row.get(1)?;
-        if let Some(text) = meta_text.as_deref()
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
-            && metadata_has_artifacts(Some(&value))
-        {
-            return Ok(true);
+    if let Some(run_id) = cycle.run_id {
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT summary, metadata FROM task_runs \
+                 WHERE id = ?1 AND task_id = ?2 AND outcome = 'review_requested'",
+                rusqlite::params![run_id, task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((summary, meta_text)) = row {
+            if substantive(summary.as_deref()) {
+                return Ok(true);
+            }
+            if let Some(text) = meta_text.as_deref()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+                && metadata_has_artifacts(Some(&value))
+            {
+                return Ok(true);
+            }
         }
     }
-    drop(rows);
-    drop(stmt);
-    let att_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM task_attachments WHERE task_id = ?1",
-        [task_id],
+    let boundary = review_cycle_boundary(conn, task_id, cycle.event_id)?;
+    let att_events: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_events \
+         WHERE task_id = ?1 AND kind = 'attached' AND id > ?2",
+        rusqlite::params![task_id, boundary],
         |row| row.get(0),
     )?;
-    Ok(att_count > 0)
+    Ok(att_events > 0)
 }
 
 /// Pure block routing (Python `_route_block`): returns
@@ -4341,4 +4374,211 @@ fn wake_due_scheduled_in(tx: &Transaction<'_>, now: i64) -> KanbanResult<i64> {
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod review_cycle_tests {
+    use super::*;
+
+    const T0: i64 = 1_700_000_000;
+
+    fn spec(title: &str) -> CreateTask {
+        CreateTask {
+            title: title.to_string(),
+            assignee: Some("impl".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// An evidence-bearing handoff from an EARLIER review cycle must
+    /// not satisfy the empty-evidence exemption for a later cycle:
+    /// only the latest `review_requested` event, its linked run, and
+    /// attachments recorded in the current cycle count. (Pre-fix the
+    /// gate scanned every `review_requested` run and every attachment
+    /// row ever stored, so a bare re-entry into `review` rode the
+    /// previous cycle's evidence to an empty `done`.)
+    #[test]
+    fn stale_cycle_handoff_does_not_satisfy_review_exemption() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).expect("open");
+
+        // Cycle 1: claimed run hands off with a summary, then the
+        // review is reopened for the implementer.
+        let task = db.create_task(&spec("stale summary"), T0).expect("create");
+        let claim = db
+            .claim_task(&task.id, Some("impl"), 600, None, T0)
+            .expect("claim")
+            .expect("won");
+        assert!(
+            db.request_review(
+                &task.id,
+                Some("cycle1 evidence"),
+                None,
+                Some(claim.run_id),
+                false,
+                T0 + 10,
+            )
+            .expect("cycle1 review")
+        );
+        assert!(db.reopen_review_task(&task.id, T0 + 20).expect("reopen"));
+        // Cycle 2: bare operator re-entry into review, no new handoff.
+        assert!(
+            db.request_review(&task.id, None, None, None, false, T0 + 30)
+                .expect("cycle2 bare review")
+        );
+        let err = db
+            .complete_task(&task.id, &CompleteOpts::default(), T0 + 40)
+            .expect_err("stale cycle1 summary must not exempt cycle2");
+        assert!(
+            matches!(err, KanbanError::EmptyCompletion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            db.get_task(&task.id).expect("get").expect("p").status,
+            TaskStatus::Review
+        );
+        // A fresh evidenced handoff in the CURRENT cycle exempts again.
+        assert!(db.reopen_review_task(&task.id, T0 + 50).expect("reopen2"));
+        assert!(
+            db.request_review(
+                &task.id,
+                Some("cycle2 evidence"),
+                None,
+                None,
+                false,
+                T0 + 60,
+            )
+            .expect("cycle2 evidenced review")
+        );
+        assert!(
+            db.complete_task(&task.id, &CompleteOpts::default(), T0 + 70)
+                .expect("current-cycle handoff exempts")
+        );
+
+        // Attachments from an earlier cycle are stale evidence too.
+        let task2 = db
+            .create_task(&spec("stale attachment"), T0)
+            .expect("create2");
+        assert!(
+            db.request_review(&task2.id, None, None, None, false, T0 + 1)
+                .expect("cycle1 bare")
+        );
+        db.store_attachment(
+            &task2.id,
+            &StoreAttachment {
+                filename: "report.txt",
+                stored_path: "/tmp/report.txt",
+                content_type: None,
+                size: 4,
+                uploaded_by: Some("agent"),
+            },
+            T0 + 2,
+        )
+        .expect("store cycle1 artifact");
+        let dry = db
+            .dry_run_complete_task(&task2.id, &CompleteOpts::default(), T0 + 3)
+            .expect("dry cycle1");
+        assert!(dry.would_complete, "cycle1 artifact qualifies: {dry:?}");
+        assert!(db.reopen_review_task(&task2.id, T0 + 4).expect("reopen3"));
+        assert!(
+            db.request_review(&task2.id, None, None, None, false, T0 + 5)
+                .expect("cycle2 bare")
+        );
+        let err = db
+            .complete_task(&task2.id, &CompleteOpts::default(), T0 + 6)
+            .expect_err("stale cycle1 attachment must not exempt cycle2");
+        assert!(
+            matches!(err, KanbanError::EmptyCompletion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            db.get_task(&task2.id).expect("get").expect("p").status,
+            TaskStatus::Review
+        );
+
+        // Cycle 1 exited via dependency_wait (review -> todo -> ready -> review)
+        // must also close the cycle so Cycle 1 attachments do not exempt Cycle 2.
+        let parent = db.create_task(&spec("parent"), T0).expect("parent");
+        let child = db.create_task(&spec("dep-wait child"), T0).expect("child");
+        assert!(
+            db.request_review(&child.id, None, None, None, false, T0 + 2)
+                .expect("child cycle1 bare review")
+        );
+        db.store_attachment(
+            &child.id,
+            &StoreAttachment {
+                filename: "cycle1.txt",
+                stored_path: "/tmp/cycle1.txt",
+                content_type: None,
+                size: 4,
+                uploaded_by: Some("agent"),
+            },
+            T0 + 3,
+        )
+        .expect("cycle1 attachment");
+        db.link_tasks_at(&parent.id, &child.id, T0 + 3)
+            .expect("link unfinished parent");
+        assert!(
+            db.claim_review_task(&child.id, Some("rev"), 600, None, T0 + 4)
+                .expect("claim review hits unfinished parent -> dependency_wait")
+                .is_none()
+        );
+        assert_eq!(
+            db.get_task(&child.id).expect("get").expect("p").status,
+            TaskStatus::Todo
+        );
+        // Same-cycle resume via unlink_tasks -> recompute_ready puts child
+        // back in Review (resuming Cycle 1) so Cycle 1 attachment remains valid.
+        assert!(
+            db.unlink_tasks(&parent.id, &child.id, T0 + 5)
+                .expect("unlink parent")
+        );
+        assert_eq!(
+            db.get_task(&child.id).expect("get").expect("p").status,
+            TaskStatus::Review
+        );
+        let dry_resumed = db
+            .dry_run_complete_task(&child.id, &CompleteOpts::default(), T0 + 5)
+            .expect("dry resumed cycle1");
+        assert!(
+            dry_resumed.would_complete,
+            "same-cycle resume keeps cycle1 attachment valid: {dry_resumed:?}"
+        );
+        // New-cycle boundary: dependency_wait -> manual promote_task -> Cycle 2 request_review
+        // must close Cycle 1 so Cycle 1 attachment does not exempt Cycle 2.
+        db.link_tasks_at(&parent.id, &child.id, T0 + 6)
+            .expect("re-link unfinished parent");
+        assert!(
+            db.claim_review_task(&child.id, Some("rev"), 600, None, T0 + 6)
+                .expect("claim review hits unfinished parent again -> dependency_wait")
+                .is_none()
+        );
+        assert_eq!(
+            db.get_task(&child.id).expect("get").expect("p").status,
+            TaskStatus::Todo
+        );
+        db.write_txn(|tx| {
+            tx.execute(
+                "DELETE FROM task_links WHERE parent_id = ?1 AND child_id = ?2",
+                rusqlite::params![&parent.id, &child.id],
+            )?;
+            Ok(())
+        })
+        .expect("remove task link before recompute_ready");
+        assert!(
+            db.promote_task(&child.id, "op", None, T0 + 7)
+                .expect("promote back to ready")
+        );
+        assert!(
+            db.request_review(&child.id, None, None, None, false, T0 + 8)
+                .expect("child cycle2 bare review")
+        );
+        let err = db
+            .complete_task(&child.id, &CompleteOpts::default(), T0 + 9)
+            .expect_err("dependency_wait cycle1 attachment must not exempt cycle2");
+        assert!(
+            matches!(err, KanbanError::EmptyCompletion { .. }),
+            "{err:?}"
+        );
+    }
 }
