@@ -614,6 +614,131 @@ pub(crate) fn latest_event_payload(
         .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)))
 }
 
+/// The newest `review_requested` event: the current review
+/// cycle's handoff record. `run_id` links the cycle to the
+/// closing implementer run row carrying the handoff
+/// summary/metadata.
+pub(crate) struct ReviewRequestedEvent {
+    pub event_id: i64,
+    pub run_id: Option<i64>,
+    pub payload: Option<serde_json::Value>,
+}
+
+/// Newest `review_requested` event for a task, if any. Payload
+/// parsing is lenient, like [`latest_event_payload`].
+pub(crate) fn latest_review_requested_event(
+    conn: &Connection,
+    task_id: &str,
+) -> KanbanResult<Option<ReviewRequestedEvent>> {
+    let row: Option<(i64, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT id, run_id, payload FROM task_events \
+             WHERE task_id = ?1 AND kind = 'review_requested' \
+             ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(event_id, run_id, payload)| ReviewRequestedEvent {
+        event_id,
+        run_id,
+        payload: payload.map(|s| {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+        }),
+    }))
+}
+
+/// Start of the implementation phase for the latest review request, or
+/// `None` if that request no longer belongs to an active review. Derive
+/// the boundary from lifecycle events, including events written before
+/// this check existed. Attachments committed with a handoff precede
+/// its request event and must remain after the boundary.
+pub(crate) fn review_cycle_boundary(
+    conn: &Connection,
+    task_id: &str,
+    cycle_event_id: i64,
+) -> KanbanResult<Option<i64>> {
+    let (mut boundary, mut review_pending): (i64, bool) = conn
+        .query_row(
+            "SELECT id, kind = 'review_requested' FROM task_events \
+             WHERE task_id = ?1 AND id < ?2 \
+               AND kind IN ('review_requested', 'changes_requested', \
+                            'review_reopened', 'completed', 'archived') \
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![task_id, cycle_event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, payload FROM task_events \
+         WHERE task_id = ?1 AND id > ?2 \
+           AND kind IN ('review_requested', 'changes_requested', 'review_reopened', \
+                        'completed', 'archived', 'claimed', 'dependency_wait', \
+                        'scheduled', 'unblocked', 'promoted', 'promoted_manual', \
+                        'status', 'blocked', 'block_loop_detected', 'decomposed', \
+                        'reclaimed', 'stale', 'timed_out', 'failed', 'crashed', \
+                        'spawn_failed', 'rate_limited', 'cancelled', 'gave_up') ORDER BY id",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![task_id, boundary])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        if id == cycle_event_id {
+            review_pending = true;
+            continue;
+        }
+        if !review_pending {
+            continue;
+        }
+        let kind: String = row.get(1)?;
+        let raw: Option<String> = row.get(2)?;
+        let payload = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .unwrap_or_default();
+        let phase = |key| payload.get(key).and_then(serde_json::Value::as_str);
+        let from_review = phase("source_status") == Some("review");
+        let ends_review = match kind.as_str() {
+            "changes_requested"
+            | "review_reopened"
+            | "completed"
+            | "archived"
+            | "scheduled"
+            | "promoted_manual"
+            | "block_loop_detected"
+            | "decomposed" => true,
+            "claimed" | "dependency_wait" => {
+                // Before a replacement request, exclude evidence from
+                // before the reviewer took over. A wait or claim after
+                // the current request keeps that request's evidence.
+                if from_review && id < cycle_event_id {
+                    boundary = id;
+                }
+                !from_review
+            }
+            // Legacy Ready promotions/unblocks omitted the payload.
+            "promoted" => phase("status") != Some("review"),
+            "unblocked" => !matches!(
+                (phase("status"), phase("resume_status")),
+                (Some("review"), _) | (Some("todo"), Some("review"))
+            ),
+            "status" => phase("status")
+                .or_else(|| phase("to"))
+                .or_else(|| phase("new_status"))
+                .is_some_and(|status| status != "review"),
+            "blocked" => phase("source_status") == Some("ready"),
+            "reclaimed" | "stale" | "timed_out" | "failed" | "crashed" | "spawn_failed"
+            | "rate_limited" | "cancelled" | "gave_up" => phase("retry_status") != Some("review"),
+            _ => false,
+        };
+        if ends_review {
+            boundary = id;
+            review_pending = false;
+        }
+    }
+    Ok(review_pending.then_some(boundary))
+}
+
 /// True when the newest `blocked`/`unblocked` event is `blocked`, or a
 /// sticky `gave_up` trip postdates the last `unblocked` (Python
 /// `_has_sticky_block`). Sticky blocks wait for an operator.
@@ -757,4 +882,68 @@ pub(crate) fn live_claim_blocks(
     claim_is_live(task, now)
         && !force
         && !matches!(expected_run_id, Some(run) if Some(run) == task.current_run_id)
+}
+
+#[cfg(test)]
+mod review_write_tests {
+    use super::*;
+    use crate::{CompleteOpts, CreateTask};
+    use std::sync::mpsc;
+
+    #[test]
+    fn completion_checks_the_review_cycle_after_acquiring_its_write_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("kanban.db");
+        let db = KanbanDb::open(&path).unwrap();
+        let task = db
+            .create_task(
+                &CreateTask {
+                    title: "Review replaced while approval waits".into(),
+                    assignee: Some("worker".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        assert!(
+            db.request_review(&task.id, Some("initial report"), None, None, false, 2)
+                .unwrap()
+        );
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        db.conn
+            .lock()
+            .unwrap()
+            .busy_handler(Some(move |_| {
+                waiting_tx.send(()).is_ok()
+                    && committed_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            }))
+            .unwrap();
+
+        let mut other = Connection::open(&path).unwrap();
+        let handoff = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        // The task's latest committed cycle still has evidence while this
+        // writer closes that cycle and requests a new review without evidence.
+        append_event(&handoff, &task.id, "review_reopened", None, None, 3).unwrap();
+        append_event(&handoff, &task.id, "review_requested", None, None, 4).unwrap();
+
+        std::thread::scope(|scope| {
+            let approval = scope.spawn(|| db.complete_task(&task.id, &CompleteOpts::default(), 5));
+            waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            handoff.commit().unwrap();
+            committed_tx.send(()).unwrap();
+
+            assert!(matches!(
+                approval.join().unwrap(),
+                Err(KanbanError::EmptyCompletion { .. })
+            ));
+        });
+        assert_eq!(
+            db.get_task(&task.id).unwrap().unwrap().status,
+            TaskStatus::Review
+        );
+    }
 }

@@ -104,7 +104,13 @@
 //! BEFORE execution, so a concurrent same-key + same-body chat
 //! refuses with an explicit 409 `idempotency_in_flight` instead
 //! of running the starter a second time (the caller retries and
-//! then replays the settled outcome).
+//! then replays the settled outcome). Reservations carry an
+//! owner token: only the owning execution may settle or remove
+//! them, pending entries are exempt from cache eviction, and
+//! pending admission is capped separately (named 429
+//! `too_many_pending_idempotency`). A streaming disconnect only
+//! detaches the SSE writer — the spawned worker settles the
+//! reservation when it finishes.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -156,7 +162,16 @@ pub const MAX_RUN_IDEMPOTENCY_ENTRIES: usize = MAX_RETAINED_RUNS;
 /// retained-run cap as the admission ceiling.
 pub const MAX_LIVE_RUNS: usize = MAX_RETAINED_RUNS;
 /// Retained chat-completions idempotency entries; oldest first.
+/// Pending (in-flight) entries are exempt from this eviction:
+/// only the oldest settled entry evicts, so filling the cache
+/// can never drop a live reservation.
 pub const MAX_CHAT_IDEMPOTENCY_ENTRIES: usize = 1024;
+/// Live chat-idempotency reservations admitted at once. Pending
+/// entries are never evicted to make room, so admission is
+/// bounded separately: a new reservation past this cap refuses
+/// with a named 429 `too_many_pending_idempotency` instead of
+/// growing in-flight state without bound.
+pub const MAX_CHAT_PENDING_IDEMPOTENCY_ENTRIES: usize = 128;
 /// Per-run SSE replay backlog (upstream `_RunStream.BACKLOG_LIMIT`).
 pub const MAX_RUN_EVENT_BACKLOG: usize = 1000;
 /// Per-subscriber SSE queue (upstream `_RunStream.SUBSCRIBER_QUEUE_LIMIT`):
@@ -655,23 +670,34 @@ type CachedChatResponse = (u16, Vec<(String, String)>, Value);
 /// (409 `idempotency_in_flight` for the same fingerprint, 409
 /// `idempotency_key_conflict` for a different one) instead of
 /// executing the starter a second time. Completion replaces the
-/// pending entry with the settled outcome; a starter `Err` (or an
-/// abandoned stream) removes it so a retry executes fresh.
+/// pending entry with the settled outcome; a starter `Err`
+/// removes it so a retry executes fresh.
+///
+/// `owner_token` identifies the execution that owns a pending
+/// reservation. Settlement and removal only apply when the
+/// caller's token matches the current entry, so stale cleanup
+/// from an earlier execution can never settle or remove a newer
+/// reservation recorded under a reused key. Settled entries
+/// carry no token.
 #[derive(Clone)]
 struct ChatIdempotencyEntry {
     fingerprint: String,
     response: Option<CachedChatResponse>,
     outcome: Option<TurnOutcome>,
+    stream_session_headers: Option<HeaderMap>,
     pending: bool,
+    owner_token: Option<String>,
 }
 
 impl ChatIdempotencyEntry {
-    fn pending(fingerprint: String) -> Self {
+    fn pending(fingerprint: String, owner_token: String) -> Self {
         Self {
             fingerprint,
             response: None,
             outcome: None,
+            stream_session_headers: None,
             pending: true,
+            owner_token: Some(owner_token),
         }
     }
 
@@ -684,7 +710,9 @@ impl ChatIdempotencyEntry {
             fingerprint,
             response,
             outcome,
+            stream_session_headers: None,
             pending: false,
+            owner_token: None,
         }
     }
 }
@@ -694,7 +722,9 @@ impl ChatIdempotencyEntry {
 /// the caller now holds.
 enum ChatIdempotencyDecision {
     Replay(Box<ChatIdempotencyEntry>),
-    Reserved,
+    /// Fresh in-flight reservation; the payload is its owner
+    /// token, which alone may settle or remove it.
+    Reserved(String),
 }
 
 impl ApiServerState {
@@ -859,27 +889,27 @@ impl ApiServerState {
     }
 
     /// Drop every run-idempotency entry pointing at `run_id`
-    /// (coupled retention, see [`Self::evict_runs`]).
+    /// (coupled retention, see [`Self::evict_runs`]). Holds
+    /// `idempotency -> idempotency_order` together so a concurrent
+    /// insert cannot lose its order entry.
     fn remove_idempotency_for_run(&self, run_id: &str) {
-        let victims: Vec<String> = {
-            let mut idem = self.idempotency.lock().expect("idempotency lock");
-            let victims: Vec<String> = idem
-                .iter()
-                .filter(|(_, (_, existing_run_id))| existing_run_id == run_id)
-                .map(|(key, _)| key.clone())
-                .collect();
-            for victim in &victims {
-                idem.remove(victim);
-            }
-            victims
-        };
-        if !victims.is_empty() {
-            let mut order = self
-                .idempotency_order
-                .lock()
-                .expect("idempotency order lock");
-            order.retain(|key| !victims.contains(key));
+        let mut idem = self.idempotency.lock().expect("idempotency lock");
+        let victims: Vec<String> = idem
+            .iter()
+            .filter(|(_, (_, existing_run_id))| existing_run_id == run_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if victims.is_empty() {
+            return;
         }
+        for victim in &victims {
+            idem.remove(victim);
+        }
+        let mut order = self
+            .idempotency_order
+            .lock()
+            .expect("idempotency order lock");
+        order.retain(|key| !victims.contains(key));
     }
 
     /// Record one run-idempotency reservation, evicting oldest
@@ -889,41 +919,41 @@ impl ApiServerState {
         {
             let mut idem = self.idempotency.lock().expect("idempotency lock");
             idem.insert(scoped_key.clone(), (fingerprint, run_id));
+            self.idempotency_order
+                .lock()
+                .expect("idempotency order lock")
+                .push_back(scoped_key);
         }
-        self.idempotency_order
-            .lock()
-            .expect("idempotency order lock")
-            .push_back(scoped_key.clone());
         self.evict_run_idempotency();
     }
 
+    /// Evict oldest run-idempotency entries past the cap, but
+    /// only entries whose run is terminal or gone (coupled
+    /// retention, see [`Self::evict_runs`]): an entry pointing at
+    /// a live run is never evicted, so filling the cache cannot
+    /// drop a live run's reservation and let a replay execute
+    /// the starter a second time. If every entry points at a
+    /// live run the map temporarily exceeds the cap.
+    /// Strict lock order: `runs -> idempotency -> idempotency_order`.
     fn evict_run_idempotency(&self) {
-        loop {
-            let victim = {
-                let idem = self.idempotency.lock().expect("idempotency lock");
-                if idem.len() <= MAX_RUN_IDEMPOTENCY_ENTRIES {
-                    break;
-                }
-                self.idempotency_order
-                    .lock()
-                    .expect("idempotency order lock")
-                    .front()
-                    .cloned()
+        let runs = self.runs.lock().expect("runs lock");
+        let mut idem = self.idempotency.lock().expect("idempotency lock");
+        if idem.len() <= MAX_RUN_IDEMPOTENCY_ENTRIES {
+            return;
+        }
+        let mut order = self
+            .idempotency_order
+            .lock()
+            .expect("idempotency order lock");
+        while idem.len() > MAX_RUN_IDEMPOTENCY_ENTRIES {
+            let Some(pos) = order.iter().position(|key| {
+                idem.get(key)
+                    .is_some_and(|(_, run_id)| runs.get(run_id).is_none_or(|r| r.is_terminal()))
+            }) else {
+                break;
             };
-            let Some(victim) = victim else { break };
-            self.idempotency
-                .lock()
-                .expect("idempotency lock")
-                .remove(&victim);
-            let mut order = self
-                .idempotency_order
-                .lock()
-                .expect("idempotency order lock");
-            if order.front() == Some(&victim) {
-                order.pop_front();
-            } else if let Some(pos) = order.iter().position(|id| *id == victim) {
-                order.remove(pos);
-            }
+            let victim = order.remove(pos).expect("valid index");
+            idem.remove(&victim);
         }
     }
 
@@ -940,6 +970,21 @@ impl ApiServerState {
         stream: bool,
     ) -> Result<ChatIdempotencyDecision, ApiError> {
         let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+        let pending_count = cache.values().filter(|entry| entry.pending).count();
+        let pending_full = || {
+            error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "Too many in-flight chat requests holding idempotency \
+                     reservations: admission is capped at \
+                     {MAX_CHAT_PENDING_IDEMPOTENCY_ENTRIES} pending reservations; \
+                     retry after one settles"
+                ),
+                "server_error",
+                None,
+                Some("too_many_pending_idempotency"),
+            )
+        };
         match cache.get(scoped_key).cloned() {
             Some(entry) if entry.fingerprint != fingerprint => Err(error_response(
                 StatusCode::CONFLICT,
@@ -960,12 +1005,23 @@ impl ApiServerState {
                     // Settled streaming-origin entry with no
                     // non-streaming wire replay: re-reserve the
                     // key in-flight so this execution is
-                    // single-flight too, then run fresh.
+                    // single-flight too, then run fresh. The
+                    // re-reservation counts against the pending
+                    // cap and carries a fresh owner token; the
+                    // unwired refusal leaves the settled entry
+                    // untouched.
+                    if self.starter.is_unwired() {
+                        return Err(unwired_refusal());
+                    }
+                    if pending_count >= MAX_CHAT_PENDING_IDEMPOTENCY_ENTRIES {
+                        return Err(pending_full());
+                    }
+                    let owner_token = self.mint_id("idem_", 32);
                     cache.insert(
                         scoped_key.to_owned(),
-                        ChatIdempotencyEntry::pending(fingerprint.to_owned()),
+                        ChatIdempotencyEntry::pending(fingerprint.to_owned(), owner_token.clone()),
                     );
-                    Ok(ChatIdempotencyDecision::Reserved)
+                    Ok(ChatIdempotencyDecision::Reserved(owner_token))
                 } else {
                     Ok(ChatIdempotencyDecision::Replay(Box::new(entry)))
                 }
@@ -974,32 +1030,40 @@ impl ApiServerState {
                 if self.starter.is_unwired() {
                     return Err(unwired_refusal());
                 }
+                if pending_count >= MAX_CHAT_PENDING_IDEMPOTENCY_ENTRIES {
+                    return Err(pending_full());
+                }
+                let owner_token = self.mint_id("idem_", 32);
                 cache.insert(
                     scoped_key.to_owned(),
-                    ChatIdempotencyEntry::pending(fingerprint.to_owned()),
+                    ChatIdempotencyEntry::pending(fingerprint.to_owned(), owner_token.clone()),
                 );
-                drop(cache);
                 self.chat_idempotency_order
                     .lock()
                     .expect("chat idempotency order lock")
                     .push_back(scoped_key.to_owned());
+                drop(cache);
                 self.evict_chat_idempotency();
-                Ok(ChatIdempotencyDecision::Reserved)
+                Ok(ChatIdempotencyDecision::Reserved(owner_token))
             }
         }
     }
 
-    /// Remove a still-pending chat reservation (starter `Err`,
-    /// abandoned stream, cancelled handler): a settled entry is
-    /// left untouched, so callers may invoke this unconditionally
-    /// on every exit path.
-    fn remove_pending_chat_idempotency(&self, scoped_key: &str) {
-        let removed = {
-            let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
-            match cache.get(scoped_key) {
-                Some(entry) if entry.pending => cache.remove(scoped_key).is_some(),
-                _ => false,
+    /// Remove a still-pending chat reservation owned by
+    /// `owner_token` (starter `Err`, cancelled handler): a
+    /// settled entry, a reservation owned by a different
+    /// execution, or a missing entry is left untouched, so
+    /// stale cleanup from an earlier execution can never
+    /// remove a newer reservation under a reused key.
+    /// Holds `chat_idempotency -> chat_idempotency_order` together
+    /// so a concurrent re-insertion cannot lose its order entry.
+    fn remove_pending_chat_idempotency(&self, scoped_key: &str, owner_token: &str) {
+        let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+        let removed = match cache.get(scoped_key) {
+            Some(entry) if entry.pending && entry.owner_token.as_deref() == Some(owner_token) => {
+                cache.remove(scoped_key).is_some()
             }
+            _ => false,
         };
         if removed {
             let mut order = self
@@ -1010,52 +1074,84 @@ impl ApiServerState {
         }
     }
 
-    /// Store one completed chat-idempotency response, replacing
-    /// any pending reservation for the key, evicting oldest
-    /// entries past [`MAX_CHAT_IDEMPOTENCY_ENTRIES`].
+    /// Settle the pending reservation owned by `owner_token`
+    /// with a completed entry. Returns `false` (and stores
+    /// nothing) when the current entry is not that owner's
+    /// pending reservation — e.g. a stale finisher whose key
+    /// was reused by a newer execution.
+    fn settle_chat_idempotency(
+        &self,
+        scoped_key: &str,
+        owner_token: &str,
+        entry: ChatIdempotencyEntry,
+    ) -> bool {
+        let settled = {
+            let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+            match cache.get(scoped_key) {
+                Some(current)
+                    if current.pending && current.owner_token.as_deref() == Some(owner_token) =>
+                {
+                    cache.insert(scoped_key.to_owned(), entry);
+                    // Retention age starts when a response can first be replayed.
+                    let mut order = self
+                        .chat_idempotency_order
+                        .lock()
+                        .expect("chat idempotency order lock");
+                    order.retain(|queued| queued != scoped_key);
+                    order.push_back(scoped_key.to_owned());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if settled {
+            self.evict_chat_idempotency();
+        }
+        settled
+    }
+
+    /// Test-only direct insertion of a settled entry (cache
+    /// filling); production settlement goes through
+    /// [`Self::settle_chat_idempotency`].
+    #[cfg(test)]
     fn insert_chat_idempotency(&self, scoped_key: String, entry: ChatIdempotencyEntry) {
-        let is_new = {
+        {
             let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
             let is_new = !cache.contains_key(&scoped_key);
             cache.insert(scoped_key.clone(), entry);
-            is_new
-        };
-        if is_new {
-            self.chat_idempotency_order
-                .lock()
-                .expect("chat idempotency order lock")
-                .push_back(scoped_key.clone());
+            if is_new {
+                self.chat_idempotency_order
+                    .lock()
+                    .expect("chat idempotency order lock")
+                    .push_back(scoped_key);
+            }
         }
         self.evict_chat_idempotency();
     }
 
+    /// Evict oldest settled entries past
+    /// [`MAX_CHAT_IDEMPOTENCY_ENTRIES`]. Pending entries are
+    /// exempt: the scan skips them wherever they sit in the
+    /// order. Holds `chat_idempotency -> chat_idempotency_order`
+    /// atomically.
     fn evict_chat_idempotency(&self) {
-        loop {
-            let victim = {
-                let cache = self.chat_idempotency.lock().expect("chat idempotency lock");
-                if cache.len() <= MAX_CHAT_IDEMPOTENCY_ENTRIES {
-                    break;
-                }
-                self.chat_idempotency_order
-                    .lock()
-                    .expect("chat idempotency order lock")
-                    .front()
-                    .cloned()
+        let mut cache = self.chat_idempotency.lock().expect("chat idempotency lock");
+        if cache.len() <= MAX_CHAT_IDEMPOTENCY_ENTRIES {
+            return;
+        }
+        let mut order = self
+            .chat_idempotency_order
+            .lock()
+            .expect("chat idempotency order lock");
+        while cache.len() > MAX_CHAT_IDEMPOTENCY_ENTRIES {
+            let Some(pos) = order
+                .iter()
+                .position(|key| cache.get(key).is_some_and(|entry| !entry.pending))
+            else {
+                break;
             };
-            let Some(victim) = victim else { break };
-            self.chat_idempotency
-                .lock()
-                .expect("chat idempotency lock")
-                .remove(&victim);
-            let mut order = self
-                .chat_idempotency_order
-                .lock()
-                .expect("chat idempotency order lock");
-            if order.front() == Some(&victim) {
-                order.pop_front();
-            } else if let Some(pos) = order.iter().position(|id| *id == victim) {
-                order.remove(pos);
-            }
+            let victim = order.remove(pos).expect("valid index");
+            cache.remove(&victim);
         }
     }
 
@@ -1758,19 +1854,75 @@ async fn drive_run(starter: Arc<dyn RunStarter>, record: Arc<RunRecord>, request
     }
 }
 
+/// Chat-idempotency settlement owned by the spawned turn task:
+/// the reservation (scoped key + owner token + fingerprint) the
+/// worker settles when execution finishes, whether or not the
+/// SSE response is still attached.
+struct ChatSettlement {
+    state: ApiServerState,
+    scoped_key: String,
+    owner_token: String,
+    fingerprint: String,
+    session_headers: HeaderMap,
+}
+
 /// Spawn a turn execution for a chat request and return its event
 /// channel plus outcome handle (upstream `_spawn_stream_agent`).
+/// When `settlement` is present the spawned task holds the
+/// pending-reservation guard and settles the reservation itself
+/// before returning the outcome: a client disconnect only
+/// detaches the SSE writer (the event receiver drops; the
+/// starter's send errors are non-fatal), so the reservation
+/// survives until the worker finishes and a retry replays the
+/// settled outcome instead of executing twice.
 fn spawn_turn(
     starter: Arc<dyn RunStarter>,
     request: TurnRequest,
     cancel: CancelFlag,
+    settlement: Option<ChatSettlement>,
 ) -> (
     mpsc::Receiver<TurnEvent>,
     tokio::task::JoinHandle<Result<TurnOutcome, String>>,
 ) {
     let (events_tx, events_rx) = mpsc::channel::<TurnEvent>(TURN_EVENT_QUEUE_LIMIT);
-    let handle =
-        tokio::spawn(async move { starter.execute_turn(request, events_tx, cancel).await });
+    let pending_guard = settlement.as_ref().map(|settlement| {
+        PendingChatGuard(
+            settlement.state.clone(),
+            settlement.scoped_key.clone(),
+            settlement.owner_token.clone(),
+        )
+    });
+    let handle = tokio::spawn(async move {
+        let _pending_guard = pending_guard;
+        let result = starter.execute_turn(request, events_tx, cancel).await;
+        if let Some(settlement) = &settlement {
+            match &result {
+                Ok(outcome) => {
+                    settlement.state.settle_chat_idempotency(
+                        &settlement.scoped_key,
+                        &settlement.owner_token,
+                        ChatIdempotencyEntry {
+                            stream_session_headers: Some(settlement.session_headers.clone()),
+                            ..ChatIdempotencyEntry::completed(
+                                settlement.fingerprint.clone(),
+                                None,
+                                Some(outcome.clone()),
+                            )
+                        },
+                    );
+                }
+                Err(_) => {
+                    // Starter `Err` is never cached: release the
+                    // reservation so a retry executes fresh.
+                    settlement.state.remove_pending_chat_idempotency(
+                        &settlement.scoped_key,
+                        &settlement.owner_token,
+                    );
+                }
+            }
+        }
+        result
+    });
     (events_rx, handle)
 }
 
@@ -1912,24 +2064,26 @@ impl Drop for CancelGuard {
 }
 
 /// Releases a chat-idempotency in-flight reservation when its
-/// owner goes away without settling (starter `Err`, abandoned
-/// stream, cancelled handler). Settled entries are untouched
-/// (see `remove_pending_chat_idempotency`), so this is safe to
-/// hold across the whole execution and drop at scope exit.
-struct PendingChatGuard(ApiServerState, String);
+/// owner goes away without settling (starter `Err`, cancelled
+/// handler, panicked worker). Removal is owner-token checked
+/// and settled entries are untouched (see
+/// `remove_pending_chat_idempotency`), so this is safe to hold
+/// across the whole execution and drop at scope exit — and a
+/// stale guard can never remove a newer reservation under a
+/// reused key. For streaming turns the guard lives in the
+/// spawned worker task (see [`spawn_turn`]), never in the SSE
+/// stream state, so a client disconnect cannot release the
+/// reservation while the turn may still run.
+struct PendingChatGuard(ApiServerState, String, String);
 
 impl Drop for PendingChatGuard {
     fn drop(&mut self) {
-        self.0.remove_pending_chat_idempotency(&self.1);
+        self.0.remove_pending_chat_idempotency(&self.1, &self.2);
     }
 }
 
 struct ChatStreamState {
     rx: Option<mpsc::Receiver<TurnEvent>>,
-    /// Chat-idempotency insertion on successful completion:
-    /// (state, scoped key, fingerprint). `None` for unkeyed or
-    /// replayed streams.
-    idem_insert: Option<(ApiServerState, String, String)>,
     handle: Option<tokio::task::JoinHandle<Result<TurnOutcome, String>>>,
     completion_id: String,
     model: String,
@@ -1940,10 +2094,11 @@ struct ChatStreamState {
     finished: Option<FinishedTurn>,
     done_sent: bool,
     ended: bool,
-    _guard: CancelGuard,
-    /// Releases the in-flight chat reservation if this stream is
-    /// abandoned before completion (no-op once settled).
-    _pending_guard: Option<PendingChatGuard>,
+    /// Cancels the turn when the SSE stream drops, for streams
+    /// with no worker-owned settlement. Keyed fresh streams
+    /// hold `None` here: disconnect only detaches the writer
+    /// and the worker settles the reservation when it finishes.
+    _guard: Option<CancelGuard>,
 }
 
 fn chunk_sse_event(chunk: &Value) -> Event {
@@ -2064,10 +2219,14 @@ async fn chat_completions_inner(
     // after the first request settles, a retry replays instead.
     let mut chat_replay: Option<ChatIdempotencyEntry> = None;
     let mut chat_reserved = false;
+    let mut chat_owner_token: Option<String> = None;
     if let Some(scoped) = &chat_idem_scoped {
         match state.decide_chat_idempotency(scoped, &chat_fingerprint, stream)? {
             ChatIdempotencyDecision::Replay(entry) => chat_replay = Some(*entry),
-            ChatIdempotencyDecision::Reserved => chat_reserved = true,
+            ChatIdempotencyDecision::Reserved(owner_token) => {
+                chat_reserved = true;
+                chat_owner_token = Some(owner_token);
+            }
         }
     }
 
@@ -2095,10 +2254,19 @@ async fn chat_completions_inner(
 
     if stream {
         let cancel = CancelFlag::new();
+        let session_headers = chat_replay
+            .as_ref()
+            .and_then(|entry| entry.stream_session_headers.clone())
+            .unwrap_or_else(|| chat_session_headers(&session_id, session_key.as_deref()));
         // Idempotent replay: synthesize the same SSE sequence from
         // the cached outcome (role chunk, fallback content, finish
         // chunk) without running the starter again.
-        let (rx, handle, idem_insert) = match &chat_replay {
+        // A fresh keyed turn settles inside the spawned worker:
+        // neither the pending guard nor the disconnect-cancel
+        // guard lives in the stream state, so dropping this
+        // response only detaches the SSE writer.
+        let keyed_fresh = chat_replay.is_none() && chat_idem_scoped.is_some();
+        let (rx, handle) = match &chat_replay {
             Some(entry) => {
                 let outcome = entry.outcome.clone().unwrap_or(TurnOutcome {
                     text: String::new(),
@@ -2113,22 +2281,24 @@ async fn chat_completions_inner(
                 });
                 let (_tx, rx) = mpsc::channel::<TurnEvent>(1);
                 let handle = tokio::spawn(async move { Ok::<TurnOutcome, String>(outcome) });
-                (rx, handle, None)
+                (rx, handle)
             }
             None => {
-                let (rx, handle) = spawn_turn(state.starter.clone(), request, cancel.clone());
-                let insert = chat_idem_scoped
-                    .clone()
-                    .map(|scoped| (state.clone(), scoped, chat_fingerprint.clone()));
-                (rx, handle, insert)
+                let settlement = match (&chat_idem_scoped, &chat_owner_token) {
+                    (Some(scoped), Some(owner_token)) => Some(ChatSettlement {
+                        state: state.clone(),
+                        scoped_key: scoped.clone(),
+                        owner_token: owner_token.clone(),
+                        fingerprint: chat_fingerprint.clone(),
+                        session_headers: session_headers.clone(),
+                    }),
+                    _ => None,
+                };
+                spawn_turn(state.starter.clone(), request, cancel.clone(), settlement)
             }
         };
-        let pending_guard = idem_insert
-            .as_ref()
-            .map(|(idem_state, scoped, _)| PendingChatGuard(idem_state.clone(), scoped.clone()));
         let stream_state = ChatStreamState {
             rx: Some(rx),
-            idem_insert,
             handle: Some(handle),
             completion_id: completion_id.clone(),
             model: model.clone(),
@@ -2139,8 +2309,11 @@ async fn chat_completions_inner(
             finished: None,
             done_sent: false,
             ended: false,
-            _guard: CancelGuard(cancel),
-            _pending_guard: pending_guard,
+            _guard: if keyed_fresh {
+                None
+            } else {
+                Some(CancelGuard(cancel))
+            },
         };
         let sse_stream = futures::stream::unfold(stream_state, |mut st| async move {
             loop {
@@ -2330,24 +2503,14 @@ async fn chat_completions_inner(
                         {
                             st.fallback_text = Some(finished.outcome.text.clone());
                         }
-                        if finished.starter_error.is_none()
-                            && let Some((idem_state, scoped, fingerprint)) = st.idem_insert.take()
-                        {
-                            idem_state.insert_chat_idempotency(
-                                scoped,
-                                ChatIdempotencyEntry::completed(
-                                    fingerprint,
-                                    None,
-                                    Some(finished.outcome.clone()),
-                                ),
-                            );
-                        } else if finished.starter_error.is_some()
-                            && let Some((idem_state, scoped, _)) = st.idem_insert.take()
-                        {
-                            // Starter `Err` is never cached: release
-                            // the reservation so a retry executes.
-                            idem_state.remove_pending_chat_idempotency(&scoped);
-                        }
+                        // Chat-idempotency settlement already
+                        // happened inside the spawned worker
+                        // before it returned this outcome (see
+                        // `spawn_turn`): a starter `Err` outcome
+                        // released the reservation there, a
+                        // success settled it. Nothing to do here
+                        // — and if this stream was dropped first,
+                        // the worker still settles on finish.
                         st.finished = Some(finished);
                         // Loop: emit fallback, then finish, then DONE.
                     }
@@ -2360,10 +2523,7 @@ async fn chat_completions_inner(
                 .text("keepalive"),
         );
         let mut response = sse.into_response();
-        let echo = provided_session_id.unwrap_or_else(|| session_id.clone());
-        response
-            .headers_mut()
-            .extend(chat_session_headers(&echo, session_key.as_deref()));
+        response.headers_mut().extend(session_headers);
         return Ok(response);
     }
 
@@ -2389,9 +2549,14 @@ async fn chat_completions_inner(
     // `Err` below, or this handler being cancelled); settled
     // inserts replace the pending entry, so its drop no-ops.
     let _pending_guard = if chat_reserved {
-        chat_idem_scoped
-            .as_ref()
-            .map(|scoped| PendingChatGuard(state.clone(), scoped.clone()))
+        match (&chat_idem_scoped, &chat_owner_token) {
+            (Some(scoped), Some(owner_token)) => Some(PendingChatGuard(
+                state.clone(),
+                scoped.clone(),
+                owner_token.clone(),
+            )),
+            _ => None,
+        }
     } else {
         None
     };
@@ -2433,9 +2598,10 @@ async fn chat_completions_inner(
             "x-hermes-partial",
             if outcome.partial { "true" } else { "false" },
         );
-        if let Some(scoped) = &chat_idem_scoped {
-            state.insert_chat_idempotency(
-                scoped.clone(),
+        if let (Some(scoped), Some(owner_token)) = (&chat_idem_scoped, &chat_owner_token) {
+            state.settle_chat_idempotency(
+                scoped,
+                owner_token,
                 ChatIdempotencyEntry::completed(
                     chat_fingerprint.clone(),
                     Some((
@@ -2479,9 +2645,10 @@ async fn chat_completions_inner(
             insert_header(&mut response_headers, "x-hermes-error", &truncated);
         }
     }
-    if let Some(scoped) = &chat_idem_scoped {
-        state.insert_chat_idempotency(
-            scoped.clone(),
+    if let (Some(scoped), Some(owner_token)) = (&chat_idem_scoped, &chat_owner_token) {
+        state.settle_chat_idempotency(
+            scoped,
+            owner_token,
             ChatIdempotencyEntry::completed(
                 chat_fingerprint.clone(),
                 Some((
@@ -4673,6 +4840,355 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn stale_owner_guard_cannot_remove_newer_reservation() {
+        let state = ApiServerState::new(ScriptedTurnStarter::new(), TEST_KEY, "hermes-test");
+        let key = "chat\0scope\0reuse-key";
+        let token1 = match state
+            .decide_chat_idempotency(key, "fp", false)
+            .ok()
+            .expect("first reservation")
+        {
+            ChatIdempotencyDecision::Reserved(token) => token,
+            ChatIdempotencyDecision::Replay(_) => panic!("first decide must reserve"),
+        };
+        // First execution cleans up and its key is reused by a
+        // newer reservation before the stale guard drops.
+        state.remove_pending_chat_idempotency(key, &token1);
+        let token2 = match state
+            .decide_chat_idempotency(key, "fp", false)
+            .ok()
+            .expect("second reservation")
+        {
+            ChatIdempotencyDecision::Reserved(token) => token,
+            ChatIdempotencyDecision::Replay(_) => panic!("second decide must reserve"),
+        };
+        assert_ne!(token1, token2, "each reservation mints a fresh token");
+        drop(PendingChatGuard(
+            state.clone(),
+            key.to_owned(),
+            token1.clone(),
+        ));
+        {
+            let cache = state
+                .chat_idempotency
+                .lock()
+                .expect("chat idempotency lock");
+            let entry = cache.get(key).expect("newer reservation retained");
+            assert!(entry.pending, "stale guard drop must not remove it");
+            assert_eq!(entry.owner_token.as_deref(), Some(token2.as_str()));
+        }
+        // A stale finisher cannot settle the newer reservation,
+        // and its token-checked removal is a no-op.
+        assert!(
+            !state.settle_chat_idempotency(
+                key,
+                &token1,
+                ChatIdempotencyEntry::completed(
+                    "fp".to_owned(),
+                    None,
+                    Some(scripted_outcome("stale")),
+                ),
+            ),
+            "stale token must not settle"
+        );
+        state.remove_pending_chat_idempotency(key, &token1);
+        assert!(
+            state
+                .chat_idempotency
+                .lock()
+                .expect("chat idempotency lock")
+                .get(key)
+                .is_some_and(|entry| entry.pending),
+            "newer reservation still pending"
+        );
+        // The owning execution settles normally; a later
+        // token-checked removal leaves the settled entry alone.
+        assert!(
+            state.settle_chat_idempotency(
+                key,
+                &token2,
+                ChatIdempotencyEntry::completed(
+                    "fp".to_owned(),
+                    None,
+                    Some(scripted_outcome("fresh")),
+                ),
+            )
+        );
+        state.remove_pending_chat_idempotency(key, &token2);
+        let cache = state
+            .chat_idempotency
+            .lock()
+            .expect("chat idempotency lock");
+        assert!(
+            cache.get(key).is_some_and(|entry| !entry.pending),
+            "settled entry retained"
+        );
+    }
+
+    #[test]
+    fn pending_chat_reservation_cap_refuses_excess_with_named_429() {
+        let state = ApiServerState::new(ScriptedTurnStarter::new(), TEST_KEY, "hermes-test");
+        for i in 0..MAX_CHAT_PENDING_IDEMPOTENCY_ENTRIES {
+            let key = format!("chat\0scope\0cap-{i}");
+            match state
+                .decide_chat_idempotency(&key, "fp", false)
+                .ok()
+                .expect("reservation within cap")
+            {
+                ChatIdempotencyDecision::Reserved(_) => {}
+                ChatIdempotencyDecision::Replay(_) => panic!("fresh key must reserve"),
+            }
+        }
+        let overflow = state
+            .decide_chat_idempotency("chat\0scope\0cap-overflow", "fp", false)
+            .err()
+            .expect("overflow must refuse");
+        assert_eq!(overflow.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            overflow.body["error"]["code"],
+            "too_many_pending_idempotency"
+        );
+        let cache = state
+            .chat_idempotency
+            .lock()
+            .expect("chat idempotency lock");
+        assert!(
+            !cache.contains_key("chat\0scope\0cap-overflow"),
+            "refused admission leaves no reservation"
+        );
+    }
+
+    #[test]
+    fn run_idempotency_eviction_skips_live_run_entry() {
+        let state = ApiServerState::new(ScriptedTurnStarter::new(), TEST_KEY, "hermes-test");
+        state.insert_run(Arc::new(RunRecord::new(
+            "run_live_keep".to_owned(),
+            "sess".to_owned(),
+            None,
+            "hermes-test".to_owned(),
+        )));
+        state.insert_run_idempotency(
+            "run\0scope\0live-key".to_owned(),
+            "fp".to_owned(),
+            "run_live_keep".to_owned(),
+        );
+        for i in 0..MAX_RUN_IDEMPOTENCY_ENTRIES {
+            state.insert_run_idempotency(
+                format!("run\0scope\0filler-{i}"),
+                "fp".to_owned(),
+                format!("run_missing_{i}"),
+            );
+        }
+        let idem = state.idempotency.lock().expect("idempotency lock");
+        assert_eq!(idem.len(), MAX_RUN_IDEMPOTENCY_ENTRIES);
+        assert!(
+            idem.contains_key("run\0scope\0live-key"),
+            "live run's idempotency entry is never evicted"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_chat_reservation_survives_cache_eviction() {
+        let gated = GatedTurnStarter::new();
+        let seen = gated.seen.clone();
+        let entered = gated.entered.clone();
+        let release = gated.release.clone();
+        let starter: Arc<dyn RunStarter> = gated;
+        let state = ApiServerState::new(starter, TEST_KEY, "hermes-test");
+        let shared = state.clone();
+        let scoped = format!("chat\0{}\0chat-key-evict-pending", shared.principal_scope());
+        let (base, server) = bind_state(state).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/chat/completions");
+        let body = serde_json::json!({
+            "messages": [{ "role": "user", "content": "gated hello" }]
+        });
+
+        let first_client = client.clone();
+        let first_url = url.clone();
+        let first_body = body.clone();
+        let first = tokio::spawn(async move {
+            first_client
+                .post(&first_url)
+                .header("authorization", bearer())
+                .header("idempotency-key", "chat-key-evict-pending")
+                .json(&first_body)
+                .send()
+                .await
+                .expect("first chat")
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("starter entered within deadline");
+
+        // Flood the cache well past its cap with settled
+        // entries: the pending reservation (oldest in the
+        // order) must be skipped, never evicted.
+        for i in 0..(MAX_CHAT_IDEMPOTENCY_ENTRIES + 16) {
+            shared.insert_chat_idempotency(
+                format!("chat\0filler-{i}"),
+                ChatIdempotencyEntry::completed(
+                    "fp-filler".to_owned(),
+                    None,
+                    Some(scripted_outcome("filler")),
+                ),
+            );
+        }
+        {
+            let cache = shared
+                .chat_idempotency
+                .lock()
+                .expect("chat idempotency lock");
+            let entry = cache
+                .get(&scoped)
+                .expect("pending reservation survived eviction flood");
+            assert!(entry.pending);
+        }
+
+        let duplicate = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-evict-pending")
+            .json(&body)
+            .send()
+            .await
+            .expect("duplicate chat");
+        assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
+        let duplicate_body: Value = duplicate.json().await.expect("duplicate json");
+        assert_eq!(duplicate_body["error"]["code"], "idempotency_in_flight");
+        assert_eq!(
+            seen.lock().expect("seen lock").len(),
+            1,
+            "retry after eviction flood must not re-execute"
+        );
+
+        release.notify_one();
+        let first_resp = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first chat settled")
+            .expect("first chat task");
+        assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+
+        let replay = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-evict-pending")
+            .json(&body)
+            .send()
+            .await
+            .expect("settled replay");
+        assert_eq!(replay.status(), reqwest::StatusCode::OK);
+        assert_eq!(replay.headers()["idempotency-replayed"], "true");
+        assert_eq!(seen.lock().expect("seen lock").len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stream_disconnect_detaches_writer_worker_still_settles() {
+        let gated = GatedTurnStarter::new();
+        let seen = gated.seen.clone();
+        let entered = gated.entered.clone();
+        let release = gated.release.clone();
+        let starter: Arc<dyn RunStarter> = gated;
+        let state = ApiServerState::new(starter, TEST_KEY, "hermes-test");
+        let shared = state.clone();
+        let scoped = format!("chat\0{}\0chat-key-disconnect", shared.principal_scope());
+        let (base, server) = bind_state(state).await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/chat/completions");
+        let body = serde_json::json!({
+            "stream": true,
+            "messages": [{ "role": "user", "content": "gated hello" }]
+        });
+
+        let resp = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-disconnect")
+            .json(&body)
+            .send()
+            .await
+            .expect("stream chat");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("starter entered within deadline");
+        // Read the role chunk, then drop the stream: the
+        // client disconnect detaches only the SSE writer.
+        let first_body = read_stream_until(resp.bytes_stream(), "assistant").await;
+        assert!(first_body.contains("assistant"), "{first_body}");
+
+        {
+            let cache = shared
+                .chat_idempotency
+                .lock()
+                .expect("chat idempotency lock");
+            let entry = cache
+                .get(&scoped)
+                .expect("reservation retained after disconnect");
+            assert!(entry.pending, "disconnect must not release it");
+        }
+        let duplicate = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-disconnect")
+            .json(&body)
+            .send()
+            .await
+            .expect("duplicate chat");
+        assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
+        let duplicate_body: Value = duplicate.json().await.expect("duplicate json");
+        assert_eq!(duplicate_body["error"]["code"], "idempotency_in_flight");
+        assert_eq!(
+            seen.lock().expect("seen lock").len(),
+            1,
+            "retry after disconnect must not re-execute"
+        );
+
+        release.notify_one();
+        // The detached worker settles the reservation itself.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let settled = {
+                let cache = shared
+                    .chat_idempotency
+                    .lock()
+                    .expect("chat idempotency lock");
+                cache.get(&scoped).is_some_and(|entry| !entry.pending)
+            };
+            if settled {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker never settled the reservation after disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let replay = client
+            .post(&url)
+            .header("authorization", bearer())
+            .header("idempotency-key", "chat-key-disconnect")
+            .json(&body)
+            .send()
+            .await
+            .expect("settled replay");
+        assert_eq!(replay.status(), reqwest::StatusCode::OK);
+        let replay_body = read_stream_until(replay.bytes_stream(), "[DONE]").await;
+        assert!(
+            replay_body.contains("gated hello"),
+            "settled outcome replays: {replay_body}"
+        );
+        assert_eq!(
+            seen.lock().expect("seen lock").len(),
+            1,
+            "starter ran exactly once across disconnect and replay"
+        );
+        server.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn sse_stale_cursor_gets_backlog_gap_on_connect() {
         let state = keyed_state(ScriptedTurnStarter::new());
@@ -4758,5 +5274,165 @@ mod tests {
             body.trim_end().ends_with("[DONE]") || !body.contains("run.completed"),
             "stream closed after the gap without a terminal event: {body}"
         );
+    }
+
+    #[test]
+    fn unpolled_stream_worker_releases_its_reservation_when_dropped() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let key = "chat\0scope\0unpolled";
+        let Ok(ChatIdempotencyDecision::Reserved(owner_token)) =
+            state.decide_chat_idempotency(key, "fp", true)
+        else {
+            panic!("first request should reserve");
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        {
+            let _entered = runtime.enter();
+            spawn_turn(
+                state.starter.clone(),
+                TurnRequest {
+                    system_prompt: None,
+                    history: vec![],
+                    user_message: "unpolled".into(),
+                    image_urls: vec![],
+                    session_id: "session".into(),
+                    history_from_session: false,
+                    session_key: None,
+                    model: None,
+                    principal_scope: state.principal_scope(),
+                },
+                CancelFlag::new(),
+                Some(ChatSettlement {
+                    state: state.clone(),
+                    scoped_key: key.into(),
+                    owner_token,
+                    fingerprint: "fp".into(),
+                    session_headers: chat_session_headers("session", None),
+                }),
+            );
+        }
+        // A current-thread runtime dropped before block_on has never
+        // polled the worker, but cancellation still releases the key.
+        drop(runtime);
+        assert!(matches!(
+            state.decide_chat_idempotency(key, "fp", true),
+            Ok(ChatIdempotencyDecision::Reserved(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn settled_stream_replay_echoes_the_original_session_headers() {
+        let starter = ScriptedTurnStarter::with_session_id("a-different-outcome-session");
+        let state = keyed_state(starter.clone());
+        let mut headers = HeaderMap::new();
+        insert_header(&mut headers, "authorization", &bearer());
+        insert_header(&mut headers, "idempotency-key", "stream-session");
+        let body = Bytes::from_static(
+            br#"{"stream":true,"messages":[{"role":"user","content":"noevents"}]}"#,
+        );
+        let original = chat_completions_inner(state.clone(), headers.clone(), body.clone())
+            .await
+            .map_err(|err| err.status)
+            .expect("original stream");
+        let original_session = original.headers()["x-hermes-session-id"].clone();
+        let original_body = axum::body::to_bytes(original.into_body(), usize::MAX)
+            .await
+            .expect("settled stream body");
+        assert!(String::from_utf8_lossy(&original_body).contains("[DONE]"));
+
+        let replay = chat_completions_inner(state, headers, body)
+            .await
+            .map_err(|err| err.status)
+            .expect("replayed stream");
+        assert_eq!(replay.headers()["x-hermes-session-id"], original_session);
+        assert!(!replay.headers().contains_key("x-hermes-session-key"));
+        let seen = starter.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].session_id, original_session.to_str().unwrap());
+    }
+
+    #[test]
+    fn late_chat_completion_remains_replayable_under_eviction() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let key = "chat\0scope\0slow";
+        let Ok(ChatIdempotencyDecision::Reserved(token)) =
+            state.decide_chat_idempotency(key, "slow-fp", true)
+        else {
+            panic!("first request should reserve");
+        };
+        for i in 0..MAX_CHAT_IDEMPOTENCY_ENTRIES {
+            state.insert_chat_idempotency(
+                format!("chat\0scope\0fill-{i}"),
+                ChatIdempotencyEntry::completed("fp".into(), None, None),
+            );
+        }
+        assert!(state.settle_chat_idempotency(
+            key,
+            &token,
+            ChatIdempotencyEntry::completed(
+                "slow-fp".into(),
+                None,
+                Some(scripted_outcome("slow result")),
+            ),
+        ));
+        state.insert_chat_idempotency(
+            "chat\0scope\0next".into(),
+            ChatIdempotencyEntry::completed("fp".into(), None, None),
+        );
+        let Ok(ChatIdempotencyDecision::Replay(replay)) =
+            state.decide_chat_idempotency(key, "slow-fp", true)
+        else {
+            panic!("the just-completed request should still replay under pressure");
+        };
+        assert_eq!(replay.outcome.expect("cached outcome").text, "slow result");
+    }
+
+    #[test]
+    fn rapid_chat_idempotency_reserve_cancel_keeps_order_and_cache_in_sync() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let key = "chat\0scope\0race-key";
+        for round in 0..32 {
+            let fp = format!("fp-{round}");
+            let token = match state.decide_chat_idempotency(key, &fp, false) {
+                Ok(ChatIdempotencyDecision::Reserved(t)) => t,
+                Ok(ChatIdempotencyDecision::Replay(_)) => panic!("unexpected replay"),
+                Err(_) => panic!("unexpected reserve error"),
+            };
+            state.remove_pending_chat_idempotency(key, &token);
+        }
+        // Final re-reserve, settle, and confirm eviction clears it cleanly.
+        let final_token = match state.decide_chat_idempotency(key, "fp-final", false) {
+            Ok(ChatIdempotencyDecision::Reserved(t)) => t,
+            Ok(ChatIdempotencyDecision::Replay(_)) => panic!("unexpected replay"),
+            Err(_) => panic!("unexpected final reserve error"),
+        };
+        assert!(state.settle_chat_idempotency(
+            key,
+            &final_token,
+            ChatIdempotencyEntry::completed(
+                "fp-final".into(),
+                Some((200, Vec::new(), json!({ "ok": true }))),
+                None,
+            ),
+        ));
+        for i in 0..=MAX_CHAT_IDEMPOTENCY_ENTRIES {
+            state.insert_chat_idempotency(
+                format!("chat\0scope\0fill-{i}"),
+                ChatIdempotencyEntry::completed(
+                    "fp".into(),
+                    Some((200, Vec::new(), json!({ "ok": true }))),
+                    None,
+                ),
+            );
+        }
+        let cache = state.chat_idempotency.lock().expect("cache");
+        let order = state.chat_idempotency_order.lock().expect("order");
+        assert!(
+            !cache.contains_key(key),
+            "settled key must remain evictable without leaking out of order"
+        );
+        assert_eq!(cache.len(), order.len());
     }
 }

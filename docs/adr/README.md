@@ -1,0 +1,9 @@
+# Architecture decisions
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-recover-paired-settings-under-the-config-lock.md) | Recover paired settings updates when the config lock is acquired | Accepted 2026-12-13 |
+| [0002](0002-preserve-corrupt-credential-stores.md) | Preserve a corrupt credential store, then rebuild it | Accepted 2026-12-13 |
+| [0003](0003-settle-delegations-only-with-proof.md) | Mark a delegated task dead only when its owner is provably gone | Accepted 2026-12-13 |
+
+Numbered, never edited after acceptance; a later decision supersedes an earlier one.

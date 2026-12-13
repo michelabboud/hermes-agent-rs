@@ -13,6 +13,9 @@ pub enum CronError {
     /// SQLite failure against the owned `cron.db`.
     #[error("cron store SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// The application writer flock is currently held by another handle.
+    #[error("invalid state for {0}: {1}")]
+    WriterBusy(String, String),
     /// A schedule string/expression does not parse or is out of range.
     #[error("invalid schedule: {0}")]
     InvalidSchedule(String),
@@ -51,4 +54,18 @@ pub enum CronError {
     /// Blueprint slot values failed validation (`fill_blueprint`).
     #[error("invalid blueprint values: {0}")]
     BlueprintFill(String),
+}
+
+impl CronError {
+    /// The store may succeed once a competing writer gives up its lock.
+    pub fn is_contention(&self) -> bool {
+        match self {
+            Self::WriterBusy(..) => true,
+            Self::Sqlite(error) => matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            _ => false,
+        }
+    }
 }

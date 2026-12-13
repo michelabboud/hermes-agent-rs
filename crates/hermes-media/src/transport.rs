@@ -176,8 +176,12 @@ pub trait HttpTransport: Send + Sync {
     /// `resolutions` with a named error and delegates only an empty
     /// pin set to [`execute`](Self::execute). Fakes that record pins
     /// override this and delegate; [`ReqwestTransport`] overrides
-    /// it with per-host resolve overrides on a freshly built,
-    /// proxy-free client.
+    /// it with a dedicated resolver on a freshly built,
+    /// proxy-free client. That implementation parses the request
+    /// URL once with the same parser reqwest dials with, matches
+    /// pins by canonical host (lowercase, trailing dots stripped)
+    /// and URL port, refuses port/IP mismatches before any dial,
+    /// and refuses any resolver lookup without a matching pin.
     async fn execute_pinned(
         &self,
         req: &HttpRequest,
@@ -293,6 +297,81 @@ mod live {
         }
     }
 
+    /// Canonical pin host form shared by the URL host, pin keys, and
+    /// resolver names: lowercased, trailing dots stripped, IPv6
+    /// brackets removed, IP literals in compressed form. Non-ASCII
+    /// pin keys are IDNA-normalized through the same URL parser
+    /// reqwest uses, so a raw unicode pin key aligns with the
+    /// punycode host the wire request carries.
+    fn canonical_host(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let unbracketed = if trimmed.starts_with('[') {
+            trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        let lowered = unbracketed.to_lowercase();
+        if let Ok(ip) = lowered.parse::<std::net::IpAddr>() {
+            return ip.to_string();
+        }
+        let stripped = lowered.trim_end_matches('.');
+        if stripped.is_empty() {
+            return String::new();
+        }
+        if !stripped.is_ascii()
+            && let Ok(parsed) = reqwest::Url::parse(&format!("http://{stripped}/"))
+            && let Some(host) = parsed.host_str()
+        {
+            let host_lower = host.to_lowercase();
+            if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+                return ip.to_string();
+            }
+            return host_lower.trim_end_matches('.').to_string();
+        }
+        stripped.to_string()
+    }
+
+    /// Fail-on-miss DNS resolver for pinned clients. Reqwest's
+    /// `resolve_to_addrs` overrides fall through to the configured
+    /// resolver on a miss (exact-string map lookup), so a pin miss
+    /// in a case/trailing-dot variant would otherwise re-resolve
+    /// through system DNS — the address the caller's guard never
+    /// approved. This resolver canonicalizes the requested name the
+    /// same way as the pins: hit returns the caller-validated
+    /// addresses, miss is an error, never a system lookup. The
+    /// pre-send coverage check in `ensure_pin_coverage` remains the
+    /// primary enforcement (it refuses before any dial); this
+    /// resolver is defense in depth for name forms hyper presents
+    /// to the connector.
+    struct PinnedResolver {
+        by_host: std::collections::BTreeMap<String, Vec<SocketAddr>>,
+        pin_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl reqwest::dns::Resolve for PinnedResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let key = canonical_host(name.as_str());
+            match self.by_host.get(&key) {
+                Some(addrs) => {
+                    let addrs = addrs.clone();
+                    Box::pin(async move { Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs) })
+                }
+                None => {
+                    self.pin_refused
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    Box::pin(async move {
+                        Err("pinned execution refused: no caller-validated resolution for request host"
+                        .to_string()
+                        .into())
+                    })
+                }
+            }
+        }
+    }
+
     impl ReqwestTransport {
         /// Build with a default client (rustls, no proxy env surprise
         /// beyond reqwest defaults) that never follows redirects
@@ -336,40 +415,29 @@ mod live {
             Self { client }
         }
 
-        /// Host name (lowercase, no port, no brackets) of a request
-        /// URL's authority, for pin-coverage checks. Userinfo, when
-        /// present, is stripped (everything up to the last `@`); at
-        /// most the host name ever reaches an error message. `None`
-        /// when the URL carries no parseable authority.
-        fn request_url_host(url: &str) -> Option<String> {
-            let (_, rest) = url.split_once("://")?;
-            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            let authority = &rest[..authority_end];
-            let authority = authority.rsplit('@').next().unwrap_or(authority);
-            if authority.is_empty() {
-                return None;
-            }
-            if let Some(bracketed) = authority.strip_prefix('[') {
-                let host = bracketed.split(']').next().unwrap_or("");
-                if host.is_empty() {
-                    return None;
-                }
-                return Some(host.to_ascii_lowercase());
-            }
-            let host = authority.split(':').next().unwrap_or("");
-            if host.is_empty() {
-                None
-            } else {
-                Some(host.to_ascii_lowercase())
-            }
-        }
-
         /// Refuse pinned execution unless the request URL's host has
-        /// a caller-validated pin. An absent pin (or an empty pin
-        /// set, or an unparseable host) must never fall through to a
-        /// normal resolve: that would dial an address the caller's
-        /// guard never approved. Errors name the host only.
-        fn ensure_pin_coverage(req_url: &str, resolutions: &PinnedResolutions) -> Result<()> {
+        /// a caller-validated pin whose ports (and, for IP-literal
+        /// hosts, addresses) match the URL reqwest will actually
+        /// dial. The parsed URL goes directly to the request
+        /// builder, so the host and port checked are the ones
+        /// reqwest dials. Canonical host is `host_str` lowercased with
+        /// trailing dots stripped, matching pin keys normalized the
+        /// same way in [`Self::pinned_client`]; the URL port is
+        /// `port_or_known_default()`. Every pinned address for the
+        /// host must carry that port (the reqwest port-`0`
+        /// sentinel, which means "use the URL port", is the sole
+        /// exception), and an IP-literal URL host must be pinned to
+        /// that same IP (hyper may dial a literal without consulting
+        /// the resolver). An absent pin, a port/IP mismatch, an
+        /// empty pin set, or an unparseable host must never fall
+        /// through to a normal resolve: that would dial an address
+        /// the caller's guard never approved. Errors name the
+        /// canonical host and ports only — never userinfo or the
+        /// raw URL.
+        fn ensure_pin_coverage(
+            req_url: &str,
+            resolutions: &PinnedResolutions,
+        ) -> Result<reqwest::Url> {
             let refuse = |detail: String| MediaError::Transport {
                 provider: "http".into(),
                 detail,
@@ -380,25 +448,61 @@ mod live {
                         .into(),
                 ));
             }
-            let Some(host) = Self::request_url_host(req_url) else {
+            let Ok(parsed_url) = reqwest::Url::parse(req_url) else {
                 return Err(refuse(
                     "pinned execution refused: request URL has no parseable host".into(),
                 ));
             };
-            if resolutions
-                .iter()
-                .any(|(pinned_host, _)| pinned_host.eq_ignore_ascii_case(&host))
-            {
-                Ok(())
-            } else {
-                Err(refuse(format!(
-                    "pinned execution refused: no caller-validated resolution for request host {host:?}"
-                )))
+            let Some(raw_host) = parsed_url.host_str() else {
+                return Err(refuse(
+                    "pinned execution refused: request URL has no parseable host".into(),
+                ));
+            };
+            let host = canonical_host(raw_host);
+            if host.is_empty() {
+                return Err(refuse(
+                    "pinned execution refused: request URL has no parseable host".into(),
+                ));
             }
+            let Some(url_port) = parsed_url.port_or_known_default() else {
+                return Err(refuse(
+                    "pinned execution refused: request URL has no known port".into(),
+                ));
+            };
+            let ip_literal = raw_host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok();
+            let mut matching = resolutions
+                .iter()
+                .filter(|(pinned_host, _)| canonical_host(pinned_host) == host)
+                .map(|(_, addr)| addr)
+                .peekable();
+            if matching.peek().is_none() {
+                return Err(refuse(format!(
+                    "pinned execution refused: no caller-validated resolution for request host {host:?}"
+                )));
+            }
+            for addr in matching {
+                if addr.port() != 0 && addr.port() != url_port {
+                    return Err(refuse(format!(
+                        "pinned execution refused: pinned address port {} does not match request URL port {url_port} for host {host:?}",
+                        addr.port()
+                    )));
+                }
+                if let Some(ip) = ip_literal
+                    && addr.ip() != ip
+                {
+                    return Err(refuse(format!(
+                        "pinned execution refused: pinned address does not match IP-literal request host {host:?}"
+                    )));
+                }
+            }
+            Ok(parsed_url)
         }
 
-        /// Fresh client carrying per-host resolve overrides for the
-        /// caller-validated `resolutions`, always with
+        /// Fresh client resolving only the caller-validated
+        /// `resolutions`, always with
         /// `Policy::none()`: pinned execution is the
         /// manual-redirect callers' path (a reqwest 0.13 `Policy`
         /// is not cloneable, and following redirects on a pinned
@@ -409,36 +513,57 @@ mod live {
         /// the hostname is never re-resolved. Built per pinned call:
         /// overrides differ per hop, and guarded fetches are
         /// low-volume; connection pooling across hops is the cost.
-        fn pinned_client(&self, resolutions: &PinnedResolutions) -> Result<reqwest::Client> {
+        pub(super) fn pinned_client(
+            &self,
+            resolutions: &PinnedResolutions,
+        ) -> Result<(
+            reqwest::Client,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        )> {
+            // Pin keys normalized exactly as the URL host in
+            // `ensure_pin_coverage` (lowercase, trailing dots
+            // stripped, IP literals compressed), so a pin registered
+            // as `EXAMPLE.test.` matches a request to
+            // `example.test` and vice versa. Empty canonical keys
+            // carry no dialable host and are dropped.
             let mut by_host: std::collections::BTreeMap<String, Vec<SocketAddr>> =
                 std::collections::BTreeMap::new();
             for (host, addr) in resolutions {
-                by_host
-                    .entry(host.to_ascii_lowercase())
-                    .or_default()
-                    .push(*addr);
+                let key = canonical_host(host);
+                if key.is_empty() {
+                    continue;
+                }
+                by_host.entry(key).or_default().push(*addr);
             }
+            let pin_refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             // `no_proxy()`: guarded requests must dial the pinned
             // addresses directly. With automatic proxies enabled an
             // environment proxy would resolve the host itself,
             // defeating every pin (and the SSRF guard behind it).
-            let mut builder = reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .no_proxy();
-            for (host, addrs) in &by_host {
-                builder = builder.resolve_to_addrs(host, addrs);
-            }
-            builder.build().map_err(|e| MediaError::Transport {
-                provider: "http".into(),
-                detail: Self::error_kind(&e),
-            })
+                .no_proxy()
+                .dns_resolver(PinnedResolver {
+                    by_host,
+                    pin_refused: pin_refused.clone(),
+                })
+                .build()
+                .map_err(|e| MediaError::Transport {
+                    provider: "http".into(),
+                    detail: Self::error_kind(&e),
+                })?;
+            Ok((client, pin_refused))
         }
 
         /// Error text for a reqwest failure: kind/status only, never
         /// the raw error display (which embeds the request URL and
         /// could leak userinfo stored in a configured base URL).
-        fn error_kind(e: &reqwest::Error) -> String {
-            if e.is_timeout() {
+        /// A resolver error can also be a connection error or a
+        /// timeout. Report DNS first so callers can fail closed.
+        pub(super) fn error_kind(e: &reqwest::Error) -> String {
+            if e.is_dns() {
+                "DNS resolution failed".to_string()
+            } else if e.is_timeout() {
                 "request timed out".to_string()
             } else if e.is_redirect() {
                 "redirect refused".to_string()
@@ -446,8 +571,6 @@ mod live {
                 format!("HTTP {}", status.as_u16())
             } else if e.is_connect() {
                 "connection failed".to_string()
-            } else if e.is_dns() {
-                "DNS resolution failed".to_string()
             } else if e.is_body() || e.is_decode() {
                 "response body failed".to_string()
             } else {
@@ -465,11 +588,12 @@ mod live {
         fn request_builder(
             client: &reqwest::Client,
             req: &HttpRequest,
+            url: impl reqwest::IntoUrl,
         ) -> Result<reqwest::RequestBuilder> {
             let provider = "http";
             let mut builder = match req.method.as_str() {
-                "GET" => client.get(&req.url),
-                "POST" => client.post(&req.url),
+                "GET" => client.get(url),
+                "POST" => client.post(url),
                 other => {
                     return Err(MediaError::Transport {
                         provider: provider.into(),
@@ -526,10 +650,11 @@ mod live {
         async fn send(
             client: &reqwest::Client,
             req: &HttpRequest,
+            url: impl reqwest::IntoUrl,
             max_body_bytes: Option<usize>,
         ) -> Result<HttpResponse> {
             let provider = "http";
-            let builder = Self::request_builder(client, req)?;
+            let builder = Self::request_builder(client, req, url)?;
             let mut resp = builder.send().await.map_err(|e| MediaError::Transport {
                 provider: provider.into(),
                 detail: Self::error_kind(&e),
@@ -565,12 +690,36 @@ mod live {
                 body,
             })
         }
+
+        async fn send_pinned(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+            max_body_bytes: Option<usize>,
+        ) -> Result<HttpResponse> {
+            let url = Self::ensure_pin_coverage(&req.url, &resolutions)?;
+            let (client, pin_refused) = self.pinned_client(&resolutions)?;
+            Self::send(&client, req, url, max_body_bytes)
+                .await
+                .map_err(|err| {
+                    if pin_refused.load(std::sync::atomic::Ordering::Acquire) {
+                        MediaError::Transport {
+                            provider: "http".into(),
+                            detail:
+                                "pinned execution refused: host not covered by caller-validated pin"
+                                    .into(),
+                        }
+                    } else {
+                        err
+                    }
+                })
+        }
     }
 
     #[async_trait::async_trait]
     impl HttpTransport for ReqwestTransport {
         async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
-            Self::send(&self.client, req, None).await
+            Self::send(&self.client, req, req.url.as_str(), None).await
         }
 
         async fn execute_pinned(
@@ -578,9 +727,7 @@ mod live {
             req: &HttpRequest,
             resolutions: PinnedResolutions,
         ) -> Result<HttpResponse> {
-            Self::ensure_pin_coverage(&req.url, &resolutions)?;
-            let client = self.pinned_client(&resolutions)?;
-            Self::send(&client, req, None).await
+            self.send_pinned(req, resolutions, None).await
         }
 
         /// Streaming capped read (see [`Self::send`]).
@@ -589,7 +736,7 @@ mod live {
             req: &HttpRequest,
             max_body_bytes: usize,
         ) -> Result<HttpResponse> {
-            Self::send(&self.client, req, Some(max_body_bytes)).await
+            Self::send(&self.client, req, req.url.as_str(), Some(max_body_bytes)).await
         }
 
         async fn execute_pinned_limited(
@@ -598,9 +745,8 @@ mod live {
             resolutions: PinnedResolutions,
             max_body_bytes: usize,
         ) -> Result<HttpResponse> {
-            Self::ensure_pin_coverage(&req.url, &resolutions)?;
-            let client = self.pinned_client(&resolutions)?;
-            Self::send(&client, req, Some(max_body_bytes)).await
+            self.send_pinned(req, resolutions, Some(max_body_bytes))
+                .await
         }
     }
 }
@@ -1104,5 +1250,204 @@ mod tests {
             !host_line.contains("127.0.0.1"),
             "Host header must not become the pinned IP: {host_line:?}"
         );
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_pinned_case_trailing_dot_and_idn_hosts_match_canonically() {
+        // Regression (hexe R7 parse-once): coverage must parse the
+        // URL the way reqwest does and canonicalize host and pin
+        // keys identically (lowercase, trailing dots stripped), so
+        // a trailing-dot or uppercase URL host still matches its
+        // pin and dials the pinned loopback address instead of
+        // missing the override and falling through to DNS.
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
+        use super::ReqwestTransport;
+        for (url_host, pin_host) in [
+            ("pinned.example.test.", "pinned.example.test"),
+            ("pinned.example.test", "PINNED.example.test."),
+            ("PINNED.EXAMPLE.TEST", "pinned.example.test"),
+            ("xn--brcke-lva.invalid", "brücke.invalid"),
+            ("brücke.invalid", "XN--BRCKE-LVA.INVALID."),
+        ] {
+            let (port, captured) = one_shot_capture_server();
+            let req = HttpRequest {
+                method: "GET".into(),
+                url: format!("http://{url_host}:{port}/x"),
+                headers: vec![],
+                body: HttpBody::Empty,
+            };
+            let resp = ReqwestTransport::new()
+                .execute_pinned_limited(
+                    &req,
+                    vec![(
+                        pin_host.to_string(),
+                        SocketAddr::from(([127, 0, 0, 1], port)),
+                    )],
+                    1024,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("canonical pin match must dial for url={url_host} pin={pin_host}: {e}")
+                });
+            assert_eq!(resp.status, 200, "url={url_host} pin={pin_host}");
+            assert_eq!(resp.body, b"ok", "url={url_host} pin={pin_host}");
+            let head = captured
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let expected_host = reqwest::Url::parse(&req.url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains(&format!("\r\nhost: {expected_host}:{port}\r\n"))
+            );
+        }
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_pinned_port_mismatch_refused_before_any_dial() {
+        // Regression (hexe R7 parse-once): a pin whose address port
+        // differs from the URL port reqwest will dial must be
+        // refused by the pre-send check, before any socket is
+        // touched. Without the check reqwest/hyper would dial the
+        // URL port with the pin's IP regardless of the pinned port.
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
+        use super::ReqwestTransport;
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        *counter.lock().unwrap() += 1;
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let wrong_port = port.wrapping_add(1).max(1);
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("http://pinned.example.test:{port}/x"),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        let err = ReqwestTransport::new()
+            .execute_pinned_limited(
+                &req,
+                vec![(
+                    "pinned.example.test".to_string(),
+                    SocketAddr::from(([127, 0, 0, 1], wrong_port)),
+                )],
+                1024,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pinned execution refused"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("does not match request URL port"),
+            "{err}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            *hits.lock().unwrap(),
+            0,
+            "port-mismatched pin must be refused before any dial"
+        );
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_pinned_ip_literals_reject_a_different_pinned_address() {
+        let transport = ReqwestTransport::new();
+        for (host, addr) in [("127.0.0.1", "127.0.0.2:3000"), ("[::1]", "[::2]:3000")] {
+            let request = HttpRequest {
+                method: "GET".into(),
+                url: format!("http://{host}:3000/x"),
+                headers: vec![],
+                body: HttpBody::Empty,
+            };
+            let error = transport
+                .execute_pinned_limited(&request, vec![(host.into(), addr.parse().unwrap())], 1024)
+                .await
+                .expect_err("IP-literal mismatch must fail before dial");
+            assert!(
+                matches!(error, MediaError::Transport { detail, .. } if detail.starts_with("pinned execution refused:"))
+            );
+        }
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
+    async fn live_dns_failure_is_not_shadowed_by_connect_and_pin_miss_refuses() {
+        struct FailingDns(std::io::ErrorKind);
+        impl reqwest::dns::Resolve for FailingDns {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let kind = self.0;
+                Box::pin(async move { Err(std::io::Error::from(kind).into()) })
+            }
+        }
+        let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
+        use super::ReqwestTransport;
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "http://dns-fail.example.invalid/x".into(),
+            headers: vec![],
+            body: HttpBody::Empty,
+        };
+        for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::TimedOut] {
+            let dns_client = reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(FailingDns(kind))
+                .build()
+                .expect("client");
+            let error = ReqwestTransport::with_client(dns_client)
+                .execute_limited(&req, 1024)
+                .await
+                .expect_err("dns failure surfaces");
+            assert!(
+                matches!(error, MediaError::Transport { detail, .. } if detail == "DNS resolution failed"),
+                "classify {kind:?} as DNS"
+            );
+        }
+        // Also test PinnedResolver miss via pinned_client:
+        let (pinned_client, pin_refused) = ReqwestTransport::new()
+            .pinned_client(&vec![(
+                "other.example.test".to_owned(),
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+            )])
+            .expect("pinned client");
+        let err = pinned_client
+            .get("http://unpinned.example.invalid/x")
+            .send()
+            .await
+            .expect_err("unpinned host must fail");
+        assert!(
+            pin_refused.load(std::sync::atomic::Ordering::Acquire),
+            "pin miss must trip pin_refused"
+        );
+        assert!(err.is_dns(), "pin miss is a DNS error: {err}");
+        assert_eq!(ReqwestTransport::error_kind(&err), "DNS resolution failed");
     }
 }

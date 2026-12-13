@@ -348,6 +348,23 @@ impl RuntimeState {
             .unwrap_or_default()
     }
 
+    /// Exclude registry changes while deciding and committing a deletion.
+    /// Call only after acquiring the database write transaction. Registration
+    /// never performs database work while holding this mutex.
+    pub(crate) fn with_inflight_sessions_for<T>(
+        &self,
+        home: &std::path::Path,
+        f: impl FnOnce(&dyn Fn(&str) -> bool) -> T,
+    ) -> T {
+        let home_key = inflight_home_key(home);
+        let sessions = self
+            .inflight_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let per_home = sessions.get(&home_key);
+        f(&|id| per_home.is_some_and(|entries| entries.contains_key(id)))
+    }
+
     /// RAII in-flight turn registration: the returned guard
     /// unregisters on drop (including task cancellation), unlike a
     /// manual register/unregister pair. Prefer this at turn sites.

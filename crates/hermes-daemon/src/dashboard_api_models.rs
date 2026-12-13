@@ -141,186 +141,8 @@ fn env_remove_locked(home: &Path, key: &str) -> ApiResult<()> {
     write_env_file_locked(home, &values)
 }
 
-// ---- aux pair publish (.env + config.yaml together) -------------------------
-//
-// `put_auxiliary` must never publish the switched credential in
-// `.env` while `config.yaml` still points at the old state (or
-// the reverse). Both files are staged to fixed sibling names,
-// fsynced, backed up, then renamed in order (`.env` first,
-// `config.yaml` second). A failure between the renames restores
-// both destinations from their backups and removes every staged
-// artifact. Recovery semantics are restore-backup: at the start
-// of the next publish, any still-staged file beside a backup
-// means the previous publish died mid-renames, so both backups
-// are restored and staged files dropped before publishing anew;
-// leftovers with no staged sibling are a completed publish whose
-// backup cleanup was interrupted, so they are simply removed.
-// Fixed sibling names are safe because callers hold the config
-// write flock across the whole publish.
-
-fn aux_staged_name(file_name: &str) -> String {
-    format!("{file_name}.hermes-staged")
-}
-
-fn aux_backup_name(file_name: &str) -> String {
-    format!("{file_name}.hermes-bak")
-}
-
-fn remove_aux_artifact(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
-
-fn recover_aux_pair_artifacts(home: &Path) {
-    let names = [".env", "config.yaml"];
-    let any_staged = names
-        .iter()
-        .any(|name| home.join(aux_staged_name(name)).exists());
-    let any_backup = names
-        .iter()
-        .any(|name| home.join(aux_backup_name(name)).exists());
-    if any_staged && any_backup {
-        // Died mid-publish: restore both previous files.
-        for name in names {
-            let backup = home.join(aux_backup_name(name));
-            if backup.exists() {
-                let _ = std::fs::rename(&backup, home.join(name));
-            }
-        }
-    }
-    for name in names {
-        remove_aux_artifact(&home.join(aux_staged_name(name)));
-        remove_aux_artifact(&home.join(aux_backup_name(name)));
-    }
-}
-
-/// Unix mode for a staged pair file: the destination's existing
-/// mode when it exists, else `new_file_mode` (`.env` 0600,
-/// config 0644 — the same choices the single-file writers make).
-fn aux_target_mode(dest: &Path, new_file_mode: u32) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        match std::fs::metadata(dest) {
-            Ok(meta) => meta.permissions().mode() & 0o777,
-            Err(_) => new_file_mode,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dest;
-        new_file_mode
-    }
-}
-
-fn stage_aux_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(mode);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn sync_aux_dir(home: &Path) {
-    if let Ok(dir) = std::fs::File::open(home) {
-        let _ = dir.sync_all();
-    }
-}
-
-/// Publish `.env` + `config.yaml` as a pair (see the block comment
-/// above). Callers hold the config write flock.
-fn publish_aux_pair(home: &Path, env_bytes: &[u8], config_bytes: &[u8]) -> ApiResult<()> {
-    publish_aux_pair_inner(home, env_bytes, config_bytes, false)
-}
-
-/// [`publish_aux_pair`] with a fault seam for tests:
-/// `fail_second_rename` makes the second rename fail after the
-/// first succeeded — exactly the mid-publish window the restore
-/// path exists for. Error details name the IO failure only; file
-/// contents (including any secret) are never included.
-fn publish_aux_pair_inner(
-    home: &Path,
-    env_bytes: &[u8],
-    config_bytes: &[u8],
-    fail_second_rename: bool,
-) -> ApiResult<()> {
-    recover_aux_pair_artifacts(home);
-    let pair: [(&str, &[u8], u32); 2] = [
-        (".env", env_bytes, 0o600),
-        ("config.yaml", config_bytes, 0o644),
-    ];
-    // Stage both siblings and fsync before touching destinations.
-    for (name, bytes, new_mode) in &pair {
-        let dest = home.join(name);
-        let staged = home.join(aux_staged_name(name));
-        let mode = aux_target_mode(&dest, *new_mode);
-        if let Err(e) = stage_aux_file(&staged, bytes, mode) {
-            for (name, _, _) in &pair {
-                remove_aux_artifact(&home.join(aux_staged_name(name)));
-            }
-            return Err(server_err(format!("stage auxiliary publish: {e}")));
-        }
-    }
-    // Back up both current destinations (absence recorded: a file
-    // that did not exist is removed again on restore).
-    let mut existed = [false; 2];
-    for (index, (name, _, _)) in pair.iter().enumerate() {
-        let dest = home.join(name);
-        if dest.exists() {
-            existed[index] = true;
-            if let Err(e) = std::fs::copy(&dest, home.join(aux_backup_name(name))) {
-                for (name, _, _) in &pair {
-                    remove_aux_artifact(&home.join(aux_staged_name(name)));
-                    remove_aux_artifact(&home.join(aux_backup_name(name)));
-                }
-                return Err(server_err(format!("back up auxiliary publish: {e}")));
-            }
-        }
-    }
-    // Rename in order; on any failure restore both destinations.
-    let mut failure: Option<std::io::Error> = None;
-    for (index, (name, _, _)) in pair.iter().enumerate() {
-        if fail_second_rename && index == 1 {
-            failure = Some(std::io::Error::other(
-                "injected fault: second rename failed",
-            ));
-            break;
-        }
-        let staged = home.join(aux_staged_name(name));
-        if let Err(e) = std::fs::rename(&staged, home.join(name)) {
-            failure = Some(e);
-            break;
-        }
-    }
-    if let Some(e) = failure {
-        for (index, (name, _, _)) in pair.iter().enumerate() {
-            let dest = home.join(name);
-            let backup = home.join(aux_backup_name(name));
-            if existed[index] {
-                let _ = std::fs::rename(&backup, &dest);
-            } else {
-                let _ = std::fs::remove_file(&dest);
-            }
-            remove_aux_artifact(&home.join(aux_staged_name(name)));
-            remove_aux_artifact(&backup);
-        }
-        sync_aux_dir(home);
-        return Err(server_err(format!(
-            "auxiliary publish failed; previous files restored: {e}"
-        )));
-    }
-    for (name, _, _) in &pair {
-        remove_aux_artifact(&home.join(aux_backup_name(name)));
-    }
-    sync_aux_dir(home);
-    Ok(())
+pub(crate) fn lock_profile_config(home: &Path) -> ApiResult<hermes_config::ConfigWriteLock> {
+    hermes_config::ConfigWriteLock::acquire(home).map_err(|e| server_err(e.to_string()))
 }
 
 fn str_of(value: &Value, key: &str) -> String {
@@ -477,15 +299,79 @@ fn auxiliary_response(config: &Value) -> Value {
     })
 }
 
+#[cfg(any(unix, windows))]
+fn read_config_with_shared_lock(file: &std::fs::File) -> ApiResult<()> {
+    use std::fs::TryLockError;
+    // Match the config writer's wait budget.
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if started.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(server_err(format!(
+                    "could not lock auxiliary config for reading: {e}"
+                )));
+            }
+        }
+    }
+}
+
+fn open_config_read_lock(path: &Path) -> ApiResult<Option<std::fs::File>> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(server_err(format!("could not open config lock: {e}"))),
+    }
+}
+
+fn read_aux_config(home: &Path) -> ApiResult<Value> {
+    let lock_path = hermes_config::config_write_lock_path(home);
+    let lock = match open_config_read_lock(&lock_path)? {
+        Some(lock) => Some(lock),
+        None => {
+            // The first writer creates a persistent lock file. Check
+            // again after the optimistic read to detect a concurrent
+            // first write, including one already finished or rolled back.
+            let config = read_config_file(home);
+            match open_config_read_lock(&lock_path)? {
+                None if !hermes_config::ConfigWriteLock::recovery_pending(home)
+                    .map_err(|e| server_err(e.to_string()))? =>
+                {
+                    return config;
+                }
+                lock => lock,
+            }
+        }
+    };
+    if let Some(lock) = lock {
+        #[cfg(any(unix, windows))]
+        read_config_with_shared_lock(&lock)?;
+        if !hermes_config::ConfigWriteLock::recovery_pending(home)
+            .map_err(|e| server_err(e.to_string()))?
+        {
+            return read_config_file(home);
+        }
+        drop(lock);
+    }
+    // Take the exclusive lock only if the pair needs recovery.
+    let _lock = lock_profile_config(home)?;
+    read_config_file(home)
+}
+
 pub async fn get_auxiliary(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
         Ok(h) => h,
         Err(e) => return e,
     };
-    match read_config_file(&home) {
-        Ok(cfg) => Json(auxiliary_response(&cfg)).into_response(),
-        Err(e) => e,
+    match tokio::task::spawn_blocking(move || read_aux_config(&home)).await {
+        Ok(Ok(cfg)) => Json(auxiliary_response(&cfg)).into_response(),
+        Ok(Err(e)) => e,
+        Err(e) => server_err(format!("auxiliary config read task failed: {e}")),
     }
 }
 
@@ -540,7 +426,7 @@ fn validate_aux_entry(entry: &Value, known: &BTreeSet<String>) -> ApiResult<()> 
 /// `entry` fields: task, provider, model, base_url, reasoning_effort?, api_key?
 /// A non-empty `api_key` is only *staged* into `pending_env`; the
 /// caller publishes `.env` and `config.yaml` together
-/// ([`publish_aux_pair`]) after the whole batch applies, so a
+/// ([`hermes_config::ConfigWriteLock::publish_aux_pair`]) after the whole batch applies, so a
 /// failure mid-batch or mid-publish never leaves the switched
 /// credential live under the old config (or vice versa).
 fn apply_aux_entry(
@@ -643,9 +529,9 @@ pub async fn put_auxiliary(
     // (`apply_aux_entry` only stages `.env` updates in memory; the
     // pair publish at the end writes both files under this same
     // lock — the flock is not re-entrant.)
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -784,10 +670,8 @@ pub async fn put_auxiliary(
             return e;
         }
     } else {
-        // Pair publish: `.env` and `config.yaml` stage together
-        // and rename together under the flock; a failure between
-        // the renames restores both files from backups (see
-        // `publish_aux_pair_inner`).
+        // Publish the staged pair under the guard that recovered it
+        // before either file was read.
         let mut env_values = read_env_file(&home);
         env_values.extend(pending_env);
         let mut env_text = String::new();
@@ -798,8 +682,8 @@ pub async fn put_auxiliary(
             Ok(text) => text,
             Err(e) => return server_err(format!("config.yaml emit: {e}")),
         };
-        if let Err(e) = publish_aux_pair(&home, env_text.as_bytes(), yaml_text.as_bytes()) {
-            return e;
+        if let Err(e) = lock.publish_aux_pair(env_text.as_bytes(), yaml_text.as_bytes()) {
+            return server_err(e.to_string());
         }
     }
     let mut out = auxiliary_response(&config);
@@ -1216,9 +1100,9 @@ pub async fn put_moa(
     };
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -1956,9 +1840,9 @@ pub async fn upsert_custom_endpoint(
     // Hold the shared config flock across re-read, merge, `.env`
     // key writes (locked variants; the flock is not re-entrant),
     // and the config write.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -2290,9 +2174,9 @@ pub async fn activate_custom_endpoint(
         Err(e) => return e,
     };
     // Hold the shared config flock across re-read and write.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -2382,9 +2266,9 @@ pub async fn delete_custom_endpoint(
     };
     // Hold the shared config flock across re-read, the `.env`
     // key removal (locked variant), and the config write.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(c) => c,
@@ -3127,109 +3011,239 @@ mod tests {
         );
     }
 
-    /// Pair publish (G): a failure between the two renames (fault
-    /// seam) restores BOTH files byte-identical, leaves no staged
-    /// or backup artifacts, and the error body never carries
-    /// either secret value.
-    #[tokio::test]
-    async fn aux_pair_publish_failure_restores_both_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path();
-        let env_before: &[u8] = b"HERMES_AUX_VISION_API_KEY=old-test-key-value\nEXISTING=keep-me\n";
-        let config_before: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
-        std::fs::write(home.join(".env"), env_before).expect("seed env");
-        std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
-        let new_secret = "pair-publish-new-secret-value";
-        let new_env = format!("HERMES_AUX_VISION_API_KEY={new_secret}\nEXISTING=keep-me\n");
-        let err = publish_aux_pair_inner(
-            home,
-            new_env.as_bytes(),
-            b"auxiliary:\n  vision:\n    provider: google\n",
-            true,
+    fn assert_no_aux_artifacts(home: &Path) {
+        assert!(
+            !hermes_config::ConfigWriteLock::recovery_pending(home).expect("check artifacts"),
+            "no auxiliary recovery artifacts should remain"
+        );
+    }
+
+    fn seed_prepared_manifest(home: &Path, env_existed: bool, config_existed: bool) {
+        std::fs::write(
+            home.join("aux-pair-generation.json"),
+            json!({
+                "generation": "test-generation",
+                "env_existed": env_existed,
+                "config_existed": config_existed,
+                "state": "prepared",
+            })
+            .to_string(),
         )
-        .expect_err("injected second-rename fault must fail the publish");
-        let bytes = axum::body::to_bytes(err.into_body(), usize::MAX)
-            .await
-            .expect("error body bytes");
-        let text = String::from_utf8_lossy(&bytes);
+        .expect("seed manifest");
+    }
+
+    #[tokio::test]
+    async fn get_auxiliary_nonexistent_profile_does_not_create_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let resp = get_auxiliary(
+            State(state),
+            uri("/api/model/auxiliary?profile=ghost_profile"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            !text.contains(new_secret),
-            "error must never echo the new secret"
+            !dir.path().join("profiles").join("ghost_profile").exists(),
+            "GET must not create absent profile directories"
         );
-        assert!(
-            !text.contains("old-test-key-value"),
-            "error must never echo the existing secret"
-        );
+    }
+
+    #[tokio::test]
+    async fn clean_auxiliary_reads_leave_the_config_and_lock_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let state = test_state(home);
+        std::fs::write(home.join("config.yaml"), "auxiliary: {}\n").unwrap();
+        let lock_path = hermes_config::config_write_lock_path(home);
+        let response = get_auxiliary(State(state.clone()), uri("/api/model/auxiliary")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!lock_path.exists());
+
+        std::fs::write(&lock_path, b"42").unwrap();
+        let response = get_auxiliary(State(state), uri("/api/model/auxiliary")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(&lock_path).unwrap(), b"42");
         assert_eq!(
-            std::fs::read(home.join(".env")).expect(".env after"),
-            env_before,
-            ".env restored byte-identical"
+            std::fs::read(home.join("config.yaml")).unwrap(),
+            b"auxiliary: {}\n"
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_config_edits_survive_prior_auxiliary_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let state = test_state(home);
+        std::fs::write(home.join("config.yaml"), "model: {default: uncommitted}\n").unwrap();
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            "model: {default: prior}\n",
+        )
+        .unwrap();
+        seed_prepared_manifest(home, false, true);
+        let response = crate::dashboard_api::put_config(
+            State(state.clone()),
+            uri("/api/config"),
+            Json(json!({ "memory": { "enabled": false } })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            std::fs::read(home.join("config.yaml")).expect("config after"),
-            config_before,
-            "config.yaml restored byte-identical"
+            get_auxiliary(State(state), uri("/api/model/auxiliary"))
+                .await
+                .status(),
+            StatusCode::OK
         );
-        for artifact in [
-            ".env.hermes-staged",
-            ".env.hermes-bak",
-            "config.yaml.hermes-staged",
-            "config.yaml.hermes-bak",
-        ] {
-            assert!(
-                !home.join(artifact).exists(),
-                "no leftover publish artifact: {artifact}"
-            );
+        let config = read_config_file(home).unwrap();
+        assert_eq!(config["model"]["default"], "prior");
+        assert_eq!(config["memory"]["enabled"], false);
+        assert_no_aux_artifacts(home);
+    }
+
+    #[tokio::test]
+    async fn model_writers_recover_before_updating_moa_and_custom_endpoint() {
+        for update_moa in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let state = test_state(home);
+            std::fs::write(home.join("config.yaml"), "model: {default: uncommitted}\n").unwrap();
+            std::fs::write(
+                home.join("config.yaml.hermes-bak"),
+                "model: {default: prior}\n",
+            )
+            .unwrap();
+            seed_prepared_manifest(home, false, true);
+            let response = if update_moa {
+                put_moa(
+                    State(state.clone()),
+                    uri("/api/model/moa"),
+                    Json(json!({
+                        "enabled": true,
+                        "reference_models": [{"provider": "openai", "model": "reference"}],
+                        "aggregator": {"provider": "anthropic", "model": "aggregate"},
+                    })),
+                )
+                .await
+            } else {
+                upsert_custom_endpoint(
+                    State(state.clone()), uri("/api/providers/custom-endpoints"),
+                    Json(json!({"name": "fixture", "base_url": "http://127.0.0.1/v1", "model": "local"})),
+                ).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let config = read_config_file(home).unwrap();
+            assert_eq!(config["model"]["default"], "prior");
+            if update_moa {
+                assert_eq!(config["moa"]["enabled"], true);
+            } else {
+                assert_eq!(
+                    config["providers"]["fixture"]["base_url"],
+                    "http://127.0.0.1/v1"
+                );
+            }
+            assert_no_aux_artifacts(home);
         }
     }
 
-    /// Pair-publish recovery (G): artifacts from a publish that
-    /// died mid-renames (new `.env` landed, config staged never
-    /// renamed, both backups present) are rolled back to the
-    /// backups at the start of the next publish, which then
-    /// succeeds cleanly.
+    /// Generation recovery (H7): `get_auxiliary` recovers under
+    /// the config flock before reading, so a reader after a
+    /// crashed publish serves the restored prior pair, not the
+    /// half-switched one.
     #[tokio::test]
-    async fn aux_pair_publish_recovers_incomplete_previous_publish() {
+    async fn aux_get_recovers_prepared_generation_before_reading() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
-        let env_before: &[u8] = b"HERMES_AUX_VISION_API_KEY=old-test-key-value\n";
-        let config_before: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
-        // Half-switched state: `.env` already renamed, config not.
+        // Both renames landed but the publish never committed:
+        // on-disk config says google, backups say anthropic.
         std::fs::write(
             home.join(".env"),
-            b"HERMES_AUX_VISION_API_KEY=half-switched\n",
+            b"HERMES_AUX_VISION_API_KEY=uncommitted-secret\n",
         )
-        .expect("half-switched env");
-        std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
-        std::fs::write(home.join(".env.hermes-bak"), env_before).expect("env backup");
-        std::fs::write(home.join("config.yaml.hermes-bak"), config_before).expect("config backup");
-        std::fs::write(home.join("config.yaml.hermes-staged"), b"partial-stage")
-            .expect("config staged");
-        let new_env: &[u8] = b"HERMES_AUX_VISION_API_KEY=recovered-test-key\n";
-        let new_config: &[u8] = b"auxiliary:\n  vision:\n    provider: google\n";
-        publish_aux_pair_inner(home, new_env, new_config, false)
-            .expect("next publish recovers then succeeds");
+        .expect("new env");
+        std::fs::write(
+            home.join("config.yaml"),
+            b"auxiliary:\n  vision:\n    provider: google\n    model: gemini-x\n",
+        )
+        .expect("new config");
+        std::fs::write(
+            home.join(".env.hermes-bak"),
+            b"HERMES_AUX_VISION_API_KEY=prior-secret\n",
+        )
+        .expect("env backup");
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n    model: claude-x\n",
+        )
+        .expect("config backup");
+        seed_prepared_manifest(home, true, true);
+        let state = test_state(home);
+        let got = body_json(get_auxiliary(State(state), uri("/api/model/auxiliary")).await).await;
+        let tasks = got["tasks"].as_array().expect("tasks");
         assert_eq!(
-            std::fs::read(home.join(".env")).expect(".env after"),
-            new_env,
-            "recovery publish lands the new .env"
+            find_task(tasks, "vision")["provider"],
+            "anthropic",
+            "reader observes the recovered prior config: {got}"
         );
         assert_eq!(
-            std::fs::read(home.join("config.yaml")).expect("config after"),
-            new_config,
-            "recovery publish lands the new config"
+            std::fs::read(home.join(".env")).expect("env"),
+            b"HERMES_AUX_VISION_API_KEY=prior-secret\n",
+            ".env rolled back on disk"
         );
-        for artifact in [
-            ".env.hermes-staged",
-            ".env.hermes-bak",
-            "config.yaml.hermes-staged",
-            "config.yaml.hermes-bak",
-        ] {
-            assert!(
-                !home.join(artifact).exists(),
-                "no leftover publish artifact: {artifact}"
-            );
-        }
+        assert_no_aux_artifacts(home);
+    }
+
+    /// Generation recovery (H7): `put_auxiliary` recovers at
+    /// handler start under the flock, so even a no-key put (which
+    /// never reaches the pair publish) applies onto the restored
+    /// prior pair — including deleting a `.env` the crashed
+    /// publish created over prior absence.
+    #[tokio::test]
+    async fn aux_put_recovers_at_start_without_api_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join(".env"),
+            b"HERMES_AUX_VISION_API_KEY=uncommitted-secret\n",
+        )
+        .expect("new env");
+        std::fs::write(
+            home.join("config.yaml"),
+            b"auxiliary:\n  vision:\n    provider: google\n    model: gemini-x\n",
+        )
+        .expect("new config");
+        std::fs::write(
+            home.join("config.yaml.hermes-bak"),
+            b"auxiliary:\n  vision:\n    provider: anthropic\n    model: claude-x\n",
+        )
+        .expect("config backup");
+        seed_prepared_manifest(home, false, true);
+        let state = test_state(home);
+        let put = body_json(
+            put_auxiliary(
+                State(state),
+                uri("/api/model/auxiliary"),
+                Json(json!({ "tasks": [
+                    { "task": "vision", "provider": "openrouter", "model": "m2" },
+                ] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(put["ok"], true, "put after recovery: {put}");
+        let on_disk = std::fs::read_to_string(home.join("config.yaml")).expect("config");
+        assert!(
+            on_disk.contains("openrouter"),
+            "put applied onto recovered config: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("gemini-x"),
+            "uncommitted config rolled back, not merged: {on_disk}"
+        );
+        assert!(
+            !home.join(".env").exists(),
+            "previously-absent .env removed by put-start recovery"
+        );
+        assert_no_aux_artifacts(home);
     }
 
     /// Regression (B6-1/M3 residual): `upsert_custom_endpoint`

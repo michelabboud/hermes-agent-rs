@@ -27,7 +27,8 @@
 use std::sync::{Arc, Mutex};
 
 use hermes_llm::{
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, Transport, TransportError,
+    EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, Transport,
+    TransportError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,9 +154,10 @@ pub struct AttemptRecord {
     /// Attempt outcome.
     pub outcome: AttemptOutcome,
     /// Provider error code/reason token (Python normalized
-    /// `reason`: body `code`/`type`/`error`, else a terminal-auth
-    /// token named in the text), validated and sanitized; `None`
-    /// when the error named none. Never raw body text.
+    /// `reason`: parsed-JSON body `code`/`type`/`error` only — a
+    /// terminal-auth token in free prose never counts), validated
+    /// and sanitized; `None` when the error named none. Never raw
+    /// body text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_error_code: Option<String>,
     /// Sanitized provider message excerpt (Python normalized
@@ -921,11 +923,14 @@ pub fn mark_model_cooldown(
     };
     for index in sibling_indices(entries, target) {
         let entry = &mut entries[index];
-        let existing = entry.model_cooldowns.get(model).copied().unwrap_or(0.0);
-        entry
+        if entry
             .model_cooldowns
-            .insert(model.to_owned(), existing.max(until));
-        entry.model_cooldown_kinds.insert(model.to_owned(), kind);
+            .get(model)
+            .is_none_or(|existing| until > *existing)
+        {
+            entry.model_cooldowns.insert(model.to_owned(), until);
+            entry.model_cooldown_kinds.insert(model.to_owned(), kind);
+        }
         if let Some(strikes) = strike {
             entry.transient_strikes = Some(strikes);
             entry.transient_at = Some(now);
@@ -1024,7 +1029,7 @@ pub fn record_pick(
     }
     let mut needs_persistence = false;
     if count {
-        entries[picked].request_count += 1;
+        entries[picked].request_count = entries[picked].request_count.saturating_add(1);
         needs_persistence = true;
     }
     if strategy == PoolStrategy::RoundRobin && available_len > 1 {
@@ -1040,20 +1045,17 @@ pub fn record_pick(
 
 /// Fallback pool transport; see module docs.
 ///
-/// Per-call starting-rung re-pick: [`set_preferred_start`] records
-/// where the next `complete`/`stream` call begins (the caller —
-/// `hermes-agent`'s recording wrapper — recomputes it from live
-/// credential-pool availability before every serve, mirroring
-/// Python's per-call pool selection). The call then walks forward
-/// from there and wraps to the skipped prefix last, so
-/// `pool_advances` ladder semantics within a call are unchanged:
-/// every rung is still tried at most once, in ladder order from
-/// the start, stopping on the same verdicts. `None` (the default)
-/// starts at rung 0, the pre-re-pick behavior.
+/// The standard [`Transport`] methods snapshot the configured rung
+/// order when called. Callers selecting rungs from live credential
+/// state can supply an order and receive attempt records for that
+/// request through [`Self::complete_in_order`] or
+/// [`Self::stream_observed_in_order`].
 pub struct PoolTransport {
     entries: Vec<PoolEntry>,
     attempts: Arc<Mutex<Vec<AttemptRecord>>>,
     preferred_start: Mutex<Option<usize>>,
+    /// Default explicit order for the standard transport methods.
+    call_order: Mutex<Option<Vec<usize>>>,
 }
 
 impl std::fmt::Debug for PoolTransport {
@@ -1074,15 +1076,17 @@ impl std::fmt::Debug for PoolTransport {
 /// lines, plain provider text) pass through byte-identical so
 /// caller-side classification still sees the status and kind.
 fn sanitize_transport_error(error: TransportError) -> TransportError {
+    fn sanitized(message: &str) -> String {
+        let body = message
+            .split_once("__rate_headers__")
+            .map_or(message, |(body, _)| body.trim_end());
+        sanitize_error_text(body)
+    }
     match error {
-        TransportError::Provider(message) => {
-            TransportError::Provider(sanitize_error_text(&message))
-        }
-        TransportError::Transport(message) => {
-            TransportError::Transport(sanitize_error_text(&message))
-        }
+        TransportError::Provider(message) => TransportError::Provider(sanitized(&message)),
+        TransportError::Transport(message) => TransportError::Transport(sanitized(&message)),
         TransportError::InvalidResponse(message) => {
-            TransportError::InvalidResponse(sanitize_error_text(&message))
+            TransportError::InvalidResponse(sanitized(&message))
         }
     }
 }
@@ -1876,6 +1880,12 @@ fn validated_error_code(raw: &str) -> Option<String> {
 /// Sanitized message excerpt capped for persistence (Python's
 /// normalized `message`): sanitize, trim, 256 chars.
 fn sanitized_message_excerpt(raw: &str) -> Option<String> {
+    // The echoed rate-header block is signal input, never message
+    // text: it must not reach a persisted `last_error_message`.
+    let raw = match raw.find("__rate_headers__") {
+        Some(at) => &raw[..at],
+        None => raw,
+    };
     let cleaned = sanitize_error_text(raw);
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
@@ -1991,7 +2001,16 @@ fn unified_window_signals(
 fn attempt_signals(error: &TransportError, now: f64) -> AttemptSignals {
     let text = error_inner_text(error);
     let body_text = status_body_text(text);
-    let parsed: Option<serde_json::Value> = serde_json::from_str(body_text.trim()).ok();
+    // `hermes-llm` `error_body` appends a `__rate_headers__` text
+    // block after the provider body. Parse the JSON from the text
+    // BEFORE the marker (a whole-body parse fails on the suffix and
+    // silently drops the structured error code); the header block
+    // is merged separately by `text_echoed_headers`.
+    let json_text = match body_text.find("__rate_headers__") {
+        Some(at) => &body_text[..at],
+        None => body_text,
+    };
+    let parsed: Option<serde_json::Value> = serde_json::from_str(json_text.trim()).ok();
     let payloads: Vec<&serde_json::Value> = match &parsed {
         Some(body) => {
             let mut v = Vec::new();
@@ -2013,24 +2032,12 @@ fn attempt_signals(error: &TransportError, now: f64) -> AttemptSignals {
             })
         })
     };
-    // Code: body code/type/error (Python order), else a terminal
-    // reason token named anywhere in the text.
-    let mut provider_error_code =
+    // Code: body code/type/error (Python order) from PARSED JSON
+    // only. A terminal-auth token named in free prose never
+    // promotes a failure to DEAD — only a structured provider code
+    // does (a prose-only terminal word benches EXHAUSTED instead).
+    let provider_error_code =
         field_str(&["code", "type", "error"]).and_then(|raw| validated_error_code(&raw));
-    if provider_error_code.is_none() {
-        let lower = body_text.to_ascii_lowercase();
-        let mut best: Option<(usize, &str)> = None;
-        for reason in TERMINAL_AUTH_REASONS {
-            if let Some(at) = lower.find(reason)
-                && best.is_none_or(|(pos, _)| at < pos)
-            {
-                best = Some((at, reason));
-            }
-        }
-        if let Some((_, reason)) = best {
-            provider_error_code = validated_error_code(reason);
-        }
-    }
     // Message: body message fields (string `error` only stands in
     // when no message field exists, as in Python), else the
     // sanitized body text.
@@ -2040,7 +2047,7 @@ fn attempt_signals(error: &TransportError, now: f64) -> AttemptSignals {
     }
     let error_message = match error_message {
         Some(raw) => sanitized_message_excerpt(&raw),
-        None => sanitized_message_excerpt(body_text),
+        None => sanitized_message_excerpt(json_text),
     };
     // Reset, in Python's source order over the available inputs.
     let mut headers = parsed.as_ref().map(echoed_headers).unwrap_or_default();
@@ -2096,7 +2103,7 @@ fn attempt_signals(error: &TransportError, now: f64) -> AttemptSignals {
     {
         reset_at_unix = parse_absolute_text(raw);
     }
-    let (account_window_open, account_window_spent) = unified_window_signals(&headers, body_text);
+    let (account_window_open, account_window_spent) = unified_window_signals(&headers, json_text);
     let unified_status = headers
         .get("anthropic-ratelimit-unified-status")
         .map(|s| s.trim().to_ascii_lowercase());
@@ -2141,7 +2148,7 @@ fn attempt_signals(error: &TransportError, now: f64) -> AttemptSignals {
         reset_at_unix = earliest;
     }
     if reset_at_unix.is_none() {
-        reset_at_unix = reset_epoch_from_message(body_text, now);
+        reset_at_unix = reset_epoch_from_message(json_text, now);
     }
     AttemptSignals {
         provider_error_code,
@@ -2162,6 +2169,7 @@ impl PoolTransport {
             entries,
             attempts: Arc::new(Mutex::new(Vec::new())),
             preferred_start: Mutex::new(None),
+            call_order: Mutex::new(None),
         })
     }
 
@@ -2200,7 +2208,10 @@ impl PoolTransport {
             .clear();
     }
 
-    fn record(&self, record: AttemptRecord) {
+    fn record(&self, record: AttemptRecord, local: &mut Option<&mut Vec<AttemptRecord>>) {
+        if let Some(attempts) = local {
+            attempts.push(record.clone());
+        }
         self.attempts
             .lock()
             .expect("pool attempt log poisoned")
@@ -2209,8 +2220,6 @@ impl PoolTransport {
 
     /// Record the rung the next call should start at (`None` =
     /// rung 0). Out-of-range values clamp to rung 0 at call time.
-    /// Intended to be recomputed by the owner before every serve
-    /// from live availability (see the type docs).
     pub fn set_preferred_start(&self, start: Option<usize>) {
         *self
             .preferred_start
@@ -2226,14 +2235,76 @@ impl PoolTransport {
             .expect("pool preferred start poisoned")
     }
 
-    /// Rung indices in the order the next call tries them:
-    /// preferred start forward, then the skipped prefix (wrap).
+    /// Set the explicit rung order for subsequent calls:
+    /// `Some(indices)` tries exactly those rungs, in that order
+    /// (out-of-range and duplicate indices dropped; an empty
+    /// order fails every call with a named no-eligible-rung
+    /// error and tries nothing). `None` restores the
+    /// preferred-start walk. This sets the pool-wide default.
+    pub fn set_call_order(&self, order: Option<Vec<usize>>) {
+        *self
+            .call_order
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = order;
+    }
+
+    /// The recorded explicit call order, when set.
+    pub fn call_order(&self) -> Option<Vec<usize>> {
+        self.call_order
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Rung indices in the order the next call tries them: the
+    /// explicit call order when set, else preferred start
+    /// forward, then the skipped prefix (wrap).
     fn rung_order(&self) -> Vec<usize> {
+        if let Some(order) = self.call_order() {
+            return self.valid_rung_order(&order);
+        }
         let start = self
             .preferred_start()
             .filter(|index| *index < self.entries.len())
             .unwrap_or(0);
         (start..self.entries.len()).chain(0..start).collect()
+    }
+
+    fn valid_rung_order(&self, order: &[usize]) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        order
+            .iter()
+            .copied()
+            .filter(|index| *index < self.entries.len() && seen.insert(*index))
+            .collect()
+    }
+
+    /// Complete using this request's eligible rungs and append its
+    /// attempts to `attempts` as they finish. The default order
+    /// and the attempt records of other requests are independent.
+    pub async fn complete_in_order(
+        &self,
+        req: &NormalizedRequest,
+        order: &[usize],
+        attempts: &mut Vec<AttemptRecord>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_ordered(req, &self.valid_rung_order(order), Some(attempts))
+            .await
+    }
+
+    /// Stream using this request's eligible rungs and append its
+    /// attempts to `attempts` as they finish. Events are forwarded
+    /// incrementally and failover is possible only before the
+    /// serving rung emits an event.
+    pub async fn stream_observed_in_order(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+        order: &[usize],
+        attempts: &mut Vec<AttemptRecord>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.stream_ordered(req, observer, &self.valid_rung_order(order), Some(attempts))
+            .await
     }
 
     fn signals_for(error: &TransportError) -> AttemptSignals {
@@ -2257,14 +2328,66 @@ impl PoolTransport {
     }
 }
 
+/// Counting relay for rung stream events: forwards each event to
+/// the caller's observer as it arrives. Count events even without
+/// a downstream observer so a partially served request never
+/// starts again on another rung.
+struct CountingObserver<'a> {
+    inner: Option<&'a dyn EventObserver>,
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl EventObserver for CountingObserver<'_> {
+    fn on_event(&self, event: &NormalizedEvent) {
+        self.started
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(observe) = self.inner {
+            observe.on_event(event);
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Transport for PoolTransport {
     async fn complete(
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_ordered(req, &self.rung_order(), None).await
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.stream_observed(req, None).await
+    }
+
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.stream_ordered(req, observer, &self.rung_order(), None)
+            .await
+    }
+}
+
+impl PoolTransport {
+    async fn complete_ordered(
+        &self,
+        req: &NormalizedRequest,
+        order: &[usize],
+        mut attempts: Option<&mut Vec<AttemptRecord>>,
+    ) -> Result<NormalizedResponse, TransportError> {
         let call_id = hermes_contracts::Uuid::new_v4().to_string();
-        let order = self.rung_order();
+        if order.is_empty() {
+            return Err(TransportError::Provider(
+                "credential pool: no eligible rung available \
+                 (every credential is dead or cooling down)"
+                    .to_owned(),
+            ));
+        }
         let last_position = order.len() - 1;
         for (position, &index) in order.iter().enumerate() {
             let entry = &self.entries[index];
@@ -2272,20 +2395,23 @@ impl Transport for PoolTransport {
             let model_sent = rung_request.model.clone();
             match entry.transport.complete(&rung_request).await {
                 Ok(response) => {
-                    self.record(AttemptRecord {
-                        call_id: call_id.clone(),
-                        rung_index: index,
-                        provider: entry.provider.clone(),
-                        model: model_sent,
-                        credential_label: entry.credential_label.clone(),
-                        complete: true,
-                        outcome: AttemptOutcome::Success,
-                        provider_error_code: None,
-                        error_message: None,
-                        reset_at_unix: None,
-                        account_window_open: false,
-                        account_window_spent: false,
-                    });
+                    self.record(
+                        AttemptRecord {
+                            call_id: call_id.clone(),
+                            rung_index: index,
+                            provider: entry.provider.clone(),
+                            model: model_sent,
+                            credential_label: entry.credential_label.clone(),
+                            complete: true,
+                            outcome: AttemptOutcome::Success,
+                            provider_error_code: None,
+                            error_message: None,
+                            reset_at_unix: None,
+                            account_window_open: false,
+                            account_window_spent: false,
+                        },
+                        &mut attempts,
+                    );
                     return Ok(response);
                 }
                 Err(error) => {
@@ -2293,20 +2419,23 @@ impl Transport for PoolTransport {
                     let outcome = Self::outcome_for(&classified, position < last_position);
                     let advanced = matches!(outcome, AttemptOutcome::Advanced { .. });
                     let signals = Self::signals_for(&error);
-                    self.record(AttemptRecord {
-                        call_id: call_id.clone(),
-                        rung_index: index,
-                        provider: entry.provider.clone(),
-                        model: model_sent,
-                        credential_label: entry.credential_label.clone(),
-                        complete: true,
-                        outcome,
-                        provider_error_code: signals.provider_error_code,
-                        error_message: signals.error_message,
-                        reset_at_unix: signals.reset_at_unix,
-                        account_window_open: signals.account_window_open,
-                        account_window_spent: signals.account_window_spent,
-                    });
+                    self.record(
+                        AttemptRecord {
+                            call_id: call_id.clone(),
+                            rung_index: index,
+                            provider: entry.provider.clone(),
+                            model: model_sent,
+                            credential_label: entry.credential_label.clone(),
+                            complete: true,
+                            outcome,
+                            provider_error_code: signals.provider_error_code,
+                            error_message: signals.error_message,
+                            reset_at_unix: signals.reset_at_unix,
+                            account_window_open: signals.account_window_open,
+                            account_window_spent: signals.account_window_spent,
+                        },
+                        &mut attempts,
+                    );
                     if advanced {
                         continue;
                     }
@@ -2317,54 +2446,87 @@ impl Transport for PoolTransport {
         unreachable!("pool has at least one rung and every path returns")
     }
 
-    async fn stream(
+    async fn stream_ordered(
         &self,
         req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+        order: &[usize],
+        mut attempts: Option<&mut Vec<AttemptRecord>>,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let call_id = hermes_contracts::Uuid::new_v4().to_string();
-        let order = self.rung_order();
+        if order.is_empty() {
+            return Err(TransportError::Provider(
+                "credential pool: no eligible rung available \
+                 (every credential is dead or cooling down)"
+                    .to_owned(),
+            ));
+        }
         let last_position = order.len() - 1;
         for (position, &index) in order.iter().enumerate() {
             let entry = &self.entries[index];
             let rung_request = entry.request_for(req);
             let model_sent = rung_request.model.clone();
-            match entry.transport.stream(&rung_request).await {
+            let counting = CountingObserver {
+                inner: observer,
+                started: std::sync::atomic::AtomicBool::new(false),
+            };
+            let rung_observed: &dyn EventObserver = &counting;
+            match entry
+                .transport
+                .stream_observed(&rung_request, Some(rung_observed))
+                .await
+            {
                 Ok(events) => {
-                    self.record(AttemptRecord {
-                        call_id: call_id.clone(),
-                        rung_index: index,
-                        provider: entry.provider.clone(),
-                        model: model_sent,
-                        credential_label: entry.credential_label.clone(),
-                        complete: false,
-                        outcome: AttemptOutcome::Success,
-                        provider_error_code: None,
-                        error_message: None,
-                        reset_at_unix: None,
-                        account_window_open: false,
-                        account_window_spent: false,
-                    });
+                    self.record(
+                        AttemptRecord {
+                            call_id: call_id.clone(),
+                            rung_index: index,
+                            provider: entry.provider.clone(),
+                            model: model_sent,
+                            credential_label: entry.credential_label.clone(),
+                            complete: false,
+                            outcome: AttemptOutcome::Success,
+                            provider_error_code: None,
+                            error_message: None,
+                            reset_at_unix: None,
+                            account_window_open: false,
+                            account_window_spent: false,
+                        },
+                        &mut attempts,
+                    );
                     return Ok(events);
                 }
                 Err(error) => {
                     let classified = classify_transport_error(&error, &entry.provider);
-                    let outcome = Self::outcome_for(&classified, position < last_position);
+                    let output_started =
+                        counting.started.load(std::sync::atomic::Ordering::Relaxed);
+                    let outcome = if output_started {
+                        AttemptOutcome::Stopped {
+                            reason: classified.reason,
+                            status_code: classified.status_code,
+                        }
+                    } else {
+                        Self::outcome_for(&classified, position < last_position)
+                    };
                     let advanced = matches!(outcome, AttemptOutcome::Advanced { .. });
                     let signals = Self::signals_for(&error);
-                    self.record(AttemptRecord {
-                        call_id: call_id.clone(),
-                        rung_index: index,
-                        provider: entry.provider.clone(),
-                        model: model_sent,
-                        credential_label: entry.credential_label.clone(),
-                        complete: false,
-                        outcome,
-                        provider_error_code: signals.provider_error_code,
-                        error_message: signals.error_message,
-                        reset_at_unix: signals.reset_at_unix,
-                        account_window_open: signals.account_window_open,
-                        account_window_spent: signals.account_window_spent,
-                    });
+                    self.record(
+                        AttemptRecord {
+                            call_id: call_id.clone(),
+                            rung_index: index,
+                            provider: entry.provider.clone(),
+                            model: model_sent,
+                            credential_label: entry.credential_label.clone(),
+                            complete: false,
+                            outcome,
+                            provider_error_code: signals.provider_error_code,
+                            error_message: signals.error_message,
+                            reset_at_unix: signals.reset_at_unix,
+                            account_window_open: signals.account_window_open,
+                            account_window_spent: signals.account_window_spent,
+                        },
+                        &mut attempts,
+                    );
                     if advanced {
                         continue;
                     }
@@ -3052,6 +3214,39 @@ mod tests {
     }
 
     #[test]
+    fn shorter_model_cooldown_preserves_the_kind_of_the_later_expiry() {
+        let mut entries = vec![state("a", 0), state("b", 1)];
+        let model = "claude-x";
+        let long_expiry = mark_model_cooldown(
+            &mut entries,
+            0,
+            model,
+            &FailureOutcome {
+                status_code: Some(429),
+                reset_at: Some(5_000.0),
+                ..Default::default()
+            },
+            1_000.0,
+        )
+        .unwrap();
+        let short_expiry = mark_model_cooldown(
+            &mut entries,
+            0,
+            model,
+            &FailureOutcome {
+                status_code: Some(429),
+                reason: Some("rate limit exceeded".to_owned()),
+                ..Default::default()
+            },
+            1_001.0,
+        )
+        .unwrap();
+        assert!(short_expiry < long_expiry);
+        assert_eq!(entries[0].model_cooldowns[model], long_expiry);
+        assert_eq!(entries[0].model_cooldown_kinds[model], CooldownKind::Window);
+    }
+
+    #[test]
     fn model_cooldown_kinds_and_caps() {
         // Window cap 8d over a far-out reset; credential stays healthy.
         let mut entries = vec![state("a", 0), state("b", 1)];
@@ -3247,11 +3442,20 @@ mod tests {
     #[test]
     fn signals_parse_rate_headers_text_block() {
         // Real response headers echoed by hermes-llm error_body:
-        // Retry-After seconds land in reset_at_unix.
+        // Retry-After seconds land in reset_at_unix, the JSON code
+        // still parses (text before the marker), and the header
+        // block never reaches the message excerpt.
         let s = signals(
             "HTTP 429: {\"error\":{\"code\":\"rate_limit_exceeded\"}}\n__rate_headers__\nretry-after: 45\nx-ratelimit-reset: 2000",
             1_000.0,
         );
+        assert_eq!(
+            s.provider_error_code.as_deref(),
+            Some("rate_limit_exceeded")
+        );
+        let message = s.error_message.expect("message excerpt present");
+        assert!(!message.contains("__rate_headers__"), "{message}");
+        assert!(!message.contains("retry-after"), "{message}");
         assert_eq!(s.reset_at_unix, Some(1_045.0));
         // HTTP-date Retry-After in the echoed block.
         let s = signals(
@@ -3274,11 +3478,26 @@ mod tests {
         );
         assert_eq!(s.reset_at_unix, None);
         assert!(!s.account_window_open && !s.account_window_spent);
-        // Plain-text terminal tokens are found by scan.
+        // Structured-only terminal codes: a terminal token in free
+        // prose never promotes to a provider code (the failure
+        // benches EXHAUSTED, never DEAD, on prose alone).
         let s = signals("HTTP 401: invalid_token", 1_000.0);
-        assert_eq!(s.provider_error_code.as_deref(), Some("invalid_token"));
+        assert_eq!(s.provider_error_code, None);
         let s = signals("HTTP 401: bad key", 1_000.0);
         assert_eq!(s.provider_error_code, None);
+        // Structured JSON code + header suffix: the code parses
+        // from the text before the marker and is terminal-eligible.
+        let s = signals(
+            "HTTP 401: {\"error\":{\"code\":\"token_revoked\",\"message\":\"revoked\"}}\n__rate_headers__\nretry-after: 45",
+            1_000.0,
+        );
+        assert_eq!(s.provider_error_code.as_deref(), Some("token_revoked"));
+        assert!(is_terminal_auth_failure(
+            Some(401),
+            s.provider_error_code.as_deref()
+        ));
+        let message = s.error_message.expect("message excerpt present");
+        assert!(!message.contains("__rate_headers__"), "{message}");
     }
 
     #[test]
@@ -3435,5 +3654,281 @@ mod tests {
         let attempts = pool.attempts();
         assert_eq!(attempts[2].rung_index, 0);
         assert_eq!(attempts[3].rung_index, 1);
+    }
+
+    #[tokio::test]
+    async fn empty_call_order_names_error_and_tries_nothing() {
+        let (fake, transport) =
+            fake_with_error(TransportError::Provider("HTTP 500: boom".to_owned()));
+        let pool = PoolTransport::new(vec![PoolEntry::new("openai", transport)]).unwrap();
+        pool.set_call_order(Some(Vec::new()));
+        let error = pool.complete(&req("m")).await.unwrap_err();
+        assert!(error.to_string().contains("no eligible rung"), "{error}");
+        assert_eq!(fake.request_count(), 0, "no rung tried on empty order");
+        // Clearing the order restores the preferred-start walk.
+        pool.set_call_order(None);
+        pool.complete(&req("m"))
+            .await
+            .expect_err("rung still fails");
+        assert_eq!(fake.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_order_and_attempt_records_are_isolated() {
+        let first = Arc::new(FakeTransport::from_responses(vec![
+            NormalizedResponse::text("first"),
+        ]));
+        let second = Arc::new(FakeTransport::from_responses(vec![
+            NormalizedResponse::text("second"),
+            NormalizedResponse::text("default"),
+        ]));
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("openai", first.clone()),
+            PoolEntry::new("openai", second.clone()),
+        ])
+        .unwrap();
+        pool.set_call_order(Some(vec![1]));
+        let mut first_attempts = Vec::new();
+        let mut second_attempts = Vec::new();
+        let first_request = req("first-request");
+        let second_request = req("second-request");
+        let (a, b) = tokio::join!(
+            pool.complete_in_order(&first_request, &[0], &mut first_attempts),
+            pool.complete_in_order(&second_request, &[1], &mut second_attempts)
+        );
+        assert_eq!(a.unwrap().text, "first");
+        assert_eq!(b.unwrap().text, "second");
+        assert_eq!(first_attempts.len(), 1);
+        assert_eq!(second_attempts.len(), 1);
+        assert_eq!(first_attempts[0].model, "first-request");
+        assert_eq!(second_attempts[0].model, "second-request");
+        assert_ne!(first_attempts[0].call_id, second_attempts[0].call_id);
+        assert_eq!(
+            pool.complete(&req("default")).await.unwrap().text,
+            "default"
+        );
+        assert_eq!(first.request_count(), 1);
+        assert_eq!(second.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn exhausted_pool_keeps_reset_signal_and_strips_internal_header_block() {
+        let raw = TransportError::Provider(
+            "HTTP 429: slow down\n__rate_headers__\nretry-after: 60\nx-private: fixture".to_owned(),
+        );
+        for complete in [true, false] {
+            let (_, transport) = fake_with_error(raw.clone());
+            let pool = PoolTransport::new(vec![PoolEntry::new("openai", transport)]).unwrap();
+            let request = req("m");
+            let error = if complete {
+                pool.complete(&request).await.unwrap_err()
+            } else {
+                pool.stream(&request).await.unwrap_err()
+            };
+            let TransportError::Provider(body) = error else {
+                panic!("provider error expected")
+            };
+            assert!(body.contains("429"));
+            assert!(!body.contains("retry-after"));
+            assert!(!body.contains("x-private"));
+            let [attempt] = &pool.attempts()[..] else {
+                panic!("expected one attempt")
+            };
+            assert!(
+                attempt
+                    .reset_at_unix
+                    .is_some_and(|reset| reset > now_unix_f64())
+            );
+        }
+    }
+
+    #[test]
+    fn serving_a_saturated_credential_count_does_not_wrap() {
+        let mut entry = PoolEntryState::new("row", 0);
+        entry.request_count = u64::MAX;
+        let mut states = vec![entry];
+        record_pick(&mut states, 0, 1, PoolStrategy::FillFirst, true);
+        assert_eq!(states[0].request_count, u64::MAX);
+    }
+
+    /// Transport that delivers scripted events to the observer one
+    /// at a time (incrementally, inside `stream_observed`), then
+    /// either finishes or errors mid-stream.
+    struct IncrementalTransport {
+        events: Vec<NormalizedEvent>,
+        fail_after: Option<TransportError>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for IncrementalTransport {
+        async fn complete(
+            &self,
+            _req: &NormalizedRequest,
+        ) -> Result<NormalizedResponse, TransportError> {
+            Err(TransportError::InvalidResponse("not scripted".into()))
+        }
+
+        async fn stream(
+            &self,
+            req: &NormalizedRequest,
+        ) -> Result<Vec<NormalizedEvent>, TransportError> {
+            self.stream_observed(req, None).await
+        }
+
+        async fn stream_observed(
+            &self,
+            _req: &NormalizedRequest,
+            observer: Option<&dyn EventObserver>,
+        ) -> Result<Vec<NormalizedEvent>, TransportError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut delivered = Vec::new();
+            for event in &self.events {
+                if let Some(observe) = observer {
+                    observe.on_event(event);
+                }
+                delivered.push(event.clone());
+            }
+            if let Some(error) = &self.fail_after {
+                return Err(error.clone());
+            }
+            Ok(delivered)
+        }
+    }
+
+    struct EventRecorder {
+        events: Arc<Mutex<Vec<NormalizedEvent>>>,
+    }
+
+    impl EventObserver for EventRecorder {
+        fn on_event(&self, event: &NormalizedEvent) {
+            self.events
+                .lock()
+                .expect("recorder poisoned")
+                .push(event.clone());
+        }
+    }
+
+    fn incremental(
+        events: Vec<NormalizedEvent>,
+        fail_after: Option<TransportError>,
+    ) -> (Arc<std::sync::atomic::AtomicUsize>, Arc<dyn Transport>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = IncrementalTransport {
+            events,
+            fail_after,
+            calls: calls.clone(),
+        };
+        (calls, Arc::new(transport) as Arc<dyn Transport>)
+    }
+
+    #[tokio::test]
+    async fn buffered_stream_never_restarts_after_a_rung_emits() {
+        let primary = IncrementalTransport {
+            events: vec![NormalizedEvent::TextDelta("first chunk".into())],
+            fail_after: Some(TransportError::Provider("HTTP 500: interrupted".into())),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let calls = primary.calls.clone();
+        let fallback = Arc::new(FakeTransport::from_steps(Vec::new()));
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("openai", Arc::new(primary)),
+            PoolEntry::new("openai", fallback.clone()),
+        ])
+        .unwrap();
+        assert!(pool.stream(&req("m")).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fallback.request_count(), 0);
+        assert!(matches!(
+            pool.attempts()[0].outcome,
+            AttemptOutcome::Stopped { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_observed_failover_before_output_and_stop_after_output() {
+        // Rung 1 fails before any event: failover to rung 2, whose
+        // events reach the observer in order.
+        let (first_calls, first) = incremental(
+            Vec::new(),
+            Some(TransportError::Provider("HTTP 500: boom".to_owned())),
+        );
+        let (second_calls, second) = incremental(
+            vec![
+                NormalizedEvent::TextDelta("a".into()),
+                NormalizedEvent::TextDelta("b".into()),
+                NormalizedEvent::Finish {
+                    reason: Some("stop".into()),
+                },
+            ],
+            None,
+        );
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("openai", first),
+            PoolEntry::new("openai", second),
+        ])
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = EventRecorder {
+            events: seen.clone(),
+        };
+        let got = pool
+            .stream_observed(&req("m"), Some(&recorder))
+            .await
+            .expect("second rung streams after pre-output failure");
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            seen.lock().expect("recorder poisoned").clone(),
+            got,
+            "observer saw the surviving rung's events in order"
+        );
+        let attempts = pool.attempts();
+        assert!(matches!(
+            attempts[0].outcome,
+            AttemptOutcome::Advanced { .. }
+        ));
+        assert!(matches!(attempts[1].outcome, AttemptOutcome::Success));
+
+        // Rung 1 delivers output, then fails mid-stream: the error
+        // surfaces and rung 2 is never restarted.
+        let (_calls, first) = incremental(
+            vec![NormalizedEvent::TextDelta("partial".into())],
+            Some(TransportError::Provider("HTTP 500: mid-stream".to_owned())),
+        );
+        let (second_calls, second) = incremental(
+            vec![NormalizedEvent::Finish {
+                reason: Some("stop".into()),
+            }],
+            None,
+        );
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("openai", first),
+            PoolEntry::new("openai", second),
+        ])
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = EventRecorder {
+            events: seen.clone(),
+        };
+        let error = pool
+            .stream_observed(&req("m"), Some(&recorder))
+            .await
+            .expect_err("mid-stream failure after output surfaces");
+        assert!(error.to_string().contains("mid-stream"), "{error}");
+        assert_eq!(
+            second_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no restart after visible output"
+        );
+        assert_eq!(seen.lock().expect("recorder poisoned").len(), 1);
+        let attempts = pool.attempts();
+        assert_eq!(attempts.len(), 1);
+        assert!(
+            matches!(attempts[0].outcome, AttemptOutcome::Stopped { .. }),
+            "{:?}",
+            attempts[0].outcome
+        );
     }
 }

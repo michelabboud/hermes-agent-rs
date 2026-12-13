@@ -35,7 +35,10 @@ use crate::common::{
     Inbox, bearer_header, chunk_text, constant_time_eq, json_str, malformed, now_unix_secs,
     trim_base_url,
 };
-use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
+use crate::transport::{
+    HttpRequest, HttpResponse, HttpTransport, TransportError, ensure_success_with_token,
+    scrub_text_credentials, transport_error,
+};
 use hermes_gateway::{
     AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId, sign_hmac_sha256_hex,
 };
@@ -55,10 +58,11 @@ pub const DEFAULT_BRIDGE_PORT: u16 = 3000;
 /// Header carrying the verified bridge proof (HMAC-SHA256 of the
 /// fresh challenge) on every authenticated request that follows a
 /// successful [`WhatsAppAdapter::prove_bridge`], binding that request
-/// to the challenge just proven. The external Node bridge does not
-/// verify this header (its protocol is fixed upstream), so it is not
-/// a substitute for the proof-before-token check — see the residual
-/// note on [`WhatsAppAdapter::prove_bridge`].
+/// to the challenge just proven; the follow-up is also pinned to the
+/// address that answered the proof. The external Node bridge
+/// does not verify this header (its protocol is fixed upstream), so
+/// it is not a substitute for the proof-before-token check — see the
+/// residual note on [`WhatsAppAdapter::prove_bridge`].
 pub const PROOF_HEADER: &str = "X-Hermes-Bridge-Proof";
 
 /// Bound on the replay seen-set of ingested bridge message ids
@@ -111,47 +115,38 @@ fn nonempty(value: &Option<String>) -> Option<String> {
 /// never echoes the configured URL (it may carry credentials).
 /// Allowed: `https` (any host), or `http` on a loopback host
 /// (`127.0.0.0/8`, `::1`, `localhost`).
-fn bridge_origin_refusal(base_url: &str) -> Option<String> {
-    let refuse = |why: &str| {
-        Some(format!(
-            "whatsapp bridge_url refused ({why}): use https, or http on a \
-             loopback host (127.0.0.0/8, ::1, localhost); credentials, \
-             query, or fragment in the bridge URL are refused"
-        ))
-    };
-    if base_url.contains('?') || base_url.contains('#') {
-        return refuse("query or fragment present");
-    }
-    let Some((scheme, authority)) = base_url.split_once("://") else {
-        return refuse("missing scheme");
-    };
-    let authority = authority.split('/').next().unwrap_or("");
+fn parse_bridge_origin(base_url: &str) -> Result<reqwest::Url, &'static str> {
+    let (_, rest) = base_url.split_once("://").ok_or("missing scheme")?;
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() {
-        return refuse("missing host");
+        return Err("missing host");
     }
-    if authority.contains('@') {
-        return refuse("credentials in URL");
+    let url = reqwest::Url::parse(base_url).map_err(|_| "malformed URL")?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("query or fragment present");
     }
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme == "https" {
-        return None;
+    if authority.contains('@') || !url.username().is_empty() || url.password().is_some() {
+        return Err("credentials in URL");
     }
-    if scheme != "http" {
-        return refuse("scheme is neither https nor http");
+    let host = url.host_str().ok_or("missing host")?;
+    if url.port() == Some(0) {
+        return Err("invalid port");
     }
-    let host = match authority.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false);
-    if loopback {
-        None
-    } else {
-        refuse("http bridge origin is not loopback")
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let loopback = host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if loopback {
+                Ok(url)
+            } else {
+                Err("http bridge origin is not loopback")
+            }
+        }
+        _ => Err("scheme is neither https nor http"),
     }
 }
 
@@ -169,6 +164,37 @@ fn bridge_challenge() -> Result<String, AdapterError> {
     })?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
+
+/// DNS resolution seam for the bridge host: given the configured
+/// host and port, return the candidate socket addresses. The
+/// production default is std DNS (`ToSocketAddrs`); tests inject a
+/// stub that flips its answer between calls to prove the
+/// authenticated follow-up never re-resolves (see
+/// [`WhatsAppAdapter::prove_bridge`]).
+pub type BridgeResolver =
+    Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + Sync>;
+
+/// Production resolver: std DNS, exactly once per proof cycle.
+fn std_bridge_resolver() -> BridgeResolver {
+    Arc::new(|host, port| {
+        use std::net::ToSocketAddrs as _;
+        (host, port).to_socket_addrs().map(|iter| iter.collect())
+    })
+}
+
+/// A successful bridge proof bound to the origin and the one address
+/// that answered it. The next operation starts a fresh proof cycle.
+struct ProvenBridge {
+    url: reqwest::Url,
+    proof: String,
+    addr: std::net::SocketAddr,
+}
+
+fn bridge_url(base_url: &reqwest::Url, path: &str) -> String {
+    format!("{}/{}", base_url.as_str().trim_end_matches('/'), path)
+}
+
+const BRIDGE_PROOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// WhatsApp bridge client configuration. The base URL and per-session
 /// bridge token arrive here from the integration stage; nothing is
@@ -200,25 +226,30 @@ impl WhatsAppConfig {
 
     /// Human-readable reason the adapter cannot operate, if any.
     pub fn unavailable_reason(&self) -> Option<String> {
-        if self.resolved_base_url().is_empty() {
-            return Some(
-                "whatsapp bridge_url/bridge_port is not set; no bridge \
+        self.configured_bridge().err()
+    }
+
+    fn configured_bridge(&self) -> Result<reqwest::Url, String> {
+        let base_url = self.resolved_base_url();
+        if base_url.is_empty() {
+            return Err("whatsapp bridge_url/bridge_port is not set; no bridge \
                  address configured (and the bridge is never spawned here — \
                  see BRIDGE_PROVISIONING_REFUSAL)"
-                    .to_owned(),
-            );
+                .to_owned());
         }
-        if let Some(reason) = bridge_origin_refusal(&self.resolved_base_url()) {
-            return Some(reason);
-        }
+        let url = parse_bridge_origin(&base_url).map_err(|why| {
+            format!(
+                "whatsapp bridge_url refused ({why}): use https, or http on a \
+                 loopback host (127.0.0.0/8, ::1, localhost); credentials, \
+                 query, or fragment in the bridge URL are refused"
+            )
+        })?;
         if nonempty(&self.bridge_token).is_none() {
-            return Some(
-                "whatsapp bridge_token is not set; inject the per-session \
+            return Err("whatsapp bridge_token is not set; inject the per-session \
                  bridge token via WhatsAppConfig.bridge_token"
-                    .to_owned(),
-            );
+                .to_owned());
         }
-        None
+        Ok(url)
     }
 }
 
@@ -326,17 +357,30 @@ pub fn parse_bridge_message(data: &Value) -> Result<Option<InboundMessage>, Adap
 pub struct WhatsAppAdapter {
     transport: Arc<dyn HttpTransport>,
     config: WhatsAppConfig,
+    resolver: BridgeResolver,
     inbox: Arc<Inbox>,
     closed: AtomicBool,
     seen_ids: Mutex<SeenBridgeIds>,
 }
 
 impl WhatsAppAdapter {
-    /// Adapter over the given transport and config.
+    /// Adapter over the given transport and config, resolving the
+    /// bridge host with std DNS once per proof cycle.
     pub fn new(transport: Arc<dyn HttpTransport>, config: WhatsAppConfig) -> Self {
+        Self::with_resolver(transport, config, std_bridge_resolver())
+    }
+
+    /// Adapter with an injected bridge-host resolver (the seam
+    /// tests use to flip DNS answers between proof and send).
+    pub fn with_resolver(
+        transport: Arc<dyn HttpTransport>,
+        config: WhatsAppConfig,
+        resolver: BridgeResolver,
+    ) -> Self {
         Self {
             transport,
             config,
+            resolver,
             inbox: Arc::new(Inbox::default()),
             closed: AtomicBool::new(false),
             seen_ids: Mutex::new(SeenBridgeIds::default()),
@@ -348,26 +392,105 @@ impl WhatsAppAdapter {
         self.inbox.clone()
     }
 
-    fn bridge_url(&self, path: &str) -> String {
-        format!(
-            "{}/{}",
-            self.config.resolved_base_url(),
-            path.trim_start_matches('/')
-        )
-    }
-
     fn token(&self) -> String {
         nonempty(&self.config.bridge_token).unwrap_or_default()
     }
 
-    /// Authenticated request bound to the proof just verified: the
-    /// bearer token plus [`PROOF_HEADER`] carrying that proof, so the
-    /// follow-up request is tied to the challenge the listener
-    /// answered (see [`WhatsAppAdapter::prove_bridge`] for the
-    /// residual the fixed external bridge protocol leaves open).
-    fn authed(&self, req: HttpRequest, proof: &str) -> HttpRequest {
-        req.header("Authorization", bearer_header(&self.token()))
-            .header(PROOF_HEADER, proof)
+    /// Build an authenticated request pinned to the address that proved
+    /// possession of the bridge token.
+    fn authed(&self, method: &str, path: &str, proven: &ProvenBridge) -> HttpRequest {
+        HttpRequest::new(method, bridge_url(&proven.url, path))
+            .header("Authorization", bearer_header(&self.token()))
+            .header(PROOF_HEADER, &proven.proof)
+            .pinned(vec![proven.addr])
+    }
+
+    /// Resolve once per proof cycle outside the async worker thread.
+    async fn resolve_bridge_addrs(
+        &self,
+        url: &reqwest::Url,
+    ) -> Result<Vec<std::net::SocketAddr>, AdapterError> {
+        let host = url
+            .host_str()
+            .expect("validated bridge origin")
+            .trim_matches(['[', ']'])
+            .to_owned();
+        let port = url
+            .port_or_known_default()
+            .expect("validated bridge scheme");
+        let resolver = self.resolver.clone();
+        let resolution = tokio::task::spawn_blocking(move || resolver(&host, port))
+            .await
+            .map_err(|_| {
+                AdapterError::Unavailable("whatsapp bridge resolver task failed".into())
+            })?;
+        let addrs = match resolution {
+            Ok(addrs) if !addrs.is_empty() => addrs,
+            Ok(_) => {
+                return Err(AdapterError::Unavailable(
+                    "whatsapp bridge address resolution returned no addresses; \
+                     refusing to contact the bridge without a pinned address \
+                     (re-proof required)"
+                        .to_owned(),
+                ));
+            }
+            Err(e) => {
+                return Err(self.scrub_adapter_error(AdapterError::Unavailable(format!(
+                    "whatsapp bridge address resolution failed ({e}); refusing \
+                     to contact the bridge without a pinned address \
+                     (re-proof required)"
+                ))));
+            }
+        };
+        if addrs.iter().any(|addr| addr.port() != port) {
+            return Err(AdapterError::Unavailable(
+                "whatsapp bridge address resolution returned an unexpected port".into(),
+            ));
+        }
+        if url.scheme() == "http" && addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(AdapterError::Unavailable(
+                "whatsapp cleartext bridge requires loopback addresses".into(),
+            ));
+        }
+        Ok(addrs)
+    }
+
+    /// Scrub this adapter's bridge token (raw, percent-encoded, and
+    /// URL-embedded forms) out of a surfaced error string. Applied
+    /// to every transport/provider error this adapter returns, so a
+    /// bridge echoing the token back cannot leak it into logs or
+    /// print paths.
+    fn scrub_adapter_error(&self, err: AdapterError) -> AdapterError {
+        let token = self.token();
+        if token.is_empty() {
+            return err;
+        }
+        match err {
+            AdapterError::Platform { platform, message } => AdapterError::Platform {
+                platform,
+                message: scrub_text_credentials(&message, &token),
+            },
+            AdapterError::Unavailable(reason) => {
+                AdapterError::Unavailable(scrub_text_credentials(&reason, &token))
+            }
+            AdapterError::Malformed { platform, detail } => AdapterError::Malformed {
+                platform,
+                detail: scrub_text_credentials(&detail, &token),
+            },
+            other => other,
+        }
+    }
+
+    /// Map a transport failure, scrubbed of this adapter's token.
+    fn tx_err(&self, err: &TransportError) -> AdapterError {
+        self.scrub_adapter_error(transport_error(PLATFORM, err))
+    }
+
+    /// [`ensure_success`] with this adapter's token scrubbed from
+    /// any surfaced provider detail.
+    fn ensure_ok(&self, resp: HttpResponse) -> Result<HttpResponse, AdapterError> {
+        ensure_success_with_token(PLATFORM, resp, &self.token())
+            .map_err(|e| self.scrub_adapter_error(e))
     }
 
     /// Normalise one drained bridge message and queue it when
@@ -406,33 +529,44 @@ impl WhatsAppAdapter {
     /// per-message sequence or nonce beyond this challenge, and
     /// neither does this client.
     ///
-    /// On success returns the verified proof (`authProof`, equal to
-    /// HMAC-SHA256(token, challenge)) so the caller can bind the
-    /// follow-up authenticated request to this challenge via
-    /// [`PROOF_HEADER`] (see [`WhatsAppAdapter::authed`]).
-    ///
-    /// Residual (honest bound): proof and the authenticated request
-    /// are separate connections to a fixed external bridge whose
-    /// protocol has no per-request proof verification and no
-    /// connection reuse we control. A listener replacement that
-    /// answers the proof correctly (i.e. holds the token) is
-    /// indistinguishable by construction; a replacement that does
-    /// not hold the token never receives it, and the production
-    /// transport additionally refuses redirects with credentials.
-    /// Eliminating the TOCTOU entirely needs a bridge protocol
-    /// change upstream (verify `X-Hermes-Bridge-Proof` server-side).
-    async fn prove_bridge(&self) -> Result<String, AdapterError> {
-        if let Some(reason) = self.config.unavailable_reason() {
-            return Err(AdapterError::Unavailable(reason));
-        }
-        let challenge = bridge_challenge()?;
-        let proof_req = HttpRequest::new("GET", self.bridge_url("auth-proof"))
-            .header("X-Hermes-Bridge-Challenge", challenge.clone());
-        let resp = self
-            .transport
-            .request(proof_req)
-            .await
-            .map_err(|e| transport_error(PLATFORM, &e))?;
+    /// Resolve the bridge once. Each proof attempt dials a single
+    /// candidate, and the bearer request uses only the address that
+    /// answered with a valid proof. The bridge protocol does not bind
+    /// the proof to the follow-up TCP connection at that address.
+    async fn prove_bridge(&self) -> Result<ProvenBridge, AdapterError> {
+        let url = self
+            .config
+            .configured_bridge()
+            .map_err(AdapterError::Unavailable)?;
+        let addrs = self.resolve_bridge_addrs(&url).await?;
+        let proof_url = bridge_url(&url, "auth-proof");
+        let deadline = tokio::time::Instant::now() + BRIDGE_PROOF_TIMEOUT;
+        let timed_out = || AdapterError::Unavailable("whatsapp bridge auth-proof timed out".into());
+        let mut addrs = addrs.into_iter();
+        let (addr, challenge, resp) = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            // Reserve a share of the remaining time for every address,
+            // including when the current listener accepts but never replies.
+            let candidates = u32::try_from(addrs.len()).unwrap_or(u32::MAX);
+            let addr = addrs
+                .next()
+                .expect("resolver returned at least one address");
+            let attempt = remaining / candidates;
+            let challenge = bridge_challenge()?;
+            let request = HttpRequest::new("GET", &proof_url)
+                .header("X-Hermes-Bridge-Challenge", &challenge)
+                .pinned(vec![addr]);
+            let attempt_deadline = deadline - (remaining - attempt);
+            match tokio::time::timeout_at(attempt_deadline, self.transport.request(request)).await {
+                Ok(Ok(resp)) => break (addr, challenge, resp),
+                Ok(Err(TransportError::Network(_))) | Err(_) if addrs.len() > 0 => continue,
+                Ok(Err(err)) => return Err(self.tx_err(&err)),
+                Err(_) => return Err(timed_out()),
+            }
+        };
         if resp.status != 200 {
             return Err(AdapterError::Unavailable(format!(
                 "whatsapp bridge auth-proof refused with HTTP {}; {BRIDGE_PROVISIONING_REFUSAL}",
@@ -454,20 +588,24 @@ impl WhatsAppAdapter {
                     .to_owned(),
             ));
         }
-        Ok(expected)
+        Ok(ProvenBridge {
+            url,
+            proof: expected,
+            addr,
+        })
     }
 
     /// Prove the listener first ([`WhatsAppAdapter::prove_bridge`]),
     /// then fetch `GET /health` with the bearer token. Returns the
     /// health JSON object on success.
     pub async fn verify_bridge(&self) -> Result<Value, AdapterError> {
-        let proof = self.prove_bridge().await?;
-        let health_req = self.authed(HttpRequest::new("GET", self.bridge_url("health")), &proof);
+        let proven = self.prove_bridge().await?;
+        let health_req = self.authed("GET", "health", &proven);
         let resp = self
             .transport
             .request(health_req)
             .await
-            .map_err(|e| transport_error(PLATFORM, &e))?;
+            .map_err(|e| self.tx_err(&e))?;
         if resp.status != 200 {
             return Err(AdapterError::Unavailable(format!(
                 "whatsapp bridge /health refused with HTTP {}",
@@ -479,17 +617,14 @@ impl WhatsAppAdapter {
 
     async fn post_bridge(&self, path: &str, payload: &Value) -> Result<ReceiptId, AdapterError> {
         // Prove the listener holds the token before any bearer POST.
-        let proof = self.prove_bridge().await?;
-        let req = self.authed(
-            HttpRequest::new("POST", self.bridge_url(path)).json(payload),
-            &proof,
-        );
+        let proven = self.prove_bridge().await?;
+        let req = self.authed("POST", path, &proven).json(payload);
         let resp = self
             .transport
             .request(req)
             .await
-            .map_err(|e| transport_error(PLATFORM, &e))?;
-        let resp = ensure_success(PLATFORM, resp)?;
+            .map_err(|e| self.tx_err(&e))?;
+        let resp = self.ensure_ok(resp)?;
         let data: Value = resp.json_value().unwrap_or(Value::Null);
         // Every `post_bridge` op (`send`, `send-media`, `send-poll`,
         // `send-location`) is receipt-bearing: the bridge ack must
@@ -584,14 +719,14 @@ impl WhatsAppAdapter {
     /// ([`WhatsAppAdapter::prove_bridge`]); on proof failure nothing
     /// polls and the token is never sent.
     pub async fn poll_once(&self) -> Result<usize, AdapterError> {
-        let proof = self.prove_bridge().await?;
-        let req = self.authed(HttpRequest::new("GET", self.bridge_url("messages")), &proof);
+        let proven = self.prove_bridge().await?;
+        let req = self.authed("GET", "messages", &proven);
         let resp = self
             .transport
             .request(req)
             .await
-            .map_err(|e| transport_error(PLATFORM, &e))?;
-        let resp = ensure_success(PLATFORM, resp)?;
+            .map_err(|e| self.tx_err(&e))?;
+        let resp = self.ensure_ok(resp)?;
         let batch: Value = resp
             .json_value()
             .map_err(|e| malformed(PLATFORM, format!("/messages response is not JSON: {e}")))?;
@@ -1126,7 +1261,7 @@ mod tests {
             "https://bridge.example:8443",
             "https://192.0.2.10",
         ] {
-            assert!(bridge_origin_refusal(ok).is_none(), "allowed: {ok}");
+            assert!(parse_bridge_origin(ok).is_ok(), "allowed: {ok}");
         }
         let credentialed = format!("https://user:{TOKEN}@bridge.example");
         for bad in [
@@ -1137,7 +1272,7 @@ mod tests {
             "ftp://127.0.0.1:3000",
             "127.0.0.1:3000",
         ] {
-            let refusal = bridge_origin_refusal(bad).expect("must refuse");
+            let refusal = parse_bridge_origin(bad).expect_err("must refuse");
             assert!(!refusal.contains(TOKEN), "refusal must not echo secrets");
         }
 
@@ -1381,5 +1516,369 @@ mod tests {
         let inbound = adapter.next_inbound().await.expect("loopback inbound");
         assert_eq!(inbound.text, "loopback hello");
         assert_eq!(inbound.message_id.as_deref(), Some("m9"));
+    }
+
+    #[tokio::test]
+    async fn authed_send_dials_pinned_addr_despite_dns_flip() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let (head, _body) = read_http_request(&mut stream).await;
+                    let path = head
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/")
+                        .to_owned();
+                    recorded
+                        .lock()
+                        .expect("lock")
+                        .push((path.clone(), header_value(&head, "authorization")));
+                    let json_body: String = match path.as_str() {
+                        "/auth-proof" => {
+                            let challenge = header_value(&head, "x-hermes-bridge-challenge");
+                            let proof =
+                                sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+                            format!(r#"{{"authProof":"{proof}"}}"#)
+                        }
+                        "/send" => r#"{"messageId":"m-pinned"}"#.to_owned(),
+                        _ => "{}".to_owned(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // Resolver stub: first answer is the real listener; every
+        // later answer flips to 127.0.0.2 (nothing listens there),
+        // so a re-resolving authed request would fail outright.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver_calls = calls.clone();
+        let resolver: BridgeResolver = Arc::new(move |host, resolved_port| {
+            // Hostname (not an IP literal) from the configured URL;
+            // `localhost` because the pre-existing origin policy
+            // refuses cleartext http to any non-loopback hostname.
+            assert_eq!(host, "localhost");
+            assert_eq!(resolved_port, port);
+            let n = resolver_calls.fetch_add(1, Ordering::SeqCst);
+            let ip: [u8; 4] = if n == 0 {
+                [127, 0, 0, 1]
+            } else {
+                [127, 0, 0, 2]
+            };
+            Ok(vec![std::net::SocketAddr::from((ip, port))])
+        });
+
+        let transport: Arc<dyn crate::transport::HttpTransport> =
+            Arc::new(ReqwestTransport::new().expect("reqwest transport"));
+        let adapter = WhatsAppAdapter::with_resolver(
+            transport,
+            WhatsAppConfig {
+                bridge_url: Some(format!("http://localhost:{port}")),
+                bridge_port: None,
+                bridge_token: Some(TOKEN.to_owned()),
+            },
+            resolver,
+        );
+        let receipt = adapter
+            .send(&outbound("1555", "pinned hello", None))
+            .await
+            .expect("pinned send reaches the proven listener");
+        assert_eq!(receipt, "m-pinned");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "exactly one resolution per proof cycle; the authed call must not re-resolve"
+        );
+        let seen = seen.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 2, "proof then pinned send: {seen:?}");
+        assert_eq!(seen[0].0, "/auth-proof");
+        assert!(seen[0].1.is_empty(), "no token before proof");
+        assert_eq!(seen[1].0, "/send");
+        assert!(
+            seen[1].1 == format!("Bearer {TOKEN}"),
+            "auth header mismatch: got {} bytes, want {} bytes",
+            seen[1].1.len(),
+            TOKEN.len() + 7
+        );
+    }
+
+    #[tokio::test]
+    async fn resolution_failure_refuses_before_any_request() {
+        // Empty answer.
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::json(200, &json!({"messageId": "never"}))
+            }
+        }));
+        let adapter =
+            WhatsAppAdapter::with_resolver(fake.clone(), cfg(), Arc::new(|_, _| Ok(Vec::new())));
+        match adapter.send(&outbound("1555", "hi", None)).await {
+            Err(AdapterError::Unavailable(reason)) => {
+                assert!(reason.contains("no addresses"), "{reason}");
+                assert!(!reason.contains(TOKEN), "{reason}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert_eq!(fake.request_count(), 0, "nothing may be sent unpinned");
+
+        // Resolution error.
+        let adapter = WhatsAppAdapter::with_resolver(
+            fake.clone(),
+            cfg(),
+            Arc::new(|_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such host",
+                ))
+            }),
+        );
+        match adapter.poll_once().await {
+            Err(AdapterError::Unavailable(reason)) => {
+                assert!(reason.contains("resolution failed"), "{reason}");
+                assert!(!reason.contains(TOKEN), "{reason}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+        assert_eq!(fake.request_count(), 0, "nothing may be sent unpinned");
+    }
+
+    #[tokio::test]
+    async fn provider_error_token_absent_from_surfaced_send_errors() {
+        // URL-embedded token in a provider 500 body: status only.
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::text(
+                    500,
+                    format!("bridge rejected https://user:{TOKEN}@bridge.example/send?k={TOKEN}"),
+                )
+            }
+        }));
+        let adapter = WhatsAppAdapter::new(fake.clone(), cfg());
+        let err = adapter
+            .send(&outbound("1555", "hi", None))
+            .await
+            .expect_err("500 must fail");
+        let text = err.to_string();
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(!text.contains("user:"), "{text}");
+        assert!(text.contains("500"), "{text}");
+        // Default-resolver pin captured at proof time rides both requests.
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 2);
+        let pinned: Vec<std::net::SocketAddr> =
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 3000))];
+        assert_eq!(reqs[0].connect_addrs, pinned, "proof request pinned");
+        assert_eq!(reqs[1].connect_addrs, pinned, "authed request pinned");
+
+        // Bare token echoed in a provider 500 body: token-layer scrub.
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::text(500, format!("Bearer {TOKEN} refused by bridge"))
+            }
+        }));
+        let adapter = WhatsAppAdapter::new(fake, cfg());
+        let err = adapter
+            .send(&outbound("1555", "hi", None))
+            .await
+            .expect_err("500 must fail");
+        let text = err.to_string();
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(text.contains("***"), "{text}");
+        assert!(text.contains("refused"), "{text}");
+
+        // Transport-layer detail carrying the token in a URL.
+        let fake = Arc::new(FakeTransport::failing(&format!(
+            "dial https://user:{TOKEN}@bridge.example/send failed"
+        )));
+        let adapter = WhatsAppAdapter::new(fake, cfg());
+        let err = adapter
+            .send(&outbound("1555", "hi", None))
+            .await
+            .expect_err("transport must fail");
+        let text = err.to_string();
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(text.contains("transport failure"), "{text}");
+    }
+
+    #[test]
+    fn bridge_host_port_parses_strictly_and_rejects_malformed_urls() {
+        for (input, host, port) in [
+            ("http://127.0.0.1:3000/x", "127.0.0.1", 3000),
+            ("http://[::1]:3000/x", "[::1]", 3000),
+            ("https://bridge.example", "bridge.example", 443),
+        ] {
+            let url = parse_bridge_origin(input).expect("valid bridge URL");
+            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(url.port_or_known_default(), Some(port));
+        }
+        for invalid in [
+            "https://:3000",
+            "https://bridge.example:notaport",
+            "https:///path",
+        ] {
+            assert!(parse_bridge_origin(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_and_auth_use_one_address_and_the_same_normalized_origin() {
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::json(200, &json!({"messageId": "receipt"}))
+            }
+        }));
+        let first = std::net::SocketAddr::from(([192, 0, 2, 10], 8443));
+        let second = std::net::SocketAddr::from(([192, 0, 2, 11], 8443));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolved = calls.clone();
+        let async_thread = std::thread::current().id();
+        let adapter = WhatsAppAdapter::with_resolver(
+            fake.clone(),
+            WhatsAppConfig {
+                bridge_url: Some(r"https://brücke.invalid:8443\bridge".to_owned()),
+                ..cfg()
+            },
+            Arc::new(move |host, port| {
+                assert_ne!(std::thread::current().id(), async_thread);
+                assert_eq!((host, port), ("xn--brcke-lva.invalid", 8443));
+                resolved.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![first, second])
+            }),
+        );
+        assert_eq!(
+            adapter.send(&outbound("1555", "hi", None)).await.unwrap(),
+            "receipt"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].url,
+            "https://xn--brcke-lva.invalid:8443/bridge/auth-proof"
+        );
+        assert_eq!(
+            requests[1].url,
+            "https://xn--brcke-lva.invalid:8443/bridge/send"
+        );
+        assert_eq!(requests[0].connect_addrs, vec![first]);
+        assert_eq!(requests[1].connect_addrs, vec![first]);
+        assert!(requests[0].header_value("authorization").is_none());
+        assert!(requests[1].header_value("authorization").is_some());
+    }
+
+    #[tokio::test]
+    async fn cleartext_localhost_refuses_a_mixed_loopback_resolution() {
+        let fake = Arc::new(FakeTransport::with_handler(correct_proof_response));
+        let adapter = WhatsAppAdapter::with_resolver(
+            fake.clone(),
+            WhatsAppConfig {
+                bridge_url: Some("http://localhost:3000".to_owned()),
+                ..cfg()
+            },
+            Arc::new(|_, port| {
+                Ok(vec![
+                    ([127, 0, 0, 1], port).into(),
+                    ([192, 0, 2, 10], port).into(),
+                ])
+            }),
+        );
+        assert!(matches!(
+            adapter.verify_bridge().await,
+            Err(AdapterError::Unavailable(_))
+        ));
+        assert_eq!(fake.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn proof_can_try_another_address_after_a_network_failure() {
+        assert_proof_tries_second_address(false).await;
+    }
+
+    #[tokio::test]
+    async fn proof_can_try_another_address_after_a_timeout() {
+        assert_proof_tries_second_address(true).await;
+    }
+
+    async fn assert_proof_tries_second_address(first_hangs: bool) {
+        let unavailable = std::net::SocketAddr::from(([127, 0, 0, 2], 3000));
+        let available = std::net::SocketAddr::from(([127, 0, 0, 1], 3000));
+        struct Bridge {
+            unavailable: std::net::SocketAddr,
+            first_hangs: bool,
+            received: Mutex<Vec<(Vec<std::net::SocketAddr>, bool)>>,
+        }
+        #[async_trait::async_trait]
+        impl HttpTransport for Bridge {
+            async fn request(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.received.lock().unwrap().push((
+                    req.connect_addrs.clone(),
+                    req.header_value("authorization").is_some(),
+                ));
+                if req.connect_addrs == [self.unavailable] {
+                    if self.first_hangs {
+                        return std::future::pending().await;
+                    }
+                    return Err(TransportError::Network(
+                        "unavailable fixture address".into(),
+                    ));
+                }
+                if is_auth_proof(&req) {
+                    Ok(correct_proof_response(&req))
+                } else {
+                    Ok(HttpResponse::json(200, &json!({"status": "ready"})))
+                }
+            }
+        }
+        let transport = Arc::new(Bridge {
+            unavailable,
+            first_hangs,
+            received: Mutex::new(Vec::new()),
+        });
+        let adapter = WhatsAppAdapter::with_resolver(
+            transport.clone(),
+            WhatsAppConfig {
+                bridge_url: Some("http://localhost:3000".into()),
+                ..cfg()
+            },
+            Arc::new(move |_, _| Ok(vec![unavailable, available])),
+        );
+        assert_eq!(adapter.verify_bridge().await.unwrap()["status"], "ready");
+        assert_eq!(
+            *transport.received.lock().unwrap(),
+            vec![
+                (vec![unavailable], false),
+                (vec![available], false),
+                (vec![available], true),
+            ]
+        );
     }
 }

@@ -374,24 +374,17 @@ async fn vision_analyze_downscale_reports_scale_note() {
 #[tokio::test]
 async fn vision_analyze_refuses_traversal_symlink_escape_and_missing() {
     let outer = TempDir::new().unwrap();
-    let inner = TempDir::new().unwrap();
+    // The traversal case must reach an existing file outside the allowed root.
+    let inner = outer.path().join("workspace");
+    std::fs::create_dir(&inner).unwrap();
     std::fs::write(outer.path().join("outside.png"), png_bytes(4, 4)).unwrap();
-    std::fs::write(inner.path().join("inside.png"), png_bytes(4, 4)).unwrap();
+    std::fs::write(inner.join("inside.png"), png_bytes(4, 4)).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        outer.path().join("outside.png"),
-        inner.path().join("link.png"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(outer.path().join("outside.png"), inner.join("link.png")).unwrap();
 
     let llm = LlmFakeTransport::new();
     let download = FakeHttp::new(vec![]).arc();
-    let registry = vision_registry(
-        &llm,
-        "vision-model",
-        vec![inner.path().to_path_buf()],
-        download,
-    );
+    let registry = vision_registry(&llm, "vision-model", vec![inner.clone()], download);
 
     let outside_abs = outer
         .path()
@@ -430,7 +423,7 @@ async fn vision_analyze_refuses_traversal_symlink_escape_and_missing() {
         );
     }
     // Undecodable bytes are refused before any model call.
-    std::fs::write(inner.path().join("junk.png"), b"not an image").unwrap();
+    std::fs::write(inner.join("junk.png"), b"not an image").unwrap();
     let out = dispatch(
         &registry,
         "vision_analyze",

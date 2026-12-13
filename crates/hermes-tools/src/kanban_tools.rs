@@ -60,6 +60,7 @@
 //!   of the live-claim fence, refused for granted workers.
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1347,9 +1348,181 @@ struct StagedArtifact {
     size: i64,
 }
 
-fn cleanup_staged(staged: &[StagedArtifact]) {
-    for copy in staged {
-        let _ = std::fs::remove_file(&copy.dest);
+fn cleanup_file(path: &Path, message: String) -> String {
+    match std::fs::remove_file(path) {
+        Ok(()) => message,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => message,
+        Err(e) => format!("{message}; could not clean up {path:?} ({e})"),
+    }
+}
+
+fn cleanup_staged(staged: &[StagedArtifact], message: String) -> String {
+    staged.iter().fold(message, |message, artifact| {
+        cleanup_file(&artifact.dest, message)
+    })
+}
+
+const ATTACHMENT_NAME_ATTEMPTS: u32 = 1000;
+/// Leave room for the longest collision suffix (" (999)") in a 255-byte filename.
+const MAX_ATTACHMENT_NAME_BYTES: usize = 249;
+const MAX_PRESERVED_ATTACHMENT_EXTENSION_BYTES: usize = 16;
+
+/// Collision-free destination name for attempt `n`:
+/// `foo.pdf` -> `foo.pdf` (0), `foo (1).pdf` (1), ...
+fn collision_name(safe_name: &str, n: u32) -> String {
+    if n == 0 {
+        return safe_name.to_string();
+    }
+    let (stem, dot_ext) = match safe_name.find('.') {
+        Some(idx) => (&safe_name[..idx], &safe_name[idx..]),
+        None => (safe_name, ""),
+    };
+    format!("{stem} ({n}){dot_ext}")
+}
+
+/// Verified staging dir (`.staging` child of the canonical task
+/// attachment dir): created when absent, refused when symlinked or
+/// resolving anywhere else. Handoff blobs are written here first
+/// under exclusive create, then published into the task dir.
+fn verified_staging_dir(canon_dir: &Path) -> Result<PathBuf, String> {
+    let staging = canon_dir.join(".staging");
+    let refuse_symlink = || {
+        format!(
+            "staging dir {staging:?} is a symlink; refusing to follow it \
+             outside the attachment store"
+        )
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&staging)
+        && meta.file_type().is_symlink()
+    {
+        return Err(refuse_symlink());
+    }
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("cannot create staging store {staging:?} ({e})"))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&staging)
+        && meta.file_type().is_symlink()
+    {
+        return Err(refuse_symlink());
+    }
+    let canon = staging
+        .canonicalize()
+        .map_err(|e| format!("staging store {staging:?} is unavailable ({e})"))?;
+    if canon.parent() != Some(canon_dir) || canon != canon_dir.join(".staging") {
+        return Err(format!(
+            "staging dir {staging:?} resolves outside the attachment store"
+        ));
+    }
+    Ok(canon)
+}
+
+/// Check that the path is a regular file directly inside the verified directory.
+fn validate_regular_in_dir(path: &Path, canon_dir: &Path) -> io::Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_file()
+        || path.canonicalize()?.parent() != Some(canon_dir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact escaped the task artifact store",
+        ));
+    }
+    Ok(())
+}
+
+/// Publish an already-synced file under the first free name. tempfile
+/// uses a no-replace rename where supported and can otherwise use an
+/// exclusive hard link. Both make only the complete blob visible and
+/// preserve any entry occupying the destination.
+fn publish_staged_file(
+    mut staged: tempfile::TempPath,
+    canon_dir: &Path,
+    safe_name: &str,
+) -> Result<PathBuf, String> {
+    let staging_path = staged.to_path_buf();
+    for n in 0..ATTACHMENT_NAME_ATTEMPTS {
+        let candidate = canon_dir.join(collision_name(safe_name, n));
+        let failure = match staged.persist_noclobber(&candidate) {
+            Ok(()) => {
+                if let Err(e) = validate_regular_in_dir(&candidate, canon_dir) {
+                    let message =
+                        cleanup_file(&candidate, format!("artifact could not be published ({e})"));
+                    return Err(cleanup_file(&staging_path, message));
+                }
+                if let Err(e) = remove_staging_link(&staging_path) {
+                    return Err(cleanup_file(
+                        &candidate,
+                        format!("could not clean up {staging_path:?} ({e})"),
+                    ));
+                }
+                return Ok(candidate);
+            }
+            Err(failure) => failure,
+        };
+        staged = failure.path;
+        if failure.error.kind() != io::ErrorKind::AlreadyExists {
+            let message = format!("artifact could not be published ({})", failure.error);
+            return Err(close_staged(staged, message));
+        }
+    }
+    Err(close_staged(
+        staged,
+        "artifact could not be published: destination names exhausted".into(),
+    ))
+}
+
+fn close_staged(path: tempfile::TempPath, message: String) -> String {
+    match path.close() {
+        Ok(()) => message,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => message,
+        Err(e) => format!("{message}; could not clean up staged artifact ({e})"),
+    }
+}
+
+/// A hard-link based publish can succeed while leaving its staging name behind.
+fn remove_staging_link(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Copy the validated size and probe for growth without writing the
+/// extra byte into the store. This also refuses a truncated source.
+fn copy_attachment_bytes(
+    mut source: impl io::Read,
+    dest: &mut impl io::Write,
+    expected_size: u64,
+) -> io::Result<()> {
+    let copied = io::copy(&mut io::Read::take(&mut source, expected_size), dest)?;
+    if copied != expected_size || io::copy(&mut source.take(1), &mut io::sink())? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact size changed while being copied",
+        ));
+    }
+    Ok(())
+}
+
+fn stage_and_publish_attachment(
+    canon_dir: &Path,
+    staging_dir: &Path,
+    safe_name: &str,
+    source: impl io::Read,
+    size: u64,
+) -> Result<PathBuf, String> {
+    let mut staged = tempfile::Builder::new()
+        .prefix("blob-")
+        .tempfile_in(staging_dir)
+        .map_err(|e| format!("artifact could not be staged ({e})"))?;
+    let written = copy_attachment_bytes(source, staged.as_file_mut(), size)
+        .and_then(|()| staged.as_file().sync_all())
+        .and_then(|()| validate_regular_in_dir(staged.path(), staging_dir));
+    let staged = staged.into_temp_path();
+    match written {
+        Ok(()) => publish_staged_file(staged, canon_dir, safe_name),
+        Err(e) => Err(close_staged(
+            staged,
+            format!("artifact could not be staged ({e})"),
+        )),
     }
 }
 
@@ -1396,15 +1569,9 @@ fn verified_task_attachment_dir(ctx: &KanbanCtx, tid: &str) -> Result<(PathBuf, 
     Ok((dest_dir, canon_dir))
 }
 
-/// Stage declared handoff artifacts into the task's durable
-/// attachment store (`kanban/attachments/<task_id>/`) WITHOUT
-/// registering attachment rows, returning the durable paths plus
-/// the staged blobs. Scratch sources are copied (size-capped,
-/// collision-free, canonical-parent confined); a source already
-/// inside the task's store is recorded as-is (no copy, no new
-/// row). With `persist == false` (dry-run) sources are only
-/// validated. Any failure removes copies made by this call and
-/// refuses by name — the caller must not change state.
+/// Validate handoff sources, then publish scratch artifacts into the
+/// durable task store. The caller registers the new files with the
+/// transition and rolls them back if it is refused. Dry-runs only read.
 fn stage_handoff_artifacts(
     ctx: &KanbanCtx,
     tool: &str,
@@ -1427,16 +1594,19 @@ fn stage_handoff_artifacts(
              the same handoff."
         )
     };
-    // Dry-run validates sources only and never writes, so the
-    // store directory need not exist there. Persisting stagings go
-    // through the verified-dir check (canonical root + exact
-    // per-task child; a symlinked task dir is refused).
-    let (dest_dir, canon_dir): (PathBuf, PathBuf) = if persist {
-        verified_task_attachment_dir(ctx, tid).map_err(refuse)?
+    let store = if persist {
+        let (_, canon_dir) = verified_task_attachment_dir(ctx, tid).map_err(refuse)?;
+        let staging_dir = verified_staging_dir(&canon_dir).map_err(refuse)?;
+        let committed: HashSet<PathBuf> = ctx
+            .db
+            .list_attachments(tid)
+            .map_err(|e| refuse(format!("cannot read committed attachments ({e})")))?
+            .into_iter()
+            .map(|attachment| PathBuf::from(attachment.stored_path))
+            .collect();
+        Some((canon_dir, staging_dir, committed))
     } else {
-        let dest_dir = ctx.attachments_root().join(tid);
-        let canon_dir = dest_dir.clone();
-        (dest_dir, canon_dir)
+        None
     };
     let mut created: Vec<StagedArtifact> = Vec::new();
     let run = |created: &mut Vec<StagedArtifact>| -> Result<Vec<String>, String> {
@@ -1457,7 +1627,16 @@ fn stage_handoff_artifacts(
                     KANBAN_ATTACHMENT_MAX_BYTES / (1024 * 1024)
                 )));
             }
-            if !persist || canon_src.starts_with(&canon_dir) {
+            let Some((canon_dir, staging_dir, committed)) = &store else {
+                durable.push(canon_src.to_string_lossy().into_owned());
+                continue;
+            };
+            // Another handoff can publish a file before its transaction
+            // commits, then unlink it if the transition is refused.
+            if canon_src.starts_with(canon_dir)
+                && !canon_src.starts_with(staging_dir)
+                && committed.contains(&canon_src)
+            {
                 durable.push(canon_src.to_string_lossy().into_owned());
                 continue;
             }
@@ -1465,47 +1644,36 @@ fn stage_handoff_artifacts(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("artifact");
-            let safe_name = safe_attachment_name(leaf)?;
-            let dest = collision_free_path(&dest_dir, &safe_name);
-            let copied = std::fs::copy(&canon_src, &dest)
-                .map_err(|e| refuse(format!("artifact {path} could not be copied ({e})")))?;
-            if copied != meta.len() {
-                let _ = std::fs::remove_file(&dest);
-                return Err(refuse(format!(
-                    "artifact {path} copy was truncated ({copied} of {} bytes)",
-                    meta.len()
-                )));
-            }
-            let canon_dest = dest.canonicalize().unwrap_or_else(|_| dest.clone());
-            if canon_dest.parent() != Some(canon_dir.as_path()) {
-                let _ = std::fs::remove_file(&dest);
-                return Err(refuse(format!(
-                    "artifact {path} escaped the task artifact store"
-                )));
-            }
+            let safe_name = safe_attachment_name(leaf).map_err(refuse)?;
+            let source = std::fs::File::open(&canon_src)
+                .map_err(|e| refuse(format!("artifact {path} could not be read ({e})")))?;
+            let dest = stage_and_publish_attachment(
+                canon_dir,
+                staging_dir,
+                &safe_name,
+                source,
+                meta.len(),
+            )
+            .map_err(|detail| refuse(format!("{path}: {detail}")))?;
+            let stored_path = dest.to_string_lossy().into_owned();
             let stored_name = dest
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&safe_name)
-                .to_string();
-            // Stage only: the attachment row is committed by the
-            // kernel in the transition transaction, never here.
+                .to_owned();
             created.push(StagedArtifact {
-                dest: dest.clone(),
+                dest,
                 filename: stored_name,
-                stored_path: canon_dest.to_string_lossy().into_owned(),
+                stored_path: stored_path.clone(),
                 size: meta.len() as i64,
             });
-            durable.push(canon_dest.to_string_lossy().into_owned());
+            durable.push(stored_path);
         }
         Ok(durable)
     };
     match run(&mut created) {
         Ok(durable) => Ok((durable, std::mem::take(&mut created))),
-        Err(m) => {
-            cleanup_staged(&created);
-            Err(m)
-        }
+        Err(m) => Err(cleanup_staged(&created, m)),
     }
 }
 
@@ -1538,10 +1706,8 @@ fn handoff_metadata(
         let (durable, staged_now) =
             stage_handoff_artifacts(ctx, tool, tid, &artifacts, persist).map_err(err)?;
         staged = staged_now;
-        metadata = Some(merge_artifacts(metadata, &durable).map_err(|m| {
-            cleanup_staged(&staged);
-            err(m)
-        })?);
+        metadata =
+            Some(merge_artifacts(metadata, &durable).map_err(|m| err(cleanup_staged(&staged, m)))?);
     }
     Ok((metadata, staged))
 }
@@ -1601,21 +1767,10 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if summary.is_none() && result.is_none() {
         return err("provide at least one of: summary (preferred), result");
     }
-    // Stage artifact files FIRST (no DB rows yet); created-card and
-    // lifecycle validation below run before the kernel commits rows
-    // with the transition, and every failure path removes the
-    // staged files so a refused handoff leaves zero rows/files.
-    let (metadata, staged) = match handoff_metadata(ctx, "kanban_complete", &tid, args, !dry_run) {
-        Ok(pair) => pair,
-        Err(v) => return v,
-    };
     let created_cards =
         match coerce_str_list(args.get("created_cards"), "created_cards", "task ids", true) {
             Ok(v) => v.unwrap_or_default(),
-            Err(m) => {
-                cleanup_staged(&staged);
-                return err(m);
-            }
+            Err(m) => return err(m),
         };
     if !created_cards.is_empty() {
         let mut phantom: Vec<String> = Vec::new();
@@ -1629,14 +1784,10 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
                     }
                 }
                 Ok(None) => phantom.push(cid.clone()),
-                Err(e) => {
-                    cleanup_staged(&staged);
-                    return kernel_err("kanban_complete", &e);
-                }
+                Err(e) => return kernel_err("kanban_complete", &e),
             }
         }
         if !phantom.is_empty() {
-            cleanup_staged(&staged);
             return err(format!(
                 "kanban_complete blocked: the following created_cards do not exist \
                  or were not created by this worker: {}. Your task is still \
@@ -1647,6 +1798,10 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
             ));
         }
     }
+    let (metadata, staged) = match handoff_metadata(ctx, "kanban_complete", &tid, args, !dry_run) {
+        Ok(pair) => pair,
+        Err(v) => return v,
+    };
     let opts = CompleteOpts {
         result,
         summary,
@@ -1684,28 +1839,25 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         &store_atts,
         ctx.now(),
     ) {
-        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => {
-            cleanup_staged(&staged);
-            err(format!(
+        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => err(cleanup_staged(
+            &staged,
+            format!(
                 "kanban_complete refused: task {tid} is running under a live claim; \
                  the owning worker completes with its run id. Nothing changed. \
                  Wait for the worker to finish, or an operator (no worker grant) \
                  can retry with force=true."
-            ))
-        }
-        Err(hermes_kanban::KanbanError::EmptyCompletion { .. }) => {
-            cleanup_staged(&staged);
-            err(format!(
+            ),
+        )),
+        Err(hermes_kanban::KanbanError::EmptyCompletion { .. }) => err(cleanup_staged(
+            &staged,
+            format!(
                 "kanban_complete blocked: task {tid} has no completion evidence \
                  (result/summary empty). Your task is still in-flight (no state \
                  change). Retry kanban_complete with a non-empty summary or result \
                  describing what was done."
-            ))
-        }
-        Err(e) => {
-            cleanup_staged(&staged);
-            kernel_err("kanban_complete", &e)
-        }
+            ),
+        )),
+        Err(e) => err(cleanup_staged(&staged, format!("kanban_complete: {e}"))),
         Ok(false) => {
             let blockers = ctx.db.unsatisfied_parents(&tid).unwrap_or_default();
             if !blockers.is_empty() {
@@ -1714,10 +1866,12 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
                     .map(|(pid, status)| format!("{pid} ({status})"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                cleanup_staged(&staged);
-                return err(format!(
-                    "could not complete {tid}: unsatisfied parent dependencies: \
+                return err(cleanup_staged(
+                    &staged,
+                    format!(
+                        "could not complete {tid}: unsatisfied parent dependencies: \
                      {detail}; complete the parents first (done or archived)"
+                    ),
                 ));
             }
             let fallback =
@@ -1729,8 +1883,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
                 .flatten()
                 .and_then(|t| t.last_failure_error)
                 .unwrap_or(fallback);
-            cleanup_staged(&staged);
-            err(message)
+            err(cleanup_staged(&staged, message))
         }
         Ok(true) => {
             let run_id = ctx
@@ -2281,23 +2434,21 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
         &store_atts,
         ctx.now(),
     ) {
-        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => {
-            cleanup_staged(&staged);
-            err(format!(
+        Err(hermes_kanban::KanbanError::LiveClaim { .. }) => err(cleanup_staged(
+            &staged,
+            format!(
                 "kanban_request_review refused: task {tid} is running under a \
                  live claim owned by another run. Nothing changed."
-            ))
-        }
-        Err(e) => {
-            cleanup_staged(&staged);
-            kernel_err("kanban_request_review", &e)
-        }
-        Ok(false) => {
-            cleanup_staged(&staged);
-            err(format!(
-                "could not request review for {tid}: unknown id or not in running/ready"
-            ))
-        }
+            ),
+        )),
+        Err(e) => err(cleanup_staged(
+            &staged,
+            format!("kanban_request_review: {e}"),
+        )),
+        Ok(false) => err(cleanup_staged(
+            &staged,
+            format!("could not request review for {tid}: unknown id or not in running/ready"),
+        )),
         Ok(true) => ok_landed(ctx, &tid, "review", json!({})),
     }
 }
@@ -2439,22 +2590,16 @@ fn safe_attachment_name(raw: &str) -> Result<String, String> {
     if cleaned.is_empty() {
         return Err("invalid attachment filename".to_string());
     }
-    Ok(cleaned.chars().take(200).collect())
-}
-
-/// Upstream `_collision_free_path`: `foo.pdf` -> `foo (1).pdf`, ...
-fn collision_free_path(dir: &Path, safe_name: &str) -> PathBuf {
-    let (stem, dot_ext) = match safe_name.find('.') {
-        Some(idx) => (&safe_name[..idx], &safe_name[idx..]),
-        None => (safe_name, ""),
-    };
-    let mut candidate = dir.join(safe_name);
-    let mut n = 1u32;
-    while candidate.exists() {
-        candidate = dir.join(format!("{stem} ({n}){dot_ext}"));
-        n += 1;
+    let cleaned: String = cleaned.chars().take(200).collect();
+    if cleaned.len() <= MAX_ATTACHMENT_NAME_BYTES {
+        return Ok(cleaned);
     }
-    candidate
+    let (stem, extension) = cleaned
+        .rfind('.')
+        .filter(|&dot| cleaned.len() - dot <= MAX_PRESERVED_ATTACHMENT_EXTENSION_BYTES)
+        .map_or((cleaned.as_str(), ""), |dot| cleaned.split_at(dot));
+    let end = stem.floor_char_boundary(MAX_ATTACHMENT_NAME_BYTES - extension.len());
+    Ok(format!("{}{extension}", &stem[..end]))
 }
 
 /// Shared attachment write path (upstream `_store_attachment`):
@@ -2478,23 +2623,24 @@ fn store_attachment_blob(
         Ok(n) => n,
         Err(m) => return err(format!("{tool}: {m}")),
     };
-    let (dest_dir, canon_dir) = match verified_task_attachment_dir(ctx, tid) {
+    let (_dest_dir, canon_dir) = match verified_task_attachment_dir(ctx, tid) {
         Ok(pair) => pair,
         Err(m) => return err(format!("{tool}: {m}")),
     };
-    let dest_path = collision_free_path(&dest_dir, &safe_name);
-    if let Err(e) = std::fs::write(&dest_path, data) {
-        return err(format!("{tool}: {e}"));
-    }
-    let stored = dest_path
-        .canonicalize()
-        .unwrap_or_else(|_| dest_path.clone());
-    if stored.parent() != Some(canon_dir.as_path()) {
-        let _ = std::fs::remove_file(&dest_path);
-        return err(format!(
-            "{tool}: attachment escaped the task artifact store"
-        ));
-    }
+    let staging_dir = match verified_staging_dir(&canon_dir) {
+        Ok(dir) => dir,
+        Err(m) => return err(format!("{tool}: {m}")),
+    };
+    let dest_path = match stage_and_publish_attachment(
+        &canon_dir,
+        &staging_dir,
+        &safe_name,
+        data,
+        data.len() as u64,
+    ) {
+        Ok(path) => path,
+        Err(m) => return err(format!("{tool}: {m}")),
+    };
     let stored_name = dest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2504,7 +2650,7 @@ fn store_attachment_blob(
         tid,
         &hermes_kanban::StoreAttachment {
             filename: &stored_name,
-            stored_path: &stored.to_string_lossy(),
+            stored_path: &dest_path.to_string_lossy(),
             content_type,
             size: data.len() as i64,
             uploaded_by: Some("agent"),
@@ -2517,10 +2663,7 @@ fn store_attachment_blob(
             "attachment_id": att_id,
             "size": data.len(),
         }),
-        Err(e) => {
-            let _ = std::fs::remove_file(&dest_path);
-            kernel_err(tool, &e)
-        }
+        Err(e) => err(cleanup_file(&dest_path, format!("{tool}: {e}"))),
     }
 }
 
@@ -4634,6 +4777,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_copies_uncommitted_store_blob_and_reuses_committed_copy() {
+        let (_dir, home, registry) = setup();
+        let tid = create_task(&registry, "Race two handoffs").await;
+        let ctx = open_ctx(&KanbanToolConfig::new(&home)).unwrap();
+        let scratch = home.join("report.txt");
+        std::fs::write(&scratch, b"report bytes").unwrap();
+        let (first_paths, first_staged) = stage_handoff_artifacts(
+            &ctx,
+            "kanban_request_review",
+            &tid,
+            &[scratch.to_str().unwrap().to_owned()],
+            true,
+        )
+        .unwrap();
+
+        // The second handoff sees the published file before the first
+        // handoff commits. The first can still roll its publication back.
+        let (second_paths, second_staged) =
+            stage_handoff_artifacts(&ctx, "kanban_request_review", &tid, &first_paths, true)
+                .unwrap();
+        assert_ne!(first_paths, second_paths);
+        assert_eq!(second_staged.len(), 1);
+        let second = &second_staged[0];
+        ctx.db
+            .store_attachment(
+                &tid,
+                &hermes_kanban::StoreAttachment {
+                    filename: &second.filename,
+                    stored_path: &second.stored_path,
+                    content_type: None,
+                    size: second.size,
+                    uploaded_by: None,
+                },
+                ctx.now(),
+            )
+            .unwrap();
+        let _ = cleanup_staged(&first_staged, "first handoff refused".into());
+        assert!(!Path::new(&first_paths[0]).exists());
+        assert_eq!(std::fs::read(&second.dest).unwrap(), b"report bytes");
+
+        let (reused_paths, staged) =
+            stage_handoff_artifacts(&ctx, "kanban_complete", &tid, &second_paths, true).unwrap();
+        assert_eq!(reused_paths, second_paths);
+        assert!(staged.is_empty());
+    }
+
+    #[tokio::test]
     async fn refused_handoff_leaves_no_attachment_rows_events_or_files() {
         // Phantom created_cards must refuse BEFORE any attachment
         // row/event/file persists. (Pre-fix, artifacts were copied
@@ -4681,6 +4871,10 @@ mod tests {
             );
         }
         assert!(!durable.exists(), "refused handoff must not leave files");
+        assert!(
+            !durable.parent().unwrap().exists(),
+            "created-card validation must precede artifact storage"
+        );
 
         // Retry without the phantom card succeeds and registers once.
         ok_payload(
@@ -4724,6 +4918,7 @@ mod tests {
         assert_eq!(db.list_attachments(&tid).expect("attachments").len(), 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn symlinked_task_attachment_dir_refused() {
         // A per-task attachment dir symlinked outside the canonical
@@ -4773,6 +4968,284 @@ mod tests {
             "attach refusal must name the symlink: {refused_attach}"
         );
         assert!(!outside.path().join("x.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_preexisting_dest_never_overwritten_or_followed() {
+        // Exclusive staging/publish: a pre-existing destination name
+        // (regular file or dangling symlink planted at the chosen
+        // name) must never be overwritten or followed — the copy
+        // publishes under the next collision-free name instead and
+        // the original entry is untouched. (Pre-fix the name was
+        // picked by an existence probe and then written
+        // non-exclusively, so a dangling symlink at the chosen name
+        // was followed out of the store.)
+        let (_dir, home, registry) = setup();
+        let outside = TempDir::new().expect("outside");
+        let scratch_dir = TempDir::new().expect("scratch");
+        let scratch = scratch_dir.path().join("report.txt");
+        std::fs::write(&scratch, b"deliverable-bytes").expect("scratch write");
+
+        // Dangling symlink at the chosen destination name.
+        let tid = create_task(&registry, "Preexisting symlink task").await;
+        let durable_dir = home.join("kanban").join("attachments").join(&tid);
+        std::fs::create_dir_all(&durable_dir).expect("durable dir");
+        let victim = outside.path().join("victim.txt");
+        std::os::unix::fs::symlink(&victim, durable_dir.join("report.txt"))
+            .expect("plant dangling symlink");
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid, "summary": "done", "artifacts": [scratch.to_string_lossy()]}),
+            )
+            .await,
+        );
+        assert!(
+            !victim.exists(),
+            "dangling symlink target must never be created/followed"
+        );
+        assert!(
+            std::fs::symlink_metadata(durable_dir.join("report.txt"))
+                .expect("planted symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "planted symlink must be untouched"
+        );
+        assert_eq!(
+            std::fs::read(durable_dir.join("report (1).txt")).expect("published copy"),
+            b"deliverable-bytes"
+        );
+        {
+            let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+            let atts = db.list_attachments(&tid).expect("attachments");
+            assert_eq!(atts.len(), 1);
+            assert_eq!(atts[0].filename, "report (1).txt");
+        }
+
+        // Pre-existing regular file at the chosen name: untouched,
+        // copy lands under the next collision-free name.
+        let tid2 = create_task(&registry, "Preexisting file task").await;
+        let durable_dir2 = home.join("kanban").join("attachments").join(&tid2);
+        std::fs::create_dir_all(&durable_dir2).expect("durable dir2");
+        std::fs::write(durable_dir2.join("report.txt"), b"original-sentinel")
+            .expect("sentinel write");
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid2, "summary": "done", "artifacts": [scratch.to_string_lossy()]}),
+            )
+            .await,
+        );
+        assert_eq!(
+            std::fs::read(durable_dir2.join("report.txt")).expect("sentinel reread"),
+            b"original-sentinel",
+            "pre-existing destination must be untouched"
+        );
+        assert_eq!(
+            std::fs::read(durable_dir2.join("report (1).txt")).expect("published copy2"),
+            b"deliverable-bytes"
+        );
+
+        // The direct attach path shares the exclusive-create rule.
+        let tid3 = create_task(&registry, "Preexisting attach task").await;
+        let durable_dir3 = home.join("kanban").join("attachments").join(&tid3);
+        std::fs::create_dir_all(&durable_dir3).expect("durable dir3");
+        let victim3 = outside.path().join("victim3.txt");
+        std::os::unix::fs::symlink(&victim3, durable_dir3.join("x.txt"))
+            .expect("plant dangling symlink3");
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_attach",
+                json!({"task_id": tid3, "filename": "x.txt", "content_base64": "aGk="}),
+            )
+            .await,
+        );
+        assert!(!victim3.exists(), "attach must not follow the symlink");
+        assert_eq!(
+            std::fs::read(durable_dir3.join("x (1).txt")).expect("attach copy"),
+            b"hi"
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_obstruction_refuses_handoff_and_direct_attach() {
+        let (_dir, home, registry) = setup();
+        let scratch_dir = TempDir::new().unwrap();
+        let scratch = scratch_dir.path().join("report.txt");
+        std::fs::write(&scratch, b"deliverable-bytes").unwrap();
+        let tid = create_task(&registry, "Obstructed staging").await;
+        let durable_dir = home.join("kanban").join("attachments").join(&tid);
+        let staging = durable_dir.join(".staging");
+        std::fs::create_dir_all(&durable_dir).unwrap();
+        std::fs::write(&staging, b"existing entry").unwrap();
+
+        let handoff = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": tid, "summary": "done", "artifacts": [scratch.to_string_lossy()]}),
+        )
+        .await;
+        let attach = call(
+            &registry,
+            "kanban_attach",
+            json!({"task_id": tid, "filename": "attachment.txt", "content_base64": "aGk="}),
+        )
+        .await;
+        assert!(!err_text(&handoff).is_empty());
+        assert!(!err_text(&attach).is_empty());
+        assert_eq!(std::fs::read(&staging).unwrap(), b"existing entry");
+        assert_eq!(std::fs::read_dir(&durable_dir).unwrap().count(), 1);
+        let db = KanbanDb::open(&home.join("kanban.db")).unwrap();
+        assert_ne!(db.get_task(&tid).unwrap().unwrap().status, TaskStatus::Done);
+        assert!(db.list_attachments(&tid).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn handoff_publishes_staging_sources_and_long_utf8_filenames() {
+        let (_dir, home, registry) = setup();
+        let tid = create_task(&registry, "Publish two artifacts").await;
+        let durable = home.join("kanban/attachments").join(&tid);
+        let staging = durable.join(".staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let in_staging = staging.join("staged.txt");
+        std::fs::write(&in_staging, b"staged bytes").unwrap();
+        let scratch = TempDir::new().unwrap();
+        let long = format!("{}.txt", "🗎".repeat(61));
+        let other = scratch.path().join(&long);
+        std::fs::write(&other, b"long name bytes").unwrap();
+
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_complete",
+                json!({"task_id": tid, "summary": "done", "artifacts": [
+                    in_staging.to_string_lossy(), other.to_string_lossy()
+                ]}),
+            )
+            .await,
+        );
+
+        let db = KanbanDb::open(&home.join("kanban.db")).unwrap();
+        let attachments = db.list_attachments(&tid).unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            std::fs::read(durable.join("staged.txt")).unwrap(),
+            b"staged bytes"
+        );
+        assert_eq!(
+            std::fs::read(durable.join(long)).unwrap(),
+            b"long name bytes"
+        );
+        for attachment in attachments {
+            assert_eq!(
+                Path::new(&attachment.stored_path).parent(),
+                Some(durable.canonicalize().unwrap().as_path())
+            );
+        }
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&in_staging).unwrap(), b"staged bytes");
+    }
+
+    #[tokio::test]
+    async fn failed_second_artifact_rolls_back_the_first_publication() {
+        let (_dir, home, registry) = setup();
+        let tid = create_task(&registry, "Rollback first artifact").await;
+        let durable = home.join("kanban/attachments").join(&tid);
+        std::fs::create_dir_all(&durable).unwrap();
+        std::fs::write(durable.join("first.txt"), b"keep existing").unwrap();
+        let scratch = TempDir::new().unwrap();
+        let first = scratch.path().join("first.txt");
+        std::fs::write(&first, b"new bytes").unwrap();
+        let missing = scratch.path().join("missing.txt");
+        let refused = call(
+            &registry,
+            "kanban_complete",
+            json!({"task_id": tid, "summary": "done", "artifacts": [
+                first.to_string_lossy(), missing.to_string_lossy()
+            ]}),
+        )
+        .await;
+        assert!(!err_text(&refused).is_empty());
+        assert_eq!(
+            std::fs::read(durable.join("first.txt")).unwrap(),
+            b"keep existing"
+        );
+        assert!(!durable.join("first (1).txt").exists());
+        assert_eq!(
+            std::fs::read_dir(durable.join(".staging")).unwrap().count(),
+            0
+        );
+
+        let db = KanbanDb::open(&home.join("kanban.db")).unwrap();
+        assert_ne!(db.get_task(&tid).unwrap().unwrap().status, TaskStatus::Done);
+        assert!(db.list_attachments(&tid).unwrap().is_empty());
+        assert!(
+            db.list_events(&tid)
+                .unwrap()
+                .iter()
+                .all(|event| event.kind != "attached")
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_attach_keeps_extension_and_collision_space_for_long_utf8_names() {
+        let (_dir, home, registry) = setup();
+        let tid = create_task(&registry, "Long attachment name").await;
+        let filename = format!("{}.txt", "🗎".repeat(100));
+        for content in ["b25l", "dHdv"] {
+            ok_payload(
+                &call(
+                    &registry,
+                    "kanban_attach",
+                    json!({"task_id": tid, "filename": filename, "content_base64": content}),
+                )
+                .await,
+            );
+        }
+        let db = KanbanDb::open(&home.join("kanban.db")).unwrap();
+        let attachments = db.list_attachments(&tid).unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_ne!(attachments[0].stored_path, attachments[1].stored_path);
+        assert!(attachments.iter().all(|att| att.filename.ends_with(".txt")));
+        let mut bodies: Vec<_> = attachments
+            .iter()
+            .map(|att| std::fs::read(&att.stored_path).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, [b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    #[test]
+    fn growing_artifact_never_writes_more_than_its_validated_size() {
+        let mut staged = Vec::new();
+        let error = copy_attachment_bytes(&b"abcdef"[..], &mut staged, 3).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(staged, b"abc");
+    }
+
+    #[test]
+    fn exclusive_publish_consumes_the_staging_name_and_keeps_occupied_destination() {
+        use std::io::Write as _;
+        let dir = TempDir::new().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let staging = verified_staging_dir(&canonical).unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(staging).unwrap();
+        staged.write_all(b"new bytes").unwrap();
+        staged.as_file().sync_all().unwrap();
+        let old_path = staged.path().to_owned();
+        std::fs::write(canonical.join("artifact.bin"), b"existing bytes").unwrap();
+        let published =
+            publish_staged_file(staged.into_temp_path(), &canonical, "artifact.bin").unwrap();
+        assert!(!old_path.exists());
+        assert_eq!(std::fs::read(published).unwrap(), b"new bytes");
+        assert_eq!(
+            std::fs::read(canonical.join("artifact.bin")).unwrap(),
+            b"existing bytes"
+        );
     }
 
     #[tokio::test]

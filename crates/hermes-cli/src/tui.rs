@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +46,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tokio::sync::{mpsc, oneshot};
 
 use super::ChatContext;
+use crate::backup_zip::{BackupImportCaps, LARGE_BACKUP_IMPORT};
 
 /// Python Ink TUI dark palette (research spec section 1), mapped
 /// to ratatui `Color::Rgb`. `#[allow(dead_code)]` keeps the full
@@ -285,7 +286,7 @@ pub enum Action {
     Submit(String),
     /// Quit the TUI.
     Quit,
-    /// Interrupt the running turn (Ctrl-C/Esc while busy, `/stop`).
+    /// Interrupt a running turn or pending cron claim (Ctrl-C/Esc, `/stop`).
     Interrupt,
     /// An overlay picker confirmed this value.
     OverlaySelect(OverlayKind, String),
@@ -908,6 +909,7 @@ struct SetupModelListing {
 #[derive(Debug)]
 struct SetupWizard {
     step: SetupStep,
+    initial_draft: SetupDraft,
     draft: SetupDraft,
     /// Profile home every write targets (own profile only).
     home: PathBuf,
@@ -1486,6 +1488,11 @@ pub struct App {
     /// (delivered/failed) when that turn finishes, then cleared.
     /// `None` outside a cron-started turn.
     pending_cron_run: Option<PendingCronRun>,
+    /// Reserve the next turn while a manual claim is being acquired.
+    /// The value records an interruption received while awaiting the worker.
+    cron_starting: Option<(tokio::task::Id, bool)>,
+    cron_work: Option<tokio::task::JoinSet<CronWorkEvent>>,
+    cron_work_tail: Option<oneshot::Receiver<()>>,
     /// `/wake` listener sender (set by `run_loop`; `None` in unit
     /// tests that never arm the listener). Transcripts arrive as
     /// [`WakeEvent::Transcript`] and inject as user turns.
@@ -1543,6 +1550,11 @@ pub(crate) struct PendingCronRun {
     job_id: String,
     token: String,
     attempt_id: String,
+}
+
+enum CronWorkEvent {
+    Notice(Vec<String>),
+    Started(Result<(String, PendingCronRun), String>),
 }
 
 /// One open approval card: the redacted request plus the oneshot
@@ -1954,6 +1966,9 @@ impl App {
             pending_clarify: None,
             yolo: false,
             pending_cron_run: None,
+            cron_starting: None,
+            cron_work: None,
+            cron_work_tail: None,
             wake_tx: None,
             wake_armed: false,
             wake_handle: None,
@@ -2022,7 +2037,47 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.busy || self.cron_starting.is_some()
+    }
+
+    /// Preserve submission order while running the blocking work off-thread.
+    /// Claim settlements bypass this queue so they can release their tokens.
+    fn queue_cron_work(
+        &mut self,
+        starts_turn: bool,
+        work: impl FnOnce() -> CronWorkEvent + Send + 'static,
+    ) -> tokio::task::Id {
+        let (done, next) = oneshot::channel();
+        let previous = self.cron_work_tail.replace(next);
+        self.cron_work
+            .as_mut()
+            .expect("cron task set")
+            .spawn(async move {
+                if let Some(previous) = previous {
+                    // Dropping the previous sender also advances the queue.
+                    let _ = previous.await;
+                }
+                let event = tokio::task::spawn_blocking(work).await;
+                drop(done);
+                match event {
+                    Ok(event) => event,
+                    Err(error) if starts_turn => {
+                        CronWorkEvent::Started(Err(format!("Cron claim task failed: {error}")))
+                    }
+                    Err(error) => {
+                        CronWorkEvent::Notice(vec![format!("Cron mutation task failed: {error}")])
+                    }
+                }
+            })
+            .id()
+    }
+
+    fn run_cron_mutation(&mut self, work: impl FnOnce() -> Vec<String> + Send + 'static) {
+        if self.cron_work.is_some() {
+            self.queue_cron_work(false, move || CronWorkEvent::Notice(work()));
+        } else {
+            self.push_system(&work());
+        }
     }
 
     pub fn scroll_offset(&self) -> usize {
@@ -3571,13 +3626,13 @@ impl App {
                 _ => {}
             }
         }
-        if key.code == KeyCode::Esc && !self.busy && self.detail_focus.is_some() {
+        if key.code == KeyCode::Esc && !self.is_busy() && self.detail_focus.is_some() {
             self.detail_focus = None;
             return Action::None;
         }
         // Ctrl-K force-sends the front queued draft immediately
-        // (busy: interrupt-and-resubmit in the runner; idle:
-        // dispatch now). With an empty queue it is swallowed.
+        // (the runner cancels a pending claim or interrupts a live
+        // turn first). With an empty queue it is swallowed.
         if matches!(key.code, KeyCode::Char('k' | 'K'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
@@ -3625,7 +3680,7 @@ impl App {
                     self.input.clear();
                     self.cursor = 0;
                     self.last_empty_enter = None;
-                    if self.busy {
+                    if self.is_busy() {
                         // Only turnless passthrough slashes dispatch
                         // mid-turn (same set as the busy Enter arm);
                         // other edited drafts requeue at the front.
@@ -3661,7 +3716,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
-                if self.busy {
+                if self.is_busy() {
                     Action::Interrupt
                 } else {
                     Action::Quit
@@ -3685,14 +3740,14 @@ impl App {
             }
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
             KeyCode::Esc => {
-                if self.busy {
+                if self.is_busy() {
                     Action::Interrupt
                 } else {
                     Action::Quit
                 }
             }
             KeyCode::Enter => {
-                if self.busy {
+                if self.is_busy() {
                     // `/stop` submits mid-turn (interrupt, unchanged);
                     // turnless local commands in the passthrough set
                     // also dispatch now. Every other draft queues
@@ -6312,9 +6367,7 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
     };
     // Restores the terminal when this scope exits, on normal,
     // error, and quit paths alike (and during unwind).
-    let _restore = RestoreOnDrop;
-
-    run_loop(&mut terminal, ctx).await
+    run_loop(&mut terminal, ctx, RestoreOnDrop).await
 }
 
 /// Outcome of one local slash command in the runner.
@@ -6938,6 +6991,23 @@ fn apply_pending_rewind(
     }
 }
 
+fn defer_busy_force_send(
+    app: &mut App,
+    text: String,
+    pending_submit: &mut Option<String>,
+    force_pending: &mut Option<String>,
+) {
+    if let Some((_, cancelled)) = &mut app.cron_starting {
+        *cancelled = true;
+    }
+    // Only a running turn has an exchange for the drain to undo.
+    if app.busy {
+        *force_pending = Some(text);
+    } else if let Some(previous) = pending_submit.replace(text) {
+        app.queue.push_front(previous);
+    }
+}
+
 /// Prepare a Ctrl-K force-send resubmit: undo the cancelled
 /// turn's exchange (store + UI) when the store's last user row
 /// is still that turn's prompt, then return the forced text
@@ -7311,16 +7381,35 @@ pub(crate) fn update_profile_config(
     home: &std::path::Path,
     patch: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), String> {
-    // Serialize the read-modify-write and re-read under the
-    // lock, so a concurrent writer's edits survive ours.
+    try_update_profile_config(home, |root| {
+        patch(root);
+        Ok(ConfigEdit::Write(()))
+    })
+}
+
+pub(crate) enum ConfigEdit<T> {
+    Write(T),
+    Unchanged(T),
+}
+
+/// Validate and edit the recovered profile document in one transaction.
+/// A refused or unchanged edit does not serialize or rewrite the file.
+pub(crate) fn try_update_profile_config<T>(
+    home: &std::path::Path,
+    patch: impl FnOnce(&mut serde_json::Value) -> Result<ConfigEdit<T>, String>,
+) -> Result<T, String> {
     let _lock = config_write_lock(home)?;
     let mut root = read_profile_config_value(home)?;
-    patch(&mut root);
+    let result = match patch(&mut root)? {
+        ConfigEdit::Write(result) => result,
+        ConfigEdit::Unchanged(result) => return Ok(result),
+    };
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
     let config_path = home.join("config.yaml");
     let mode = config_mode_for_write(&config_path);
-    atomic_write_file(&config_path, &emitted, mode)
+    atomic_write_file(&config_path, &emitted, mode)?;
+    Ok(result)
 }
 
 /// Apply `section.key = value` to the profile config (read,
@@ -8173,7 +8262,17 @@ fn build_setup_wizard(
     effective_model: &str,
     section: Option<&str>,
 ) -> Result<SetupWizard, String> {
-    let draft = current_setup_draft(home, effective_model)?;
+    // Recover a pending generation before prefilling the wizard, then
+    // release the lock before showing the first prompt or fetching models.
+    let draft = {
+        let _lock =
+            if hermes_config::ConfigWriteLock::recovery_pending(home).map_err(|e| e.to_string())? {
+                Some(config_write_lock(home)?)
+            } else {
+                None
+            };
+        current_setup_draft(home, effective_model)?
+    };
     let model_values = vec![SETUP_MODEL_CUSTOM.to_owned(), SETUP_MODEL_KEEP.to_owned()];
     let model_selected = if draft.custom_model { 0 } else { 1 };
     let terminal_items = setup_terminal_items(&draft.terminal);
@@ -8189,6 +8288,7 @@ fn build_setup_wizard(
     };
     Ok(SetupWizard {
         step,
+        initial_draft: draft.clone(),
         draft,
         home: home.to_path_buf(),
         text,
@@ -8288,38 +8388,53 @@ pub(crate) struct SetupApplyOk {
     pub(crate) env_path: PathBuf,
 }
 
-/// Apply one setup draft transaction: back up both files
-/// first, write `.env` then `config.yaml` atomically, and
-/// restore both byte-for-byte when a later write fails.
+/// Back up existing setup files and publish a recoverable pair.
 /// `Err` carries the exact user-facing failure line (the
 /// wizard and the CLI both print it verbatim).
-pub(crate) fn apply_setup_draft(
+fn apply_setup_draft(
     home: &std::path::Path,
+    initial: &SetupDraft,
+    edited: &SetupDraft,
+) -> Result<SetupApplyOk, String> {
+    let lock = config_write_lock(home).map_err(|e| format!("Setup failed: {e} Re-run /setup."))?;
+    // The wizard does not hold a writer lock while awaiting input. Use
+    // the current settings for fields the user left as prefilled.
+    let mut draft = current_setup_draft(home, &initial.model)
+        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
+    for (field, before, after) in [
+        (&mut draft.model, &initial.model, &edited.model),
+        (&mut draft.base_url, &initial.base_url, &edited.base_url),
+        (&mut draft.terminal, &initial.terminal, &edited.terminal),
+        (&mut draft.max_turns, &initial.max_turns, &edited.max_turns),
+        (
+            &mut draft.compression,
+            &initial.compression,
+            &edited.compression,
+        ),
+        (
+            &mut draft.tool_progress,
+            &initial.tool_progress,
+            &edited.tool_progress,
+        ),
+    ] {
+        if after != before {
+            field.clone_from(after);
+        }
+    }
+    draft.api_key.clone_from(&edited.api_key);
+    apply_setup_draft_locked(lock, &draft)
+}
+
+/// Apply a draft while the caller's profile writer lock is held.
+pub(crate) fn apply_setup_draft_locked(
+    lock: hermes_config::ConfigWriteLock,
     draft: &SetupDraft,
 ) -> Result<SetupApplyOk, String> {
-    let home = home.to_path_buf();
+    let home = lock.path().parent().expect("config lock has a parent");
     let config_path = home.join("config.yaml");
     let env_path = home.join(".env");
-    // Serialize the whole setup read-modify-write (existing reads,
-    // backups, .env + config writes, failure restores) under the
-    // shared config flock, re-reading under the lock.
-    let _write_lock = config_write_lock(&home)
-        .map_err(|e| format!("Setup failed: {e} Nothing was written; re-run /setup."))?;
 
-    let restore = |backups: &[(PathBuf, PathBuf)], created: &[&PathBuf]| -> Vec<String> {
-        let mut failed = Vec::new();
-        for (original, backup) in backups {
-            if std::fs::copy(backup, original).is_err() {
-                failed.push(backup.display().to_string());
-            }
-        }
-        for path in created {
-            let _ = std::fs::remove_file(path);
-        }
-        failed
-    };
-
-    let existing = match read_profile_config_value(&home) {
+    let existing = match read_profile_config_value(home) {
         Ok(value) => value,
         Err(e) => {
             return Err(format!(
@@ -8327,50 +8442,13 @@ pub(crate) fn apply_setup_draft(
             ));
         }
     };
-    let patched = build_setup_config(&existing, draft);
-
-    let config_existed = config_path.exists();
-    let env_existed = env_path.exists();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for original in [&config_path, &env_path] {
-        if original.exists() {
-            let file_name = original
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let backup = home.join(format!("{file_name}{SETUP_BACKUP_SUFFIX}{stamp}"));
-            match std::fs::copy(original, &backup) {
-                Ok(_) => backups.push(((*original).clone(), backup)),
-                Err(e) => {
-                    return Err(format!(
-                        "Setup failed: cannot back up {} ({e}). Nothing was written.",
-                        original.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    let fail_after_write = |backups: &[(PathBuf, PathBuf)],
-                            created: &[&PathBuf],
-                            error: String|
-     -> String {
-        let failed = restore(backups, created);
-        if failed.is_empty() {
-            format!("Setup failed ({error}); previous config restored.")
-        } else {
+    let config_text =
+        hermes_yaml::emit_yaml(&build_setup_config(&existing, draft)).map_err(|e| {
             format!(
-                "Setup failed ({error}); restore FAILED — backups are at {}. Restore them manually.",
-                failed.join(", ")
+                "Setup failed: cannot emit {} ({e}). Nothing was written.",
+                config_path.display()
             )
-        }
-    };
-
-    // .env first (when it carries updates), then config.yaml.
+        })?;
     let mut env_updates: Vec<(String, String)> = Vec::new();
     if let Some(key) = &draft.api_key
         && !key.trim().is_empty()
@@ -8382,43 +8460,50 @@ pub(crate) fn apply_setup_draft(
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            return Err(fail_after_write(
-                &backups,
-                &[],
-                format!("cannot read {}: {e}", env_path.display()),
+            return Err(format!(
+                "Setup failed: cannot read {} ({e}). Nothing was written.",
+                env_path.display()
             ));
         }
     };
     let env_text = edit_env_text(&env_existing, &env_updates);
-    if let Err(e) = atomic_write_file(&env_path, &env_text, 0o600) {
-        let created: Vec<&PathBuf> = if env_existed {
-            Vec::new()
-        } else {
-            vec![&env_path]
-        };
-        return Err(fail_after_write(&backups, &created, e));
+    let config_mode = config_mode_for_write(&config_path);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut backups = Vec::new();
+    for original in [&config_path, &env_path] {
+        if original.exists() {
+            let file_name = original
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let backup = home.join(format!("{file_name}{SETUP_BACKUP_SUFFIX}{stamp}"));
+            match std::fs::copy(original, &backup) {
+                Ok(_) => backups.push(backup),
+                Err(e) => {
+                    return Err(format!(
+                        "Setup failed: cannot back up {} ({e}). The setup files are unchanged.",
+                        original.display()
+                    ));
+                }
+            }
+        }
     }
 
-    let write_config = (|| -> Result<(), String> {
-        let emitted = hermes_yaml::emit_yaml(&patched)
-            .map_err(|e| format!("cannot emit {}: {e}", config_path.display()))?;
-        let mode = config_mode_for_write(&config_path);
-        atomic_write_file(&config_path, &emitted, mode)
-    })();
-    if let Err(e) = write_config {
-        let mut created: Vec<&PathBuf> = Vec::new();
-        if !env_existed {
-            created.push(&env_path);
-        }
-        if !config_existed {
-            created.push(&config_path);
-        }
-        return Err(fail_after_write(&backups, &created, e));
-    }
+    lock.publish_aux_pair_with_modes(
+        env_text.as_bytes(),
+        config_text.as_bytes(),
+        0o600,
+        config_mode,
+    )
+    .map_err(|e| format!("Setup failed: {e}"))?;
 
     Ok(SetupApplyOk {
         effective_model: setup_effective_model(draft),
-        backups: backups.iter().map(|(_, backup)| backup.clone()).collect(),
+        backups,
         config_path,
         env_path,
     })
@@ -8430,7 +8515,7 @@ pub(crate) fn apply_setup_draft(
 /// override). The wizard is closed either way.
 fn apply_setup_wizard(app: &mut App) -> Option<String> {
     let wizard = app.setup.take()?;
-    match apply_setup_draft(&wizard.home, &wizard.draft) {
+    match apply_setup_draft(&wizard.home, &wizard.initial_draft, &wizard.draft) {
         Ok(applied) => {
             let mut lines = vec!["Setup saved.".to_owned()];
             for backup in &applied.backups {
@@ -8985,12 +9070,28 @@ pub(crate) fn cron_resolve_id(
     if store.get_job(token).map_err(|e| e.to_string())?.is_some() {
         return Ok(token.to_owned());
     }
-    let matches: Vec<String> = store
-        .list_jobs()
-        .map_err(|e| e.to_string())?
+    cron_job_by_prefix(store.list_jobs().map_err(|e| e.to_string())?, token).map(|job| job.id)
+}
+
+pub(crate) fn cron_read_job(
+    path: &std::path::Path,
+    token: &str,
+) -> Result<hermes_cron::Job, String> {
+    let reader = hermes_cron::CronReader::open(path)
+        .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
+    if let Some(job) = reader.get_job(token).map_err(|e| e.to_string())? {
+        return Ok(job);
+    }
+    cron_job_by_prefix(reader.list_jobs().map_err(|e| e.to_string())?, token)
+}
+
+fn cron_job_by_prefix(
+    jobs: Vec<hermes_cron::Job>,
+    token: &str,
+) -> Result<hermes_cron::Job, String> {
+    let matches: Vec<_> = jobs
         .into_iter()
-        .map(|job| job.id)
-        .filter(|id| id.starts_with(token))
+        .filter(|job| job.id.starts_with(token))
         .collect();
     match matches.len() {
         1 => Ok(matches.into_iter().next().expect("len checked")),
@@ -8999,7 +9100,7 @@ pub(crate) fn cron_resolve_id(
             "Ambiguous job prefix {token}; matches: {}",
             matches
                 .iter()
-                .map(|id| id.chars().take(8).collect::<String>())
+                .map(|job| job.id.chars().take(8).collect::<String>())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -9063,28 +9164,29 @@ fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
             return;
         }
     };
-    match super::cron_add_job(
-        &ctx.profile_home,
-        schedule,
-        &prompt,
-        None,
-        "local".to_owned(),
-        String::new(),
-        true,
-        None,
-        Vec::new(),
-    ) {
-        Ok(created) => app.push_system(&[format!(
-            "Added job {} ({}): {}",
-            created.id.chars().take(8).collect::<String>(),
-            cron_schedule_label(&created.schedule),
-            clip_chars(&prompt, 60)
-        )]),
-        Err((true, e)) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")])
+    let home = ctx.profile_home.clone();
+    app.run_cron_mutation(move || {
+        match super::cron_add_job(
+            &home,
+            schedule,
+            &prompt,
+            None,
+            "local".to_owned(),
+            String::new(),
+            true,
+            None,
+            Vec::new(),
+        ) {
+            Ok(created) => vec![format!(
+                "Added job {} ({}): {}",
+                created.id.chars().take(8).collect::<String>(),
+                cron_schedule_label(&created.schedule),
+                clip_chars(&prompt, 60)
+            )],
+            Err((true, e)) => vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
+            Err((false, e)) => vec![format!("Cannot add job: {e}. Nothing was changed.")],
         }
-        Err((false, e)) => app.push_system(&[format!("Cannot add job: {e}. Nothing was changed.")]),
-    }
+    });
 }
 
 /// `/cron pause|resume|delete <id>`: exists-gated (store and
@@ -9102,17 +9204,20 @@ fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
         app.push_system(&[format!("Usage: /cron {canonical} <id>")]);
         return;
     }
-    match super::cron_mutate_job(&ctx.profile_home, canonical, token) {
-        Ok(line) => app.push_system(&[line]),
-        Err(e) => app.push_system(&[e]),
-    }
+    let home = ctx.profile_home.clone();
+    let canonical = canonical.to_owned();
+    let token = token.to_owned();
+    app.run_cron_mutation(move || {
+        vec![match super::cron_mutate_job(&home, &canonical, &token) {
+            Ok(line) | Err(line) => line,
+        }]
+    });
 }
 
 /// Claim lease for a TUI-started manual run. The runner loop has
 /// no heartbeat task, so the lease covers a long interactive turn
-/// (the user is present and can cancel); an abandoned claim (quit
-/// mid-run) simply expires and the attempt stays `claimed` in the
-/// ledger — visible, never retried implicitly.
+/// (the user is present and can cancel). The normal quit path
+/// settles the claim. An interrupted process relies on expiry.
 const TUI_CRON_RUN_CLAIM_TTL_SECONDS: i64 = 3600;
 
 /// `/cron run <id> [prompt…]`: fire a job now in THIS session.
@@ -9127,109 +9232,100 @@ fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
         app.push_system(&["Wait for the turn to finish first.".to_owned()]);
         return SlashOutcome::Handled;
     }
+    let home = ctx.profile_home.clone();
+    let roots = ctx.skills_roots.clone();
+    let rest = rest.to_owned();
+    let work = move || prepare_tui_cron_run(&home, &roots, &rest);
+    if app.cron_work.is_some() {
+        let id = app.queue_cron_work(true, move || CronWorkEvent::Started(work()));
+        app.cron_starting = Some((id, false));
+        SlashOutcome::Handled
+    } else {
+        match work() {
+            Ok((prompt, pending)) => {
+                let short: String = pending.job_id.chars().take(8).collect();
+                app.pending_cron_run = Some(pending);
+                submit_prompt_turn(app, &format!("⚡ Running cron job {short}…"), prompt)
+            }
+            Err(error) => {
+                app.push_system(&[error]);
+                SlashOutcome::Handled
+            }
+        }
+    }
+}
+
+fn prepare_tui_cron_run(
+    home: &Path,
+    roots: &[PathBuf],
+    rest: &str,
+) -> Result<(String, PendingCronRun), String> {
     let tokens = split_command_tokens(rest);
     let Some(token) = tokens.first() else {
-        app.push_system(&["Usage: /cron run <id> [prompt...]".to_owned()]);
-        return SlashOutcome::Handled;
+        return Err("Usage: /cron run <id> [prompt...]".to_owned());
     };
     let extra = tokens[1..].join(" ");
-    let db_path = ctx.profile_home.join("cron.db");
+    let db_path = home.join("cron.db");
     if !db_path.is_file() {
-        app.push_system(&["No scheduled jobs yet. Nothing was changed.".to_owned()]);
-        return SlashOutcome::Handled;
+        return Err("No scheduled jobs yet. Nothing was changed.".to_owned());
     }
-    let store = match hermes_cron::CronStore::open(&db_path) {
-        Ok(store) => store,
-        Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let id = match cron_resolve_id(&store, token) {
-        Ok(id) => id,
-        Err(e) => {
-            app.push_system(&[e]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let job = match store.get_job(&id) {
-        Ok(Some(job)) => job,
-        Ok(None) => {
-            app.push_system(&[format!("No such job {token}.")]);
-            return SlashOutcome::Handled;
-        }
-        Err(e) => {
-            app.push_system(&[format!("Cannot read cron job: {e}")]);
-            return SlashOutcome::Handled;
-        }
-    };
+    let job = cron_read_job(&db_path, token)?;
+    let id = &job.id;
     let short: String = id.chars().take(8).collect();
     if job.platform != "local" {
-        app.push_system(&[format!(
+        return Err(format!(
             "Cannot run job {short}: delivery to {} is not wired in this build. Nothing was changed.",
             job.platform
-        )]);
-        return SlashOutcome::Handled;
+        ));
     }
-    let prompt = match super::build_job_prompt(
+    let prompt = super::build_job_prompt(
         &job,
-        &ctx.skills_roots,
-        if extra.trim().is_empty() {
-            None
-        } else {
-            Some(extra.as_str())
-        },
-    ) {
-        Ok(prompt) => prompt,
-        Err(e) => {
-            app.push_system(&[format!("Cannot run job {short}: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    // Tiered prompt scan BEFORE claiming (CLI
-    // `execute_manual_cron_run` parity): skill-bearing jobs get
-    // the loose assembled scan on the sanitized text; skill-less
-    // jobs get the strict scan. A block claims nothing.
-    let prompt = match hermes_cron::scan_assembled_cron_prompt(&prompt, !job.skills.is_empty()) {
-        Ok(scanned) => scanned,
-        Err(e) => {
-            app.push_system(&[format!("Cannot run job {short}: {e} Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    let now = jiff::ZonedDateTime::now();
-    let claim = match store.claim_manual(&id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
+        roots,
+        (!extra.trim().is_empty()).then_some(extra.as_str()),
+    )
+    .map_err(|e| format!("Cannot run job {short}: {e}. Nothing was changed."))?;
+    // Match the CLI scan before claiming, keeping any blocked prompts
+    // out of the attempts ledger.
+    let prompt = hermes_cron::scan_assembled_cron_prompt(&prompt, !job.skills.is_empty())
+        .map_err(|e| format!("Cannot run job {short}: {e} Nothing was changed."))?;
+    let store = hermes_cron::CronStore::open_interactive(&db_path)
+        .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
+    let fresh = store
+        .get_job(id)
+        .map_err(|e| format!("Cannot read job {short}: {e}"))?
+        .ok_or_else(|| format!("Job {short} was removed while waiting to run."))?;
+    if job.payload != fresh.payload || job.platform != fresh.platform || job.skills != fresh.skills
     {
-        Ok(claim) => claim,
-        Err(e) => {
-            app.push_system(&[format!("Cannot run job {short}: {e}. Nothing was changed.")]);
-            return SlashOutcome::Handled;
-        }
-    };
-    drop(store);
+        return Err(format!(
+            "Job {short} changed while waiting to run. Run it again to use the updated job."
+        ));
+    }
+    let now = jiff::ZonedDateTime::now();
+    let claim = store
+        .claim_manual(id, "tui:cron-run", &now, TUI_CRON_RUN_CLAIM_TTL_SECONDS)
+        .map_err(|e| format!("Cannot run job {short}: {e}. Nothing was changed."))?;
     let Some(claim) = claim else {
-        // Re-read to name the refusal exactly (paused vs running).
-        let fresh = super::cron_job_fresh(&ctx.profile_home, &id).ok();
         let now_s = now.timestamp().as_second();
-        let running = fresh.as_ref().is_some_and(|job| {
-            job.claim_token.is_some() && job.claim_expires_ts.is_some_and(|expires| expires > now_s)
-        });
-        let line = if running {
+        let running = fresh.claim_token.is_some()
+            && fresh
+                .claim_expires_ts
+                .is_some_and(|expires| expires > now_s);
+        return Err(if running {
             format!("Job {short} is already running; nothing was run.")
         } else {
             format!(
                 "Job {short} is not runnable (paused or finished); nothing was run. Resume it first if paused."
             )
-        };
-        app.push_system(&[line]);
-        return SlashOutcome::Handled;
+        });
     };
-    app.pending_cron_run = Some(PendingCronRun {
-        job_id: claim.job.id.clone(),
-        token: claim.token,
-        attempt_id: claim.attempt_id,
-    });
-    submit_prompt_turn(app, &format!("⚡ Running cron job {short}…"), prompt)
+    Ok((
+        prompt,
+        PendingCronRun {
+            job_id: claim.job.id,
+            token: claim.token,
+            attempt_id: claim.attempt_id,
+        },
+    ))
 }
 
 /// `/cron edit <id> [--prompt TEXT|--schedule SCHED|--name NAME|…]`:
@@ -9356,18 +9452,15 @@ fn cron_edit(app: &mut App, ctx: &ChatContext, rest: &str) {
         app.push_system(&[line]);
         return;
     }
-    match super::cron_update_job(&ctx.profile_home, &token, &spec) {
-        Ok(line) => {
-            app.push_system(&[line]);
-            if origin_mapped {
-                app.push_system(&[
-                    "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
-                        .to_owned(),
-                ]);
-            }
-        }
-        Err(e) => app.push_system(&[e]),
-    }
+    let home = ctx.profile_home.clone();
+    app.run_cron_mutation(move || match super::cron_update_job(&home, &token, &spec) {
+        Ok(line) if origin_mapped => vec![
+            line,
+            "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
+                .to_owned(),
+        ],
+        Ok(line) | Err(line) => vec![line],
+    });
 }
 
 /// Format loaded cron jobs for both surfaces: one header plus
@@ -9415,15 +9508,9 @@ pub(crate) fn format_cron_lines(jobs: &[hermes_cron::Job], include_all: bool) ->
 /// already exists (never creates one on read) and lists its jobs.
 /// Mutations stay honest sub-notices in the arm.
 fn cron_lines(profile_home: &std::path::Path) -> Vec<String> {
-    let db = profile_home.join("cron.db");
-    if !db.exists() {
-        return vec!["No scheduled jobs.".to_owned()];
-    }
-    let store = match hermes_cron::CronStore::open(&db) {
-        Ok(store) => store,
-        Err(e) => return vec![format!("Cannot open cron store: {e}")],
-    };
-    match store.list_jobs() {
+    match hermes_cron::CronReader::open(&profile_home.join("cron.db"))
+        .and_then(|reader| reader.list_jobs())
+    {
         Err(e) => vec![format!("Cannot list cron jobs: {e}")],
         Ok(jobs) => format_cron_lines(&jobs, true),
     }
@@ -9494,140 +9581,106 @@ fn suggestions_error_line(e: &hermes_cron::CronError) -> String {
 /// list pending, accept/dismiss by ref, seed the catalog, clear
 /// resolved. Zone for naive ISO schedules is UTC (same as `/cron add`).
 fn suggestions_command(app: &mut App, ctx: &ChatContext, arg: &str) {
-    let store = hermes_cron::SuggestionStore::new(hermes_cron::SuggestionStore::path_for_profile(
-        &ctx.profile_home,
-    ));
+    let home = ctx.profile_home.clone();
+    let arg = arg.to_owned();
+    app.run_cron_mutation(move || suggestions_lines(&home, &arg));
+}
+
+fn suggestions_lines(home: &Path, arg: &str) -> Vec<String> {
+    let store =
+        hermes_cron::SuggestionStore::new(hermes_cron::SuggestionStore::path_for_profile(home));
     let mut parts = arg.splitn(2, char::is_whitespace);
     let verb = parts.next().unwrap_or("").to_lowercase();
     let rest = parts.next().map(str::trim).unwrap_or("");
     let now = jiff::ZonedDateTime::now();
     match verb.as_str() {
-        "" => {
-            let result = store.list_pending();
-            match result {
-                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-                Ok(pending) if pending.is_empty() => app.push_system(&[
-                    "No suggested automations right now.".to_owned(),
-                    "Try `/suggestions catalog` to see the curated starter set, or install a blueprint skill to get one."
-                        .to_owned(),
-                ]),
-                Ok(pending) => {
-                    let mut lines = vec![
-                        "Suggested automations — `/suggestions accept N` or `dismiss N`:"
-                            .to_owned(),
-                    ];
-                    for (i, s) in pending.iter().enumerate() {
-                        let sched = if s.job_spec.schedule.is_empty() {
-                            "?".to_owned()
-                        } else {
-                            s.job_spec.schedule.clone()
-                        };
-                        lines.push(format!(
-                            "  {}. {}  [{sched}]  ({})",
-                            i + 1,
-                            s.title,
-                            s.source
-                        ));
-                        if !s.description.trim().is_empty() {
-                            lines.push(format!("     {}", s.description.trim()));
-                        }
+        "" => match store.list_pending() {
+            Err(e) => vec![suggestions_error_line(&e)],
+            Ok(pending) if pending.is_empty() => vec![
+                "No suggested automations right now.".to_owned(),
+                "Try `/suggestions catalog` to see the curated starter set, or install a blueprint skill to get one.".to_owned(),
+            ],
+            Ok(pending) => {
+                let mut lines = vec![
+                    "Suggested automations — `/suggestions accept N` or `dismiss N`:".to_owned(),
+                ];
+                for (i, s) in pending.iter().enumerate() {
+                    let sched = if s.job_spec.schedule.is_empty() { "?" } else { &s.job_spec.schedule };
+                    let description = s.description.trim();
+                    lines.push(format!("  {}. {}  [{sched}]  ({})", i + 1, s.title, s.source));
+                    if !description.is_empty() {
+                        lines.push(format!("     {description}"));
                     }
-                    app.push_system(&lines);
                 }
+                lines
             }
-        }
+        },
         "accept" | "add" | "schedule" => {
             if rest.is_empty() {
-                app.push_system(&["Usage: /suggestions accept <number|id>".to_owned()]);
-                return;
+                return vec!["Usage: /suggestions accept <number|id>".to_owned()];
             }
-            // Pre-check so a miss never bootstraps an empty cron.db.
-            match store.get_suggestion(rest) {
-                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-                Ok(None) => app.push_system(&[format!(
-                    "No pending suggestion matches '{rest}'. Run /suggestions to list them."
-                )]),
-                Ok(Some(found)) if found.status != hermes_cron::suggestions::STATUS_PENDING => {
-                    app.push_system(&[format!(
-                        "No pending suggestion matches '{rest}'. Run /suggestions to list them."
-                    )]);
+            let not_pending = || format!(
+                "No pending suggestion matches '{rest}'. Run /suggestions to list them."
+            );
+            // A miss never bootstraps an empty cron.db. Pin the resolved
+            // ID so a list change cannot redirect a numeric selection.
+            let id = match store.get_suggestion(rest) {
+                Ok(Some(found)) if found.status == hermes_cron::suggestions::STATUS_PENDING => found.id,
+                Ok(_) => return vec![not_pending()],
+                Err(e) => return vec![suggestions_error_line(&e)],
+            };
+            let cron = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
+                Ok(store) => store,
+                Err(e) => return vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
+            };
+            vec![match store.accept(&id, &cron, "UTC", &jiff::ZonedDateTime::now()) {
+                Ok(Some(outcome)) => {
+                    let name = outcome.job.name.as_deref().unwrap_or("automation");
+                    let schedule = cron_schedule_label(&outcome.job.schedule);
+                    let delivery = if outcome.origin_mapped_to_local { " (deliver: local in this build)" } else { "" };
+                    format!("Scheduled '{name}' ({schedule}).{delivery} Manage it with /cron.")
                 }
-                Ok(Some(_)) => {
-                    let cron = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db"))
-                    {
-                        Ok(store) => store,
-                        Err(e) => {
-                            app.push_system(&[format!(
-                                "Cannot open cron store: {e}. Nothing was changed."
-                            )]);
-                            return;
-                        }
-                    };
-                    match store.accept(rest, &cron, "UTC", &now) {
-                        Ok(Some(outcome)) => {
-                            let name = outcome.job.name.clone().unwrap_or_else(|| "automation".to_owned());
-                            let mut line = format!(
-                                "Scheduled '{name}' ({}).",
-                                cron_schedule_label(&outcome.job.schedule)
-                            );
-                            if outcome.origin_mapped_to_local {
-                                line.push_str(" (deliver: local in this build)");
-                            }
-                            line.push_str(" Manage it with /cron.");
-                            app.push_system(&[line]);
-                        }
-                        Ok(None) => app.push_system(&[format!(
-                            "No pending suggestion matches '{rest}'. Run /suggestions to list them."
-                        )]),
-                        Err(e @ hermes_cron::CronError::AcceptMarkFailed(_)) => {
-                            app.push_system(&[e.to_string()]);
-                        }
-                        Err(e) => app.push_system(&[format!(
-                            "Cannot schedule suggestion: {e}. Nothing was changed."
-                        )]),
-                    }
-                }
-            }
+                Ok(None) => not_pending(),
+                Err(e @ hermes_cron::CronError::AcceptMarkFailed(_)) => e.to_string(),
+                Err(e) => format!("Cannot schedule suggestion: {e}. Nothing was changed."),
+            }]
         }
         "dismiss" | "no" | "reject" => {
             if rest.is_empty() {
-                app.push_system(&["Usage: /suggestions dismiss <number|id>".to_owned()]);
-                return;
+                return vec!["Usage: /suggestions dismiss <number|id>".to_owned()];
             }
-            match store.dismiss(rest, &now) {
-                Ok(true) => {
-                    app.push_system(&["Dismissed. Won't suggest that again.".to_owned()])
-                }
-                Ok(false) => app.push_system(&[format!("No pending suggestion matches '{rest}'.")]),
-                Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-            }
+            vec![match store.dismiss(rest, &now) {
+                Ok(true) => "Dismissed. Won't suggest that again.".to_owned(),
+                Ok(false) => format!("No pending suggestion matches '{rest}'."),
+                Err(e) => suggestions_error_line(&e),
+            }]
         }
         "catalog" => match store.seed_catalog(&now) {
-            Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-            Ok(created) if created.is_empty() => app.push_system(&[
+            Err(e) => vec![suggestions_error_line(&e)],
+            Ok(created) if created.is_empty() => vec![
                 "No new catalog automations to add (already offered, dismissed, or your suggestion list is full). Run /suggestions to see pending."
                     .to_owned(),
-            ]),
+            ],
             Ok(created) => {
                 let titles: Vec<&str> = created.iter().map(|c| c.title.as_str()).collect();
-                app.push_system(&[
+                vec![
                     format!("Added {} suggestion(s): {}.", created.len(), titles.join(", ")),
                     "Run /suggestions to review.".to_owned(),
-                ]);
+                ]
             }
         },
-        "clear" => match store.clear_resolved(&now) {
-            Ok(n) => app.push_system(&[format!("Cleared {n} resolved suggestion record(s).")]),
-            Err(e) => app.push_system(&[suggestions_error_line(&e)]),
-        },
-        _ => app.push_system(&[
+        "clear" => vec![match store.clear_resolved(&now) {
+            Ok(n) => format!("Cleared {n} resolved suggestion record(s)."),
+            Err(e) => suggestions_error_line(&e),
+        }],
+        _ => vec![
             "Usage:".to_owned(),
             "  /suggestions              list pending".to_owned(),
             "  /suggestions accept N     schedule suggestion N".to_owned(),
             "  /suggestions dismiss N    dismiss suggestion N".to_owned(),
             "  /suggestions catalog      add curated starter automations".to_owned(),
             "  /suggestions clear        housekeeping".to_owned(),
-        ]),
+        ],
     }
 }
 
@@ -9741,38 +9794,30 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 return;
             }
         };
-    let store = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db")) {
-        Ok(store) => store,
-        Err(e) => {
-            app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
-            return;
-        }
-    };
-    let (platform, origin_mapped) = hermes_cron::platform_for_deliver(&spec.deliver);
-    let mut job = hermes_cron::NewJob::prompt(schedule, spec.prompt.clone());
-    job.name = Some(spec.name.clone());
-    job.skills = spec.skills.clone();
-    job.platform = platform;
-    match store.create_job(&job, &now) {
-        Ok(created) => {
-            let label = cron_schedule_label(&created.schedule);
-            if origin_mapped {
-                app.push_system(&[format!(
-                    "Scheduled '{}' ({label}) (deliver: local in this build; origin delivery is not wired). Manage it with /cron.",
-                    bp.title
-                )]);
-            } else {
-                app.push_system(&[format!(
-                    "Scheduled '{}' ({label}), delivering to {}. Manage it with /cron.",
-                    bp.title, spec.deliver
-                )]);
+    let home = ctx.profile_home.clone();
+    let title = bp.title;
+    app.run_cron_mutation(move || {
+        let store = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
+            Ok(store) => store,
+            Err(e) => return vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
+        };
+        let (platform, origin_mapped) = hermes_cron::platform_for_deliver(&spec.deliver);
+        let mut job = hermes_cron::NewJob::prompt(schedule, spec.prompt);
+        job.name = Some(spec.name);
+        job.skills = spec.skills;
+        job.platform = platform;
+        vec![match store.create_job(&job, &jiff::ZonedDateTime::now()) {
+            Ok(created) if origin_mapped => {
+                let label = cron_schedule_label(&created.schedule);
+                format!("Scheduled '{title}' ({label}) (deliver: local in this build; origin delivery is not wired). Manage it with /cron.")
             }
-        }
-        Err(e) => app.push_system(&[format!(
-            "Can't set up '{}': {e}. Nothing was changed.",
-            bp.title
-        )]),
-    }
+            Ok(created) => {
+                let label = cron_schedule_label(&created.schedule);
+                format!("Scheduled '{title}' ({label}), delivering to {}. Manage it with /cron.", spec.deliver)
+            }
+            Err(e) => format!("Can't set up '{title}': {e}. Nothing was changed."),
+        }]
+    });
 }
 
 /// Multiword `--flag` values for `/kanban` verbs: a known flag
@@ -12917,23 +12962,16 @@ pub(crate) fn curator_save_state(
 /// Skill names referenced by any cron job — its structured
 /// `skills` list first, plus whole-word payload matches for legacy
 /// rows — treated as pinned by curator transitions (upstream
-/// `_cron_referenced_skills`). Best-effort: a missing or unreadable
-/// cron store yields an empty set.
+/// `_cron_referenced_skills`). Missing stores are empty. An unreadable
+/// store prevents the curator from establishing which skills are protected.
 pub(crate) fn cron_referenced_skill_names(
     home: &std::path::Path,
     known: &[String],
-) -> std::collections::HashSet<String> {
-    let db = home.join("cron.db");
-    if !db.is_file() {
-        return std::collections::HashSet::new();
-    }
-    let Ok(store) = hermes_cron::CronStore::open(&db) else {
-        return std::collections::HashSet::new();
-    };
-    let Ok(jobs) = store.list_jobs() else {
-        return std::collections::HashSet::new();
-    };
-    known
+) -> Result<std::collections::HashSet<String>, String> {
+    let jobs = hermes_cron::CronReader::open(&home.join("cron.db"))
+        .and_then(|reader| reader.list_jobs())
+        .map_err(|e| format!("cannot list cron jobs for referenced skills: {e}"))?;
+    Ok(known
         .iter()
         .filter(|name| {
             jobs.iter().any(|job| {
@@ -12945,7 +12983,7 @@ pub(crate) fn cron_referenced_skill_names(
             })
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// `(enabled, keep)` from `curator.backup.*` (defaults true / 2,
@@ -13218,7 +13256,13 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         }
     };
     let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
-    let protected = cron_referenced_skill_names(home, &known_names);
+    let protected = match cron_referenced_skill_names(home, &known_names) {
+        Ok(protected) => protected,
+        Err(e) => {
+            app.push_system(&[format!("curator: {e}. Nothing was changed.")]);
+            return;
+        }
+    };
     let now_epoch = now_epoch_s() as i64;
     let started = std::time::Instant::now();
     // Pre-change snapshot on real runs (never dry-run). Failure
@@ -16251,41 +16295,33 @@ fn handle_tui_command(
                     }
                 }
             }
-            match read_profile_config_value(home) {
-                Err(e) => {
-                    app.push_system(&[format!("Cannot read dashboard theme: {e}")]);
-                }
-                Ok(config) => {
-                    let active = config_get_str(&config, "dashboard", "theme")
-                        .unwrap_or_else(|| "default".to_owned());
-                    let wanted = arg.split_whitespace().next().unwrap_or("");
-                    if wanted.is_empty() {
+            let wanted = arg.split_whitespace().next().unwrap_or("");
+            if wanted.is_empty() {
+                match read_profile_config_value(home) {
+                    Ok(config) => {
+                        let active = config_get_str(&config, "dashboard", "theme")
+                            .unwrap_or_else(|| "default".to_owned());
                         app.push_system(&[
                             format!("Dashboard theme: {active}"),
                             format!("Themes: {}", available.join(", ")),
                             "This changes the dashboard theme only; it does not repaint this TUI (see /skin)."
                                 .to_owned(),
                         ]);
-                    } else if available.iter().any(|name| name == wanted) {
-                        match write_config_patch(
-                            home,
-                            "dashboard",
-                            "theme",
-                            serde_json::json!(wanted),
-                        ) {
-                            Ok(()) => app.push_system(&[format!(
-                                "Dashboard theme set to {wanted}. (This TUI does not repaint; see /skin.)"
-                            )]),
-                            Err(e) => app
-                                .push_system(&[format!("Cannot set dashboard theme: {e}")]),
-                        }
-                    } else {
-                        app.push_system(&[format!(
-                            "Unknown theme {wanted}. Available: {}",
-                            available.join(", ")
-                        )]);
                     }
+                    Err(e) => app.push_system(&[format!("Cannot read dashboard theme: {e}")]),
                 }
+            } else if available.iter().any(|name| name == wanted) {
+                match write_config_patch(home, "dashboard", "theme", serde_json::json!(wanted)) {
+                    Ok(()) => app.push_system(&[format!(
+                        "Dashboard theme set to {wanted}. (This TUI does not repaint; see /skin.)"
+                    )]),
+                    Err(e) => app.push_system(&[format!("Cannot set dashboard theme: {e}")]),
+                }
+            } else {
+                app.push_system(&[format!(
+                    "Unknown theme {wanted}. Available: {}",
+                    available.join(", ")
+                )]);
             }
         }
         "skin" => {
@@ -17993,6 +18029,9 @@ fn dispatch_slash<W: Write>(
             SlashDispatch::Turnless
         }
         SlashOutcome::Interrupt => {
+            if let Some((_, cancelled)) = &mut app.cron_starting {
+                *cancelled = true;
+            }
             *pending_steer = None;
             if let Some(token) = current_cancel.take() {
                 *turn_interrupted = true;
@@ -18002,6 +18041,10 @@ fn dispatch_slash<W: Write>(
             SlashDispatch::Turnless
         }
         SlashOutcome::Steer(instruction) => {
+            if app.cron_starting.is_some() {
+                app.push_system(&["Wait for the cron job to start before steering.".to_owned()]);
+                return SlashDispatch::Turnless;
+            }
             if app.is_busy() {
                 match pending_steer.as_mut() {
                     Some(pending) => {
@@ -19022,6 +19065,9 @@ fn collect_backup_plan(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if super::backup_zip::is_backup_temp_dir_name(&name) {
+            continue;
+        }
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         let kind = metadata.file_type();
@@ -19033,7 +19079,10 @@ fn collect_backup_plan(
                 continue;
             }
             collect_backup_plan(&path, &dst_dir.join(&name), plan)?;
-        } else if kind.is_file() && !BACKUP_EXCLUDED_FILES.contains(&name.as_str()) {
+        } else if kind.is_file()
+            && !BACKUP_EXCLUDED_FILES.contains(&name.as_str())
+            && !super::backup_zip::is_backup_temp_file_name(&name)
+        {
             plan.push((path, dst_dir.join(&name)));
         }
     }
@@ -19565,17 +19614,23 @@ fn kanban_dispatch_tick(ctx: &ChatContext) -> Result<String, String> {
     ))
 }
 
-/// Max backup-zip import size in bytes (512 MiB): stored-format
-/// imports are read whole into memory before publish; larger
-/// archives are refused honestly instead of exhausting RAM.
-const BACKUP_ZIP_IMPORT_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Counter making import staging directory names unique within
+/// the process (paired with pid + nanos across processes).
+static BACKUP_IMPORT_STAGE_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+const LARGE_BACKUP_IMPORT_HINT: &str =
+    "For a trusted backup, set HERMES_BACKUP_IMPORT_LARGE=1 to select the larger bounded limits.";
+
 /// DOS date lower bound year (1980) for zip timestamps.
 const ZIP_DOS_MIN_YEAR: i64 = 1980;
 /// DOS date upper bound year (2107) for zip timestamps.
 const ZIP_DOS_MAX_YEAR: i64 = 2107;
 
-/// CRC-32 (IEEE) of `data`, table-driven (no new dependency).
-fn crc32_ieee(data: &[u8]) -> u32 {
+/// Running CRC-32 (IEEE) state update, table-driven (no new
+/// dependency). Start from `0xFFFF_FFFF`; the final digest is
+/// the returned state XOR `0xFFFF_FFFF`.
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     const fn build_table() -> [u32; 256] {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -19596,11 +19651,16 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         table
     }
     static TABLE: [u32; 256] = build_table();
-    let mut crc = 0xFFFF_FFFFu32;
+    let mut crc = crc;
     for &byte in data {
         crc = TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    crc ^ 0xFFFF_FFFF
+    crc
+}
+
+/// CRC-32 (IEEE) of `data`.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
 }
 
 /// DOS `(time, date)` fields for zip headers from epoch seconds.
@@ -19720,38 +19780,68 @@ fn validate_zip_member_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Read a backup zip archive via `ZipArchive`: stored and
-/// deflated members (what upstream Python and `hermes backup`
-/// write) are accepted; any other compression method is refused
-/// by name. Names pass [`validate_zip_member_name`], symlink
-/// members are refused, and each member's CRC and size are
-/// verified (the zip reader checks CRC at end of stream; the
-/// explicit CRC-32 comparison here keeps the refusal wording
-/// stable). The caller enforces the archive-size cap.
-fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    use std::io::Read as _;
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| format!("not a readable zip archive: {e}"))?;
-    let mut entries = Vec::new();
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|e| format!("corrupt zip archive (entry {index}): {e}"))?;
+/// One validated import member and its relative staging destination.
+struct PlannedImportMember {
+    entry: zip::read::ZipFileEntry<'static>,
+    rel: String,
+}
+
+/// Normalize a validated member path by removing "." components.
+fn normalize_import_rel(name: &str) -> String {
+    name.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Walk the central directory without a name index so every entry is
+/// counted and duplicate names remain visible. The same entries are used
+/// for extraction, including their validated ZIP64 and archive offsets.
+fn plan_backup_import(
+    file: &std::fs::File,
+    caps: &BackupImportCaps,
+) -> Result<Vec<PlannedImportMember>, String> {
+    use std::collections::HashSet;
+    use zip::unstable::read::ZipIterable;
+
+    let mut archive = ZipIterable::try_new(file, zip::read::Config::default())
+        .map_err(|e| format!("not a readable zip archive: {e}"))?
+        .enforce_header_consistency(true);
+    if archive.len() > caps.max_members {
+        return Err(format!(
+            "backup archive has {} entries, over the {}-entry import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+            archive.len(),
+            caps.max_members
+        ));
+    }
+    let mut raw = Vec::new();
+    let mut names = HashSet::new();
+    for entry in archive
+        .files()
+        .map_err(|e| format!("cannot read central directory: {e}"))?
+    {
+        let entry = entry.map_err(|e| format!("corrupt zip archive: {e}"))?;
         let name = entry
             .name()
-            .map_err(|e| format!("corrupt zip entry {index} (bad name): {e}"))?
-            .into_owned();
-        // Directory records carry no data; validation below would
-        // reject their trailing slash, so skip them explicitly.
-        if entry.is_dir() {
-            continue;
-        }
-        validate_zip_member_name(&name)?;
+            .map_err(|e| format!("corrupt zip entry name: {e}"))?;
         if entry.is_symlink() {
             return Err(format!(
                 "backup entry '{name}' is a symlink; refusing to import it"
             ));
+        }
+        let path = if entry.is_dir() {
+            name.strip_suffix('/').unwrap_or(&name)
+        } else {
+            &name
+        };
+        validate_zip_member_name(path)?;
+        if !names.insert(name.to_string()) {
+            return Err(format!(
+                "duplicate backup entry '{name}'; nothing was restored"
+            ));
+        }
+        if entry.is_dir() {
+            continue;
         }
         match entry.compression() {
             zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated => {}
@@ -19761,26 +19851,234 @@ fn read_stored_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 ));
             }
         }
+        raw.push((name.into_owned(), entry));
+    }
+    let strip_prefix = raw.first().and_then(|(name, _)| {
+        let first = name.split('/').next()?;
+        let prefix = format!("{first}/");
+        (raw.iter()
+            .all(|(name, _)| name == first || name.starts_with(&prefix))
+            && raw.iter().any(|(name, _)| name.contains('/')))
+        .then_some(prefix)
+    });
+    let mut plans = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total_expanded: u64 = 0;
+    for (name, entry) in raw {
+        let stripped = strip_prefix
+            .as_deref()
+            .and_then(|prefix| name.strip_prefix(prefix));
+        let rel = normalize_import_rel(stripped.unwrap_or(&name));
+        if rel.is_empty() {
+            continue;
+        }
+        validate_zip_member_name(&rel)?;
+        if !seen.insert(rel.clone()) {
+            return Err(format!(
+                "duplicate backup entry '{rel}'; nothing was restored"
+            ));
+        }
+        let size = entry.size();
+        if size > caps.max_member_bytes {
+            return Err(format!(
+                "backup entry '{rel}' expands to {size} bytes, over the {}-byte per-member import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+                caps.max_member_bytes
+            ));
+        }
+        total_expanded = total_expanded.saturating_add(size);
+        if total_expanded > caps.max_total_bytes {
+            return Err(format!(
+                "backup archive expands beyond the {}-byte aggregate import limit at entry '{rel}'; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+                caps.max_total_bytes
+            ));
+        }
+        if !name
+            .split('/')
+            .any(super::backup_zip::is_backup_temp_dir_name)
+            && !rel
+                .rsplit('/')
+                .next()
+                .is_some_and(super::backup_zip::is_backup_temp_file_name)
+        {
+            plans.push(PlannedImportMember { entry, rel });
+        }
+    }
+    if !plans
+        .iter()
+        .any(|p| matches!(p.rel.as_str(), "config.yaml" | ".env" | "state.db"))
+    {
+        return Err(
+            "not a Hermes profile backup: no config.yaml, .env or state.db entry found; nothing was restored"
+                .to_owned(),
+        );
+    }
+    Ok(plans)
+}
+
+/// Create the unique import staging directory under `backups`
+/// (`restored-<ts>-<pid>-<counter>-<nanos>`, `0700` on Unix via
+/// `DirBuilder::mode`, created with a single exclusive
+/// `create_dir` — never a second-resolution `create_dir_all`
+/// collision). On Windows there is no mode equivalent in std:
+/// the directory inherits the ACLs of `backups/` (residual risk
+/// documented here rather than claimed away); the operator's
+/// profile directory permissions are the boundary there.
+fn create_import_staging_dir(backups_dir: &std::path::Path) -> Result<PathBuf, String> {
+    use std::sync::atomic::Ordering;
+    for _ in 0..100 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let name = format!(
+            "restored-{}-{}-{}-{nanos}",
+            backup_timestamp(now_epoch_s()),
+            std::process::id(),
+            BACKUP_IMPORT_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        );
+        let path = backups_dir.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "cannot create import staging directory {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot create a unique import staging directory under {}",
+        backups_dir.display()
+    ))
+}
+
+/// Extract planned members of `archive` (already opened over the
+/// archive `File`, so nothing is buffered whole in memory) into
+/// the staging tree at `dest`. Each member streams through a
+/// bounded copy loop into an exclusively created file (`0600` on
+/// Unix — extracted files, `.env`/`auth.json` included, are
+/// owner-only; the `0700` staging root is the second boundary),
+/// verifying expanded size against the caps and the header
+/// size, and CRC-32 against the header digest. Parent
+/// directories are created under `dest` and their canonical
+/// form verified inside the canonical staging root before the
+/// confined create; `create_new` (exclusive create) refuses any
+/// pre-existing target, symlink included. Any failure aborts
+/// extraction; the caller removes the whole staging tree, so a
+/// mid-extraction failure leaves no partial writes behind.
+fn extract_planned_import_members(
+    mut file: &std::fs::File,
+    plans: Vec<PlannedImportMember>,
+    dest: &std::path::Path,
+    canonical_dest: &std::path::Path,
+    caps: &BackupImportCaps,
+) -> Result<usize, String> {
+    use std::io::{Read as _, Write as _};
+    let mut count = 0usize;
+    let mut total_written: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    for plan in plans {
+        let mut entry = plan
+            .entry
+            .with_reader(&mut file, zip::ZipReadOptions::default())
+            .map_err(|e| format!("cannot open backup entry '{}': {e}", plan.rel))?;
         let expected_crc = entry.crc32();
         let expected_size = entry.size();
-        let mut data = Vec::new();
-        entry
-            .read_to_end(&mut data)
-            .map_err(|e| format!("backup entry '{name}' failed to read (corrupt archive): {e}"))?;
-        if data.len() as u64 != expected_size {
+        let target = dest.join(&plan.rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let parent = target.parent().unwrap_or(dest);
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "backup entry '{}' parent cannot be resolved: {e}; nothing was restored",
+                plan.rel
+            )
+        })?;
+        if !canonical_parent.starts_with(canonical_dest) {
             return Err(format!(
-                "corrupt zip entry '{name}' (size mismatch: read {} bytes, header says {expected_size})",
-                data.len()
+                "unsafe backup entry '{}': resolved parent escapes the staging directory; nothing was restored",
+                plan.rel
             ));
         }
-        if crc32_ieee(&data) != expected_crc {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut walked = dest.to_path_buf();
+            let parts: Vec<&str> = plan.rel.split('/').collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                walked.push(part);
+                std::fs::set_permissions(&walked, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("cannot secure {}: {e}", walked.display()))?;
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut out = options
+            .open(&target)
+            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+        let mut written: u64 = 0;
+        let mut crc = 0xFFFF_FFFFu32;
+        loop {
+            let read = entry.read(&mut buffer).map_err(|e| {
+                format!(
+                    "backup entry '{}' failed to read (corrupt archive): {e}",
+                    plan.rel
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            written += read as u64;
+            if written > caps.max_member_bytes {
+                return Err(format!(
+                    "backup entry '{}' expands beyond the {}-byte per-member import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+                    plan.rel, caps.max_member_bytes
+                ));
+            }
+            if total_written + written > caps.max_total_bytes {
+                return Err(format!(
+                    "backup archive expands beyond the {}-byte aggregate import limit at entry '{}'; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+                    caps.max_total_bytes, plan.rel
+                ));
+            }
+            crc = crc32_update(crc, &buffer[..read]);
+            out.write_all(&buffer[..read])
+                .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+        }
+        if written != expected_size {
             return Err(format!(
-                "backup entry '{name}' failed its CRC check; nothing was restored"
+                "corrupt zip entry '{}' (size mismatch: read {written} bytes, header says {expected_size})",
+                plan.rel
             ));
         }
-        entries.push((name, data));
+        if crc ^ 0xFFFF_FFFF != expected_crc {
+            return Err(format!(
+                "backup entry '{}' failed its CRC check; nothing was restored",
+                plan.rel
+            ));
+        }
+        out.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", target.display()))?;
+        drop(out);
+        total_written += written;
+        count += 1;
     }
-    Ok(entries)
+    Ok(count)
 }
 
 /// Collect `(relative-posix-name, bytes)` for every regular file
@@ -19801,6 +20099,13 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
         }
         paths.sort();
         for path in paths {
+            let leaf = path
+                .file_name()
+                .expect("directory entry has a name")
+                .to_string_lossy();
+            if super::backup_zip::is_backup_temp_dir_name(&leaf) {
+                continue;
+            }
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
             if meta.file_type().is_symlink() {
@@ -19811,7 +20116,7 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
             }
             if meta.is_dir() {
                 walk(root, &path, out)?;
-            } else if meta.is_file() {
+            } else if meta.is_file() && !super::backup_zip::is_backup_temp_file_name(&leaf) {
                 let rel = path
                     .strip_prefix(root)
                     .map_err(|_| format!("cannot relativize {}", path.display()))?;
@@ -19839,11 +20144,21 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
 fn backup_zip_sync(
     ctx: &ChatContext,
     dest_override: Option<&str>,
-) -> Result<(PathBuf, usize), String> {
+) -> Result<(PathBuf, usize, Option<String>), String> {
     let (snapshot_dir, _count) = backup_profile_sync(ctx)?;
     let entries = collect_backup_zip_entries(&snapshot_dir)?;
     let (dos_time, dos_date) = zip_dos_datetime(now_epoch_s() as i64);
     let bytes = write_stored_zip(&entries, dos_time, dos_date)?;
+    let warning = crate::backup_zip::restore_size_warning(
+        bytes.len() as u64,
+        entries.len(),
+        entries
+            .iter()
+            .map(|(_, data)| data.len() as u64)
+            .max()
+            .unwrap_or(0),
+        entries.iter().map(|(_, data)| data.len() as u64).sum(),
+    )?;
     let dest = match dest_override {
         Some(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
         _ => {
@@ -19862,10 +20177,8 @@ fn backup_zip_sync(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let tmp = dest.with_extension("zip.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| format!("cannot publish {}: {e}", dest.display()))?;
-    Ok((dest, entries.len()))
+    crate::backup_zip::write_private_export(&dest, &bytes)?;
+    Ok((dest, entries.len(), warning))
 }
 
 /// `/backup import`: validate a backup zip (stored or deflated) and
@@ -19880,82 +20193,78 @@ fn backup_import_sync(
     backup_import_stage(&ctx.profile_home, zip_path)
 }
 
-/// Stage a backup zip into `<profile>/backups/restored-<ts>/`
+/// Stage a backup zip into `<profile>/backups/restored-<ts>-…/`
 /// (shared by the TUI `/backup import` and the `hermes import`
 /// CLI subcommand; live files are never touched here).
+///
+/// The archive is opened as a `File` and capped by metadata
+/// before any member bytes are read: archive file size, member
+/// count, per-member expanded size (header-declared pre-check
+/// plus the bounded copy loop), and aggregate expanded size are
+/// all enforced, so a zip bomb is refused instead of expanding
+/// unboundedly in memory or on disk. The whole plan (names,
+/// strip prefix, marker, duplicates, caps) is validated before
+/// the unique `0700` staging directory is created; extraction
+/// then streams member-by-member into it, and any failure
+/// removes the staging tree entirely — a failed import leaves
+/// no partial writes in the profile.
 pub(crate) fn backup_import_stage(
     profile_home: &std::path::Path,
     zip_path: &std::path::Path,
 ) -> Result<(PathBuf, usize), String> {
-    let bytes =
-        std::fs::read(zip_path).map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
-    if bytes.len() > BACKUP_ZIP_IMPORT_MAX_BYTES {
+    let setting = std::env::var_os(LARGE_BACKUP_IMPORT);
+    let caps = BackupImportCaps::for_operator_setting(setting.as_deref())?;
+    backup_import_stage_with_caps(profile_home, zip_path, &caps)
+}
+
+/// [`backup_import_stage`] with injectable caps (tests exercise
+/// the refusal paths with small caps instead of multi-hundred-
+/// MiB fixtures).
+fn backup_import_stage_with_caps(
+    profile_home: &std::path::Path,
+    zip_path: &std::path::Path,
+    caps: &BackupImportCaps,
+) -> Result<(PathBuf, usize), String> {
+    let source = zip_path
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", zip_path.display()))?;
+    let file = hermes_store::portability::open_backup_source(&source)
+        .map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
+    let archive_len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", zip_path.display()))?
+        .len();
+    if archive_len > caps.max_archive_bytes {
         return Err(format!(
-            "backup archive is {} bytes, over the {}-byte import limit; nothing was restored",
-            bytes.len(),
-            BACKUP_ZIP_IMPORT_MAX_BYTES
+            "backup archive is {archive_len} bytes, over the {}-byte import limit; nothing was restored. {LARGE_BACKUP_IMPORT_HINT}",
+            caps.max_archive_bytes
         ));
     }
-    let entries = read_stored_zip(&bytes)?;
-    // Strip one common leading directory (snapshot-folder zips).
-    let firsts: Vec<String> = entries
-        .iter()
-        .map(|(name, _)| name.split('/').next().unwrap_or("").to_owned())
-        .collect();
-    let strip_prefix: Option<String> = match firsts.first() {
-        Some(first)
-            if !first.is_empty()
-                && firsts.iter().all(|f| f == first)
-                && entries.iter().any(|(name, _)| name.contains('/')) =>
-        {
-            Some(format!("{first}/"))
-        }
-        _ => None,
+    let plans = plan_backup_import(&file, caps)?;
+    let backups_dir = profile_home.join("backups");
+    std::fs::create_dir_all(&backups_dir)
+        .map_err(|e| format!("cannot create {}: {e}", backups_dir.display()))?;
+    let dest = create_import_staging_dir(&backups_dir)?;
+    let extract = || {
+        let canonical_dest = std::fs::canonicalize(&dest).map_err(|err| {
+            format!(
+                "cannot resolve import staging directory {}: {err}",
+                dest.display()
+            )
+        })?;
+        extract_planned_import_members(&file, plans, &dest, &canonical_dest, caps)
     };
-    let stripped: Vec<(String, Vec<u8>)> = entries
-        .into_iter()
-        .map(|(name, data)| {
-            let name = match &strip_prefix {
-                Some(prefix) => name
-                    .strip_prefix(prefix.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or(name),
-                None => name,
-            };
-            (name, data)
-        })
-        .filter(|(name, _)| !name.is_empty())
-        .collect();
-    let has_marker = stripped
-        .iter()
-        .any(|(name, _)| matches!(name.as_str(), "config.yaml" | ".env" | "state.db"));
-    if !has_marker {
-        return Err(
-            "not a Hermes profile backup: no config.yaml, .env or state.db entry found; nothing was restored"
-                .to_owned(),
-        );
+    match extract() {
+        Ok(count) => Ok((dest, count)),
+        Err(err) => match std::fs::remove_dir_all(&dest) {
+            Ok(()) => Err(err),
+            Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(err),
+            Err(cleanup) => Err(format!(
+                "{err}. Cannot remove partial staging directory {}: {cleanup}",
+                dest.display()
+            )),
+        },
     }
-    for (name, _) in &stripped {
-        validate_zip_member_name(name)?;
-    }
-    let dest = profile_home
-        .join("backups")
-        .join(format!("restored-{}", backup_timestamp(now_epoch_s())));
-    std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
-    let mut count = 0usize;
-    for (name, data) in &stripped {
-        let target = dest.join(name);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let tmp = target.with_extension("import.tmp");
-        std::fs::write(&tmp, data).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &target)
-            .map_err(|e| format!("cannot publish {}: {e}", target.display()))?;
-        count += 1;
-    }
-    Ok((dest, count))
 }
 
 /// `/backup zip` background task (notice-channel report).
@@ -19968,11 +20277,16 @@ async fn run_backup_zip_task(
     let result =
         tokio::task::spawn_blocking(move || backup_zip_sync(&ctx, owned_dest.as_deref())).await;
     let line = match result {
-        Ok(Ok((path, count))) => {
-            format!(
+        Ok(Ok((path, count, warning))) => {
+            let mut line = format!(
                 "Backup zip complete: {count} file(s) written to {}",
                 path.display()
-            )
+            );
+            if let Some(warning) = warning {
+                line.push('\n');
+                line.push_str(&warning);
+            }
+            line
         }
         Ok(Err(e)) => format!(
             "Backup zip failed: {e}. The directory snapshot from this run (if any) remains under backups/."
@@ -20001,8 +20315,7 @@ async fn run_backup_import_task(tx: mpsc::Sender<String>, ctx: ChatContext, path
 /// Synchronous `/backup` snapshot (runs on the blocking pool):
 /// `state.db`/`kanban.db` via `VACUUM INTO` on their live
 /// connections (never a raw file copy of a WAL database),
-/// `cron.db` as a file copy plus WAL sidecars (its store
-/// exposes no connection), then `config.yaml`/`.env`, then
+/// `cron.db` via SQLite's online backup API, then `config.yaml`/`.env`, then
 /// recursive `skills/`+`memories/`+`plugins/` copies. Returns
 /// `(snapshot_dir, copied_file_count)`.
 fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
@@ -20017,7 +20330,14 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
         dest = backups_dir.join(format!("{base}-{suffix}"));
         suffix += 1;
     }
-    std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir.mode(0o700);
+    }
+    dir.create(&dest)
+        .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
     let mut count = 0usize;
     for name in ["config.yaml", ".env"] {
         let src = home.join(name);
@@ -20054,13 +20374,14 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
     }
     let cron_db = home.join("cron.db");
     if cron_db.is_file() {
-        copy_backup_file(&cron_db, &dest.join("cron.db"), &mut count)?;
-        for sidecar in ["cron.db-wal", "cron.db-shm"] {
-            let src = home.join(sidecar);
-            if src.is_file() {
-                copy_backup_file(&src, &dest.join(sidecar), &mut count)?;
-            }
-        }
+        super::backup_zip::snapshot_db_readonly_checked(
+            home,
+            &cron_db,
+            &dest.join("cron.db"),
+            |_| true,
+        )
+        .map_err(|e| format!("cannot snapshot cron.db: {e}"))?;
+        count += 1;
     }
     for dir_name in ["skills", "memories", "plugins"] {
         let src_dir = home.join(dir_name);
@@ -20580,28 +20901,29 @@ fn wake_listener_loop(
     }
 }
 
-/// Quit-path cron settle: a `/cron run` claim still pending when
-/// the loop exits (quit, channel close) settles as not-delivered
-/// with a `cancelled` error, so the job is not wedged until its
-/// claim expires. The finish is token-CAS, so a raced double-settle
-/// is a harmless `Err` reported to stderr (the terminal is already
-/// unwinding). Returns `Some(line)` only on that error.
-fn settle_pending_cron_on_exit(app: &mut App, profile_home: &std::path::Path) -> Option<String> {
-    let pending = app.pending_cron_run.take()?;
-    let short: String = pending.job_id.chars().take(8).collect();
-    match super::finish_cron_run(
-        profile_home,
-        &pending.job_id,
-        &pending.token,
-        &pending.attempt_id,
-        false,
-        Some("cancelled: TUI exited before the turn completed"),
-    ) {
-        Ok(()) => None,
-        Err(e) => Some(format!(
-            "Cannot record cron job {short} result on exit: {e}"
-        )),
-    }
+fn record_cron_result(
+    tasks: &mut tokio::task::JoinSet<CronWorkEvent>,
+    home: PathBuf,
+    pending: PendingCronRun,
+    delivered: bool,
+    error: Option<String>,
+) {
+    tasks.spawn(async move {
+        let result = super::finish_cron_run(
+            &home,
+            &pending.job_id,
+            &pending.token,
+            &pending.attempt_id,
+            delivered,
+            error.as_deref(),
+        )
+        .await;
+        let lines = result.err().map_or_else(Vec::new, |e| {
+            let short: String = pending.job_id.chars().take(8).collect();
+            vec![format!("Cannot record cron job {short} result: {e}")]
+        });
+        CronWorkEvent::Notice(lines)
+    });
 }
 
 /// Order-sensitive wake-channel drain for `/wake` transcripts:
@@ -20635,8 +20957,10 @@ fn apply_wake_transcript(
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
+    restore: RestoreOnDrop,
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
+    app.cron_work = Some(tokio::task::JoinSet::new());
     app.model_name = ctx.model.clone();
     let tools_by_toolset = super::cli_tool_registry(
         &ctx.skills_roots,
@@ -20917,6 +21241,9 @@ async fn run_loop<W: Write>(
                             Action::Quit => break 'outer,
                             Action::None => {}
                             Action::Interrupt => {
+                                if let Some((_, cancelled)) = &mut app.cron_starting {
+                                    *cancelled = true;
+                                }
                                 pending_steer = None;
                                 if let Some(token) = current_cancel.take() {
                                     turn_interrupted = true;
@@ -20950,7 +21277,12 @@ async fn run_loop<W: Write>(
                                 app.pending_rewind = None;
                                 if app.is_busy() {
                                     pending_steer = None;
-                                    force_pending = Some(text);
+                                    defer_busy_force_send(
+                                        &mut app,
+                                        text,
+                                        &mut pending_submit,
+                                        &mut force_pending,
+                                    );
                                     if let Some(token) = current_cancel.take() {
                                         token.cancel();
                                     }
@@ -21171,22 +21503,16 @@ async fn run_loop<W: Write>(
                 }
                 // `/cron run` settle: record the manual claim's
                 // outcome now that its turn's result has landed.
-                if let (Some(pending), Some((delivered, settle_error))) =
-                    (app.pending_cron_run.take(), cron_settle.as_ref())
+                if let Some((delivered, error)) = cron_settle
+                    && let Some(pending) = app.pending_cron_run.take()
                 {
-                    let short: String = pending.job_id.chars().take(8).collect();
-                    if let Err(e) = super::finish_cron_run(
-                        &ctx.profile_home,
-                        &pending.job_id,
-                        &pending.token,
-                        &pending.attempt_id,
-                        *delivered,
-                        settle_error.as_deref(),
-                    ) {
-                        app.push_system(&[format!(
-                            "Cannot record cron job {short} result: {e}"
-                        )]);
-                    }
+                    record_cron_result(
+                        app.cron_work.as_mut().expect("cron task set"),
+                        ctx.profile_home.clone(),
+                        pending,
+                        delivered,
+                        error,
+                    );
                 }
                 // `--once` restore: the armed turn's result has
                 // landed (completed, failed, or cancelled).
@@ -21284,6 +21610,57 @@ async fn run_loop<W: Write>(
             maybe_live = live_rx.recv() => {
                 if let Some(event) = maybe_live {
                     app.on_live(event);
+                }
+            }
+            event = app.cron_work.as_mut().expect("cron task set").join_next(),
+                if app.cron_work.as_ref().is_some_and(|tasks| !tasks.is_empty()) => {
+                match event {
+                    Some(Ok(CronWorkEvent::Notice(lines))) => app.push_system(&lines),
+                    Some(Ok(CronWorkEvent::Started(started))) => {
+                        let cancelled = app.cron_starting.take().is_none_or(|(_, cancelled)| cancelled);
+                        match started {
+                            Ok((_, pending)) if cancelled => record_cron_result(
+                                app.cron_work.as_mut().expect("cron task set"),
+                                ctx.profile_home.clone(),
+                                pending,
+                                false,
+                                Some("cancelled before the turn started".to_owned()),
+                            ),
+                            Ok((prompt, pending)) => {
+                                let short: String = pending.job_id.chars().take(8).collect();
+                                app.push_system(&[format!("⚡ Running cron job {short}…")]);
+                                app.pending_cron_run = Some(pending);
+                                let images = app.take_attached_images();
+                                app.begin_turn_with_images(&prompt, &images);
+                                pending_goal_generation = goal_generation_at(ctx);
+                                let spawn_model = effective_spawn_model(&app.model_once, &model_override);
+                                turn_used_once = app.model_once.is_some();
+                                current_cancel = Some(spawn_turn(
+                                    &turn_tx,
+                                    &live_tx,
+                                    &approval_tx,
+                                    &clarify_tx,
+                                    ctx,
+                                    &session_override,
+                                    &spawn_model,
+                                    &app.reasoning_override,
+                                    &app.service_tier_override,
+                                    &images,
+                                    &prompt,
+                                ));
+                            }
+                            Err(error) => app.push_system(&[error]),
+                        }
+                    }
+                    Some(Err(error)) => {
+                        // A failed mutation or settlement cannot release the
+                        // reserved turn of a different, still-running task.
+                        if app.cron_starting.is_some_and(|(id, _)| id == error.id()) {
+                            app.cron_starting = None;
+                        }
+                        app.push_system(&[format!("Cron task failed: {error}")]);
+                    }
+                    None => {}
                 }
             }
             maybe_notice = notice_rx.recv() => {
@@ -21452,19 +21829,61 @@ async fn run_loop<W: Write>(
         }
     }
 
-    // Quit-path drain: every `break 'outer` above (quit, channel
-    // close) funnels here, so a still-pending `/cron run` claim
-    // settles cancelled instead of wedging the job until expiry.
     if let Some(token) = current_cancel.take() {
         token.cancel();
     }
-    if let Some(line) = settle_pending_cron_on_exit(&mut app, &ctx.profile_home) {
-        eprintln!("{line}");
+    let mut cron_work = app.cron_work.take().expect("cron task set");
+    let cancelled = || Some("cancelled: TUI exited before the turn completed".to_owned());
+    if let Some(pending) = app.pending_cron_run.take() {
+        let (delivered, error) = match turn_rx.try_recv() {
+            Ok(Ok(_))
+                if !turn_interrupted && pending_steer.is_none() && force_pending.is_none() =>
+            {
+                (true, None)
+            }
+            Ok(Err(error))
+                if !turn_interrupted && pending_steer.is_none() && force_pending.is_none() =>
+            {
+                (false, Some(error))
+            }
+            _ => (false, cancelled()),
+        };
+        record_cron_result(
+            &mut cron_work,
+            ctx.profile_home.clone(),
+            pending,
+            delivered,
+            error,
+        );
     }
     disarm_wake_listener(&mut app);
     shutdown.store(true, Ordering::SeqCst);
     drop(key_rx);
     let _ = key_handle.await;
+    drop(restore);
+
+    // A claim may have landed just before quit. Settle it too, and
+    // keep finished results alive until the writer releases the store.
+    while let Some(event) = cron_work.join_next().await {
+        match event {
+            Ok(CronWorkEvent::Started(Ok((_, pending)))) => {
+                record_cron_result(
+                    &mut cron_work,
+                    ctx.profile_home.clone(),
+                    pending,
+                    false,
+                    cancelled(),
+                );
+            }
+            Ok(CronWorkEvent::Started(Err(error))) => eprintln!("{error}"),
+            Ok(CronWorkEvent::Notice(lines)) => {
+                for line in lines {
+                    eprintln!("{line}");
+                }
+            }
+            Err(error) => eprintln!("Cron task failed: {error}"),
+        }
+    }
     outcome
 }
 
@@ -21650,8 +22069,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn quit_path_settles_pending_cron_run_cancelled() {
+    #[tokio::test]
+    async fn quit_path_settles_pending_cron_run_cancelled() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
         let now = jiff::ZonedDateTime::now();
@@ -21668,8 +22087,18 @@ mod tests {
         assert!(matches!(outcome, SlashOutcome::Steer(_)));
         assert!(app.pending_cron_run.is_some(), "claim armed");
         // The exit drain settles it cancelled (not delivered).
-        assert_eq!(settle_pending_cron_on_exit(&mut app, dir.path()), None);
-        assert!(app.pending_cron_run.is_none(), "claim drained");
+        let mut tasks = tokio::task::JoinSet::new();
+        record_cron_result(
+            &mut tasks,
+            dir.path().to_path_buf(),
+            app.pending_cron_run.take().unwrap(),
+            false,
+            Some("cancelled: TUI exited before the turn completed".to_owned()),
+        );
+        assert!(matches!(
+            tasks.join_next().await,
+            Some(Ok(CronWorkEvent::Notice(lines))) if lines.is_empty()
+        ));
         let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
         let row = store.get_job(&seeded).expect("get").expect("job");
         assert_ne!(
@@ -21681,8 +22110,6 @@ mod tests {
             row.claim_token.is_none(),
             "claim released: job can run again immediately"
         );
-        // Double-drain is a no-op (nothing pending).
-        assert_eq!(settle_pending_cron_on_exit(&mut app, dir.path()), None);
     }
 
     #[test]
@@ -21903,6 +22330,57 @@ mod tests {
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Interrupt);
         app.append_reply("done");
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    fn start_pending_cron_claim(app: &mut App) {
+        let mut tasks = tokio::task::JoinSet::new();
+        let claim = tasks.spawn(std::future::pending());
+        app.cron_starting = Some((claim.id(), false));
+        app.cron_work = Some(tasks);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_and_escape_interrupt_pending_cron_claim_without_losing_draft() {
+        let mut app = App::new("default");
+        start_pending_cron_claim(&mut app);
+        type_str(&mut app, "keep this draft");
+
+        let ctrl_c = app.handle_key(ctrl('c'));
+        let escape = app.handle_key(key(KeyCode::Esc));
+        app.detail_focus = Some(DetailRowId::Stored(1));
+        let focused_escape = app.handle_key(key(KeyCode::Esc));
+
+        assert_eq!(
+            [ctrl_c, escape, focused_escape],
+            [Action::Interrupt, Action::Interrupt, Action::Interrupt]
+        );
+        assert_eq!(app.input(), "keep this draft");
+    }
+
+    #[tokio::test]
+    async fn force_send_during_pending_cron_claim_queues_submit_without_undo() {
+        let mut app = App::new("default");
+        app.begin_turn("completed prompt");
+        app.append_reply("completed reply");
+        start_pending_cron_claim(&mut app);
+
+        type_str(&mut app, "force this draft");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        let Action::ForceSend(text) = app.handle_key(ctrl('k')) else {
+            panic!("Ctrl+K must force-send the queued draft");
+        };
+        let mut pending_submit = Some("already pending".to_owned());
+        let mut force_pending = None;
+        defer_busy_force_send(&mut app, text, &mut pending_submit, &mut force_pending);
+
+        assert!(app.cron_starting.is_some_and(|(_, cancelled)| cancelled));
+        assert_eq!(force_pending, None, "no interrupted turn to undo");
+        assert_eq!(pending_submit.as_deref(), Some("force this draft"));
+        assert_eq!(app.dequeue_queued().as_deref(), Some("already pending"));
+        assert_eq!(
+            app.transcript(),
+            ["You: completed prompt", "Assistant: completed reply"]
+        );
     }
 
     #[test]
@@ -23548,6 +24026,123 @@ mod tests {
     }
 
     #[test]
+    fn setup_pair_staging_failure_leaves_previous_files_and_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let config_before = b"model: gpt-4o-mini\n";
+        let env_before = b"TERMINAL_ENV=local\n";
+        std::fs::write(home.join("config.yaml"), config_before).expect("seed config");
+        std::fs::write(home.join(".env"), env_before).expect("seed env");
+        let mut draft = current_setup_draft(home, "gpt-4o-mini").expect("draft");
+        draft.model = "gpt-4o".to_owned();
+        draft.terminal = "docker".to_owned();
+        let lock = config_write_lock(home).expect("lock");
+        // Occupy the config staging path after lock recovery, so the
+        // pair publisher fails while preparing the second file.
+        std::fs::write(home.join("config.yaml.hermes-staged"), b"staging collision")
+            .expect("occupy staging path");
+
+        let Err(error) = apply_setup_draft_locked(lock, &draft) else {
+            panic!("setup must report the staging failure");
+        };
+        assert!(error.contains("previous pair is intact"), "{error}");
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).unwrap(),
+            config_before
+        );
+        assert_eq!(std::fs::read(home.join(".env")).unwrap(), env_before);
+        let backups: Vec<_> = std::fs::read_dir(home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(SETUP_BACKUP_SUFFIX)
+            })
+            .collect();
+        assert_eq!(backups.len(), 2);
+        for backup in backups {
+            let expected: &[u8] = if backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".env")
+            {
+                env_before
+            } else {
+                config_before
+            };
+            assert_eq!(std::fs::read(backup).unwrap(), expected);
+        }
+        assert!(!hermes_config::ConfigWriteLock::recovery_pending(home).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_pair_uses_private_new_modes_and_preserves_config_mode_on_rewrite() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let env = home.join(".env");
+        let config = home.join("config.yaml");
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let draft = current_setup_draft(home, "gpt-4o-mini").expect("draft");
+        let lock = config_write_lock(home).expect("lock");
+        assert!(apply_setup_draft_locked(lock, &draft).is_ok());
+        assert_eq!(mode(&env), 0o600);
+        assert_eq!(mode(&config), 0o600);
+
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let lock = config_write_lock(home).expect("lock");
+        assert!(apply_setup_draft_locked(lock, &draft).is_ok());
+        assert_eq!(mode(&env), 0o600);
+        assert_eq!(mode(&config), 0o640);
+    }
+
+    #[test]
+    fn setup_wizard_prefills_from_recovery_and_releases_the_lock_before_prompting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        crate::tests::seed_config_recovery(
+            home,
+            "model: gpt-4o\nagent: {max_turns: 42}\n",
+            Some("model: [unclosed\n"),
+        );
+
+        let wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("recovered draft");
+
+        assert_eq!(wizard.draft.model, "gpt-4o");
+        assert_eq!(wizard.draft.max_turns, "42");
+        let _lock = config_write_lock(home).expect("opening the wizard releases the guard");
+    }
+
+    #[test]
+    fn setup_wizard_keeps_recovered_settings_the_user_did_not_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let interrupted = "model: gpt-4o-mini\nagent: {max_turns: 7}\n";
+        std::fs::write(home.join("config.yaml"), interrupted).expect("config the wizard sees");
+        let mut wizard = build_setup_wizard(home, "gpt-4o-mini", None).expect("wizard");
+        wizard.draft.model = "gpt-4o".to_owned();
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        crate::tests::seed_config_recovery(
+            home,
+            "model: gpt-4o-mini\nagent: {max_turns: 42}\n",
+            Some(interrupted),
+        );
+
+        assert_eq!(apply_setup_wizard(&mut app).as_deref(), Some("gpt-4o"));
+
+        let config = read_profile_config_value(home).expect("saved config");
+        assert_eq!(config["model"], "gpt-4o");
+        assert_eq!(config["agent"]["max_turns"], 42);
+    }
+
+    #[test]
     fn setup_confirm_failure_leaves_existing_files_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -23575,30 +24170,10 @@ mod tests {
     fn setup_key_step_masks_the_secret_in_render() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = App::new("default");
-        app.setup = Some(SetupWizard {
-            step: SetupStep::ApiKey,
-            draft: SetupDraft {
-                model: "gpt-4o".to_owned(),
-                custom_model: false,
-                base_url: String::new(),
-                api_key: None,
-                terminal: "local".to_owned(),
-                max_turns: String::new(),
-                compression: String::new(),
-                tool_progress: String::new(),
-            },
-            home: dir.path().to_path_buf(),
-            text: "sk-secret999".to_owned(),
-            model_values: vec!["gpt-4o".to_owned()],
-            model_selected: 0,
-            model_touched: false,
-            model_rx: None,
-            model_loading: false,
-            model_notice: None,
-            model_deadline: None,
-            terminal_selected: 0,
-            error: None,
-        });
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        wizard.step = SetupStep::ApiKey;
+        wizard.text = "sk-secret999".to_owned();
+        app.setup = Some(wizard);
         let text = buffer_text(&render_terminal(&app, 80, 24));
         assert!(text.contains("••••••••••••"), "{text}");
         assert!(!text.contains("sk-secret999"), "{text}");
@@ -23932,6 +24507,26 @@ mod tests {
             "{}",
             joined(&app)
         );
+    }
+
+    #[test]
+    fn theme_set_recovers_before_parsing_the_current_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ctx = test_ctx(home);
+        crate::tests::seed_config_recovery(
+            home,
+            "dashboard: {theme: default, marker: recovered}\n",
+            Some("dashboard: [unclosed\n"),
+        );
+        let mut app = App::new("default");
+
+        run_cmd(&mut app, &ctx, "/theme midnight");
+
+        let config = read_profile_config_value(home).expect("recovered config");
+        assert_eq!(config["dashboard"]["marker"], "recovered");
+        assert_eq!(config["dashboard"]["theme"], "midnight");
+        assert!(joined(&app).contains("Dashboard theme set to midnight."));
     }
 
     #[test]
@@ -24326,30 +24921,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let mut app = App::new("default");
-        app.setup = Some(SetupWizard {
-            step: SetupStep::ApiKey,
-            draft: SetupDraft {
-                model: "gpt-4o".to_owned(),
-                custom_model: false,
-                base_url: String::new(),
-                api_key: None,
-                terminal: "local".to_owned(),
-                max_turns: String::new(),
-                compression: String::new(),
-                tool_progress: String::new(),
-            },
-            home: dir.path().to_path_buf(),
-            text: String::new(),
-            model_values: vec!["gpt-4o".to_owned()],
-            model_selected: 0,
-            model_touched: false,
-            model_rx: None,
-            model_loading: false,
-            model_notice: None,
-            model_deadline: None,
-            terminal_selected: 0,
-            error: None,
-        });
+        let mut wizard = build_setup_wizard(dir.path(), "gpt-4o", None).expect("wizard");
+        wizard.step = SetupStep::ApiKey;
+        wizard.text = String::new();
+        app.setup = Some(wizard);
         assert_ne!(app.handle_key(shift_tab), Action::ToggleYolo);
         assert!(app.setup.is_some(), "wizard stays open");
     }
@@ -25395,8 +25970,8 @@ mod tests {
         assert!(joined(&app).contains("No such job"), "{}", joined(&app));
     }
 
-    #[test]
-    fn cron_run_claims_and_steers_then_busy_refuses() {
+    #[tokio::test]
+    async fn cron_run_claims_and_steers_then_busy_refuses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
         let now = jiff::ZonedDateTime::now();
@@ -25459,11 +26034,66 @@ mod tests {
             true,
             None,
         )
+        .await
         .expect("settle");
         let store = hermes_cron::CronStore::open(&dir.path().join("cron.db")).expect("cron store");
         let row = store.get_job(&seeded).expect("get").expect("job");
         assert_eq!(row.last_status.as_deref(), Some("ok"));
         assert_eq!(row.repeat_completed, 0, "manual run never consumes budget");
+    }
+
+    #[tokio::test]
+    async fn tui_cron_run_waits_for_claim_and_settlement_in_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let db = dir.path().join("cron.db");
+        let store = hermes_cron::CronStore::open(&db).unwrap();
+        let job = store
+            .create_job(
+                &hermes_cron::NewJob::prompt(
+                    hermes_cron::Schedule::interval(30).unwrap(),
+                    "test job",
+                ),
+                &jiff::ZonedDateTime::now(),
+            )
+            .unwrap();
+        let mut app = App::new("default");
+        app.cron_work = Some(tokio::task::JoinSet::new());
+
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, &format!("/cron run {}", job.id)),
+            SlashOutcome::Handled
+        ));
+        assert!(app.is_busy());
+        let tasks = app.cron_work.as_mut().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), tasks.join_next())
+                .await
+                .is_err()
+        );
+        drop(store);
+        let event = tasks.join_next().await.unwrap().unwrap();
+        let CronWorkEvent::Started(Ok((_, pending))) = event else {
+            panic!("the released writer must let the cron claim start");
+        };
+        let held = hermes_cron::try_acquire_writer_lock(&db).unwrap();
+        record_cron_result(tasks, dir.path().to_path_buf(), pending, true, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), tasks.join_next())
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(
+            matches!(tasks.join_next().await, Some(Ok(CronWorkEvent::Notice(lines))) if lines.is_empty())
+        );
+        let row = hermes_cron::CronReader::open(&db)
+            .unwrap()
+            .get_job(&job.id)
+            .unwrap()
+            .unwrap();
+        assert!(row.claim_token.is_none());
+        assert_eq!(row.last_status.as_deref(), Some("ok"));
     }
 
     #[test]
@@ -28651,6 +29281,34 @@ mod tests {
         );
     }
 
+    /// Test-local whole-archive reader (tiny fixtures only; the
+    /// production import path streams via
+    /// `extract_planned_import_members`).
+    fn read_zip_for_test(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+        use std::io::Read as _;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|e| format!("not a readable zip archive: {e}"))?;
+        let mut entries = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|e| format!("corrupt zip archive (entry {index}): {e}"))?;
+            let name = entry
+                .name()
+                .map_err(|e| format!("corrupt zip entry {index} (bad name): {e}"))?
+                .into_owned();
+            if entry.is_dir() {
+                continue;
+            }
+            let mut data = Vec::new();
+            entry
+                .read_to_end(&mut data)
+                .map_err(|e| format!("backup entry '{name}' failed to read: {e}"))?;
+            entries.push((name, data));
+        }
+        Ok(entries)
+    }
+
     #[test]
     fn backup_zip_roundtrip_crc_traversal_and_deflated() {
         // CRC known vector: crc32("123456789") = 0xCBF43926.
@@ -28662,13 +29320,16 @@ mod tests {
         ];
         let (time, date) = zip_dos_datetime(0);
         let bytes = write_stored_zip(&entries, time, date).expect("zip");
-        let back = read_stored_zip(&bytes).expect("unzip");
+        let back = read_zip_for_test(&bytes).expect("unzip");
         assert_eq!(back, entries);
         // Corrupted payload fails CRC; nothing is returned.
         let mut corrupt = bytes.clone();
         let at = corrupt.windows(4).position(|w| w == b"name").expect("name");
         corrupt[at] ^= 0xFF;
-        assert!(read_stored_zip(&corrupt).is_err(), "crc corruption refused");
+        assert!(
+            read_zip_for_test(&corrupt).is_err(),
+            "crc corruption refused"
+        );
         // Traversal member refused at validation.
         assert!(validate_zip_member_name("../evil").is_err());
         assert!(validate_zip_member_name("/abs/path").is_err());
@@ -28685,7 +29346,7 @@ mod tests {
             writer.start_file("config.yaml", options).expect("entry");
             writer.write_all(b"name: deflated\n").expect("content");
             let deflated_bytes = writer.finish().expect("finish").into_inner();
-            let back = read_stored_zip(&deflated_bytes).expect("deflated unzip");
+            let back = read_zip_for_test(&deflated_bytes).expect("deflated unzip");
             assert_eq!(
                 back,
                 vec![("config.yaml".to_owned(), b"name: deflated\n".to_vec())]
@@ -28704,7 +29365,7 @@ mod tests {
             .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
             .expect("central");
         deflated[central_at + 10] = 8;
-        let err = read_stored_zip(&deflated).expect_err("fake deflated refused");
+        let err = read_zip_for_test(&deflated).expect_err("fake deflated refused");
         assert!(err.contains("config.yaml"), "{err}");
         // DOS clamp: epoch 0 -> 1980-01-01.
         let (time0, date0) = zip_dos_datetime(0);
@@ -28714,11 +29375,56 @@ mod tests {
     }
 
     #[test]
+    fn default_import_accepts_more_than_ten_thousand_exported_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.zip");
+        let mut members = vec![("config.yaml".to_owned(), b"model: x".to_vec())];
+        members.extend((0..10_000).map(|i| (format!("memories/{i}"), Vec::new())));
+        let (time, date) = zip_dos_datetime(0);
+        std::fs::write(&path, write_stored_zip(&members, time, date).unwrap()).unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        assert_eq!(
+            plan_backup_import(&file, &BackupImportCaps::DEFAULT)
+                .unwrap()
+                .len(),
+            10_001
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_zip_with_credentials_is_private_and_leaves_other_temps_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        std::fs::write(dir.path().join(".env"), "EXAMPLE=value\n").unwrap();
+        let archive = dir.path().join("chosen.zip");
+        let existing_temp = archive.with_extension("zip.tmp");
+        std::fs::write(&existing_temp, "another writer's file").unwrap();
+        let (path, _, _) = backup_zip_sync(&ctx, archive.to_str()).unwrap();
+
+        assert_eq!(path, archive);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(existing_temp).unwrap(),
+            "another writer's file"
+        );
+        let backups = dir.path().join("backups");
+        let snapshot = std::fs::read_dir(backups).unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            snapshot.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
     fn backup_zip_export_then_import_stages_without_overwrite() {
         let src_dir = tempfile::tempdir().expect("tempdir");
         let src = test_ctx(src_dir.path());
         std::fs::write(src_dir.path().join("config.yaml"), "model: x\n").expect("config");
-        let (zip_path, count) = backup_zip_sync(&src, None).expect("export zip");
+        let (zip_path, count, warning) = backup_zip_sync(&src, None).expect("export zip");
+        assert!(warning.is_none());
         assert!(count >= 1, "entries: {count}");
         assert!(zip_path.is_file());
         // Import into a DIFFERENT profile: staging only, live
@@ -28746,6 +29452,407 @@ mod tests {
         std::fs::write(&bad_path, bad_bytes).expect("write bad zip");
         let err = backup_import_sync(&dst, &bad_path).expect_err("marker required");
         assert!(err.contains("not a Hermes profile backup"), "{err}");
+    }
+
+    fn write_deflated_zip_for_test(path: &std::path::Path, members: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("zip fixture");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(6));
+        for (name, data) in members {
+            writer.start_file(*name, options).expect("entry");
+            writer.write_all(data).expect("member bytes");
+        }
+        writer.finish().expect("finish zip fixture");
+    }
+
+    #[test]
+    fn backup_zip_staging_omits_private_backup_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.zip");
+        write_deflated_zip_for_test(
+            &path,
+            &[
+                ("profile.partial-1234-5/config.yaml", b"model: fixture"),
+                ("profile.partial-1234-5/skills/legitimate.md", b"content"),
+                (
+                    "profile.partial-1234-5/skills/notes.partial-2026-7/ordinary.md",
+                    b"keep",
+                ),
+                (
+                    "profile.partial-1234-5/skills/.hermes-partial-leftover",
+                    b"stale temp",
+                ),
+                (
+                    "profile.partial-1234-5/skills/.hermes-partial-dir/child",
+                    b"stale temp",
+                ),
+                (
+                    "profile.partial-1234-5/skills/auth.json.partial-12345-6",
+                    b"legacy temp",
+                ),
+            ],
+        );
+        let (staged, count) = backup_import_stage(dir.path(), &path).unwrap();
+        assert_eq!(count, 3);
+        assert!(staged.join("skills/legitimate.md").is_file());
+        assert!(
+            staged
+                .join("skills/notes.partial-2026-7/ordinary.md")
+                .is_file()
+        );
+        assert!(!staged.join("skills/.hermes-partial-leftover").exists());
+        assert!(!staged.join("skills/.hermes-partial-dir").exists());
+        assert!(!staged.join("skills/auth.json.partial-12345-6").exists());
+
+        let skills = staged.join("skills");
+        std::fs::write(skills.join(".hermes-partial-leftover"), b"stale temp").unwrap();
+        let mut plan = Vec::new();
+        collect_backup_plan(&skills, &dir.path().join("target"), &mut plan).unwrap();
+        assert_eq!(plan.len(), 2);
+        let entries = collect_backup_zip_entries(&staged).unwrap();
+        assert_eq!(entries.len(), 3);
+    }
+
+    fn restored_staging_names(home: &std::path::Path) -> Vec<String> {
+        let backups = home.join("backups");
+        match std::fs::read_dir(&backups) {
+            Ok(read) => read
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("restored-"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn backup_import_oversized_member_refused_without_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+        let payload = b"SECRET-MARKER-DO-NOT-PRINT ".repeat(200);
+        let zip_path = dir.path().join("big.zip");
+        write_deflated_zip_for_test(&zip_path, &[("config.yaml", &payload)]);
+        let caps = BackupImportCaps {
+            max_member_bytes: 1024,
+            ..BackupImportCaps::DEFAULT
+        };
+        let err = backup_import_stage_with_caps(&home, &zip_path, &caps)
+            .expect_err("oversized member refused");
+        assert!(err.contains("config.yaml"), "names the member: {err}");
+        assert!(err.contains("per-member"), "names the cap: {err}");
+        assert!(
+            err.contains("HERMES_BACKUP_IMPORT_LARGE=1"),
+            "names the override: {err}"
+        );
+        assert!(
+            !err.contains("SECRET-MARKER"),
+            "member bytes never appear in diagnostics: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "live profile untouched"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "no staging directory created or left behind"
+        );
+    }
+
+    #[test]
+    fn backup_import_duplicate_members_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+        let zip_path = dir.path().join("dup.zip");
+        // The zip crate's writer refuses duplicates, so craft the
+        // archive with the hand-rolled stored writer (other zip
+        // tools happily produce duplicate member names).
+        let (time, date) = zip_dos_datetime(0);
+        let dup_bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"one\n".to_vec()),
+                ("config.yaml".to_owned(), b"two\n".to_vec()),
+            ],
+            time,
+            date,
+        )
+        .expect("dup zip");
+        std::fs::write(&zip_path, dup_bytes).expect("dup zip fixture");
+        let err = backup_import_stage(&home, &zip_path).expect_err("duplicate refused");
+        assert!(err.contains("duplicate"), "names the refusal: {err}");
+        assert!(err.contains("config.yaml"), "names the member: {err}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "live profile untouched"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "no staging directory created or left behind"
+        );
+    }
+
+    #[test]
+    fn backup_import_corrupt_member_leaves_no_partial_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        std::fs::write(home.join("config.yaml"), "keep me\n").expect("live config");
+        let (time, date) = zip_dos_datetime(0);
+        let mut bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"name: good\n".to_vec()),
+                (
+                    ".env".to_owned(),
+                    b"KEY=TOPSECRETVALUE-DO-NOT-PRINT\n".to_vec(),
+                ),
+            ],
+            time,
+            date,
+        )
+        .expect("zip");
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"TOPS")
+            .expect("payload");
+        bytes[at] ^= 0xFF;
+        let zip_path = dir.path().join("corrupt.zip");
+        std::fs::write(&zip_path, bytes).expect("corrupt zip");
+        let err = backup_import_stage(&home, &zip_path).expect_err("crc corruption refused");
+        assert!(err.contains(".env"), "names the corrupt member: {err}");
+        assert!(
+            !err.contains("TOPSECRETVALUE"),
+            "secret bytes never appear in diagnostics: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).expect("live config"),
+            "keep me\n",
+            "live profile untouched"
+        );
+        assert!(
+            restored_staging_names(&home).is_empty(),
+            "partial staging tree removed after mid-extraction failure"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn backup_import_staging_unique_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        let (time, date) = zip_dos_datetime(0);
+        let bytes = write_stored_zip(
+            &[
+                ("config.yaml".to_owned(), b"name: x\n".to_vec()),
+                (".env".to_owned(), b"KEY=value\n".to_vec()),
+                ("skills/demo/SKILL.md".to_owned(), b"# demo\n".to_vec()),
+            ],
+            time,
+            date,
+        )
+        .expect("zip");
+        let zip_path = dir.path().join("ok.zip");
+        std::fs::write(&zip_path, bytes).expect("zip fixture");
+        let (first, count1) = backup_import_stage(&home, &zip_path).expect("first import");
+        let (second, count2) = backup_import_stage(&home, &zip_path).expect("second import");
+        assert_eq!((count1, count2), (3, 3));
+        assert_ne!(first, second, "staging dirs must be unique");
+        for staging in [&first, &second] {
+            assert!(staging.join("config.yaml").is_file(), "staged config");
+            assert_eq!(
+                std::fs::metadata(staging)
+                    .expect("staging meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "staging root owner-only"
+            );
+            assert_eq!(
+                std::fs::metadata(staging.join(".env"))
+                    .expect(".env meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "extracted secret file owner-only"
+            );
+            assert_eq!(
+                std::fs::read_to_string(staging.join("skills/demo/SKILL.md"))
+                    .expect("staged skill"),
+                "# demo\n"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_import_prefixed_zip_counts_and_checks_duplicate_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let zip_path = dir.path().join("prefixed.zip");
+        let entries = [
+            ("config.yaml".to_owned(), b"name: first\n".to_vec()),
+            ("config.yaml".to_owned(), b"name: second\n".to_vec()),
+        ];
+        let (time, date) = zip_dos_datetime(0);
+        for members in [&entries[..2], &entries[..1]] {
+            let archive = write_stored_zip(members, time, date).expect("zip fixture");
+            let mut prefixed = b"archive prefix".to_vec();
+            prefixed.extend_from_slice(&archive);
+            std::fs::write(&zip_path, prefixed).expect("prefixed zip");
+            if members.len() == 2 {
+                assert!(backup_import_stage(&home, &zip_path).is_err());
+                assert!(restored_staging_names(&home).is_empty());
+            } else {
+                let (staged, count) = backup_import_stage(&home, &zip_path).expect("unique member");
+                assert_eq!(count, 1);
+                assert_eq!(
+                    std::fs::read(staged.join("config.yaml")).expect("config"),
+                    entries[0].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backup_import_accepts_prefixed_zip64_and_counts_its_directory_entries() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let path = dir.path().join("backup-64.zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        // A zero-length, application-defined ZIP64 extensible-data record.
+        writer.set_raw_zip64_extensible_data_sector(Box::new([0xff, 0xff, 0, 0, 0, 0]));
+        let options = zip::write::SimpleFileOptions::default().large_file(true);
+        writer
+            .add_directory("profile/", options)
+            .expect("directory");
+        writer
+            .start_file("profile/config.yaml", options)
+            .expect("member");
+        writer.write_all(b"model: test\n").expect("content");
+        let archive = writer.finish().expect("ZIP64 footer").into_inner();
+        let mut prefixed = b"archive prefix".to_vec();
+        prefixed.extend_from_slice(&archive);
+        std::fs::write(&path, prefixed).expect("ZIP64 archive");
+
+        let caps = BackupImportCaps {
+            max_members: 1,
+            ..BackupImportCaps::DEFAULT
+        };
+        assert!(backup_import_stage_with_caps(&home, &path, &caps).is_err());
+        assert!(!home.join("backups").exists());
+        let (stage, count) = backup_import_stage(&home, &path).expect("restore ZIP64");
+        assert_eq!(count, 1);
+        assert_eq!(
+            std::fs::read(stage.join("config.yaml")).expect("restored config"),
+            b"model: test\n"
+        );
+    }
+
+    #[test]
+    fn backup_import_declared_count_and_total_caps_apply_before_staging() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        let zip_path = dir.path().join("members.zip");
+        let bytes = vec![b'x'; 550];
+        write_deflated_zip_for_test(&zip_path, &[("config.yaml", &bytes), ("other.txt", &bytes)]);
+        let caps = BackupImportCaps {
+            max_members: 2,
+            max_member_bytes: 550,
+            max_total_bytes: 1100,
+            ..BackupImportCaps::DEFAULT
+        };
+        for refused in [
+            BackupImportCaps {
+                max_members: 1,
+                ..caps
+            },
+            BackupImportCaps {
+                max_total_bytes: 1099,
+                ..caps
+            },
+        ] {
+            assert!(backup_import_stage_with_caps(&home, &zip_path, &refused).is_err());
+            assert!(!home.join("backups").exists());
+        }
+        let (stage, count) =
+            backup_import_stage_with_caps(&home, &zip_path, &caps).expect("limits are inclusive");
+        assert_eq!(count, 2);
+        assert_eq!(
+            std::fs::read(stage.join("other.txt")).expect("member"),
+            bytes
+        );
+    }
+
+    #[test]
+    fn backup_import_streaming_caps_bound_bytes_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = dir.path().join("members.zip");
+        let bytes = vec![b'x'; 550];
+        write_deflated_zip_for_test(&zip_path, &[("config.yaml", &bytes), ("other.txt", &bytes)]);
+        let file = std::fs::File::open(zip_path).expect("zip");
+        let plans = plan_backup_import(&file, &BackupImportCaps::DEFAULT).expect("normal archive");
+        let member_stage = dir.path().join("member-limit");
+        std::fs::create_dir(&member_stage).expect("stage");
+        let caps = BackupImportCaps {
+            max_member_bytes: 512,
+            ..BackupImportCaps::DEFAULT
+        };
+        assert!(
+            extract_planned_import_members(
+                &file,
+                plans,
+                &member_stage,
+                &member_stage.canonicalize().expect("canonical"),
+                &caps,
+            )
+            .is_err()
+        );
+        assert!(
+            std::fs::metadata(member_stage.join("config.yaml"))
+                .expect("partial")
+                .len()
+                <= 512
+        );
+        assert!(!member_stage.join("other.txt").exists());
+
+        let plans = plan_backup_import(&file, &BackupImportCaps::DEFAULT).expect("normal archive");
+        let aggregate_stage = dir.path().join("aggregate-limit");
+        std::fs::create_dir(&aggregate_stage).expect("stage");
+        let caps = BackupImportCaps {
+            max_total_bytes: 1000,
+            ..BackupImportCaps::DEFAULT
+        };
+        assert!(
+            extract_planned_import_members(
+                &file,
+                plans,
+                &aggregate_stage,
+                &aggregate_stage.canonicalize().expect("canonical"),
+                &caps,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(aggregate_stage.join("config.yaml")).expect("first member"),
+            bytes
+        );
+        assert!(
+            std::fs::metadata(aggregate_stage.join("other.txt"))
+                .expect("partial")
+                .len()
+                <= 450
+        );
     }
 
     #[test]
@@ -29501,6 +30608,33 @@ mod tests {
             joined(&app).contains("Usage: /kanban decompose"),
             "{}",
             joined(&app)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_snapshot_includes_committed_cron_wal_jobs_through_profile_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-profile");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("profile-alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let home = alias.as_path();
+        let ctx = test_ctx(home);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+        store.wal_checkpoint_truncate().unwrap();
+        let job =
+            hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(30).unwrap(), "wal job");
+        let saved = store.create_job(&job, &jiff::ZonedDateTime::now()).unwrap();
+        assert!(home.join("cron.db-wal").metadata().unwrap().len() > 0);
+
+        let (snapshot, _) = backup_profile_sync(&ctx).unwrap();
+        assert!(!snapshot.join("cron.db-wal").exists());
+        assert!(!snapshot.join("cron.db-shm").exists());
+        let reader = hermes_cron::CronReader::open(&snapshot.join("cron.db")).unwrap();
+        assert_eq!(
+            reader.get_job(&saved.id).unwrap().unwrap().payload,
+            "wal job"
         );
     }
 

@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{ApiQuery, DashboardState, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -785,12 +786,12 @@ async fn security_audit(State(state): State<DashboardState>, uri: Uri) -> Respon
 // Python shape: {enabled,paused,interval_hours,last_run_at,
 // min_idle_hours,stale_after_days,archive_after_days}. Settings come
 // from the config `curator:` section (Python defaults when absent);
-// paused/last_run_at also honor <home>/skills/.curator_state, the
-// Python scheduler state file. PUT paused writes both places.
+// both curator runners read paused from <home>/skills/.curator_state.
 
-fn curator_state(home: &Path) -> Value {
-    let text = read_text_opt(&home.join("skills").join(".curator_state"));
-    serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}))
+fn curator_state(home: &Path) -> ApiResult<Value> {
+    crate::curator_driver::read_curator_state(home)
+        .map(|state| state.unwrap_or_else(|| json!({})))
+        .map_err(server_err)
 }
 
 fn bounded_count(config: &Value, key: &str, default: i64) -> i64 {
@@ -799,7 +800,7 @@ fn bounded_count(config: &Value, key: &str, default: i64) -> i64 {
 }
 
 async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response {
-    let (_, home) = match resolve(&state, &uri) {
+    let (_, home) = match resolve_curator_profile(state, uri).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -808,12 +809,11 @@ async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
         Err(resp) => return resp,
     };
     let section = config.get("curator").cloned().unwrap_or_else(|| json!({}));
-    let state_file = curator_state(&home);
-    let paused = section
-        .get("paused")
-        .and_then(Value::as_bool)
-        .or_else(|| state_file.get("paused").and_then(Value::as_bool))
-        .unwrap_or(false);
+    let state_file = match curator_state(&home) {
+        Ok(state_file) => state_file,
+        Err(resp) => return resp,
+    };
+    let paused = state_file.get("paused").and_then(Value::as_bool) == Some(true);
     let last_run_at = state_file
         .get("last_run_at")
         .cloned()
@@ -830,58 +830,95 @@ async fn get_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
     .into_response()
 }
 
+/// Validate the same canonical profile layout as the scheduler. Resolve
+/// only the requested home, so a curator request need not scan all profiles.
+async fn resolve_curator_profile(state: DashboardState, uri: Uri) -> ApiResult<(String, PathBuf)> {
+    tokio::task::spawn_blocking(move || {
+        let (name, home) = resolve(&state, &uri)?;
+        let (root, canonical_home) = match (state.home().canonicalize(), home.canonicalize()) {
+            (Ok(root), Ok(canonical_home)) => (root, canonical_home),
+            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Keep the existing missing-home semantics, but refuse
+                // dangling aliases rather than letting a writer follow one.
+                for path in home.ancestors().take(if name == "default" { 1 } else { 2 }) {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(curator_profile_alias_refused());
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(server_err(format!("inspect curator profile: {e}"))),
+                    }
+                }
+                return Ok((name, home));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                return Err(server_err(format!("resolve curator profile: {e}")));
+            }
+        };
+        if name == "default" {
+            let (_, python_home) =
+                crate::cron_ticker::effective_home(&canonical_home).map_err(server_err)?;
+            if python_home.is_some() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "api_error",
+                        "code": "python_live_profile",
+                        "detail": "The curator cannot access the Python live profile",
+                    })),
+                )
+                    .into_response());
+            }
+        } else if canonical_home != root.join("profiles").join(&name) {
+            return Err(curator_profile_alias_refused());
+        }
+        Ok((name, canonical_home))
+    })
+    .await
+    .map_err(|e| server_err(format!("curator profile resolution task failed: {e}")))?
+}
+
+fn curator_profile_alias_refused() -> Response {
+    err(
+        StatusCode::FORBIDDEN,
+        "Profile directory resolves through a symlinked alias",
+    )
+}
+
 async fn set_curator_paused(
     State(state): State<DashboardState>,
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let (_, home) = match resolve(&state, &uri) {
+    let (_, home) = match resolve_curator_profile(state, uri).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let Some(paused) = body.get("paused").and_then(Value::as_bool) else {
         return bad("paused must be a boolean");
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
-        Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
-    };
-    let mut config = match read_config(&home) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    if !config.is_object() {
-        config = json!({});
-    }
-    {
-        let obj = config.as_object_mut().expect("object config");
-        let section = obj.entry("curator".to_owned()).or_insert_with(|| json!({}));
-        if !section.is_object() {
-            *section = json!({});
+    let result = tokio::task::spawn_blocking(move || {
+        crate::curator_driver::update_curator_state(
+            &home,
+            || json!({}),
+            |state| {
+                state["paused"] = json!(paused);
+                true
+            },
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return err(
+                StatusCode::CONFLICT,
+                "Another curator state update is in progress",
+            );
         }
-        section
-            .as_object_mut()
-            .expect("object curator section")
-            .insert("paused".to_owned(), json!(paused));
-    }
-    if let Err(resp) = write_config_locked(&home, &config) {
-        return resp;
-    }
-    // Mirror into Python's scheduler state file when present in shape.
-    let mut state_file = curator_state(&home);
-    if !state_file.is_object() {
-        state_file = json!({});
-    }
-    state_file
-        .as_object_mut()
-        .expect("object curator state")
-        .insert("paused".to_owned(), json!(paused));
-    let state_path = home.join("skills").join(".curator_state");
-    if let Some(parent) = state_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&state_file) {
-        let _ = hermes_config::atomic_write_preserving_mode(&state_path, text.as_bytes(), 0o644);
+        Ok(Err(e)) => return server_err(e.to_string()),
+        Err(e) => return server_err(format!("curator pause task failed: {e}")),
     }
     Json(json!({ "ok": true, "paused": paused })).into_response()
 }
@@ -890,7 +927,7 @@ async fn run_curator(State(state): State<DashboardState>, uri: Uri) -> Response 
     use crate::cron_ticker::ProfileInfo;
     use crate::curator_driver::{CuratorDriver, CuratorProfileOutcome};
 
-    let (name, home) = match resolve(&state, &uri) {
+    let (name, home) = match resolve_curator_profile(state.clone(), uri).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1377,9 +1414,9 @@ async fn set_memory_provider(
         return bad("provider must be a string");
     };
     let provider = provider.trim().to_owned();
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config(&home) {
         Ok(c) => c,
@@ -1752,6 +1789,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn curator_pause_failure_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = b"curator:\n  enabled: true\n  paused: false\n";
+        std::fs::write(home.join("config.yaml"), config).unwrap();
+        // A directory at the state-file path prevents replacing it
+        // with an atomically written state file.
+        std::fs::create_dir_all(home.join("skills/.curator_state")).unwrap();
+        let state = test_state(home);
+        let response = set_curator_paused(
+            State(state.clone()),
+            uri("/api/curator/paused"),
+            Json(json!({"paused": true})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+        assert!(home.join("skills/.curator_state").is_dir());
+        assert!(!home.join("config.yaml.lock").exists());
+        let response = get_curator(State(state), uri("/api/curator")).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn curator_pause_write_error_keeps_the_previous_effective_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Root can publish into a read-only directory. The directory
+        // collision test also covers state I/O failure under root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = b"curator:\n  enabled: true\n";
+        std::fs::write(home.join("config.yaml"), config).unwrap();
+        let skills = home.join("skills");
+        std::fs::create_dir(&skills).unwrap();
+        let state_path = skills.join(".curator_state");
+        let original_state = br#"{"paused":false,"run_count":7}"#;
+        std::fs::write(&state_path, original_state).unwrap();
+        // The pause lock remains writable, so failure happens while
+        // creating the temp file for the state publication itself.
+        std::fs::File::create(state_path.with_extension("lock")).unwrap();
+        let original_mode = std::fs::metadata(&skills).unwrap().permissions();
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let state = test_state(home);
+        let response = set_curator_paused(
+            State(state.clone()),
+            uri("/api/curator/paused"),
+            Json(json!({"paused": true})),
+        )
+        .await;
+        std::fs::set_permissions(&skills, original_mode).unwrap();
+
+        let (status, body) = body_and_status(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cannot write curator state")
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), original_state);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+        let get = body_json(get_curator(State(state), uri("/api/curator")).await).await;
+        assert_eq!(get["paused"], false);
+    }
+
+    #[tokio::test]
+    async fn curator_pause_state_governs_get_manual_run_and_ticker() {
+        use crate::curator_driver::{CuratorDriver, CuratorProfileOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = b"curator:\n  enabled: true\n  paused: false\n  consolidate: false\n";
+        std::fs::write(home.join("config.yaml"), config).unwrap();
+        std::fs::create_dir(home.join("skills")).unwrap();
+        std::fs::write(
+            home.join("skills/.curator_state"),
+            br#"{"paused":true,"run_count":7}"#,
+        )
+        .unwrap();
+        let state = test_state(home);
+        let get = body_json(get_curator(State(state.clone()), uri("/api/curator")).await).await;
+        assert_eq!(get["paused"], true);
+        let manual =
+            body_json(run_curator(State(state.clone()), uri("/api/curator/run")).await).await;
+        assert_eq!(manual["status"], "skipped_paused");
+        let mut driver = CuratorDriver::production_with_env_snapshot(
+            home.to_path_buf(),
+            None,
+            state.env_snapshot(),
+        );
+        let report = driver.tick_cycle_at(now_unix_s() as i64);
+        assert_eq!(
+            report.outcome_for("default"),
+            Some(&CuratorProfileOutcome::SkippedPaused)
+        );
+
+        let response = set_curator_paused(
+            State(state.clone()),
+            uri("/api/curator/paused"),
+            Json(json!({"paused": false})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let get = body_json(get_curator(State(state), uri("/api/curator")).await).await;
+        assert_eq!(get["paused"], false);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(home.join("skills/.curator_state")).unwrap())
+                .unwrap();
+        assert_eq!(saved["run_count"], 7);
+        assert_eq!(saved["paused"], false);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+    }
+
+    #[tokio::test]
     async fn curator_manual_run_forces_pass_past_interval_and_idle() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -1773,6 +1928,88 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
                 .expect("state json");
         assert_eq!(saved["run_count"], 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn curator_run_refuses_symlinked_alias_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        // Real named profile `real` with skills + due state.
+        let real = root.join("profiles/real");
+        std::fs::create_dir_all(real.join("skills")).expect("real skills");
+        std::fs::write(
+            real.join("config.yaml"),
+            "curator:\n  enabled: true\n  consolidate: false\n",
+        )
+        .expect("real config");
+        // `alias` is a symlink to `real`: canonical containment
+        // under the root passes, but enumeration canonicalizes it
+        // to profiles/real != profiles/alias, so the ticker never
+        // admits it — the manual run must refuse the alias too.
+        std::os::unix::fs::symlink(&real, root.join("profiles/alias")).expect("alias link");
+        let state = test_state(root);
+        let (status, body) = body_and_status(
+            run_curator(State(state.clone()), uri("/api/curator/run?profile=alias")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "alias refused: {body}");
+        assert!(
+            !real.join("skills/.curator_state").exists(),
+            "no pass ran through the alias"
+        );
+        let (pause_status, pause_body) = body_and_status(
+            set_curator_paused(
+                State(state.clone()),
+                uri("/api/curator/paused?profile=alias"),
+                Json(json!({ "paused": true })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            pause_status,
+            StatusCode::FORBIDDEN,
+            "pause alias refused: {pause_body}"
+        );
+        let alias_get = get_curator(State(state.clone()), uri("/api/curator?profile=alias")).await;
+        assert_eq!(alias_get.status(), StatusCode::FORBIDDEN);
+        assert!(!real.join("skills/.curator_state").exists());
+        assert!(!real.join("config.yaml.lock").exists());
+        let real_get = get_curator(State(state), uri("/api/curator?profile=real")).await;
+        assert_eq!(real_get.status(), StatusCode::OK);
+        // The enumerated real profile itself still runs manually.
+        let state = test_state(root);
+        let (status, body) = body_and_status(
+            run_curator(State(state.clone()), uri("/api/curator/run?profile=real")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "real profile runs: {body}");
+        assert_eq!(body["status"], "ran");
+    }
+
+    #[tokio::test]
+    async fn curator_routes_identify_python_live_profile_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join(".hermes");
+        std::fs::create_dir_all(home.join("skills")).unwrap();
+        let state = test_state(&home);
+        for response in [
+            get_curator(State(state.clone()), uri("/api/curator")).await,
+            set_curator_paused(
+                State(state.clone()),
+                uri("/api/curator/paused"),
+                Json(json!({ "paused": true })),
+            )
+            .await,
+            run_curator(State(state), uri("/api/curator/run")).await,
+        ] {
+            let (status, body) = body_and_status(response).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["code"], "python_live_profile");
+        }
+        assert!(!home.join("config.yaml.lock").exists());
+        assert!(!home.join("skills/.curator_state").exists());
     }
 
     #[tokio::test]

@@ -16,7 +16,12 @@
 //! a 404 and serving continues), support pasting a bare code or a
 //! full callback URL as the exchange trigger, and exchange exactly
 //! once — callback XOR paste wins, the loser observes
-//! [`PkceError::AlreadyExchanged`]. The listener is owned by
+//! [`PkceError::AlreadyExchanged`]. Every exchange path
+//! (callback, paste, [`PkceSession::complete_exchange`])
+//! transitions the session state machine exactly once; token
+//! exchange targets only the validated token origin and its
+//! errors are sanitized (see [`exchange_code`]). The
+//! listener is owned by
 //! [`PkceSession`] and closed on every exit path.
 //!
 //! Manual-paste mode: a config with `manual_redirect_uri` set
@@ -35,15 +40,16 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use oauth2::basic::BasicClient;
+use oauth2::url::Url;
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet, EndpointSet,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
+    ErrorResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope,
+    TokenResponse, TokenUrl,
 };
 
 /// Fully-configured basic client for one PKCE flow.
@@ -143,23 +149,39 @@ pub struct PkceConfig {
 
 impl fmt::Debug for PkceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Endpoint URLs render host-only: path, query, fragment,
+        // port, and userinfo (which may embed a credential) never
+        // reach logs through `Debug`.
         f.debug_struct("PkceConfig")
             .field("client_id", &self.client_id)
             .field(
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "[redacted]"),
             )
-            .field("auth_url", &self.auth_url)
-            .field("token_url", &self.token_url)
+            .field("auth_url", &endpoint_host_for_debug(&self.auth_url))
+            .field("token_url", &endpoint_host_for_debug(&self.token_url))
             .field("scopes", &self.scopes)
             .field("redirect_path", &self.redirect_path)
             .field("timeout", &self.timeout)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("redirect_host", &self.redirect_host)
             .field("redirect_port", &self.redirect_port)
-            .field("manual_redirect_uri", &self.manual_redirect_uri)
+            .field(
+                "manual_redirect_uri",
+                &self
+                    .manual_redirect_uri
+                    .as_ref()
+                    .map(|url| endpoint_host_for_debug(url)),
+            )
             .field("authorize_extra_params", &self.authorize_extra_params)
-            .field("fallback_token_urls", &self.fallback_token_urls)
+            .field(
+                "fallback_token_urls",
+                &self
+                    .fallback_token_urls
+                    .iter()
+                    .map(|url| endpoint_host_for_debug(url))
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -202,32 +224,39 @@ impl PkceConfig {
     }
 
     /// Refuse a misdeclared config before any bind or network
-    /// request (mirrors Python `validate_config`): client id
-    /// present; auth/token URLs HTTPS (plain HTTP only for a
-    /// loopback-literal host, i.e. a local development IdP); token
-    /// host on the authorize-host allowlist (explicit
-    /// `allowed_hosts`, else the authorize host and its
-    /// subdomains); loopback redirect host; absolute redirect
-    /// path; positive timeout; no pinned redirect port. Error
-    /// text carries host names only — never secrets.
+    /// request (mirrors Python `validate_config`, parsed with the
+    /// same `url` parser `oauth2` applies to these strings):
+    /// client id present; auth/token/fallback/manual URLs HTTPS
+    /// (plain HTTP only for a loopback-literal host, i.e. a local
+    /// development IdP), with a host and no userinfo or fragment;
+    /// token origin (scheme, host, effective port) on the
+    /// authorize-host allowlist — explicit `allowed_hosts`
+    /// entries (bare host, `host:port`, or full origin), else the
+    /// authorize origin itself (host or subdomain, same scheme,
+    /// same effective port); loopback redirect host; absolute
+    /// redirect path; positive timeout; no pinned redirect port.
+    /// Error text carries host names only — never secrets, paths,
+    /// queries, or userinfo.
     pub fn validate_config(&self) -> Result<(), PkceError> {
         if self.client_id.trim().is_empty() {
             return Err(PkceError::Configuration("client_id is missing".to_owned()));
         }
-        let authorize_host = endpoint_host(&self.auth_url, "auth_url")?;
-        let token_host = endpoint_host(&self.token_url, "token_url")?;
-        let mut allowlist: Vec<String> = self
-            .allowed_hosts
-            .iter()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect();
-        if allowlist.is_empty() {
-            allowlist.push(authorize_host.clone());
+        let authorize = parse_endpoint(&self.auth_url, "auth_url")?;
+        let token = parse_endpoint(&self.token_url, "token_url")?;
+        for fallback in &self.fallback_token_urls {
+            // Fallbacks are explicit integrator-chosen endpoints:
+            // they get the same origin-form rules (scheme, host,
+            // no userinfo/fragment) as the primary endpoints, but
+            // are not allowlist-checked — the bundled Anthropic
+            // console fallback legitimately lives off the
+            // `claude.com` authorize-host allowlist.
+            parse_endpoint(fallback, "fallback_token_url")?;
         }
-        if !host_allowed(&token_host, &allowlist) {
+        let entries = self.allowlist_entries(&authorize);
+        if !token_origin_allowed(&token, &entries) {
             return Err(PkceError::Configuration(format!(
-                "token_url host '{token_host}' is not on the allowlist for the authorize host '{authorize_host}'"
+                "token_url host '{}' is not on the allowlist for the authorize host '{}'",
+                token.host, authorize.host
             )));
         }
         if let Some(manual) = &self.manual_redirect_uri {
@@ -237,12 +266,12 @@ impl PkceConfig {
             // listener is ever bound for it. Plain HTTP is refused
             // even for loopback literals — the pasted code travels
             // through the user's browser on the provider's page.
-            if !manual.trim().to_ascii_lowercase().starts_with("https://") {
+            let manual_parsed = parse_endpoint(manual, "manual_redirect_uri")?;
+            if manual_parsed.scheme != "https" {
                 return Err(PkceError::Configuration(
                     "manual_redirect_uri must use HTTPS".to_owned(),
                 ));
             }
-            endpoint_host(manual, "manual_redirect_uri")?;
         } else {
             if matches!(self.redirect_port, Some(port) if port != 0) {
                 return Err(PkceError::Configuration(
@@ -281,44 +310,263 @@ impl PkceConfig {
         urls.extend(self.fallback_token_urls.iter().cloned());
         urls
     }
+
+    /// Allowlist entries for the token origin check: the parsed
+    /// `allowed_hosts` when any non-empty entry is configured,
+    /// else the authorize origin (host, effective port, scheme).
+    fn allowlist_entries(&self, authorize: &ParsedEndpoint) -> Vec<AllowEntry> {
+        let mut entries: Vec<AllowEntry> = self
+            .allowed_hosts
+            .iter()
+            .filter_map(|raw| parse_allow_entry(raw))
+            .collect();
+        let any_configured = self.allowed_hosts.iter().any(|h| !h.trim().is_empty());
+        if !any_configured {
+            entries.push(AllowEntry {
+                host: authorize.host.clone(),
+                port: Some(authorize.effective_port),
+                scheme: Some(authorize.scheme.clone()),
+            });
+        }
+        entries
+    }
 }
 
-/// Host of an endpoint URL, enforcing HTTPS-or-loopback-literal
-/// (Python `_endpoint_host`). Returns the lowercased host.
-fn endpoint_host(url: &str, name: &str) -> Result<String, PkceError> {
-    let Some((scheme, rest)) = url.split_once("://") else {
+/// Parsed endpoint origin: scheme, lowercased host, and the
+/// effective port (explicit or scheme default).
+struct ParsedEndpoint {
+    scheme: String,
+    host: String,
+    effective_port: u16,
+}
+
+fn default_port(scheme: &str) -> u16 {
+    if scheme == "https" { 443 } else { 80 }
+}
+
+/// Parse and origin-check an endpoint URL (Python
+/// `_endpoint_host`, hardened): delegates to the `url` parser
+/// `oauth2` itself uses, so validation cannot disagree with the
+/// client later built from the same strings. Refuses userinfo
+/// (including the lookalike-host form `https://good@evil/` and
+/// empty userinfo), fragments, a missing host, and any scheme
+/// other than HTTPS — or plain HTTP for a loopback-literal host
+/// (a local development IdP). Error text names the field only;
+/// the raw URL (which may embed a credential) is never echoed.
+fn normalize_url_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.parse::<Ipv6Addr>().map_or_else(
+        |_| unbracketed.to_ascii_lowercase(),
+        |address| address.to_string(),
+    )
+}
+
+fn parse_endpoint(raw: &str, name: &str) -> Result<ParsedEndpoint, PkceError> {
+    let url = Url::parse(raw)
+        .map_err(|_| PkceError::Configuration(format!("{name} is not a valid URL")))?;
+    if has_userinfo(raw, &url) {
+        return Err(PkceError::Configuration(format!(
+            "{name} must not contain userinfo"
+        )));
+    }
+    if url.fragment().is_some() {
+        return Err(PkceError::Configuration(format!(
+            "{name} must not contain a fragment"
+        )));
+    }
+    let Some(raw_host) = url.host_str().filter(|h| !h.is_empty()) else {
         return Err(PkceError::Configuration(format!("{name} has no host")));
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority_host(authority);
-    if host.is_empty() {
-        return Err(PkceError::Configuration(format!("{name} has no host")));
-    }
-    let scheme = scheme.trim().to_ascii_lowercase();
-    // Python `_LOOPBACK_LITERALS`: plain HTTP only for these hosts.
+    let host = normalize_url_host(raw_host);
+    let scheme = url.scheme().to_ascii_lowercase();
+    // Python `_LOOPBACK_LITERALS`: plain HTTP only for these
+    // hosts. `localhost` is deliberately not a literal — the
+    // redirect URI may name it, endpoint URLs may not use it.
     let loopback_literal = host == "127.0.0.1" || host == "::1";
     if scheme != "https" && !(scheme == "http" && loopback_literal) {
         return Err(PkceError::Configuration(format!("{name} must use HTTPS")));
     }
-    Ok(host)
+    let effective_port = url
+        .port_or_known_default()
+        .unwrap_or_else(|| default_port(&scheme));
+    Ok(ParsedEndpoint {
+        scheme,
+        host,
+        effective_port,
+    })
 }
 
-/// Lowercased host part of a URL authority (userinfo and port
-/// stripped, IPv6 brackets removed).
-fn authority_host(authority: &str) -> String {
-    let hostport = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(rest) = hostport.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        hostport.split(':').next().unwrap_or("")
+fn has_userinfo(raw: &str, url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return true;
+    }
+    // Empty userinfo (`https://@host/...`) parses to an empty
+    // username; refuse it too by inspecting the raw authority.
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
     };
-    host.trim().to_ascii_lowercase()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
 }
 
-fn host_allowed(host: &str, allowlist: &[String]) -> bool {
-    allowlist
-        .iter()
-        .any(|apex| host == apex || host.ends_with(&format!(".{apex}")))
+/// One parsed `allowed_hosts` entry: host, optional effective
+/// port (`None` = the token scheme's default port), and optional
+/// scheme (`None` for bare-host entries).
+struct AllowEntry {
+    host: String,
+    port: Option<u16>,
+    scheme: Option<String>,
+}
+
+fn parse_allow_entry(raw: &str) -> Option<AllowEntry> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if entry.contains("://") {
+        let url = Url::parse(entry).ok()?;
+        let host = normalize_url_host(url.host_str()?);
+        return Some(AllowEntry {
+            host,
+            port: url.port_or_known_default(),
+            scheme: Some(url.scheme().to_ascii_lowercase()),
+        });
+    }
+    // Bare host or host:port (bracketed IPv6 supported; a bare
+    // IPv6 literal keeps its colons as part of the host).
+    let (host, port): (&str, Option<u16>) = if let Some(rest) = entry.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.parse::<u16>().ok()?)
+        };
+        (host, port)
+    } else if entry.matches(':').count() == 1 {
+        let (host, port_str) = entry.split_once(':')?;
+        (host, Some(port_str.parse::<u16>().ok()?))
+    } else {
+        (entry, None)
+    };
+    let host = normalize_url_host(host);
+    if host.is_empty() {
+        return None;
+    }
+    Some(AllowEntry {
+        host,
+        port,
+        scheme: None,
+    })
+}
+
+fn host_allowed(host: &str, apex: &str) -> bool {
+    host == apex || host.ends_with(&format!(".{apex}"))
+}
+
+/// True when the token origin (scheme, host, effective port)
+/// matches an allowlist entry. Host matching keeps the Python
+/// rule (exact or subdomain of the entry host); a `None` entry
+/// port pins the token to its scheme's default port.
+fn token_origin_allowed(token: &ParsedEndpoint, entries: &[AllowEntry]) -> bool {
+    entries.iter().any(|entry| {
+        host_allowed(&token.host, &entry.host)
+            && entry
+                .scheme
+                .as_deref()
+                .is_none_or(|scheme| scheme == token.scheme)
+            && match entry.port {
+                Some(port) => token.effective_port == port,
+                None => token.effective_port == default_port(&token.scheme),
+            }
+    })
+}
+
+/// Host-only rendering of an endpoint URL for `Debug`: never the
+/// path, query, fragment, port, or userinfo (which may carry a
+/// credential), and never the raw string when parsing fails.
+fn endpoint_host_for_debug(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(url) => url
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "[no host]".to_owned()),
+        Err(_) => "[invalid url]".to_owned(),
+    }
+}
+
+/// Scrub provider/transport error text before it reaches
+/// `PkceError`: known secret values (authorization code, PKCE
+/// verifier, client secret) are removed, URLs are replaced
+/// wholesale, control characters and repeated whitespace
+/// collapse, and the result is capped. Provider
+/// `error_description`/`error_uri` text is
+/// attacker-influenced; none of it survives verbatim.
+fn sanitize_error_text(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
+    out = strip_urls(&out);
+    let collapsed: String = out
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_ERROR_CHARS: usize = 200;
+    if collapsed.chars().count() > MAX_ERROR_CHARS {
+        let truncated: String = collapsed.chars().take(MAX_ERROR_CHARS).collect();
+        format!("{truncated}…")
+    } else {
+        collapsed
+    }
+}
+
+fn strip_urls(text: &str) -> String {
+    // `to_ascii_lowercase` preserves byte length, so indices
+    // found in the folded copy address the original string.
+    let lowered = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    loop {
+        let next = ["http://", "https://"]
+            .iter()
+            .filter_map(|scheme| lowered[pos..].find(scheme).map(|offset| pos + offset))
+            .min();
+        let Some(start) = next else {
+            out.push_str(&text[pos..]);
+            break;
+        };
+        out.push_str(&text[pos..start]);
+        let mut end = start;
+        while end < text.len()
+            && !matches!(
+                text.as_bytes()[end],
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'<'
+                    | b'>'
+                    | b')'
+                    | b']'
+                    | b','
+                    | b';'
+            )
+        {
+            end += 1;
+        }
+        out.push_str("[url]");
+        pos = end;
+    }
+    out
 }
 
 /// An in-flight PKCE authorization: what to open in the browser and
@@ -376,12 +624,24 @@ fn build_client(config: &PkceConfig, redirect_uri: &str) -> Result<PkceClient, P
     // Validation first: no client construction (and no network, in
     // the exchange path) happens for a refused config.
     config.validate_config()?;
-    let auth_url = AuthUrl::new(config.auth_url.clone())
-        .map_err(|e| PkceError::Configuration(format!("bad auth_url: {e}")))?;
-    let token_url = TokenUrl::new(config.token_url.clone())
-        .map_err(|e| PkceError::Configuration(format!("bad token_url: {e}")))?;
-    let redirect = RedirectUrl::new(redirect_uri.to_owned())
-        .map_err(|e| PkceError::Configuration(format!("bad redirect_uri: {e}")))?;
+    let auth_url = AuthUrl::new(config.auth_url.clone()).map_err(|e| {
+        PkceError::Configuration(format!(
+            "bad auth_url: {}",
+            sanitize_error_text(&e.to_string(), &[])
+        ))
+    })?;
+    let token_url = TokenUrl::new(config.token_url.clone()).map_err(|e| {
+        PkceError::Configuration(format!(
+            "bad token_url: {}",
+            sanitize_error_text(&e.to_string(), &[])
+        ))
+    })?;
+    let redirect = RedirectUrl::new(redirect_uri.to_owned()).map_err(|e| {
+        PkceError::Configuration(format!(
+            "bad redirect_uri: {}",
+            sanitize_error_text(&e.to_string(), &[])
+        ))
+    })?;
     // Manual-paste mode uses the provider's registered HTTPS
     // callback verbatim; the loopback assertion guards only the
     // listener-backed flow.
@@ -399,15 +659,16 @@ fn build_client(config: &PkceConfig, redirect_uri: &str) -> Result<PkceClient, P
 }
 
 fn assert_loopback_redirect(redirect_uri: &str) -> Result<(), PkceError> {
-    let authority = redirect_uri
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    match authority_host(authority).as_str() {
-        "127.0.0.1" | "localhost" | "::1" => Ok(()),
+    let url = Url::parse(redirect_uri).map_err(|_| {
+        PkceError::Configuration("redirect_uri must target the loopback interface".to_owned())
+    })?;
+    if has_userinfo(redirect_uri, &url) {
+        return Err(PkceError::Configuration(
+            "redirect_uri must not contain userinfo".to_owned(),
+        ));
+    }
+    match url.host_str().map(normalize_url_host).as_deref() {
+        Some("127.0.0.1" | "localhost" | "::1") => Ok(()),
         _ => Err(PkceError::Configuration(
             "redirect_uri must target the loopback interface".to_owned(),
         )),
@@ -494,20 +755,34 @@ impl ServePoll {
     }
 }
 
+/// How long one socket read slice waits before the serve loop
+/// re-checks the abort poll and the deadline. Bounds cancellation
+/// latency during a stalled connection to this interval instead
+/// of the full remaining callback timeout.
+const READ_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Serve `listener` until a valid callback on `expected_path`
 /// arrives, `deadline` passes, or `poll` reports an abort. Wrong
 /// paths and stray probes (favicon, empty connections) get a 404
 /// (or are dropped) and serving CONTINUES; a callback on the right
 /// path is terminal — its code is returned after constant-time
-/// state validation, and any state/provider error is terminal too.
-/// The listener is consumed and dropped (closed) on EVERY exit.
-async fn serve_until_callback<F: Fn() -> Option<ServePoll>>(
+/// state validation and a won exchange claim, and any
+/// state/provider error is terminal too. The browser is answered
+/// 200 only when the session claim wins the exchange slot; a loser
+/// gets 409 and the loop reports [`PkceError::AlreadyExchanged`]
+/// or [`PkceError::Cancelled`]. The listener is consumed and dropped
+/// (closed) on EVERY exit.
+async fn serve_until_callback<F>(
     listener: TcpListener,
     expected_state: &str,
     expected_path: &str,
     deadline: Instant,
     poll: &F,
-) -> Result<String, PkceError> {
+    session: Option<&PkceSession>,
+) -> Result<String, PkceError>
+where
+    F: Fn() -> Option<ServePoll>,
+{
     loop {
         if let Some(abort) = poll() {
             return Err(abort.error());
@@ -527,22 +802,48 @@ async fn serve_until_callback<F: Fn() -> Option<ServePoll>>(
         if let Some(abort) = poll() {
             return Err(abort.error());
         }
-        let read_wait = deadline.saturating_duration_since(Instant::now());
-        if read_wait.is_zero() {
-            return Err(PkceError::Timeout);
-        }
-        let mut buffer = vec![0u8; 8192];
-        let n = match tokio::time::timeout(read_wait, stream.read(&mut buffer)).await {
-            Ok(Ok(n)) => n,
-            // A probe that stalls or resets: keep serving until
-            // the deadline instead of aborting the flow.
-            Ok(Err(_)) => continue,
-            Err(_) => continue,
+        // Read until the header block completes, in short slices:
+        // a peer that connects and stalls must not delay an abort
+        // (close / lost race) or the deadline by the full timeout.
+        let mut request_bytes: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let request: String = loop {
+            if let Some(abort) = poll() {
+                return Err(abort.error());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PkceError::Timeout);
+            }
+            let read_wait = READ_POLL_INTERVAL.min(deadline - now);
+            match tokio::time::timeout(read_wait, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => {
+                    break String::from_utf8_lossy(&request_bytes).into_owned();
+                }
+                Ok(Ok(n)) => {
+                    request_bytes.extend_from_slice(&chunk[..n]);
+                    if request_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                        || request_bytes.len() >= 8192
+                    {
+                        break String::from_utf8_lossy(&request_bytes).into_owned();
+                    }
+                }
+                Ok(Err(_)) => {
+                    // A probe that resets: process whatever arrived
+                    // (empty stays an empty probe below) and keep
+                    // serving instead of aborting the flow.
+                    break String::from_utf8_lossy(&request_bytes).into_owned();
+                }
+                Err(_) => {
+                    // Slice expired with no data: loop to re-check
+                    // the abort poll and the deadline.
+                }
+            }
         };
-        if n == 0 {
+        if request.is_empty() {
+            // Empty/stalled probe connection: keep serving.
             continue;
         }
-        let request = String::from_utf8_lossy(&buffer[..n]).into_owned();
         let Some(target) = request
             .lines()
             .next()
@@ -560,13 +861,39 @@ async fn serve_until_callback<F: Fn() -> Option<ServePoll>>(
         let params = parse_query(query);
         match validate_callback_params(&params, expected_state) {
             Ok(code) => {
-                let _ = respond(
-                    &mut stream,
-                    200,
-                    "Sign-in complete. You can close this tab.",
-                )
-                .await;
-                return Ok(code);
+                let claim = match session {
+                    Some(session) => session.claim_callback(&code),
+                    None => Ok(()),
+                };
+                match claim {
+                    Ok(()) => {
+                        let _ = respond(
+                            &mut stream,
+                            200,
+                            "Sign-in complete. You can close this tab.",
+                        )
+                        .await;
+                        return Ok(code);
+                    }
+                    Err(PkceError::Cancelled) => {
+                        let _ = respond(
+                            &mut stream,
+                            409,
+                            "Sign-in cancelled. You can close this tab.",
+                        )
+                        .await;
+                        return Err(PkceError::Cancelled);
+                    }
+                    Err(other) => {
+                        let _ = respond(
+                            &mut stream,
+                            409,
+                            "Sign-in already completed. You can close this tab.",
+                        )
+                        .await;
+                        return Err(other);
+                    }
+                }
             }
             Err(error) => {
                 let _ = respond(&mut stream, 400, "Sign-in failed.").await;
@@ -595,14 +922,16 @@ pub async fn wait_for_code(
         DEFAULT_REDIRECT_PATH,
         Instant::now() + timeout,
         &|| None,
+        None,
     )
     .await
 }
 
-async fn respond(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+async fn respond(stream: &mut TcpStream, status: u16, body: &'static str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",
+        409 => "Conflict",
         _ => "Bad Request",
     };
     let response = format!(
@@ -660,7 +989,7 @@ fn validate_callback_params(
         if error == "access_denied" {
             return Err(PkceError::AccessDenied);
         }
-        return Err(PkceError::ProviderError(error.clone()));
+        return Err(PkceError::ProviderError(sanitize_error_text(error, &[])));
     }
     match &params.code {
         Some(code) if !code.is_empty() => Ok(code.clone()),
@@ -826,10 +1155,44 @@ fn prune_expired(entries: &mut HashMap<String, (PkceAuthorization, Instant)>, no
     entries.retain(|_, (_, deadline)| *deadline > now);
 }
 
-/// Exchange an authorization code for tokens using the caller's HTTP
-/// client (any [`AsyncHttpClient`](oauth2::AsyncHttpClient), e.g. a
-/// closure over `reqwest::Client`). Error text is the oauth2 error's
-/// display form; it carries provider error codes, never secrets.
+/// Map an `oauth2` token-exchange failure to [`PkceError`]
+/// without leaking provider- or transport-controlled text: a
+/// server error keeps only its (sanitized) display form — the
+/// `error` code plus a scrubbed description, with any
+/// `error_uri` URL stripped by the sanitizer — parse failures
+/// (including a redirect response, which `oauth2` refuses as
+/// any non-200) keep no body bytes, and transport failures are
+/// prefixed without their raw text surviving verbatim. The
+/// whole result runs through [`sanitize_error_text`] with the
+/// known secret values.
+fn token_exchange_error<RE, TE>(error: RequestTokenError<RE, TE>, secrets: &[&str]) -> PkceError
+where
+    RE: std::error::Error + 'static,
+    TE: ErrorResponse,
+{
+    let text = match error {
+        RequestTokenError::ServerResponse(response) => response.to_string(),
+        RequestTokenError::Request(inner) => format!("request failed: {inner}"),
+        RequestTokenError::Parse(_, _) => "failed to parse token response".to_owned(),
+        RequestTokenError::Other(message) => message,
+    };
+    PkceError::TokenExchange(sanitize_error_text(&text, secrets))
+}
+
+/// Exchange an authorization code for tokens using the caller's
+/// HTTP client (any [`AsyncHttpClient`](oauth2::AsyncHttpClient),
+/// e.g. a closure over `reqwest::Client`). The client is built
+/// from the validated `token_url` origin only, `oauth2` refuses
+/// any non-200 response (redirects included) before issuing
+/// tokens, and error text is sanitized — provider error codes
+/// survive, descriptions are scrubbed of URLs and known secret
+/// values and capped, and response bodies never surface. A
+/// redirect-refusing client shim cannot wrap the caller's
+/// client without breaking `Send` generality at spawn sites
+/// (the higher-ranked `AsyncHttpClient<'c>` trait shape admits
+/// no stored-reference wrapper there), so integrators should
+/// configure their transport with redirects disabled — hops a
+/// transport follows internally are invisible above this seam.
 pub async fn exchange_code<C>(
     http_client: &C,
     config: &PkceConfig,
@@ -840,13 +1203,41 @@ where
     C: for<'c> oauth2::AsyncHttpClient<'c>,
 {
     let client = build_client(config, &authorization.redirect_uri)?;
-    let verifier = PkceCodeVerifier::new(authorization.verifier.expose_secret().to_owned());
+    // No redirect-refusing shim can wrap `http_client` here:
+    // `oauth2`'s `AsyncHttpClient<'c>` is higher-ranked over
+    // `'c`, and every stored-reference wrapper shape (struct or
+    // closure) fails `Send` generality at `tokio::spawn` sites
+    // for `wait_and_exchange` — the documented usage. The
+    // protections that do hold: the client is built from the
+    // validated `token_url` origin only (`build_client` ran
+    // `validate_config`), `oauth2` refuses any non-200 response
+    // (redirects included) before issuing tokens, and every
+    // error path is sanitized by `token_exchange_error`.
+    // Integrators should still configure their transport with
+    // redirects disabled, since hops a transport follows
+    // internally are invisible above this seam.
+    let verifier_value = authorization.verifier.expose_secret().to_owned();
+    let secret_value = config
+        .client_secret
+        .as_ref()
+        .map(|secret| secret.expose_secret().to_owned());
+    // Owned copies: borrowed `&str`s here would be captured
+    // across the exchange `.await` below and break the future's
+    // `Send` generality at spawn sites.
+    let mut secrets: Vec<String> = vec![code.to_owned(), verifier_value.clone()];
+    if let Some(secret) = secret_value {
+        secrets.push(secret);
+    }
+    let verifier = PkceCodeVerifier::new(verifier_value);
     let token = client
         .exchange_code(AuthorizationCode::new(code.to_owned()))
         .set_pkce_verifier(verifier)
         .request_async(http_client)
         .await
-        .map_err(|e| PkceError::TokenExchange(e.to_string()))?;
+        .map_err(|e| {
+            let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            token_exchange_error(e, &secrets)
+        })?;
     Ok(AccessTokenSet {
         access_token: SecretString::new(token.access_token().secret().clone().into_boxed_str()),
         refresh_token: token
@@ -905,8 +1296,35 @@ pub struct PkceSession {
     listener: Mutex<Option<TcpListener>>,
     redirect_path: String,
     local_addr: SocketAddr,
-    exchanged: AtomicBool,
-    closed: AtomicBool,
+    state: Mutex<SessionState>,
+}
+
+/// A callback reservation carries the code that may spend it.
+/// Direct and pasted exchanges take the slot before any await.
+enum SessionState {
+    Listening,
+    CallbackClaimed(String),
+    ExchangeStarted,
+    Closed,
+}
+
+impl SessionState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Listening => "listening",
+            Self::CallbackClaimed(_) => "callback claimed",
+            Self::ExchangeStarted => "exchange started",
+            Self::Closed => "closed",
+        }
+    }
+
+    fn abort_poll(&self) -> Option<ServePoll> {
+        match self {
+            Self::Listening => None,
+            Self::CallbackClaimed(_) | Self::ExchangeStarted => Some(ServePoll::AlreadyExchanged),
+            Self::Closed => Some(ServePoll::Cancelled),
+        }
+    }
 }
 
 impl fmt::Debug for PkceSession {
@@ -922,8 +1340,7 @@ impl fmt::Debug for PkceSession {
             .field("redirect_path", &self.redirect_path)
             .field("local_addr", &self.local_addr)
             .field("listener_open", &has_listener)
-            .field("exchanged", &self.exchanged.load(Ordering::SeqCst))
-            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .field("phase", &self.lock_state().as_str())
             .finish()
     }
 }
@@ -952,8 +1369,7 @@ impl PkceSession {
             authorization,
             listener: Mutex::new(Some(listener)),
             local_addr: addr,
-            exchanged: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            state: Mutex::new(SessionState::Listening),
         })
     }
 
@@ -977,21 +1393,14 @@ impl PkceSession {
         self.local_addr
     }
 
-    fn claim_exchange(&self) -> Result<(), PkceError> {
-        if self.exchanged.swap(true, Ordering::SeqCst) {
-            Err(PkceError::AlreadyExchanged)
-        } else {
-            Ok(())
+    fn lock_state(&self) -> MutexGuard<'_, SessionState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
-    /// Close the loopback listener. Idempotent; a wait in
-    /// progress observes the close and exits
-    /// [`PkceError::Cancelled`] (or
-    /// [`PkceError::AlreadyExchanged`] if the exchange slot was
-    /// already claimed by a paste).
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+    fn drop_listener(&self) {
         let mut guard = match self.listener.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -1001,24 +1410,73 @@ impl PkceSession {
         }
     }
 
+    fn claim_callback(&self, code: &str) -> Result<(), PkceError> {
+        let mut state = self.lock_state();
+        if let Some(abort) = state.abort_poll() {
+            return Err(abort.error());
+        }
+        *state = SessionState::CallbackClaimed(code.to_owned());
+        Ok(())
+    }
+
+    /// `callback_code` is absent for paste, which may only claim
+    /// a still-listening session. A callback reservation can only
+    /// be spent by completing it with the reserved code.
+    fn start_exchange(&self, callback_code: Option<&str>) -> Result<(), PkceError> {
+        {
+            let mut state = self.lock_state();
+            match &*state {
+                SessionState::Listening => {}
+                SessionState::CallbackClaimed(claimed)
+                    if callback_code == Some(claimed.as_str()) => {}
+                SessionState::CallbackClaimed(_) if callback_code.is_some() => {
+                    return Err(PkceError::MalformedCallback(
+                        "authorization code does not match the claimed callback".to_owned(),
+                    ));
+                }
+                SessionState::CallbackClaimed(_) | SessionState::ExchangeStarted => {
+                    return Err(PkceError::AlreadyExchanged);
+                }
+                SessionState::Closed => return Err(PkceError::Cancelled),
+            }
+            *state = SessionState::ExchangeStarted;
+        }
+        // Close before the HTTP request can suspend, including
+        // when the caller drops the exchange future in flight.
+        self.drop_listener();
+        Ok(())
+    }
+
+    /// Close the listener. An outstanding unclaimed wait is
+    /// cancelled. A previously reserved or started exchange
+    /// keeps its slot.
+    pub fn close(&self) {
+        {
+            let mut state = self.lock_state();
+            if matches!(*state, SessionState::Listening) {
+                *state = SessionState::Closed;
+            }
+        }
+        self.drop_listener();
+    }
+
     /// Serve the loopback listener until a valid callback arrives
     /// at the configured redirect path, the configured timeout
     /// elapses, or the session is closed/exchanged elsewhere.
     /// Wrong-path probes (favicon) are 404s and serving continues;
     /// a right-path wrong-state/provider-error callback is
-    /// terminal. On success the exchange slot is claimed for this
-    /// session, so a racing
-    /// [`submit_code`](PkceSession::submit_code) observes
-    /// [`PkceError::AlreadyExchanged`]; pass the returned code to
+    /// terminal for the listener but does NOT claim the exchange
+    /// slot — a later
+    /// [`submit_code`](PkceSession::submit_code) can still win it.
+    /// On a valid callback the slot is claimed here, inside the
+    /// serve loop, before the browser is answered 200 (a racing
+    /// paste wins instead and the browser gets 409); pass the
+    /// returned code to
     /// [`complete_exchange`](PkceSession::complete_exchange)
     /// exactly once. The listener is closed on every exit.
     pub async fn wait_for_callback(&self) -> Result<String, PkceError> {
-        if self.exchanged.load(Ordering::SeqCst) {
-            self.close();
-            return Err(PkceError::AlreadyExchanged);
-        }
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(PkceError::Cancelled);
+        if let Some(abort) = self.lock_state().abort_poll() {
+            return Err(abort.error());
         }
         let listener = {
             let mut guard = match self.listener.lock() {
@@ -1028,40 +1486,45 @@ impl PkceSession {
             guard.take()
         };
         let Some(listener) = listener else {
-            return Err(if self.exchanged.load(Ordering::SeqCst) {
-                PkceError::AlreadyExchanged
-            } else {
-                PkceError::Cancelled
-            });
+            return Err(self
+                .lock_state()
+                .abort_poll()
+                .map_or(PkceError::Cancelled, ServePoll::error));
         };
         let result = serve_until_callback(
             listener,
             &self.authorization.state,
             &self.redirect_path,
             Instant::now() + self.config.timeout,
-            &|| {
-                if self.exchanged.load(Ordering::SeqCst) {
-                    Some(ServePoll::AlreadyExchanged)
-                } else if self.closed.load(Ordering::SeqCst) {
-                    Some(ServePoll::Cancelled)
-                } else {
-                    None
-                }
-            },
+            &|| self.lock_state().abort_poll(),
+            Some(self),
         )
         .await;
         // The listener moved into the serve loop and was dropped
-        // there; mark closed so no later wait can resurrect it.
-        self.closed.store(true, Ordering::SeqCst);
-        let code = result?;
-        self.claim_exchange()?;
-        Ok(code)
+        // there. A won claim stays `Claimed` for
+        // `complete_exchange`; a timeout closes the session; a
+        // state/provider refusal leaves it `Listening` (unclaimed,
+        // listener gone) so the paste path can still win.
+        match result {
+            Ok(code) => Ok(code),
+            Err(PkceError::Timeout) => {
+                self.close();
+                Err(PkceError::Timeout)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Exchange a code previously returned by
-    /// [`wait_for_callback`](PkceSession::wait_for_callback) on
-    /// this session (the exchange slot is already claimed there)
-    /// using the caller's HTTP client; closes the session.
+    /// Exchange a code on this session using the caller's HTTP
+    /// client; closes the session. The exchange slot is claimed
+    /// through the same state machine as the callback and paste
+    /// paths, before any network call: a session claimed by
+    /// [`wait_for_callback`](PkceSession::wait_for_callback)
+    /// finishes here (the code must be the claimed callback's),
+    /// a still-listening session claims atomically here, and a
+    /// second call observes
+    /// [`PkceError::AlreadyExchanged`] without exchanging. A
+    /// closed session observes [`PkceError::Cancelled`].
     pub async fn complete_exchange<C>(
         &self,
         http_client: &C,
@@ -1070,9 +1533,8 @@ impl PkceSession {
     where
         C: for<'c> oauth2::AsyncHttpClient<'c>,
     {
-        let result = exchange_code(http_client, &self.config, &self.authorization, code).await;
-        self.close();
-        result
+        self.start_exchange(Some(code))?;
+        exchange_code(http_client, &self.config, &self.authorization, code).await
     }
 
     /// Serve until a valid callback arrives, then exchange its
@@ -1088,11 +1550,13 @@ impl PkceSession {
     /// Exchange a pasted bare authorization code or a full
     /// callback URL (`?code=...&state=...`, state validated in
     /// constant time) using the caller's HTTP client. Claims the
-    /// single exchange slot: if the loopback callback (or an
-    /// earlier paste) already claimed it, returns
-    /// [`PkceError::AlreadyExchanged`] and exchanges nothing. The
-    /// listener is closed on every exit, success or refusal
-    /// (mirrors Python `submit_code`'s `finally: close()`).
+    /// single exchange slot through the session state machine:
+    /// if the loopback callback (or an earlier paste) already
+    /// claimed it, returns [`PkceError::AlreadyExchanged`] and
+    /// exchanges nothing; if the session was closed first,
+    /// returns [`PkceError::Cancelled`] and exchanges nothing.
+    /// The winner closes the listener before starting the HTTP
+    /// request. A parse refusal closes an unclaimed session.
     pub async fn submit_code<C>(
         &self,
         http_client: &C,
@@ -1101,28 +1565,15 @@ impl PkceSession {
     where
         C: for<'c> oauth2::AsyncHttpClient<'c>,
     {
-        let result = match parse_pasted_code(raw_code_or_url, &self.authorization.state) {
-            Ok(code) => match self.claim_exchange() {
-                Ok(()) => {
-                    exchange_code(http_client, &self.config, &self.authorization, &code).await
-                }
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
+        let code = match parse_pasted_code(raw_code_or_url, &self.authorization.state) {
+            Ok(code) => code,
+            Err(error) => {
+                self.close();
+                return Err(error);
+            }
         };
-        self.close();
-        result
-    }
-}
-
-impl Drop for PkceSession {
-    fn drop(&mut self) {
-        self.closed.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.listener.lock()
-            && let Some(listener) = guard.take()
-        {
-            drop(listener);
-        }
+        self.start_exchange(None)?;
+        exchange_code(http_client, &self.config, &self.authorization, &code).await
     }
 }
 
@@ -1900,6 +2351,529 @@ mod tests {
         assert_eq!(
             parse_pasted_code(&format!("some-code#{}", auth.state), &auth.state).unwrap(),
             "some-code"
+        );
+    }
+
+    /// Counting fake token client with a canned status/body, for
+    /// exchange-path tests that need non-200 responses.
+    struct FakeTokenClient {
+        counter: Counter,
+        status: u16,
+        location: Option<String>,
+        body: Vec<u8>,
+    }
+
+    impl FakeTokenClient {
+        fn success(counter: Counter) -> Self {
+            Self::respond(
+                counter,
+                200,
+                None,
+                br#"{"access_token":"tok-secret-value","token_type":"Bearer","expires_in":3600}"#
+                    .to_vec(),
+            )
+        }
+
+        fn respond(counter: Counter, status: u16, location: Option<&str>, body: Vec<u8>) -> Self {
+            FakeTokenClient {
+                counter,
+                status,
+                location: location.map(ToOwned::to_owned),
+                body,
+            }
+        }
+    }
+
+    impl<'c> oauth2::AsyncHttpClient<'c> for FakeTokenClient {
+        type Error = Infallible;
+        type Future = std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<oauth2::HttpResponse, Infallible>>
+                    + Send
+                    + 'c,
+            >,
+        >;
+
+        fn call(&'c self, _request: oauth2::HttpRequest) -> Self::Future {
+            *self.counter.lock().unwrap() += 1;
+            let mut builder = oauth2::http::Response::builder()
+                .status(self.status)
+                .header("content-type", "application/json");
+            if let Some(location) = &self.location {
+                builder = builder.header("location", location.as_str());
+            }
+            let response = builder.body(self.body.clone()).unwrap();
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_exchange_twice_second_refused() {
+        // Callback-claimed session: the claimed code completes
+        // once; a foreign code is refused without consuming the
+        // claim; a second completion is already-exchanged.
+        let session = start_session(Duration::from_secs(5)).await;
+        let state = session.authorization().state.clone();
+        let redirect_uri = session.redirect_uri().to_owned();
+        let serving = session.clone();
+        let handle = tokio::spawn(async move { serving.wait_for_callback().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = drive_callback(&redirect_uri, &state, "cb-code").await;
+        assert!(response.contains("200"), "{response}");
+        assert_eq!(handle.await.unwrap().unwrap(), "cb-code");
+        let counter = Counter::default();
+        let client = FakeTokenClient::success(counter.clone());
+        let err = session
+            .complete_exchange(&client, "foreign-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PkceError::MalformedCallback(_)), "{err:?}");
+        assert_eq!(*counter.lock().unwrap(), 0, "foreign code never exchanges");
+        let tokens = session.complete_exchange(&client, "cb-code").await.unwrap();
+        assert_eq!(tokens.access_token.expose_secret(), "tok-secret-value");
+        assert_eq!(*counter.lock().unwrap(), 1);
+        let counter2 = Counter::default();
+        let client2 = FakeTokenClient::success(counter2.clone());
+        let err = session
+            .complete_exchange(&client2, "cb-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PkceError::AlreadyExchanged), "{err:?}");
+        assert_eq!(*counter2.lock().unwrap(), 0, "second exchange never runs");
+
+        // Direct session (never waited): first call claims and
+        // completes atomically; the second is refused.
+        let session = start_session(Duration::from_secs(5)).await;
+        let counter3 = Counter::default();
+        let client3 = FakeTokenClient::success(counter3.clone());
+        assert!(
+            session
+                .complete_exchange(&client3, "direct-code")
+                .await
+                .is_ok()
+        );
+        assert_eq!(*counter3.lock().unwrap(), 1);
+        let counter4 = Counter::default();
+        let client4 = FakeTokenClient::success(counter4.clone());
+        let err = session
+            .complete_exchange(&client4, "direct-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PkceError::AlreadyExchanged), "{err:?}");
+        assert_eq!(*counter4.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn paste_and_complete_after_close_refused() {
+        let session = start_session(Duration::from_secs(5)).await;
+        session.close();
+        let counter = Counter::default();
+        let client = FakeTokenClient::success(counter.clone());
+        let err = session.submit_code(&client, "bare-code").await.unwrap_err();
+        assert!(matches!(err, PkceError::Cancelled), "{err:?}");
+        assert_eq!(*counter.lock().unwrap(), 0, "closed paste never exchanges");
+        let err = session
+            .complete_exchange(&client, "bare-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PkceError::Cancelled), "{err:?}");
+        assert_eq!(*counter.lock().unwrap(), 0);
+        let waited = session.wait_for_callback().await;
+        assert!(matches!(waited.unwrap_err(), PkceError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_stalled_socket_closes_promptly() {
+        let session = start_session(Duration::from_secs(30)).await;
+        let serving = session.clone();
+        let handle = tokio::spawn(async move { serving.wait_for_callback().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Connect and stall mid-headers: no terminator, no more
+        // bytes. The read must poll in slices, not wait out the
+        // 30s deadline.
+        let mut stream = TcpStream::connect(session.local_addr()).await.unwrap();
+        stream
+            .write_all(b"GET /callback?code=stalled&state=x HTTP/1.1\r\nhost: 127.0.0.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = Instant::now();
+        session.close();
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("wait must observe close promptly, not at the deadline");
+        assert!(matches!(result.unwrap().unwrap_err(), PkceError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn callback_wrong_state_does_not_claim_submit_still_works() {
+        let session = start_session(Duration::from_secs(5)).await;
+        let redirect_uri = session.redirect_uri().to_owned();
+        let serving = session.clone();
+        let handle = tokio::spawn(async move { serving.wait_for_callback().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = drive_callback(&redirect_uri, "wrong-state", "probe-code").await;
+        assert!(response.contains("400"), "{response}");
+        let waited = handle.await.unwrap();
+        assert!(matches!(waited.unwrap_err(), PkceError::StateMismatch));
+        // The wrong-state probe claimed nothing: paste still wins.
+        let (result, counter, _seen) = submit_counting(&session, "real-bare-code").await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(*counter.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_callback_and_paste_exactly_one_wins() {
+        let session = start_session(Duration::from_secs(10)).await;
+        let state = session.authorization().state.clone();
+        let counter: Counter = Arc::default();
+        let callback_client = FakeTokenClient::success(counter.clone());
+        let paste_client = FakeTokenClient::success(counter.clone());
+        let serving = session.clone();
+        let wait_handle = tokio::spawn(async move { serving.wait_for_callback().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Establish the browser connection and stall mid-headers
+        // so the serve loop has accepted it before the paste
+        // races the callback claim.
+        let mut stream = TcpStream::connect(session.local_addr()).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /callback?code=cb-code&state={state} HTTP/1.1\r\nhost: 127.0.0.1\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let paste_session = session.clone();
+        let paste_handle =
+            tokio::spawn(
+                async move { paste_session.submit_code(&paste_client, "paste-code").await },
+            );
+        stream.write_all(b"\r\n").await.unwrap();
+        let mut browser = String::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut browser)).await;
+        let wait_result = wait_handle.await.unwrap();
+        let paste_result = paste_handle.await.unwrap();
+        let callback_won = wait_result.is_ok();
+        assert_ne!(
+            callback_won,
+            paste_result.is_ok(),
+            "exactly one winner: wait={wait_result:?} browser={browser}"
+        );
+        if callback_won {
+            // Success response only from the claim winner.
+            assert!(browser.contains("200"), "{browser}");
+            assert!(matches!(
+                paste_result.unwrap_err(),
+                PkceError::AlreadyExchanged
+            ));
+            let code = wait_result.unwrap();
+            let tokens = session
+                .complete_exchange(&callback_client, &code)
+                .await
+                .unwrap();
+            assert_eq!(tokens.access_token.expose_secret(), "tok-secret-value");
+        } else {
+            // Loser callback: 409 already-completed (or, if the
+            // serve loop's abort poll won the scheduling race,
+            // a dropped connection) — never a 200 approval.
+            assert!(!browser.contains("200"), "{browser}");
+            assert!(browser.contains("409") || browser.is_empty(), "{browser}");
+            assert!(matches!(
+                wait_result.unwrap_err(),
+                PkceError::AlreadyExchanged
+            ));
+            assert!(paste_result.is_ok(), "{paste_result:?}");
+        }
+        assert_eq!(*counter.lock().unwrap(), 1, "exactly one exchange ran");
+    }
+
+    #[test]
+    fn endpoint_userinfo_and_origin_mismatch_refused() {
+        // Userinfo on the auth URL refused, password never echoed.
+        let mut cfg = https_config();
+        cfg.auth_url = "https://user@auth.example.com/authorize".to_owned();
+        let err = cfg.validate_config().unwrap_err();
+        assert!(matches!(err, PkceError::Configuration(_)), "{err:?}");
+        assert!(err.to_string().contains("userinfo"), "{err}");
+        assert!(!err.to_string().contains("user@"), "{err}");
+        // Userinfo on the token URL refused.
+        let mut cfg = https_config();
+        cfg.token_url = "https://user:pass-distinctive@auth.example.com/token".to_owned();
+        let err = cfg.validate_config().unwrap_err();
+        assert!(err.to_string().contains("userinfo"), "{err}");
+        assert!(!err.to_string().contains("pass-distinctive"), "{err}");
+        // Lookalike-host trick: good name as userinfo, evil host.
+        let mut cfg = https_config();
+        cfg.token_url = "https://auth.example.com@evil.example.net/token".to_owned();
+        assert!(matches!(
+            cfg.validate_config().unwrap_err(),
+            PkceError::Configuration(_)
+        ));
+        // Empty userinfo refused too.
+        let mut cfg = https_config();
+        cfg.token_url = "https://@auth.example.com/token".to_owned();
+        assert!(matches!(
+            cfg.validate_config().unwrap_err(),
+            PkceError::Configuration(_)
+        ));
+        // Non-default token port vs the authorize effective port.
+        let mut cfg = https_config();
+        cfg.token_url = "https://auth.example.com:8443/token".to_owned();
+        assert!(matches!(
+            cfg.validate_config().unwrap_err(),
+            PkceError::Configuration(_)
+        ));
+        // Explicit allowlist entry with a port pins that port.
+        let mut cfg = https_config();
+        cfg.token_url = "https://auth.example.com:8443/token".to_owned();
+        cfg.allowed_hosts = vec!["auth.example.com:8443".to_owned()];
+        assert!(cfg.validate_config().is_ok());
+        let mut cfg = https_config();
+        cfg.allowed_hosts = vec!["auth.example.com:8443".to_owned()];
+        assert!(matches!(
+            cfg.validate_config().unwrap_err(),
+            PkceError::Configuration(_)
+        ));
+        // http://localhost endpoints are not loopback literals.
+        let mut cfg = https_config();
+        cfg.token_url = "http://localhost:9/token".to_owned();
+        let err = cfg.validate_config().unwrap_err();
+        assert!(err.to_string().contains("HTTPS"), "{err}");
+        // Fragment refused.
+        let mut cfg = https_config();
+        cfg.token_url = "https://auth.example.com/token#frag".to_owned();
+        let err = cfg.validate_config().unwrap_err();
+        assert!(err.to_string().contains("fragment"), "{err}");
+        // Userinfo redirect URI refused at begin.
+        let err = begin_pkce(&config(), "http://user@127.0.0.1:9/callback").unwrap_err();
+        assert!(matches!(err, PkceError::Configuration(_)), "{err:?}");
+        assert!(err.to_string().contains("userinfo"), "{err}");
+    }
+
+    #[test]
+    fn config_debug_renders_endpoint_hosts_only() {
+        let mut cfg = PkceConfig::new(
+            "test-client",
+            "https://user:pw-distinctive@auth.example.com/authorize-secret-path?tok=query-distinctive",
+            "https://auth.example.com/token-secret-path",
+        );
+        cfg.client_secret = Some(SecretString::new("client-secret-distinctive".into()));
+        cfg.manual_redirect_uri = Some("https://console.example.com/manual-secret-path".to_owned());
+        cfg.fallback_token_urls =
+            vec!["https://fallback.example.com/fallback-secret-path".to_owned()];
+        let debug = format!("{cfg:?}");
+        for host in [
+            "auth.example.com",
+            "console.example.com",
+            "fallback.example.com",
+        ] {
+            assert!(debug.contains(host), "{debug}");
+        }
+        for secret in [
+            "pw-distinctive",
+            "query-distinctive",
+            "authorize-secret-path",
+            "token-secret-path",
+            "manual-secret-path",
+            "fallback-secret-path",
+            "client-secret-distinctive",
+            "user@",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_provider_error_description_is_sanitized() {
+        let cfg = config();
+        let (_listener, redirect_uri) = bind_loopback().await.unwrap();
+        let auth = begin_pkce(&cfg, &redirect_uri).unwrap();
+        let padding = "x".repeat(400);
+        let body = format!(
+            r#"{{"error":"invalid_grant","error_description":"bad code code-value-123 https://provider.example/errors/1 {padding}","error_uri":"https://provider.example/help"}}"#
+        );
+        let counter = Counter::default();
+        let client = FakeTokenClient::respond(counter, 400, None, body.into_bytes());
+        let err = exchange_code(&client, &cfg, &auth, "code-value-123")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PkceError::TokenExchange(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("invalid_grant"), "{text}");
+        assert!(!text.contains("https://"), "{text}");
+        assert!(!text.contains("provider.example"), "{text}");
+        assert!(!text.contains("code-value-123"), "{text}");
+        assert!(text.chars().count() < 300, "capped: {text}");
+    }
+
+    #[tokio::test]
+    async fn exchange_redirect_response_refused_without_leak() {
+        let cfg = config();
+        let (_listener, redirect_uri) = bind_loopback().await.unwrap();
+        let auth = begin_pkce(&cfg, &redirect_uri).unwrap();
+        let counter = Counter::default();
+        let client = FakeTokenClient::respond(
+            counter.clone(),
+            302,
+            Some("https://evil.example/steal-code"),
+            b"redirect-secret-body".to_vec(),
+        );
+        let err = exchange_code(&client, &cfg, &auth, "some-code")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PkceError::TokenExchange(_)), "{err:?}");
+        assert_eq!(*counter.lock().unwrap(), 1);
+        for rendered in [format!("{err:?}"), err.to_string()] {
+            assert!(!rendered.contains("evil.example"), "{rendered}");
+            assert!(!rendered.contains("steal-code"), "{rendered}");
+            assert!(!rendered.contains("redirect-secret-body"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn ipv6_loopback_endpoints_redirect_and_allowlist_validate() {
+        let mut cfg = PkceConfig::new(
+            "test-client",
+            "http://[::1]:8080/authorize",
+            "http://[::1]:8080/token",
+        );
+        for allow in ["[::1]:8080", "http://[::1]:8080", "[0:0:0:0:0:0:0:1]:8080"] {
+            cfg.allowed_hosts = vec![allow.to_owned()];
+            cfg.validate_config()
+                .expect("equivalent IPv6 origins match");
+        }
+        cfg.token_url = "http://[::1]:8081/token".to_owned();
+        assert!(cfg.validate_config().is_err());
+        cfg.token_url = "http://[::1]:8080/token".to_owned();
+        assert_loopback_redirect("http://[::1]:9000/callback")
+            .expect("IPv6 loopback redirect allowed");
+        begin_pkce(&cfg, "http://[::1]:9000/callback").expect("IPv6 begin_pkce succeeds");
+    }
+
+    #[tokio::test]
+    async fn concurrent_submit_code_and_complete_exchange_runs_at_most_one_exchange() {
+        let session = start_session(Duration::from_secs(5)).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hits = Counter::default();
+        let entered_s = entered.clone();
+        let release_s = release.clone();
+        let hits_s = hits.clone();
+        let client_submit = move |_request: oauth2::HttpRequest| {
+            let entered_s = entered_s.clone();
+            let release_s = release_s.clone();
+            let hits_s = hits_s.clone();
+            async move {
+                *hits_s.lock().unwrap() += 1;
+                entered_s.notify_one();
+                release_s.notified().await;
+                Ok::<oauth2::HttpResponse, std::convert::Infallible>(
+                    oauth2::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(br#"{"access_token":"tok-1","token_type":"Bearer"}"#.to_vec())
+                        .unwrap(),
+                )
+            }
+        };
+        let hits_c = hits.clone();
+        let client_complete = move |_request: oauth2::HttpRequest| {
+            let hits_c = hits_c.clone();
+            async move {
+                *hits_c.lock().unwrap() += 1;
+                Ok::<oauth2::HttpResponse, std::convert::Infallible>(
+                    oauth2::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(br#"{"access_token":"tok-2","token_type":"Bearer"}"#.to_vec())
+                        .unwrap(),
+                )
+            }
+        };
+        let sess_for_submit = session.clone();
+        let submit_fut = tokio::spawn(async move {
+            sess_for_submit
+                .submit_code(&client_submit, "paste-code")
+                .await
+        });
+        entered.notified().await;
+        let err = session
+            .complete_exchange(&client_complete, "other-code")
+            .await
+            .expect_err("complete_exchange must refuse while submit_code is in flight");
+        assert!(matches!(err, PkceError::AlreadyExchanged), "{err:?}");
+        release.notify_one();
+        let ok = submit_fut.await.expect("join").expect("submit wins");
+        assert_eq!(ok.access_token.expose_secret(), "tok-1");
+        assert_eq!(*hits.lock().unwrap(), 1, "only one token exchange ran");
+    }
+
+    #[tokio::test]
+    async fn dropping_paste_exchange_closes_listener_and_keeps_slot_spent() {
+        let session = start_session(Duration::from_secs(5)).await;
+        let addr = session.local_addr();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let in_exchange = entered.clone();
+        let paste_session = session.clone();
+        let paste = tokio::spawn(async move {
+            let client = move |_: oauth2::HttpRequest| {
+                in_exchange.notify_one();
+                std::future::pending::<Result<oauth2::HttpResponse, std::convert::Infallible>>()
+            };
+            paste_session.submit_code(&client, "paste-code").await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("paste reached token exchange");
+        paste.abort();
+        assert!(paste.await.unwrap_err().is_cancelled());
+        match TcpStream::connect(addr).await {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused),
+            Ok(_) => panic!("exchange left its listener open"),
+        }
+        let counter = Counter::default();
+        let client = FakeTokenClient::respond(counter.clone(), 500, None, Vec::new());
+        assert!(matches!(
+            session.complete_exchange(&client, "second-code").await,
+            Err(PkceError::AlreadyExchanged)
+        ));
+        assert_eq!(*counter.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn callback_after_close_returns_cancelled_not_already_exchanged() {
+        let (listener, redirect_uri) = bind_loopback().await.unwrap();
+        let session = start_session(Duration::from_secs(5)).await;
+        session.close();
+        let state = session.authorization().state.clone();
+        let drive =
+            tokio::spawn(async move { drive_callback(&redirect_uri, &state, "cb-code").await });
+        let err = serve_until_callback(
+            listener,
+            &session.authorization().state,
+            DEFAULT_REDIRECT_PATH,
+            Instant::now() + Duration::from_secs(2),
+            &|| None,
+            Some(&session),
+        )
+        .await
+        .expect_err("closed session must reject callback as Cancelled");
+        assert!(matches!(err, PkceError::Cancelled), "{err:?}");
+        let response = drive.await.expect("drive");
+        assert_eq!(
+            response
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1)),
+            Some("409")
         );
     }
 }

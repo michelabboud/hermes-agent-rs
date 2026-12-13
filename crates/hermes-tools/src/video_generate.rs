@@ -19,8 +19,10 @@
 //! provider}` (+ `endpoint`/`upscaled` extras) or the error shape with
 //! `video: null`. Local source paths are inlined to data URLs only from
 //! under `profile_home`; delivery videos are cached best-effort under
-//! `cache_dir/generated/videos/` (bare URL on fetch failure only —
-//! guard-refused delivery URLs fail closed, never bare-URL success).
+//! `cache_dir/generated/videos/` (bare URL only on post-validation
+//! fetch failure — guard-refused delivery URLs and unresolved
+//! hosts (`validation-incomplete`) fail closed, never bare-URL
+//! success).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -532,7 +534,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     )
     .await
     {
-        DownloadOutcome::Fetched(bytes, ext) => {
+        DownloadOutcome::Delivered(bytes, ext) => {
             let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
             // Cache-write failures are fetch-class: the URL passed
             // the guard, so the bare-URL fallback stands.
@@ -779,6 +781,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redirect_exhaustion_refuses_video_without_url_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let original_url = "https://cdn.example.test/video.mp4";
+        let mut responses = vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(200, json!({"video":{"url": original_url}})),
+        ];
+        responses.extend((0..=crate::image_generate::IMAGE_MAX_REDIRECTS).map(|hop| {
+            HttpResponse {
+                status: 302,
+                headers: vec![("location".into(), format!("/next-{}.mp4", hop + 1))],
+                body: vec![],
+            }
+        }));
+        let fake = ScriptedTransport::new(responses);
+        let providers = HashMap::from([("fal".to_owned(), fal_endpoint("k"))]);
+        let out =
+            video_generate_handler(config(fake, dir.path(), providers))(json!({"prompt": "waves"}))
+                .await
+                .unwrap();
+        assert_eq!(out["success"], false);
+        assert_eq!(out["error_type"], "guard_refused");
+        assert!(!out.to_string().contains(original_url));
+    }
+
+    #[tokio::test]
     async fn private_delivery_url_refused_without_bare_url() {
         // Regression (hexe R1): a guard-refused delivery video must
         // fail closed with a named refusal, never bare-URL success.
@@ -813,6 +842,56 @@ mod tests {
         assert!(
             !out.to_string().contains("cdn.example.test"),
             "guard refusal must not echo the result URL: {out}"
+        );
+        assert!(
+            !out.to_string().contains("fal-secret-for-test"),
+            "key must never surface: {out}"
+        );
+        assert_eq!(
+            fake.captured().len(),
+            3,
+            "no download request may be sent: {:?}",
+            fake.captured()
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_failure_delivery_url_refused_without_bare_url() {
+        // Regression (hexe R7): a delivery host that does not
+        // resolve is validation-incomplete (validation never
+        // completed), so the video handler fails closed instead
+        // of returning bare-URL success.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"video":{"url":"https://cdn.example.test/v.mp4","content_type":"video/mp4"}}),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert("fal".to_string(), fal_endpoint("fal-secret-for-test"));
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.dns_resolver = Some(Arc::new(|_host: String| {
+            Box::pin(async move { Err("nxdomain".into()) })
+        }));
+        let out = video_generate_handler(cfg)(json!({"prompt": "waves"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "guard_refused", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("validation-incomplete"),
+            "{out}"
+        );
+        assert_eq!(out["video"], Value::Null, "{out}");
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "validation-incomplete must not echo the result URL: {out}"
         );
         assert!(
             !out.to_string().contains("fal-secret-for-test"),

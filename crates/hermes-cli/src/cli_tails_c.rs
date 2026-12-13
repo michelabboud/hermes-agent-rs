@@ -1129,7 +1129,10 @@ pub(crate) enum SecretsCommand {
     #[command(visible_alias = "bw")]
     Bitwarden(BitwardenArgs),
     /// 1Password (op:// references) integration
-    #[command(visible_aliases = ["op", "1password"])]
+    // Explicit canonical name (Hexe #7 tails-C): clap would
+    // otherwise derive `oneword` from the variant name, while
+    // the subverb prescan (and upstream) spell it `onepassword`.
+    #[command(name = "onepassword", visible_aliases = ["op", "1password"])]
     Oneword(OnewordArgs),
 }
 
@@ -2584,6 +2587,34 @@ mod tests {
                 "valid argv must parse: {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn secrets_onepassword_canonical_spelling_parses() {
+        // Hexe #7 tails-C: the prescan spells the family
+        // `onepassword`, so clap must accept that exact spelling
+        // (explicit `name = "onepassword"` on the variant), with
+        // `op`/`1password` kept as aliases. The derived
+        // `oneword` spelling must NOT parse.
+        use clap::Parser as _;
+        for spelling in ["onepassword", "op", "1password"] {
+            let argv = vec!["hermes", "secrets", spelling, "status"];
+            let cli = crate::Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("{spelling} must parse: {e}"));
+            let Some(crate::Command::Secrets(args)) = &cli.command else {
+                panic!("{spelling} must land on the secrets arm: {cli:?}");
+            };
+            assert_eq!(
+                secrets_verb(args).as_deref(),
+                Some("onepassword status"),
+                "{spelling} resolves to the onepassword family"
+            );
+        }
+        let argv = vec!["hermes", "secrets", "oneword", "status"];
+        assert!(
+            crate::Cli::try_parse_from(&argv).is_err(),
+            "the clap-derived `oneword` spelling must not parse"
+        );
     }
 
     #[test]

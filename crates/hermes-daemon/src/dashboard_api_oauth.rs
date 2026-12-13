@@ -92,6 +92,10 @@ use hermes_providers::oauth_pkce::{
     ExposeSecret as _, PkceAuthorization, PkceConfig, begin_pkce_manual, parse_pasted_code,
 };
 use hermes_providers::{AuthType, ProviderRegistry};
+use hermes_store::auth_store::{
+    codex_refresh_token, read_for_codex_refresh, read_for_codex_save, read_for_credential_save,
+    read_for_update as load_auth_store,
+};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
@@ -346,16 +350,6 @@ fn state_token(state: &Value) -> Option<&str> {
     })
 }
 
-/// Refresh token from a provider state, top-level or nested under
-/// `tokens` (see [`state_token`]).
-fn state_refresh_token(state: &Value) -> Option<&str> {
-    state_str(state, &["refresh_token", "refreshToken"]).or_else(|| {
-        state
-            .get("tokens")
-            .and_then(|tokens| state_str(tokens, &["refresh_token", "refreshToken"]))
-    })
-}
-
 /// Provider state object from the profile's own `auth.json`
 /// (`providers.<id>`; Python `get_provider_auth_state`).
 fn provider_state<'a>(auth_json: Option<&'a Value>, provider_id: &str) -> Option<&'a Value> {
@@ -503,7 +497,7 @@ fn codex_status(inputs: &StatusInputs<'_>) -> Value {
         ),
         truncate_token(token),
         Value::Null,
-        state_refresh_token(state).is_some(),
+        codex_refresh_token(state).is_some(),
     );
     card["last_refresh"] = state.get("last_refresh").cloned().unwrap_or(Value::Null);
     card
@@ -1019,10 +1013,12 @@ fn gc_oauth_sessions() {
         .lock()
         .expect("oauth sessions lock")
         .retain(|_, sess| {
-            sess.lock()
-                .expect("oauth session lock")
-                .expires_at
-                .is_none_or(|exp| exp >= now)
+            let session = sess.lock().expect("oauth session lock");
+            // Keep workers reachable by disconnect until they settle, even
+            // if an exchange or its save outlives the authorization window.
+            (session.status == "pending"
+                && (session.flow == "device_code" || session.exchange_claimed))
+                || session.expires_at.is_none_or(|exp| exp >= now)
         });
 }
 
@@ -1146,34 +1142,49 @@ fn full_catalog() -> Vec<CatalogCard> {
 /// Mutable object section of the auth store (`providers`,
 /// `credential_pool`), created when absent.
 fn section_mut<'a>(store: &'a mut Value, name: &str) -> &'a mut serde_json::Map<String, Value> {
-    if !store.get(name).is_some_and(Value::is_object) {
+    if store.get(name).is_none() {
         store[name] = json!({});
     }
     store
         .get_mut(name)
         .and_then(Value::as_object_mut)
-        .expect("section object just ensured")
+        .expect("section was validated when loading the auth store")
 }
 
-fn load_auth_store(home: &Path) -> Value {
-    match read_json_file(&home.join("auth.json")) {
-        Some(v) if v.is_object() => v,
-        _ => json!({ "version": 1, "providers": {}, "credential_pool": {} }),
+fn empty_auth_store() -> Value {
+    json!({ "version": 1, "providers": {}, "credential_pool": {} })
+}
+
+/// A dashboard auth writer shares the config lock with agent credential
+/// pool persistence and other profile writers. All presence checks and
+/// mutations use the state read inside this transaction.
+struct AuthWrite<'a> {
+    home: &'a Path,
+    _lock: hermes_config::ConfigWriteLock,
+}
+
+impl<'a> AuthWrite<'a> {
+    fn acquire(home: &'a Path) -> std::io::Result<Self> {
+        let lock = hermes_config::ConfigWriteLock::acquire(home)
+            .map_err(|e| std::io::Error::other(format!("auth store lock: {e}")))?;
+        Ok(Self { home, _lock: lock })
     }
-}
 
-fn save_auth_store(home: &Path, store: &Value) -> std::io::Result<()> {
-    std::fs::create_dir_all(home)?;
-    let tmp = home.join(format!(".auth.json.tmp.{}", std::process::id()));
-    let text = serde_json::to_string_pretty(store).unwrap_or_else(|_| "{}".to_owned());
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, home.join("auth.json"))
-}
+    fn save(&self, store: &Value) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(store)?;
+        hermes_config::atomic_write_with_mode(&self.home.join("auth.json"), text.as_bytes(), 0o600)
+            .map_err(|e| std::io::Error::other(format!("auth store write: {e}")))
+    }
 
-fn update_auth_store(home: &Path, mutate: impl FnOnce(&mut Value)) -> std::io::Result<()> {
-    let mut store = load_auth_store(home);
-    mutate(&mut store);
-    save_auth_store(home, &store)
+    fn load_for_credential_save(&self) -> std::io::Result<Value> {
+        Ok(read_for_credential_save(self.home)?.unwrap_or_else(empty_auth_store))
+    }
+
+    fn update_credentials(&self, mutate: impl FnOnce(&mut Value)) -> std::io::Result<()> {
+        let mut store = self.load_for_credential_save()?;
+        mutate(&mut store);
+        self.save(&store)
+    }
 }
 
 /// Python `_store_provider_state`: write `providers.<id>`, optionally
@@ -1211,66 +1222,70 @@ fn existing_provider_state(store: &Value, id: &str) -> Value {
 /// the credential-pool sync (`_sync_codex_pool_entries`): the
 /// `device_code` entry always follows; a `manual:device_code` entry
 /// follows only when it previously aliased the singleton token.
-fn save_codex_tokens(home: &Path, access_token: &str, refresh_token: &str) -> std::io::Result<()> {
+fn save_codex_tokens(
+    auth: &AuthWrite<'_>,
+    access_token: &str,
+    refresh_token: &str,
+) -> std::io::Result<()> {
     let last_refresh = iso_at(now_unix_f64());
-    update_auth_store(home, |store| {
-        let mut state = existing_provider_state(store, "openai-codex");
-        let prev_access = state
-            .get("tokens")
-            .and_then(|t| t.get("access_token"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        state["tokens"] = json!({
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-        });
-        state["last_refresh"] = Value::String(last_refresh.clone());
-        state["auth_mode"] = Value::String("chatgpt".to_owned());
-        store_provider_state(store, "openai-codex", state, true);
-        let entries = store
-            .get_mut("credential_pool")
-            .and_then(Value::as_object_mut)
-            .and_then(|pool| pool.get_mut("openai-codex"))
-            .and_then(Value::as_array_mut);
-        if let Some(entries) = entries {
-            for entry in entries.iter_mut().filter(|e| e.is_object()) {
-                let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
-                let is_alias = source == "manual:device_code"
-                    && prev_access.is_some()
-                    && entry.get("access_token").and_then(Value::as_str) == prev_access.as_deref();
-                if source == "device_code" || is_alias {
-                    entry["access_token"] = Value::String(access_token.to_owned());
-                    if !refresh_token.is_empty() {
-                        entry["refresh_token"] = Value::String(refresh_token.to_owned());
-                    }
-                    entry["last_refresh"] = Value::String(last_refresh.clone());
-                    for field in POOL_STATUS_FIELDS {
-                        entry[field] = Value::Null;
-                    }
+    let mut store = read_for_codex_save(auth.home)?.unwrap_or_else(empty_auth_store);
+    let mut state = existing_provider_state(&store, "openai-codex");
+    let prev_access = state
+        .get("tokens")
+        .and_then(|t| t.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    state["tokens"] = json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    });
+    state["last_refresh"] = Value::String(last_refresh.clone());
+    state["auth_mode"] = Value::String("chatgpt".to_owned());
+    store_provider_state(&mut store, "openai-codex", state, true);
+    let entries = store
+        .get_mut("credential_pool")
+        .and_then(Value::as_object_mut)
+        .and_then(|pool| pool.get_mut("openai-codex"))
+        .and_then(Value::as_array_mut);
+    if let Some(entries) = entries {
+        for entry in entries.iter_mut().filter(|e| e.is_object()) {
+            let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
+            let is_alias = source == "manual:device_code"
+                && prev_access.is_some()
+                && entry.get("access_token").and_then(Value::as_str) == prev_access.as_deref();
+            if source == "device_code" || is_alias {
+                entry["access_token"] = Value::String(access_token.to_owned());
+                if !refresh_token.is_empty() {
+                    entry["refresh_token"] = Value::String(refresh_token.to_owned());
+                }
+                entry["last_refresh"] = Value::String(last_refresh.clone());
+                for field in POOL_STATUS_FIELDS {
+                    entry[field] = Value::Null;
                 }
             }
         }
-    })
+    }
+    auth.save(&store)
 }
 
 /// Persist a provider state built by a device-flow worker
 /// (`_store_provider_state` with the provider's active semantics).
 fn save_provider_state_file(
-    home: &Path,
+    auth: &AuthWrite<'_>,
     provider_id: &str,
     state: Value,
     set_active: bool,
 ) -> std::io::Result<()> {
-    update_auth_store(home, |store| {
+    auth.update_credentials(|store| {
         store_provider_state(store, provider_id, state, set_active);
     })
 }
 
 /// Python `_save_xai_oauth_tokens` dashboard leg (`set_active=False`,
 /// then first-credential activation).
-fn save_xai_tokens(home: &Path, tokens: Value, discovery: Value) -> std::io::Result<()> {
+fn save_xai_tokens(auth: &AuthWrite<'_>, tokens: Value, discovery: Value) -> std::io::Result<()> {
     let last_refresh = iso_at(now_unix_f64());
-    update_auth_store(home, |store| {
+    auth.update_credentials(|store| {
         let mut state = existing_provider_state(store, "xai-oauth");
         state["tokens"] = tokens;
         state["last_refresh"] = Value::String(last_refresh);
@@ -1281,52 +1296,25 @@ fn save_xai_tokens(home: &Path, tokens: Value, discovery: Value) -> std::io::Res
     })
 }
 
-/// Python `clear_provider_auth` for one provider: drop its
-/// `providers` and `credential_pool` entries; reports whether
-/// anything was cleared.
-fn clear_provider_auth(home: &Path, provider_id: &str) -> Result<bool, String> {
-    // Python only writes the store when something was cleared.
-    let existing = load_auth_store(home);
-    let present = ["providers", "credential_pool"].iter().any(|section| {
-        existing
-            .get(*section)
-            .and_then(Value::as_object)
-            .is_some_and(|obj| obj.contains_key(provider_id))
-    }) || existing.get("active_provider").and_then(Value::as_str)
-        == Some(provider_id);
-    if !present {
-        return Ok(false);
-    }
+fn clear_provider_in_store(store: &mut Value, provider_id: &str) -> bool {
     let mut cleared = false;
-    update_auth_store(home, |store| {
-        for section in ["providers", "credential_pool"] {
-            if let Some(obj) = store.get_mut(section).and_then(Value::as_object_mut)
-                && obj.remove(provider_id).is_some()
-            {
-                cleared = true;
-            }
-        }
-        if store.get("active_provider").and_then(Value::as_str) == Some(provider_id) {
-            store["active_provider"] = Value::Null;
+    for section in ["providers", "credential_pool"] {
+        if let Some(obj) = store.get_mut(section).and_then(Value::as_object_mut)
+            && obj.remove(provider_id).is_some()
+        {
             cleared = true;
         }
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(cleared)
-}
-
-/// Python `_clear_anthropic_auth`: delete the profile's Hermes PKCE
-/// file and its Hermes-minted OAuth pool rows only (API-key,
-/// `claude_code`, and `env:` rows stay); when no pool rows remain,
-/// the whole auth-store entry goes.
-fn clear_anthropic_auth(home: &Path) -> Result<bool, String> {
-    let mut cleared = false;
-    let oauth_file = home.join(".anthropic_oauth.json");
-    if oauth_file.exists() {
-        std::fs::remove_file(&oauth_file).map_err(|e| e.to_string())?;
+    }
+    if store.get("active_provider").and_then(Value::as_str) == Some(provider_id) {
+        store["active_provider"] = Value::Null;
         cleared = true;
     }
-    let store = load_auth_store(home);
+    cleared
+}
+
+/// Drop only Hermes-minted Anthropic OAuth rows, keeping API keys and
+/// rows managed outside Hermes. Clear the provider entry if no rows remain.
+fn clear_anthropic_in_store(store: &mut Value) -> bool {
     let rows: Vec<Value> = store
         .get("credential_pool")
         .and_then(|pool| pool.get("anthropic"))
@@ -1357,18 +1345,15 @@ fn clear_anthropic_auth(home: &Path) -> Result<bool, String> {
         .collect();
     if !kept.is_empty() {
         if !minted.is_empty() {
-            let kept = kept.clone();
-            update_auth_store(home, |store| {
-                section_mut(store, "credential_pool")
-                    .insert("anthropic".to_owned(), Value::Array(kept));
-            })
-            .map_err(|e| e.to_string())?;
-            cleared = true;
+            section_mut(store, "credential_pool")
+                .insert("anthropic".to_owned(), Value::Array(kept));
+            true
+        } else {
+            false
         }
     } else {
-        cleared = clear_provider_auth(home, "anthropic")? || cleared;
+        clear_provider_in_store(store, "anthropic")
     }
-    Ok(cleared)
 }
 
 // ---- Anthropic Hermes-native PKCE (manual paste) -----------------------------
@@ -1400,41 +1385,26 @@ fn anthropic_pkce_engine_config() -> Option<PkceConfig> {
 /// owner-only permissions, then mark Anthropic active if unset
 /// (Python `oauth_pkce.finish`). Token values never enter errors.
 fn save_anthropic_pkce_credentials(
-    home: &Path,
+    auth: &AuthWrite<'_>,
     access_token: &str,
     refresh_token: Option<&str>,
     expires_at_ms: i64,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(home)?;
+    let mut store = auth.load_for_credential_save()?;
     let creds = json!({
         "accessToken": access_token,
         "refreshToken": refresh_token,
         "expiresAt": expires_at_ms,
     });
-    let text = serde_json::to_string_pretty(&creds).unwrap_or_else(|_| "{}".to_owned());
-    let tmp = home.join(format!(
-        ".anthropic_oauth.json.tmp.{}.{}",
-        std::process::id(),
-        random_hex(6)
-    ));
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, &text)?;
-    std::fs::rename(&tmp, home.join(".anthropic_oauth.json"))?;
-    update_auth_store(home, |store| {
-        mark_provider_active_if_unset(store, "anthropic");
-    })
+    let text = serde_json::to_string_pretty(&creds)?;
+    hermes_config::atomic_write_with_mode(
+        &auth.home.join(".anthropic_oauth.json"),
+        text.as_bytes(),
+        0o600,
+    )
+    .map_err(|e| std::io::Error::other(format!("Anthropic OAuth credentials write: {e}")))?;
+    mark_provider_active_if_unset(&mut store, "anthropic");
+    auth.save(&store)
 }
 
 /// Python `_oauth_token_state` expiry leg: a finite numeric
@@ -1555,6 +1525,36 @@ async fn submit_anthropic_pkce(
     token_urls: &[String],
     client: &reqwest::Client,
 ) -> PkceSubmitVerdict {
+    submit_anthropic_pkce_with(sess, raw_code, async |config, authorization, code| {
+        anthropic_exchange_code(client, token_urls, config, authorization, code).await
+    })
+    .await
+}
+
+/// Once the exchange starts, the code stays spent even if the submit
+/// future is dropped before the endpoint's verdict arrives.
+struct PkceExchangeClaim(SessionRef);
+
+impl Drop for PkceExchangeClaim {
+    fn drop(&mut self) {
+        let mut s = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if s.status == "pending" {
+            if s.cancelled.load(Ordering::SeqCst) {
+                s.status = "cancelled".to_owned();
+            } else {
+                s.status = "error".to_owned();
+                s.error_message =
+                    Some("OAuth exchange was interrupted. Start a new login.".to_owned());
+            }
+        }
+    }
+}
+
+async fn submit_anthropic_pkce_with(
+    sess: &SessionRef,
+    raw_code: &str,
+    exchange: impl AsyncFnOnce(&PkceConfig, &PkceAuthorization, &str) -> Result<Value, String>,
+) -> PkceSubmitVerdict {
     let (authorization, config, home) = {
         let mut s = sess.lock().expect("oauth session lock");
         if s.cancelled.load(Ordering::SeqCst) {
@@ -1590,7 +1590,7 @@ async fn submit_anthropic_pkce(
             let mut s = sess.lock().expect("oauth session lock");
             if s.cancelled.load(Ordering::SeqCst) {
                 s.status = "cancelled".to_owned();
-            } else if s.status == "pending" {
+            } else if s.status == "pending" && !s.exchange_claimed {
                 s.status = "error".to_owned();
                 s.error_message = Some(e.to_string());
             }
@@ -1615,19 +1615,37 @@ async fn submit_anthropic_pkce(
         }
         s.exchange_claimed = true;
     }
-    match anthropic_exchange_code(client, token_urls, &config, &authorization, &code).await {
+    let claim = PkceExchangeClaim(sess.clone());
+    match exchange(&config, &authorization, &code).await {
         Ok(payload) => {
             let access_token = json_str(&payload, "access_token").unwrap_or("").to_owned();
             let refresh_token = json_str(&payload, "refresh_token").map(str::to_owned);
             let expires_at_ms = anthropic_expires_at_ms(&payload, now_unix_ms());
-            if save_unless_cancelled(sess, &home, |home| {
-                save_anthropic_pkce_credentials(
-                    home,
-                    &access_token,
-                    refresh_token.as_deref(),
-                    expires_at_ms,
-                )
-            }) {
+            // The exchange consumed the code. Give settlement to a task that
+            // survives a dropped request while still honoring explicit cancel.
+            let save_task = tokio::spawn(async move {
+                let claim = claim;
+                save_unless_cancelled(&claim.0, &home, move |auth| {
+                    save_anthropic_pkce_credentials(
+                        auth,
+                        &access_token,
+                        refresh_token.as_deref(),
+                        expires_at_ms,
+                    )
+                })
+                .await
+            });
+            let saved = match save_task.await {
+                Ok(saved) => saved,
+                Err(error) => {
+                    finish_session_error(
+                        sess,
+                        format!("OAuth credential settlement failed: {error}"),
+                    );
+                    false
+                }
+            };
+            if saved {
                 PkceSubmitVerdict::Approved
             } else {
                 let s = sess.lock().expect("oauth session lock");
@@ -2217,27 +2235,55 @@ fn finish_session_expired(sess: &SessionRef, message: &str) {
     }
 }
 
-/// Save credentials under the session lock so a cancel landing
-/// between check and save wins (Python's atomic saver sections).
-/// Returns false when the session was cancelled instead.
-fn save_unless_cancelled(
+/// Wait for the profile writer lock on a blocking worker while cancellation
+/// can still take the session mutex. Once we own both locks, recheck
+/// cancellation and keep the session mutex through the save and verdict.
+async fn save_unless_cancelled(
     sess: &SessionRef,
     home: &Path,
-    save: impl FnOnce(&Path) -> std::io::Result<()>,
+    save: impl FnOnce(&AuthWrite<'_>) -> std::io::Result<()> + Send + 'static,
 ) -> bool {
-    let mut s = sess.lock().expect("oauth session lock");
-    if s.cancelled.load(Ordering::SeqCst) {
-        s.status = "cancelled".to_owned();
-        return false;
-    }
-    match save(home) {
-        Ok(()) => {
-            s.status = "approved".to_owned();
-            true
+    let session = sess.clone();
+    let home = home.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        let auth = AuthWrite::acquire(&home);
+        let mut s = session.lock().expect("oauth session lock");
+        if s.cancelled.load(Ordering::SeqCst) {
+            s.status = "cancelled".to_owned();
+            return false;
         }
+        if s.status != "pending" {
+            return false;
+        }
+        let result = match auth {
+            Ok(ref auth) => save(auth),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => {
+                s.status = "approved".to_owned();
+                true
+            }
+            Err(e) => {
+                s.status = "error".to_owned();
+                s.error_message = Some(e.to_string());
+                false
+            }
+        }
+    })
+    .await
+    {
+        Ok(saved) => saved,
         Err(e) => {
-            s.status = "error".to_owned();
-            s.error_message = Some(e.to_string());
+            finish_session_error(
+                sess,
+                if e.is_cancelled() {
+                    "OAuth credential save task was cancelled."
+                } else {
+                    "OAuth credential save task panicked."
+                }
+                .to_owned(),
+            );
             false
         }
     }
@@ -2324,9 +2370,10 @@ async fn codex_worker(
     match codex_exchange_tokens(&client, authorization_code, code_verifier).await {
         Ok((access, refresh)) => {
             let home = sess.lock().expect("oauth session lock").home.clone();
-            save_unless_cancelled(&sess, &home, |home| {
-                save_codex_tokens(home, &access, &refresh)
-            });
+            save_unless_cancelled(&sess, &home, move |auth| {
+                save_codex_tokens(auth, &access, &refresh)
+            })
+            .await;
         }
         Err(e) => finish_session_error(&sess, e),
     }
@@ -2434,9 +2481,10 @@ async fn minimax_worker(
                     "expires_at": iso_at(expires_at_unix),
                     "expires_in": (expires_at_unix - now).max(0.0) as i64,
                 });
-                save_unless_cancelled(&sess, &home, |home| {
-                    save_provider_state_file(home, "minimax-oauth", state, true)
-                });
+                save_unless_cancelled(&sess, &home, move |auth| {
+                    save_provider_state_file(auth, "minimax-oauth", state, true)
+                })
+                .await;
                 return;
             }
             _ => {
@@ -2514,9 +2562,10 @@ async fn xai_worker(
                 "expires_in": payload.get("expires_in").cloned().unwrap_or(Value::Null),
                 "token_type": token_type,
             });
-            save_unless_cancelled(&sess, &home, |home| {
-                save_xai_tokens(home, tokens, discovery.clone())
-            });
+            save_unless_cancelled(&sess, &home, move |auth| {
+                save_xai_tokens(auth, tokens, discovery)
+            })
+            .await;
         }
         Err(PollError::Cancelled) => finish_session_cancelled(&sess),
         Err(PollError::Expired { .. }) => finish_session_error(
@@ -2667,9 +2716,11 @@ async fn nous_worker(
         "agent_key_obtained_at": null,
         "auth_method": "oauth_device_code",
     });
-    if save_unless_cancelled(&sess, &home, |home| {
-        save_provider_state_file(home, "nous", state, true)
-    }) {
+    if save_unless_cancelled(&sess, &home, move |auth| {
+        save_provider_state_file(auth, "nous", state, true)
+    })
+    .await
+    {
         let mut s = sess.lock().expect("oauth session lock");
         s.handoff = Some(json!([]));
     }
@@ -3192,8 +3243,8 @@ pub async fn disconnect_oauth_provider(
         Ok(h) => h,
         Err(e) => return e,
     };
-    let catalog = full_catalog();
-    let Some(card) = catalog.iter().find(|c| c.id == provider_id) else {
+    let mut catalog = full_catalog();
+    let Some(index) = catalog.iter().position(|card| card.id == provider_id) else {
         let mut ids: Vec<&str> = catalog.iter().map(|c| c.id.as_str()).collect();
         ids.sort_unstable();
         return oauth_error(
@@ -3205,43 +3256,25 @@ pub async fn disconnect_oauth_provider(
             ),
         );
     };
-    let env = merged_env(&home);
-    let auth_json = read_json_file(&home.join("auth.json"));
-    let home_dir = user_home();
-    let inputs = StatusInputs {
-        home: &home,
-        auth_json: auth_json.as_ref(),
-        env: &env,
-        user_home: home_dir.as_deref(),
-        now_ms: now_unix_ms(),
-    };
-    let status = provider_status(&inputs, card);
-    if let Some(hint) = disconnect_hint(card, &status) {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "not_disconnectable",
-            format!(
-                "{} cannot be disconnected automatically. {}",
-                card.name, hint
-            ),
-        );
-    }
-    let cleared = if provider_id == "anthropic" {
-        clear_anthropic_auth(&home)
-    } else {
-        clear_provider_auth(&home, &provider_id)
-    };
-    match cleared {
-        Ok(true) => Json(json!({ "ok": true, "provider": provider_id })).into_response(),
-        Ok(false) => oauth_error(
+    let card = catalog.swap_remove(index);
+    let name = card.name.clone();
+    match tokio::task::spawn_blocking(move || disconnect_known_provider(&home, &card)).await {
+        Ok(Ok(ProviderDisconnect::Cleared)) => {
+            Json(json!({ "ok": true, "provider": provider_id })).into_response()
+        }
+        Ok(Ok(ProviderDisconnect::NotDisconnectable(detail))) => {
+            oauth_error(StatusCode::BAD_REQUEST, "not_disconnectable", detail)
+        }
+        Ok(Ok(ProviderDisconnect::NotConnected)) => oauth_error(
             StatusCode::CONFLICT,
             "not_connected",
-            format!("No stored credentials were removed for {}.", card.name),
+            format!("No stored credentials were removed for {name}."),
         ),
-        Err(_) => oauth_error(
+        Ok(Ok(ProviderDisconnect::UnknownProvider(_))) => unreachable!("catalog card is known"),
+        Ok(Err(_)) | Err(_) => oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "api_error",
-            format!("Failed to remove stored credentials for {}.", card.name),
+            format!("Failed to remove stored credentials for {name}."),
         ),
     }
 }
@@ -3250,7 +3283,7 @@ pub async fn disconnect_oauth_provider(
 /// 200/400/409 mapping without the wire).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderDisconnect {
-    /// Stored credentials were removed from the profile's auth.json.
+    /// Stored credentials were removed or a pending sign-in was cancelled.
     Cleared,
     /// Known provider, but nothing was stored to remove.
     NotConnected,
@@ -3274,33 +3307,83 @@ pub fn disconnect_provider(home: &Path, provider_id: &str) -> Result<ProviderDis
         ids.sort_unstable();
         return Ok(ProviderDisconnect::UnknownProvider(ids));
     };
-    let auth_json = read_json_file(&home.join("auth.json"));
+    disconnect_known_provider(home, card).map_err(|e| e.to_string())
+}
+
+fn disconnect_known_provider(
+    home: &Path,
+    card: &CatalogCard,
+) -> std::io::Result<ProviderDisconnect> {
+    let refused = |hint| {
+        ProviderDisconnect::NotDisconnectable(format!(
+            "{} cannot be disconnected automatically. {hint}",
+            card.name
+        ))
+    };
+    // Cards managed entirely outside Hermes require no profile read or write.
+    if let Some(hint) = disconnect_hint(card, &Value::Null) {
+        return Ok(refused(hint));
+    }
+
+    let auth = AuthWrite::acquire(home)?;
+    let store = if card.id == "openai-codex" {
+        read_for_codex_refresh(home)?
+    } else {
+        load_auth_store(home)?
+    };
     let env = merged_env(home);
     let home_dir = user_home();
     let inputs = StatusInputs {
         home,
-        auth_json: auth_json.as_ref(),
+        auth_json: store.as_ref(),
         env: &env,
         user_home: home_dir.as_deref(),
         now_ms: now_unix_ms(),
     };
     let status = provider_status(&inputs, card);
     if let Some(hint) = disconnect_hint(card, &status) {
-        return Ok(ProviderDisconnect::NotDisconnectable(format!(
-            "{} cannot be disconnected automatically. {}",
-            card.name, hint
-        )));
+        return Ok(refused(hint));
     }
-    let cleared = if provider_id == "anthropic" {
-        clear_anthropic_auth(home)
+    // Save takes the profile writer lock before the session mutex. Keep
+    // the same order so a save either finishes before the clear or sees
+    // cancellation before it can install credentials.
+    let mut cancelled = false;
+    for session in oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .values()
+    {
+        let mut session = session.lock().expect("oauth session lock");
+        if session.provider == card.id && session.home == home && session.status == "pending" {
+            session.cancelled.store(true, Ordering::SeqCst);
+            session.status = "cancelled".to_owned();
+            cancelled = true;
+        }
+    }
+    let anthropic = card.id == "anthropic";
+    let mut cleared = false;
+    if let Some(mut store) = store {
+        cleared = if anthropic {
+            clear_anthropic_in_store(&mut store)
+        } else {
+            clear_provider_in_store(&mut store, &card.id)
+        };
+        if cleared {
+            auth.save(&store)?;
+        }
+    }
+    if anthropic {
+        match std::fs::remove_file(home.join(".anthropic_oauth.json")) {
+            Ok(()) => cleared = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(if cleared || cancelled {
+        ProviderDisconnect::Cleared
     } else {
-        clear_provider_auth(home, provider_id)
-    };
-    match cleared {
-        Ok(true) => Ok(ProviderDisconnect::Cleared),
-        Ok(false) => Ok(ProviderDisconnect::NotConnected),
-        Err(e) => Err(e),
-    }
+        ProviderDisconnect::NotConnected
+    })
 }
 
 // ---- in-process API for the CLI/TUI (`/providers`, `/connect`) -----------
@@ -4175,6 +4258,284 @@ mod tests {
         std::fs::write(home.join("auth.json"), store.to_string()).expect("write auth.json");
     }
 
+    #[test]
+    fn update_auth_store_serializes_on_the_shared_config_lock() {
+        // A held `ConfigWriteLock` (the same flock pool persistence
+        // takes) must block a dashboard auth-store update until
+        // released, then the update lands on the current store.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_auth_store(
+            dir.path(),
+            json!({ "version": 1, "providers": {}, "credential_pool": {} }),
+        );
+        let home = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = hermes_config::ConfigWriteLock::acquire(dir.path()).expect("hold lock");
+        let writer = std::thread::spawn(move || {
+            let result = AuthWrite::acquire(&home).and_then(|auth| {
+                auth.update_credentials(|store| {
+                    store["active_provider"] = Value::String("openai".to_owned());
+                })
+            });
+            tx.send(result).expect("report update result");
+        });
+        // Still blocked while the lock is held (patience is 2s, so
+        // 300ms proves serialization without waiting it out).
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "update must wait for the shared config lock"
+        );
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("update completes after release")
+            .expect("update succeeds");
+        writer.join().expect("writer thread");
+        let store = load_auth_store(dir.path())
+            .expect("read auth store")
+            .expect("auth store exists");
+        assert_eq!(store["active_provider"], "openai");
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_while_oauth_save_waits_for_auth_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let (session_id, sess) = register_session("openai-codex", None, home.to_path_buf(), None);
+        let held = hermes_config::ConfigWriteLock::acquire(home).expect("hold lock");
+        let save = save_unless_cancelled(&sess, home, |auth| {
+            save_codex_tokens(auth, "access-fixture", "refresh-fixture")
+        });
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            _ = &mut save => panic!("save finished while the auth lock was held"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        assert!(
+            sess.try_lock().is_ok(),
+            "waiting for the auth lock must leave the session available to cancel"
+        );
+        assert!(cancel_device_login(&session_id));
+        drop(held);
+
+        assert!(!save.await);
+        assert_eq!(sess.lock().expect("session").status, "cancelled");
+        assert!(!home.join("auth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn disconnect_checks_for_an_auth_store_created_while_it_waits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let held = hermes_config::ConfigWriteLock::acquire(home).expect("hold lock");
+        let disconnect = disconnect_oauth_provider(
+            State(test_state(home)),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex?profile=default"),
+        );
+        tokio::pin!(disconnect);
+        tokio::select! {
+            biased;
+            _ = &mut disconnect => panic!("disconnect took a presence decision before the lock"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        write_auth_store(
+            home,
+            json!({ "providers": { "openai-codex": { "auth_mode": "chatgpt" } } }),
+        );
+        drop(held);
+
+        assert_eq!(disconnect.await.status(), StatusCode::OK);
+        let store = load_auth_store(home).unwrap().unwrap();
+        assert!(store["providers"].get("openai-codex").is_none());
+    }
+
+    #[tokio::test]
+    async fn anthropic_disconnect_checks_credential_source_under_auth_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join(".env"), b"ANTHROPIC_API_KEY=fixture\n").expect("env fixture");
+        let held = hermes_config::ConfigWriteLock::acquire(home).expect("hold lock");
+        let disconnect = disconnect_oauth_provider(
+            State(test_state(home)),
+            AxumPath("anthropic".to_owned()),
+            uri("/api/providers/oauth/anthropic?profile=default"),
+        );
+        tokio::pin!(disconnect);
+        tokio::select! {
+            biased;
+            _ = &mut disconnect => panic!("disconnect checked the credential source before the lock"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        let pkce_file = home.join(".anthropic_oauth.json");
+        std::fs::write(&pkce_file, br#"{"accessToken":"pkce-fixture"}"#).expect("PKCE fixture");
+        drop(held);
+
+        assert_eq!(disconnect.await.status(), StatusCode::OK);
+        assert!(!pkce_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oauth_rewrite_tightens_an_existing_auth_store_to_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        write_auth_store(home, empty_auth_store());
+        let path = home.join("auth.json");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        save_codex_tokens(&auth, "access-fixture", "refresh-fixture").expect("save tokens");
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn oauth_login_refuses_malformed_auth_sections_without_writing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        for section in ["providers", "credential_pool"] {
+            let original = format!(r#"{{"{section}": ["recoverable data"], "extension": true}}"#);
+            std::fs::write(&path, &original).expect("seed malformed section");
+
+            let error = save_anthropic_pkce_credentials(&auth, "access-fixture", None, 100)
+                .expect_err("refuse malformed section");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(section));
+            if section == "providers" {
+                let error = save_codex_tokens(&auth, "access-fixture", "refresh-fixture")
+                    .expect_err("Codex still requires an object for providers");
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains(section));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+            assert!(!home.join(".anthropic_oauth.json").exists());
+        }
+    }
+
+    #[test]
+    fn codex_login_preserves_a_malformed_credential_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let pool = json!(["recoverable data"]);
+        write_auth_store(home, json!({"credential_pool": pool}));
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+
+        save_codex_tokens(&auth, "access-fixture", "refresh-fixture").expect("save tokens");
+
+        let store: Value = serde_json::from_slice(&std::fs::read(home.join("auth.json")).unwrap())
+            .expect("load saved store");
+        assert_eq!(store["credential_pool"], pool);
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "refresh-fixture"
+        );
+    }
+
+    #[test]
+    fn oauth_credential_save_preserves_malformed_bytes_before_rebuilding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let preserved = home.join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        let before = b"{malformed\xff";
+        std::fs::write(&path, before).expect("write malformed auth store");
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        save_codex_tokens(&auth, "access-fixture", "refresh-fixture").expect("save tokens");
+        assert_eq!(std::fs::read(&preserved).unwrap(), before);
+        let store = load_auth_store(home).unwrap().unwrap();
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "refresh-fixture"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&preserved).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Retry after an interruption between preserving and saving.
+        std::fs::write(&path, before).unwrap();
+        save_anthropic_pkce_credentials(&auth, "other-access", Some("other-refresh"), 100)
+            .expect("reuse the byte-identical preserved copy");
+        assert_eq!(std::fs::read(&preserved).unwrap(), before);
+        assert_eq!(
+            load_auth_store(home).unwrap().unwrap()["active_provider"],
+            "anthropic"
+        );
+    }
+
+    #[test]
+    fn oauth_saves_rotated_tokens_after_two_different_corruptions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        let first = b"{first-invalid-fixture";
+        let second = b"{second-invalid-fixture";
+        std::fs::write(&path, first).expect("first corruption");
+        save_codex_tokens(&auth, "initial-access", "initial-refresh").expect("first save");
+        std::fs::write(&path, second).expect("second corruption");
+        save_codex_tokens(&auth, "rotated-access", "rotated-refresh").expect("second save");
+        let store = load_auth_store(home).unwrap().unwrap();
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "rotated-refresh"
+        );
+        let original = home.join("auth.json.corrupt");
+        let numbered = home.join("auth.json.corrupt.1");
+        assert_eq!(std::fs::read(&original).unwrap(), first);
+        assert_eq!(std::fs::read(&numbered).unwrap(), second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for copy in [&original, &numbered] {
+                assert_eq!(
+                    std::fs::metadata(copy).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        std::fs::write(&path, second).expect("repeat the second corruption");
+        save_codex_tokens(&auth, "retry-access", "retry-refresh").expect("reuse numbered copy");
+        assert!(!home.join("auth.json.corrupt.2").exists());
+        assert_eq!(std::fs::read(&original).unwrap(), first);
+        assert_eq!(std::fs::read(&numbered).unwrap(), second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oauth_save_refuses_a_preserved_copy_symlink_without_modifying_auth() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let preserved = home.join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        let target = home.join("unrelated");
+        let before = b"invalid auth data";
+        // Matching bytes and private permissions would permit a normal retry.
+        hermes_config::atomic_write_with_mode(&target, before, 0o600).unwrap();
+        std::os::unix::fs::symlink(&target, &preserved).unwrap();
+        std::fs::write(&path, before).unwrap();
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+
+        let err = save_codex_tokens(&auth, "access-fixture", "refresh-fixture")
+            .expect_err("refuse a symlink");
+        assert!(
+            err.to_string()
+                .contains("cannot preserve corrupt auth.json")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(std::fs::symlink_metadata(&preserved).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+    }
+
     #[tokio::test]
     async fn disconnect_codex_clears_store_and_external_cards_refuse() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4203,7 +4564,9 @@ mod tests {
         let body = body_json(resp).await;
         assert_eq!(body["ok"], true);
         assert_eq!(body["provider"], "openai-codex");
-        let store = load_auth_store(dir.path());
+        let store = load_auth_store(dir.path())
+            .expect("read auth store")
+            .expect("auth store exists");
         assert!(store["providers"].get("openai-codex").is_none());
         assert!(store["credential_pool"].get("openai-codex").is_none());
         assert!(store["active_provider"].is_null());
@@ -4251,6 +4614,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_codex_preserves_malformed_pool_and_other_providers_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let pool = json!(["malformed", {"keep": true}]);
+        write_auth_store(
+            home,
+            json!({
+                "active_provider": "openai-codex",
+                "providers": {"openai-codex": {"auth_mode": "chatgpt"}, "nous": {}},
+                "credential_pool": pool,
+            }),
+        );
+        let state = test_state(home);
+        let response = disconnect_oauth_provider(
+            State(state.clone()),
+            AxumPath("nous".to_owned()),
+            uri("/api/providers/oauth/nous"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let response = disconnect_oauth_provider(
+            State(state),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let remaining = read_for_codex_refresh(home).unwrap().unwrap();
+        assert!(remaining["providers"].get("openai-codex").is_none());
+        assert!(remaining["providers"].get("nous").is_some());
+        assert!(remaining["active_provider"].is_null());
+        assert_eq!(remaining["credential_pool"], pool);
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_pending_save_for_only_the_same_provider_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (_, pending) = register_session(
+            "openai-codex",
+            None,
+            home.to_path_buf(),
+            Some(now_unix_f64() - 1.0),
+        );
+        let (_, other_provider) = register_session("nous", None, home.to_path_buf(), None);
+        let (_, other_profile) = register_session(
+            "openai-codex",
+            Some("work".to_owned()),
+            home.join("profiles/work"),
+            None,
+        );
+        // A device worker may have passed its last expiry check before
+        // starting the exchange. An unrelated login can run the sweep.
+        gc_oauth_sessions();
+        let response = disconnect_oauth_provider(
+            State(test_state(home)),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex?profile=default"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = save_unless_cancelled(&pending, home, |auth| {
+            save_codex_tokens(auth, "access-fixture", "refresh-fixture")
+        })
+        .await;
+        assert!(!saved);
+        assert!(!home.join("auth.json").exists());
+        assert_eq!(pending.lock().unwrap().status, "cancelled");
+        assert_eq!(other_provider.lock().unwrap().status, "pending");
+        assert_eq!(other_profile.lock().unwrap().status, "pending");
+    }
+
+    #[tokio::test]
     async fn disconnect_anthropic_removes_only_hermes_minted_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
@@ -4278,7 +4714,9 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!dir.path().join(".anthropic_oauth.json").exists());
-        let store = load_auth_store(dir.path());
+        let store = load_auth_store(dir.path())
+            .expect("read auth store")
+            .expect("auth store exists");
         let pool = store["credential_pool"]["anthropic"]
             .as_array()
             .expect("pool kept");
@@ -4306,8 +4744,11 @@ mod tests {
                 ] }
             }),
         );
-        save_codex_tokens(dir.path(), "NEW", "R1").expect("save codex tokens");
-        let store = load_auth_store(dir.path());
+        let auth = AuthWrite::acquire(dir.path()).expect("auth lock");
+        save_codex_tokens(&auth, "NEW", "R1").expect("save codex tokens");
+        let store = load_auth_store(dir.path())
+            .expect("read auth store")
+            .expect("auth store exists");
         let state = &store["providers"]["openai-codex"];
         assert_eq!(state["tokens"]["access_token"], "NEW");
         assert_eq!(state["tokens"]["refresh_token"], "R1");
@@ -4459,10 +4900,17 @@ mod tests {
         token_url: String,
     ) -> (String, SessionRef, PkceAuthorization) {
         let mut config = anthropic_pkce_engine_config().expect("bundled anthropic pkce");
+        // Test-only fake on loopback: allowlist follows the fake origin
+        // (host:port, since origin checks pin the effective port).
+        let fake_authority = token_url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("127.0.0.1")
+            .to_owned();
         config.token_url = token_url;
         config.fallback_token_urls = vec![];
-        // Test-only fake on loopback: allowlist follows the fake host.
-        config.allowed_hosts = vec!["127.0.0.1".to_owned()];
+        config.allowed_hosts = vec![fake_authority];
         let authorization = begin_pkce_manual(&config).expect("begin manual pkce");
         let (session_id, sess) = register_pkce_session(
             "anthropic",
@@ -4473,6 +4921,102 @@ mod tests {
             config,
         );
         (session_id, sess, authorization)
+    }
+
+    #[tokio::test]
+    async fn dropped_anthropic_pkce_submit_settles_without_reusing_code() {
+        use std::future::Future as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, sess, authorization) =
+            anthropic_test_session(dir.path(), "https://example.invalid/token".to_owned());
+        let paste = format!("paste-code#{}", authorization.state);
+        let mut submit = Box::pin(submit_anthropic_pkce_with(
+            &sess,
+            &paste,
+            async |_, _, _| std::future::pending().await,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(submit.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(sess.lock().unwrap().exchange_claimed);
+
+        drop(submit);
+
+        let message = {
+            let session = sess.lock().unwrap();
+            assert_eq!(session.status, "error");
+            assert!(session.exchange_claimed);
+            session
+                .error_message
+                .clone()
+                .expect("settled error message")
+        };
+        assert!(message.contains("interrupted"));
+        let retry = submit_anthropic_pkce_with(&sess, &paste, async |_, _, _| {
+            panic!("a spent authorization code must not be exchanged again");
+        })
+        .await;
+        assert!(matches!(retry, PkceSubmitVerdict::Failed(detail) if detail == message));
+        assert!(!dir.path().join(".anthropic_oauth.json").exists());
+    }
+
+    #[tokio::test]
+    async fn dropped_anthropic_pkce_submit_after_exchange_keeps_cancel_aware_save() {
+        use std::future::Future as _;
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            let (id, sess, authorization) =
+                anthropic_test_session(home, "https://example.invalid/token".to_owned());
+            let paste = format!("paste-code#{}", authorization.state);
+            let held = hermes_config::ConfigWriteLock::acquire(home).expect("hold lock");
+            let mut submit = Box::pin(submit_anthropic_pkce_with(
+                &sess,
+                &paste,
+                async |_, _, _| {
+                    Ok(
+                        json!({"access_token": "access-fixture", "refresh_token": "refresh-fixture"}),
+                    )
+                },
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(submit.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(submit);
+            assert_eq!(sess.lock().unwrap().status, "pending");
+            assert!(!home.join(".anthropic_oauth.json").exists());
+            if cancel {
+                assert!(cancel_device_login(&id));
+            }
+            drop(held);
+
+            let status = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let status = sess.lock().unwrap().status.clone();
+                    if status != "pending" {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("detached save settles the session");
+            let credential_path = home.join(".anthropic_oauth.json");
+            if cancel {
+                assert_eq!(status, "cancelled");
+                assert!(!credential_path.exists());
+                assert!(!home.join("auth.json").exists());
+            } else {
+                assert_eq!(status, "approved");
+                let credentials: Value =
+                    serde_json::from_slice(&std::fs::read(credential_path).unwrap()).unwrap();
+                assert_eq!(credentials["accessToken"], "access-fixture");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4611,5 +5155,70 @@ mod tests {
             "wrong state saves nothing"
         );
         assert_eq!(sess.lock().expect("sess").status, "error");
+    }
+
+    #[test]
+    fn clear_anthropic_auth_preserves_concurrent_pool_updates_under_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        std::fs::write(
+            home.join("auth.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "providers": {},
+                "credential_pool": {
+                    "anthropic": [
+                        {"id": "minted-1", "auth_type": "oauth", "source": "pkce"},
+                        {"id": "kept-env", "source": "env:ANTHROPIC_API_KEY", "request_count": 1}
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".anthropic_oauth.json"),
+            json!({ "accessToken": "pkce-fixture" }).to_string(),
+        )
+        .expect("seed Anthropic PKCE file");
+        let auth = AuthWrite::acquire(&home).expect("hold auth lock");
+        let home_for_clear = home.clone();
+        let handle = std::thread::spawn(move || disconnect_provider(&home_for_clear, "anthropic"));
+        // A waiting disconnect cannot remove the sidecar. The current holder
+        // can still update the pool before letting disconnect proceed.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(home.join(".anthropic_oauth.json").exists());
+        let mut store = load_auth_store(&home)
+            .expect("read auth store")
+            .expect("auth store exists");
+        store["credential_pool"]["anthropic"][1]["request_count"] = json!(7);
+        auth.save(&store).expect("concurrent save");
+        drop(auth);
+        assert_eq!(
+            handle.join().expect("join").expect("clear ok"),
+            ProviderDisconnect::Cleared
+        );
+        let final_store = load_auth_store(&home)
+            .expect("read auth store")
+            .expect("auth store exists");
+        let rows = final_store["credential_pool"]["anthropic"]
+            .as_array()
+            .expect("anthropic rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "kept-env");
+        assert_eq!(
+            rows[0]["request_count"], 7,
+            "concurrent update must not be clobbered by pre-lock read"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(home.join("auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "auth.json must stay 0600");
+        }
     }
 }

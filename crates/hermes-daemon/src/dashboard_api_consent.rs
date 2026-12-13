@@ -50,6 +50,7 @@ use axum::routing::get;
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, parse_query, profile_home};
+use crate::dashboard_api_models::lock_profile_config;
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -230,9 +231,9 @@ pub async fn put_shared_metrics_consent(
     };
     // Hold the shared config flock across re-read and write so a
     // concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(config) => config,

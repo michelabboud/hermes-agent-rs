@@ -28,6 +28,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
+use crate::dashboard_api_models::lock_profile_config;
 use crate::state::RuntimeState;
 
 pub type DashboardState = Arc<RuntimeState>;
@@ -705,9 +706,9 @@ pub async fn put_config(
     };
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut current = match read_config_file(&home) {
         Ok(v) => v,
@@ -2000,9 +2001,9 @@ pub async fn set_model(
     if model.is_empty() {
         return bad("missing model");
     }
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let current = match read_config_file(&home) {
         Ok(v) => v,
@@ -2097,9 +2098,9 @@ pub async fn put_env(
     };
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut values = read_env_file(&home);
     for (key, value) in updates {
@@ -2135,9 +2136,9 @@ pub async fn delete_env(State(state): State<DashboardState>, uri: axum::http::Ur
     };
     // Hold the shared config flock across re-read and write so a
     // concurrent writer's edits merge, not clobber.
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut values = read_env_file(&home);
     values.remove(&key);
@@ -2574,18 +2575,33 @@ pub async fn delete_session(
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
     let result = holder.with_connection(|conn| {
-        // Orphan children first (FK on parent_session_id), then delete.
-        conn.execute(
-            "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
-            [&id],
-        )?;
-        conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
-        let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
-        Ok(removed)
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = state.with_inflight_sessions_for(&home, |is_inflight| {
+            if is_inflight(&id) {
+                conn.execute_batch("ROLLBACK")?;
+                return Ok(None);
+            }
+            // Orphan children first (FK on parent_session_id), then delete.
+            conn.execute(
+                "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
+                [&id],
+            )?;
+            conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
+            let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
+            conn.execute_batch("COMMIT")?;
+            Ok(Some(removed))
+        });
+        if result.is_err()
+            && let Err(e) = conn.execute_batch("ROLLBACK")
+        {
+            eprintln!("could not roll back session deletion: {e}");
+        }
+        result
     });
     match result {
-        Ok(0) => not_found("no such session"),
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Ok(None) => err(StatusCode::CONFLICT, "Session is active"),
+        Ok(Some(0)) => not_found("no such session"),
+        Ok(Some(_)) => Json(json!({ "ok": true })).into_response(),
         Err(e) => server_err(format!("delete session: {e}")),
     }
 }
@@ -2670,10 +2686,25 @@ macro_rules! delete_sessions_loop {
 /// in-flight turn in the daemon state's per-session registry
 /// (`RuntimeState::track_inflight_session`). The global inflight
 /// counter alone never fences: an unrelated handler running in
-/// another session or profile must not block this delete.
+/// another session or profile must not block this delete. The
+/// registry is snapshotted INSIDE the `BEGIN IMMEDIATE`
+/// transaction (after the write lock is held, before
+/// partitioning) and rechecked after partitioning, so a
+/// registration landing after the handler started — but before
+/// the recheck — still fences its session. The final registry check
+/// and commit share the registry lock so they serialize with local
+/// registrations. Other processes rely on the database predicate.
 pub async fn bulk_delete_sessions(
     State(state): State<DashboardState>,
     Json(body): Json<Value>,
+) -> Response {
+    bulk_delete_sessions_inner(state, body, || {})
+}
+
+fn bulk_delete_sessions_inner(
+    state: DashboardState,
+    body: Value,
+    after_partition: impl FnOnce(),
 ) -> Response {
     let ids_value = match body.get("ids") {
         Some(Value::Array(items)) => items.clone(),
@@ -2707,10 +2738,16 @@ pub async fn bulk_delete_sessions(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let inflight_sessions = state.inflight_session_ids_for(&home);
     let result = holder.with_connection(|conn| {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let work = (|| -> Result<(usize, Vec<String>), hermes_store::StoreError> {
+            // Snapshot the in-flight registry INSIDE the
+            // transaction, after `BEGIN IMMEDIATE` holds the
+            // write lock and before partitioning (X11): a
+            // snapshot taken before the transaction could miss a
+            // registration that landed while the handler opened
+            // the store or waited for the lock.
+            let inflight_sessions = state.inflight_session_ids_for(&home);
             // Partition inside the transaction (M8 fence): a row is
             // active when it has not ended and its last activity
             // (latest active message, else `started_at`) is within
@@ -2750,19 +2787,33 @@ pub async fn bulk_delete_sessions(
                     deletable.push(id.clone());
                 }
             }
-            let deleted = delete_sessions_loop!(conn, &deletable);
-            Ok((deleted, skipped_active))
-        })();
-        match work {
-            Ok(v) => {
+            after_partition();
+            state.with_inflight_sessions_for(&home, |is_inflight| {
+                deletable.retain(|id| {
+                    if is_inflight(id) {
+                        skipped_active.push(id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                // Keep `skipped_active` in request-id order.
+                skipped_active.sort_by_key(|id| {
+                    ids.iter()
+                        .position(|existing| existing == id)
+                        .unwrap_or(usize::MAX)
+                });
+                let deleted = delete_sessions_loop!(conn, &deletable);
                 conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+                Ok((deleted, skipped_active))
+            })
+        })();
+        if work.is_err()
+            && let Err(e) = conn.execute_batch("ROLLBACK")
+        {
+            eprintln!("could not roll back bulk session deletion: {e}");
         }
+        work
     });
     match result {
         Ok((deleted, skipped_active)) => Json(json!({
@@ -3749,19 +3800,20 @@ pub async fn list_cron_jobs(State(state): State<DashboardState>, uri: axum::http
     };
     let mut jobs = Vec::new();
     for (name, home) in profiles {
-        let db = cron_db_of(&home);
-        if !db.exists() {
-            continue;
-        }
-        if let Ok(store) = hermes_cron::CronStore::open(&db)
-            && let Ok(listed) = store.list_jobs()
+        let listed = match hermes_cron::CronReader::open(&cron_db_of(&home))
+            .and_then(|reader| reader.list_jobs())
         {
-            jobs.extend(
-                listed
-                    .iter()
-                    .map(|job| job_json(job, &name, state.scheduler_active())),
-            );
-        }
+            Ok(listed) => listed,
+            Err(e) => {
+                eprintln!("hermes-agent dashboard: cannot list cron jobs for profile {name}: {e}");
+                continue;
+            }
+        };
+        jobs.extend(
+            listed
+                .iter()
+                .map(|job| job_json(job, &name, state.scheduler_active())),
+        );
     }
     // SPA getCronJobs expects a bare CronJob[] array (see list_skills).
     Json(json!(jobs)).into_response()
@@ -3771,17 +3823,14 @@ fn find_job_profile(
     state: &DashboardState,
     job_id: &str,
     requested: Option<&str>,
-) -> ApiResult<(String, PathBuf, hermes_cron::CronStore)> {
+) -> ApiResult<(String, PathBuf, hermes_cron::Job)> {
     let profiles = cron_profiles(state, requested.or(Some("all")))?;
     for (name, home) in profiles {
-        let db = cron_db_of(&home);
-        if !db.exists() {
-            continue;
-        }
-        let store = hermes_cron::CronStore::open(&db)
-            .map_err(|e| server_err(format!("open cron.db: {e}")))?;
-        if let Ok(Some(_)) = store.get_job(job_id) {
-            return Ok((name, home, store));
+        let job = hermes_cron::CronReader::open(&cron_db_of(&home))
+            .and_then(|reader| reader.get_job(job_id))
+            .map_err(|e| server_err(format!("get cron job: {e}")))?;
+        if let Some(job) = job {
+            return Ok((name, home, job));
         }
     }
     Err(not_found("no such cron job"))
@@ -3794,11 +3843,7 @@ pub async fn get_cron_job(
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     match find_job_profile(&state, &id, query.profile.as_deref()) {
-        Ok((name, _, store)) => match store.get_job(&id) {
-            Ok(Some(job)) => Json(job_json(&job, &name, state.scheduler_active())).into_response(),
-            Ok(None) => not_found("no such cron job"),
-            Err(e) => server_err(format!("get cron job: {e}")),
-        },
+        Ok((name, _, job)) => Json(job_json(&job, &name, state.scheduler_active())).into_response(),
         Err(e) => e,
     }
 }
@@ -3899,9 +3944,13 @@ pub async fn pause_cron_job(
     pause: bool,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (name, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, _) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
+    };
+    let store = match hermes_cron::CronStore::open(&cron_db_of(&home)) {
+        Ok(store) => store,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
     };
     let now = jiff::ZonedDateTime::now();
     let result = if pause {
@@ -3921,9 +3970,13 @@ pub async fn delete_cron_job(
     AxPath(id): AxPath<String>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (_, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (_, home, _) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
+    };
+    let store = match hermes_cron::CronStore::open(&cron_db_of(&home)) {
+        Ok(store) => store,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
     };
     match store.delete_job(&id) {
         Ok(true) => Json(json!({ "ok": true })).into_response(),
@@ -3965,9 +4018,13 @@ pub async fn update_cron_job(
     Json(body): Json<Value>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
-    let (name, _, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, _) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return e,
+    };
+    let store = match hermes_cron::CronStore::open(&cron_db_of(&home)) {
+        Ok(store) => store,
+        Err(e) => return server_err(format!("open cron.db: {e}")),
     };
     let job = match store.get_job(&id) {
         Ok(Some(job)) => job,
@@ -4219,16 +4276,10 @@ pub async fn trigger_cron_job(
         Ok(extra) => extra,
         Err(refusal) => return refusal,
     };
-    let (name, home, store) = match find_job_profile(&state, &id, query.profile.as_deref()) {
+    let (name, home, job) = match find_job_profile(&state, &id, query.profile.as_deref()) {
         Ok(found) => found,
         Err(e) => return trigger_envelope(e).await,
     };
-    let job = match store.get_job(&id) {
-        Ok(Some(job)) => job,
-        Ok(None) => return trigger_envelope(not_found("no such cron job")).await,
-        Err(e) => return trigger_envelope(server_err(format!("get cron job: {e}"))).await,
-    };
-    drop(store);
     let port = state.cron_turn_port().unwrap_or_else(|| {
         crate::cron_ticker::production_port(
             &root_of(&state),
@@ -4587,9 +4638,9 @@ pub async fn toggle_skill(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
+    let _lock = match lock_profile_config(&home) {
         Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
+        Err(e) => return e,
     };
     let mut config = match read_config_file(&home) {
         Ok(config) => config,
@@ -6322,6 +6373,82 @@ mod tests {
         assert_eq!(body["deleted"], 1, "{body}");
         assert_eq!(body["skipped_active"], json!([]), "{body}");
         assert!(store_session_ids(&other_home).is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_delete_preserves_inflight_session_and_its_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("busy", "tui")],
+            &[("busy", "user", "keep me")],
+        );
+        let inflight = state.track_inflight_session(dir.path(), "busy");
+        let uri = "/api/sessions/busy".parse::<axum::http::Uri>().unwrap();
+
+        let response =
+            delete_session(State(state.clone()), uri.clone(), AxPath("busy".into())).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let store = hermes_store::ReadOnlyStore::open_read_only(&state_db_of(dir.path())).unwrap();
+        assert_eq!(
+            store
+                .load_messages(&hermes_contracts::SessionId::new("busy"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        drop(inflight);
+        let response = delete_session(State(state), uri, AxPath("busy".into())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(store_session_ids(dir.path()).is_empty());
+    }
+
+    /// Recheck fence (X11): a session registered between the
+    /// in-transaction snapshot and the deletes (simulated by the
+    /// test seam firing inside the transaction, after
+    /// partitioning) is fenced by the recheck — never deleted —
+    /// while an unregistered sibling still deletes.
+    #[tokio::test]
+    async fn session_bulk_delete_recheck_fences_session_registered_mid_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(
+            dir.path(),
+            &[("race", "tui"), ("idle", "tui")],
+            &[("race", "user", "hi race"), ("idle", "user", "hi idle")],
+        );
+        // End every row long ago so only the registry can fence.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs_f64();
+        {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET ended_at = ?1", [now - 3600.0])?;
+                    Ok(())
+                })
+                .expect("end sessions");
+        }
+        assert!(!state.has_inflight_session(dir.path(), "race"));
+        let resp =
+            bulk_delete_sessions_inner(state.clone(), json!({ "ids": ["race", "idle"] }), || {
+                state.register_inflight_session(dir.path(), "race")
+            });
+        let status = resp.status();
+        let body = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(body["skipped_active"], json!(["race"]), "{body}");
+        assert_eq!(
+            store_session_ids(dir.path()),
+            vec!["race".to_owned()],
+            "the mid-transaction registration fences its session"
+        );
     }
 
     /// Named-profile symlink confinement (G): a `profiles/<name>`

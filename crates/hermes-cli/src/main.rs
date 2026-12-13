@@ -1094,6 +1094,45 @@ fn resolve_pending_resume(
     Ok(())
 }
 
+/// Read-only resume pre-resolution (Hexe #7 resume precedence):
+/// resolve a deferred `--resume`/`-c` request against the
+/// profile's read-only session store BEFORE any writer store is
+/// constructed, so a bad session id refuses without creating or
+/// migrating `state.db`. Callers run
+/// [`credential_preflight_only`] first (keyless protection kept —
+/// Python resolves resume before its credential gate; that
+/// divergence is retained deliberately, see the helper doc), then
+/// this lookup, then the writer-backed build.
+///
+/// Returns `Ok(Some(id))` for a found session, `Ok(None)` when no
+/// resume was requested OR when a `--create-if-missing` named
+/// miss must be created later on the writer (the request stays in
+/// `resolved.resume_request` for [`resolve_pending_resume`] to
+/// create the titled session post-open). Any other miss is
+/// `Err` with the same named message `resolve_pending_resume`
+/// would have produced.
+fn resolve_resume_read_only(
+    db_path: &Path,
+    resolved: &ResolvedChatFlags,
+) -> Result<Option<String>, String> {
+    let Some(request) = &resolved.resume_request else {
+        return Ok(None);
+    };
+    match resolve_resume_session(db_path, request, resolved.in_dir.as_deref()) {
+        Ok(id) => Ok(Some(id)),
+        Err(error) => match request {
+            ResumeRequest::ByName(_) if resolved.create_if_missing => Ok(None),
+            ResumeRequest::Latest if resolved.create_if_missing => Err(format!(
+                "--create-if-missing requires a session name: `-c <name> --create-if-missing`\n{error}"
+            )),
+            ResumeRequest::ByName(_) => Err(format!(
+                "{error} Use 'hermes sessions list' to see available sessions, or pass --create-if-missing to start a new session with that title."
+            )),
+            ResumeRequest::Latest => Err(error),
+        },
+    }
+}
+
 /// Mint a fresh session id for `--create-if-missing` (no uuid dep in
 /// this crate): time-nanos x pid x process counter, collision-checked
 /// against the store.
@@ -2436,14 +2475,21 @@ fn scan_arg_roles(raw: &[String]) -> ArgRoleScan {
         // flags are consumed by their own branches below and never
         // reach here, and the `--` break above ends the scan.
         if before_head && (flag == "-p" || flag == "--profile") {
-            if scan.profile.is_none() {
-                scan.profile = if let Some((_, value)) = token.split_once('=') {
-                    Some(value.to_owned())
-                } else {
-                    raw.get(i + 1).cloned()
-                };
-            }
-            i += if token.contains('=') { 1 } else { 2 };
+            let (value, consumed) = if let Some((_, value)) = token.split_once('=') {
+                (Some(value), 1)
+            } else {
+                (raw.get(i + 1).map(String::as_str), 2)
+            };
+            let Some(value) = value.filter(|value| !value.is_empty() && !value.starts_with('-'))
+            else {
+                // Leave invalid leading flags to clap rather than letting a
+                // later raw verb run after a global flag was consumed as data.
+                scan.leading_deferred = true;
+                scan.deferred = true;
+                break;
+            };
+            scan.profile.get_or_insert_with(|| value.to_owned());
+            i += consumed;
             continue;
         }
         if before_head
@@ -2907,6 +2953,12 @@ fn unknown_subverb_notice(phrase: &str) -> String {
     )
 }
 
+struct TailsAInvocation {
+    head: String,
+    handler_args: Vec<String>,
+    trailing_profile: Option<String>,
+}
+
 /// Pre-scan raw argv for an unknown sub-verb under a known
 /// subcommand head and return the `{head} {subverb}` phrase
 /// when it should be refused honestly. Mirrors
@@ -2919,7 +2971,8 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// the shared [`scan_arg_roles`] parser (head-position
 /// `-p`/`--profile` selections and leading legacy flags are
 /// consumed as global tokens) and return it with the remaining
-/// argv verbatim when the head is one of the delivered
+/// argv (cleaned of any trailing global profile, see below)
+/// when the head is one of the delivered
 /// raw-argv verbs (`send`, `fallback`, `worktree`, bare
 /// `migrate`, `lsp`, or `config migrate`). `--help`/`--`
 /// before the head, a query-carrying flag before the head
@@ -2927,35 +2980,64 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// flags, and non-owned heads (including other `config`
 /// sub-verbs) return `None` so the existing clap/prescan flow
 /// owns them unchanged.
-fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
-    // One shared token-role parser (see [`scan_arg_roles`]):
-    // only profile flags in head position (before the head
-    // word) are stripped. Everything after the head word is
-    // the subcommand's own argv, passed through verbatim —
-    // including `-p`/`--profile` spellings that are option
-    // values or subcommand flags there, and a `--`
-    // terminator, which stops any head-position stripping.
+/// The parsed invocation includes the cleaned handler arguments and
+/// any trailing global profile. Leading (head-position) profile
+/// tokens are stripped by the shared scan as before; a trailing
+/// GLOBAL `--profile`/`-p` anywhere in the handler args (flag
+/// position, before `--`) is additionally extracted by
+/// [`cli_tails_a::extract_global_profile`] and returned so the
+/// dispatch resolves THAT profile's home instead of silently
+/// applying to the default (Hexe #7 raw-profile; clap's
+/// `--profile` is global). Option-value spellings (`send --file
+/// -pfoo`) and tokens after `--` pass through verbatim.
+fn tails_a_invocation_checked(raw: &[String]) -> Result<Option<TailsAInvocation>, String> {
     let scan = scan_arg_roles(raw);
     if scan.leading_deferred || scan.query_before_head {
-        return None;
+        return Ok(None);
     }
-    let head_idx = scan.head_idx?;
+    let Some(head_idx) = scan.head_idx else {
+        return Ok(None);
+    };
     let head = raw[head_idx].to_ascii_lowercase();
     if !matches!(
         head.as_str(),
         "send" | "fallback" | "worktree" | "migrate" | "lsp" | "config"
     ) {
-        return None;
+        return Ok(None);
     }
     let rest: Vec<String> = raw[head_idx + 1..].to_vec();
+    let (trailing_profile, rest) = cli_tails_a::extract_global_profile(&head, &rest)?;
     if head == "config"
         && !rest
             .first()
             .is_some_and(|s| s.eq_ignore_ascii_case("migrate"))
     {
-        return None;
+        return Ok(None);
     }
-    Some((head, rest))
+    Ok(Some(TailsAInvocation {
+        head,
+        handler_args: rest,
+        trailing_profile,
+    }))
+}
+
+#[cfg(test)]
+fn tails_a_invocation_full(raw: &[String]) -> Option<(String, Vec<String>, Option<String>)> {
+    tails_a_invocation_checked(raw)
+        .ok()
+        .flatten()
+        .map(|invocation| {
+            (
+                invocation.head,
+                invocation.handler_args,
+                invocation.trailing_profile,
+            )
+        })
+}
+
+#[cfg(test)]
+fn tails_a_invocation(raw: &[String]) -> Option<(String, Vec<String>)> {
+    tails_a_invocation_full(raw).map(|(head, rest, _profile)| (head, rest))
 }
 
 /// Global-refusal gate for the raw (tails-A) dispatch (Hexe #6
@@ -3062,7 +3144,7 @@ struct ImportArgs {
     /// the backup's copies at publish time (upstream `--keep-host`).
     #[arg(
         long = "keep-host",
-        help = "keep this host's config.yaml, .env, and auth.json instead of the backup's copies (applies at publish)"
+        help = "keep this host's config.yaml, .env, auth.json, and corrupt auth backups when present (applies at publish)"
     )]
     keep_host: bool,
     /// With `--keep-host`: switch every messaging bot in the backup
@@ -6042,41 +6124,47 @@ enum ChatTransportPreflight {
     LegacyOpenAi { flag_key: bool, flag_base_url: bool },
 }
 
-fn build_chat_context_preflight<E: hermes_home::EnvSource>(
+struct PreparedChatContext {
+    paths: EffectivePaths,
+    secrets: Arc<ProfileSecrets>,
+    model: String,
+}
+
+/// Credential preflight WITHOUT opening any store (Hexe #7
+/// resume precedence): resolves the profile paths/secrets/model
+/// in memory and runs the transport-credential check only —
+/// no `state.db` is created, migrated, or even opened. Chat
+/// dispatch calls this first (keyless protection: a missing key
+/// refuses before ANY store work, including the read-only resume
+/// lookup), then resolves `--resume` read-only
+/// ([`resolve_resume_read_only`]), and only then builds the
+/// writer-backed context. Precedence note: Python resolves
+/// latest/named resume BEFORE its credential gate; this build
+/// deliberately keeps the credential gate first (divergence
+/// retained) so a keyless invocation never touches a store —
+/// but with credentials present a bad resume now refuses before
+/// the writer opens, instead of mutating the DB first.
+fn credential_preflight_only<E: hermes_home::EnvSource>(
     resolver: &HomeResolver<E>,
     profile: &str,
-    preflight: Option<ChatTransportPreflight>,
-) -> Result<ChatContext, String> {
-    // Default-profile home resolution lands on ~/.hermes, the Python
-    // install home, whose state.db the store rightly refuses to open.
-    // Degrade gracefully: keep Rust data in the sibling ~/.hermes-rs
-    // root instead of failing bare `hermes` on a Python machine.
+    preflight: &Option<ChatTransportPreflight>,
+) -> Result<PreparedChatContext, String> {
     let paths = effective_profile_paths(resolver, profile)?;
-    if let Some(python_root) = &paths.python_root {
+    if paths.python_root.is_some() {
+        // Mirror the builder's home creation; the fallback NOTICE
+        // prints once, from the builder, on the success path.
         std::fs::create_dir_all(&paths.profile_home).map_err(|e| e.to_string())?;
-        note_python_live_fallback(python_root, &paths.root);
     } else {
         resolver
             .ensure_profile_home(profile)
             .map_err(|e| e.to_string())?;
     }
-    // Layered defaults as an in-memory snapshot (no process-env
-    // mutation): captured shell env wins, then the Rust profile's
-    // own `.env`, then the Python home's `.env` fills whatever is
-    // still unset (keys only; the Python DB is never touched).
     let secrets = Arc::new(ProfileSecrets::load_from_process_env(
         &paths.profile_home,
         paths.python_root.as_deref(),
     ));
     let model = resolve_chat_model(&paths.profile_home, paths.python_root.as_deref(), &secrets);
-    let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
-    let context_length =
-        resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
-    let skills_roots = skills_roots_for_paths(&paths);
-    // Attended one-shot preflight (R6): the same missing-key
-    // refusal the turn would hit later, but BEFORE the state
-    // DB opens — nothing is created or touched on refusal.
-    if let Some(preflight) = &preflight {
+    if let Some(preflight) = preflight {
         match preflight {
             ChatTransportPreflight::Standard {
                 model_override,
@@ -6108,6 +6196,38 @@ fn build_chat_context_preflight<E: hermes_home::EnvSource>(
             }
         }
     }
+    Ok(PreparedChatContext {
+        paths,
+        secrets,
+        model,
+    })
+}
+
+fn build_chat_context_preflight<E: hermes_home::EnvSource>(
+    resolver: &HomeResolver<E>,
+    profile: &str,
+    preflight: Option<ChatTransportPreflight>,
+) -> Result<ChatContext, String> {
+    let prepared = credential_preflight_only(resolver, profile, &preflight)?;
+    build_prepared_chat_context(profile, prepared)
+}
+
+fn build_prepared_chat_context(
+    profile: &str,
+    prepared: PreparedChatContext,
+) -> Result<ChatContext, String> {
+    let PreparedChatContext {
+        paths,
+        secrets,
+        model,
+    } = prepared;
+    if let Some(python_root) = &paths.python_root {
+        note_python_live_fallback(python_root, &paths.root);
+    }
+    let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
+    let context_length =
+        resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
+    let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
@@ -8885,6 +9005,41 @@ struct ContextDelegateTurnFn {
     unattended: bool,
 }
 
+static DELEGATE_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct DelegateChildRegistration<'a> {
+    session_id: &'a str,
+    inbox: Arc<hermes_agent::SteerInbox>,
+}
+
+impl<'a> DelegateChildRegistration<'a> {
+    fn new(
+        session_id: &'a str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Self, String> {
+        let _lock = DELEGATE_REGISTRATION_LOCK.lock().unwrap();
+        if hermes_agent::child_registry().is_live(session_id) {
+            return Err("the previous child generation is still registered".to_owned());
+        }
+        Ok(Self {
+            session_id,
+            inbox: hermes_agent::register_child(session_id, cancel),
+        })
+    }
+}
+
+impl Drop for DelegateChildRegistration<'_> {
+    fn drop(&mut self) {
+        let _lock = DELEGATE_REGISTRATION_LOCK.lock().unwrap();
+        if hermes_agent::child_registry()
+            .inbox_for(self.session_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &self.inbox))
+        {
+            hermes_agent::unregister_child(self.session_id);
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl hermes_cron::TurnFn for ContextDelegateTurnFn {
     async fn run_turn(
@@ -8902,7 +9057,7 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
         // iterations); unregistered when the turn settles so a
         // steer to a finished child fails by name instead of
         // queueing into the void.
-        let inbox = hermes_agent::register_child(&ctx.session_id, cancel.clone());
+        let child = DelegateChildRegistration::new(&ctx.session_id, cancel.clone())?;
         let turn = run_one_turn_inner_ex_steer(
             &ctx,
             prompt,
@@ -8910,15 +9065,13 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             &self.overrides,
             &DELEGATE_BLOCKED_TOOLS,
             self.unattended,
-            Some(inbox),
+            Some(child.inbox.clone()),
         );
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             result = turn => result,
             _ = cancel.cancelled() => Err("delegate cancelled before completion".to_owned()),
-        };
-        hermes_agent::unregister_child(&ctx.session_id);
-        result
+        }
     }
 
     /// Phase-1 spawn stamps from this turn's CURRENT resolution:
@@ -8939,13 +9092,32 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             &self.ctx.model,
         )
         .ok()?;
-        let digest = delegate_endpoint_digest(&self.ctx, wire);
+        let effective = hermes_agent::turn_factory::effective_primary_endpoint_digest(
+            &self.ctx.model,
+            &self.ctx.profile_home,
+            &self.ctx.secrets,
+            self.overrides.provider.as_deref(),
+        );
+        let digest = effective
+            .clone()
+            .unwrap_or_else(|| delegate_endpoint_digest(&self.ctx, wire));
+        let endpoint_source = if effective.is_some() {
+            "effective-primary-rung"
+        } else {
+            "nominal-base-resolution"
+        };
         let route_json = serde_json::json!({
             "wire": wire.label(),
             "provider": wire.label(),
             "model": self.ctx.model,
             "endpoint_sha256": digest,
             "explicit_provider": self.overrides.provider.is_some(),
+            // Hexe #7 M10: the digest covers the effective first
+            // serving rung's base when a primary rung can serve
+            // (`effective-primary-rung`); only when no rung can
+            // serve does it fall back to the nominal resolution
+            // `make_transport_with_provider` starts from.
+            "endpoint_source": endpoint_source,
         })
         .to_string();
         Some(hermes_cron::store::DelegationStamps {
@@ -8956,9 +9128,21 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             provider: Some(wire.label().to_owned()),
             endpoint_sha256: Some(digest),
             route_json: Some(route_json),
-            cwd: std::env::current_dir()
-                .ok()
-                .map(|dir| dir.to_string_lossy().into_owned()),
+            // Hexe #7 M10: stamp the CANONICAL spawn cwd so a
+            // `continue` can verify the workspace is unchanged
+            // (a missing or swapped/symlink-redirected dir must
+            // refuse by name instead of silently falling back to
+            // the process cwd). When no cwd can be recorded at
+            // spawn, stamp the empty sentinel: `continue` then
+            // uses the parent cwd EXPLICITLY (recorded absent),
+            // distinct from a stamped path that went missing.
+            cwd: Some(
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|dir| dir.canonicalize().ok())
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
             // Phase-2 identity is minted/stamped by the runner at
             // spawn, never probed from the turn seam.
             subagent_id: None,
@@ -8987,6 +9171,15 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
     /// `endpoint_identity` re-resolution at continue). Only the
     /// digest leaves this function — never the URL.
     fn delegate_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
+        hermes_agent::turn_factory::effective_primary_endpoint_digest(
+            model,
+            &self.ctx.profile_home,
+            &self.ctx.secrets,
+            Some(provider),
+        )
+    }
+
+    fn delegate_nominal_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
         let wire = judge_wire_for(provider, model)?;
         Some(delegate_endpoint_digest(&self.ctx, wire))
     }
@@ -9012,10 +9205,7 @@ impl hermes_cron::TurnFn for ContextDelegateTurnFn {
             ctx.model = model.clone();
         }
         if let Some(cwd) = &replay.cwd {
-            let dir = PathBuf::from(cwd);
-            if dir.is_dir() {
-                ctx.gate_workspace = Some(dir);
-            }
+            ctx.gate_workspace = Some(PathBuf::from(cwd));
         }
         let mut overrides = self.overrides.clone();
         if replay.provider.is_some() {
@@ -9069,14 +9259,23 @@ fn delegate_turn_fn_for(
 }
 
 /// sha256 hex digest of the base URL the chat transport
-/// resolves for `wire` under `ctx` — the exact resolution
-/// `make_transport_with_provider` performs at construction
-/// (`turn_factory.rs`): the Anthropic wire takes the configured
-/// `model.base_url` as its aux base, then `resolve_judge_base`
-/// applies aux > env (`HERMES_LLM_BASE_URL`, OpenAI wire only) >
-/// config > provider default. Only the digest is returned; the
-/// base URL (which may carry a key) never leaves this function
-/// (upstream `resumable.endpoint_identity`).
+/// resolves for `wire` under `ctx` — the nominal resolution
+/// `make_transport_with_provider` starts from (`turn_factory.rs`):
+/// the Anthropic wire takes the configured `model.base_url` as
+/// its aux base, then `resolve_judge_base` applies aux > env
+/// (`HERMES_LLM_BASE_URL`, OpenAI wire only) > config > provider
+/// default. Only the digest is returned; the base URL (which may
+/// carry a key) never leaves this function (upstream
+/// `resumable.endpoint_identity`).
+///
+/// This NOMINAL digest is the fallback identity: at spawn and
+/// at continue, `effective_primary_endpoint_digest`
+/// (`turn_factory`) is tried first (Hexe #7 M10 — a pooled
+/// row's own `base_url` replaces the nominal base for its
+/// rung, and pool ordering picks the serving rung), and this
+/// helper supplies the digest only when that hook returns
+/// `None` (no primary rung can serve). HTTP redirects remain
+/// unknowable pre-request.
 fn delegate_endpoint_digest(ctx: &ChatContext, wire: JudgeWire) -> String {
     let aux_base = match wire {
         JudgeWire::Anthropic => {
@@ -9182,7 +9381,7 @@ const DELEGATE_UNSUPPORTED_ACTIONS: [&str; 0] = [];
 /// the injected child-turn seam and are awaited synchronously in
 /// this build (upstream top-level calls run in the background);
 /// children never receive the blocked tools above. Live control:
-/// the runner is shared for this registry's lifetime, so
+/// active tasks share the same store for this registry, so
 /// `action='stop'` really fires a running child's cancellation
 /// token; `list`/`status` read this conversation's persisted
 /// delegation records. Child turns register in the process-wide
@@ -9238,17 +9437,10 @@ fn register_delegate_tool(
             "required": []
         }),
     };
-    // One shared executor runner per registry: its
-    // cancellation-token map is what makes action='stop' real
-    // for children this registry spawned (a per-call runner
-    // would lose the token), and the cell is released once no
-    // delegation is live (see `delegate_drop_runner_if_idle`).
-    // Read paths (`list`/`status`/`steer` row checks) do NOT go
-    // through this runner when it is uncached — they use
-    // `delegate_records_readonly`, which never opens or caches
-    // the writer store just to read (Hexe #5 M6).
-    let runner_cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    // Calls and executor tasks own the store and its cancellation map.
+    // The registry only borrows it, so even a child that exits after its
+    // caller has timed out releases the writer flock on its last use.
+    let runner_cell = Arc::new(DelegateStoreSlot::default());
     let handler = hermes_tools::handler_fn(move |args: serde_json::Value| {
         let home = home.clone();
         let parent_session = parent_session.clone();
@@ -9268,29 +9460,24 @@ fn delegate_tool_error(message: impl Into<String>) -> serde_json::Value {
     serde_json::json!({"success": false, "error": message.into()})
 }
 
-/// `delegate_task` dispatch: validate the batch, spawn every task
-/// through the delegation runner, then wait each to a terminal
-/// state (bounded). Per-task failures ride in `results`; batch
-/// validation failures change nothing.
-/// The registry-lifetime shared runner, opened lazily over the
-/// profile's `cron.db` (retried on the next call when the open
-/// fails, so a transient store failure stays an honest per-call
-/// error instead of a poisoned cell).
+type DelegateStoreSlot = std::sync::Mutex<std::sync::Weak<hermes_cron::CronStore>>;
+
+/// Reuse the live store's cancellation map or open a new writer lazily.
 fn delegate_runner_for(
     profile_home: &Path,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
-) -> Result<Arc<hermes_cron::DelegateRunner>, String> {
+    cell: &DelegateStoreSlot,
+) -> Result<hermes_cron::DelegateRunner, String> {
     let mut slot = cell
         .lock()
         .map_err(|_| "delegate_task: delegation runner lock poisoned".to_owned())?;
-    if let Some(runner) = slot.as_ref() {
-        return Ok(runner.clone());
+    if let Some(store) = slot.upgrade() {
+        return Ok(hermes_cron::DelegateRunner::new(store));
     }
-    let store = hermes_cron::CronStore::open(&profile_home.join("cron.db"))
+    let store = hermes_cron::CronStore::try_open(&profile_home.join("cron.db"))
         .map_err(|e| format!("delegate_task: cannot open delegation store: {e}"))?;
-    let runner = Arc::new(hermes_cron::DelegateRunner::new(Arc::new(store)));
-    *slot = Some(runner.clone());
-    Ok(runner)
+    let store = Arc::new(store);
+    *slot = Arc::downgrade(&store);
+    Ok(hermes_cron::DelegateRunner::new(store))
 }
 
 /// Named refusal/error payload listing what this build supports.
@@ -9311,106 +9498,13 @@ fn delegate_not_live_error(sid: &str) -> serde_json::Value {
     ))
 }
 
-/// The cached executor runner, if one is already open in this
-/// process — peeking only, never opening a new store.
-fn delegate_cached_runner(
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
-) -> Option<Arc<hermes_cron::DelegateRunner>> {
-    cell.lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().map(Arc::clone))
-}
-
-/// Stored-string form → [`hermes_cron::DelegationState`],
-/// mirroring `hermes-cron`'s private row decoder (unknown
-/// strings read as `Pending`).
-fn delegation_state_from_stored(s: &str) -> hermes_cron::DelegationState {
-    match s {
-        "running" => hermes_cron::DelegationState::Running,
-        "done" => hermes_cron::DelegationState::Done,
-        "failed" => hermes_cron::DelegationState::Failed,
-        "cancelled" => hermes_cron::DelegationState::Cancelled,
-        _ => hermes_cron::DelegationState::Pending,
-    }
-}
-
-/// Read delegation records WITHOUT opening (or caching) the
-/// `cron.db` writer store on the read path (Hexe #5 M6, Hexe #6
-/// delegation timeout): a cached executor reuses its
-/// already-open store; otherwise the records are read through
-/// the session store's never-create read-only door
-/// (`ReadOnlyStore::open_read_only`: sqlite `mode=ro`, no flock,
-/// no schema init, no lock file) and never cached in the runner
-/// cell — so a bare `list`/`status` neither blocks behind nor
-/// steals the writer lock, including while another process
-/// holds the writer. A missing `cron.db` reads as zero records
-/// and creates nothing.
+/// Read persisted rows through the same never-create reader as the dashboard.
 fn delegate_records_readonly(
     profile_home: &Path,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
 ) -> Result<Vec<hermes_cron::DelegationRecord>, String> {
-    if let Some(runner) = delegate_cached_runner(cell) {
-        return runner
-            .list_records()
-            .map_err(|e| format!("delegate_task: cannot read delegations: {e}"));
-    }
-    let db_path = profile_home.join("cron.db");
-    if !db_path.exists() {
-        return Ok(Vec::new());
-    }
-    let store = hermes_store::ReadOnlyStore::open_read_only(&db_path)
-        .map_err(|e| format!("delegate_task: cannot open delegation store read-only: {e}"))?;
-    let rows = store
-        .with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, prompt, parent_session, state, result_text, error, \
-                        created_ts, started_ts, finished_ts, child_session_id, goal, \
-                        context, toolsets_json, model, provider, endpoint_sha256, \
-                        route_json, cwd, claim_owner, subagent_id, root_session \
-                        FROM delegations \
-                        ORDER BY created_ts DESC, rowid DESC",
-            )?;
-            let mapped = stmt.query_map([], |row| {
-                // Read-only mirror of hermes-cron's row decoder
-                // (stamp columns included so ownership/claim reads
-                // see the same record the writer store would return;
-                // a database predating the stamp columns errors here
-                // exactly as the old select did for child_session_id).
-                let toolsets: Option<Vec<String>> = row
-                    .get::<_, Option<String>>(12)?
-                    .and_then(|json| serde_json::from_str(&json).ok());
-                Ok(hermes_cron::DelegationRecord {
-                    id: row.get(0)?,
-                    prompt: row.get(1)?,
-                    parent_session: row.get(2)?,
-                    state: delegation_state_from_stored(&row.get::<_, String>(3)?),
-                    result_text: row.get(4)?,
-                    error: row.get(5)?,
-                    created_ts: row.get(6)?,
-                    started_ts: row.get(7)?,
-                    finished_ts: row.get(8)?,
-                    child_session_id: row.get(9)?,
-                    goal: row.get(10)?,
-                    context: row.get(11)?,
-                    toolsets,
-                    model: row.get(13)?,
-                    provider: row.get(14)?,
-                    endpoint_sha256: row.get(15)?,
-                    route_json: row.get(16)?,
-                    cwd: row.get(17)?,
-                    claim_owner: row.get(18)?,
-                    subagent_id: row.get(19)?,
-                    root_session: row.get(20)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in mapped {
-                out.push(row?);
-            }
-            Ok(out)
-        })
-        .map_err(|e| format!("delegate_task: cannot list delegations: {e}"))?;
-    Ok(rows)
+    hermes_cron::CronReader::open(&profile_home.join("cron.db"))
+        .and_then(|reader| reader.list_delegations())
+        .map_err(|e| format!("delegate_task: cannot read delegations: {e}"))
 }
 
 /// This conversation's owned delegation row for `sid`, if any.
@@ -9424,49 +9518,10 @@ fn delegate_records_readonly(
 fn delegate_owned_row(
     profile_home: &Path,
     parent_session: &str,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     sid: &str,
 ) -> Result<Option<hermes_cron::DelegationRecord>, String> {
-    let rows = delegate_records_readonly(profile_home, cell)?;
+    let rows = delegate_records_readonly(profile_home)?;
     Ok(hermes_cron::delegate::resolve_delegation_ref(&rows, sid, parent_session).cloned())
-}
-
-/// Release the shared runner (and its store's exclusive writer
-/// flock) once no delegation is pending/running AND no child
-/// task is still live in the child registry, so short-lived
-/// `CronStore::open` callers (cronjob tool, tests) never block
-/// behind an idle registry. Row state alone is not enough
-/// (Hexe #6 delegation timeout): a timed-out child's row is
-/// CAS-marked terminal (`cancelled`) while the child task may
-/// still be live (the named zombie in
-/// `delegate_settle_after_timeout`) — evicting then would drop
-/// the runner and its cancellation-token map while the child
-/// lives, so a second cancel could never reach it. While any
-/// child is live the runner — and its token — stay registered.
-fn delegate_drop_runner_if_idle(
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
-) {
-    let Ok(mut slot) = cell.lock() else {
-        return;
-    };
-    let Some(runner) = slot.as_ref() else {
-        return;
-    };
-    let any_live = runner
-        .list_records()
-        .map(|rows| {
-            rows.iter().any(|row| {
-                !row.state.is_terminal()
-                    || row
-                        .child_session_id
-                        .as_deref()
-                        .is_some_and(|session| hermes_agent::child_registry().is_live(session))
-            })
-        })
-        .unwrap_or(false);
-    if !any_live {
-        *slot = None;
-    }
 }
 
 /// Grace for a timed-out child to confirm its exit after the
@@ -9479,8 +9534,7 @@ const DELEGATE_TIMEOUT_CONFIRM_GRACE_SECS: u64 = 5;
 /// (CAS to `cancelled` + fire the token), then confirm —
 /// row-terminal AND, when the child session is registered,
 /// no longer live in the child registry. Returns the settled
-/// state and an honest detail: kill-confirmed (slot releasable
-/// via `delegate_drop_runner_if_idle`) or a named zombie
+/// state and an honest detail: kill-confirmed or a named zombie
 /// (slot stays occupied until the child exits). Never spins
 /// forever: every wait is bounded by `grace`.
 async fn delegate_settle_after_timeout(
@@ -9491,16 +9545,20 @@ async fn delegate_settle_after_timeout(
     let _ = runner.cancel(id);
     match runner.wait(id, grace).await {
         Ok(result) if result.state.is_terminal() => {
-            if let Some(child_session) = &result.child_session_id
-                && hermes_agent::child_registry().is_live(child_session)
-            {
+            let is_live = || {
+                runner.is_task_active(id)
+                    || result
+                        .child_session_id
+                        .as_deref()
+                        .is_some_and(|session| hermes_agent::child_registry().is_live(session))
+            };
+            if is_live() {
                 let deadline = Instant::now() + grace;
-                while hermes_agent::child_registry().is_live(child_session)
-                    && Instant::now() < deadline
-                {
+                while is_live() && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                if hermes_agent::child_registry().is_live(child_session) {
+                if is_live() {
+                    let child_session = result.child_session_id.as_deref().unwrap_or(id);
                     return (
                         result.state,
                         format!(
@@ -9585,13 +9643,12 @@ fn delegate_required_message(
 fn delegate_list_payload(
     profile_home: &Path,
     parent_session: &str,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     action: &str,
     args: &serde_json::Value,
 ) -> serde_json::Value {
     // Read-only path (M6): never opens or caches the writer
     // store just to list — see `delegate_records_readonly`.
-    let rows = match delegate_records_readonly(profile_home, cell) {
+    let rows = match delegate_records_readonly(profile_home) {
         Ok(rows) => rows,
         Err(e) => return delegate_action_error(e),
     };
@@ -9667,7 +9724,7 @@ fn delegate_list_payload(
 fn delegate_stop_payload(
     profile_home: &Path,
     parent_session: &str,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    cell: &DelegateStoreSlot,
     args: &serde_json::Value,
 ) -> serde_json::Value {
     let sid = match delegate_required_sid(args, "stop") {
@@ -9677,7 +9734,7 @@ fn delegate_stop_payload(
     // Ownership/state read stays on the read-only path; the
     // writer executor opens only when a live row must actually
     // be cancelled (its token map is what stop fires).
-    let row = match delegate_owned_row(profile_home, parent_session, cell, &sid) {
+    let row = match delegate_owned_row(profile_home, parent_session, &sid) {
         Ok(row) => row,
         Err(e) => return delegate_action_error(e),
     };
@@ -9724,7 +9781,6 @@ fn delegate_stop_payload(
 fn delegate_steer_payload(
     profile_home: &Path,
     parent_session: &str,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
     let sid = match delegate_required_sid(args, "steer") {
@@ -9737,7 +9793,7 @@ fn delegate_steer_payload(
     };
     // Steer is a registry push, not a DB write: the row read
     // stays on the read-only path and no writer opens.
-    let row = match delegate_owned_row(profile_home, parent_session, cell, &sid) {
+    let row = match delegate_owned_row(profile_home, parent_session, &sid) {
         Ok(row) => row,
         Err(e) => return delegate_action_error(e),
     };
@@ -9804,8 +9860,8 @@ fn delegate_steer_payload(
 ///    the latest row owned by this conversation (exact stamped
 ///    parent OR stamped ancestor `root_session`); a phase-1
 ///    delegation id still names its exact row. A legacy source
-///    row without a stable id is backfilled (minted + persisted)
-///    before proceeding. A live child gets the steer-pointer
+///    row without a stable id is backfilled when its successor
+///    is published. A live child gets the steer-pointer
 ///    refusal.
 /// 3. Transcript: a probed-empty saved transcript refuses by name
 ///    (upstream `_start`); a seam that cannot probe keeps the
@@ -9818,10 +9874,15 @@ fn delegate_steer_payload(
 ///    slug only, never a URL or digest value) with the
 ///    spawn-a-new-task fix.
 /// 5. Replay turn: stamped model/provider with toolsets =
-///    stamped ∩ current parent expanded, cwd = stamped dir when
-///    it still exists else the process cwd — built per call
-///    through the seam's replay turn, not the registration-time
-///    cloned factory.
+///    stamped ∩ current parent expanded, cwd = the stamped
+///    canonical dir verified unchanged (missing or
+///    changed-workspace refuses by name; recorded-absent and
+///    legacy unstamped rows use the parent cwd explicitly) —
+///    built per call through the seam's replay turn, not the
+///    registration-time cloned factory. The result payload's
+///    `success` reflects the resumed child's outcome: a
+///    failed/cancelled (or unsettled) child reports
+///    `success: false` with its state, never a blanket success.
 ///
 /// System prompt: the agent loop's `seed_system_once` skips
 /// seeding when messages already exist, so with a non-empty
@@ -9840,7 +9901,7 @@ async fn delegate_continue_payload(
     profile_home: &Path,
     parent_session: &str,
     delegate_turn: &Option<DelegateTurnFactory>,
-    cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    cell: &DelegateStoreSlot,
     args: &serde_json::Value,
 ) -> serde_json::Value {
     let sid = match delegate_required_sid(args, "continue") {
@@ -9861,22 +9922,8 @@ async fn delegate_continue_payload(
     // delegation id its exact row. Unknown or unowned resolves
     // to the same named not-found refusal phase 1 used (and no
     // claim is ever taken on a stranger's row).
-    let source = match runner.resolve_owned(&sid, parent_session) {
-        Ok(Some(row)) => row,
-        Ok(None) => {
-            return delegate_action_error(format!(
-                "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
-                 (unknown id, not yours, or no longer retained). Spawn a new task instead."
-            ));
-        }
-        Err(e) => return delegate_action_error(e.to_string()),
-    };
-    let source_id = source.id.clone();
-    // Legacy backfill: a source row predating stable identity
-    // mints + persists its subagent_id on this first continue, so
-    // the resumed generation (and every later one) shares it.
-    let effective_sid = match runner.ensure_subagent_id(&source_id) {
-        Ok(Some(sa)) => sa,
+    let source_id = match runner.resolve_owned(&sid, parent_session) {
+        Ok(Some(row)) => row.id,
         Ok(None) => {
             return delegate_action_error(format!(
                 "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
@@ -9899,37 +9946,72 @@ async fn delegate_continue_payload(
         }
         Err(e) => return delegate_action_error(e.to_string()),
     };
-    // Claim FIRST (upstream `resumable.claim`): one guarded UPDATE
-    // on the terminal source row. The token is minted per call and
-    // never printed.
+    use hermes_cron::store::DelegationContinueClaim as Claim;
     let claim_token = delegate_child_session_id();
-    let claimed = match runner.claim_continue(&source_id, &claim_token) {
-        Ok(claimed) => claimed,
+    match runner.claim_continue_status(&source_id, &claim_token) {
+        Ok(Claim::Claimed) => {}
+        Ok(Claim::Superseded) => {
+            let latest = match runner.list_records() {
+                Ok(rows) => rows
+                    .into_iter()
+                    .find(|row| {
+                        row.child_session_id.as_deref() == Some(spec.child_session_id.as_str())
+                    })
+                    .filter(|row| hermes_cron::delegate::record_owned_by(row, parent_session)),
+                Err(e) => {
+                    return delegate_action_error(format!(
+                        "Delegation '{sid}' has a newer generation. Cannot look it up: {e}"
+                    ));
+                }
+            };
+            let guidance = match &latest {
+                Some(row) if row.subagent_id.is_some() => {
+                    "Continue the child using its stable subagent id or latest delegation id."
+                }
+                Some(_) => "Continue the child using its latest delegation id.",
+                None => "The newer generation is unavailable from this conversation.",
+            };
+            let mut payload = delegate_action_error(format!(
+                "Delegation '{sid}' has a newer generation. {guidance}"
+            ));
+            payload["reason"] = serde_json::json!("superseded");
+            if let Some(row) = latest {
+                payload["subagent_id"] = serde_json::json!(row.subagent_id);
+                payload["latest_delegation_id"] = serde_json::json!(row.id);
+            }
+            return payload;
+        }
+        Ok(Claim::Missing) => {
+            return delegate_action_error(format!("Delegation '{sid}' is no longer retained."));
+        }
+        Ok(Claim::Active(state)) => {
+            return delegate_action_error(format!(
+                "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
+                 to finished children; steer the live child with action='steer' or stop it \
+                 first (action='stop').",
+                state.as_str()
+            ));
+        }
+        Ok(Claim::Busy) => {
+            let mut payload = delegate_action_error(format!(
+                "Subagent '{sid}' is busy: the previous task is still exiting or a continuation \
+                 is already being prepared. Try again once it settles."
+            ));
+            payload["reason"] = serde_json::json!("busy");
+            return payload;
+        }
         Err(e) => {
             return delegate_action_error(format!(
                 "action='continue' refused for '{sid}': could not claim the finished \
                  child for continuation: {e}. Nothing was run."
             ));
         }
-    };
-    if !claimed {
-        if !spec.state.is_terminal() {
-            return delegate_action_error(format!(
-                "Subagent '{sid}' is still running (state '{}'): action='continue' applies only \
-                 to finished children; steer the live child with action='steer' or stop it \
-                 first (action='stop').",
-                spec.state.as_str()
-            ));
-        }
-        return delegate_action_error(format!(
-            "Subagent '{sid}' is already being continued: another continue holds its \
-             claim, so this conversation cannot run twice at once. Try again shortly; \
-             if this persists, spawn a new task."
-        ));
     }
-    // From here the claim is held: every refusal releases it.
-    let release_claim = |runner: &hermes_cron::DelegateRunner| {
-        let _ = runner.release_claim(&source_id, &claim_token);
+    let refuse = |mut payload: serde_json::Value| {
+        if let Err(e) = runner.release_claim(&source_id, &claim_token) {
+            payload["claim_release_error"] = serde_json::json!(e.to_string());
+        }
+        payload
     };
     // Ownership re-check on the claimed source (exact parent OR
     // stamped ancestor root, the spec's two ownership fields):
@@ -9939,17 +10021,15 @@ async fn delegate_continue_payload(
     if spec.parent_session.as_deref() != Some(parent_session)
         && spec.root_session.as_deref() != Some(parent_session)
     {
-        release_claim(&runner);
-        return delegate_action_error(format!(
+        return refuse(delegate_action_error(format!(
             "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
              (unknown id, not yours, or no longer retained). Spawn a new task instead."
-        ));
+        )));
     }
     let Some(factory) = delegate_turn.clone() else {
-        release_claim(&runner);
-        return delegate_tool_error(format!(
+        return refuse(delegate_tool_error(format!(
             "delegate_task is unavailable at this nesting depth (max depth {MAX_DELEGATE_DEPTH}); tasks not run, nothing changed"
-        ));
+        )));
     };
     let probe = factory(spec.child_session_id.clone());
     if probe
@@ -9957,66 +10037,74 @@ async fn delegate_continue_payload(
         .await
         == Some(false)
     {
-        release_claim(&runner);
-        return delegate_action_error(format!(
+        return refuse(delegate_action_error(format!(
             "Subagent '{sid}' has no saved transcript to continue from. \
              Spawn a new task instead."
-        ));
+        )));
     }
     // Endpoint check (upstream `spawn.py` expect_endpoint refusal).
     // Only stamped rows are comparable; legacy rows and seams that
     // cannot probe skip it honestly.
     let current_stamps = probe.delegate_stamps();
-    if let Some(stamped_digest) = &spec.endpoint_sha256 {
-        let explicit_provider = spec
-            .route_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .and_then(|value| value.get("explicit_provider").cloned())
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        let mismatch = if explicit_provider {
-            match (&spec.provider, &spec.model) {
-                (Some(provider), Some(model)) => probe
-                    .delegate_endpoint_sha256(provider, model)
-                    .is_some_and(|digest| &digest != stamped_digest),
-                _ => false,
-            }
-        } else {
-            current_stamps.as_ref().is_some_and(|current| {
-                (spec.provider.is_some()
-                    && current.provider.is_some()
-                    && current.provider != spec.provider)
-                    || (current.endpoint_sha256.is_some()
-                        && current.endpoint_sha256.as_deref() != Some(stamped_digest.as_str()))
-            })
-        };
-        if mismatch {
-            release_claim(&runner);
-            return delegate_action_error(format!(
-                "Subagent '{sid}' ran on provider '{}', and its route now resolves to a \
-                 different provider or endpoint (the parent switched since), so its \
-                 conversation cannot continue on the same backend. \
-                 Spawn a new task instead.",
-                spec.provider.as_deref().unwrap_or("unknown")
-            ));
-        }
-    }
+    let saved_route = spec
+        .route_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+    let explicit_provider = saved_route
+        .as_ref()
+        .and_then(|value| value["explicit_provider"].as_bool())
+        .unwrap_or(false);
     let replay_toolsets = intersect_delegate_toolsets(
         spec.toolsets.as_deref(),
         current_stamps
             .as_ref()
             .and_then(|current| current.toolsets.as_deref()),
     );
-    let restored_cwd = spec
-        .cwd
-        .clone()
-        .filter(|cwd| Path::new(cwd).is_dir())
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|dir| dir.to_string_lossy().into_owned())
-        });
+    // Stamped-cwd verification (Hexe #7 M10): a stamped path must
+    // still exist AND still canonicalize to itself. A missing dir
+    // refuses by name (never a silent process-cwd fallback), and a
+    // path that now resolves elsewhere (swapped symlink / replaced
+    // workspace) refuses as changed-workspace. The explicit
+    // exceptions are recorded-absent stamps (`Some("")`, stamped
+    // when spawn could not record a cwd) and legacy unstamped
+    // rows (`None`): both inherit the replay factory's parent workspace.
+    let restored_cwd = match spec.cwd.as_deref() {
+        None | Some("") => None,
+        Some(stamped) => {
+            let stamped_path = PathBuf::from(stamped);
+            match stamped_path.canonicalize() {
+                Err(_) => {
+                    return refuse(delegate_action_error(format!(
+                        "Subagent '{sid}' cannot continue: its stamped cwd {} no longer \
+                         exists (missing stamped cwd), so resuming there would run tools \
+                         in the wrong workspace. Nothing was run. Spawn a new task \
+                         instead.",
+                        stamped_path.display()
+                    )));
+                }
+                Ok(canonical) if canonical != stamped_path => {
+                    return refuse(delegate_action_error(format!(
+                        "Subagent '{sid}' cannot continue: its stamped cwd {} now \
+                         resolves to a different directory (changed-workspace: the \
+                         spelling no longer canonicalizes to itself, e.g. a swapped \
+                         symlink), so the workspace changed since spawn. Nothing was \
+                         run. Spawn a new task instead.",
+                        stamped_path.display()
+                    )));
+                }
+                Ok(canonical) if !canonical.is_dir() => {
+                    return refuse(delegate_action_error(format!(
+                        "Subagent '{sid}' cannot continue: its stamped cwd {} is no \
+                         longer a directory (changed-workspace), so resuming there would \
+                         fall back to another workspace. Nothing was run. Spawn a new \
+                         task instead.",
+                        stamped_path.display()
+                    )));
+                }
+                Ok(canonical) => Some(canonical.to_string_lossy().into_owned()),
+            }
+        }
+    };
     let replay = hermes_cron::delegate::DelegateReplayOverrides {
         model: spec.model.clone(),
         provider: spec.provider.clone(),
@@ -10026,26 +10114,104 @@ async fn delegate_continue_payload(
     let turn = probe
         .delegate_replay_turn(&spec.child_session_id, &replay)
         .unwrap_or_else(|| factory(spec.child_session_id.clone()));
-    // The resumed row carries the same stamps forward (its own
-    // later continue replays them), with the intersected toolsets
-    // the replay actually runs under.
+    // Probe the replay turn after its stamped overrides are applied. The
+    // resolved digest can differ from a legacy row's nominal digest.
+    let resolved = turn.delegate_stamps();
+    if let Some(stamped_digest) = &spec.endpoint_sha256 {
+        let saved_effective = saved_route
+            .as_ref()
+            .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
+        let mismatch = if explicit_provider {
+            match (&spec.provider, &spec.model) {
+                (Some(provider), Some(model)) if saved_effective => {
+                    probe.delegate_endpoint_sha256(provider, model).as_ref() != Some(stamped_digest)
+                }
+                (Some(provider), Some(model)) => probe
+                    .delegate_nominal_endpoint_sha256(provider, model)
+                    .is_some_and(|digest| &digest != stamped_digest),
+                _ => false,
+            }
+        } else {
+            let parent_switched = current_stamps.as_ref().is_some_and(|current| {
+                spec.provider.is_some()
+                    && current.provider.is_some()
+                    && current.provider != spec.provider
+            });
+            parent_switched
+                || resolved.as_ref().is_some_and(|replayed| {
+                    let replay_effective = replayed
+                        .route_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                        .is_some_and(|value| value["endpoint_source"] == "effective-primary-rung");
+                    match (saved_effective, replay_effective) {
+                        (true, false) => true,
+                        (false, true) => replayed
+                            .provider
+                            .as_deref()
+                            .zip(replayed.model.as_deref())
+                            .and_then(|(provider, model)| {
+                                probe.delegate_nominal_endpoint_sha256(provider, model)
+                            })
+                            .is_some_and(|digest| &digest != stamped_digest),
+                        _ => replayed
+                            .endpoint_sha256
+                            .as_ref()
+                            .is_some_and(|digest| digest != stamped_digest),
+                    }
+                })
+        };
+        if mismatch {
+            return refuse(delegate_action_error(format!(
+                "Subagent '{sid}' ran on provider '{}', and its route now resolves to a \
+                 different provider or endpoint, so its \
+                 conversation cannot continue on the same backend. \
+                 Spawn a new task instead.",
+                spec.provider.as_deref().unwrap_or("unknown")
+            )));
+        }
+    }
+    let mut resolved = resolved.filter(|stamps| stamps.endpoint_sha256.is_some());
+    if let Some(stamps) = resolved.as_mut()
+        && let Some(json) = stamps.route_json.as_mut()
+        && let Ok(mut route) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+    {
+        // Replay pins the resolved provider. Keep the parent-switch
+        // check on children that originally inherited their provider.
+        route.insert("explicit_provider".to_owned(), explicit_provider.into());
+        *json = serde_json::Value::Object(route).to_string();
+    }
     // Phase-2 identity carried to the new generation: same
-    // stable subagent_id (backfilled above when legacy), same
+    // stable subagent_id (backfilled on publish when legacy), same
     // ancestor root (the caller's own session when the source
     // row was unstamped — a top-level parent continuing here).
+    let effective_sid = spec
+        .subagent_id
+        .clone()
+        .unwrap_or_else(hermes_cron::delegate::mint_subagent_id);
     let effective_root = spec
         .root_session
         .clone()
         .unwrap_or_else(|| parent_session.to_owned());
+    let (endpoint_sha256, route_json) = match resolved.as_mut() {
+        Some(stamps) => (stamps.endpoint_sha256.take(), stamps.route_json.take()),
+        None => (spec.endpoint_sha256, spec.route_json),
+    };
     let resumed_stamps = hermes_cron::store::DelegationStamps {
-        goal: spec.goal.clone().or_else(|| Some(spec.prompt.clone())),
-        context: spec.context.clone(),
+        goal: spec.goal.or(Some(spec.prompt)),
+        context: spec.context,
         toolsets: replay_toolsets,
-        model: spec.model.clone(),
-        provider: spec.provider.clone(),
-        endpoint_sha256: spec.endpoint_sha256.clone(),
-        route_json: spec.route_json.clone(),
-        cwd: spec.cwd.clone(),
+        model: resolved
+            .as_mut()
+            .and_then(|stamps| stamps.model.take())
+            .or(spec.model),
+        provider: resolved
+            .and_then(|stamps| stamps.provider)
+            .or(spec.provider),
+        endpoint_sha256,
+        route_json,
+        cwd: spec.cwd,
         subagent_id: Some(effective_sid.clone()),
         root_session: Some(effective_root.clone()),
     };
@@ -10058,34 +10224,37 @@ async fn delegate_continue_payload(
         subagent_id: Some(effective_sid.clone()),
         root_session: Some(effective_root),
     };
-    let new_id = match runner.spawn(request, turn) {
+    let new_id = match runner.spawn_claimed_continuation(&source_id, &claim_token, request, turn) {
         Ok(id) => id,
         Err(e) => {
-            release_claim(&runner);
-            return delegate_action_error(format!(
+            return refuse(delegate_action_error(format!(
                 "action='continue' refused for '{sid}': resumed spawn failed: {e}. \
                  The finished child was not resumed."
-            ));
+            )));
         }
     };
     let timeout = Duration::from_secs(DELEGATE_TASK_TIMEOUT_SECS);
     match runner.wait(&new_id, timeout).await {
         Ok(result) => {
-            if result.state.is_terminal() {
-                delegate_drop_runner_if_idle(cell);
-            }
             // Phase-1 payload kept (`new_subagent_id` = the new
             // delegation row id) alongside the stable identity:
             // `subagent_id` is the child's stable sa- id, shared
             // by every generation; `delegation_id` names this run.
+            // `success` reflects the CHILD's outcome (Hexe #7 H9):
+            // only a done child is a success — a failed/cancelled
+            // resumed run reports `success: false` with its state
+            // (and error below), never a blanket success over a
+            // failed child. The timeout-settle path below rewrites
+            // both `state` and `success` from the settled state.
+            let mut final_state = result.state;
             let mut payload = serde_json::json!({
-                "success": true,
+                "success": final_state == hermes_cron::DelegationState::Done,
                 "action": "continue",
                 "subagent_id": effective_sid,
                 "delegation_id": new_id,
                 "child_session_id": spec.child_session_id,
                 "new_subagent_id": new_id,
-                "state": result.state.as_str(),
+                "state": final_state.as_str(),
             });
             if let Some(text) = &result.text {
                 payload["summary"] = serde_json::json!(text);
@@ -10103,26 +10272,18 @@ async fn delegate_continue_payload(
                     Duration::from_secs(DELEGATE_TIMEOUT_CONFIRM_GRACE_SECS),
                 )
                 .await;
-                payload["state"] = serde_json::json!(state.as_str());
+                final_state = state;
+                payload["state"] = serde_json::json!(final_state.as_str());
+                payload["success"] =
+                    serde_json::json!(final_state == hermes_cron::DelegationState::Done);
                 payload["detail"] = serde_json::json!(detail);
-                if state.is_terminal() {
-                    delegate_drop_runner_if_idle(cell);
-                }
             }
-            // The resumed run has spawned and settled: hand the
-            // original row's claim back so it can be continued
-            // again later (a double-continue during the run above
-            // was refused by the held claim).
-            release_claim(&runner);
             payload
         }
-        Err(e) => {
-            release_claim(&runner);
-            delegate_action_error(format!(
-                "action='continue' for '{sid}': resumed delegation {new_id} result \
+        Err(e) => delegate_action_error(format!(
+            "action='continue' for '{sid}': resumed delegation {new_id} result \
                  unavailable: {e}"
-            ))
-        }
+        )),
     }
 }
 
@@ -10131,7 +10292,7 @@ async fn delegate_tool_payload(
     profile_home: &Path,
     parent_session: &str,
     delegate_turn: &Option<DelegateTurnFactory>,
-    runner_cell: &Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>>,
+    runner_cell: &DelegateStoreSlot,
     args: &serde_json::Value,
 ) -> serde_json::Value {
     // Live-control actions dispatch first (upstream: synchronous,
@@ -10164,10 +10325,10 @@ async fn delegate_tool_payload(
     };
     match action {
         "list" | "status" => {
-            return delegate_list_payload(profile_home, parent_session, runner_cell, action, args);
+            return delegate_list_payload(profile_home, parent_session, action, args);
         }
         "stop" => return delegate_stop_payload(profile_home, parent_session, runner_cell, args),
-        "steer" => return delegate_steer_payload(profile_home, parent_session, runner_cell, args),
+        "steer" => return delegate_steer_payload(profile_home, parent_session, args),
         "continue" => {
             return delegate_continue_payload(
                 profile_home,
@@ -10340,7 +10501,6 @@ async fn delegate_tool_payload(
             })),
         }
     }
-    delegate_drop_runner_if_idle(runner_cell);
     results.sort_by_key(|entry| entry["index"].as_u64().unwrap_or(0));
     let count = results.len();
     serde_json::json!({
@@ -10373,30 +10533,90 @@ pub(crate) fn build_job_prompt(
     hermes_agent::turn_factory::assemble_cron_prompt(job, skills_roots, extra_prompt)
 }
 
-/// Claim a job for a manual run in a short-lived store scope (the
-/// store is dropped before the turn starts so nested runs can open
-/// the same `cron.db` — the writer lock is never held across a turn).
-pub(crate) fn claim_cron_job_for_run(
-    home: &Path,
+/// Keep ownership of a manual claim until it is handed off for
+/// settlement. The blocking acquisition can finish after its caller exits.
+struct ManualCronClaim {
+    home: PathBuf,
+    runtime: tokio::runtime::Handle,
+    claim: Option<hermes_cron::ClaimedJob>,
+}
+
+impl Drop for ManualCronClaim {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.take() {
+            let home = self.home.clone();
+            self.runtime.spawn(async move {
+                if let Err(error) = finish_cron_run(
+                    &home,
+                    &claim.job.id,
+                    &claim.token,
+                    &claim.attempt_id,
+                    false,
+                    Some("cancelled before the run result was available"),
+                )
+                .await
+                {
+                    eprintln!(
+                        "hermes-agent cron: cannot release cancelled claim for job {}: {error}",
+                        claim.job.id
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// Claim a job for a manual run, dropping the writer before starting a turn.
+fn claim_cron_job_for_run(
+    home: PathBuf,
     job_id: &str,
     owner: &str,
-) -> Result<Option<hermes_cron::ClaimedJob>, String> {
-    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
+    runtime: tokio::runtime::Handle,
+) -> Result<Option<ManualCronClaim>, String> {
+    let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
         .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
+    let claim = store
         .claim_manual(
             job_id,
             owner,
             &jiff::ZonedDateTime::now(),
             hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(claim.map(|claim| ManualCronClaim {
+        home,
+        runtime,
+        claim: Some(claim),
+    }))
 }
 
-/// Settle a manual claim in a short-lived store scope (see
-/// [`claim_cron_job_for_run`] for why scopes stay turn-free).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finish_cron_run(
+const CRON_CLAIM_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A claimed run cannot discard its token or result just because another
+/// writer holds the store. Retry contention until the token fence can decide.
+async fn retry_cron_claim_write<T: Send + 'static>(
+    db: PathBuf,
+    write: impl Fn(&hermes_cron::CronStore) -> hermes_cron::CronResult<T> + Send + Sync + 'static,
+) -> Result<T, String> {
+    let write = Arc::new(write);
+    loop {
+        let db = db.clone();
+        let write = Arc::clone(&write);
+        let result = tokio::task::spawn_blocking(move || {
+            let store = hermes_cron::CronStore::try_open(&db)?;
+            write(&store)
+        })
+        .await
+        .map_err(|e| format!("cron claim write task failed: {e}"))?;
+        match result {
+            Err(e) if e.is_contention() => tokio::time::sleep(CRON_CLAIM_RETRY_DELAY).await,
+            result => return result.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Settle a manual claim, preserving the result across writer contention.
+pub(crate) async fn finish_cron_run(
     home: &Path,
     job_id: &str,
     token: &str,
@@ -10404,36 +10624,77 @@ pub(crate) fn finish_cron_run(
     delivered: bool,
     error: Option<&str>,
 ) -> Result<(), String> {
-    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
-        .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
-        .finish_claim_manual(
-            job_id,
-            token,
-            attempt_id,
+    let job_id = job_id.to_owned();
+    let token = token.to_owned();
+    let attempt_id = attempt_id.to_owned();
+    let error = error.map(str::to_owned);
+    retry_cron_claim_write(home.join("cron.db"), move |store| {
+        store.finish_claim_manual(
+            &job_id,
+            &token,
+            &attempt_id,
             delivered,
             None,
-            error,
+            error.as_deref(),
             &jiff::ZonedDateTime::now(),
         )
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
-/// Release a manual claim in a short-lived store scope without
-/// running (snapshot recheck): the slot is never restored for a
-/// manual extra-fire, and the conditional release additionally
-/// guarantees an operator edit landed after the claim is never
-/// overwritten. Returns whether a slot was restored (always
-/// `false` for manual claims).
-fn release_cron_claim(
+struct ManualCronHeartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for ManualCronHeartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn start_manual_cron_heartbeat(
     home: &Path,
     claim: &hermes_cron::ClaimedJob,
-    reason: &str,
+    interval: Duration,
+) -> ManualCronHeartbeat {
+    let db = home.join("cron.db");
+    let job_id = claim.job.id.clone();
+    let token = claim.token.clone();
+    let attempt_id = claim.attempt_id.clone();
+    ManualCronHeartbeat(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let beat_job_id = job_id.clone();
+            let token = token.clone();
+            let attempt_id = attempt_id.clone();
+            let renewed = retry_cron_claim_write(db.clone(), move |store| {
+                store.heartbeat_claim(
+                    &beat_job_id,
+                    &token,
+                    &attempt_id,
+                    &jiff::ZonedDateTime::now(),
+                    hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
+                )
+            })
+            .await;
+            match renewed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    eprintln!("hermes-agent cron: cannot renew manual claim for job {job_id}: {e}");
+                }
+            }
+        }
+    }))
+}
+
+/// Release a manual claim after the snapshot changes, without firing it.
+async fn release_cron_claim(
+    home: &Path,
+    claim: &hermes_cron::ClaimedJob,
+    reason: &'static str,
 ) -> Result<bool, String> {
-    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
-        .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
-        .release_claim_if_unchanged(
+    let claim = claim.clone();
+    retry_cron_claim_write(home.join("cron.db"), move |store| {
+        store.release_claim_if_unchanged(
             &claim.job.id,
             &claim.token,
             &claim.attempt_id,
@@ -10443,15 +10704,14 @@ fn release_cron_claim(
             hermes_cron::schedule_payload_fingerprint(&claim.job),
             &jiff::ZonedDateTime::now(),
         )
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Fresh snapshot of one job in a short-lived store scope.
 fn cron_job_fresh(home: &Path, job_id: &str) -> Result<hermes_cron::Job, String> {
-    let store = hermes_cron::CronStore::open(&home.join("cron.db"))
-        .map_err(|e| format!("Cannot open cron store: {e}"))?;
-    store
-        .get_job(job_id)
+    hermes_cron::CronReader::open(&home.join("cron.db"))
+        .and_then(|reader| reader.get_job(job_id))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("job {job_id} vanished"))
 }
@@ -10548,7 +10808,16 @@ async fn execute_manual_cron_run(
     // nothing.
     let mut prompt = hermes_cron::scan_assembled_cron_prompt(&assembled, !job.skills.is_empty())
         .map_err(|e| format!("{e} Job not run; nothing was changed."))?;
-    let Some(claim) = claim_cron_job_for_run(home, &job.id, owner)? else {
+    let claim_home = home.to_path_buf();
+    let claim_id = job.id.clone();
+    let claim_owner = owner.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    let claim = tokio::task::spawn_blocking(move || {
+        claim_cron_job_for_run(claim_home, &claim_id, &claim_owner, runtime)
+    })
+    .await
+    .map_err(|e| format!("cron claim task failed: {e}"))??;
+    let Some(mut pending_claim) = claim else {
         let fresh = cron_job_fresh(home, &job.id)?;
         let now_s = jiff::ZonedDateTime::now().timestamp().as_second();
         let running = fresh.claim_token.is_some()
@@ -10571,133 +10840,89 @@ async fn execute_manual_cron_run(
             skip_reason: Some(reason.to_owned()),
         });
     };
+    let claim = pending_claim.claim.as_ref().expect("manual claim acquired");
     // Snapshot recheck (agent-runner parity): the claimed row must
     // still match the job the prompt was assembled from. An edit
     // between scan and claim releases the claim honestly and runs
     // nothing — never a turn on a stale prompt.
-    if claim.job.payload != job.payload
-        || claim.job.platform != job.platform
-        || claim.job.target != job.target
-        || claim.job.skills != job.skills
+    if hermes_cron::schedule_payload_fingerprint(&claim.job)
+        != hermes_cron::schedule_payload_fingerprint(job)
+        || claim.job.monitor_hash != job.monitor_hash
     {
-        release_cron_claim(
+        let release = release_cron_claim(
             home,
-            &claim,
+            claim,
             "job changed during run setup; released without running",
-        )?;
+        )
+        .await;
+        pending_claim.claim.take();
+        release?;
         return Err(
             "job changed during run setup; the claim was released without running \
              (attempt booked failed). Re-run to use the updated job."
                 .to_owned(),
         );
     }
-    // Monitor verdicts settle under the claim (snapshot already
-    // rechecked above): failure books `failed` with the alert,
-    // unchanged books silent delivered with no turn, changed
-    // persists detection BEFORE the turn and rides the prompt.
-    if let Some(alert) = &monitor_failed {
+    let heartbeat =
+        start_manual_cron_heartbeat(home, claim, Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS));
+    let mut skip_reason = None;
+    let turn = if let Some(alert) = monitor_failed {
+        Err(alert)
+    } else if monitor_unchanged {
+        skip_reason = Some("monitor output unchanged; agent run suppressed (no_change)".to_owned());
+        Ok(None)
+    } else {
+        let detected = if let Some((hash, output, block)) = monitor_changed {
+            let changed_ts = jiff::ZonedDateTime::now().timestamp().as_second();
+            hermes_cron::scheduler::persist_monitor_state(home, &job.id, &hash, &output, changed_ts)
+                .await
+                .map(|()| prompt = format!("{prompt}\n\n{block}"))
+                .map_err(|e| format!("cannot record monitor change for job {}: {e}", job.id))
+        } else {
+            Ok(())
+        };
+        match detected {
+            Ok(()) => runner.run_job_turn(&prompt, &job.id).await.map(Some),
+            Err(error) => Err(error),
+        }
+    };
+    // Keep both the result and heartbeat alive if the caller drops the
+    // future while the completed run is waiting to settle.
+    let claim = pending_claim.claim.take().expect("manual claim acquired");
+    let settle_home = home.to_path_buf();
+    let delivered = turn.is_ok();
+    let error = turn.as_ref().err().cloned();
+    let settlement = tokio::spawn(async move {
+        let _heartbeat = heartbeat;
         finish_cron_run(
-            home,
-            &job.id,
+            &settle_home,
+            &claim.job.id,
             &claim.token,
             &claim.attempt_id,
-            false,
-            Some(alert),
+            delivered,
+            error.as_deref(),
         )
-        .map_err(|e| {
-            format!("job run failed ({alert}) and its result could not be recorded: {e}")
-        })?;
-        return Ok(CronRunReport {
-            job: cron_job_fresh(home, &job.id)?,
-            executed: true,
-            execution_success: false,
-            output: None,
-            error: Some(alert.clone()),
-            skip_reason: None,
-        });
-    }
-    if monitor_unchanged {
-        finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None).map_err(
-            |e| format!("job run was suppressed but its result could not be recorded: {e}"),
-        )?;
-        return Ok(CronRunReport {
-            job: cron_job_fresh(home, &job.id)?,
-            executed: true,
-            execution_success: true,
-            output: None,
-            error: None,
-            skip_reason: Some(
-                "monitor output unchanged; agent run suppressed (no_change)".to_owned(),
-            ),
-        });
-    }
-    if let Some((hash, output, block)) = &monitor_changed {
-        let changed_ts = jiff::ZonedDateTime::now().timestamp().as_second();
-        if let Err(e) =
-            hermes_cron::scheduler::persist_monitor_state(home, &job.id, hash, output, changed_ts)
-        {
-            eprintln!(
-                "hermes-agent cron: monitor state persist failed for job {}: {e}",
-                job.id
-            );
-        }
-        prompt = format!("{prompt}\n\n{block}");
-    }
-    let heartbeat_home = home.to_path_buf();
-    let heartbeat_job = job.id.clone();
-    let heartbeat_token = claim.token.clone();
-    let heartbeat_attempt = claim.attempt_id.clone();
-    let heartbeat = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS)).await;
-            if let Ok(store) = hermes_cron::CronStore::open(&heartbeat_home.join("cron.db")) {
-                let _ = store.heartbeat_claim(
-                    &heartbeat_job,
-                    &heartbeat_token,
-                    &heartbeat_attempt,
-                    &jiff::ZonedDateTime::now(),
-                    hermes_cron::scheduler::DEFAULT_CLAIM_TTL_SECONDS,
-                );
-            }
-        }
-    });
-    let turn = runner.run_job_turn(&prompt, &job.id).await;
-    heartbeat.abort();
-    match turn {
-        Ok(text) => {
-            finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None)
-                .map_err(|e| format!("job ran but its result could not be recorded: {e}"))?;
-            Ok(CronRunReport {
-                job: cron_job_fresh(home, &job.id)?,
-                executed: true,
-                execution_success: true,
-                output: Some(text),
-                error: None,
-                skip_reason: None,
-            })
-        }
-        Err(error) => {
-            finish_cron_run(
-                home,
-                &job.id,
-                &claim.token,
-                &claim.attempt_id,
-                false,
-                Some(&error),
-            )
-            .map_err(|e| {
-                format!("job run failed ({error}) and its result could not be recorded: {e}")
-            })?;
-            Ok(CronRunReport {
-                job: cron_job_fresh(home, &job.id)?,
-                executed: true,
-                execution_success: false,
-                output: None,
-                error: Some(error),
-                skip_reason: None,
-            })
-        }
-    }
+        .await
+    })
+    .await
+    .map_err(|e| format!("cron result recording task failed: {e}"))?;
+    settlement.map_err(|e| match &turn {
+        Err(error) => format!("job run failed ({error}) and its result could not be recorded: {e}"),
+        Ok(None) => format!("job run was suppressed but its result could not be recorded: {e}"),
+        Ok(Some(_)) => format!("job ran but its result could not be recorded: {e}"),
+    })?;
+    let (output, error) = match turn {
+        Ok(output) => (output, None),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(CronRunReport {
+        job: cron_job_fresh(home, &job.id)?,
+        executed: true,
+        execution_success: delivered,
+        output,
+        error,
+        skip_reason,
+    })
 }
 
 /// Parse a tool/edit `--deliver` value into `(platform, target,
@@ -10860,7 +11085,7 @@ fn open_existing_cron_store(home: &Path) -> Result<Option<hermes_cron::CronStore
     if !db.is_file() {
         return Ok(None);
     }
-    hermes_cron::CronStore::open(&db)
+    hermes_cron::CronStore::open_interactive(&db)
         .map(Some)
         .map_err(|e| format!("Cannot open cron store: {e}"))
 }
@@ -10885,14 +11110,106 @@ async fn cronjob_tool_payload(
     turn_runner: &Option<Arc<dyn CronTurnRunner>>,
     args: &serde_json::Value,
 ) -> serde_json::Value {
-    let action_raw = args
+    let action = args
         .get("action")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let action = match action_raw {
-        "run_now" | "trigger" => "run",
-        other => other,
+    if matches!(action, "run" | "run_now" | "trigger") {
+        return cronjob_run_payload(home, skills_roots, turn_runner, args).await;
+    }
+    let home = home.to_path_buf();
+    let args = args.clone();
+    match tokio::task::spawn_blocking(move || cronjob_store_payload(&home, &args)).await {
+        Ok(payload) => payload,
+        Err(e) => cron_tool_error(format!("cron store task failed: {e}")),
+    }
+}
+
+async fn cronjob_run_payload(
+    home: &Path,
+    skills_roots: &[PathBuf],
+    turn_runner: &Option<Arc<dyn CronTurnRunner>>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let job_ref = || {
+        args.get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
+    let Some(token) = job_ref() else {
+        return cron_tool_error("action 'run' needs a job_id.");
+    };
+    let db = home.join("cron.db");
+    if !db.is_file() {
+        return cron_tool_error(format!(
+            "no cron job found for '{token}' (no cron store exists yet)"
+        ));
+    }
+    let job = match hermes_cron::CronReader::open(&db)
+        .and_then(|reader| reader.resolve_job_ref(&token))
+    {
+        Ok(Some(job)) => job,
+        Ok(None) => return cron_tool_error(format!("no cron job found for '{token}'")),
+        Err(e) => return cron_tool_error(e.to_string()),
+    };
+    let runner = match turn_runner {
+        Some(runner) => runner.clone(),
+        None => {
+            return cron_tool_error(
+                "cronjob run is unavailable in this turn (no turn runner wired); job not run, nothing changed",
+            );
+        }
+    };
+    let extra = args
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    // Strict scan of the run-time extra prompt
+    // (Python `cronjob_tools.py` run parity) before
+    // anything is claimed.
+    if let Some(extra_text) = extra.as_deref()
+        && let Err(blocked) = hermes_cron::scan_cron_prompt(extra_text)
+    {
+        return cron_tool_error(blocked);
+    }
+    match execute_manual_cron_run(
+        home,
+        skills_roots,
+        &job,
+        extra.as_deref(),
+        "cronjob_manage",
+        runner.as_ref(),
+    )
+    .await
+    {
+        Err(e) => cron_tool_error(e),
+        Ok(report) => {
+            let mut job_json = cron_job_json(&report.job);
+            job_json["executed"] = serde_json::json!(report.executed);
+            if report.executed {
+                job_json["execution_success"] = serde_json::json!(report.execution_success);
+                if let Some(output) = &report.output {
+                    job_json["output"] = serde_json::json!(output);
+                }
+                if let Some(error) = &report.error {
+                    job_json["execution_error"] = serde_json::json!(error);
+                }
+            } else {
+                job_json["execution_skipped"] = serde_json::json!(true);
+                job_json["skip_reason"] = serde_json::json!(report.skip_reason);
+            }
+            serde_json::json!({"success": true, "job": job_json})
+        }
+    }
+}
+
+fn cronjob_store_payload(home: &Path, args: &serde_json::Value) -> serde_json::Value {
+    let action = args
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     let now = jiff::ZonedDateTime::now();
     let job_ref = || {
         args.get("job_id")
@@ -10964,7 +11281,7 @@ async fn cronjob_tool_payload(
             job.enabled = !paused;
             job.repeat_times = repeat;
             job.skills = skills;
-            let store = match hermes_cron::CronStore::open(&home.join("cron.db")) {
+            let store = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
                 Ok(store) => store,
                 Err(e) => return cron_tool_error(format!("Cannot open cron store: {e}")),
             };
@@ -10983,18 +11300,13 @@ async fn cronjob_tool_payload(
             }
         }
         "list" => {
-            let store = match open_existing_cron_store(home) {
-                Ok(store) => store,
-                Err(e) => return cron_tool_error(e),
-            };
-            let Some(store) = store else {
-                return serde_json::json!({"success": true, "jobs": []});
-            };
+            let jobs = hermes_cron::CronReader::open(&home.join("cron.db"))
+                .and_then(|reader| reader.list_jobs());
             let include_disabled = args
                 .get("include_disabled")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(true);
-            match store.list_jobs() {
+            match jobs {
                 Ok(jobs) => {
                     let jobs: Vec<_> = jobs
                         .into_iter()
@@ -11006,7 +11318,7 @@ async fn cronjob_tool_payload(
                 Err(e) => cron_tool_error(e.to_string()),
             }
         }
-        "pause" | "resume" | "remove" | "update" | "run" | "cancel" => {
+        "pause" | "resume" | "remove" | "update" | "cancel" => {
             let Some(token) = job_ref() else {
                 return cron_tool_error(format!("action '{action}' needs a job_id."));
             };
@@ -11180,67 +11492,11 @@ async fn cronjob_tool_payload(
                         Err(e) => cron_tool_error(e.to_string()),
                     }
                 }
-                _ => {
-                    // run: the store scope above is dropped at the end
-                    // of this block's statement below by re-scoping —
-                    // execute_manual_cron_run opens its own scopes and
-                    // must never overlap a held writer lock.
-                    let runner = match turn_runner {
-                        Some(runner) => runner.clone(),
-                        None => {
-                            return cron_tool_error(
-                                "cronjob run is unavailable in this turn (no turn runner wired); job not run, nothing changed",
-                            );
-                        }
-                    };
-                    let extra = args
-                        .get("prompt")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
-                    // Strict scan of the run-time extra prompt
-                    // (Python `cronjob_tools.py` run parity) before
-                    // anything is claimed.
-                    if let Some(extra_text) = extra.as_deref()
-                        && let Err(blocked) = hermes_cron::scan_cron_prompt(extra_text)
-                    {
-                        return cron_tool_error(blocked);
-                    }
-                    drop(store);
-                    match execute_manual_cron_run(
-                        home,
-                        skills_roots,
-                        &job,
-                        extra.as_deref(),
-                        "cronjob_manage",
-                        runner.as_ref(),
-                    )
-                    .await
-                    {
-                        Err(e) => cron_tool_error(e),
-                        Ok(report) => {
-                            let mut job_json = cron_job_json(&report.job);
-                            job_json["executed"] = serde_json::json!(report.executed);
-                            if report.executed {
-                                job_json["execution_success"] =
-                                    serde_json::json!(report.execution_success);
-                                if let Some(output) = &report.output {
-                                    job_json["output"] = serde_json::json!(output);
-                                }
-                                if let Some(error) = &report.error {
-                                    job_json["execution_error"] = serde_json::json!(error);
-                                }
-                            } else {
-                                job_json["execution_skipped"] = serde_json::json!(true);
-                                job_json["skip_reason"] = serde_json::json!(report.skip_reason);
-                            }
-                            serde_json::json!({"success": true, "job": job_json})
-                        }
-                    }
-                }
+                _ => unreachable!("matched an action that mutates the job"),
             }
         }
         _ => cron_tool_error(format!(
-            "unknown cronjob action '{action_raw}' (supported: create, list, update, pause, resume, remove, run, cancel)"
+            "unknown cronjob action '{action}' (supported: create, list, update, pause, resume, remove, run, cancel)"
         )),
     }
 }
@@ -12360,14 +12616,12 @@ fn doctor_lock_error_kind(err: &hermes_cron::CronError) -> &'static str {
 
 /// Whether a writer-lock probe error is flock contention (the
 /// lock is held by a live writer): `try_acquire_writer_lock`
-/// maps `WouldBlock` to `InvalidState` naming the holder, and
+/// maps `WouldBlock` to `WriterBusy` naming the holder, and
 /// any raw `WouldBlock` io error counts too. Every other error
 /// is a real probe failure, never contention.
 fn doctor_lock_is_contention(err: &hermes_cron::CronError) -> bool {
     match err {
-        hermes_cron::CronError::InvalidState(_, detail) => {
-            detail.contains("is held by another process")
-        }
+        hermes_cron::CronError::WriterBusy(..) => true,
         hermes_cron::CronError::Io(e) => e.kind() == std::io::ErrorKind::WouldBlock,
         _ => false,
     }
@@ -12700,8 +12954,10 @@ fn doctor_ack(profile: &str, advisory_id: &str) -> Result<ExitCode, String> {
     }
     let paths = cli_command_paths(profile)?;
     guard_doctor_paths(&paths)?;
-    let config_path = paths.config.clone();
-    let mut value: serde_json::Value = match std::fs::read_to_string(&config_path) {
+    let _lock =
+        hermes_config::ConfigWriteLock::acquire(&paths.profile_home).map_err(|e| e.to_string())?;
+    let config_path = &paths.config;
+    let mut value: serde_json::Value = match std::fs::read_to_string(config_path) {
         Ok(text) if !text.trim().is_empty() => {
             hermes_yaml::parse_yaml_to_value(&text).map_err(|e| {
                 format!(
@@ -12750,28 +13006,8 @@ fn doctor_ack(profile: &str, advisory_id: &str) -> Result<ExitCode, String> {
     }
     let rendered = hermes_yaml::emit_yaml(&value)
         .map_err(|e| format!("cannot serialize config: {e}; nothing was changed"))?;
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "cannot create {}: {e}; nothing was changed",
-                parent.display()
-            )
-        })?;
-    }
-    let tmp_path = config_path.with_extension(format!("yaml.tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, rendered.as_bytes()).map_err(|e| {
-        format!(
-            "cannot write {}: {e}; nothing was changed",
-            tmp_path.display()
-        )
-    })?;
-    std::fs::rename(&tmp_path, &config_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "cannot write {}: {e}; nothing was changed",
-            config_path.display()
-        )
-    })?;
+    hermes_config::atomic_write_config_file(config_path, rendered.as_bytes())
+        .map_err(|e| format!("{e}; nothing was changed"))?;
     println!("Acknowledged advisory {id}. It will no longer trigger startup banners.");
     Ok(ExitCode::SUCCESS)
 }
@@ -13824,17 +14060,40 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         }
     }
     let resolver = HomeResolver::<ProcessEnv>::process();
-    // Attended one-shot (R6): refuse a missing legacy key
-    // before the state DB opens, exactly as `legacy_transport`
-    // would refuse it after the open today.
-    let mut ctx = match build_chat_context_preflight(
-        &resolver,
-        profile,
-        Some(ChatTransportPreflight::LegacyOpenAi {
-            flag_key: opts.api_key.is_some(),
-            flag_base_url: opts.base_url.is_some(),
-        }),
-    ) {
+    // Resume precedence (Hexe #7): refuse a missing legacy key
+    // before ANY store work, then resolve `--resume` READ-ONLY,
+    // and only then construct the writer-backed context — a bad
+    // session id with credentials present no longer creates or
+    // migrates `state.db` first (keyless protection retained;
+    // Python resolves resume before its credential gate).
+    let legacy_preflight = ChatTransportPreflight::LegacyOpenAi {
+        flag_key: opts.api_key.is_some(),
+        flag_base_url: opts.base_url.is_some(),
+    };
+    let prepared = match credential_preflight_only(&resolver, profile, &Some(legacy_preflight)) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let pre_resolved_session = match &request.resume_request {
+        None => None,
+        Some(resume) => {
+            match resolve_resume_session(
+                &prepared.paths.state_db,
+                resume,
+                request.resume_in_dir.as_deref(),
+            ) {
+                Ok(session_id) => Some(session_id),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let mut ctx = match build_prepared_chat_context(profile, prepared) {
         Ok(ctx) => ctx,
         Err(e) => {
             eprintln!("error: {e}");
@@ -13844,24 +14103,8 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     if request.yolo {
         ctx.approvals.set_yolo(true);
     }
-    // Deferred resume lookup (R11): the credential preflight
-    // above has passed, so an unknown request now earns its
-    // named exit-1 error; keyless runs never reach here.
-    if let Some(resume) = &request.resume_request {
-        let paths = match effective_profile_paths(&resolver, profile) {
-            Ok(paths) => paths,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        match resolve_resume_session(&paths.state_db, resume, request.resume_in_dir.as_deref()) {
-            Ok(session_id) => ctx.session_id = session_id,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
+    if let Some(session_id) = pre_resolved_session {
+        ctx.session_id = session_id;
     }
     // Preloaded skills ride a fresh session's first (only) turn.
     let prompt = if request.skill_bodies.is_empty() {
@@ -14064,8 +14307,8 @@ pub(crate) fn cron_add_job(
     if let Err(blocked) = hermes_cron::scan_cron_prompt(prompt) {
         return Err((false, blocked));
     }
-    let store =
-        hermes_cron::CronStore::open(&home.join("cron.db")).map_err(|e| (true, e.to_string()))?;
+    let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
+        .map_err(|e| (true, e.to_string()))?;
     let mut job = hermes_cron::NewJob::prompt(schedule, prompt);
     job.name = name.filter(|n| !n.trim().is_empty());
     job.platform = platform;
@@ -14116,8 +14359,8 @@ fn cron_add_job_full(
     if let Err(blocked) = hermes_cron::scan_cron_prompt(prompt) {
         return Err((false, blocked));
     }
-    let store =
-        hermes_cron::CronStore::open(&home.join("cron.db")).map_err(|e| (true, e.to_string()))?;
+    let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
+        .map_err(|e| (true, e.to_string()))?;
     let mut job = hermes_cron::NewJob::prompt(schedule, prompt);
     job.name = name.filter(|n| !n.trim().is_empty());
     job.platform = platform;
@@ -14196,7 +14439,7 @@ pub(crate) fn cron_mutate_job(home: &Path, action: &str, token: &str) -> Result<
     if !db_path.is_file() {
         return Err("No scheduled jobs yet. Nothing was changed.".to_owned());
     }
-    let store = hermes_cron::CronStore::open(&db_path)
+    let store = hermes_cron::CronStore::open_interactive(&db_path)
         .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
     let id = tui::cron_resolve_id(&store, token)?;
     let short: String = id.chars().take(8).collect();
@@ -14319,7 +14562,7 @@ pub(crate) fn cron_update_job(
     {
         return Err(blocked);
     }
-    let store = hermes_cron::CronStore::open(&db_path)
+    let store = hermes_cron::CronStore::open_interactive(&db_path)
         .map_err(|e| format!("Cannot open cron store: {e}. Nothing was changed."))?;
     let id = tui::cron_resolve_id(&store, token)?;
     let job = store
@@ -14404,6 +14647,12 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
     }
     entries.sort();
     for path in entries {
+        if path
+            .file_name()
+            .is_some_and(|name| backup_zip::is_backup_temp_dir_name(&name.to_string_lossy()))
+        {
+            continue;
+        }
         if path.is_dir() {
             collect_relative_files(root, &path, out)?;
         } else {
@@ -14417,161 +14666,166 @@ fn collect_relative_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Re
     Ok(())
 }
 
-/// Publish a staged backup tree into the live profile.
-/// All-or-nothing gate before the first rename: every member
-/// is validated (including a `PRAGMA integrity_check` on a
-/// staged `state.db`, re-verified under the live writer locks
-/// immediately before publishing) and copied to a sibling
-/// temp, and every publishable database's live writer lock
-/// is taken — any failure leaves the live profile untouched.
-/// WAL/SHM/journal sidecars, `*.lock` files, and the
-/// `backups/` subtree are never published; each database
-/// swaps together with its sidecars (see
-/// [`publish_db_locked`]) so the old WAL cannot replay onto
-/// the restored database.
 /// Root-level files `--keep-host` preserves from the live
 /// profile instead of overwriting with the backup's copies.
-const KEEP_HOST_FILES: [&str; 3] = ["config.yaml", ".env", "auth.json"];
+const KEEP_HOST_FILES: &[&str] = &["config.yaml", ".env", "auth.json"];
+const KEEP_HOST_FILE_DESCRIPTION: &str = "config.yaml, .env, auth.json, and corrupt auth backups";
 
-/// Swap one staged database temp (`cron.db` or `state.db`)
-/// into its live target while the caller holds the live
-/// writer lock: the live database and its WAL/SHM/journal
-/// sidecars move aside TOGETHER first, the staged file
-/// renames in, and the aside set is deleted — so the old WAL
-/// can never replay onto the restored database, and no ticker
-/// can observe a half-swapped set. The install is
-/// all-or-nothing per database: when the staged rename fails,
-/// EVERY moved-aside piece (main and each sidecar) is
-/// attempted back, and the error claims "restored" only when
-/// every piece actually restored — otherwise it names each
-/// unrestored aside path. When no live file existed, stray
-/// live sidecars are removed after the rename and any unlink
-/// failure is propagated (a leftover live `-wal` would replay
-/// onto the new database). Aside cleanup failures after a
-/// successful swap are likewise reported, never swallowed.
-fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
-    let mut aside_os = target.to_path_buf().into_os_string();
-    aside_os.push(".import-old");
-    let aside = PathBuf::from(aside_os);
-    let sidecar = |base: &Path, suffix: &str| {
-        let mut os = base.to_path_buf().into_os_string();
-        os.push(suffix);
-        PathBuf::from(os)
-    };
-    const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
-    // Attempt to put every moved-aside piece back at its live
-    // name; returns the aside paths that could NOT be restored.
-    let restore_aside =
-        |moved_aside: bool, moved_sidecars: &[(PathBuf, PathBuf)]| -> Vec<PathBuf> {
-            let mut unrestored: Vec<PathBuf> = Vec::new();
-            if moved_aside && std::fs::rename(&aside, target).is_err() {
-                unrestored.push(aside.clone());
+const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn with_file_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Swap a prepared database while the caller holds the live writer lock.
+/// Move the old sidecars aside before installing the new main file. Keep
+/// the old main pathname bound to its locked inode until the atomic rename,
+/// so a kanban opener cannot create a database in a gap between renames.
+fn publish_db_locked(tmp: &Path, target: &Path, new_kanban: bool) -> Result<(), String> {
+    publish_db_locked_with_link(tmp, target, new_kanban, |from, to| {
+        std::fs::hard_link(from, to)
+    })
+}
+
+fn publish_db_locked_with_link(
+    tmp: &Path,
+    target: &Path,
+    new_kanban: bool,
+    link_new: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if new_kanban {
+        match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect live {}: {e}", target.display())),
+            Ok(_) => {
+                return Err(format!(
+                    "cannot create kanban database {}: a board opened during restore; already-published files were NOT rolled back",
+                    target.display()
+                ));
             }
-            for (live_sidecar, aside_sidecar) in moved_sidecars {
-                if std::fs::rename(aside_sidecar, live_sidecar).is_err() {
-                    unrestored.push(aside_sidecar.clone());
-                }
-            }
-            unrestored
-        };
-    let mut moved_aside = false;
-    // `(live sidecar, aside sidecar)` pairs successfully moved.
+        }
+    }
+    let aside = with_file_suffix(target, ".import-old");
     let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if target.exists() {
-        std::fs::rename(target, &aside).map_err(|e| {
+    let retained = |moved: &[(PathBuf, PathBuf)]| {
+        if moved.is_empty() {
+            "no stale sidecars were moved".to_owned()
+        } else {
+            let paths: Vec<_> = moved
+                .iter()
+                .map(|(_, old)| old.display().to_string())
+                .collect();
+            format!("stale sidecars retained at {}", paths.join(", "))
+        }
+    };
+    let rollback = |moved: &[(PathBuf, PathBuf)]| {
+        if new_kanban {
+            // A board may have appeared after the absence check.
+            return retained(moved);
+        }
+        let unrestored = moved
+            .iter()
+            .filter(|(live, old)| std::fs::rename(old, live).is_err())
+            .map(|(_, old)| old.display().to_string())
+            .collect::<Vec<_>>();
+        if unrestored.is_empty() {
+            "the previous database files were fully restored".to_owned()
+        } else {
             format!(
-                "cannot move live {} aside for publish ({e}); nothing was moved for this database; already-published files were NOT rolled back — restore from the staging directory",
-                target.display()
+                "rollback is INCOMPLETE: unrestored paths {}; recover them manually before restarting Hermes processes",
+                unrestored.join(", ")
             )
-        })?;
-        moved_aside = true;
-        for suffix in SIDECAR_SUFFIXES {
-            let live_sidecar = sidecar(target, suffix);
-            if live_sidecar.exists() {
-                let aside_sidecar = sidecar(&aside, suffix);
-                if let Err(e) = std::fs::rename(&live_sidecar, &aside_sidecar) {
-                    // Roll the whole set back before reporting;
-                    // claim restored only if EVERY piece landed.
-                    let unrestored = restore_aside(moved_aside, &moved_sidecars);
-                    let note = if unrestored.is_empty() {
-                        "the previous live database and its sidecars were fully restored".to_owned()
-                    } else {
-                        format!(
-                            "rollback is INCOMPLETE: unrestored pieces remain at {}; restore the live database and sidecars manually from there before restarting Hermes processes",
-                            unrestored
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
-                    return Err(format!(
-                        "cannot move live sidecar {} aside for publish ({e}); {note}; already-published files were NOT rolled back — restore from the staging directory",
-                        live_sidecar.display()
+        }
+    };
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let live = with_file_suffix(target, suffix);
+        let old = with_file_suffix(&aside, suffix);
+        let move_sidecar = || {
+            match std::fs::symlink_metadata(&live) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+                Ok(meta) if !meta.is_file() => {
+                    return Err(std::io::Error::other("live sidecar is not a regular file"));
+                }
+                Ok(_) => {}
+            }
+            match std::fs::symlink_metadata(&old) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("a previous restore sidecar remains at {}", old.display()),
                     ));
                 }
-                moved_sidecars.push((live_sidecar, aside_sidecar));
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            std::fs::rename(&live, &old)?;
+            Ok(true)
+        };
+        match move_sidecar() {
+            Ok(true) => moved_sidecars.push((live, old)),
+            Ok(false) => {}
+            Err(e) => {
+                let detail = rollback(&moved_sidecars);
+                return Err(format!(
+                    "cannot move live sidecar {} aside for publish ({e}); {detail}; already-published files were NOT rolled back — restore from the staging directory",
+                    live.display()
+                ));
             }
         }
     }
-    if let Err(e) = std::fs::rename(tmp, target) {
-        if moved_aside {
-            let unrestored = restore_aside(moved_aside, &moved_sidecars);
-            let note = if unrestored.is_empty() {
-                "the previous live database and its sidecars were fully restored from their aside copies".to_owned()
-            } else {
-                format!(
-                    "rollback is INCOMPLETE: unrestored pieces remain at {}; restore the live database and sidecars manually from there before restarting Hermes processes",
-                    unrestored
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            return Err(format!(
-                "cannot publish {} ({e}); {note}; already-published files were NOT rolled back — restore from the staging directory",
-                target.display()
-            ));
+    let install = if new_kanban {
+        #[cfg(unix)]
+        if !moved_sidecars.is_empty() {
+            let parent = target.parent().expect("database has a parent");
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!(
+                    "cannot sync sidecar moves for {} ({e}); {}; already-published files were NOT rolled back",
+                    target.display(),
+                    retained(&moved_sidecars),
+                ))?;
         }
-        return Err(format!(
-            "cannot publish {} ({e}); no previous live database existed; already-published files were NOT rolled back — restore from the staging directory",
-            target.display()
-        ));
-    }
-    // The staged database is live. Remove the aside set (or,
-    // with no prior database, stray live sidecars) and report
-    // every unlink failure: a leftover live `-wal`/`-shm`
-    // would corrupt the freshly published database on next
-    // open, and a leftover aside `-wal` would split the set.
-    let mut cleanup_failures: Vec<String> = Vec::new();
-    if moved_aside {
-        let mut aside_set: Vec<PathBuf> = std::iter::once(aside.clone()).collect();
-        aside_set.extend(
-            moved_sidecars
-                .iter()
-                .map(|(_, aside_sidecar)| aside_sidecar.clone()),
-        );
-        for stale in &aside_set {
-            if let Err(e) = std::fs::remove_file(stale) {
-                cleanup_failures.push(format!("{} ({e})", stale.display()));
-            }
-        }
+        link_new(tmp, target).map_err(|e| {
+            format!(
+                "cannot create kanban database {} without replacing a board opened during restore ({e}); {}; already-published files were NOT rolled back",
+                target.display(),
+                retained(&moved_sidecars),
+            )
+        })?;
+        std::fs::remove_file(tmp).map_err(|e| {
+            format!(
+                "published {} but could not remove staging file {} ({e}); {}; already-published files were NOT rolled back",
+                target.display(),
+                tmp.display(),
+                retained(&moved_sidecars),
+            )
+        })
     } else {
-        for suffix in SIDECAR_SUFFIXES {
-            let live_sidecar = sidecar(target, suffix);
-            if live_sidecar.exists()
-                && let Err(e) = std::fs::remove_file(&live_sidecar)
-            {
-                cleanup_failures.push(format!("{} ({e})", live_sidecar.display()));
-            }
-        }
-    }
+        std::fs::rename(tmp, target).map_err(|e| {
+            let detail = rollback(&moved_sidecars);
+            format!(
+                "cannot publish {} ({e}); {detail}; already-published files were NOT rolled back — restore from the staging directory",
+                target.display()
+            )
+        })
+    };
+    install?;
+    let cleanup_failures = moved_sidecars
+        .iter()
+        .filter_map(|(_, old)| {
+            std::fs::remove_file(old)
+                .err()
+                .map(|error| format!("{} ({error})", old.display()))
+        })
+        .collect::<Vec<_>>();
     if cleanup_failures.is_empty() {
         Ok(())
     } else {
         Err(format!(
-            "published {} but could not remove stale file(s) {}: a leftover live WAL/SHM sidecar can corrupt the restored database on next open — remove them manually before restarting Hermes processes; already-published files were NOT rolled back",
+            "published {} but could not remove stale sidecar copies {}; already-published files were NOT rolled back",
             target.display(),
             cleanup_failures.join(", ")
         ))
@@ -14579,162 +14833,376 @@ fn publish_db_locked(tmp: &Path, target: &Path) -> Result<(), String> {
 }
 
 /// Whether one staged relative path belongs to the publish
-/// set: never the `backups/` subtree, never `--keep-host`
-/// files the host already has, never WAL/SHM/journal
-/// sidecars, and never any `*.lock` file — a staged
-/// `config.yaml.lock` (or any other lockfile) must not
-/// replace the live lock inode another writer still holds.
-fn import_member_publishable(rel: &Path, keep_host: bool, profile_home: &Path) -> bool {
+/// set: excludes the `backups/` subtree, WAL/SHM/journal
+/// sidecars, auxiliary recovery artifacts and `*.lock` files. A staged
+/// `config.yaml.lock` must not replace a held lock inode. Pair
+/// recovery artifacts belong exclusively to the live writer.
+fn import_member_publishable(rel: &Path) -> bool {
     let first = rel.components().next().map(|c| c.as_os_str());
     if first == Some(std::ffi::OsStr::new("backups")) {
         return false;
     }
-    // `--keep-host`: the host's own root files win over the
-    // backup's (only when the host file actually exists —
-    // a host with no config still receives the backup's).
-    if keep_host
-        && rel.parent().is_none_or(|p| p.as_os_str().is_empty())
-        && KEEP_HOST_FILES
-            .iter()
-            .any(|name| rel.as_os_str() == std::ffi::OsStr::new(name))
-        && profile_home.join(rel).is_file()
-    {
+    if rel.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        matches!(
+            name.as_ref(),
+            hermes_config::AUX_MANIFEST_NAME | hermes_config::AUX_MANIFEST_TEMP
+        ) || hermes_store::auth_store::is_corrupt_auth_staging_name(&name)
+            || backup_zip::is_backup_temp_dir_name(&name)
+            || [".env", "config.yaml"].iter().any(|base| {
+                matches!(
+                    name.strip_prefix(base),
+                    Some(".hermes-staged" | ".hermes-bak" | ".hermes-rollback")
+                )
+            })
+    }) {
         return false;
     }
     let name = rel
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    !(name.ends_with("-wal")
+    !(backup_zip::is_backup_temp_file_name(&name)
+        || name.ends_with("-wal")
         || name.ends_with("-shm")
         || name.ends_with("-journal")
         || name.ends_with(".lock"))
 }
 
-/// Integrity gate for one staged `state.db`: opens the staged
-/// copy under its own holder and requires
-/// `PRAGMA integrity_check = ok`.
-fn verify_staged_state_db(staged_db: &Path) -> Result<(), String> {
-    let holder = StoreHolder::open_own_db(staged_db)
-        .map_err(|e| format!("staged state.db cannot be opened ({e}); nothing was changed"))?;
-    let verdict: String = holder
+/// Verify the prepared main file after any archived WAL has been folded
+/// into a private copy. Its sidecars start empty, as they will after swap.
+fn verify_staged_import_db(copy: &Path, target: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let error = |detail: &dyn std::fmt::Display| {
+        format!(
+            "staged database for {} failed integrity_check ({detail}); nothing was changed",
+            target.display()
+        )
+    };
+    let mut header = [0; 16];
+    std::fs::File::open(copy)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|e| error(&e))?;
+    if &header != b"SQLite format 3\0" {
+        return Err(error(&"invalid SQLite header"));
+    }
+    let reader = hermes_store::ReadOnlyStore::open_read_only(copy).map_err(|e| error(&e))?;
+    let verdict: String = reader
         .with_connection(|conn| Ok(conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?))
-        .map_err(|e| {
-            format!("staged state.db integrity check failed ({e}); nothing was changed")
-        })?;
-    drop(holder);
+        .map_err(|e| error(&e))?;
     if verdict != "ok" {
-        return Err(format!(
-            "staged state.db failed integrity_check ({verdict}); nothing was changed"
-        ));
+        return Err(error(&verdict));
     }
     Ok(())
+}
+
+fn check_import_target(target: &Path) -> Result<(), String> {
+    // Inspect the leaf itself. Intermediate profile directories may
+    // be symlinks to operator-selected locations.
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "cannot publish {}: the live target is not a regular file; nothing was published",
+            target.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect live target {} ({e}); nothing was published",
+            target.display()
+        )),
+    }
+}
+
+fn remove_import_temp(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot remove import temporary {} ({e})",
+            path.display()
+        )),
+    }
+}
+
+fn copy_import_source(src: &Path, out: &mut std::fs::File) -> Result<(), String> {
+    let mut input = hermes_store::portability::open_backup_source(src)
+        .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    std::io::copy(&mut input, out).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+    Ok(())
+}
+
+/// Fold old TUI exports' WAL into a private working copy within the
+/// staging directory. Discard the archived SHM and let SQLite rebuild
+/// it from the WAL. The unpacked archive remains available for recovery.
+fn prepare_import_db(
+    src: &Path,
+    staging: &Path,
+    supported: bool,
+    pause: bool,
+    out: &mut std::fs::File,
+) -> Result<usize, String> {
+    let wal = with_file_suffix(src, "-wal");
+    let has_wal = match std::fs::symlink_metadata(&wal) {
+        Ok(meta) if meta.is_file() => meta.len() != 0,
+        Ok(_) => return Err(format!("{} is not a regular WAL file", wal.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot inspect {}: {e}", wal.display())),
+    };
+    if !has_wal && !pause {
+        copy_import_source(src, out)?;
+        return Ok(0);
+    }
+
+    if !supported {
+        return Err("this database has a WAL and no supported live replacement lock".to_owned());
+    }
+    let work = backup_zip::partial_sibling_path(&staging.join("database"));
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir.mode(0o700);
+    }
+    dir.create(&work)
+        .map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+    let copy = work.join("incoming.db");
+    let result = (|| {
+        let mut private_main = backup_zip::create_exclusive_0600(&copy)?;
+        copy_import_source(src, &mut private_main)?;
+        drop(private_main);
+        if has_wal {
+            let mut private_wal =
+                backup_zip::create_exclusive_0600(&with_file_suffix(&copy, "-wal"))?;
+            copy_import_source(&wal, &mut private_wal)?;
+            drop(private_wal);
+            hermes_cron::store::checkpoint_import_wal(&copy).map_err(|e| e.to_string())?;
+        }
+        let paused = if pause {
+            verify_staged_import_db(&copy, src)?;
+            pause_runnable_cron_jobs(&copy).map_err(|e| format!("--routines-paused: {e}"))?
+        } else {
+            0
+        };
+        copy_import_source(&copy, out)?;
+        Ok::<_, String>(paused)
+    })();
+    match (result, std::fs::remove_dir_all(&work)) {
+        (result, Ok(())) => result,
+        (result, Err(e)) => {
+            let cleanup = format!(
+                "cannot remove private working directory {} ({e})",
+                work.display()
+            );
+            Err(match result {
+                Ok(_) => cleanup,
+                Err(error) => format!("{error}. {cleanup}"),
+            })
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PublishedImport {
+    files: usize,
+    kept_host_files: Vec<String>,
+    staged_paused: usize,
 }
 
 fn publish_staged_import(
     profile_home: &Path,
     staging_dir: &Path,
     keep_host: bool,
-) -> Result<usize, String> {
+    routines_paused: bool,
+) -> Result<PublishedImport, String> {
     let mut members: Vec<PathBuf> = Vec::new();
     collect_relative_files(staging_dir, staging_dir, &mut members)?;
-    let publishable: Vec<PathBuf> = members
+    members.retain(|rel| import_member_publishable(rel));
+    // Backups can contain named profiles. Always take the root lock
+    // first and the affected profile locks in sorted order. Recovery
+    // can restore a file that --keep-host needs to check for.
+    let mut homes = std::collections::BTreeSet::from([profile_home.to_path_buf()]);
+    for rel in &members {
+        if let Ok(under_profiles) = rel.strip_prefix("profiles") {
+            let mut parts = under_profiles.components();
+            if let (Some(name), Some(_)) = (parts.next(), parts.next()) {
+                homes.insert(profile_home.join("profiles").join(name));
+            }
+        }
+    }
+    let _config_locks = homes
         .iter()
-        .filter(|rel| import_member_publishable(rel, keep_host, profile_home))
-        .cloned()
-        .collect();
-    if publishable.is_empty() {
-        return Err("staged backup contains no publishable files; nothing was changed".to_owned());
-    }
-    // Integrity gate on the staged database before anything moves.
-    let staged_db = staging_dir.join("state.db");
-    if staged_db.is_file() {
-        verify_staged_state_db(&staged_db)?;
-    }
-    // Write every temp first (state.db last), then rename in the
-    // same order, so a failed copy publishes nothing.
-    let mut ordered = publishable.clone();
-    ordered.sort_by_key(|rel| rel.as_path() == Path::new("state.db"));
-    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let cleanup = |temps: &[(PathBuf, PathBuf)]| {
-        for (tmp, _) in temps {
-            let _ = std::fs::remove_file(tmp);
-        }
-    };
-    for rel in &ordered {
-        let src = staging_dir.join(rel);
-        let target = profile_home.join(rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let mut tmp_os = target.clone().into_os_string();
-        tmp_os.push(".import-tmp");
-        let tmp = PathBuf::from(tmp_os);
-        if let Err(e) = std::fs::copy(&src, &tmp) {
-            cleanup(&temps);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "cannot stage {} for publish ({e}); nothing was changed",
-                target.display()
-            ));
-        }
-        temps.push((tmp, target));
-    }
-    // Coordinate with any live writer BEFORE the first rename:
-    // take the live writer lock (the same `<db>.writer.lock`
-    // flock `CronStore::open` / `StoreHolder` hold — both derive
-    // the lock path as `<file_name>.writer.lock`, so
-    // `try_acquire_writer_lock` on a `state.db` path takes the
-    // store holder's lock) for every publishable `cron.db` AND
-    // `state.db` (root and `profiles/*`). A live holder means
-    // the publish refuses here — naming the holder — with every
-    // temp cleaned up and the live profile untouched. Winning
-    // the locks means a writer starting mid-swap waits in its
-    // `open` until the swap completes and then opens the new
-    // file.
-    let is_db_target = |target: &Path| -> Option<&'static str> {
-        match target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .as_deref()
-        {
-            Some("cron.db") => Some("cron store"),
-            Some("state.db") => Some("state store"),
-            _ => None,
-        }
-    };
-    let mut db_locks: Vec<hermes_cron::WriterLockGuard> = Vec::new();
-    for (_tmp, target) in &temps {
-        if let Some(kind) = is_db_target(target) {
-            match hermes_cron::try_acquire_writer_lock(target) {
-                Ok(guard) => db_locks.push(guard),
-                Err(e) => {
-                    cleanup(&temps);
+        .map(|home| hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut kept_host_files = Vec::new();
+    if keep_host {
+        let names = KEEP_HOST_FILES
+            .iter()
+            .map(|name| (*name).to_owned())
+            .chain(hermes_store::auth_store::corrupt_auth_store_names());
+        for name in names {
+            let path = profile_home.join(&name);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => kept_host_files.push(name),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
                     return Err(format!(
-                        "cannot lock live {kind} {} for publish ({e}); nothing was published",
-                        target.display()
+                        "cannot check host file {}: {error}",
+                        path.display()
                     ));
                 }
             }
         }
+        members.retain(|rel| !kept_host_files.iter().any(|name| rel == Path::new(name)));
     }
-    // Re-verify the staged state.db immediately before the
-    // rename loop, while the live writer locks are held: the
-    // pre-temp integrity gate above ran before the locks, and
-    // a staged file altered in between must not publish.
-    if staged_db.is_file()
-        && let Err(e) = verify_staged_state_db(&staged_db)
-    {
-        cleanup(&temps);
-        return Err(format!(
-            "staged state.db re-verification under lock failed ({e}); nothing was published"
-        ));
+    if members.is_empty() {
+        return Err(
+            "staged backup contains no publishable files; nothing was published".to_owned(),
+        );
     }
+    // Preflight every live destination before preparing or renaming files.
+    let is_db_target = |target: &Path| -> Option<&'static str> {
+        match target.file_name().and_then(|name| name.to_str()) {
+            Some("cron.db") => Some("cron store"),
+            Some("state.db") => Some("state store"),
+            Some("kanban.db") => Some("kanban store"),
+            _ => None,
+        }
+    };
+    for rel in &members {
+        let target = profile_home.join(rel);
+        check_import_target(&target)?;
+        if is_db_target(&target).is_some() {
+            let aside = with_file_suffix(&target, ".import-old");
+            check_import_target(&aside)?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                check_import_target(&with_file_suffix(&target, suffix))?;
+                check_import_target(&with_file_suffix(&aside, suffix))?;
+            }
+        }
+    }
+
+    // Stage all bytes first (root state.db last). Integrity-check the
+    // exact files to be installed before publishing any of them.
+    members.sort_by_key(|rel| rel.as_path() == Path::new("state.db"));
+    let mut temps = Vec::new();
+    let mut target_paths = std::collections::BTreeSet::new();
+    let mut staged_paused = 0;
+    let prepared = (|| {
+        for rel in &members {
+            let src = staging_dir.join(rel);
+            let target = profile_home.join(rel);
+            let parent = target.parent().expect("profile file has a parent");
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            let parent = parent.canonicalize().map_err(|e| {
+                format!("cannot resolve profile directory {}: {e}", parent.display())
+            })?;
+            let target = parent.join(target.file_name().expect("profile file has a name"));
+            if !target_paths.insert(target.clone()) {
+                return Err(format!(
+                    "multiple staged files resolve to {}; nothing was published",
+                    target.display()
+                ));
+            }
+            let tmp = backup_zip::partial_sibling_path(&target);
+            let mut out = backup_zip::create_exclusive_0600(&tmp)?;
+            let database = target
+                .extension()
+                .is_some_and(|extension| extension == "db");
+            let supported = is_db_target(&target).is_some();
+            let pause = routines_paused && target.file_name().is_some_and(|name| name == "cron.db");
+            temps.push((tmp, target));
+            if database {
+                staged_paused += prepare_import_db(&src, staging_dir, supported, pause, &mut out).map_err(|e| {
+                    format!(
+                        "cannot prepare staged database {} ({e}); nothing was published; backup remains at {}",
+                        src.display(),
+                        staging_dir.display()
+                    )
+                })?;
+            } else {
+                copy_import_source(&src, &mut out)?;
+            }
+        }
+
+        // Validate every prepared main file before opening any live database.
+        for (tmp, target) in &temps {
+            if is_db_target(target).is_some() {
+                verify_staged_import_db(tmp, target)?;
+                if target.file_name().is_some_and(|name| name == "cron.db") {
+                    hermes_cron::CronStore::settle_imported_delegations(tmp).map_err(|e| {
+                        format!(
+                            "cannot settle restored delegations for {} ({e}); nothing was published",
+                            target.display()
+                        )
+                    })?;
+                }
+                // Reading a WAL-format main file can create empty sidecars.
+                for suffix in SQLITE_SIDECAR_SUFFIXES {
+                    remove_import_temp(&with_file_suffix(tmp, suffix))?;
+                }
+            }
+            check_import_target(target)?;
+        }
+
+        let mut db_locks = Vec::new();
+        let mut kanban_locks = Vec::new();
+        let mut new_kanban_locks = std::collections::BTreeMap::new();
+        for (tmp, target) in &temps {
+            let Some(kind) = is_db_target(target) else {
+                continue;
+            };
+            let lock_error = |e| {
+                format!(
+                    "cannot lock live {kind} {} for publish ({e}); close any open Hermes board or store and retry; nothing was published",
+                    target.display()
+                )
+            };
+            if kind != "kanban store" {
+                db_locks.push(hermes_cron::try_acquire_writer_lock(target).map_err(lock_error)?);
+                continue;
+            }
+            let live_exists = target.try_exists().map_err(|e| {
+                format!(
+                    "cannot inspect live {} ({e}); nothing was published",
+                    target.display()
+                )
+            })?;
+            if live_exists {
+                kanban_locks.push(
+                    hermes_cron::store::try_lock_sqlite_for_import(target).map_err(lock_error)?,
+                );
+            } else {
+                let lock = hermes_cron::store::try_lock_sqlite_for_import(tmp).map_err(|e| {
+                    format!(
+                        "cannot lock prepared database for {} ({e}); nothing was published",
+                        target.display()
+                    )
+                })?;
+                new_kanban_locks.insert(tmp.clone(), lock);
+            }
+        }
+        Ok::<_, String>((db_locks, kanban_locks, new_kanban_locks))
+    })();
+    let (_db_locks, _kanban_locks, new_kanban_locks) = match prepared {
+        Ok(locks) => locks,
+        Err(mut error) => {
+            for (tmp, target) in &temps {
+                let sidecars = is_db_target(target).map_or(&[][..], |_| &SQLITE_SIDECAR_SUFFIXES);
+                for suffix in std::iter::once("").chain(sidecars.iter().copied()) {
+                    if let Err(cleanup) = remove_import_temp(&with_file_suffix(tmp, suffix)) {
+                        error.push_str(&format!(". {cleanup}"));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     let mut published = 0usize;
     for (tmp, target) in &temps {
         if is_db_target(target).is_some() {
-            publish_db_locked(tmp, target)?;
+            publish_db_locked(tmp, target, new_kanban_locks.contains_key(tmp))?;
         } else if let Err(e) = std::fs::rename(tmp, target) {
             return Err(format!(
                 "cannot publish {} ({e}); already-published files were NOT rolled back — restore from the staging directory",
@@ -14743,12 +15211,19 @@ fn publish_staged_import(
         }
         published += 1;
     }
-    // All swaps are complete (database sidecars moved with
-    // their databases inside `publish_db_locked`); releasing
-    // the writer locks lets a waiting writer open the freshly
-    // published stores.
-    drop(db_locks);
-    Ok(published)
+    // Close the SQLite locks on linked kanban installs before removing
+    // any private SQLite sidecars the locks may have opened.
+    for (tmp, lock) in new_kanban_locks {
+        drop(lock);
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
+            remove_import_temp(&with_file_suffix(&tmp, suffix))?;
+        }
+    }
+    Ok(PublishedImport {
+        files: published,
+        kept_host_files,
+        staged_paused,
+    })
 }
 
 /// Pause every RUNNABLE job in the cron store at `db` (the
@@ -14793,9 +15268,9 @@ fn count_runnable_cron_jobs(db: &Path) -> Result<usize, String> {
     if !db.is_file() {
         return Ok(0);
     }
-    let store = hermes_cron::CronStore::open(db)
+    let reader = hermes_cron::CronReader::open(db)
         .map_err(|e| format!("cannot open {}: {e}", db.display()))?;
-    let jobs = store
+    let jobs = reader
         .list_runnable_jobs()
         .map_err(|e| format!("cannot list runnable jobs in {}: {e}", db.display()))?;
     Ok(jobs.len())
@@ -14812,9 +15287,7 @@ fn staged_cron_db_rels(staging_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(members
         .into_iter()
         .filter(|rel| {
-            rel.file_name().map(|n| n == "cron.db").unwrap_or(false)
-                && rel.components().next().map(|c| c.as_os_str())
-                    != Some(std::ffi::OsStr::new("backups"))
+            rel.file_name().is_some_and(|name| name == "cron.db") && import_member_publishable(rel)
         })
         .collect())
 }
@@ -14869,7 +15342,7 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
         if args.keep_host {
             println!(
                 "note: --keep-host applies at publish (--force): {} will be kept from this host instead of the backup's copies.",
-                KEEP_HOST_FILES.join(", ")
+                KEEP_HOST_FILE_DESCRIPTION
             );
         }
         if args.routines_paused {
@@ -14892,15 +15365,6 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
         println!("Aborted. Live profile untouched.");
         return ExitCode::SUCCESS;
     }
-    let kept_host_files: Vec<&str> = if args.keep_host {
-        KEEP_HOST_FILES
-            .iter()
-            .copied()
-            .filter(|name| home.join(name).is_file())
-            .collect()
-    } else {
-        Vec::new()
-    };
     // `--routines-paused`: pause in the STAGED store before
     // anything publishes, so a live ticker can never observe (or
     // fire) a restored enabled job. A staged-store failure
@@ -14919,31 +15383,21 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
     } else {
         Vec::new()
     };
-    let mut staged_paused = 0usize;
-    if args.routines_paused {
-        for rel in &cron_rels {
-            match pause_runnable_cron_jobs(&staging.join(rel)) {
-                Ok(paused) => staged_paused += paused,
-                Err(e) => {
-                    eprintln!(
-                        "Backup publish failed: --routines-paused: cannot pause jobs in the staged backup ({e}); nothing was published."
-                    );
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-    }
-    match publish_staged_import(&home, &staging, args.keep_host) {
-        Ok(published) => {
+    match publish_staged_import(&home, &staging, args.keep_host, args.routines_paused) {
+        Ok(PublishedImport {
+            files,
+            kept_host_files,
+            staged_paused,
+        }) => {
             println!(
-                "Backup publish complete: {published} file(s) published into {}. Restart any running Hermes processes to pick up the restored profile.",
+                "Backup publish complete: {files} file(s) published into {}. Restart any running Hermes processes to pick up the restored profile.",
                 home.display()
             );
             if args.keep_host {
                 if kept_host_files.is_empty() {
                     println!(
                         "note: --keep-host: no host {} existed to preserve; the backup's copies were published.",
-                        KEEP_HOST_FILES.join(", ")
+                        KEEP_HOST_FILE_DESCRIPTION
                     );
                 } else {
                     println!(
@@ -16554,15 +17008,29 @@ async fn run_cron(profile: &str, args: CronArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let home = &paths.profile_home;
-    match args.command {
+    let home = paths.profile_home;
+    let command = match args.command {
+        Some(CronCommand::Run(run)) => return run_cron_run(profile, &home, run).await,
+        command => command,
+    };
+    match tokio::task::spawn_blocking(move || run_cron_command(&home, command)).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Cannot finish cron command: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cron_command(home: &Path, command: Option<CronCommand>) -> ExitCode {
+    match command {
         None => run_cron_list(home, false),
         Some(CronCommand::List(list)) => run_cron_list(home, list.all),
         Some(CronCommand::Create(create)) => run_cron_create(home, create),
         Some(CronCommand::Pause(id)) => run_cron_mutation(home, "pause", &id.id),
         Some(CronCommand::Resume(id)) => run_cron_mutation(home, "resume", &id.id),
         Some(CronCommand::Delete(id)) => run_cron_mutation(home, "delete", &id.id),
-        Some(CronCommand::Run(run)) => run_cron_run(profile, home, run).await,
+        Some(CronCommand::Run(_)) => unreachable!("manual runs use the async turn runner"),
         Some(CronCommand::Edit(edit)) => run_cron_edit(home, edit),
         Some(CronCommand::Cancel(_)) => cron_unavailable(
             "cancel",
@@ -16598,19 +17066,8 @@ fn cron_unavailable(verb: &str, reason: &str) -> ExitCode {
 /// `hermes cron list`: read-only — a missing store prints
 /// `No scheduled jobs.` and creates nothing.
 fn run_cron_list(home: &Path, all: bool) -> ExitCode {
-    let db = home.join("cron.db");
-    if !db.is_file() {
-        println!("No scheduled jobs.");
-        return ExitCode::SUCCESS;
-    }
-    let store = match hermes_cron::CronStore::open(&db) {
-        Ok(store) => store,
-        Err(e) => {
-            eprintln!("Cannot open cron store: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match store.list_jobs() {
+    match hermes_cron::CronReader::open(&home.join("cron.db")).and_then(|reader| reader.list_jobs())
+    {
         Ok(jobs) => {
             for line in tui::format_cron_lines(&jobs, all) {
                 println!("{line}");
@@ -16845,31 +17302,11 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
         eprintln!("No scheduled jobs yet. Nothing was changed.");
         return ExitCode::FAILURE;
     }
-    let job = {
-        let store = match hermes_cron::CronStore::open(&db_path) {
-            Ok(store) => store,
-            Err(e) => {
-                eprintln!("Cannot open cron store: {e}. Nothing was changed.");
-                return ExitCode::FAILURE;
-            }
-        };
-        let id = match tui::cron_resolve_id(&store, &args.id) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        match store.get_job(&id) {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                eprintln!("No such job {}.", args.id);
-                return ExitCode::FAILURE;
-            }
-            Err(e) => {
-                eprintln!("Cannot read cron job: {e}");
-                return ExitCode::FAILURE;
-            }
+    let job = match tui::cron_read_job(&db_path, &args.id) {
+        Ok(job) => job,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
         }
     };
     let short: String = job.id.chars().take(8).collect();
@@ -17273,10 +17710,13 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
                 eprintln!("error: hermes setup model needs a MODEL argument");
                 return ExitCode::from(2);
             }
-            if let Err(e) = std::fs::create_dir_all(home) {
-                eprintln!("Cannot save setup: {e}. Nothing was changed.");
-                return ExitCode::FAILURE;
-            }
+            let lock = match hermes_config::ConfigWriteLock::acquire(home) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    eprintln!("Cannot save setup: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let base = resolve_chat_model(
                 home,
                 paths.python_root.as_deref(),
@@ -17298,7 +17738,8 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
             if let Some(terminal) = &args.terminal {
                 draft.terminal = terminal.clone();
             }
-            match tui::apply_setup_draft(home, &draft) {
+            let result = tui::apply_setup_draft_locked(lock, &draft);
+            match result {
                 Ok(applied) => {
                     println!("Setup saved.");
                     for backup in &applied.backups {
@@ -17523,17 +17964,16 @@ fn config_unset_dotted(doc: &mut serde_json::Value, segments: &[String]) -> bool
 /// earlier valid ones; a failed entry leaves the trial at its
 /// last valid state). `Ok(())` only when all entries applied;
 /// the error names each invalid key with its reason.
-fn config_validate_sets(
-    doc: &serde_json::Value,
+fn config_apply_sets(
+    doc: &mut serde_json::Value,
     sets: &[(Vec<String>, serde_json::Value)],
     force: bool,
 ) -> Result<(), String> {
-    let mut trial = doc.clone();
     let mut failures: Vec<String> = Vec::new();
     for (segments, value) in sets {
-        let mut next = trial.clone();
+        let mut next = doc.clone();
         match config_set_dotted(&mut next, segments, value.clone(), force) {
-            Ok(()) => trial = next,
+            Ok(()) => *doc = next,
             Err(e) => failures.push(format!("{}: {e}", segments.join("."))),
         }
     }
@@ -17549,65 +17989,28 @@ fn config_validate_sets(
 /// entry is validated against the document re-read UNDER the
 /// shared config write lock before anything is applied. On
 /// any invalid entry nothing is written and the error names
-/// every invalid key. The locked apply itself works on a
-/// trial clone for the same reason — a late failure from a
-/// concurrent edit landing between validation and apply
-/// leaves the document value-unchanged (the writer still
-/// rewrites identical content; see unresolved note in the
-/// wave report — a fallible patch closure in
-/// `tui::update_profile_config` would avoid even that).
+/// every invalid key.
 fn config_write_sets(
     home: &Path,
     sets: &[(Vec<String>, serde_json::Value)],
     force: bool,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
-    {
-        let _lock = hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())?;
-        let doc = tui::read_profile_config(home)?;
-        config_validate_sets(&doc, sets, force)?;
-    }
-    let mut late_err: Option<String> = None;
-    let result = tui::update_profile_config(home, |root| {
-        let mut trial = root.clone();
-        let mut failures: Vec<String> = Vec::new();
-        for (segments, value) in sets {
-            let mut next = trial.clone();
-            match config_set_dotted(&mut next, segments, value.clone(), force) {
-                Ok(()) => trial = next,
-                Err(e) => failures.push(format!("{}: {e}", segments.join("."))),
-            }
-        }
-        if failures.is_empty() {
-            *root = trial;
-        } else {
-            late_err = Some(format!("invalid config set(s): {}", failures.join("; ")));
-        }
-    });
-    match late_err {
-        Some(e) => Err(e),
-        None => result,
-    }
+    tui::try_update_profile_config(home, |root| {
+        config_apply_sets(root, sets, force)?;
+        Ok(tui::ConfigEdit::Write(()))
+    })
 }
 
 /// Remove one dotted key through the locked atomic writer;
 /// an absent key refuses before any write.
 fn config_remove_key(home: &Path, segments: &[String]) -> Result<(), String> {
-    let snapshot = tui::read_profile_config(home)?;
-    let mut probe = snapshot.clone();
-    if !config_unset_dotted(&mut probe, segments) {
-        return Err(format!("Config key not set: {}", segments.join(".")));
-    }
-    let mut late_err: Option<String> = None;
-    let result = tui::update_profile_config(home, |root| {
-        if !config_unset_dotted(root, segments) {
-            late_err = Some(format!("Config key not set: {}", segments.join(".")));
+    tui::try_update_profile_config(home, |root| {
+        if config_unset_dotted(root, segments) {
+            Ok(tui::ConfigEdit::Write(()))
+        } else {
+            Err(format!("Config key not set: {}", segments.join(".")))
         }
-    });
-    match late_err {
-        Some(e) => Err(e),
-        None => result,
-    }
+    })
 }
 
 /// One `.env` value by exact name from the profile home
@@ -18640,7 +19043,10 @@ fn run_sessions_at_db(db: &Path, args: SessionsArgs) -> ExitCode {
                     if !body.is_empty() {
                         body.push('\n');
                     }
-                    match std::fs::write(&export.output, body) {
+                    match backup_zip::write_private_export(
+                        Path::new(&export.output),
+                        body.as_bytes(),
+                    ) {
                         Ok(()) => {
                             println!("Exported {} message(s) to {}.", lines.len(), export.output);
                             ExitCode::SUCCESS
@@ -19136,6 +19542,16 @@ fn run_backup_zip_or_quick(home: &Path, args: &BackupArgs) -> ExitCode {
                 for failed in &outcome.failed_dbs {
                     println!("  Snapshot: SQLite safe copy FAILED for {failed}");
                 }
+                for failed in &outcome.failed_captures {
+                    println!("  Snapshot: capture FAILED for {failed}");
+                }
+                if !outcome.complete {
+                    println!(
+                        "  Snapshot incomplete: {} capture(s) and {} database(s) failed; older snapshots were not pruned.",
+                        outcome.failed_captures.len(),
+                        outcome.failed_dbs.len()
+                    );
+                }
                 match &outcome.snap_id {
                     Some(snap_id) => {
                         println!("State snapshot created: {snap_id}");
@@ -19188,6 +19604,9 @@ fn run_backup_zip_or_quick(home: &Path, args: &BackupArgs) -> ExitCode {
                 backup_zip::format_bytes(report.compressed_bytes)
             );
             println!("  Time:        {:.1}s", report.elapsed_secs);
+            if let Some(warning) = &report.restore_warning {
+                eprintln!("{warning}");
+            }
             if !report.skipped_dirs.is_empty() {
                 println!("\n  Excluded directories:");
                 for dir in report.skipped_dirs.iter().take(10) {
@@ -19855,7 +20274,13 @@ fn run_curator_run(home: &Path, root_paths: &[PathBuf], run: CuratorRunArgs) -> 
         }
     };
     let known_names: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
-    let protected = tui::cron_referenced_skill_names(home, &known_names);
+    let protected = match tui::cron_referenced_skill_names(home, &known_names) {
+        Ok(protected) => protected,
+        Err(e) => {
+            eprintln!("curator: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
     let now_epoch = longtail_now_epoch();
     let started = Instant::now();
     // Pre-change snapshot on real runs (never dry-run). Failure
@@ -20356,16 +20781,12 @@ async fn run_tui_subcommand(
         return ExitCode::FAILURE;
     }
     let resolver = HomeResolver::<ProcessEnv>::process();
-    let mut ctx = match build_chat_context(&resolver, profile) {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // Deferred resume lookup (R11): validation stayed
-    // database-free; resolve `--resume` once the context (and
-    // its store) is built, before the overrides apply it.
+    // Resume precedence (Hexe #7): the TUI surface has no
+    // credential preflight (interactive fail-soft flow), but the
+    // resume lookup still runs READ-ONLY before the writer-backed
+    // context is constructed, so a bad `--resume` refuses without
+    // creating or migrating `state.db`. A `--create-if-missing`
+    // named miss stays pending and is created on the writer below.
     let resume_db = match effective_profile_paths(&resolver, profile) {
         Ok(paths) => paths.state_db,
         Err(e) => {
@@ -20373,7 +20794,28 @@ async fn run_tui_subcommand(
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, resolved) {
+    let pre_resolved_session = match resolve_resume_read_only(&resume_db, resolved) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut ctx = match build_chat_context(&resolver, profile) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(session_id) = pre_resolved_session {
+        ctx.session_id = session_id.clone();
+        resolved.session_id = Some(session_id);
+        resolved.resume_request = None;
+    }
+    if resolved.resume_request.is_some()
+        && let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, resolved)
+    {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
@@ -20429,35 +20871,68 @@ async fn main() -> ExitCode {
     // `config migrate`) run before the unknown-command prescan would
     // refuse their heads. The module claims only its heads; anything
     // else falls through to the prescan/clap flow unchanged.
-    if let Some((head, rest)) = tails_a_invocation(raw) {
-        // Leading global refusals gate the raw dispatch (Hexe #6
-        // R12): `--safe-mode`/`--tui` before the head refuse by
-        // name (exit 1/2, matching the clap path) instead of
-        // dispatching the verb live.
-        if let Some((code, line)) = raw_global_refusal(raw, &head) {
-            eprintln!("{line}");
-            return ExitCode::from(code);
+    match tails_a_invocation_checked(raw) {
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
         }
-        let profile = prescanned
-            .clone()
-            .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
-        match cli_command_paths(&profile) {
-            Ok(paths) => {
-                let secrets = ProfileSecrets::load_from_process_env(
-                    &paths.profile_home,
-                    paths.python_root.as_deref(),
-                );
-                if let Some(code) =
-                    cli_tails_a::run_tails_a_verb(&head, &rest, &paths.profile_home, &secrets).await
-                {
-                    return code;
+        Ok(Some(TailsAInvocation {
+            head,
+            handler_args,
+            trailing_profile,
+        })) => {
+            // Leading global refusals gate the raw dispatch (Hexe #6
+            // R12): `--safe-mode`/`--tui` before the head refuse by
+            // name (exit 1/2, matching the clap path) instead of
+            // dispatching the verb live.
+            if let Some((code, line)) = raw_global_refusal(raw, &head) {
+                eprintln!("{line}");
+                return ExitCode::from(code);
+            }
+            // Raw profile (Hexe #7): a trailing global `--profile`/`-p`
+            // after the head (clap-global) selects its profile home
+            // for the handler; the leading selection wins when both
+            // spellings appear (first in argv order, matching
+            // `scan_arg_roles`).
+            let profile = prescanned
+                .clone()
+                .or(trailing_profile)
+                .unwrap_or_else(|| hermes_home::DEFAULT_PROFILE.to_owned());
+            if let Err(e) = validate_profile_name(&profile) {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            match cli_command_paths(&profile) {
+                Ok(paths) => {
+                    let secrets = if head == "send" {
+                        cli_tails_a::load_send_secrets(
+                            &paths.profile_home,
+                            paths.python_root.as_deref(),
+                        )
+                    } else {
+                        ProfileSecrets::load_from_process_env(
+                            &paths.profile_home,
+                            paths.python_root.as_deref(),
+                        )
+                    };
+                    if let Some(code) = cli_tails_a::run_tails_a_verb(
+                        &head,
+                        &handler_args,
+                        &paths.profile_home,
+                        &secrets,
+                    )
+                    .await
+                    {
+                        return code;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
                 }
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
         }
+        Ok(None) => {}
     }
 
     // 2b. Unknown-command prescan (see `prescan_unknown_command`):
@@ -20808,24 +21283,49 @@ async fn main() -> ExitCode {
                     model_override: resolved_flags.model_override.clone(),
                     provider_override: resolved_flags.provider.clone(),
                 });
-                let mut ctx = match build_chat_context_preflight(&resolver, &profile, preflight) {
+                // Resume precedence (Hexe #7): credential
+                // preflight (no store opened) -> READ-ONLY resume
+                // lookup -> writer construction. A bad `--resume`
+                // with credentials present refuses BEFORE
+                // `state.db` is created or migrated; keyless runs
+                // refuse on the credential gate before any store
+                // work (Python resolves resume before its
+                // credential gate — divergence retained, see
+                // `credential_preflight_only`).
+                let prepared = match credential_preflight_only(&resolver, &profile, &preflight) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let resume_db = prepared.paths.state_db.clone();
+                let pre_resolved_session =
+                    match resolve_resume_read_only(&resume_db, &resolved_flags) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                let mut ctx = match build_prepared_chat_context(&profile, prepared) {
                     Ok(ctx) => ctx,
                     Err(e) => {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
                     }
                 };
-                // Deferred resume lookup (R11): credential
-                // preflight passed above, so resolve `--resume`
-                // now (named exit-1 error for unknown requests).
-                let resume_db = match effective_profile_paths(&resolver, &profile) {
-                    Ok(paths) => paths.state_db,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                if let Err(e) = resolve_pending_resume(&ctx.store, &resume_db, &mut resolved_flags)
+                if let Some(session_id) = pre_resolved_session {
+                    ctx.session_id = session_id.clone();
+                    resolved_flags.session_id = Some(session_id);
+                    resolved_flags.resume_request = None;
+                }
+                // `--create-if-missing` named miss: the request is
+                // still pending and creates its titled session on
+                // the now-open writer.
+                if resolved_flags.resume_request.is_some()
+                    && let Err(e) =
+                        resolve_pending_resume(&ctx.store, &resume_db, &mut resolved_flags)
                 {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
@@ -21876,6 +22376,24 @@ async fn serve_acp_stdio(server: hermes_acp::AcpServer) -> ExitCode {
 mod tests {
     use super::*;
 
+    pub(super) fn seed_config_recovery(home: &Path, previous: &str, interrupted: Option<&str>) {
+        std::fs::write(home.join("config.yaml.hermes-bak"), previous).expect("previous config");
+        if let Some(interrupted) = interrupted {
+            std::fs::write(home.join("config.yaml"), interrupted).expect("interrupted config");
+        }
+        std::fs::write(
+            home.join(hermes_config::AUX_MANIFEST_NAME),
+            serde_json::json!({
+                "generation": "cli-unit-regression",
+                "state": "prepared",
+                "env_existed": false,
+                "config_existed": true,
+            })
+            .to_string(),
+        )
+        .expect("prepared journal");
+    }
+
     #[cfg(unix)]
     #[test]
     fn doctor_paths_guard_refuses_symlink_to_python_live_db() {
@@ -22033,7 +22551,7 @@ mod tests {
     fn doctor_writer_lock_classifies_errors() {
         // Contention (flock held) is PASS-occupied-named; every
         // other probe error is FAIL-named — never a false PASS.
-        let contention = hermes_cron::CronError::InvalidState(
+        let contention = hermes_cron::CronError::WriterBusy(
             "cron writer lock for /tmp/x/state.db".to_owned(),
             "writer lock /tmp/x/state.db.writer.lock is held by another process \
              (held by pid 4242); close that Hermes process or wait for it to exit, then retry"
@@ -23307,6 +23825,85 @@ mod tests {
     }
 
     #[test]
+    fn resume_bad_id_with_key_refuses_before_writer_db_created() {
+        // Hexe #7 resume precedence: credential preflight (key
+        // present) -> READ-ONLY resume lookup -> writer. A bad
+        // `--resume` name must refuse on the read-only lookup
+        // WITHOUT creating/migrating state.db — the writer build
+        // is never reached. (Fresh temp home: no state.db exists
+        // yet, so absence proves no writer open happened.)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        std::fs::write(home.join("config.yaml"), "model:\n  default: gpt-4o-mini\n")
+            .expect("config");
+        let env = ScopedEnv::cleared(&TRANSPORT_ENV_KEYS);
+        let key = "test-resume-precedence-key";
+        env.set("HERMES_LLM_API_KEY", key);
+        let resolver = HomeResolver::new(FakeEnv {
+            home: PathBuf::from("/home/tester"),
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+        });
+        let preflight = ChatTransportPreflight::Standard {
+            model_override: None,
+            provider_override: None,
+        };
+        credential_preflight_only(&resolver, "default", &Some(preflight))
+            .expect("key present passes the credential preflight");
+        let paths = effective_profile_paths(&resolver, "default").expect("paths");
+        assert!(!paths.state_db.exists(), "no DB before the lookup");
+        let resolved = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::ByName("ghost-session".to_owned())),
+            ..ResolvedChatFlags::default()
+        };
+        let err = resolve_resume_read_only(&paths.state_db, &resolved)
+            .expect_err("unknown session must refuse on the read-only lookup");
+        assert!(err.contains("ghost-session"), "names the request: {err}");
+        assert!(
+            !err.contains(key),
+            "credential material never rides in diagnostics: {err}"
+        );
+        assert!(
+            !paths.state_db.exists(),
+            "state.db must not be created by a bad resume (writer never opened)"
+        );
+    }
+
+    #[test]
+    fn chat_context_uses_the_model_validated_before_resume_lookup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let config = home.join("config.yaml");
+        std::fs::write(&config, "model:\n  default: gpt-4o-mini\n").expect("original config");
+        let resolver = HomeResolver::new(FakeEnv {
+            home: home.to_path_buf(),
+            hermes_home: Some(home.to_string_lossy().into_owned()),
+        });
+        let prepared = credential_preflight_only(
+            &resolver,
+            "default",
+            &Some(ChatTransportPreflight::LegacyOpenAi {
+                flag_key: true,
+                flag_base_url: false,
+            }),
+        )
+        .expect("credential preflight");
+        assert!(!prepared.paths.state_db.exists());
+        let flags = ResolvedChatFlags {
+            resume_request: Some(ResumeRequest::ByName("new-session".to_owned())),
+            create_if_missing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_resume_read_only(&prepared.paths.state_db, &flags).expect("resume"),
+            None
+        );
+        std::fs::write(&config, "model:\n  default: gpt-4o\n").expect("updated config");
+        let context = build_prepared_chat_context("default", prepared).expect("open writer");
+        assert_eq!(context.model, "gpt-4o-mini");
+        assert!(home.join("state.db").exists());
+    }
+
+    #[test]
     fn make_transport_routes_wires_and_names_missing_keys() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -23455,9 +24052,25 @@ mod tests {
         assert!(pool[0]["last_status"].is_null(), "{}", pool[0]);
         assert_eq!(pool[1]["access_token"], "new-access"); // aliased entry follows
         assert_eq!(pool[2]["access_token"], "someone-else"); // unrelated entry untouched
-        // Corrupt store: persist rebuilds a fresh parseable store.
-        std::fs::write(dir.path().join("auth.json"), "{broken").expect("corrupt");
+        // Save the rotated tokens only after preserving the corrupt bytes.
+        let original = b"{broken";
+        std::fs::write(dir.path().join("auth.json"), original).expect("corrupt");
         persist_codex_tokens(dir.path(), "a2", "r2").expect("persist over corrupt");
+        let preserved = dir
+            .path()
+            .join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        assert_eq!(
+            std::fs::read(&preserved).expect("preserved store"),
+            original
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(preserved).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let store: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("auth.json")).unwrap())
                 .unwrap();
@@ -24391,11 +25004,11 @@ mod tests {
         std::fs::create_dir_all(staging.join("backups")).expect("staging");
         seed_holder_db(&staging.join("state.db"), "staged-session");
         std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
-        std::fs::write(staging.join("state.db-wal"), b"staged wal").expect("staged wal");
+        std::fs::write(staging.join("state.db-wal"), b"").expect("empty staged wal");
         std::fs::write(staging.join("backups/old.zip"), b"nested").expect("nested member");
 
-        let published = publish_staged_import(&home, &staging, false).expect("publish");
-        assert_eq!(published, 2, "state.db + config.yaml only");
+        let published = publish_staged_import(&home, &staging, false, false).expect("publish");
+        assert_eq!(published.files, 2, "state.db + config.yaml only");
         assert_eq!(
             std::fs::read_to_string(home.join("config.yaml")).expect("config"),
             "model: staged\n"
@@ -24415,6 +25028,161 @@ mod tests {
     }
 
     #[test]
+    fn publish_recovers_committed_cron_wal_from_base_export() {
+        for pause in [false, true] {
+            let source = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let store = hermes_cron::CronStore::open(&source.path().join("cron.db")).unwrap();
+            store.wal_checkpoint_truncate().unwrap();
+            let saved = store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "committed only in WAL",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap();
+
+            // The base TUI export copies the main file and these sidecars
+            // while the writer is still alive.
+            for name in ["cron.db", "cron.db-wal", "cron.db-shm"] {
+                std::fs::copy(source.path().join(name), staging.path().join(name)).unwrap();
+            }
+            let wal = staging.path().join("cron.db-wal");
+            let archived_size = wal.metadata().unwrap().len();
+            assert!(archived_size > 0);
+            let published =
+                publish_staged_import(home.path(), staging.path(), pause, pause).unwrap();
+            assert_eq!(published.files, 1);
+            assert_eq!(published.staged_paused, usize::from(pause));
+            assert_eq!(wal.metadata().unwrap().len(), archived_size);
+            assert!(!home.path().join("cron.db-wal").exists());
+            assert!(!home.path().join("cron.db-shm").exists());
+
+            let reader = hermes_cron::CronReader::open(&home.path().join("cron.db")).unwrap();
+            let restored = reader
+                .get_job(&saved.id)
+                .unwrap()
+                .expect("the WAL job was restored");
+            let state = if pause {
+                hermes_cron::JobState::Paused
+            } else {
+                hermes_cron::JobState::Scheduled
+            };
+            assert_eq!(restored.state, state);
+            assert_eq!(restored.payload, "committed only in WAL");
+        }
+    }
+
+    #[test]
+    fn publish_refuses_unrecoverable_wal_and_names_staging() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.yaml"), "model: live\n").unwrap();
+        std::fs::write(staging.path().join("config.yaml"), "model: incoming\n").unwrap();
+        seed_holder_db(&staging.path().join("state.db"), "staged-session");
+        std::fs::write(staging.path().join("state.db-wal"), b"invalid WAL").unwrap();
+
+        let error = publish_staged_import(home.path(), staging.path(), false, false).unwrap_err();
+        assert!(
+            error.contains("WAL") && error.contains(&staging.path().display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("nothing was published"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: live\n"
+        );
+        assert!(!home.path().join("state.db").exists());
+    }
+
+    fn kanban_with_restore_marker(path: &Path, value: &str) -> hermes_kanban::KanbanDb {
+        let db = hermes_kanban::KanbanDb::open(path).unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch("CREATE TABLE restore_marker(value TEXT)")?;
+            conn.execute("INSERT INTO restore_marker VALUES (?1)", [value])?;
+            Ok(())
+        })
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn publish_refuses_idle_live_kanban_before_any_file_is_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.yaml"), "model: live\n").unwrap();
+        std::fs::write(staging.path().join("config.yaml"), "model: incoming\n").unwrap();
+        drop(kanban_with_restore_marker(
+            &staging.path().join("kanban.db"),
+            "incoming",
+        ));
+        let live = kanban_with_restore_marker(&home.path().join("kanban.db"), "live");
+
+        let error = publish_staged_import(home.path(), staging.path(), false, false).unwrap_err();
+        assert!(
+            error.contains("kanban store") && error.contains("locked"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was published"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: live\n"
+        );
+        assert_eq!(
+            live.with_connection(|conn| Ok(conn.query_row(
+                "SELECT value FROM restore_marker",
+                [],
+                |row| row.get::<_, String>(0)
+            )?))
+            .unwrap(),
+            "live"
+        );
+    }
+
+    #[test]
+    fn publish_replaces_kanban_with_unowned_live_wal_and_shm() {
+        for has_main in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let crash_source = tempfile::tempdir().unwrap();
+            let source =
+                kanban_with_restore_marker(&crash_source.path().join("kanban.db"), "old WAL");
+            for name in ["kanban.db", "kanban.db-wal", "kanban.db-shm"] {
+                if name == "kanban.db" && !has_main {
+                    continue;
+                }
+                std::fs::copy(crash_source.path().join(name), home.path().join(name)).unwrap();
+            }
+            assert!(home.path().join("kanban.db-wal").metadata().unwrap().len() > 0);
+            drop(source);
+            drop(kanban_with_restore_marker(
+                &staging.path().join("kanban.db"),
+                "incoming",
+            ));
+
+            let published =
+                publish_staged_import(home.path(), staging.path(), false, false).unwrap();
+            assert_eq!(published.files, 1);
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                assert!(!home.path().join(format!("kanban.db{suffix}")).exists());
+            }
+            let live = hermes_kanban::KanbanDb::open(&home.path().join("kanban.db")).unwrap();
+            assert_eq!(
+                live.with_connection(|conn| Ok(conn.query_row(
+                    "SELECT value FROM restore_marker",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )?))
+                .unwrap(),
+                "incoming"
+            );
+        }
+    }
+
+    #[test]
     fn publish_staged_import_corrupt_db_leaves_live_byte_identical() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("profile");
@@ -24431,7 +25199,8 @@ mod tests {
         .expect("garbage db");
         std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
 
-        let err = publish_staged_import(&home, &staging, false).expect_err("corrupt must refuse");
+        let err =
+            publish_staged_import(&home, &staging, false, false).expect_err("corrupt must refuse");
         assert!(err.contains("nothing was changed"), "{err}");
         assert_eq!(
             std::fs::read(home.join("state.db")).expect("live db after"),
@@ -24446,9 +25215,191 @@ mod tests {
     }
 
     #[test]
+    fn publish_rejects_corrupt_databases_at_root_and_in_named_profiles() {
+        for prefix in ["", "profiles/work"] {
+            for db in ["state.db", "cron.db", "kanban.db"] {
+                let home = tempfile::tempdir().unwrap();
+                let staging = tempfile::tempdir().unwrap();
+                let rel = Path::new(prefix).join(db);
+                std::fs::create_dir_all(staging.path().join(prefix)).unwrap();
+                std::fs::write(staging.path().join(&rel), b"corrupt SQLite database").unwrap();
+                std::fs::write(staging.path().join("config.yaml"), "model: backup\n").unwrap();
+                std::fs::write(home.path().join("config.yaml"), "model: live\n").unwrap();
+
+                let error = publish_staged_import(home.path(), staging.path(), false, false)
+                    .expect_err("corrupt database must block the entire publish");
+                assert!(
+                    error.contains(db) && error.contains("integrity_check"),
+                    "{error}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+                    "model: live\n"
+                );
+                assert!(!home.path().join(rel).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn publish_refuses_directory_target_before_replacing_any_file() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("z-blocked")).unwrap();
+        std::fs::write(home.path().join("config.yaml"), "model: live\n").unwrap();
+        std::fs::write(staging.path().join("config.yaml"), "model: backup\n").unwrap();
+        std::fs::write(staging.path().join("z-blocked"), "incoming file").unwrap();
+
+        let error = publish_staged_import(home.path(), staging.path(), false, false).unwrap_err();
+        assert!(
+            error.contains("z-blocked") && error.contains("not a regular file"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: live\n"
+        );
+        assert!(home.path().join("z-blocked").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_accepts_a_symlinked_profile_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let relocated = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("profiles")).unwrap();
+        std::os::unix::fs::symlink(relocated.path(), home.path().join("profiles/work")).unwrap();
+        std::fs::create_dir_all(staging.path().join("profiles/work")).unwrap();
+        std::fs::write(
+            staging.path().join("profiles/work/config.yaml"),
+            "model: restored\n",
+        )
+        .unwrap();
+        seed_holder_db(&staging.path().join("profiles/work/state.db"), "restored");
+        let staged_cron = staging.path().join("profiles/work/cron.db");
+        let saved_job = {
+            let store = hermes_cron::CronStore::open(&staged_cron).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "symlinked profile",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+
+        let published = publish_staged_import(home.path(), staging.path(), false, false).unwrap();
+        assert_eq!(published.files, 3);
+        let reader = hermes_cron::CronReader::open(&relocated.path().join("cron.db")).unwrap();
+        assert!(reader.get_job(&saved_job.id).unwrap().is_some());
+        assert!(holder_has_session(
+            &relocated.path().join("state.db"),
+            "restored"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(relocated.path().join("config.yaml")).unwrap(),
+            "model: restored\n"
+        );
+    }
+
+    #[test]
+    fn publish_settles_imported_delegations_in_root_and_named_profiles() {
+        use hermes_cron::DelegationState::{Done, Failed, Pending, Running};
+
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let now = jiff::ZonedDateTime::now();
+        for prefix in ["", "profiles/work"] {
+            let db = staging.path().join(prefix).join("cron.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            for id in ["queued", "active", "completed"] {
+                store
+                    .create_delegation(id, "child task", Some("parent"), &now)
+                    .unwrap();
+                store
+                    .set_delegation_child_session(id, &format!("child-{id}"))
+                    .unwrap();
+            }
+            store
+                .transition_delegation("active", Pending, Running, None, None, &now)
+                .unwrap();
+            store
+                .transition_delegation("completed", Pending, Running, None, None, &now)
+                .unwrap();
+            store
+                .transition_delegation("completed", Running, Done, Some("saved"), None, &now)
+                .unwrap();
+            assert!(
+                store
+                    .claim_delegation_continue("completed", "exported-claim", &now, 3600)
+                    .unwrap()
+            );
+        }
+        publish_staged_import(home.path(), staging.path(), false, false).unwrap();
+
+        for prefix in ["", "profiles/work"] {
+            let source =
+                hermes_cron::CronReader::open(&staging.path().join(prefix).join("cron.db"))
+                    .unwrap();
+            assert_eq!(
+                source.get_delegation("active").unwrap().unwrap().state,
+                Running
+            );
+            let source_claim = source.get_delegation("completed").unwrap().unwrap();
+            assert_eq!(source_claim.claim_owner.as_deref(), Some("exported-claim"));
+            assert!(source_claim.claim_expires_ts.is_some());
+            let live =
+                hermes_cron::CronReader::open(&home.path().join(prefix).join("cron.db")).unwrap();
+            let rows = live.list_delegations().unwrap();
+            for (id, expected) in [("queued", Failed), ("active", Failed), ("completed", Done)] {
+                let row = rows.iter().find(|row| row.id == id).unwrap();
+                assert_eq!(row.state, expected);
+                assert!(row.finished_ts.is_some());
+                assert_eq!(row.claim_owner, None);
+                assert_eq!(row.claim_expires_ts, None);
+                assert_eq!(
+                    row.child_session_id.as_deref(),
+                    Some(format!("child-{id}").as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn publish_handles_long_members_and_omits_backup_temps() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let long_name = "n".repeat(244);
+        std::fs::write(staging.path().join(&long_name), "imported member").unwrap();
+        std::fs::create_dir(staging.path().join(".hermes-partial-directory")).unwrap();
+        for name in [
+            ".hermes-partial-test",
+            ".hermes-partial-directory/child",
+            "private-note.partial-12345-6",
+        ] {
+            std::fs::write(staging.path().join(name), "temporary fixture").unwrap();
+            assert!(!import_member_publishable(Path::new(name)), "{name}");
+        }
+
+        let ordinary = "memories/notes.partial-2026-7/note.txt";
+        std::fs::create_dir_all(staging.path().join(ordinary).parent().unwrap()).unwrap();
+        std::fs::write(staging.path().join(ordinary), "ordinary member").unwrap();
+        assert!(import_member_publishable(Path::new(ordinary)));
+        let result = publish_staged_import(home.path(), staging.path(), false, false).unwrap();
+        assert_eq!(result.files, 2);
+        assert!(home.path().join(ordinary).is_file());
+        assert!(home.path().join(long_name).is_file());
+        assert!(!home.path().join(".hermes-partial-test").exists());
+        assert!(!home.path().join(".hermes-partial-directory").exists());
+        assert!(!home.path().join("private-note.partial-12345-6").exists());
+    }
+
+    #[test]
     fn import_member_excludes_lockfiles() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path();
         for rel in [
             "config.yaml.lock",
             "state.db.writer.lock",
@@ -24461,7 +25412,7 @@ mod tests {
             "backups/old.zip",
         ] {
             assert!(
-                !import_member_publishable(Path::new(rel), false, home),
+                !import_member_publishable(Path::new(rel)),
                 "{rel} must never publish"
             );
         }
@@ -24472,9 +25423,70 @@ mod tests {
             "profiles/work/state.db",
         ] {
             assert!(
-                import_member_publishable(Path::new(rel), false, home),
+                import_member_publishable(Path::new(rel)),
                 "{rel} must publish"
             );
+        }
+    }
+
+    #[test]
+    fn import_member_excludes_aux_recovery_artifacts_at_every_depth() {
+        for parent in ["", "profiles/work", "nested/deeper"] {
+            for name in [
+                hermes_config::AUX_MANIFEST_NAME,
+                hermes_config::AUX_MANIFEST_TEMP,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .chain([".env", "config.yaml"].into_iter().flat_map(|file| {
+                ["hermes-staged", "hermes-bak", "hermes-rollback"]
+                    .map(|suffix| format!("{file}.{suffix}"))
+            })) {
+                let rel = Path::new(parent).join(name);
+                assert!(!import_member_publishable(&rel), "{rel:?}");
+                assert!(
+                    !import_member_publishable(&rel.join("child")),
+                    "{rel:?} subtree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn publish_staged_import_recovers_root_and_named_profiles_before_publish() {
+        let home = tempfile::tempdir().expect("profile root");
+        let staging = tempfile::tempdir().expect("staging");
+        let named = home.path().join("profiles/work");
+        let named_stage = staging.path().join("profiles/work");
+        std::fs::create_dir_all(&named).expect("named profile");
+        std::fs::create_dir_all(&named_stage).expect("staged named profile");
+        seed_config_recovery(home.path(), "model: recovered-root\n", None);
+        seed_config_recovery(
+            &named,
+            "model: recovered-named\n",
+            Some("model: interrupted\n"),
+        );
+        std::fs::write(staging.path().join("config.yaml"), "model: archive\n")
+            .expect("staged root");
+        std::fs::write(named_stage.join("marker.txt"), "imported").expect("staged marker");
+
+        let published = publish_staged_import(home.path(), staging.path(), true, false).unwrap();
+        assert_eq!(published.files, 1);
+        assert_eq!(published.kept_host_files, ["config.yaml"]);
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: recovered-root\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(named.join("config.yaml")).unwrap(),
+            "model: recovered-named\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(named.join("marker.txt")).unwrap(),
+            "imported"
+        );
+        for profile in [home.path(), &named] {
+            assert!(!hermes_config::ConfigWriteLock::recovery_pending(profile).unwrap());
         }
     }
 
@@ -24483,7 +25495,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("profile");
         std::fs::create_dir_all(&home).expect("profile dir");
-        std::fs::write(home.join("config.yaml.lock"), "live-lock\n").expect("live lock");
+        let lock_path = home.join("config.yaml.lock");
+        std::fs::write(&lock_path, "live-lock\n").expect("live lock");
+        #[cfg(unix)]
+        let lock_before = std::fs::metadata(&lock_path).expect("live lock metadata");
         let staging = dir.path().join("staging");
         std::fs::create_dir_all(&staging).expect("staging");
         std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
@@ -24491,49 +25506,40 @@ mod tests {
         std::fs::write(staging.join("state.db.writer.lock"), "staged-writer-lock\n")
             .expect("staged writer lock");
 
-        let published = publish_staged_import(&home, &staging, false).expect("publish");
-        assert_eq!(published, 1, "only config.yaml publishes");
+        let published = publish_staged_import(&home, &staging, false, false).expect("publish");
+        assert_eq!(published.files, 1, "only config.yaml publishes");
         assert_eq!(
-            std::fs::read_to_string(home.join("config.yaml.lock")).expect("live lock after"),
-            "live-lock\n",
-            "live lockfile inode/content must never be replaced by a staged lock"
+            std::fs::read_to_string(&lock_path).expect("live lock after"),
+            std::process::id().to_string(),
+            "acquisition stamps the existing lock instead of publishing the staged one"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::metadata(&lock_path).unwrap().ino(),
+                lock_before.ino()
+            );
+        }
         assert!(
             !home.join("state.db.writer.lock").exists(),
             "staged writer lock never publishes"
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn publish_db_locked_rollback_restores_main_and_sidecars_together() {
-        // Staged rename fails after the live set moved aside
-        // (tmp lives on another device, so rename is EXDEV):
-        // the all-or-nothing install must put the main DB AND
-        // its WAL/SHM back at their live names — never restore
-        // the main file alone and claim success with WAL
-        // contents stranded aside.
-        use std::os::unix::fs::MetadataExt as _;
-        let shm = Path::new("/dev/shm");
-        if !shm.is_dir() {
-            return;
-        }
+        // A missing staged file forces the final rename to fail after
+        // the sidecars moved. The old main and sidecars must survive.
         let dir = tempfile::tempdir().expect("tempdir");
-        if std::fs::metadata(dir.path()).expect("home meta").dev()
-            == std::fs::metadata(shm).expect("shm meta").dev()
-        {
-            return; // rename would succeed; injection unavailable here
-        }
         let home = dir.path();
         let target = home.join("cron.db");
         std::fs::write(&target, "live-main").expect("live main");
         std::fs::write(home.join("cron.db-wal"), "live-wal").expect("live wal");
         std::fs::write(home.join("cron.db-shm"), "live-shm").expect("live shm");
-        let stage_dir = tempfile::tempdir_in(shm).expect("foreign-device staging");
-        let tmp = stage_dir.path().join("cron.db.import-tmp");
-        std::fs::write(&tmp, "staged-main").expect("staged tmp");
+        let tmp = home.join("missing-staged-main");
 
-        let err = publish_db_locked(&tmp, &target).expect_err("install must fail");
+        let err = publish_db_locked(&tmp, &target, false).expect_err("install must fail");
         assert!(err.contains("fully restored"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&target).expect("main back"),
@@ -24574,7 +25580,7 @@ mod tests {
         let tmp = home.join("cron.db.import-tmp");
         std::fs::write(&tmp, "staged-main").expect("staged tmp");
 
-        let err = publish_db_locked(&tmp, &target).expect_err("aside move must fail");
+        let err = publish_db_locked(&tmp, &target, false).expect_err("aside move must fail");
         assert!(err.contains("fully restored"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&target).expect("main back live"),
@@ -24592,26 +25598,49 @@ mod tests {
     }
 
     #[test]
-    fn publish_db_locked_no_prior_db_stray_sidecar_unlink_failure_errors() {
-        // No live main DB, stray live `-wal` that cannot be
-        // unlinked (it is a directory): the failure must
-        // propagate, never a silent Ok with a stale WAL left
-        // to replay onto the new database.
+    fn publish_db_locked_refuses_invalid_stray_sidecar_before_install() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let target = home.join("cron.db");
-        std::fs::create_dir_all(home.join("cron.db-wal")).expect("stray wal dir blocks unlink");
+        std::fs::create_dir(home.join("cron.db-wal")).expect("invalid sidecar");
         let tmp = home.join("cron.db.import-tmp");
         std::fs::write(&tmp, "staged-main").expect("staged tmp");
 
-        let err = publish_db_locked(&tmp, &target).expect_err("unlink failure must surface");
-        assert!(err.contains("could not remove stale"), "{err}");
-        assert!(err.contains("cron.db-wal"), "{err}");
-        assert_eq!(
-            std::fs::read_to_string(&target).expect("staged published"),
-            "staged-main",
-            "database itself published; only the stale-sidecar cleanup failed"
+        let err = publish_db_locked(&tmp, &target, false)
+            .expect_err("invalid sidecar must block install");
+        assert!(
+            err.contains("cron.db-wal") && err.contains("not a regular file"),
+            "{err}"
         );
+        assert!(!target.exists());
+        assert!(tmp.exists());
+    }
+
+    #[test]
+    fn new_kanban_moves_stale_sidecars_before_link_and_leaves_them_aside_on_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("kanban.db");
+        let tmp = dir.path().join("prepared.db");
+        let wal = with_file_suffix(&target, "-wal");
+        let aside = with_file_suffix(&target, ".import-old-wal");
+        std::fs::write(&tmp, b"staged board").unwrap();
+        std::fs::write(&wal, b"stale pages").unwrap();
+
+        let error = publish_db_locked_with_link(&tmp, &target, true, |tmp, target| {
+            assert!(!target.exists());
+            assert!(!wal.exists());
+            assert_eq!(std::fs::read(&aside).unwrap(), b"stale pages");
+            std::fs::write(target, b"concurrent board")?;
+            std::fs::write(&wal, b"concurrent pages")?;
+            std::fs::hard_link(tmp, target)
+        })
+        .expect_err("the competing board wins");
+        assert!(error.contains("opened during restore"));
+        assert!(error.contains(&aside.display().to_string()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"concurrent board");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"concurrent pages");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"stale pages");
+        assert!(tmp.is_file());
     }
 
     #[test]
@@ -24631,7 +25660,7 @@ mod tests {
         seed_holder_db(&staging.join("state.db"), "staged-session");
         std::fs::write(staging.join("config.yaml"), "model: staged\n").expect("staged config");
 
-        let err = publish_staged_import(&home, &staging, false)
+        let err = publish_staged_import(&home, &staging, false, false)
             .expect_err("live state writer lock must refuse the publish");
         assert!(err.contains("cannot lock live state store"), "{err}");
         assert!(
@@ -24649,7 +25678,7 @@ mod tests {
             "no file publishes when the state lock refuses"
         );
         drop(_live_holder);
-        publish_staged_import(&home, &staging, false).expect("publish after release");
+        publish_staged_import(&home, &staging, false, false).expect("publish after release");
         assert!(holder_has_session(&home.join("state.db"), "staged-session"));
     }
 
@@ -25860,12 +26889,11 @@ mod tests {
         let out = tool_payload(&out);
         assert_eq!(out["success"], false, "{out}");
         drop(registry2);
-        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
-        let foreign = store
-            .get_delegation("foreign-1")
-            .expect("get")
-            .expect("row");
+        // Observe the row read-only. Reopening a writer first would recover the
+        // pending fixture as an interrupted delegation.
+        let foreign = probe_row(home, "foreign-1");
         assert_eq!(foreign.state, hermes_cron::DelegationState::Pending);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
         // The resumed run is its own row, stamped with the SAME
         // child session as the original (same-conversation resume).
         let resumed = store
@@ -25896,21 +26924,27 @@ mod tests {
     #[derive(Clone)]
     struct ProbeControl {
         stamps: Arc<std::sync::Mutex<Option<hermes_cron::store::DelegationStamps>>>,
+        nominal_endpoint: Arc<std::sync::Mutex<Option<String>>>,
+        replay_stamps: Arc<std::sync::Mutex<Option<hermes_cron::store::DelegationStamps>>>,
         transcript: Arc<std::sync::Mutex<Option<bool>>>,
         replays:
             Arc<std::sync::Mutex<Vec<(String, hermes_cron::delegate::DelegateReplayOverrides)>>>,
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
         gate: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
+        fail: Arc<std::sync::Mutex<bool>>,
     }
 
     impl ProbeControl {
         fn new(stamps: hermes_cron::store::DelegationStamps) -> Self {
             Self {
                 stamps: Arc::new(std::sync::Mutex::new(Some(stamps))),
+                nominal_endpoint: Arc::new(std::sync::Mutex::new(None)),
+                replay_stamps: Arc::new(std::sync::Mutex::new(None)),
                 transcript: Arc::new(std::sync::Mutex::new(Some(true))),
                 replays: Arc::new(std::sync::Mutex::new(Vec::new())),
                 prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
                 gate: Arc::new(std::sync::Mutex::new(None)),
+                fail: Arc::new(std::sync::Mutex::new(false)),
             }
         }
         fn set_stamps(&self, stamps: hermes_cron::store::DelegationStamps) {
@@ -25918,6 +26952,9 @@ mod tests {
         }
         fn set_transcript(&self, nonempty: bool) {
             *self.transcript.lock().expect("transcript lock") = Some(nonempty);
+        }
+        fn set_fail(&self, fail: bool) {
+            *self.fail.lock().expect("fail lock") = fail;
         }
     }
 
@@ -25937,6 +26974,9 @@ mod tests {
                 .lock()
                 .expect("prompts lock")
                 .push(prompt.to_owned());
+            if *self.control.fail.lock().expect("fail lock") {
+                return Err("probe child failed".to_owned());
+            }
             let gate = self.control.gate.lock().expect("gate lock").clone();
             if let Some(gate) = gate {
                 tokio::select! {
@@ -25965,6 +27005,15 @@ mod tests {
                 .and_then(|stamps| stamps.endpoint_sha256.clone())
         }
 
+        fn delegate_nominal_endpoint_sha256(&self, provider: &str, model: &str) -> Option<String> {
+            self.control
+                .nominal_endpoint
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| self.delegate_endpoint_sha256(provider, model))
+        }
+
         fn delegate_replay_turn(
             &self,
             child_session_id: &str,
@@ -25975,9 +27024,13 @@ mod tests {
                 .lock()
                 .expect("replays lock")
                 .push((child_session_id.to_owned(), replay.clone()));
-            Some(Arc::new(ProbeTurn {
-                control: self.control.clone(),
-            }))
+            let mut control = self.control.clone();
+            if let Some(stamps) = control.replay_stamps.lock().unwrap().clone() {
+                assert_eq!(stamps.model, replay.model);
+                assert_eq!(stamps.provider, replay.provider);
+                control.stamps = Arc::new(std::sync::Mutex::new(Some(stamps)));
+            }
+            Some(Arc::new(ProbeTurn { control }))
         }
     }
 
@@ -26003,7 +27056,11 @@ mod tests {
                 })
                 .to_string(),
             ),
-            cwd: Some("/nonexistent-probe-cwd".to_owned()),
+            // Legacy unstamped cwd: continue falls back to the
+            // parent cwd explicitly (existing continue tests do
+            // not exercise a stamped workspace; the stamped-cwd
+            // verification has its own tests below).
+            cwd: None,
             subagent_id: None,
             root_session: None,
         }
@@ -26048,9 +27105,7 @@ mod tests {
     /// cached runner may hold the cron.db writer flock, and a
     /// direct writer open would block behind it.
     fn probe_rows(home: &Path) -> Vec<hermes_cron::DelegationRecord> {
-        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        delegate_records_readonly(home, &cell).expect("readonly rows")
+        delegate_records_readonly(home).expect("readonly rows")
     }
 
     fn probe_row(home: &Path, id: &str) -> hermes_cron::DelegationRecord {
@@ -26082,6 +27137,181 @@ mod tests {
             .as_str()
             .expect("delegation id")
             .to_owned()
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_compares_legacy_nominal_endpoint_with_active_credential_override() {
+        use hermes_cron::TurnFn as _;
+
+        for explicit_provider in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            std::fs::write(home.join("config.yaml"), "model:\n  provider: openai\n").unwrap();
+            std::fs::write(
+                home.join("auth.json"),
+                serde_json::json!({
+                    "version": 1,
+                    "providers": {},
+                    "credential_pool": { "openai": [{
+                        "id": "test-credential", "priority": 0, "access_token": "fixture-token",
+                        "base_url": "https://credential-endpoint.invalid/v1"
+                    }] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let turn = ContextDelegateTurnFn {
+                ctx: seed_test_context(home),
+                depth: 0,
+                overrides: ChatOverrides {
+                    provider: explicit_provider.then(|| "openai".to_owned()),
+                    ..ChatOverrides::default()
+                },
+                session_id: None,
+                unattended: false,
+            };
+            let current = turn.delegate_stamps().unwrap();
+            let nominal = turn
+                .delegate_nominal_endpoint_sha256("openai", &turn.ctx.model)
+                .unwrap();
+            assert_eq!(
+                current.endpoint_sha256.as_deref(),
+                Some(
+                    hermes_cron::delegate::sha256_hex(b"https://credential-endpoint.invalid/v1")
+                        .as_str()
+                )
+            );
+            assert_ne!(current.endpoint_sha256.as_deref(), Some(nominal.as_str()));
+            let mut base = current.clone();
+            base.endpoint_sha256 = Some(nominal.clone());
+            let mut route: serde_json::Value =
+                serde_json::from_str(base.route_json.as_deref().unwrap()).unwrap();
+            route.as_object_mut().unwrap().remove("endpoint_source");
+            route["endpoint_sha256"] = serde_json::json!(&nominal);
+            base.route_json = Some(route.to_string());
+
+            let control = ProbeControl::new(base);
+            let registry = probe_registry(home, "parent-session", control.clone());
+            let sid = probe_spawn(&registry, "original task", "").await;
+            control.set_stamps(current.clone());
+            let action = serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "continue the old task"
+            });
+
+            *control.nominal_endpoint.lock().unwrap() = Some("changed nominal digest".to_owned());
+            let refusal = probe_dispatch(&registry, action.clone()).await;
+            assert_eq!(refusal["success"], false, "{refusal}");
+            assert_eq!(probe_row_count(home), 1);
+            *control.nominal_endpoint.lock().unwrap() = Some(nominal);
+            let resumed = probe_dispatch(&registry, action).await;
+            assert_eq!(resumed["success"], true, "{resumed}");
+            assert_eq!(probe_row_count(home), 2);
+            let successor = probe_row(home, resumed["delegation_id"].as_str().unwrap());
+            assert_eq!(successor.endpoint_sha256, current.endpoint_sha256);
+            let mut route: serde_json::Value =
+                serde_json::from_str(successor.route_json.as_deref().unwrap()).unwrap();
+            assert_eq!(route["endpoint_source"], "effective-primary-rung");
+            assert_eq!(route["explicit_provider"], explicit_provider);
+
+            let mut changed = current;
+            changed.endpoint_sha256 = Some("changed serving digest".to_owned());
+            route["endpoint_sha256"] = serde_json::json!(changed.endpoint_sha256);
+            changed.route_json = Some(route.to_string());
+            control.set_stamps(changed);
+            let refused = probe_dispatch(&registry, serde_json::json!({
+                "action": "continue", "subagent_id": resumed["subagent_id"], "message": "try a third turn"
+            })).await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("different provider or endpoint"),
+                "{refused}"
+            );
+            assert_eq!(probe_row_count(home), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_checks_the_legacy_child_model_endpoint_on_every_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let parent = probe_stamps("openai", "parent-endpoint-a", None);
+        let mut child = probe_stamps("openai", "child-endpoint-b", None);
+        child.model = Some("child-model".to_owned());
+        let child_route = serde_json::json!({
+            "model": "child-model",
+            "provider": "openai",
+            "endpoint_sha256": "child-endpoint-b",
+            "explicit_provider": true,
+            "endpoint_source": "effective-primary-rung",
+        });
+        child.route_json = Some(child_route.to_string());
+
+        let control = ProbeControl::new(child.clone());
+        let registry = probe_registry(home, "parent-session", control.clone());
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+            let now = jiff::ZonedDateTime::now();
+            store
+                .create_delegation("legacy", "old request", Some("parent-session"), &now)
+                .unwrap();
+            store
+                .set_delegation_child_session("legacy", "legacy-child")
+                .unwrap();
+            store
+                .set_delegation_stamps(
+                    "legacy",
+                    &hermes_cron::store::DelegationStamps {
+                        model: child.model.clone(),
+                        provider: child.provider.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                store
+                    .transition_delegation(
+                        "legacy",
+                        hermes_cron::DelegationState::Pending,
+                        hermes_cron::DelegationState::Done,
+                        Some("old result"),
+                        None,
+                        &now,
+                    )
+                    .unwrap()
+            );
+        }
+        control.set_stamps(parent);
+        *control.replay_stamps.lock().unwrap() = Some(child);
+        let mut id = serde_json::json!("legacy");
+        for _ in 0..2 {
+            let result = probe_dispatch(
+                &registry,
+                serde_json::json!({
+                    "action": "continue", "subagent_id": id, "message": "resume child",
+                }),
+            )
+            .await;
+            assert_eq!(result["success"], true, "{result}");
+            id = result["subagent_id"].clone();
+            let row = probe_row(home, result["delegation_id"].as_str().unwrap());
+            assert_eq!(row.endpoint_sha256.as_deref(), Some("child-endpoint-b"));
+            let route: serde_json::Value =
+                serde_json::from_str(row.route_json.as_deref().unwrap()).unwrap();
+            assert_eq!(route["explicit_provider"], false);
+        }
+        control.set_stamps(probe_stamps("anthropic", "changed-provider", None));
+        let denied = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": id, "message": "must refuse",
+            }),
+        )
+        .await;
+        assert_eq!(denied["success"], false);
+        assert_eq!(probe_row_count(home), 3);
     }
 
     #[tokio::test]
@@ -26291,15 +27521,124 @@ mod tests {
             .find(|out| out["success"] == false)
             .expect("one named refusal");
         assert!(
-            loser["error"]
-                .as_str()
-                .expect("error")
-                .contains("already being continued"),
+            matches!(loser["reason"].as_str(), Some("busy" | "superseded")),
             "{loser}"
         );
         // Spawn row + exactly one resumed row; claim cleared.
         assert_eq!(probe_row_count(home), 2);
         assert_eq!(probe_row(home, &sid).claim_owner, None);
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_superseded_id_points_to_latest_stable_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let original = probe_spawn(&registry, "first turn", "").await;
+        let first = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": original, "message": "second turn",
+            }),
+        )
+        .await;
+        assert_eq!(first["success"], true);
+        let stale = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": original, "message": "stale address",
+            }),
+        )
+        .await;
+        assert_eq!(stale["success"], false);
+        assert_eq!(stale["reason"], "superseded");
+        assert_eq!(stale["subagent_id"], first["subagent_id"]);
+        assert_eq!(stale["latest_delegation_id"], first["delegation_id"]);
+        assert_eq!(probe_row_count(home), 2);
+        let latest = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": stale["subagent_id"], "message": "third turn",
+            }),
+        )
+        .await;
+        assert_eq!(latest["success"], true);
+        assert_eq!(latest["child_session_id"], first["child_session_id"]);
+        assert_eq!(probe_row_count(home), 3);
+        assert_eq!(
+            control.prompts.lock().expect("prompts")[1..],
+            ["second turn", "third turn"]
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_superseded_legacy_id_points_to_latest_owned_row() {
+        use hermes_cron::DelegationState;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let now = jiff::ZonedDateTime::now();
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+            for (id, child, parent) in [
+                ("old", "owned-child", "parent"),
+                ("latest", "owned-child", "parent"),
+                ("other-old", "other-child", "parent"),
+                ("other-latest", "other-child", "other-parent"),
+            ] {
+                store
+                    .create_delegation(id, "legacy task", Some(parent), &now)
+                    .expect("legacy row");
+                assert!(
+                    store
+                        .set_delegation_child_session(id, child)
+                        .expect("stamp child")
+                );
+                assert!(
+                    store
+                        .transition_delegation(
+                            id,
+                            DelegationState::Pending,
+                            DelegationState::Done,
+                            None,
+                            None,
+                            &now,
+                        )
+                        .expect("finish delegation")
+                );
+            }
+        }
+        let control = ProbeControl::new(probe_stamps("openai", "test-digest", None));
+        let registry = probe_registry(home, "parent", control);
+        let stale = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "continue", "subagent_id": "old", "message": "next"}),
+        )
+        .await;
+        assert_eq!(stale["reason"], "superseded");
+        assert!(stale["subagent_id"].is_null());
+        assert_eq!(stale["latest_delegation_id"], "latest");
+        let other = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "continue", "subagent_id": "other-old", "message": "next"}),
+        )
+        .await;
+        assert_eq!(other["reason"], "superseded");
+        assert!(other["latest_delegation_id"].is_null());
+        assert!(other["subagent_id"].is_null());
+        assert_eq!(probe_row_count(home), 4);
+        let continued = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": stale["latest_delegation_id"], "message": "next",
+            }),
+        )
+        .await;
+        assert_eq!(continued["success"], true);
+        assert_eq!(continued["child_session_id"], "owned-child");
+        assert_eq!(probe_row_count(home), 5);
     }
 
     #[tokio::test]
@@ -26507,8 +27846,7 @@ mod tests {
         let leaf_sa;
         let leaf_id;
         {
-            let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-                Arc::new(std::sync::Mutex::new(None));
+            let cell = DelegateStoreSlot::default();
             let runner = delegate_runner_for(home, &cell).expect("runner");
             let echo: Arc<dyn hermes_cron::TurnFn> = Arc::new(FakeDelegateTurn {
                 seen: std::sync::Mutex::new(Vec::new()),
@@ -26527,7 +27865,6 @@ mod tests {
             leaf_sa = leaf_row.subagent_id.clone().expect("leaf sa");
             assert!(leaf_sa.starts_with("sa-"));
             // Release the writer flock before probe registries open it.
-            *cell.lock().expect("cell") = None;
             drop(runner);
         }
         let leaf = probe_row(home, &leaf_id);
@@ -26667,7 +28004,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let stamped = tempfile::tempdir().expect("stamped cwd");
-        let stamped_cwd = stamped.path().to_string_lossy().into_owned();
+        // Production stamps the canonical cwd; mirror that here so
+        // the strict unchanged-workspace verification accepts it.
+        let stamped_cwd = std::fs::canonicalize(stamped.path())
+            .expect("canonical stamped cwd")
+            .to_string_lossy()
+            .into_owned();
         let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
         let mut stamps = probe_stamps("openai", &digest, None);
         stamps.cwd = Some(stamped_cwd.clone());
@@ -26724,6 +28066,214 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn delegate_continue_failed_child_reports_success_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let control = ProbeControl::new(probe_stamps("openai", &digest, None));
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "write the parser", "").await;
+        // The resumed run's child turn fails: the continue payload
+        // must report the child's failure, not a blanket success.
+        control.set_fail(true);
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "will fail",
+            }),
+        )
+        .await;
+        assert_eq!(
+            out["success"], false,
+            "failed child is not a success: {out}"
+        );
+        assert_eq!(out["state"], "failed", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("child error rides in payload")
+                .contains("probe child failed"),
+            "{out}"
+        );
+        // The claim was handed back after the settled failure.
+        assert_eq!(probe_row(home, &sid).claim_owner, None);
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_without_stamped_cwd_inherits_parent_workspace() {
+        for cwd in [None, Some(String::new())] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+            let mut stamps = probe_stamps("openai", &digest, None);
+            stamps.cwd = cwd;
+            let control = ProbeControl::new(stamps);
+            let registry = probe_registry(dir.path(), "parent-session", control.clone());
+            let id = probe_spawn(&registry, "legacy task", "").await;
+            let continued = probe_dispatch(
+                &registry,
+                serde_json::json!({
+                    "action": "continue", "subagent_id": id, "message": "next",
+                }),
+            )
+            .await;
+            assert_eq!(continued["success"], true);
+            let replays = control.replays.lock().expect("replays");
+            assert_eq!(replays.len(), 1);
+            assert_eq!(replays[0].1.cwd, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_missing_stamped_cwd_refuses_and_releases_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let ws = tempfile::tempdir().expect("stamped workspace");
+        let stamped_cwd = std::fs::canonicalize(ws.path())
+            .expect("canonical workspace")
+            .to_string_lossy()
+            .into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd task", "").await;
+        assert_eq!(
+            probe_row(home, &sid).cwd.as_deref(),
+            Some(stamped_cwd.as_str())
+        );
+        // The stamped workspace disappears before continue.
+        std::fs::remove_dir_all(ws.path()).expect("remove stamped workspace");
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "where am i",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("missing stamped cwd"),
+            "refusal names the missing stamped cwd: {out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegate_continue_swapped_symlink_cwd_refuses_changed_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let root = tempfile::tempdir().expect("workspace root");
+        let real_a = root.path().join("real-a");
+        let real_b = root.path().join("real-b");
+        std::fs::create_dir(&real_a).expect("real a");
+        std::fs::create_dir(&real_b).expect("real b");
+        let stamped_cwd = std::fs::canonicalize(&real_a)
+            .expect("canonical a")
+            .to_string_lossy()
+            .into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd task", "").await;
+        // Swap the stamped path itself for a symlink elsewhere:
+        // it still exists and is_dir, but no longer canonicalizes
+        // to the stamped workspace.
+        std::fs::remove_dir_all(&real_a).expect("remove real a");
+        std::os::unix::fs::symlink(&real_b, &real_a).expect("swap in symlink");
+        assert!(
+            Path::new(&stamped_cwd).is_dir(),
+            "swapped path still looks usable"
+        );
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "where am i",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .expect("error")
+                .contains("changed-workspace"),
+            "refusal names the changed workspace: {out}"
+        );
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_regular_file_replacing_cwd_refuses_changed_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let root = tempfile::tempdir().expect("workspace root");
+        let real_a = root.path().join("real-a");
+        std::fs::create_dir(&real_a).expect("real a");
+        let stamped_cwd = std::fs::canonicalize(&real_a)
+            .expect("canonical a")
+            .to_string_lossy()
+            .into_owned();
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(stamped_cwd.clone());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let sid = probe_spawn(&registry, "cwd file task", "").await;
+        std::fs::rename(&real_a, root.path().join("original-workspace")).expect("move fixture");
+        std::fs::write(&real_a, b"not a directory").expect("replace with file");
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": sid, "message": "where am i",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false, "{out}");
+        assert!(control.replays.lock().expect("replays").is_empty());
+        assert_eq!(control.prompts.lock().expect("prompts").len(), 1);
+        assert_eq!(probe_row(home, &sid).claim_owner, None, "claim released");
+        assert_eq!(probe_row_count(home), 1, "nothing ran");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegate_continue_legacy_noncanonical_workspace_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let workspace = home.join("workspace");
+        let alias = home.join("old-workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::os::unix::fs::symlink(&workspace, &alias).expect("workspace alias");
+
+        let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+        let mut stamps = probe_stamps("openai", &digest, None);
+        stamps.cwd = Some(alias.to_string_lossy().into_owned());
+        let control = ProbeControl::new(stamps);
+        let registry = probe_registry(home, "parent-session", control.clone());
+        let id = probe_spawn(&registry, "legacy child", "").await;
+        let out = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": id, "message": "continue work",
+            }),
+        )
+        .await;
+        assert_eq!(out["success"], false);
+        assert!(control.replays.lock().expect("replays").is_empty());
+        assert_eq!(probe_row_count(home), 1);
+        assert_eq!(probe_row(home, &id).claim_owner, None);
+    }
+
     #[test]
     fn delegate_child_stamps_resolve_provider_and_endpoint_digest() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -26777,7 +28327,7 @@ mod tests {
         );
         // Endpoint re-resolution for the stamped provider agrees.
         assert_eq!(
-            turn.delegate_endpoint_sha256("anthropic", &ctx.model)
+            turn.delegate_nominal_endpoint_sha256("anthropic", &ctx.model)
                 .as_deref(),
             stamps.endpoint_sha256.as_deref()
         );
@@ -26804,38 +28354,24 @@ mod tests {
                 )
                 .expect("seed delegation");
         }
-        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let rows = delegate_records_readonly(home, &cell).expect("readonly list");
+        let rows = delegate_records_readonly(home).expect("readonly list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "seeded-1");
-        // The cell stayed empty: list cached no runner/writer.
-        assert!(
-            delegate_cached_runner(&cell).is_none(),
-            "list must not cache an executor runner"
-        );
         // Lockfile probe: writer lock free immediately after.
         let guard = hermes_cron::try_acquire_writer_lock(&home.join("cron.db"))
             .expect("writer lock free after readonly list");
         drop(guard);
         // The tool-level list payload agrees (and also caches
         // nothing).
-        let payload = delegate_list_payload(
-            home,
-            "parent-session",
-            &cell,
-            "list",
-            &serde_json::json!({}),
-        );
+        let payload = delegate_list_payload(home, "parent-session", "list", &serde_json::json!({}));
         assert_eq!(payload["success"], true, "{payload}");
         assert_eq!(payload["count"], 1, "{payload}");
-        assert!(delegate_cached_runner(&cell).is_none());
         let guard = hermes_cron::try_acquire_writer_lock(&home.join("cron.db"))
             .expect("writer lock free after list payload");
         drop(guard);
         // Missing cron.db reads as empty and creates nothing.
         let empty_dir = tempfile::tempdir().expect("tempdir");
-        let rows = delegate_records_readonly(empty_dir.path(), &cell).expect("missing db list");
+        let rows = delegate_records_readonly(empty_dir.path()).expect("missing db list");
         assert!(rows.is_empty());
         assert!(
             !empty_dir.path().join("cron.db").exists(),
@@ -26870,8 +28406,7 @@ mod tests {
         // writer lock — release instead of staying occupied.
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
-        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let cell = DelegateStoreSlot::default();
         let runner = delegate_runner_for(home, &cell).expect("runner");
         let id = runner
             .spawn(
@@ -26905,14 +28440,7 @@ mod tests {
         assert_eq!(state, hermes_cron::DelegationState::Cancelled, "{detail}");
         assert!(detail.contains("confirmed"), "{detail}");
         assert!(detail.contains("slot was released"), "{detail}");
-        // Slot release: idle-drop clears the cell and the
-        // executor task's exit frees the writer flock (bounded
-        // poll for the task's store clone to drop).
-        delegate_drop_runner_if_idle(&cell);
-        assert!(
-            delegate_cached_runner(&cell).is_none(),
-            "cell slot released"
-        );
+        // The caller and the executor release their shares of the writer.
         drop(runner);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -26924,6 +28452,24 @@ mod tests {
                 Err(e) => panic!("writer lock never released after settle: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn delegate_registration_drop_leaves_a_newer_steering_handle() {
+        let session = delegate_child_session_id();
+        let old =
+            DelegateChildRegistration::new(&session, tokio_util::sync::CancellationToken::new())
+                .unwrap();
+        assert!(
+            DelegateChildRegistration::new(&session, tokio_util::sync::CancellationToken::new())
+                .is_err()
+        );
+        let replacement =
+            hermes_agent::register_child(&session, tokio_util::sync::CancellationToken::new());
+        drop(old);
+        let actual = hermes_agent::child_registry().inbox_for(&session).unwrap();
+        assert!(Arc::ptr_eq(&actual, &replacement));
+        assert!(hermes_agent::unregister_child(&session));
     }
 
     /// Stubborn blocking turn for the zombie-retention test:
@@ -26964,8 +28510,19 @@ mod tests {
         // actual exit releases the slot.
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
-        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let job = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "job to pause",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let cell = DelegateStoreSlot::default();
         let runner = delegate_runner_for(home, &cell).expect("runner");
         let session = "delegate-stubborn-test";
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -27010,40 +28567,87 @@ mod tests {
             detail.contains("still live"),
             "zombie must be named, not confirmed away: {detail}"
         );
-        // Idle-drop must NOT evict the runner while the child is
-        // live: the token map stays reachable (second cancel
-        // still lands on the retained runner) and status/list
-        // keep reading through it.
-        delegate_drop_runner_if_idle(&cell);
-        assert!(
-            delegate_cached_runner(&cell).is_some(),
-            "runner retained while the zombie child lives"
-        );
-        assert!(
-            runner.cancel(&id).is_ok(),
-            "second cancel reaches the retained runner"
-        );
-        let payload = delegate_list_payload(
+        let refusal = delegate_continue_payload(
             home,
             "parent-session",
+            &None,
             &cell,
-            "list",
-            &serde_json::json!({}),
+            &serde_json::json!({
+                "subagent_id": id, "message": "try while the old turn is still exiting"
+            }),
+        )
+        .await;
+        assert_eq!(refusal["reason"], "busy", "{refusal}");
+        assert_eq!(
+            refusal["error"],
+            format!(
+                "Subagent '{id}' is busy: the previous task is still exiting or a continuation is already being prepared. Try again once it settles."
+            )
         );
-        assert_eq!(payload["success"], true, "{payload}");
-        assert_eq!(payload["count"], 1, "{payload}");
-        // Release the child: it exits and unregisters, and only
-        // then does the idle-drop release the runner slot.
-        released.store(true, std::sync::atomic::Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while hermes_agent::child_registry().is_live(session) {
-            assert!(Instant::now() < deadline, "child never exited");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        delegate_drop_runner_if_idle(&cell);
+        assert_eq!(probe_row_count(home), 1);
+        drop(runner);
+
+        let (busy_home, job_id) = (home.to_path_buf(), job.id.clone());
+        let mut mutation =
+            tokio::task::spawn_blocking(move || cron_mutate_job(&busy_home, "pause", &job_id));
         assert!(
-            delegate_cached_runner(&cell).is_none(),
-            "runner released only after the child actually exited"
+            tokio::time::timeout(Duration::from_millis(200), &mut mutation)
+                .await
+                .is_err()
+        );
+        assert!(cell.lock().unwrap().upgrade().is_some());
+
+        // No caller or registry action drops the runner after release.
+        // The child must relinquish its lease on its own.
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(5), mutation)
+            .await
+            .expect("mutation completes")
+            .expect("mutation worker");
+        assert!(result.unwrap().contains("Paused job"));
+        assert!(!hermes_agent::child_registry().is_live(session));
+        assert!(cell.lock().unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn delegate_list_and_status_read_pre_claim_expiry_schema_without_migration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let db = home.join("cron.db");
+        {
+            let fixture = home.join("fixture.db");
+            let holder = StoreHolder::open_own_db(&fixture).expect("legacy fixture");
+            holder.with_connection(|conn| {
+                conn.execute_batch(
+                "CREATE TABLE delegations (
+                    id TEXT PRIMARY KEY, prompt TEXT, parent_session TEXT, state TEXT,
+                    result_text TEXT, error TEXT, created_ts INTEGER, started_ts INTEGER,
+                    finished_ts INTEGER, child_session_id TEXT, goal TEXT, context TEXT,
+                    toolsets_json TEXT, model TEXT, provider TEXT, endpoint_sha256 TEXT,
+                    route_json TEXT, cwd TEXT, claim_owner TEXT, subagent_id TEXT, root_session TEXT
+                );
+                INSERT INTO delegations (
+                    id, prompt, parent_session, state, created_ts, child_session_id, claim_owner,
+                    subagent_id, root_session
+                ) VALUES ('original', 'task', 'parent', 'done', 1, 'child', 'legacy-token', 'sa-old', 'parent');",
+                )?;
+                Ok(())
+            }).expect("seed pre-migration delegation");
+            drop(holder);
+            std::fs::rename(fixture, &db).expect("publish legacy fixture");
+        }
+        let before = std::fs::read(&db).expect("database");
+        let rows = delegate_records_readonly(home).expect("list legacy rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].claim_expires_ts, None);
+        let row = delegate_owned_row(home, "parent", "sa-old")
+            .expect("resolve status")
+            .expect("owned generation");
+        assert_eq!(row.id, "original");
+        assert_eq!(row.state, hermes_cron::DelegationState::Done);
+        assert_eq!(
+            std::fs::read(&db).expect("database after list/status"),
+            before
         );
     }
 
@@ -27052,8 +28656,7 @@ mod tests {
         // Hexe #6 delegation timeout (read path): with the
         // `cron.db` writer store held open (its flock taken), an
         // uncached list/status must still answer through the
-        // read-only door — never opening (or blocking behind)
-        // the writer — and must cache nothing in the cell.
+        // SQLite reader while the writer's lease remains held.
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().to_path_buf();
         let writer = hermes_cron::CronStore::open(&home.join("cron.db")).expect("writer store");
@@ -27065,13 +28668,10 @@ mod tests {
                 &jiff::ZonedDateTime::now(),
             )
             .expect("seed delegation");
-        let cell: Arc<std::sync::Mutex<Option<Arc<hermes_cron::DelegateRunner>>>> =
-            Arc::new(std::sync::Mutex::new(None));
         let (tx, rx) = std::sync::mpsc::channel();
-        let thread_cell = cell.clone();
         let thread_home = home.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(delegate_records_readonly(&thread_home, &thread_cell));
+            let _ = tx.send(delegate_records_readonly(&thread_home));
         });
         let rows = rx
             .recv_timeout(Duration::from_secs(10))
@@ -27080,10 +28680,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "held-1");
         assert_eq!(rows[0].prompt, "held-writer task");
-        assert!(
-            delegate_cached_runner(&cell).is_none(),
-            "read-only list caches no runner/writer"
-        );
         drop(writer);
     }
 
@@ -28588,6 +30184,182 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_manual_cron_claim_is_settled_without_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = home.join("cron.db");
+        let job = {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let owned_home = home.to_path_buf();
+        let job_id = job.id.clone();
+        let (acquired, observed) = tokio::sync::oneshot::channel();
+        let pending = tokio::task::spawn_blocking(move || {
+            let claim = claim_cron_job_for_run(owned_home, &job_id, "test", runtime)
+                .unwrap()
+                .unwrap();
+            acquired.send(()).unwrap();
+            claim
+        });
+        drop(pending);
+        observed.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = cron_job_fresh(home, &job.id).unwrap();
+                if row.last_status.as_deref() == Some("delivery_failed") {
+                    assert!(row.claim_token.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("unobserved claim is settled on drop");
+        let store = hermes_cron::CronStore::open(&db).unwrap();
+        let attempts = store.list_attempts(&job.id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].error.as_deref(),
+            Some("cancelled before the run result was available")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_cron_keeps_a_completed_result_after_the_caller_leaves() {
+        struct FinishesUnderLock {
+            db: PathBuf,
+            done: std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<hermes_cron::WriterLockGuard>>,
+            >,
+        }
+        #[async_trait::async_trait]
+        impl CronTurnRunner for FinishesUnderLock {
+            async fn run_job_turn(&self, _: &str, _: &str) -> Result<String, String> {
+                let writer = hermes_cron::try_acquire_writer_lock(&self.db).unwrap();
+                assert!(
+                    self.done
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(writer)
+                        .is_ok()
+                );
+                Err("fixture turn failure".to_owned())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = home.join("cron.db");
+        let job = {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let owned_home = home.to_path_buf();
+        let run_job = job.clone();
+        let runner = FinishesUnderLock {
+            db: db.clone(),
+            done: std::sync::Mutex::new(Some(done)),
+        };
+        let mut run = tokio::spawn(async move {
+            execute_manual_cron_run(&owned_home, &[], &run_job, None, "test", &runner).await
+        });
+        let writer = completed.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut run)
+                .await
+                .is_err()
+        );
+        run.abort();
+        assert!(run.await.err().unwrap().is_cancelled());
+        assert!(cron_job_fresh(home, &job.id).unwrap().claim_token.is_some());
+        drop(writer);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = cron_job_fresh(home, &job.id).unwrap();
+                if row.claim_token.is_none() {
+                    assert_eq!(row.last_status.as_deref(), Some("delivery_failed"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("detached settlement records the completed outcome");
+        let attempts = hermes_cron::CronStore::open(&db)
+            .unwrap()
+            .list_attempts(&job.id)
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].error.as_deref(), Some("fixture turn failure"));
+    }
+
+    #[tokio::test]
+    async fn manual_cron_heartbeat_retries_contention_instead_of_waiting_another_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+        let old = jiff::ZonedDateTime::now()
+            .checked_sub(jiff::Span::new().seconds(10))
+            .unwrap();
+        let input =
+            hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(30).unwrap(), "test");
+        let job = store.create_job(&input, &old).unwrap();
+        let claim = store
+            .claim_manual(&job.id, "test", &old, 300)
+            .unwrap()
+            .unwrap();
+        let original_expiry = store
+            .get_job(&job.id)
+            .unwrap()
+            .unwrap()
+            .claim_expires_ts
+            .unwrap();
+
+        let _heartbeat = start_manual_cron_heartbeat(home, &claim, Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_millis(2250)).await;
+        drop(store);
+        tokio::time::timeout(Duration::from_millis(1400), async {
+            loop {
+                let job = cron_job_fresh(home, &claim.job.id).unwrap();
+                if job
+                    .claim_expires_ts
+                    .is_some_and(|expiry| expiry > original_expiry)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("heartbeat retries before the next periodic beat");
+        finish_cron_run(home, &job.id, &claim.token, &claim.attempt_id, true, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn manual_cron_monitor_fires_once_then_suppresses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -28727,10 +30499,36 @@ mod tests {
         std::fs::write(staging.path().join("config.yaml"), "backup-config").expect("write");
         std::fs::write(staging.path().join(".env"), "backup-env").expect("write");
         std::fs::write(staging.path().join("marker.txt"), "from-backup").expect("write");
+        let corrupt_name = hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME;
+        std::fs::write(staging.path().join(corrupt_name), "backup-copy").expect("write");
+        let numbered = "auth.json.corrupt.1";
+        std::fs::write(staging.path().join(numbered), "backup-numbered").expect("write");
+        std::fs::write(
+            staging.path().join("auth.json.corrupt.2"),
+            "additional-copy",
+        )
+        .expect("write");
+        std::fs::write(
+            staging.path().join("auth.json.corrupt.1.import-tmp"),
+            "staged",
+        )
+        .expect("write");
         let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join(corrupt_name), "host-copy").expect("write");
         std::fs::write(home.path().join("config.yaml"), "host-config").expect("write");
-        let published = publish_staged_import(home.path(), staging.path(), true).expect("publish");
-        assert_eq!(published, 2);
+        std::fs::write(home.path().join(numbered), "host-numbered").expect("write");
+        let published =
+            publish_staged_import(home.path(), staging.path(), true, false).expect("publish");
+        assert_eq!(published.files, 3);
+        assert_eq!(
+            std::fs::read(home.path().join(numbered)).unwrap(),
+            b"host-numbered"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("auth.json.corrupt.2")).unwrap(),
+            b"additional-copy"
+        );
+        assert!(!home.path().join("auth.json.corrupt.1.import-tmp").exists());
         assert_eq!(
             std::fs::read_to_string(home.path().join("config.yaml")).expect("config"),
             "host-config"
@@ -28743,10 +30541,22 @@ mod tests {
             std::fs::read_to_string(home.path().join("marker.txt")).expect("marker"),
             "from-backup"
         );
+        assert_eq!(
+            std::fs::read(home.path().join(corrupt_name)).unwrap(),
+            b"host-copy"
+        );
         // Without --keep-host the backup's config wins.
-        let published =
-            publish_staged_import(home.path(), staging.path(), false).expect("publish plain");
-        assert_eq!(published, 3);
+        let published = publish_staged_import(home.path(), staging.path(), false, false)
+            .expect("publish plain");
+        assert_eq!(published.files, 6);
+        assert_eq!(
+            std::fs::read(home.path().join(numbered)).unwrap(),
+            b"backup-numbered"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join(corrupt_name)).unwrap(),
+            b"backup-copy"
+        );
         assert_eq!(
             std::fs::read_to_string(home.path().join("config.yaml")).expect("config"),
             "backup-config"
@@ -28819,7 +30629,7 @@ mod tests {
             1
         );
         let home = tempfile::tempdir().expect("home");
-        publish_staged_import(home.path(), staging.path(), false).expect("publish");
+        publish_staged_import(home.path(), staging.path(), false, false).expect("publish");
         assert_eq!(
             count_runnable_cron_jobs(&home.path().join("cron.db")).expect("live count"),
             0,
@@ -28882,7 +30692,7 @@ mod tests {
             "only the runnable sibling pauses; the completed row is skipped"
         );
         let home = tempfile::tempdir().expect("home");
-        publish_staged_import(home.path(), staging.path(), false).expect("publish");
+        publish_staged_import(home.path(), staging.path(), false, false).expect("publish");
         {
             let store =
                 hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("live store");
@@ -28922,13 +30732,10 @@ mod tests {
         seed_runnable(&profile_db, "profile job");
         let rels = staged_cron_db_rels(staging.path()).expect("rels");
         assert_eq!(rels.len(), 2, "root + profile cron.db: {rels:?}");
-        let mut total = 0usize;
-        for rel in &rels {
-            total += pause_runnable_cron_jobs(&staging.path().join(rel)).expect("pause rel");
-        }
-        assert_eq!(total, 2);
         let home = tempfile::tempdir().expect("home");
-        publish_staged_import(home.path(), staging.path(), false).expect("publish");
+        let published =
+            publish_staged_import(home.path(), staging.path(), true, true).expect("publish paused");
+        assert_eq!(published.staged_paused, 2);
         for rel in &rels {
             assert_eq!(
                 count_runnable_cron_jobs(&home.path().join(rel)).expect("verify rel"),
@@ -28955,7 +30762,7 @@ mod tests {
             let _store =
                 hermes_cron::CronStore::open(&staging.path().join("cron.db")).expect("staged");
         }
-        let err = publish_staged_import(home.path(), staging.path(), false)
+        let err = publish_staged_import(home.path(), staging.path(), false, false)
             .expect_err("held live lock must refuse the publish");
         assert!(err.contains("cannot lock live cron store"), "{err}");
         assert!(err.contains("cron.db"), "{err}");
@@ -28975,7 +30782,8 @@ mod tests {
         );
         drop(_ticker);
         // After the ticker releases, the same publish lands.
-        publish_staged_import(home.path(), staging.path(), false).expect("publish after release");
+        publish_staged_import(home.path(), staging.path(), false, false)
+            .expect("publish after release");
     }
 
     #[test]
@@ -29060,10 +30868,12 @@ mod tests {
             Some("hooks bogus")
         );
         assert_eq!(prescan_unknown_subverb(&argv(&["hooks", "doctor"])), None);
-        // Hexe #5 M1 token roles: profile stripping happens
-        // ONLY in head position. After the head, `-p` spellings
-        // are the subcommand's own tokens (option values or
-        // flags) and pass through verbatim.
+        // Hexe #5 M1 token roles, as amended by Hexe #7
+        // raw-profile: `-p` spellings that are option VALUES
+        // after the head pass through verbatim (`--to` consumes
+        // `-p`), while a flag-position global `--profile`/`-p`
+        // after the head is extracted (clap-global) and removed
+        // from the handler args.
         assert_eq!(
             tails_a_invocation(&argv(&["send", "--to", "-p", "telegram:123", "hi"])),
             Some((
@@ -29073,7 +30883,59 @@ mod tests {
         );
         assert_eq!(
             tails_a_invocation(&argv(&["send", "-p", "coder", "hi"])),
-            Some(("send".to_owned(), argv(&["-p", "coder", "hi"])))
+            Some(("send".to_owned(), argv(&["hi"])))
+        );
+        // Trailing global profile forms (separate, `=`-joined,
+        // attached) extract from flag position anywhere before
+        // `--`, including after the sub-verb's positional.
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["lsp", "enable", "pyright", "--profile=other"])),
+            Some((
+                "lsp".to_owned(),
+                argv(&["enable", "pyright"]),
+                Some("other".to_owned())
+            ))
+        );
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["lsp", "enable", "--profile", "other", "pyright"])),
+            Some((
+                "lsp".to_owned(),
+                argv(&["enable", "pyright"]),
+                Some("other".to_owned())
+            ))
+        );
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["lsp", "enable", "pyright", "-pother"])),
+            Some((
+                "lsp".to_owned(),
+                argv(&["enable", "pyright"]),
+                Some("other".to_owned())
+            ))
+        );
+        // An option VALUE that looks like a profile flag is data,
+        // never a selection (`send --file -pfoo` unchanged).
+        assert_eq!(
+            tails_a_invocation_full(&argv(&["send", "--file", "-pfoo", "hi"])),
+            Some(("send".to_owned(), argv(&["--file", "-pfoo", "hi"]), None))
+        );
+        assert!(
+            tails_a_invocation_checked(&argv(&["lsp", "enable", "pyright", "--profile"])).is_err(),
+            "dangling --profile must error"
+        );
+        assert_eq!(
+            tails_a_invocation_full(&argv(&[
+                "send",
+                "-q",
+                "--profile=other",
+                "--to",
+                "telegram",
+                "hi"
+            ])),
+            Some((
+                "send".to_owned(),
+                argv(&["-q", "--to", "telegram", "hi"]),
+                Some("other".to_owned())
+            ))
         );
         // `--` stops head-position stripping: everything after
         // the head (including the terminator) is verbatim.
@@ -29764,6 +31626,46 @@ mod tests {
         assert!(!missing.exists(), "list must not mint a database");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn session_file_export_replaces_public_output_with_a_private_copy() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let output = dir.path().join("sessions.jsonl");
+        std::fs::write(&output, "old export").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let code = run_sessions_at_db(
+            &db,
+            SessionsArgs {
+                command: Some(SessionsCommand::Export(SessionsExportArgs {
+                    output: output.to_str().unwrap().to_owned(),
+                    format: "jsonl".to_owned(),
+                    session_id: Some("alpha-session".to_owned()),
+                    upload: false,
+                    public: false,
+                    no_redact: false,
+                    only: None,
+                    lineage: None,
+                    delete_after_verified: false,
+                    force: false,
+                    redact: false,
+                })),
+            },
+        );
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            output.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let body = std::fs::read_to_string(output).unwrap();
+        assert_eq!(body.lines().count(), 2);
+        assert!(body.contains("alpha-session"));
+    }
+
     #[test]
     fn sessions_export_refusals_name_the_surface() {
         fn export_args() -> SessionsExportArgs {
@@ -29931,6 +31833,30 @@ mod tests {
             },
         );
         assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn auth_remove_codex_clears_login_beside_a_malformed_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let auth = home.join("auth.json");
+        longtail_write(
+            &auth,
+            r#"{"providers":{"openai-codex":{"auth_mode":"chatgpt"}},"active_provider":"openai-codex","credential_pool":"legacy malformed value"}"#,
+        );
+        let args = AuthArgs {
+            command: Some(AuthCommand::Remove(AuthRemoveArgs {
+                provider: "openai-codex".to_owned(),
+                target: None,
+            })),
+        };
+        assert_eq!(run_auth_at_home(home, args), ExitCode::SUCCESS);
+        let remaining = hermes_store::auth_store::read_for_codex_refresh(home)
+            .unwrap()
+            .unwrap();
+        assert!(remaining["providers"].get("openai-codex").is_none());
+        assert!(remaining["active_provider"].is_null());
+        assert_eq!(remaining["credential_pool"], "legacy malformed value");
     }
 
     #[test]
