@@ -12,8 +12,8 @@
 //!   last `tail` messages (the current task). Drop everything between.
 //! - Pair-safety: the kept tail never starts mid tool exchange (a leading
 //!   `tool` row pulls its assistant `tool_calls` row in from the dropped
-//!   middle), and the kept head never ends on an assistant `tool_calls` row
-//!   whose results were dropped (that row is dropped from the head).
+//!   middle), and the kept head drops any tool batch cut short by the
+//!   middle removal.
 //! - Working-transcript only: durable rows in `SessionPort` are untouched,
 //!   so the next turn reloads full history. Python rewrites persisted
 //!   messages on compression; that destructive rewrite is deferred until
@@ -35,22 +35,26 @@ pub fn serialized_bytes(messages: &[serde_json::Value]) -> usize {
 /// Drop middle messages keeping `head` + `tail` (pair-safe, see module docs).
 /// Returns `true` when the transcript shrank.
 pub fn compact_transcript(messages: &mut Vec<serde_json::Value>, head: usize, tail: usize) -> bool {
-    if messages.len() <= head + tail {
+    if messages.len() <= head.saturating_add(tail) {
         return false;
     }
     let mut split = messages.len() - tail;
     // Tail must not start with orphan tool results: pull the exchange heads
     // (assistant tool_calls rows) back into the kept tail.
-    while split > head && role_of(&messages[split]) == Some("tool") {
+    while split > 0 && messages.get(split).and_then(role_of) == Some("tool") {
         split -= 1;
     }
-    let mut kept_head = head;
-    // Head must not end on a dangling assistant tool_calls row.
-    while kept_head > 0 && has_tool_calls(&messages[kept_head - 1]) {
-        kept_head -= 1;
-    }
-    if kept_head + (messages.len() - split) >= messages.len() {
+    if split <= head {
+        // Keeping the full tail exchange would leave no middle to drop.
         return false;
+    }
+    let mut kept_head = head;
+    // If the head cuts through tool results, back up over the whole batch.
+    while kept_head > 0
+        && (role_of(&messages[kept_head]) == Some("tool")
+            || has_tool_calls(&messages[kept_head - 1]))
+    {
+        kept_head -= 1;
     }
     let tail_rows: Vec<serde_json::Value> = messages.drain(split..).collect();
     messages.truncate(kept_head);
@@ -140,6 +144,20 @@ mod tests {
             Some("tool")
         );
         assert!(has_tool_calls(&messages[2]));
+    }
+
+    #[test]
+    fn head_drops_a_partially_kept_parallel_tool_batch() {
+        let mut messages = vec![
+            msg("system", "s"),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1"}, {"id": "c2"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "first result"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "second result"}),
+            msg("user", "old"),
+            msg("user", "new"),
+        ];
+        assert!(compact_transcript(&mut messages, 3, 1));
+        assert_eq!(messages, vec![msg("system", "s"), msg("user", "new")]);
     }
 
     #[test]

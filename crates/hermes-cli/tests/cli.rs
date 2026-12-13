@@ -1093,6 +1093,46 @@ fn message_resume_preflight_precedes_resume_lookup() {
 }
 
 #[test]
+fn oneshot_failed_turn_exits_nonzero_in_all_output_formats() {
+    for (prompt_flag, format) in [("-z", "text"), ("-q", "stream-json")] {
+        let home = tempfile::tempdir().unwrap();
+        // An invalid endpoint exercises a failed turn without opening a socket.
+        let out = run_with_env(
+            home.path(),
+            &[
+                prompt_flag,
+                "hello",
+                "--provider",
+                "openai",
+                "--format",
+                format,
+            ],
+            &[
+                ("OPENAI_API_KEY", "test-key"),
+                ("HERMES_LLM_MODEL", "gpt-4o-mini"),
+                ("HERMES_LLM_BASE_URL", "http://["),
+            ],
+        );
+        let diagnostic = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{format}: {diagnostic}");
+        assert!(
+            diagnostic.contains("provider error:") || diagnostic.contains("transport error:"),
+            "{format}: {diagnostic}"
+        );
+        let stdout = stdout(&out);
+        if format == "stream-json" {
+            let last = stdout.lines().last().expect("terminal result");
+            let result: serde_json::Value = serde_json::from_str(last).unwrap();
+            assert_eq!(result["type"], "result");
+            assert_eq!(result["exit_code"], 1);
+            assert!(result["error"].is_string());
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn message_unknown_toolset_refuses_exit2() {
     let home = tempfile::tempdir().unwrap();
     let out = run(

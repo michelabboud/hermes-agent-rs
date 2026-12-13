@@ -728,3 +728,413 @@ async fn complete_path_when_stream_disabled() {
     assert_eq!(transport.requests().len(), 1);
     assert!(!transport.requests()[0].stream);
 }
+
+// Exercise the production encoders at the agent's transport boundary,
+// while scripting only the provider's responses.
+type EncodeRequest = fn(&NormalizedRequest, bool) -> Result<serde_json::Value, TransportError>;
+
+struct RecordingWire {
+    encode: EncodeRequest,
+    responses: FakeTransport,
+    requests: Mutex<Vec<serde_json::Value>>,
+}
+
+#[async_trait::async_trait]
+impl Transport for RecordingWire {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let body = (self.encode)(req, false)?;
+        self.requests.lock().unwrap().push(body);
+        self.responses.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        let body = (self.encode)(req, true)?;
+        self.requests.lock().unwrap().push(body);
+        self.responses.stream(req).await
+    }
+}
+
+mod provider_tool_wire {
+    use super::*;
+    use hermes_llm::{
+        AnthropicConfig, AnthropicTransport, CodexConfig, CodexTransport, OpenAiChatConfig,
+        OpenAiChatTransport, ToolCallReq,
+    };
+    use serde_json::{Value, json};
+
+    const URL: &str = "https://example.invalid/v1";
+
+    #[derive(Default)]
+    struct Exchanges {
+        pending: HashMap<String, Value>,
+        finished: HashMap<String, (Value, String)>,
+    }
+
+    impl Exchanges {
+        fn call(&mut self, id: &Value, name: &Value, args: Value) {
+            let id = string(id);
+            assert!(!id.is_empty() && !self.finished.contains_key(id), "{id}");
+            assert_eq!(name, "echo");
+            assert!(args.is_object(), "{args}");
+            assert!(self.pending.insert(id.to_owned(), args).is_none(), "{id}");
+        }
+
+        fn result(&mut self, id: &Value, output: &Value) {
+            let id = string(id);
+            let args = self
+                .pending
+                .remove(id)
+                .unwrap_or_else(|| panic!("orphan result {id}"));
+            assert!(
+                self.finished
+                    .insert(id.to_owned(), (args, string(output).to_owned()))
+                    .is_none()
+            );
+        }
+
+        fn end_batch(&self) {
+            assert!(
+                self.pending.is_empty(),
+                "unanswered calls: {:?}",
+                self.pending
+            );
+        }
+
+        fn assert_result(&self, id: &str, args: Value, output: &str) {
+            assert_eq!(self.finished.get(id), Some(&(args, output.to_owned())));
+        }
+    }
+
+    fn string(value: &Value) -> &str {
+        value
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a string: {value}"))
+    }
+
+    fn fields(value: &Value, required: &[&str], optional: &[&str]) {
+        let obj = value.as_object().unwrap();
+        for field in required {
+            assert!(obj.contains_key(*field), "missing {field}: {value}");
+        }
+        for field in obj.keys() {
+            assert!(
+                required.contains(&field.as_str()) || optional.contains(&field.as_str()),
+                "unexpected {field}: {value}"
+            );
+        }
+    }
+
+    fn function_definition(function: &Value, parameters: &str, optional: &[&str]) {
+        fields(function, &["name", "description", parameters], optional);
+        assert_eq!(function["name"], "echo");
+        string(&function["description"]);
+        assert_eq!(function[parameters]["type"], "object");
+    }
+
+    // https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+    fn validate_chat(body: &Value) -> Exchanges {
+        fields(body, &["model", "stream", "messages", "tools"], &[]);
+        let definition = &body["tools"][0];
+        fields(definition, &["type", "function"], &[]);
+        assert_eq!(definition["type"], "function");
+        function_definition(&definition["function"], "parameters", &[]);
+
+        let mut history = Exchanges::default();
+        for message in body["messages"].as_array().unwrap() {
+            if message["role"] == "tool" {
+                fields(message, &["role", "tool_call_id", "content"], &[]);
+                history.result(&message["tool_call_id"], &message["content"]);
+            } else {
+                history.end_batch();
+                match string(&message["role"]) {
+                    "assistant" if message.get("tool_calls").is_some() => {
+                        fields(message, &["role", "tool_calls"], &["content"]);
+                        let calls = message["tool_calls"].as_array().unwrap();
+                        assert!(!calls.is_empty());
+                        for call in calls {
+                            fields(call, &["id", "type", "function"], &[]);
+                            assert_eq!(call["type"], "function");
+                            let function = &call["function"];
+                            fields(function, &["name", "arguments"], &[]);
+                            let args =
+                                serde_json::from_str(string(&function["arguments"])).unwrap();
+                            history.call(&call["id"], &function["name"], args);
+                        }
+                    }
+                    "user" | "assistant" => {
+                        fields(message, &["role", "content"], &[]);
+                        string(&message["content"]);
+                    }
+                    role => panic!("unexpected role {role}"),
+                }
+            }
+        }
+        history.end_batch();
+        history
+    }
+
+    // https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls
+    fn validate_anthropic(body: &Value) -> Exchanges {
+        fields(
+            body,
+            &["model", "max_tokens", "messages", "tools"],
+            &["stream"],
+        );
+        assert!(body["max_tokens"].as_u64().is_some_and(|max| max > 0));
+        function_definition(&body["tools"][0], "input_schema", &[]);
+
+        let mut history = Exchanges::default();
+        let mut previous_role = None;
+        for message in body["messages"].as_array().unwrap() {
+            fields(message, &["role", "content"], &[]);
+            let role = string(&message["role"]);
+            assert!(matches!(role, "user" | "assistant"));
+            assert_ne!(previous_role, Some(role));
+            previous_role = Some(role);
+            let Some(blocks) = message["content"].as_array() else {
+                history.end_batch();
+                string(&message["content"]);
+                continue;
+            };
+            assert!(!blocks.is_empty());
+            let mut saw_text = false;
+            if role == "assistant" {
+                history.end_batch();
+            }
+            for block in blocks {
+                match string(&block["type"]) {
+                    "tool_use" => {
+                        assert_eq!(role, "assistant");
+                        fields(block, &["type", "id", "name", "input"], &[]);
+                        history.call(&block["id"], &block["name"], block["input"].clone());
+                    }
+                    "tool_result" => {
+                        assert_eq!(role, "user");
+                        assert!(!saw_text, "results must precede text in the user message");
+                        fields(block, &["type", "tool_use_id", "content"], &["is_error"]);
+                        assert!(block.get("is_error").is_none_or(Value::is_boolean));
+                        history.result(&block["tool_use_id"], &block["content"]);
+                    }
+                    "text" => {
+                        fields(block, &["type", "text"], &[]);
+                        string(&block["text"]);
+                        saw_text = true;
+                    }
+                    kind => panic!("unexpected content block {kind}"),
+                }
+            }
+            if role == "user" {
+                history.end_batch();
+            }
+        }
+        history.end_batch();
+        history
+    }
+
+    // https://developers.openai.com/api/docs/guides/migrate-to-responses
+    fn validate_responses(body: &Value) -> Exchanges {
+        fields(
+            body,
+            &[
+                "model",
+                "instructions",
+                "input",
+                "store",
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+            ],
+            &["stream"],
+        );
+        string(&body["instructions"]);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["parallel_tool_calls"], true);
+        let definition = &body["tools"][0];
+        function_definition(definition, "parameters", &["type", "strict"]);
+        assert_eq!(definition["type"], "function");
+        assert!(definition["strict"].is_boolean());
+
+        let mut history = Exchanges::default();
+        for item in body["input"].as_array().unwrap() {
+            match string(&item["type"]) {
+                "function_call" => {
+                    fields(item, &["type", "call_id", "name", "arguments"], &[]);
+                    let args = serde_json::from_str(string(&item["arguments"])).unwrap();
+                    history.call(&item["call_id"], &item["name"], args);
+                }
+                "function_call_output" => {
+                    fields(item, &["type", "call_id", "output"], &[]);
+                    history.result(&item["call_id"], &item["output"]);
+                }
+                "message" => {
+                    history.end_batch();
+                    fields(item, &["type", "role", "content"], &[]);
+                    assert!(matches!(string(&item["role"]), "user" | "assistant"));
+                    string(&item["content"]);
+                }
+                kind => panic!("unexpected input item {kind}"),
+            }
+        }
+        history.end_batch();
+        history
+    }
+
+    async fn exercise(model: &str, encode: EncodeRequest, validate: fn(&Value) -> Exchanges) {
+        for stream in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = Arc::new(
+                hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db")).unwrap(),
+            );
+            let sid = SessionId::new("legacy-flat-history");
+            session
+                .ensure_session(EnsureSessionRequest {
+                    session_id: sid.clone(),
+                    source: "test".to_owned(),
+                    parent_session_id: None,
+                    model: Some(model.to_owned()),
+                    user_id: None,
+                    session_key: None,
+                })
+                .await
+                .unwrap();
+            let record =
+                |role: &str, content: Option<&str>, calls, id: Option<&str>| MessageRecord {
+                    role: role.to_owned(),
+                    content: content.map(str::to_owned),
+                    tool_name: (role == "tool").then(|| "echo".to_owned()),
+                    tool_calls: calls,
+                    tool_call_id: id.map(str::to_owned),
+                    timestamp: 0.0,
+                    message_uid: None,
+                };
+            let legacy_calls = json!([
+                {"id": "call_stored", "name": "echo", "arguments": {"old": true}},
+                {"id": "call_missing", "name": "echo", "arguments": null},
+            ]);
+            session
+                .append_messages(AppendMessagesRequest {
+                    session_id: sid.clone(),
+                    messages: vec![
+                        record("user", Some("Earlier turn"), None, None),
+                        record("assistant", None, Some(legacy_calls.clone()), None),
+                        record("tool", Some("stored result"), None, Some("call_stored")),
+                        record("tool", Some("orphaned result"), None, Some("call_orphan")),
+                    ],
+                })
+                .await
+                .unwrap();
+
+            let responses = FakeTransport::new();
+            if stream {
+                responses.script_stream([
+                    Ok(tool_call_events("call_live", "echo", r#"{"x":1}"#)),
+                    Ok(text_events("Done")),
+                ]);
+            } else {
+                responses.script_complete([
+                    Ok(NormalizedResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCallReq {
+                            id: "call_live".to_owned(),
+                            name: "echo".to_owned(),
+                            arguments: json!({"x": 1}),
+                        }],
+                        finish_reason: Some("tool_calls".to_owned()),
+                        usage: None,
+                    }),
+                    Ok(NormalizedResponse::text("Done")),
+                ]);
+            }
+            let wire = Arc::new(RecordingWire {
+                encode,
+                responses,
+                requests: Mutex::new(Vec::new()),
+            });
+            let registry = Arc::new(FakeRegistry::echo(None));
+            let mut config = AgentConfig::new(model);
+            config.stream = stream;
+            let agent = Agent::new(wire.clone(), session.clone(), registry.clone(), config);
+            let result = agent.run_conversation(&sid, "Continue").await.unwrap();
+            assert!(result.completed, "{result:?}");
+            assert_eq!(result.final_response.as_deref(), Some("Done"));
+            assert_eq!(
+                registry.dispatch_calls().len(),
+                1,
+                "only the new tool executes"
+            );
+
+            {
+                let requests = wire.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                for (index, body) in requests.iter().enumerate() {
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["stream"].as_bool().unwrap_or(false), stream);
+                    let history = validate(body);
+                    assert_eq!(history.finished.len(), 2 + index);
+                    history.assert_result("call_stored", json!({"old": true}), "stored result");
+                    let (args, output) = &history.finished["call_missing"];
+                    assert_eq!(*args, json!({}));
+                    assert!(output.contains("result was not recorded"), "{output}");
+                    if index == 1 {
+                        history.assert_result("call_live", json!({"x": 1}), r#"{"echo":{"x":1}}"#);
+                    }
+                }
+            }
+
+            let stored = session.load_messages(&sid).await.unwrap();
+            assert_eq!(stored[1].tool_calls.as_ref(), Some(&legacy_calls));
+            assert_eq!(
+                stored[5].tool_calls,
+                Some(json!([{"id": "call_live", "name": "echo", "arguments": {"x": 1}}]))
+            );
+            assert_eq!(stored[6].tool_name.as_deref(), Some("echo"));
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completions_second_request_matches_tool_schema() {
+        exercise(
+            "gpt-4o",
+            |req, stream| {
+                OpenAiChatTransport::new(OpenAiChatConfig::new(URL, None, None))
+                    .build_body(req, stream)
+            },
+            validate_chat,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_second_request_matches_tool_schema() {
+        exercise(
+            "claude-sonnet-4-5",
+            |req, stream| {
+                AnthropicTransport::new(AnthropicConfig::new(URL, None, None))
+                    .build_body(req, stream)
+            },
+            validate_anthropic,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn codex_responses_second_request_matches_tool_schema() {
+        exercise(
+            "gpt-5-codex",
+            |req, stream| {
+                CodexTransport::new(CodexConfig::new(URL, None, None))
+                    .build_wire(req, stream)
+                    .map(|(body, _)| body)
+            },
+            validate_responses,
+        )
+        .await;
+    }
+}

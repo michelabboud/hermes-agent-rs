@@ -30,6 +30,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
 use crate::sse::{SseAccumulator, flatten_text, normalize_finish_reason, parse_arguments};
+use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
 use crate::types::{
     EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
     TransportError,
@@ -135,11 +136,16 @@ impl OpenAiChatTransport {
         }
     }
 
-    fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+    /// Encode the Chat Completions request body without sending it.
+    pub fn build_body(
+        &self,
+        req: &NormalizedRequest,
+        stream: bool,
+    ) -> Result<Value, TransportError> {
         let model = self.resolve_model(req)?;
         let mut body = json!({
             "model": model,
-            "messages": req.messages,
+            "messages": chat_messages(&req.messages),
             "stream": stream,
         });
         if !req.tools.is_empty() {
@@ -188,6 +194,64 @@ impl OpenAiChatTransport {
         }
         request
     }
+}
+
+fn chat_messages(messages: &[Value]) -> Vec<Value> {
+    let mut wire = Vec::with_capacity(messages.len());
+    let mut pending = Vec::<Value>::new();
+    for mut message in normalize_tool_calls(messages) {
+        let Some(obj) = message.as_object_mut() else {
+            wire.push(message);
+            continue;
+        };
+        match obj.get("role").and_then(Value::as_str) {
+            Some("tool") => {
+                let Some(id) = obj.get("tool_call_id") else {
+                    continue;
+                };
+                let Some(index) = pending.iter().position(|expected| expected == id) else {
+                    continue;
+                };
+                pending.remove(index);
+                let content = obj.get("content").unwrap_or(&Value::Null);
+                let content = match content {
+                    Value::String(_) => content.clone(),
+                    Value::Array(parts)
+                        if !parts.is_empty()
+                            && parts
+                                .iter()
+                                .all(|part| part["type"] == "text" && part["text"].is_string()) =>
+                    {
+                        content.clone()
+                    }
+                    Value::Null => json!(""),
+                    other => Value::String(other.to_string()),
+                };
+                wire.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+                continue;
+            }
+            Some("assistant") => {
+                obj.remove("_partial");
+                obj.remove("finish_reason");
+            }
+            _ => {}
+        }
+        wire.extend(
+            pending.drain(..).map(
+                |id| json!({"role": "tool", "tool_call_id": id, "content": MISSING_TOOL_RESULT}),
+            ),
+        );
+        if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+            pending.extend(calls.iter().filter_map(|call| call.get("id")).cloned());
+        }
+        wire.push(message);
+    }
+    wire.extend(
+        pending
+            .into_iter()
+            .map(|id| json!({"role": "tool", "tool_call_id": id, "content": MISSING_TOOL_RESULT})),
+    );
+    wire
 }
 
 /// Bare model prefixes that accept only the provider-default
@@ -606,6 +670,60 @@ mod tests {
 
         let err = parse_complete_body(&json!({"choices": []})).unwrap_err();
         assert!(matches!(err, TransportError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn chat_wire_keeps_argument_strings_and_standard_call_extensions() {
+        let calls = json!([
+            {"id": "raw", "name": "echo", "arguments": "  not JSON  "},
+            {"id": "null", "name": "echo", "arguments": null},
+            {"id": "standard", "type": "function", "function": {
+                "name": "echo", "arguments": "{\"x\":1}", "function_extension": "kept"
+            }, "provider_extension": {"value": 7}}
+        ]);
+        let messages = vec![
+            json!({"role":"assistant", "content":"partial", "finish_reason":"length", "_partial":true}),
+            json!({"role":"assistant", "tool_calls": calls}),
+            json!({"role":"tool", "tool_call_id":"raw", "name":"echo", "content":"raw result"}),
+            json!({"role":"tool", "tool_call_id":"null", "name":"echo", "content":"null result"}),
+            json!({"role":"tool", "tool_call_id":"standard", "name":"echo", "content":"standard result"}),
+        ];
+        let wire = chat_messages(&messages);
+        assert_eq!(wire[0], json!({"role":"assistant", "content":"partial"}));
+        assert_eq!(
+            wire[1]["tool_calls"][0],
+            json!({
+                "id":"raw", "type":"function", "function":{"name":"echo", "arguments":"  not JSON  "}
+            })
+        );
+        assert_eq!(wire[1]["tool_calls"][1]["function"]["arguments"], "{}");
+        assert_eq!(wire[1]["tool_calls"][2], calls[2]);
+        assert_eq!(
+            wire[2],
+            json!({"role":"tool", "tool_call_id":"raw", "content":"raw result"})
+        );
+        assert_eq!(messages[1]["tool_calls"], calls);
+    }
+
+    #[test]
+    fn chat_tool_outputs_keep_text_parts_and_serialize_other_content() {
+        let text = json!([{"type": "text", "text": "first output"}]);
+        let image =
+            json!([{"type": "image_url", "image_url": {"url": "https://example.invalid/img"}}]);
+        let messages = vec![
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "a", "name": "echo", "arguments": null},
+                {"id": "b", "name": "echo", "arguments": null},
+                {"id": "c", "name": "echo", "arguments": null},
+            ]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": text}),
+            json!({"role": "tool", "tool_call_id": "b", "content": image}),
+            json!({"role": "tool", "tool_call_id": "c", "content": []}),
+        ];
+        let wire = chat_messages(&messages);
+        assert_eq!(wire[1]["content"], text);
+        assert_eq!(wire[2]["content"], image.to_string());
+        assert_eq!(wire[3]["content"], "[]");
     }
 
     #[test]

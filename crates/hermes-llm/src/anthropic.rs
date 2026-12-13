@@ -22,8 +22,9 @@
 //! - Message conversion follows Python's structure: assistant turns
 //!   become content blocks (text, preserved thinking, `tool_use`),
 //!   tool-role messages become merged `tool_result` user blocks,
-//!   orphaned tool blocks are stripped, consecutive same-role messages
-//!   merge, and a leading user turn is guaranteed. Blank text blocks
+//!   missing results get an error block, and unmatched results are
+//!   dropped. Consecutive same-role messages merge, and a leading user
+//!   turn is guaranteed. Blank text blocks
 //!   are dropped (with Python's placeholder fallbacks) because the API
 //!   400s on them. Signed thinking blocks replay verbatim; unsigned
 //!   thinking is preserved as-is (Python's route-based signature policy
@@ -55,6 +56,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
 use crate::sse::parse_arguments;
+use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
 use crate::types::{
     NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
 };
@@ -234,7 +236,12 @@ impl AnthropicTransport {
         }
     }
 
-    fn build_body(&self, req: &NormalizedRequest, stream: bool) -> Result<Value, TransportError> {
+    /// Encode the Anthropic Messages request body without sending it.
+    pub fn build_body(
+        &self,
+        req: &NormalizedRequest,
+        stream: bool,
+    ) -> Result<Value, TransportError> {
         let model = normalize_model_name(&self.resolve_model(req)?);
         // Per-request cap wins over config, then the per-model
         // table. `temperature` is emitted only when the model
@@ -249,7 +256,8 @@ impl AnthropicTransport {
             .filter(|n| *n > 0)
             .or_else(|| self.config.max_tokens.filter(|n| *n > 0))
             .unwrap_or_else(|| anthropic_max_output(&model));
-        let (system, messages) = convert_messages(&req.messages, req.tools.is_empty());
+        let messages = normalize_tool_calls(&req.messages);
+        let (system, messages) = convert_messages(&messages, req.tools.is_empty());
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -378,13 +386,15 @@ fn sanitize_tool_id(tool_id: &str) -> String {
     }
 }
 
-/// Python `_parse_tool_args`: JSON-decode a tool-call arguments string;
-/// non-strings pass through, bad JSON becomes `{}`.
+/// Messages tool_use.input must be an object. Invalid arguments replay
+/// as an empty object alongside the result of the original dispatch.
 fn parse_tool_args(raw: &Value) -> Value {
     match raw {
-        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-        Value::Null => json!({}),
-        other => other.clone(),
+        Value::String(s) => serde_json::from_str::<Map<String, Value>>(s)
+            .map(Value::Object)
+            .unwrap_or_else(|_| json!({})),
+        Value::Object(_) => raw.clone(),
+        _ => json!({}),
     }
 }
 
@@ -1056,102 +1066,59 @@ fn convert_system_content(content: &Value) -> Value {
     }
 }
 
-fn block_ids<'a>(blocks: &'a [Value], btype: &str, key: &str) -> HashSet<&'a str> {
-    blocks
-        .iter()
-        .filter(|b| block_type(b) == Some(btype))
-        .filter_map(|b| b.get(key).and_then(Value::as_str))
-        .collect()
-}
-
-/// Python `_strip_orphaned_tool_blocks`: drop `tool_use` blocks with
-/// no adjacent `tool_result` and vice versa (the API requires the
-/// result in the immediately following user message).
-fn strip_orphaned_tool_blocks(result: &mut [Value]) {
-    let mut i = 0;
-    while i < result.len() {
-        let is_assistant_blocks = result[i].get("role").and_then(Value::as_str)
-            == Some("assistant")
-            && result[i].get("content").is_some_and(Value::is_array);
-        if is_assistant_blocks {
-            let tool_use_ids: HashSet<String> = {
-                let blocks = result[i]["content"].as_array().cloned().unwrap_or_default();
-                block_ids(&blocks, "tool_use", "id")
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect()
-            };
-            if !tool_use_ids.is_empty() {
-                let mut adjacent: HashSet<String> = HashSet::new();
-                if let Some(next) = result.get(i + 1)
-                    && next.get("role").and_then(Value::as_str) == Some("user")
-                    && let Some(blocks) = next.get("content").and_then(Value::as_array)
+/// Claude requires each tool-use batch to be answered at the start of the
+/// following user message. Recover a missing result without re-running the
+/// tool, and keep unattached result blocks off the wire.
+fn pair_tool_blocks(messages: Vec<Value>) -> Vec<Value> {
+    let mut paired = Vec::with_capacity(messages.len());
+    let mut pending = Vec::<String>::new();
+    for mut message in messages {
+        let role = message["role"].as_str();
+        let mut results = Vec::new();
+        let mut empty_user = false;
+        if role == Some("user")
+            && let Some(blocks) = message["content"].as_array_mut()
+        {
+            for block in std::mem::take(blocks) {
+                if block_type(&block) != Some("tool_result") {
+                    blocks.push(block);
+                } else if let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                    && let Some(index) = pending.iter().position(|expected| expected == id)
                 {
-                    adjacent = block_ids(blocks, "tool_result", "tool_use_id")
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect();
-                }
-                let orphaned: HashSet<String> =
-                    tool_use_ids.difference(&adjacent).cloned().collect();
-                if !orphaned.is_empty() {
-                    let blocks = result[i]["content"].as_array().cloned().unwrap_or_default();
-                    let kept: Vec<Value> = blocks
-                        .into_iter()
-                        .filter(|b| {
-                            !(block_type(b) == Some("tool_use")
-                                && b.get("id")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|id| orphaned.contains(id)))
-                        })
-                        .collect();
-                    result[i]["content"] = if kept.is_empty() {
-                        json!([text_block("(tool call removed)")])
-                    } else {
-                        Value::Array(kept)
-                    };
+                    pending.remove(index);
+                    results.push(block);
                 }
             }
+            empty_user = blocks.is_empty();
         }
-        i += 1;
-    }
-    let mut surviving: HashSet<String> = HashSet::new();
-    for m in result.iter() {
-        if m.get("role").and_then(Value::as_str) == Some("assistant")
-            && let Some(blocks) = m.get("content").and_then(Value::as_array)
+        results.extend(pending.drain(..).map(missing_tool_result));
+        if !results.is_empty() {
+            paired.push(json!({"role": "user", "content": results}));
+        }
+        if message["role"] == "assistant"
+            && let Some(blocks) = message["content"].as_array()
         {
-            surviving.extend(
-                block_ids(blocks, "tool_use", "id")
-                    .into_iter()
-                    .map(str::to_string),
-            );
+            pending.extend(blocks.iter().filter_map(|block| {
+                if block_type(block) == Some("tool_use") {
+                    block.get("id").and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                }
+            }));
+        }
+        if !empty_user {
+            paired.push(message);
         }
     }
-    for m in result.iter_mut() {
-        if m.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        let Some(blocks) = m.get("content").and_then(Value::as_array).cloned() else {
-            continue;
-        };
-        if !blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
-            continue;
-        }
-        let kept: Vec<Value> = blocks
-            .into_iter()
-            .filter(|b| {
-                block_type(b) != Some("tool_result")
-                    || b.get("tool_use_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| surviving.contains(id))
-            })
-            .collect();
-        m["content"] = if kept.is_empty() {
-            json!([text_block("(tool result removed)")])
-        } else {
-            Value::Array(kept)
-        };
+    if !pending.is_empty() {
+        let results: Vec<_> = pending.into_iter().map(missing_tool_result).collect();
+        paired.push(json!({"role": "user", "content": results}));
     }
+    paired
+}
+
+fn missing_tool_result(id: String) -> Value {
+    json!({"type": "tool_result", "tool_use_id": id, "content": MISSING_TOOL_RESULT, "is_error": true})
 }
 
 /// Python `_concat_content`: merge two contents block-wise (strings
@@ -1238,8 +1205,7 @@ fn convert_messages(messages: &[Value], no_tools: bool) -> (Option<Value>, Vec<V
             )),
         }
     }
-    strip_orphaned_tool_blocks(&mut result);
-    let mut result = merge_consecutive_roles(result);
+    let mut result = merge_consecutive_roles(pair_tool_blocks(result));
     if !result.is_empty() && result[0].get("role").and_then(Value::as_str) != Some("user") {
         result.insert(
             0,
@@ -1982,6 +1948,34 @@ mod tests {
             !text.contains("tool_use"),
             "no tool blocks without tools: {text}"
         );
+    }
+
+    #[test]
+    fn flat_history_keeps_tool_names_in_toolless_forks() {
+        let mut messages = sample_messages();
+        messages[2]["tool_calls"][0] = json!({
+            "id": "toolu_01", "name": "file_read", "arguments": {"path": "notes.txt"}
+        });
+        let req = NormalizedRequest::new("claude-sonnet-4-5", messages);
+        let body = transport().build_body(&req, false).unwrap();
+        let text = body["messages"].to_string();
+        assert!(
+            text.contains(r#"file_read({\"path\":\"notes.txt\"})"#),
+            "{text}"
+        );
+        assert!(text.contains("[Tool result toolu_01]: file body"), "{text}");
+    }
+
+    #[test]
+    fn malformed_arguments_replay_as_a_messages_input_object() {
+        let mut messages = sample_messages();
+        messages[2]["tool_calls"][0] = json!({
+            "id": "toolu_01", "name": "file_read", "arguments": "[1,2]"
+        });
+        let req = NormalizedRequest::new("claude-sonnet-4-5", messages).with_tools(sample_tools());
+        let body = transport().build_body(&req, false).unwrap();
+        assert_eq!(body["messages"][1]["content"][0]["input"], json!({}));
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "toolu_01");
     }
 
     #[test]

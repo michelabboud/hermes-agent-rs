@@ -37,6 +37,7 @@ mod codex;
 mod fake;
 pub mod models;
 mod sse;
+mod tool_history;
 mod types;
 
 pub use anthropic::{

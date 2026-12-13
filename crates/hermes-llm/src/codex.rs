@@ -64,6 +64,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
 use crate::sse::parse_arguments;
+use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
 use crate::types::{
     NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
 };
@@ -185,7 +186,9 @@ impl CodexTransport {
         }
     }
 
-    fn build_wire(
+    /// Encode a Responses request and its wire-name-to-tool-name aliases
+    /// without sending it.
+    pub fn build_wire(
         &self,
         req: &NormalizedRequest,
         stream: bool,
@@ -204,7 +207,7 @@ impl CodexTransport {
         if instructions.is_empty() {
             instructions = DEFAULT_AGENT_IDENTITY.to_string();
         }
-        let input = convert_messages(payload)?;
+        let input = convert_messages(&normalize_tool_calls(payload))?;
         let converted_tools = convert_tools(&req.tools);
         let (response_tools, aliases) = alias_wire_tools(converted_tools, &self.config.base_url);
         let mut body = json!({
@@ -372,22 +375,6 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
     converted
 }
 
-/// Python `_coerce_arguments`: normalize replayed arguments to a
-/// non-empty JSON string (`{}` when blank).
-fn coerce_arguments(arguments: &Value) -> String {
-    let rendered = match arguments {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    };
-    let trimmed = rendered.trim();
-    if trimmed.is_empty() {
-        "{}".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 /// Python `_clamp_responses_call_id` property (not the sha256
 /// surrogate): both sides of a replayed pair clamp identically.
 fn clamp_call_id(call_id: &str) -> String {
@@ -464,32 +451,37 @@ fn resolve_call_id(
 /// validators never see duplicate call ids.
 #[derive(Default)]
 struct WireCallIds {
-    seen: HashMap<String, usize>,
-    queues: HashMap<String, Vec<String>>,
+    seen: HashSet<String>,
+    pending: Vec<(String, String)>,
 }
 
 impl WireCallIds {
     fn for_call(&mut self, call_id: &str) -> String {
         let base = clamp_call_id(call_id);
-        let n = self.seen.entry(base.clone()).or_insert(0);
-        let wire = if *n == 0 {
-            base.clone()
-        } else {
-            clamp_call_id(&format!("{base}_dup{n}"))
-        };
-        *n += 1;
-        self.queues.entry(base).or_default().push(wire.clone());
+        let mut wire = base.clone();
+        let mut index = 1;
+        while !self.seen.insert(wire.clone()) {
+            let suffix = format!("_dup{index}");
+            let prefix: String = base
+                .chars()
+                .take(MAX_ITEM_ID_LENGTH - suffix.len())
+                .collect();
+            wire = format!("{prefix}{suffix}");
+            index += 1;
+        }
+        self.pending.push((call_id.to_owned(), wire.clone()));
         wire
     }
 
-    fn for_output(&mut self, call_id: &str) -> String {
-        let base = clamp_call_id(call_id);
-        if let Some(queue) = self.queues.get_mut(&base)
-            && !queue.is_empty()
-        {
-            return queue.remove(0);
-        }
-        base
+    fn for_output(&mut self, call_id: &str) -> Option<String> {
+        let index = self.pending.iter().position(|(id, _)| id == call_id)?;
+        Some(self.pending.remove(index).1)
+    }
+
+    fn finish_batch(&mut self, items: &mut Vec<Value>) {
+        items.extend(self.pending.drain(..).map(|(_, id)| {
+            json!({"type": "function_call_output", "call_id": id, "output": MISSING_TOOL_RESULT})
+        }));
     }
 }
 
@@ -645,7 +637,7 @@ fn tool_output_items(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
-    let Some(call_id) = call_id.filter(|s| !s.trim().is_empty()) else {
+    let Some(wire_call_id) = call_id.and_then(|id| wire_ids.for_output(&id)) else {
         return Ok(Vec::new());
     };
     let content = msg.get("content").cloned().unwrap_or(Value::Null);
@@ -663,7 +655,6 @@ fn tool_output_items(
             other => Value::String(other.to_string()),
         }
     };
-    let wire_call_id = wire_ids.for_output(&call_id);
     Ok(vec![json!({
         "type": "function_call_output",
         "call_id": wire_call_id,
@@ -710,6 +701,7 @@ fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
             items.extend(tool_output_items(msg, &mut wire_ids)?);
             continue;
         }
+        wire_ids.finish_batch(&mut items);
         if role != "user" && role != "assistant" {
             continue;
         }
@@ -838,15 +830,14 @@ fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
                 if fn_name.trim().is_empty() {
                     continue;
                 }
-                let args_value = tc
+                let arguments = tc
                     .get("function")
                     .and_then(|f| f.get("arguments"))
-                    .cloned()
-                    .unwrap_or_else(|| json!("{}"));
-                let arguments = coerce_arguments(&args_value);
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
                 let index = items.len() + replay.len() + tool_items.len();
                 let call_id =
-                    resolve_call_id(tc.get("call_id"), tc.get("id"), fn_name, &arguments, index);
+                    resolve_call_id(tc.get("call_id"), tc.get("id"), fn_name, arguments, index);
                 let wire_call_id = wire_ids.for_call(&call_id);
                 let item = json!({
                     "type": "function_call",
@@ -903,6 +894,7 @@ fn convert_messages(messages: &[Value]) -> Result<Vec<Value>, TransportError> {
         });
         items.extend(replay.into_iter().map(|(_, _, item)| item));
     }
+    wire_ids.finish_batch(&mut items);
     Ok(items)
 }
 
@@ -1818,6 +1810,34 @@ mod tests {
         assert_eq!(body2["instructions"], DEFAULT_AGENT_IDENTITY);
         assert_eq!(body2["stream"], true);
         assert!(body2.get("tools").is_none(), "empty tools omitted");
+    }
+
+    #[test]
+    fn long_ids_that_share_a_prefix_keep_distinct_results() {
+        let prefix = "c".repeat(MAX_ITEM_ID_LENGTH);
+        let a = format!("{prefix}a");
+        let b = format!("{prefix}b");
+        let req = NormalizedRequest::new(
+            "gpt-5-codex",
+            vec![
+                json!({"role": "user", "content": "start"}),
+                json!({"role": "assistant", "tool_calls": [
+                    {"id": a, "type":"function", "function":{"name":"tool_a", "arguments":"{}"}},
+                    {"id": b, "type":"function", "function":{"name":"tool_b", "arguments":"{}"}},
+                ]}),
+                json!({"role": "tool", "tool_call_id": b, "content": "result b"}),
+                json!({"role": "tool", "tool_call_id": a, "content": "result a"}),
+            ],
+        );
+        let (body, _) = transport().build_wire(&req, false).unwrap();
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_ne!(items[1]["call_id"], items[2]["call_id"]);
+        assert_eq!(items[3]["call_id"], items[2]["call_id"]);
+        assert_eq!(items[3]["output"], "result b");
+        assert_eq!(items[4]["call_id"], items[1]["call_id"]);
+        assert_eq!(items[4]["output"], "result a");
+        assert!(items[2]["call_id"].as_str().unwrap().len() <= MAX_ITEM_ID_LENGTH);
     }
 
     #[test]

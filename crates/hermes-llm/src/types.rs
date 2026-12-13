@@ -9,16 +9,16 @@ use serde::{Deserialize, Serialize};
 /// One normalized chat request, provider-agnostic.
 ///
 /// `messages` and `tools` stay as [`serde_json::Value`] so the contract
-/// carries no provider wire decisions; the OpenAI-chat transport forwards
-/// them verbatim (Python `ChatCompletionsTransport.convert_*` are
-/// near-identity for the same reason).
+/// carries no provider wire decisions. Transports normalize tool-call
+/// history before encoding it for their provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedRequest {
     /// Model identifier. Empty means "use the transport's configured
     /// default model" (see `OpenAiChatTransport`); transports without a
     /// default reject an empty model.
     pub model: String,
-    /// Chat messages in transcript order (OpenAI-shaped objects).
+    /// Chat messages in transcript order. Assistant tool calls may
+    /// use the stored flat shape or the Chat Completions function shape.
     pub messages: Vec<serde_json::Value>,
     /// Tool definitions (OpenAI-shaped objects). Empty means no tools;
     /// the wire omits the key entirely, mirroring Python `_base_kwargs`

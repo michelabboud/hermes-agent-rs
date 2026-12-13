@@ -439,12 +439,12 @@ fn parse_tool_arguments(raw: Option<&Value>) -> Value {
     }
 }
 
-/// Name of one raw tool-call entry, or `"unknown"` when degraded
-/// (Python indexes `["function"]["name"]` directly; see module docs).
-fn tool_call_name(call: &Value) -> Option<&str> {
-    call.get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(Value::as_str)
+/// Function fields from a Chat Completions call or a locally stored flat call.
+fn tool_call_function(call: &Value) -> Option<&serde_json::Map<String, Value>> {
+    call.get("function").and_then(Value::as_object).or_else(|| {
+        call.get("name").and_then(Value::as_str)?;
+        call.as_object()
+    })
 }
 
 /// Python `_trajectory_tool_call_turn`: reasoning prefix, optional
@@ -459,7 +459,7 @@ fn trajectory_tool_call_turn(msg: &TrajectoryMessageInput, calls: &[Value]) -> S
         content.push('\n');
     }
     for call in calls {
-        let Some(function) = call.get("function").and_then(Value::as_object) else {
+        let Some(function) = tool_call_function(call) else {
             continue;
         };
         let name = function
@@ -506,7 +506,9 @@ fn trajectory_tool_responses(
         };
         let tool_name = calls
             .get(blocks.len())
-            .and_then(tool_call_name)
+            .and_then(tool_call_function)
+            .and_then(|function| function.get("name"))
+            .and_then(Value::as_str)
             .unwrap_or("unknown");
         let payload = format!(
             "{{\"tool_call_id\": {}, \"name\": {}, \"content\": {}}}",
@@ -869,6 +871,31 @@ Example:
             )
         );
         assert_eq!(turn(&conversations, 4), ("gpt", "<think>\n</think>\ndone"));
+    }
+
+    #[test]
+    fn stored_flat_tool_call_and_result_keep_their_names_in_trajectories() {
+        let mut assistant = msg("assistant", None);
+        assistant.tool_calls = Some(json!([{
+            "id": "c1", "name": "read_file", "arguments": {"path": "x"}
+        }]));
+        let mut result = msg("tool", Some("file body"));
+        result.tool_call_id = Some("c1".to_owned());
+        let conversations = convert_to_trajectory_format(&base_input(vec![
+            msg("system", Some("sys")),
+            assistant,
+            result,
+        ]));
+        assert!(
+            turn(&conversations, 2)
+                .1
+                .contains(r#"{"name": "read_file", "arguments": {"path": "x"}}"#)
+        );
+        assert!(
+            turn(&conversations, 3)
+                .1
+                .contains(r#"{"tool_call_id": "c1", "name": "read_file", "content": "file body"}"#)
+        );
     }
 
     #[test]
