@@ -1,6 +1,6 @@
 # Architecture
 
-hermes-agent-rs is a Cargo workspace of about 40 crates that ports the Python Hermes Agent. One binary, `hermes`
+hermes-agent-rs is a Cargo workspace of about 40 crates that ports the Python Hermes Agent. One binary, `hermes-agent`
 (`crates/hermes-cli`), provides the CLI, the terminal UI and the long-running daemon.
 
 ## Layers
