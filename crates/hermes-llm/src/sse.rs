@@ -49,10 +49,11 @@
 //!   when it is the sole payload, with finish reason `content_filter`,
 //!   mirroring `ChatCompletionsTransport.normalize_response`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::tool_history::{raw_tool_id, unique_tool_id};
 use crate::types::NormalizedEvent;
 
 /// Fold a wire `finish_reason` to the lowercase OpenAI contract value.
@@ -83,6 +84,7 @@ fn error_summary(err: &Value) -> String {
 #[derive(Debug, Default)]
 struct ToolSlot {
     id: String,
+    raw_id: String,
     name: String,
     arg_parts: Vec<String>,
     notified: bool,
@@ -145,8 +147,9 @@ pub struct SseAccumulator {
     skipped_lines: usize,
     text_parts: Vec<String>,
     refusal_parts: Vec<String>,
-    slots: HashMap<usize, ToolSlot>,
-    last_id_at_idx: HashMap<i64, String>,
+    reasoning_details: Vec<Value>,
+    slots: Vec<ToolSlot>,
+    seen_ids: HashSet<String>,
     active_slot_by_idx: HashMap<i64, usize>,
 }
 
@@ -171,8 +174,9 @@ impl SseAccumulator {
             skipped_lines: 0,
             text_parts: Vec::new(),
             refusal_parts: Vec::new(),
-            slots: HashMap::new(),
-            last_id_at_idx: HashMap::new(),
+            reasoning_details: Vec::new(),
+            slots: Vec::new(),
+            seen_ids: HashSet::new(),
             active_slot_by_idx: HashMap::new(),
         }
     }
@@ -378,10 +382,9 @@ impl SseAccumulator {
         {
             self.finish_reason = Some(normalize_finish_reason(fr));
         }
-        let delta = choice
-            .get("delta")
-            .filter(|v| v.is_object())
-            .or_else(|| choice.get("message").filter(|v| v.is_object()));
+        let delta = choice.get("delta").filter(|v| v.is_object());
+        let is_snapshot = delta.is_none();
+        let delta = delta.or_else(|| choice.get("message").filter(|v| v.is_object()));
         let Some(delta) = delta else {
             return events;
         };
@@ -402,70 +405,81 @@ impl SseAccumulator {
                 break;
             }
         }
+        if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+            self.reasoning_details.extend(details.iter().cloned());
+        }
         if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
             && !refusal.is_empty()
         {
             self.refusal_parts.push(refusal.to_string());
         }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for tc in tool_calls {
-                events.extend(self.feed_tool_delta(tc));
+            for (position, tc) in tool_calls.iter().enumerate() {
+                events.extend(self.feed_tool_delta(tc, position, is_snapshot));
             }
         }
         events
     }
 
-    fn starts_new_call(&self, name: &str, slot_key: usize) -> bool {
-        if name.is_empty() {
-            return false;
-        }
-        match self.slots.get(&slot_key) {
-            None => true,
-            Some(slot) if slot.name != name => true,
-            Some(slot) => slot.arguments_closed(),
-        }
-    }
-
-    fn feed_tool_delta(&mut self, tc: &Value) -> Vec<NormalizedEvent> {
-        let raw_idx: i64 = tc.get("index").and_then(Value::as_i64).unwrap_or(0);
-        let tc_id = match tc.get("id") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(), // Poolside sends int ids
-            _ => String::new(),
-        };
+    fn feed_tool_delta(
+        &mut self,
+        tc: &Value,
+        position: usize,
+        is_snapshot: bool,
+    ) -> Vec<NormalizedEvent> {
+        let raw_idx = tc["index"].as_i64().unwrap_or(position as i64);
+        let tc_id = raw_tool_id(&tc["id"]);
         let function = tc.get("function").cloned().unwrap_or(Value::Null);
         let name_in = function
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let args_frag = match function.get("arguments") {
+        let mut args_frag = match function.get("arguments") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
         };
 
-        let mut active = *self
-            .active_slot_by_idx
-            .entry(raw_idx)
-            .or_insert_with(|| if raw_idx < 0 { 0 } else { raw_idx as usize });
-        if !tc_id.is_empty()
-            && self
-                .last_id_at_idx
-                .get(&raw_idx)
-                .is_some_and(|last| last != &tc_id)
-            && self.starts_new_call(&name_in, active)
+        let mut active = self.active_slot_by_idx.get(&raw_idx).copied();
+        if is_snapshot
+            && !tc_id.is_empty()
+            && active.is_none_or(|idx| self.slots[idx].raw_id != tc_id)
         {
-            active = self.slots.keys().max().map_or(0, |m| m + 1);
-            self.active_slot_by_idx.insert(raw_idx, active);
+            active = self
+                .slots
+                .iter()
+                .rposition(|slot| slot.raw_id == tc_id)
+                .or(active);
         }
-        if !tc_id.is_empty() {
-            self.last_id_at_idx.insert(raw_idx, tc_id.clone());
-        }
+        let active = active.filter(|&index| {
+            let slot = &self.slots[index];
+            // A named delta can open another call on a reused index. A
+            // repeated name and id still refer to the same slot, and an
+            // id that first arrives late cannot rename the emitted events.
+            let changed_id = !slot.raw_id.is_empty() && !tc_id.is_empty() && tc_id != slot.raw_id;
+            let unnamed_identity = slot.raw_id.is_empty() && tc_id.is_empty();
+            let new_call = !name_in.is_empty()
+                && !slot.name.is_empty()
+                && (slot.name != name_in
+                    || (slot.arguments_closed()
+                        && (changed_id
+                            || (unnamed_identity && !is_snapshot && !args_frag.is_empty()))));
 
-        let slot = self.slots.entry(active).or_default();
+            !new_call
+        });
+        let active = active.unwrap_or_else(|| {
+            let index = self.slots.len();
+            self.slots.push(ToolSlot::default());
+            self.active_slot_by_idx.insert(raw_idx, index);
+            index
+        });
+        let slot = &mut self.slots[active];
         if !tc_id.is_empty() {
-            slot.id = tc_id;
+            slot.raw_id = tc_id;
+        }
+        if slot.id.is_empty() && (!name_in.is_empty() || !args_frag.is_empty()) {
+            slot.id = unique_tool_id(&mut self.seen_ids, &slot.raw_id);
         }
         if !name_in.is_empty() {
             slot.name = name_in; // assignment, not +=: names arrive complete
@@ -478,6 +492,13 @@ impl SseAccumulator {
                 name: slot.name.clone(),
             });
         }
+        if is_snapshot {
+            if slot.arguments_closed() {
+                args_frag.clear();
+            } else if let Some(suffix) = args_frag.strip_prefix(&slot.joined_arguments()) {
+                args_frag = suffix.to_owned();
+            }
+        }
         if !args_frag.is_empty() {
             slot.arg_parts.push(args_frag.clone());
             slot.scan_fragment(&args_frag);
@@ -489,6 +510,10 @@ impl SseAccumulator {
         events
     }
 
+    pub(crate) fn reasoning_details(&self) -> &[Value] {
+        &self.reasoning_details
+    }
+
     /// Assemble the accumulated stream into a [`NormalizedResponse`]:
     /// text joined, named tool slots in slot order with argument text
     /// parsed to a JSON value (raw string kept when unparseable, `{}`
@@ -498,10 +523,7 @@ impl SseAccumulator {
         use crate::types::{NormalizedResponse, ToolCallReq};
         let mut text = self.text_parts.concat();
         let mut tool_calls: Vec<ToolCallReq> = Vec::new();
-        let mut slot_keys: Vec<usize> = self.slots.keys().copied().collect();
-        slot_keys.sort_unstable();
-        for key in slot_keys {
-            let slot = &self.slots[&key];
+        for slot in &self.slots {
             if slot.name.is_empty() {
                 continue;
             }
@@ -812,6 +834,29 @@ mod tests {
         assert_eq!(resp.tool_calls[0].name, "a_tool");
         assert_eq!(resp.tool_calls[1].name, "b_tool");
         assert_eq!(resp.tool_calls[1].arguments, serde_json::json!({"k": 1}));
+    }
+
+    #[test]
+    fn completed_message_snapshot_does_not_restart_a_streamed_tool() {
+        let mut acc = SseAccumulator::new();
+        let fixture = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":3,"id":"call_a","function":{"name":"echo","arguments":"{}"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"message":{"tool_calls":[{"id":"call_a","function":{"name":"echo","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        );
+        let events = feed_all(&mut acc, fixture);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, NormalizedEvent::ToolCallStarted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            acc.response().tool_calls[0].arguments,
+            serde_json::json!({})
+        );
     }
 
     #[test]

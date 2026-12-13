@@ -59,7 +59,7 @@ use serde_json::{Value, json};
 
 use crate::model_route::{hostname_of, is_openai_api_host, normalize_model_for_provider};
 use crate::sse::parse_arguments;
-use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
+use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls, raw_tool_id, unique_tool_id};
 use crate::types::{
     EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
     TransportError,
@@ -238,7 +238,7 @@ impl CodexTransport {
         } else {
             instructions
         };
-        let issuer = direct_openai.then_some((host.as_str(), model.as_ref()));
+        let issuer = responses_issuer(&host).map(|issuer| (issuer, model.as_ref()));
         let mut input = convert_messages(&normalize_tool_calls(payload), issuer)?;
         let converted_tools = convert_tools(&req.tools);
         let (response_tools, aliases) = alias_wire_tools(converted_tools, &self.config.base_url);
@@ -298,7 +298,7 @@ impl CodexTransport {
                 json!({"effort": effort, "summary": "auto"})
             };
         }
-        if direct_openai && accepts_reasoning && effort != Some("none") {
+        if (direct_openai || codex_backend) && accepts_reasoning && effort != Some("none") {
             // Stateless requests need the opaque reasoning items back on tool follow-ups.
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
@@ -321,7 +321,7 @@ impl CodexTransport {
         items: impl IntoIterator<Item = (usize, Value)>,
     ) {
         let host = hostname_of(&self.config.base_url);
-        let reasoning: Vec<_> = if is_openai_api_host(&host) {
+        let reasoning: Vec<_> = if let Some(issuer) = responses_issuer(&host) {
             items
                 .into_iter()
                 .filter_map(|(index, item)| {
@@ -338,7 +338,7 @@ impl CodexTransport {
                         "id": id,
                         "summary": item["summary"].as_array().cloned().unwrap_or_default(),
                         "encrypted_content": encrypted,
-                        "_issuer_kind": host,
+                        "_issuer_kind": issuer,
                         "_issuer_model": model,
                         "_codex_output_index": index,
                     }))
@@ -348,6 +348,28 @@ impl CodexTransport {
             Vec::new()
         };
         observer.on_response_metadata(usage, &reasoning);
+    }
+
+    /// Decode a Responses body and deliver replay metadata for the issuing
+    /// model and endpoint. `aliases` is the map returned by `build_wire`.
+    pub fn parse_response(
+        &self,
+        model: &str,
+        body: &Value,
+        aliases: &HashMap<String, String>,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let response = parse_complete_body(body, aliases)?;
+        if let Some(observer) = observer {
+            let items = body["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .enumerate();
+            self.publish_metadata(observer, model, response.usage.as_ref(), items);
+        }
+        Ok(response)
     }
 
     fn post(&self, body: Value) -> reqwest::RequestBuilder {
@@ -598,11 +620,17 @@ fn resolve_call_id(
 #[derive(Default)]
 struct WireCallIds {
     seen: HashSet<String>,
-    pending: Vec<(String, String)>,
+    pending: Vec<PendingCallId>,
+}
+
+struct PendingCallId {
+    raw: String,
+    canonical: String,
+    wire: String,
 }
 
 impl WireCallIds {
-    fn for_call(&mut self, call_id: &str) -> String {
+    fn for_call(&mut self, raw: String, call_id: &str) -> String {
         let base = clamp_call_id(call_id);
         let mut wire = base.clone();
         let mut index = 1;
@@ -615,18 +643,29 @@ impl WireCallIds {
             wire = format!("{prefix}{suffix}");
             index += 1;
         }
-        self.pending.push((call_id.to_owned(), wire.clone()));
+        self.pending.push(PendingCallId {
+            raw,
+            canonical: call_id.to_owned(),
+            wire: wire.clone(),
+        });
         wire
     }
 
-    fn for_output(&mut self, call_id: &str) -> Option<String> {
-        let index = self.pending.iter().position(|(id, _)| id == call_id)?;
-        Some(self.pending.remove(index).1)
+    fn for_output(&mut self, raw: &str, canonical: Option<&str>) -> Option<String> {
+        let index = self
+            .pending
+            .iter()
+            .position(|id| id.raw == raw)
+            .or_else(|| {
+                let canonical = canonical?;
+                self.pending.iter().position(|id| id.canonical == canonical)
+            })?;
+        Some(self.pending.remove(index).wire)
     }
 
     fn finish_batch(&mut self, items: &mut Vec<Value>) {
-        items.extend(self.pending.drain(..).map(|(_, id)| {
-            json!({"type": "function_call_output", "call_id": id, "output": MISSING_TOOL_RESULT})
+        items.extend(self.pending.drain(..).map(|id| {
+            json!({"type": "function_call_output", "call_id": id.wire, "output": MISSING_TOOL_RESULT})
         }));
     }
 }
@@ -767,7 +806,7 @@ fn tool_output_items(
     msg: &Value,
     wire_ids: &mut WireCallIds,
 ) -> Result<Vec<Value>, TransportError> {
-    let raw_id = msg.get("tool_call_id").cloned().unwrap_or(Value::Null);
+    let raw_id = json!(raw_tool_id(&msg["tool_call_id"]));
     let (call_part, fc_part) = split_responses_tool_id(&raw_id);
     let mut call_id = call_part;
     if call_id.is_none()
@@ -783,7 +822,8 @@ fn tool_output_items(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
-    let Some(wire_call_id) = call_id.and_then(|id| wire_ids.for_output(&id)) else {
+    let Some(wire_call_id) = wire_ids.for_output(raw_id.as_str().unwrap_or(""), call_id.as_deref())
+    else {
         return Ok(Vec::new());
     };
     let content = msg.get("content").cloned().unwrap_or(Value::Null);
@@ -828,6 +868,16 @@ fn normalize_message_status(value: Option<&Value>) -> String {
     match normalized.as_deref() {
         Some("completed" | "incomplete" | "in_progress") => normalized.unwrap(),
         _ => "completed".to_string(),
+    }
+}
+
+fn responses_issuer(host: &str) -> Option<&str> {
+    if host == "chatgpt.com" {
+        Some("codex_backend")
+    } else if is_openai_api_host(host) {
+        Some(host)
+    } else {
+        None
     }
 }
 
@@ -880,11 +930,13 @@ fn convert_messages(
         let mut has_encrypted_reasoning = false;
         if let Some(reasoning) = msg.get("codex_reasoning_items").and_then(Value::as_array) {
             for ri in reasoning {
-                let stamped_host = ri["_issuer_kind"].as_str().unwrap_or_default();
+                let stamped_issuer = ri["_issuer_kind"].as_str().unwrap_or_default();
                 let stamped_model = ri["_issuer_model"].as_str().unwrap_or_default();
-                if (issuer.is_some() || is_openai_api_host(stamped_host))
-                    && issuer != Some((stamped_host, stamped_model))
-                {
+                if !issuer.is_some_and(|(kind, model)| {
+                    kind == stamped_issuer
+                        && (model == stamped_model
+                            || (kind == "codex_backend" && stamped_model.is_empty()))
+                }) {
                     continue;
                 }
                 let encrypted = ri
@@ -992,7 +1044,11 @@ fn convert_messages(
                 let index = items.len() + replay.len() + tool_items.len();
                 let call_id =
                     resolve_call_id(tc.get("call_id"), tc.get("id"), fn_name, arguments, index);
-                let wire_call_id = wire_ids.for_call(&call_id);
+                let mut raw = raw_tool_id(&tc["id"]);
+                if raw.is_empty() {
+                    raw = raw_tool_id(&tc["call_id"]);
+                }
+                let wire_call_id = wire_ids.for_call(raw, &call_id);
                 let item = json!({
                     "type": "function_call",
                     "call_id": wire_call_id,
@@ -1325,17 +1381,12 @@ impl Transport for CodexTransport {
             .map_err(|e| TransportError::Transport(e.to_string()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
-        let response = parse_complete_body(&value, &aliases)?;
-        if let Some((observer, model)) = observer.zip(model.as_deref()) {
-            let items = value["output"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .cloned()
-                .enumerate();
-            self.publish_metadata(observer, model, response.usage.as_ref(), items);
-        }
-        Ok(response)
+        self.parse_response(
+            model.as_deref().unwrap_or_default(),
+            &value,
+            &aliases,
+            observer,
+        )
     }
 
     async fn stream(
@@ -1408,6 +1459,8 @@ impl Transport for CodexTransport {
 struct CodexCallSlot {
     item_id: String,
     call_id: String,
+    event_id: String,
+    output_index: Option<i64>,
     name: String,
     arg_parts: Vec<String>,
     done_arguments: Option<String>,
@@ -1415,14 +1468,6 @@ struct CodexCallSlot {
 }
 
 impl CodexCallSlot {
-    fn event_id(&self) -> String {
-        if !self.call_id.is_empty() {
-            self.call_id.clone()
-        } else {
-            self.item_id.clone()
-        }
-    }
-
     fn joined_arguments(&self) -> String {
         match &self.done_arguments {
             Some(args) => args.clone(),
@@ -1446,6 +1491,7 @@ pub struct CodexStreamAccumulator {
     slots: Vec<CodexCallSlot>,
     by_item_id: HashMap<String, usize>,
     by_output_index: HashMap<i64, usize>,
+    seen_call_ids: HashSet<String>,
     item_phases: HashMap<String, String>,
     active_phase: Option<String>,
     text_parts: Vec<String>,
@@ -1469,6 +1515,7 @@ impl CodexStreamAccumulator {
             slots: Vec::new(),
             by_item_id: HashMap::new(),
             by_output_index: HashMap::new(),
+            seen_call_ids: HashSet::new(),
             item_phases: HashMap::new(),
             active_phase: None,
             text_parts: Vec::new(),
@@ -1580,7 +1627,7 @@ impl CodexStreamAccumulator {
                 .cloned()
                 .unwrap_or_else(|| slot.name.clone());
             tool_calls.push(ToolCallReq {
-                id: slot.event_id(),
+                id: slot.event_id.clone(),
                 name,
                 arguments: parse_arguments(&slot.joined_arguments()),
             });
@@ -1643,28 +1690,43 @@ impl CodexStreamAccumulator {
     }
 
     fn slot_index(&mut self, item_id: &str, output_index: Option<i64>) -> usize {
-        if !item_id.is_empty()
-            && let Some(&idx) = self.by_item_id.get(item_id)
-        {
-            return idx;
-        }
-        if let Some(oi) = output_index
-            && let Some(&idx) = self.by_output_index.get(&oi)
-        {
-            return idx;
-        }
-        let idx = self.slots.len();
-        self.slots.push(CodexCallSlot {
-            item_id: item_id.to_string(),
-            ..Default::default()
+        let slot = output_index
+            .and_then(|index| self.by_output_index.get(&index).copied())
+            .or_else(|| {
+                self.by_item_id
+                    .get(item_id)
+                    .copied()
+                    .filter(|&idx| output_index.is_none() || self.slots[idx].output_index.is_none())
+            });
+        let idx = slot.unwrap_or_else(|| {
+            let idx = self.slots.len();
+            self.slots.push(CodexCallSlot::default());
+            idx
         });
         if !item_id.is_empty() {
-            self.by_item_id.insert(item_id.to_string(), idx);
+            self.by_item_id.entry(item_id.to_owned()).or_insert(idx);
+            if self.slots[idx].item_id.is_empty() {
+                self.slots[idx].item_id = item_id.to_owned();
+            }
         }
-        if let Some(oi) = output_index {
-            self.by_output_index.insert(oi, idx);
+        if let Some(index) = output_index {
+            self.by_output_index.insert(index, idx);
+            self.slots[idx].output_index = Some(index);
         }
         idx
+    }
+
+    fn event_id(&mut self, index: usize) -> String {
+        let slot = &mut self.slots[index];
+        if slot.event_id.is_empty() {
+            let base = if slot.call_id.trim().is_empty() {
+                &slot.item_id
+            } else {
+                &slot.call_id
+            };
+            slot.event_id = unique_tool_id(&mut self.seen_call_ids, base);
+        }
+        slot.event_id.clone()
     }
 
     fn note_call_identity(&mut self, idx: usize, item: &Value, events: &mut Vec<NormalizedEvent>) {
@@ -1681,9 +1743,10 @@ impl CodexStreamAccumulator {
         }
         if !slot.name.is_empty() && !slot.notified {
             slot.notified = true;
+            let name = slot.name.clone();
             events.push(NormalizedEvent::ToolCallStarted {
-                id: slot.event_id(),
-                name: slot.name.clone(),
+                id: self.event_id(idx),
+                name,
             });
         }
     }
@@ -1734,13 +1797,17 @@ impl CodexStreamAccumulator {
                 if itype.contains("function_call") {
                     let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                     let idx = self.slot_index(id, output_index);
+                    self.note_call_identity(idx, &item, &mut events);
                     if let Some(args) = item.get("arguments").and_then(Value::as_str)
                         && !args.is_empty()
                         && self.slots[idx].arg_parts.is_empty()
                     {
-                        self.slots[idx].arg_parts.push(args.to_string());
+                        self.slots[idx].arg_parts.push(args.to_owned());
+                        events.push(NormalizedEvent::ToolCallArgsDelta {
+                            id: self.event_id(idx),
+                            fragment: args.to_owned(),
+                        });
                     }
-                    self.note_call_identity(idx, &item, &mut events);
                 }
             }
             "response.output_text.delta" | "response.text.delta" => {
@@ -1776,7 +1843,7 @@ impl CodexStreamAccumulator {
                 if !delta.is_empty() {
                     let idx = self.slot_index(&item_id, output_index);
                     self.slots[idx].arg_parts.push(delta.to_string());
-                    let event_id = self.slots[idx].event_id();
+                    let event_id = self.event_id(idx);
                     events.push(NormalizedEvent::ToolCallArgsDelta {
                         id: event_id,
                         fragment: delta.to_string(),
@@ -1804,9 +1871,7 @@ impl CodexStreamAccumulator {
                 if itype.contains("function_call") {
                     let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                     let idx = self.slot_index(id, output_index);
-                    let was_notified = self.slots[idx].notified;
-                    let had_args = !self.slots[idx].arg_parts.is_empty()
-                        || self.slots[idx].done_arguments.is_some();
+                    let had_args = !self.slots[idx].arg_parts.is_empty();
                     self.note_call_identity(idx, &item, &mut events);
                     let args_field = if itype == "custom_tool_call" {
                         "input"
@@ -1818,15 +1883,14 @@ impl CodexStreamAccumulator {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let slot = &mut self.slots[idx];
                     if !done_args.is_empty() {
-                        if !was_notified && !had_args {
+                        if !had_args {
                             events.push(NormalizedEvent::ToolCallArgsDelta {
-                                id: slot.event_id(),
+                                id: self.event_id(idx),
                                 fragment: done_args.clone(),
                             });
                         }
-                        slot.done_arguments = Some(done_args);
+                        self.slots[idx].done_arguments = Some(done_args);
                     }
                 }
             }
@@ -1838,6 +1902,20 @@ impl CodexStreamAccumulator {
                     lower_opt(resp.get("incomplete_details").and_then(|d| d.get("reason")));
                 if let Some(usage) = resp.get("usage").filter(|v| !v.is_null()) {
                     self.usage = Some(usage.clone());
+                }
+                if let Some(items) = &mut self.reasoning_items
+                    && let Some(output) = resp["output"].as_array()
+                {
+                    for (index, item) in output.iter().enumerate() {
+                        if item["type"] == "reasoning"
+                            && item["encrypted_content"].is_string()
+                            && !items.iter().any(|(prior, item)| {
+                                *prior == index && item["encrypted_content"].is_string()
+                            })
+                        {
+                            items.push((index, item.clone()));
+                        }
+                    }
                 }
                 self.terminal_status = Some(status.clone());
                 if status == "failed" && self.stream_error.is_none() {

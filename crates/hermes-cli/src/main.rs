@@ -72,7 +72,7 @@ use legacy_query::{LegacyClapFields, LegacyRunOptions};
 #[cfg(test)]
 pub(crate) use hermes_agent::turn_factory::{
     CodexRebuildFn, CodexRefreshFn, CodexRefreshingTransport, base64url_decode, codex_jwt_expiring,
-    persist_codex_tokens, read_codex_refresh_token,
+    make_transport, persist_codex_tokens, read_codex_refresh_token,
 };
 /// Turn-factory surface extracted to `hermes-agent` (wave 10):
 /// the CLI calls these exact functions — no forked copies.
@@ -80,8 +80,8 @@ pub(crate) use hermes_agent::turn_factory::{
     JudgeWire, MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
     config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
     config_service_tier_at, config_terminal_backend_at, judge_wire_for, make_judge_transport,
-    make_transport, make_transport_with_provider, resolve_chat_model, resolve_judge_base,
-    resolve_judge_key, terminal_disabled, terminal_tool_allowed,
+    make_transport_with_provider, resolve_chat_model, resolve_judge_base, resolve_judge_key,
+    terminal_disabled, terminal_tool_allowed,
 };
 
 use legacy_tools::ToolsetFilters;
@@ -1208,6 +1208,15 @@ fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &Re
     }
 }
 
+fn apply_tui_chat_overrides(
+    ctx: &mut ChatContext,
+    raw: &RawChatFlags,
+    resolved: &ResolvedChatFlags,
+) {
+    apply_chat_overrides(ctx, raw, resolved);
+    ctx.provider_override.clone_from(&resolved.provider);
+}
+
 /// Run one git command in `cwd`, returning trimmed stdout or a
 /// named error carrying git's stderr (never shell-interpreted).
 fn git_capture(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -1615,7 +1624,7 @@ fn chat_transport_for(
         &ctx.model,
         &ctx.profile_home,
         &ctx.secrets,
-        provider_override,
+        provider_override.or(ctx.provider_override.as_deref()),
     )
 }
 
@@ -6004,6 +6013,8 @@ struct ChatContext {
     /// Resolved chat model (env > profile config > Python-home
     /// config when diverted > built-in default).
     model: String,
+    /// Explicit provider selected at full-screen chat launch.
+    provider_override: Option<String>,
     /// Profile secret snapshot (captured process env over the
     /// profile/Python `.env` layering), built once at boot. Every
     /// transport this context builds (chat, judges, side
@@ -6232,6 +6243,7 @@ fn build_prepared_chat_context(
         profile_name: profile.to_owned(),
         profile_home: paths.profile_home.clone(),
         model,
+        provider_override: None,
         secrets,
         session_id: DEMO_SESSION_ID.to_owned(),
         store: Arc::new(store),
@@ -12223,7 +12235,7 @@ async fn run_one_turn_with_usage_depth(
     // the stored transcript crosses the threshold) and the turn
     // itself; the summarizer never fails the turn (see
     // `maybe_proactive_compress`).
-    let transport = make_transport(&ctx.model, &ctx.profile_home, &ctx.secrets)?;
+    let transport = chat_transport_for(ctx, None)?;
     maybe_proactive_compress(ctx, user_text, transport.as_ref(), notice.as_ref()).await;
     let result = run_turn_with_result(
         ctx,
@@ -20766,7 +20778,7 @@ fn run_mcp_at_home(home: &Path, args: McpArgs) -> ExitCode {
 /// Shared TUI launch for the `tui` subcommand and `--tui` chat
 /// selection. Session flags the TUI turn path cannot honor here
 /// (`--toolsets`/`--skills`/`--query`) refuse by name; model,
-/// provider (folded), reasoning, max-turns, yolo, and resume
+/// provider, reasoning, max-turns, yolo, and resume
 /// apply through the context they already read.
 async fn run_tui_subcommand(
     profile: &str,
@@ -20841,14 +20853,7 @@ async fn run_tui_subcommand(
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    apply_chat_overrides(&mut ctx, raw, resolved);
-    if let Some(provider) = &resolved.provider
-        && provider != "auto"
-    {
-        eprintln!(
-            "note: --provider {provider} applies via the folded model name on the tui surface; a model.provider pin in config still selects the wire in tui turn submission."
-        );
-    }
+    apply_tui_chat_overrides(&mut ctx, raw, resolved);
     // Live-price warm-up: refresh the models.dev disk
     // cache in the background (TTL/backoff-gated inside);
     // the expensive-model guard reads the cache file
@@ -24391,6 +24396,7 @@ mod tests {
             profile_name: "default".to_owned(),
             profile_home: profile_home.to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
+            provider_override: None,
             secrets: Arc::new(ProfileSecrets::load_from_process_env(profile_home, None)),
             session_id: DEMO_SESSION_ID.to_owned(),
             store: Arc::new(store),
@@ -24423,6 +24429,114 @@ mod tests {
             .filter(|m| m.role == "system")
             .filter_map(|m| m.content)
             .collect()
+    }
+
+    fn tui_provider_fixture(home: &Path, base_url: &str) -> ChatContext {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+        )
+        .unwrap();
+        let mut ctx = seed_test_context(home);
+        let env = ProcessEnvSnapshot::from_vars([
+            ("OPENAI_API_KEY", "fixture-key"),
+            ("HERMES_LLM_BASE_URL", base_url),
+        ]);
+        ctx.secrets = Arc::new(ProfileSecrets::load(&env, home, None));
+        let resolved = ResolvedChatFlags {
+            provider: Some("openai".to_owned()),
+            model_override: Some(folded_model(
+                "claude-sonnet-4-6",
+                Some("gpt-4o-mini"),
+                Some("openai"),
+            )),
+            ..ResolvedChatFlags::default()
+        };
+        assert_eq!(resolved.model_override.as_deref(), Some("gpt-4o-mini"));
+        apply_tui_chat_overrides(&mut ctx, &RawChatFlags::default(), &resolved);
+        tui::clone_context(&ctx)
+    }
+
+    #[test]
+    fn tui_cloned_context_prefers_the_explicit_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = tui_provider_fixture(home.path(), "https://example.invalid/v1");
+        assert!(chat_transport_for(&ctx, None).is_ok());
+        ctx.provider_override = None;
+        let Err(error) = chat_transport_for(&ctx, None) else {
+            panic!("config pin should require Anthropic credentials");
+        };
+        assert!(error.contains("no Anthropic API key"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tui_full_turn_sends_openai_wire_with_anthropic_config_pin() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let home = tempfile::tempdir().unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let ctx = tui_provider_fixture(home.path(), &base_url);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.expect("request body length")];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], "gpt-4o-mini");
+            assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "user" && message["content"] == "Test provider routing"
+            }));
+            let body = concat!(
+                r#"data: {"choices":[{"delta":{"content":"OpenAI turn completed"},"finish_reason":"stop"}]}"#,
+                "\n\ndata: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_one_turn_with_usage_notice(
+                &ctx,
+                "Test provider routing",
+                &[],
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("turn timeout")
+        .expect("turn succeeds");
+        assert_eq!(output.0, "OpenAI turn completed");
+        server.await.unwrap();
     }
 
     #[tokio::test]

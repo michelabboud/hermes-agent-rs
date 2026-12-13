@@ -26,9 +26,8 @@
 //!   dropped. Consecutive same-role messages merge, and a leading user
 //!   turn is guaranteed. Blank text blocks
 //!   are dropped (with Python's placeholder fallbacks) because the API
-//!   400s on them. Signed thinking blocks replay verbatim; unsigned
-//!   thinking is preserved as-is (Python's route-based signature policy
-//!   needs endpoint knowledge the frozen contract does not carry).
+//!   400s on them. Signed thinking replays on its issuing route, and
+//!   Kimi and DeepSeek have their own unsigned replay policy.
 //! - When the request declares no tools, tool history is rewritten as
 //!   assistant text first (Python `tool_history_for_request`): the API
 //!   hard-400s on `tool_use`/`tool_result` blocks in a tools-free call.
@@ -49,16 +48,20 @@
 //!   become the same text placeholder Python emits (this port has no
 //!   SVG rasterizer, so SVGs take the placeholder too).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 
+use crate::model_route::{host_matches, hostname_of};
 use crate::sse::parse_arguments;
-use crate::tool_history::{MISSING_TOOL_RESULT, normalize_tool_calls};
+use crate::tool_history::{
+    MISSING_TOOL_RESULT, ToolPairs, normalize_tool_calls, raw_tool_id, unique_tool_id,
+};
 use crate::types::{
-    NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport, TransportError,
+    EventObserver, NormalizedEvent, NormalizedRequest, NormalizedResponse, ToolCallReq, Transport,
+    TransportError,
 };
 
 /// Anthropic API version header value (Python model-metadata fetch uses
@@ -268,8 +271,12 @@ impl AnthropicTransport {
             .filter(|n| *n > 0)
             .or_else(|| self.config.max_tokens.filter(|n| *n > 0))
             .unwrap_or_else(|| anthropic_max_output(&model));
-        let messages = normalize_tool_calls(&req.messages);
-        let (system, messages) = convert_messages(&messages, req.tools.is_empty());
+        let mut messages = normalize_tool_calls(&req.messages);
+        let host = hostname_of(&self.config.base_url);
+        let route = thinking_route(&self.config.base_url, &host, &model);
+        prepare_thinking_replay(&mut messages, &host, &model, route);
+        let (system, mut messages) = convert_messages(&messages, req.tools.is_empty());
+        retain_current_thinking(&mut messages, route, &model);
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -305,6 +312,52 @@ impl AnthropicTransport {
             body["speed"] = json!("fast");
         }
         Ok(body)
+    }
+
+    /// Decode a Messages response and deliver its ordered replay blocks.
+    /// `model` is the model id sent on the wire.
+    pub fn parse_response(
+        &self,
+        model: &str,
+        body: &Value,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        let response = parse_complete_body(body)?;
+        if let Some(observer) = observer {
+            self.publish_metadata(
+                observer,
+                model,
+                response.usage.as_ref(),
+                body["content"].as_array().into_iter().flatten(),
+            );
+        }
+        Ok(response)
+    }
+
+    fn publish_metadata<'a>(
+        &self,
+        observer: &dyn EventObserver,
+        model: &str,
+        usage: Option<&Value>,
+        blocks: impl Iterator<Item = &'a Value>,
+    ) {
+        let blocks: Vec<_> = blocks.filter_map(sanitize_replay_block).collect();
+        if blocks
+            .iter()
+            .any(|b| block_type(b).is_some_and(is_thinking_type))
+        {
+            observer.on_response_metadata(
+                usage,
+                &[json!({
+                    "type": "anthropic.native_assistant",
+                    "_issuer_kind": hostname_of(&self.config.base_url),
+                    "_issuer_model": model,
+                    "content": blocks,
+                })],
+            );
+        } else {
+            observer.on_response_metadata(usage, &[]);
+        }
     }
 
     fn post(&self, body: Value) -> reqwest::RequestBuilder {
@@ -460,6 +513,9 @@ fn tool_history_as_text(messages: &[Value]) -> Vec<Value> {
                     .cloned()
                     .unwrap_or_default();
                 rewritten.remove("tool_calls");
+                rewritten.remove("anthropic_content_blocks");
+                rewritten.remove("_anthropic_content_blocks");
+                rewritten.remove("reasoning_details");
                 rewritten.insert("content".into(), Value::String(text));
                 return Value::Object(rewritten);
             }
@@ -657,6 +713,9 @@ fn convert_content_part(part: &Value) -> Option<Value> {
         Value::String(s) => Some(text_block(s)),
         _ => {
             let ty = block_type(part).unwrap_or("");
+            if is_thinking_type(ty) {
+                return None;
+            }
             let mut block = match ty {
                 "input_text" | "text" => {
                     let text = part.get("text").and_then(Value::as_str).unwrap_or("");
@@ -747,12 +806,12 @@ fn sanitize_replay_block(block: &Value) -> Option<Value> {
             json!({"type": "redacted_thinking", "data": data})
         }
         "tool_use" => {
-            let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = raw_tool_id(&block["id"]);
             let name = block.get("name").and_then(Value::as_str).unwrap_or("");
             let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
             json!({
                 "type": "tool_use",
-                "id": sanitize_tool_id(id),
+                "id": id,
                 "name": name,
                 "input": input,
             })
@@ -763,7 +822,9 @@ fn sanitize_replay_block(block: &Value) -> Option<Value> {
         }
         _ => return None,
     };
-    if let Some(cc) = cache_control_of(block) {
+    if !is_thinking_type(ty)
+        && let Some(cc) = cache_control_of(block)
+    {
         out["cache_control"] = cc;
     }
     Some(out)
@@ -781,6 +842,205 @@ fn apply_cache_control_to_last(blocks: &mut [Value], cache_control: Option<&Valu
                 block["cache_control"] = cc.clone();
             }
             break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThinkingRoute {
+    Native,
+    MiniMax,
+    Unsigned,
+    Other,
+}
+
+fn thinking_route(base_url: &str, host: &str, model: &str) -> ThinkingRoute {
+    let model = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let on_host = |domains: &[&str]| domains.iter().any(|d| host_matches(host, d));
+    let native = on_host(&["anthropic.com", "inference-api.nousresearch.com"])
+        || host.ends_with("-aiplatform.googleapis.com")
+        || host == "aiplatform.googleapis.com"
+        || (on_host(&["amazonaws.com", "amazonaws.com.cn"])
+            && host
+                .split('.')
+                .any(|label| label.starts_with("bedrock-runtime")))
+        || ((host.contains(".services.ai.azure.") || host.contains(".openai.azure."))
+            && base_url.contains("/anthropic"));
+    if on_host(&["api.kimi.com", "moonshot.ai", "moonshot.cn"])
+        || model == "k3"
+        || [
+            "kimi-",
+            "kimi_",
+            "moonshot-",
+            "moonshot_",
+            "k1.",
+            "k1-",
+            "k2.",
+            "k2-",
+            "k25",
+            "k3.",
+            "k3-",
+        ]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+        || (!native
+            && (on_host(&["api.deepseek.com"])
+                || [
+                    "deepseek-r",
+                    "deepseek-v4",
+                    "deepseek_v4",
+                    "deepseek-pro",
+                    "deepseek_pro",
+                    "deepseek-flash",
+                    "deepseek_flash",
+                ]
+                .iter()
+                .any(|prefix| model.starts_with(prefix))))
+    {
+        ThinkingRoute::Unsigned
+    } else if native {
+        ThinkingRoute::Native
+    } else if on_host(&["minimax.io", "minimaxi.com"]) && base_url.contains("/anthropic") {
+        ThinkingRoute::MiniMax
+    } else {
+        ThinkingRoute::Other
+    }
+}
+
+fn prepare_thinking_replay(messages: &mut [Value], host: &str, model: &str, route: ThinkingRoute) {
+    for message in messages.iter_mut().filter_map(Value::as_object_mut) {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let details = message.remove("reasoning_details");
+        let stamped = details
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|item| {
+                item["type"] == "anthropic.native_assistant"
+                    && item["_issuer_kind"] == host
+                    && item["_issuer_model"] == model
+            })
+            .and_then(|item| item["content"].as_array());
+        let ordered = message
+            .remove("anthropic_content_blocks")
+            .or_else(|| message.remove("_anthropic_content_blocks"));
+        let ordered = stamped.or_else(|| ordered.as_ref().and_then(Value::as_array));
+        let keep = |block: &Value| match block_type(block) {
+            Some("thinking") if route == ThinkingRoute::Unsigned => {
+                block["signature"].as_str().is_none_or(str::is_empty)
+            }
+            Some("thinking")
+                if stamped.is_some()
+                    && matches!(route, ThinkingRoute::Native | ThinkingRoute::MiniMax) =>
+            {
+                block["signature"].as_str().is_some_and(|s| !s.is_empty())
+            }
+            Some("redacted_thinking") => {
+                stamped.is_some() && matches!(route, ThinkingRoute::Native | ThinkingRoute::MiniMax)
+            }
+            _ => !block_type(block).is_some_and(is_thinking_type),
+        };
+        if let Some(blocks) = ordered {
+            let blocks: Vec<_> = blocks.iter().filter(|b| keep(b)).cloned().collect();
+            if !blocks.is_empty() {
+                message.insert("anthropic_content_blocks".to_owned(), json!(blocks));
+            }
+        } else if route == ThinkingRoute::Unsigned
+            && let Some(details) = details.as_ref().and_then(Value::as_array)
+        {
+            let blocks: Vec<_> = details
+                .iter()
+                .filter(|b| block_type(b) == Some("thinking") && keep(b))
+                .cloned()
+                .collect();
+            if !blocks.is_empty() {
+                message.insert("reasoning_details".to_owned(), json!(blocks));
+            }
+        }
+        if route == ThinkingRoute::Unsigned {
+            let content = message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty());
+            let pad = match content {
+                Some(text) => text.to_owned(),
+                None if !message.contains_key("tool_calls") => message
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .unwrap_or(" ")
+                    .to_owned(),
+                None => " ".to_owned(),
+            };
+            message.insert("reasoning_content".to_owned(), json!(pad));
+        } else {
+            message.remove("reasoning_content");
+        }
+    }
+}
+
+fn model_keeps_prior_thinking(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let Some((_, version)) = model.split_once("claude-") else {
+        return false;
+    };
+    if version.starts_with("3-") || version == "3" {
+        return false;
+    }
+    let mut parts = version.split(['-', '.', '_']);
+    let Some(family) = parts.next() else {
+        return true;
+    };
+    let Some(major) = parts.next().and_then(|part| part.parse::<u8>().ok()) else {
+        return true;
+    };
+    let minor = parts
+        .next()
+        .filter(|s| s.len() <= 2)
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
+    (major, minor)
+        >= match family {
+            "opus" => (4, 5),
+            "sonnet" => (4, 6),
+            "haiku" => (5, 5),
+            _ => (5, 0),
+        }
+}
+
+fn retain_current_thinking(messages: &mut [Value], route: ThinkingRoute, model: &str) {
+    if route != ThinkingRoute::Native || model_keeps_prior_thinking(model) {
+        return;
+    }
+    // A user row carrying tool results continues the tool loop, even
+    // when an intervening user steer merged into that same row.
+    let loop_start = messages
+        .iter()
+        .rposition(|m| {
+            m["role"] == "user"
+                && !m["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|b| block_type(b) == Some("tool_result"))
+                })
+        })
+        .map_or(0, |i| i + 1);
+    let last_assistant = messages
+        .iter()
+        .rposition(|m| m["role"] == "assistant")
+        .unwrap_or(0);
+    for msg in &mut messages[..loop_start.min(last_assistant)] {
+        if msg["role"] == "assistant"
+            && let Some(blocks) = msg["content"].as_array_mut()
+        {
+            blocks.retain(|b| !block_type(b).is_some_and(is_thinking_type));
+            if blocks.is_empty() {
+                blocks.push(text_block(EMPTY_TEXT_PLACEHOLDER));
+            }
         }
     }
 }
@@ -813,17 +1073,14 @@ fn convert_assistant_message(m: &Value) -> Value {
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
     {
-        let mut redacted_by_id: HashMap<String, Value> = HashMap::new();
+        let mut redacted_by_id: HashMap<String, VecDeque<Value>> = HashMap::new();
         if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
             for tc in calls {
-                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                    let args = tc
-                        .get("function")
-                        .and_then(|f| f.get("arguments"))
-                        .cloned()
-                        .unwrap_or_else(|| json!("{}"));
-                    redacted_by_id.insert(sanitize_tool_id(id), parse_tool_args(&args));
-                }
+                let args = &tc["function"]["arguments"];
+                redacted_by_id
+                    .entry(raw_tool_id(&tc["id"]))
+                    .or_default()
+                    .push_back(parse_tool_args(args));
             }
         }
         let mut blocks: Vec<Value> = Vec::new();
@@ -833,10 +1090,10 @@ fn convert_assistant_message(m: &Value) -> Value {
             match sanitize_replay_block(b) {
                 Some(mut clean) => {
                     if block_type(&clean) == Some("tool_use")
-                        && let Some(id) = clean.get("id").and_then(Value::as_str)
-                        && let Some(input) = redacted_by_id.get(id)
+                        && let Some(inputs) = redacted_by_id.get_mut(&raw_tool_id(&clean["id"]))
+                        && let Some(input) = inputs.pop_front()
                     {
-                        clean["input"] = input.clone();
+                        clean["input"] = input;
                     }
                     blocks.push(clean);
                 }
@@ -863,7 +1120,7 @@ fn convert_assistant_message(m: &Value) -> Value {
         }
     }
 
-    let mut blocks: Vec<Value> = preserved_thinking_blocks(m);
+    let mut blocks = preserved_thinking_blocks(m);
     let mut relocated_cc: Option<Value> = None;
     match m.get("content").cloned().unwrap_or(Value::Null) {
         Value::Array(_) => {
@@ -899,10 +1156,10 @@ fn convert_assistant_message(m: &Value) -> Value {
                 .and_then(|f| f.get("arguments"))
                 .cloned()
                 .unwrap_or_else(|| json!("{}"));
-            let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = raw_tool_id(&tc["id"]);
             blocks.push(json!({
                 "type": "tool_use",
-                "id": sanitize_tool_id(id),
+                "id": id,
                 "name": name,
                 "input": parse_tool_args(&args),
             }));
@@ -975,10 +1232,9 @@ fn tool_result_content(m: &Value) -> Value {
 /// Python `_convert_tool_message_to_result`: append a tool_result,
 /// merging into a trailing tool_result user message.
 fn convert_tool_message(result: &mut Vec<Value>, m: &Value) {
-    let tool_call_id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
     let mut tool_result = json!({
         "type": "tool_result",
-        "tool_use_id": sanitize_tool_id(tool_call_id),
+        "tool_use_id": raw_tool_id(&m["tool_call_id"]),
         "content": tool_result_content(m),
     });
     if let Some(cc) = cache_control_of(m) {
@@ -1067,7 +1323,7 @@ fn convert_system_content(content: &Value) -> Value {
 /// tool, and keep unattached result blocks off the wire.
 fn pair_tool_blocks(messages: Vec<Value>) -> Vec<Value> {
     let mut paired = Vec::with_capacity(messages.len());
-    let mut pending = Vec::<String>::new();
+    let mut pairs = ToolPairs::default();
     for mut message in messages {
         let role = message["role"].as_str();
         let mut results = Vec::new();
@@ -1075,39 +1331,44 @@ fn pair_tool_blocks(messages: Vec<Value>) -> Vec<Value> {
         if role == Some("user")
             && let Some(blocks) = message["content"].as_array_mut()
         {
-            for block in std::mem::take(blocks) {
+            for mut block in std::mem::take(blocks) {
                 if block_type(&block) != Some("tool_result") {
                     blocks.push(block);
-                } else if let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
-                    && let Some(index) = pending.iter().position(|expected| expected == id)
-                {
-                    pending.remove(index);
+                } else if let Some(id) = pairs.result(&block["tool_use_id"]) {
+                    block["tool_use_id"] = json!(id);
                     results.push(block);
                 }
             }
             empty_user = blocks.is_empty();
         }
-        results.extend(pending.drain(..).map(missing_tool_result));
+        results.extend(pairs.missing().map(missing_tool_result));
         if !results.is_empty() {
             paired.push(json!({"role": "user", "content": results}));
         }
         if message["role"] == "assistant"
-            && let Some(blocks) = message["content"].as_array()
+            && let Some(blocks) = message["content"].as_array_mut()
         {
-            pending.extend(blocks.iter().filter_map(|block| {
-                if block_type(block) == Some("tool_use") {
-                    block.get("id").and_then(Value::as_str).map(str::to_owned)
-                } else {
-                    None
-                }
-            }));
+            let mut changed = false;
+            for block in blocks
+                .iter_mut()
+                .filter(|b| block_type(b) == Some("tool_use"))
+            {
+                let id = pairs.call(&block["id"], sanitize_tool_id);
+                changed |= block["id"] != id;
+                block["id"] = json!(id);
+            }
+            if changed {
+                blocks.retain(|b| {
+                    b["signature"].is_null() && block_type(b) != Some("redacted_thinking")
+                });
+            }
         }
         if !empty_user {
             paired.push(message);
         }
     }
-    if !pending.is_empty() {
-        let results: Vec<_> = pending.into_iter().map(missing_tool_result).collect();
+    let results: Vec<_> = pairs.missing().map(missing_tool_result).collect();
+    if !results.is_empty() {
         paired.push(json!({"role": "user", "content": results}));
     }
     paired
@@ -1175,8 +1436,7 @@ fn merge_consecutive_roles(result: Vec<Value>) -> Vec<Value> {
     fixed
 }
 
-/// Python `convert_messages_to_anthropic` (screenshot eviction and
-/// route-based thinking policy omitted; see module docs).
+/// Python `convert_messages_to_anthropic` (screenshot eviction omitted).
 fn convert_messages(messages: &[Value], no_tools: bool) -> (Option<Value>, Vec<Value>) {
     let owned;
     let source: &[Value] = if no_tools {
@@ -1310,7 +1570,16 @@ impl Transport for AnthropicTransport {
         &self,
         req: &NormalizedRequest,
     ) -> Result<NormalizedResponse, TransportError> {
+        self.complete_observed(req, None).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
         let body = self.build_body(req, false)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .post(body)
             .send()
@@ -1327,14 +1596,23 @@ impl Transport for AnthropicTransport {
             .map_err(|e| TransportError::Transport(e.to_string()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
-        parse_complete_body(&value)
+        self.parse_response(&model, &value, observer)
     }
 
     async fn stream(
         &self,
         req: &NormalizedRequest,
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.stream_observed(req, None).await
+    }
+
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let body = self.build_body(req, true)?;
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .post(body)
             .send()
@@ -1356,6 +1634,13 @@ impl Transport for AnthropicTransport {
         if let Some(err) = acc.stream_error() {
             return Err(TransportError::Provider(err.to_string()));
         }
+        if let Some(observer) = observer {
+            for event in &events {
+                observer.on_event(event);
+            }
+            let blocks = acc.replay_blocks();
+            self.publish_metadata(observer, &model, acc.usage(), blocks.iter());
+        }
         Ok(events)
     }
 }
@@ -1363,6 +1648,7 @@ impl Transport for AnthropicTransport {
 /// One streamed content block (tool blocks carry call identity).
 #[derive(Debug, Default)]
 struct AnthropicBlockSlot {
+    block: Value,
     id: String,
     name: String,
     arg_parts: Vec<String>,
@@ -1384,6 +1670,7 @@ pub struct AnthropicStreamAccumulator {
     pending_event: Option<String>,
     blocks: HashMap<i64, AnthropicBlockSlot>,
     block_order: Vec<i64>,
+    seen_ids: HashSet<String>,
     text_parts: Vec<String>,
     stop_reason: Option<String>,
     usage: Option<Value>,
@@ -1407,6 +1694,7 @@ impl AnthropicStreamAccumulator {
             pending_event: None,
             blocks: HashMap::new(),
             block_order: Vec::new(),
+            seen_ids: HashSet::new(),
             text_parts: Vec::new(),
             stop_reason: None,
             usage: None,
@@ -1564,6 +1852,32 @@ impl AnthropicStreamAccumulator {
         self.blocks.entry(index).or_default()
     }
 
+    fn append_block_field(&mut self, index: i64, kind: &str, key: &str, fragment: &str) {
+        let slot = self.slot(index);
+        if slot.block.is_null() {
+            slot.block = json!({"type": kind});
+        }
+        let mut text = slot.block[key].as_str().unwrap_or_default().to_owned();
+        text.push_str(fragment);
+        slot.block[key] = json!(text);
+    }
+
+    fn replay_blocks(&self) -> Vec<Value> {
+        let mut order = self.block_order.clone();
+        order.sort_unstable();
+        order
+            .into_iter()
+            .map(|index| {
+                let slot = &self.blocks[&index];
+                let mut block = slot.block.clone();
+                if block_type(&block) == Some("tool_use") && !slot.arg_parts.is_empty() {
+                    block["input"] = parse_tool_args(&Value::String(slot.arg_parts.concat()));
+                }
+                block
+            })
+            .collect()
+    }
+
     fn handle_payload(
         &mut self,
         payload: &Value,
@@ -1598,33 +1912,45 @@ impl AnthropicStreamAccumulator {
             }
             "content_block_start" => {
                 let index = payload.get("index").and_then(Value::as_i64).unwrap_or(0);
-                let block = payload.get("content_block").cloned().unwrap_or(Value::Null);
-                if block_type(&block) == Some("tool_use") {
-                    let id = match block.get("id") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Number(n)) => n.to_string(),
-                        _ => String::new(),
-                    };
-                    let name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let slot = self.slot(index);
-                    if !id.is_empty() {
+                let mut block = payload.get("content_block").cloned().unwrap_or(Value::Null);
+                match block_type(&block) {
+                    Some("tool_use") => {
+                        let id = if self
+                            .blocks
+                            .get(&index)
+                            .is_some_and(|slot| !slot.id.is_empty())
+                        {
+                            self.blocks[&index].id.clone()
+                        } else {
+                            unique_tool_id(&mut self.seen_ids, &raw_tool_id(&block["id"]))
+                        };
+                        let name = block["name"].as_str().unwrap_or("").to_owned();
+                        block["id"] = json!(id);
+                        let slot = self.slot(index);
                         slot.id = id;
-                    }
-                    if !name.is_empty() {
                         slot.name = name;
+                        if !slot.name.is_empty() && !slot.notified {
+                            slot.notified = true;
+                            events.push(NormalizedEvent::ToolCallStarted {
+                                id: slot.id.clone(),
+                                name: slot.name.clone(),
+                            });
+                        }
                     }
-                    if !slot.name.is_empty() && !slot.notified {
-                        slot.notified = true;
-                        events.push(NormalizedEvent::ToolCallStarted {
-                            id: slot.id.clone(),
-                            name: slot.name.clone(),
-                        });
+                    Some("text") => {
+                        if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
+                            self.text_parts.push(text.to_owned());
+                            events.push(NormalizedEvent::TextDelta(text.to_owned()));
+                        }
                     }
+                    Some("thinking") => {
+                        if let Some(text) = block["thinking"].as_str().filter(|t| !t.is_empty()) {
+                            events.push(NormalizedEvent::ReasoningDelta(text.to_owned()));
+                        }
+                    }
+                    _ => {}
                 }
+                self.slot(index).block = block;
             }
             "content_block_delta" => {
                 let index = payload.get("index").and_then(Value::as_i64).unwrap_or(0);
@@ -1634,6 +1960,7 @@ impl AnthropicStreamAccumulator {
                         if let Some(text) = delta.get("text").and_then(Value::as_str)
                             && !text.is_empty()
                         {
+                            self.append_block_field(index, "text", "text", text);
                             self.text_parts.push(text.to_string());
                             events.push(NormalizedEvent::TextDelta(text.to_string()));
                         }
@@ -1645,6 +1972,14 @@ impl AnthropicStreamAccumulator {
                             .unwrap_or("")
                             .to_string();
                         if !fragment.is_empty() {
+                            if self
+                                .blocks
+                                .get(&index)
+                                .is_none_or(|slot| slot.id.is_empty())
+                            {
+                                let id = unique_tool_id(&mut self.seen_ids, "");
+                                self.slot(index).id = id;
+                            }
                             let slot = self.slot(index);
                             slot.arg_parts.push(fragment.clone());
                             events.push(NormalizedEvent::ToolCallArgsDelta {
@@ -1657,11 +1992,33 @@ impl AnthropicStreamAccumulator {
                         if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
                             && !thinking.is_empty()
                         {
+                            self.append_block_field(index, "thinking", "thinking", thinking);
                             events.push(NormalizedEvent::ReasoningDelta(thinking.to_string()));
                         }
                     }
-                    // signature_delta: no event.
+                    Some("signature_delta") => {
+                        if let Some(signature) = delta["signature"].as_str() {
+                            self.append_block_field(index, "thinking", "signature", signature);
+                        }
+                    }
                     _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let index = payload["index"].as_i64().unwrap_or(0);
+                if let Some(slot) = self.blocks.get_mut(&index)
+                    && slot.notified
+                    && slot.arg_parts.is_empty()
+                    && let Some(input) = slot.block["input"]
+                        .as_object()
+                        .filter(|input| !input.is_empty())
+                {
+                    let fragment = json!(input).to_string();
+                    slot.arg_parts.push(fragment.clone());
+                    events.push(NormalizedEvent::ToolCallArgsDelta {
+                        id: slot.id.clone(),
+                        fragment,
+                    });
                 }
             }
             "message_delta" => {
@@ -1687,7 +2044,7 @@ impl AnthropicStreamAccumulator {
             "message_stop" => {
                 events.extend(self.emit_finish());
             }
-            // ping, content_block_stop, and unknown frames: no event.
+            // Ping and unknown frames carry no transcript data.
             _ => {}
         }
         events
@@ -2121,6 +2478,40 @@ mod tests {
             Some(&json!({"input_tokens": 10, "output_tokens": 9}))
         );
         assert!(acc.finish().is_empty(), "Finish emitted exactly once");
+    }
+
+    #[test]
+    fn streamed_reasoning_metadata_keeps_signatures_and_block_order() {
+        let fixture = concat!(
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a thought"}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-"}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"whole"}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"echo","input":{}}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+            "\n\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            "\n\n",
+            r#"data: {"type":"message_stop"}"#,
+            "\n\n",
+        );
+        let mut acc = AnthropicStreamAccumulator::new();
+        feed_all(&mut acc, fixture);
+        assert_eq!(
+            acc.replay_blocks(),
+            vec![
+                json!({"type": "thinking", "thinking": "a thought", "signature": "sig-whole"}),
+                json!({"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {"x": 1}}),
+                json!({"type": "redacted_thinking", "data": "opaque"}),
+            ]
+        );
     }
 
     #[test]

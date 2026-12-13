@@ -24,7 +24,7 @@ mod tools;
 pub use delivery::{DeliveryPort, DeliveryReceipt, OutboundMessage};
 pub use error::{ContractsError, ContractsResult};
 pub use session::{
-    AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
-    SessionRecord,
+    AppendMessagesRequest, EnsureSessionRequest, MessageReasoning, MessageRecord, ReplayMessage,
+    SessionId, SessionPort, SessionRecord,
 };
 pub use tools::{ToolCall, ToolRegistry, ToolSpec};
