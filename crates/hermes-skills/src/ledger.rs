@@ -1,21 +1,18 @@
-//! Skill usage ledger (`tools/skill_usage.py`): a JSON sidecar keyed by
-//! skill name (Python: `<profile>/skills/.usage.json`). This crate owns
-//! that file only; writes are atomic (tempfile + rename). Python's
-//! cross-process flock is not ported — callers serialize access, matching
-//! the single-writer profile model. Deviation: a corrupt ledger is an
-//! error here ([`SkillsError::CorruptLedger`]) instead of Python's silent
-//! empty map, so damage is never overwritten unnoticed. A missing file is
-//! an empty ledger.
+//! Skill usage ledger (`tools/skill_usage.py`), stored as JSON at
+//! `<profile>/skills/.usage.json`. A separate lock protects fresh reads
+//! and atomic writes. Readers see the last published snapshot.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::SkillsError;
 use crate::atomic_write;
 use crate::io_err;
+use crate::profile_file_lock::ProfileFileLock;
 
 /// One usage record; field names mirror Python's `_empty_record()` so an
 /// existing `.usage.json` reads and writes interchangeably.
@@ -141,10 +138,21 @@ pub(crate) fn format_iso(secs: i64) -> String {
 
 /// The usage ledger: in-memory map + owned JSON path, persisted atomically
 /// on every mutation.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UsageLedger {
     path: Option<PathBuf>,
     records: BTreeMap<String, UsageRecord>,
+    write_lock: Option<ProfileFileLock>,
+}
+
+impl Clone for UsageLedger {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            records: self.records.clone(),
+            write_lock: None,
+        }
+    }
 }
 
 impl UsageLedger {
@@ -153,6 +161,7 @@ impl UsageLedger {
         Self {
             path: None,
             records: BTreeMap::new(),
+            write_lock: None,
         }
     }
 
@@ -160,38 +169,152 @@ impl UsageLedger {
     /// non-object top level → [`SkillsError::CorruptLedger`]; non-object
     /// records are dropped (Python parity). A UTF-8 BOM is tolerated.
     pub fn load(path: &Path) -> Result<Self, SkillsError> {
-        let mut ledger = Self {
+        let raw = Self::read_map(path)?;
+        Ok(Self {
             path: Some(path.to_path_buf()),
-            records: BTreeMap::new(),
+            records: Self::decode_records(path, &raw)?,
+            write_lock: None,
+        })
+    }
+
+    fn read_map(path: &Path) -> Result<Map<String, Value>, SkillsError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+            Err(error) => return Err(io_err(path, error)),
         };
-        if !path.exists() {
-            return Ok(ledger);
-        }
-        let text = std::fs::read_to_string(path).map_err(|e| io_err(path, e))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         if text.trim().is_empty() {
-            return Ok(ledger);
+            return Ok(Map::new());
         }
-        let value: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| SkillsError::CorruptLedger {
-                path: path.to_path_buf(),
-                detail: e.to_string(),
-            })?;
-        let Some(map) = value.as_object() else {
-            return Err(SkillsError::CorruptLedger {
+        match serde_json::from_str(text) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(value) => Err(SkillsError::CorruptLedger {
                 path: path.to_path_buf(),
                 detail: format!(
                     "top level is {}, not an object",
                     Self::value_type_name(&value)
                 ),
-            });
+            }),
+            Err(error) => Err(SkillsError::CorruptLedger {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            }),
+        }
+    }
+
+    fn decode_records(
+        path: &Path,
+        raw: &Map<String, Value>,
+    ) -> Result<BTreeMap<String, UsageRecord>, SkillsError> {
+        raw.iter()
+            .filter(|(_, value)| value.is_object())
+            .map(|(name, value)| {
+                let record = serde_json::from_value(value.clone()).map_err(|error| {
+                    SkillsError::CorruptLedger {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid record for {name:?}: {error}"),
+                    }
+                })?;
+                Ok((name.clone(), record))
+            })
+            .collect()
+    }
+
+    /// Check the latest ledger and perform a local file operation while
+    /// holding the same lock as its mutators. Each mutator still publishes
+    /// atomically and returns its own error. Do not take another profile
+    /// lock or call a model while the callback runs.
+    pub fn with_write_lock<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, SkillsError> {
+        let Some(path) = self.path.as_deref().filter(|_| self.write_lock.is_none()) else {
+            return Ok(edit(self));
         };
-        for (k, v) in map {
-            if let Ok(rec) = serde_json::from_value::<UsageRecord>(v.clone()) {
-                ledger.records.insert(k.clone(), rec);
+        let lock = ProfileFileLock::acquire(path).map_err(|error| io_err(path, error))?;
+        let mut current = Self::load(path)?;
+        current.write_lock = Some(lock);
+        let outcome = edit(&mut current);
+        self.records = current.records;
+        Ok(outcome)
+    }
+
+    /// Read the latest ledger under its write lock, run a synchronous edit,
+    /// and publish any changes together. Mutators on the supplied ledger
+    /// edit the transaction's in-memory copy. Do not acquire another profile
+    /// lock or call a model from the callback.
+    pub fn update<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> Result<T, SkillsError> {
+        let Some(path) = &self.path else {
+            return Ok(edit(self));
+        };
+        let _lock = self
+            .write_lock
+            .is_none()
+            .then(|| ProfileFileLock::acquire(path).map_err(|error| io_err(path, error)))
+            .transpose()?;
+        let raw = Self::read_map(path)?;
+        let before = Self::decode_records(path, &raw)?;
+        let mut current = Self {
+            path: None,
+            records: before.clone(),
+            write_lock: None,
+        };
+        let outcome = edit(&mut current);
+        if current.records != before {
+            Self::publish(path, raw, &before, &current.records)?;
+        }
+        self.records = current.records;
+        Ok(outcome)
+    }
+
+    fn publish(
+        path: &Path,
+        mut raw: Map<String, Value>,
+        before: &BTreeMap<String, UsageRecord>,
+        after: &BTreeMap<String, UsageRecord>,
+    ) -> Result<(), SkillsError> {
+        let encode_error = |error| {
+            io_err(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            )
+        };
+        for name in before.keys().filter(|name| !after.contains_key(*name)) {
+            raw.remove(name);
+        }
+        for (name, record) in after {
+            let old = before.get(name);
+            if old == Some(record) {
+                continue;
+            }
+            // Older and newer Hermes versions may store fields we don't know.
+            // Keep those fields and the original representation of untouched fields.
+            let fields = serde_json::to_value(record).map_err(encode_error)?;
+            if let (Some(old), Some(row)) = (old, raw.get_mut(name).and_then(Value::as_object_mut))
+            {
+                let old = serde_json::to_value(old).map_err(encode_error)?;
+                row.extend(
+                    fields
+                        .as_object()
+                        .expect("usage record serializes as an object")
+                        .iter()
+                        .filter(|(field, value)| old.get(*field) != Some(*value))
+                        .map(|(field, value)| (field.clone(), value.clone())),
+                );
+            } else {
+                raw.insert(name.clone(), fields);
             }
         }
-        Ok(ledger)
+        let data = serde_json::to_vec_pretty(&raw).map_err(encode_error)?;
+        atomic_write(path, &data)
+    }
+
+    /// Publish a staged whole-ledger restore beside its destination, using
+    /// the same lock as usage and lifecycle updates.
+    pub fn publish_staged(staged: &Path, destination: &Path) -> Result<(), SkillsError> {
+        crate::profile_file_lock::publish_staged(staged, destination)
+            .map_err(|error| io_err(destination, error))
     }
 
     fn value_type_name(v: &serde_json::Value) -> &'static str {
@@ -225,57 +348,51 @@ impl UsageLedger {
 
     /// Bump `view_count` + `last_viewed_at`, then persist.
     pub fn bump_view(&mut self, name: &str) -> Result<(), SkillsError> {
-        let now = now_iso();
-        let rec = self.entry_mut(name);
-        rec.view_count += 1;
-        rec.last_viewed_at = Some(now);
-        self.save()
+        self.update(|ledger| {
+            let rec = ledger.entry_mut(name);
+            rec.view_count += 1;
+            rec.last_viewed_at = Some(now_iso());
+        })
     }
 
-    /// Bump `use_count` + `last_used_at`, stamp the current patch
-    /// generation, then persist. Returns whether the skill had been used
-    /// before (`reused`, Python parity).
+    /// Bump use count and record the patch generation that was reused.
+    /// Returns whether this skill had been used before.
     pub fn bump_use(&mut self, name: &str) -> Result<bool, SkillsError> {
-        let now = now_iso();
-        let rec = self.entry_mut(name);
-        let reused = rec.use_count > 0;
-        rec.use_count += 1;
-        rec.last_used_at = Some(now);
-        rec.last_reused_patch_generation = rec.patch_generation;
-        self.save()?;
-        Ok(reused)
+        self.update(|ledger| {
+            let rec = ledger.entry_mut(name);
+            let reused = rec.use_count > 0;
+            rec.use_count += 1;
+            rec.last_used_at = Some(now_iso());
+            rec.last_reused_patch_generation = rec.patch_generation;
+            reused
+        })
     }
 
-    /// Bump `patch_count` + `patch_generation` + `last_patched_at`.
+    /// Bump `patch_count` and `patch_generation` and stamp `last_patched_at`.
     pub fn bump_patch(&mut self, name: &str) -> Result<(), SkillsError> {
-        let now = now_iso();
-        let rec = self.entry_mut(name);
-        rec.patch_count += 1;
-        rec.patch_generation += 1;
-        rec.last_patched_at = Some(now);
-        self.save()
+        self.update(|ledger| {
+            let rec = ledger.entry_mut(name);
+            rec.patch_count += 1;
+            rec.patch_generation += 1;
+            rec.last_patched_at = Some(now_iso());
+        })
     }
 
-    /// Record creation provenance (`created_by: "agent"` for agent-created
-    /// skills; never inferred from location) + `created_at`.
+    /// Record creation provenance and time. Provenance is supplied by the caller.
     pub fn record_created(
         &mut self,
         name: &str,
         created_by: Option<&str>,
     ) -> Result<(), SkillsError> {
-        let now = now_iso();
-        let rec = self.entry_mut(name);
-        rec.created_by = created_by.map(str::to_string);
-        rec.created_at = Some(now);
-        self.save()
+        self.update(|ledger| {
+            let rec = ledger.entry_mut(name);
+            rec.created_by = created_by.map(str::to_owned);
+            rec.created_at = Some(now_iso());
+        })
     }
 
-    /// Set lifecycle state (`active`/`stale`/`archived`, upstream
-    /// `set_state` minus lifecycle-hook emission — no hook bus in
-    /// this crate). Curation-gated: only agent-created records are
-    /// mutable here; returns whether the write landed. `archived_at`
-    /// is stamped exactly when transitioning to `archived` and
-    /// cleared on `active`; `stale` leaves it untouched.
+    /// Set an agent-created skill's lifecycle state. A transition to archived
+    /// stamps `archived_at`; active clears it and stale leaves it untouched.
     pub fn set_state(
         &mut self,
         name: &str,
@@ -285,93 +402,80 @@ impl UsageLedger {
         if !matches!(state, "active" | "stale" | "archived") {
             return Ok(false);
         }
-        let Some(rec) = self.records.get_mut(name) else {
-            return Ok(false);
-        };
-        if rec.created_by.as_deref() != Some("agent") {
-            return Ok(false);
-        }
-        if rec.state != state {
-            rec.state = state.to_owned();
-            if state != "stale" {
-                rec.archived_at = if state == "archived" {
-                    Some(now_iso.to_owned())
-                } else {
-                    None
-                };
+        self.update(|ledger| {
+            let Some(rec) = ledger.agent_record_mut(name) else {
+                return false;
+            };
+            if rec.state != state {
+                rec.state = state.to_owned();
+                if state != "stale" {
+                    rec.archived_at = (state == "archived").then(|| now_iso.to_owned());
+                }
             }
-        }
-        self.save()?;
-        Ok(true)
+            true
+        })
     }
 
-    /// Set the pinned flag (upstream `set_pinned`, curation-gated to
-    /// agent-created records). Returns whether the write landed.
+    /// Set the pinned flag of an agent-created skill.
     pub fn set_pinned(&mut self, name: &str, pinned: bool) -> Result<bool, SkillsError> {
-        let Some(rec) = self.records.get_mut(name) else {
-            return Ok(false);
-        };
-        if rec.created_by.as_deref() != Some("agent") {
-            return Ok(false);
-        }
-        rec.pinned = pinned;
-        self.save()?;
-        Ok(true)
+        self.update(|ledger| {
+            let Some(rec) = ledger.agent_record_mut(name) else {
+                return false;
+            };
+            rec.pinned = pinned;
+            true
+        })
     }
 
-    /// Set the locked flag (upstream `set_locked`; NOT curation-gated
-    /// — any skill may be locked). Creates a baseline record when
-    /// absent (upstream `_mutate` setdefault parity). Returns whether
-    /// the write landed.
+    fn agent_record_mut(&mut self, name: &str) -> Option<&mut UsageRecord> {
+        self.records
+            .get_mut(name)
+            .filter(|rec| rec.created_by.as_deref() == Some("agent"))
+    }
+
+    /// Set the locked flag of any skill, creating a baseline record as needed.
     pub fn set_locked(&mut self, name: &str, locked: bool) -> Result<bool, SkillsError> {
-        let rec = self.entry_mut(name);
-        rec.locked = locked;
-        self.save()?;
-        Ok(true)
+        self.update(|ledger| {
+            ledger.entry_mut(name).locked = locked;
+            true
+        })
     }
 
-    /// Insert a baseline record anchored now, only when absent
-    /// (upstream `seed_record_if_missing`). Returns whether inserted.
+    /// Insert a baseline record anchored now, only when absent.
     pub fn seed_record_if_missing(
         &mut self,
         name: &str,
         now_iso: &str,
     ) -> Result<bool, SkillsError> {
-        if name.is_empty() || self.records.contains_key(name) {
-            return Ok(false);
-        }
-        let mut rec = UsageRecord::new(now_iso.to_owned());
-        rec.first_seen_at = Some(now_iso.to_owned());
-        self.records.insert(name.to_owned(), rec);
-        self.save()?;
-        Ok(true)
+        self.update(|ledger| {
+            if name.is_empty() || ledger.records.contains_key(name) {
+                return false;
+            }
+            let mut rec = UsageRecord::new(now_iso.to_owned());
+            rec.first_seen_at = Some(now_iso.to_owned());
+            ledger.records.insert(name.to_owned(), rec);
+            true
+        })
     }
 
-    /// Start a skill's inactivity clock now, once (upstream
-    /// `reanchor_clock`): `created_at` and `first_seen_at` become
-    /// `now_iso`, and a `stale` record reactivates. Absent records
-    /// are not created. Returns whether the write landed.
+    /// Start a skill's inactivity clock now and reactivate it if stale.
     pub fn reanchor_clock(&mut self, name: &str, now_iso: &str) -> Result<bool, SkillsError> {
-        let Some(rec) = self.records.get_mut(name) else {
-            return Ok(false);
-        };
-        rec.created_at = Some(now_iso.to_owned());
-        rec.first_seen_at = Some(now_iso.to_owned());
-        if rec.state == "stale" {
-            rec.state = "active".to_owned();
-        }
-        self.save()?;
-        Ok(true)
+        self.update(|ledger| {
+            let Some(rec) = ledger.records.get_mut(name) else {
+                return false;
+            };
+            rec.created_at = Some(now_iso.to_owned());
+            rec.first_seen_at = Some(now_iso.to_owned());
+            if rec.state == "stale" {
+                rec.state = "active".to_owned();
+            }
+            true
+        })
     }
 
-    /// Drop a skill's record entirely (upstream `forget`, called after a
-    /// hard delete). Returns whether a record was present.
+    /// Drop a skill's entire record. Returns whether it was present.
     pub fn forget(&mut self, name: &str) -> Result<bool, SkillsError> {
-        let removed = self.records.remove(name).is_some();
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
+        self.update(|ledger| ledger.records.remove(name).is_some())
     }
 
     /// Names carrying `locked: true`, sorted (upstream
@@ -383,26 +487,84 @@ impl UsageLedger {
             .map(|(name, _)| name.clone())
             .collect()
     }
-
-    /// Persist the whole map atomically (pretty JSON, sorted keys).
-    /// No-op for an ephemeral ledger.
-    pub fn save(&self) -> Result<(), SkillsError> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let data = serde_json::to_string_pretty(&self.records).map_err(|e| {
-            io_err(
-                path,
-                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
-            )
-        })?;
-        atomic_write(path, data.as_bytes())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::profile_file_lock::tests::{TEST_ACTION, TEST_PATH, Worker, wait_for_start};
+
+    #[test]
+    fn ledger_writer_process() {
+        let Some(path) = std::env::var_os(TEST_PATH) else {
+            return;
+        };
+        let mut ledger = UsageLedger::load(Path::new(&path)).unwrap();
+        wait_for_start();
+        match std::env::var(TEST_ACTION).unwrap().as_str() {
+            "pin" => assert!(ledger.set_pinned("one", true).unwrap()),
+            "count" => {
+                ledger.bump_use("one").unwrap();
+                ledger.bump_patch("one").unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn simultaneous_pin_and_counters_preserve_each_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".usage.json");
+        std::fs::write(
+            &path,
+            r#"{"one":{"created_by":"agent","plugin":{"keep":true}},"legacy":3}"#,
+        )
+        .unwrap();
+        let test = "ledger::tests::ledger_writer_process";
+        let mut pin = Worker::spawn(test, &path, "pin");
+        let mut first = Worker::spawn(test, &path, "count");
+        let mut second = Worker::spawn(test, &path, "count");
+        pin.wait_ready();
+        first.wait_ready();
+        second.wait_ready();
+
+        let mut ledger = UsageLedger::load(&path).unwrap();
+        ledger.set_locked("one", true).unwrap();
+        ledger
+            .set_state("one", "archived", "2026-12-13T00:00:00Z")
+            .unwrap();
+        pin.start();
+        first.start();
+        second.start();
+        assert!(pin.finish().success());
+        assert!(first.finish().success());
+        assert!(second.finish().success());
+        let final_ledger = UsageLedger::load(&path).unwrap();
+        let record = final_ledger.get("one").unwrap();
+        assert!(record.pinned);
+        assert!(record.locked);
+        assert_eq!(record.state, "archived");
+        assert_eq!(record.use_count, 2);
+        assert_eq!(record.patch_count, 2);
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["one"]["plugin"]["keep"], true);
+        assert_eq!(raw["legacy"], 3);
+    }
+
+    #[test]
+    fn invalid_flag_in_an_object_refuses_to_replace_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".usage.json");
+        let mut stale = UsageLedger::load(&path).unwrap();
+        let damaged = r#"{"one":{"locked":"unrecognized"}}"#;
+        std::fs::write(&path, damaged).unwrap();
+        assert!(matches!(
+            stale.bump_patch("one"),
+            Err(SkillsError::CorruptLedger { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), damaged);
+    }
 
     #[test]
     fn iso_format_known_epochs() {

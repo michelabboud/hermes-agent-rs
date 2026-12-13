@@ -49,6 +49,7 @@ pub mod estimator;
 pub mod guidance;
 pub mod marker;
 pub mod memory;
+mod profile_file_lock;
 
 pub use compressor::{
     CompressionLayer, CompressionReport, CompressorConfig, CompressorConfigError,

@@ -4470,9 +4470,8 @@ fn skill_write_profile(body: &Value, uri: &axum::http::Uri) -> Option<String> {
 /// the same `skill_manage` write path the agent tool uses
 /// (`hermes-tools` payload over `hermes-skills` manage ops,
 /// regex secret scan included), minus the write-approval gate —
-/// a dashboard write authenticated by the dashboard guard IS
-/// the user. The shared config flock is held across the write
-/// (upstream `config_write_scope`).
+/// a dashboard write authenticated by the dashboard guard is
+/// a direct user action.
 pub async fn create_skill(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -4495,17 +4494,20 @@ pub async fn create_skill(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
-        Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
-    };
     let ctx = skill_manage_context(&state, &home);
     let scanner = skill_scanner();
     let mut args = json!({ "action": "create", "name": name, "content": content });
     if let Some(category) = category {
         args["category"] = json!(category);
     }
-    let result = hermes_tools::skill_manage_payload(&ctx, Some(&scanner), &args);
+    let result = match tokio::task::spawn_blocking(move || {
+        hermes_tools::skill_manage_payload(&ctx, Some(&scanner), &args)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return server_err(format!("Skill create worker failed: {error}")),
+    };
     if result.get("success").and_then(Value::as_bool) != Some(true) {
         let detail = result
             .get("error")
@@ -4538,17 +4540,20 @@ pub async fn update_skill_content(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
-        Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
-    };
     let ctx = skill_manage_context(&state, &home);
     let scanner = skill_scanner();
-    let result = hermes_tools::skill_manage_payload(
-        &ctx,
-        Some(&scanner),
-        &json!({ "action": "edit", "name": name, "content": content }),
-    );
+    let result = match tokio::task::spawn_blocking(move || {
+        hermes_tools::skill_manage_payload(
+            &ctx,
+            Some(&scanner),
+            &json!({ "action": "edit", "name": name, "content": content }),
+        )
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => return server_err(format!("Skill update worker failed: {error}")),
+    };
     if result.get("success").and_then(Value::as_bool) != Some(true) {
         let detail = result
             .get("error")
@@ -4587,35 +4592,31 @@ pub async fn lock_skill(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let _lock = match hermes_config::ConfigWriteLock::acquire(&home) {
-        Ok(lock) => lock,
-        Err(e) => return server_err(e.to_string()),
-    };
     let ctx = skill_manage_context(&state, &home);
-    let Some(entry) = hermes_skills::find_skill(&ctx, &name) else {
-        return not_found(format!("Skill '{name}' not found."));
-    };
-    let key = entry
-        .dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.clone());
-    let mut ledger = match hermes_skills::UsageLedger::load(&ctx.ledger_path) {
-        Ok(ledger) => ledger,
-        Err(_) => {
-            return server_err(format!(
-                "Could not {} '{key}': skills/.usage.json is damaged or not writable.",
-                if locked { "lock" } else { "unlock" }
-            ));
-        }
-    };
-    if ledger.set_locked(&key, locked).is_err() {
-        return server_err(format!(
-            "Could not {} '{key}': skills/.usage.json is damaged or not writable.",
-            if locked { "lock" } else { "unlock" }
-        ));
+    let skill_name = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut ledger = hermes_skills::UsageLedger::load(&ctx.ledger_path)?;
+        ledger.with_write_lock(|ledger| {
+            let Some(entry) = hermes_skills::find_skill(&ctx, &skill_name) else {
+                return Ok(false);
+            };
+            let key = entry
+                .dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or(skill_name);
+            ledger.set_locked(&key, locked)
+        })?
+    })
+    .await
+    {
+        Ok(Ok(true)) => Json(json!({ "ok": true, "name": name, "locked": locked })).into_response(),
+        Ok(Ok(false)) => not_found(format!("Skill '{name}' not found.")),
+        Ok(Err(error)) => server_err(format!(
+            "Could not update the usage ledger for '{name}': {error}"
+        )),
+        Err(error) => server_err(format!("Skill lock worker failed: {error}")),
     }
-    Json(json!({ "ok": true, "name": name, "locked": locked })).into_response()
 }
 
 /// `PUT /api/skills/toggle` — upstream `toggle_skill`: add or

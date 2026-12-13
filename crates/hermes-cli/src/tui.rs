@@ -13696,29 +13696,23 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
                     format!("Usage ledger unreadable ({e}); the file was left untouched.")
                 })?;
-                match ledger.get(name) {
-                    None => {
+                ledger.with_write_lock(|ledger| {
+                    if ledger.get(name).is_none() {
                         return Err(format!("No usage record for {name}; nothing was changed."));
                     }
-                    Some(rec) if rec.created_by.as_deref() != Some("agent") => {
+                    let landed = ledger.set_pinned(name, pinned).map_err(|e| {
+                        format!("Cannot update usage ledger: {e}. Nothing was changed.")
+                    })?;
+                    if !landed {
                         return Err(format!(
                             "{name} is not agent-curated; pinning only applies to agent-created skills. Nothing was changed."
                         ));
                     }
-                    Some(_) => {}
-                }
-                let landed = ledger.set_pinned(name, pinned).map_err(|e| {
-                    format!("Cannot update usage ledger: {e}. Nothing was changed.")
-                })?;
-                if !landed {
-                    return Err(format!(
-                        "{name} is not agent-curated; pinning only applies to agent-created skills. Nothing was changed."
-                    ));
-                }
-                Ok(format!(
-                    "{} {name}.",
-                    if pinned { "Pinned" } else { "Unpinned" }
-                ))
+                    Ok(format!(
+                        "{} {name}.",
+                        if pinned { "Pinned" } else { "Unpinned" }
+                    ))
+                }).map_err(|e| format!("Cannot update usage ledger: {e}. Nothing was changed."))?
             })();
             match outcome {
                 Ok(line) => app.push_system(&[line]),
@@ -13802,29 +13796,30 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 }
                 Some(name) => {
                     let outcome = (|| -> Result<String, String> {
-                        let dest = hermes_skills::restore_single_skill(
-                            &skills,
-                            name,
-                            now_epoch_s() as i64,
-                        )?;
-                        curator_audit_append(
-                            home,
-                            "user",
-                            "restore",
-                            name,
-                            &format!("restored from archive to {}", dest.display()),
-                            serde_json::json!({}),
-                        )
-                        .map_err(|e| {
-                            format!("Restored {name} — but the audit entry failed: {e}")
-                        })?;
-                        // Clear a stale archived state (agent records only).
                         let ledger_path = skills.join(".usage.json");
-                        if let Ok(mut ledger) = hermes_skills::UsageLedger::load(&ledger_path) {
-                            let _ =
-                                ledger.set_state(name, "active", &hermes_skills::ledger::now_iso());
-                        }
-                        Ok(format!("Restored {name}."))
+                        let mut ledger = hermes_skills::UsageLedger::load(&ledger_path)
+                            .map_err(|e| e.to_string())?;
+                        ledger.with_write_lock(|ledger| {
+                            let dest = hermes_skills::restore_single_skill(
+                                &skills,
+                                name,
+                                now_epoch_s() as i64,
+                            )?;
+                            ledger.set_state(name, "active", &hermes_skills::ledger::now_iso())
+                                .map_err(|e| format!("Restored {name}, but could not update the usage ledger: {e}"))?;
+                            curator_audit_append(
+                                home,
+                                "user",
+                                "restore",
+                                name,
+                                &format!("restored from archive to {}", dest.display()),
+                                serde_json::json!({}),
+                            )
+                            .map_err(|e| {
+                                format!("Restored {name} — but the audit entry failed: {e}")
+                            })?;
+                            Ok(format!("Restored {name}."))
+                        }).map_err(|e| e.to_string())?
                     })();
                     match outcome {
                         Ok(line) => app.push_system(&[line]),
@@ -13864,28 +13859,42 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
                     format!("Usage ledger unreadable ({e}); the file was left untouched.")
                 })?;
-                if ledger.get(&entry.name).is_some_and(|r| r.pinned) {
-                    return Err(format!(
-                        "{} is pinned; unpin it before archiving. Nothing was changed.",
-                        entry.name
-                    ));
-                }
-                let before = hermes_skills::capture_hashes(&entry.dir);
-                let dest = hermes_skills::archive_skill_dir(&entry, &skills, now_epoch_s() as i64)?;
-                let _ =
-                    ledger.set_state(&entry.name, "archived", &hermes_skills::ledger::now_iso());
-                curator_audit_append(
-                    home,
-                    "user",
-                    "archive",
-                    &entry.name,
-                    &format!("moved to {}", dest.display()),
-                    serde_json::json!({"before": before}),
-                )
-                .map_err(|e| {
-                    format!("Archived {} — but the audit entry failed: {e}", entry.name)
-                })?;
-                Ok(format!("Archived {}.", entry.name))
+                ledger
+                    .with_write_lock(|ledger| {
+                        if ledger.get(&entry.name).is_some_and(|r| r.pinned) {
+                            return Err(format!(
+                                "{} is pinned; unpin it before archiving. Nothing was changed.",
+                                entry.name
+                            ));
+                        }
+                        let before = hermes_skills::capture_hashes(&entry.dir);
+                        let dest = hermes_skills::archive_skill_dir(
+                            &entry,
+                            &skills,
+                            now_epoch_s() as i64,
+                        )?;
+                        ledger
+                            .set_state(&entry.name, "archived", &hermes_skills::ledger::now_iso())
+                            .map_err(|e| {
+                                format!(
+                                    "Archived {}, but could not update the usage ledger: {e}",
+                                    entry.name
+                                )
+                            })?;
+                        curator_audit_append(
+                            home,
+                            "user",
+                            "archive",
+                            &entry.name,
+                            &format!("moved to {}", dest.display()),
+                            serde_json::json!({"before": before}),
+                        )
+                        .map_err(|e| {
+                            format!("Archived {} — but the audit entry failed: {e}", entry.name)
+                        })?;
+                        Ok(format!("Archived {}.", entry.name))
+                    })
+                    .map_err(|e| e.to_string())?
             })();
             match outcome {
                 Ok(line) => app.push_system(&[line]),
@@ -13924,70 +13933,82 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 let mut ledger = hermes_skills::UsageLedger::load(&ledger_path).map_err(|e| {
                     format!("Usage ledger unreadable ({e}); the file was left untouched.")
                 })?;
-                let now = now_epoch_s() as i64;
-                let cutoff = now - days as i64 * 86_400;
-                let mut lines = Vec::new();
-                let mut candidates: Vec<hermes_skills::SkillEntry> = Vec::new();
-                for entry in &entries {
-                    if entry.tier != hermes_skills::RootTier::Profile {
-                        continue;
+                let prune = |ledger: &mut hermes_skills::UsageLedger| {
+                    let now = now_epoch_s() as i64;
+                    let cutoff = now - days as i64 * 86_400;
+                    let mut lines = Vec::new();
+                    let mut candidates: Vec<hermes_skills::SkillEntry> = Vec::new();
+                    for entry in &entries {
+                        if entry.tier != hermes_skills::RootTier::Profile {
+                            continue;
+                        }
+                        let Some(rec) = ledger.get(&entry.name) else {
+                            continue;
+                        };
+                        if rec.created_by.as_deref() != Some("agent")
+                            || rec.pinned
+                            || rec.locked
+                            || rec.state == "archived"
+                        {
+                            continue;
+                        }
+                        let anchor = rec
+                            .last_activity_at()
+                            .and_then(|t| iso_to_epoch(&t))
+                            .or_else(|| rec.created_at.as_deref().and_then(iso_to_epoch))
+                            .unwrap_or(now);
+                        if anchor <= cutoff {
+                            candidates.push(entry.clone());
+                        }
                     }
-                    let Some(rec) = ledger.get(&entry.name) else {
-                        continue;
-                    };
-                    if rec.created_by.as_deref() != Some("agent")
-                        || rec.pinned
-                        || rec.locked
-                        || rec.state == "archived"
-                    {
-                        continue;
+                    if candidates.is_empty() {
+                        lines.push(format!("No skills idle for {days} day(s) to prune."));
+                        return Ok(lines);
                     }
-                    let anchor = rec
-                        .last_activity_at()
-                        .and_then(|t| iso_to_epoch(&t))
-                        .or_else(|| rec.created_at.as_deref().and_then(iso_to_epoch))
-                        .unwrap_or(now);
-                    if anchor <= cutoff {
-                        candidates.push(entry.clone());
+                    if dry_run || !confirm {
+                        for c in &candidates {
+                            lines.push(format!(
+                                "{} would archive {}",
+                                if dry_run { "dry-run:" } else { "candidate:" },
+                                c.name
+                            ));
+                        }
+                        if !dry_run {
+                            lines.push(
+                                "not run: pass -y to confirm. Nothing was changed.".to_owned(),
+                            );
+                        }
+                        return Ok(lines);
                     }
-                }
-                if candidates.is_empty() {
-                    lines.push(format!("No skills idle for {days} day(s) to prune."));
-                    return Ok(lines);
-                }
+                    for entry in &candidates {
+                        let before = hermes_skills::capture_hashes(&entry.dir);
+                        let dest =
+                            hermes_skills::archive_skill_dir(entry, &skills, now_epoch_s() as i64)?;
+                        ledger
+                            .set_state(&entry.name, "archived", &hermes_skills::ledger::now_iso())
+                            .map_err(|e| {
+                                format!(
+                                    "Archived {}, but could not update the usage ledger: {e}",
+                                    entry.name
+                                )
+                            })?;
+                        curator_audit_append(
+                            home,
+                            "user",
+                            "prune",
+                            &entry.name,
+                            &format!("moved to {}", dest.display()),
+                            serde_json::json!({"before": before, "idle_days": days}),
+                        )?;
+                        lines.push(format!("Archived {}.", entry.name));
+                    }
+                    Ok(lines)
+                };
                 if dry_run || !confirm {
-                    for c in &candidates {
-                        lines.push(format!(
-                            "{} would archive {}",
-                            if dry_run { "dry-run:" } else { "candidate:" },
-                            c.name
-                        ));
-                    }
-                    if !dry_run {
-                        lines.push("not run: pass -y to confirm. Nothing was changed.".to_owned());
-                    }
-                    return Ok(lines);
+                    prune(&mut ledger)
+                } else {
+                    ledger.with_write_lock(prune).map_err(|e| e.to_string())?
                 }
-                for entry in &candidates {
-                    let before = hermes_skills::capture_hashes(&entry.dir);
-                    let dest =
-                        hermes_skills::archive_skill_dir(entry, &skills, now_epoch_s() as i64)?;
-                    let _ = ledger.set_state(
-                        &entry.name,
-                        "archived",
-                        &hermes_skills::ledger::now_iso(),
-                    );
-                    curator_audit_append(
-                        home,
-                        "user",
-                        "prune",
-                        &entry.name,
-                        &format!("moved to {}", dest.display()),
-                        serde_json::json!({"before": before, "idle_days": days}),
-                    )?;
-                    lines.push(format!("Archived {}.", entry.name));
-                }
-                Ok(lines)
             })();
             match outcome {
                 Ok(lines) => app.push_system(&lines),

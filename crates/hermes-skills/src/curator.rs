@@ -178,10 +178,40 @@ fn copy_recursive(src: &Path, dest: &Path) -> Result<(), String> {
 /// curator.py:210-264). `discovered` supplies tier + directory per
 /// skill; `protected` names (e.g. cron-referenced) are treated as
 /// pinned. With `dry_run`, nothing is mutated or moved — the outcome
-/// reports what would happen. Ledger mutations persist via the
-/// ledger's own atomic save (no-op for ephemeral/dry-run clones).
+/// reports what would happen. A live pass checks and updates the ledger
+/// under its write lock.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_automatic_transitions(
+    ledger: &mut UsageLedger,
+    discovered: &[SkillEntry],
+    protected: &HashSet<String>,
+    skills_root: &Path,
+    now_epoch: i64,
+    stale_days: u64,
+    archive_days: u64,
+    dry_run: bool,
+) -> Result<TransitionOutcome, SkillsError> {
+    let apply = |ledger: &mut UsageLedger| {
+        apply_automatic_transitions_inner(
+            ledger,
+            discovered,
+            protected,
+            skills_root,
+            now_epoch,
+            stale_days,
+            archive_days,
+            dry_run,
+        )
+    };
+    if dry_run {
+        apply(ledger)
+    } else {
+        ledger.with_write_lock(apply)?
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_automatic_transitions_inner(
     ledger: &mut UsageLedger,
     discovered: &[SkillEntry],
     protected: &HashSet<String>,
@@ -589,6 +619,43 @@ pub struct ConsolidationOutcome {
 /// reported — zero writes, zero audit entries.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_consolidations(
+    ledger: &mut UsageLedger,
+    discovered: &[SkillEntry],
+    protected: &HashSet<String>,
+    skills_root: &Path,
+    proposals: &[ConsolidationProposal],
+    prunings: &[PruningProposal],
+    now_epoch: i64,
+    dry_run: bool,
+    scanner: Option<&dyn crate::SecretScanner>,
+) -> ConsolidationOutcome {
+    let apply = |ledger: &mut UsageLedger| {
+        apply_consolidations_inner(
+            ledger,
+            discovered,
+            protected,
+            skills_root,
+            proposals,
+            prunings,
+            now_epoch,
+            dry_run,
+            scanner,
+        )
+    };
+    if dry_run {
+        apply(ledger)
+    } else {
+        ledger
+            .with_write_lock(apply)
+            .unwrap_or_else(|error| ConsolidationOutcome {
+                errors: vec![error.to_string()],
+                ..ConsolidationOutcome::default()
+            })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_consolidations_inner(
     ledger: &mut UsageLedger,
     discovered: &[SkillEntry],
     protected: &HashSet<String>,
