@@ -44,16 +44,22 @@ fn read(home: &Path) -> io::Result<AuthStore> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) if value.is_object() => {
+        Ok(Value::Object(mut store)) => {
             for section in ["providers", "credential_pool"] {
-                if value.get(section).is_some_and(|value| !value.is_object()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("auth.json section {section} must be a JSON object"),
-                    ));
+                match store.get(section) {
+                    Some(Value::Null) => {
+                        store.remove(section);
+                    }
+                    None | Some(Value::Object(_)) => {}
+                    Some(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("auth.json section {section} must be a JSON object"),
+                        ));
+                    }
                 }
             }
-            Ok(AuthStore::Valid(value))
+            Ok(AuthStore::Valid(Value::Object(store)))
         }
         _ => Ok(AuthStore::Corrupt(bytes)),
     }
@@ -204,6 +210,33 @@ pub fn read_for_credential_save(home: &Path) -> io::Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_readers_treat_null_sections_as_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        for original in [
+            serde_json::json!({"providers": null, "credential_pool": null, "version": 1}),
+            serde_json::json!({"providers": null, "credential_pool": {"openai": []}, "version": 1}),
+            serde_json::json!({"providers": {"openai": {}}, "credential_pool": null, "version": 1}),
+        ] {
+            let bytes = original.to_string();
+            fs::write(&path, &bytes).expect("seed auth");
+            for read in [read_for_update, read_for_credential_save] {
+                let loaded = read(home).expect("read auth").expect("existing store");
+                for section in ["providers", "credential_pool"] {
+                    assert_eq!(
+                        loaded.get(section),
+                        original.get(section).filter(|v| !v.is_null())
+                    );
+                }
+                assert_eq!(loaded["version"], 1);
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+            assert!(!home.join(CORRUPT_AUTH_STORE_NAME).exists());
+        }
+    }
 
     #[test]
     fn auth_writers_refuse_to_replace_malformed_sections() {

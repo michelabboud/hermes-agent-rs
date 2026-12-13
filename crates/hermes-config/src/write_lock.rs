@@ -183,7 +183,26 @@ impl ConfigWriteLock {
     /// fails, so a subsequent write must acquire and recover again.
     pub fn publish_aux_pair(self, env: &[u8], config: &[u8]) -> Result<(), ConfigError> {
         let home = self.path.parent().expect("config lock has a parent");
-        super::aux_pair::publish_aux_pair(home, env, config, false)
+        super::aux_pair::publish_aux_pair(home, env, config, [None; 2], false)
+    }
+
+    /// Publish a recoverable pair with explicit Unix modes for the new files,
+    /// including replacements. Rollback uses the previous files' modes.
+    pub fn publish_aux_pair_with_modes(
+        self,
+        env: &[u8],
+        config: &[u8],
+        env_mode: u32,
+        config_mode: u32,
+    ) -> Result<(), ConfigError> {
+        let home = self.path.parent().expect("config lock has a parent");
+        super::aux_pair::publish_aux_pair(
+            home,
+            env,
+            config,
+            [Some(env_mode), Some(config_mode)],
+            false,
+        )
     }
 
     /// The lock file path this guard owns.
