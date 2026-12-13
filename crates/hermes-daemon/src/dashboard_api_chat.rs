@@ -460,8 +460,7 @@ fn attach_prune_locked(inner: &mut BusInner, now: Instant) {
 /// forwards (or replays) any frame — closing the window between
 /// a gateway turn starting and this pump first observing a frame
 /// for an already-known session. The registration is owned by
-/// the caller's seeded [`FenceRegistration`] (see there), which
-/// unregisters it on drop; a fresh entry with no known session
+/// the returned [`FenceRegistration`], which unregisters it on drop; a fresh entry with no known session
 /// registers nothing here and is fenced by the pump's first
 /// observed frame as before. Residual window (documented): a
 /// turn started by another process for a session this registry
@@ -473,8 +472,8 @@ fn attach_resolve(
     upstream: &str,
     attach: Option<&str>,
     now: Instant,
-    fence: Option<&(DashboardState, PathBuf)>,
-) -> (String, Vec<String>, Option<String>) {
+    fence: Option<(DashboardState, PathBuf)>,
+) -> (String, Vec<String>, FenceRegistration) {
     let mut inner = bus().lock();
     attach_prune_locked(&mut inner, now);
     let active_key = (subject.to_owned(), upstream.to_owned());
@@ -512,13 +511,11 @@ fn attach_resolve(
     let replay: Vec<String> = entry.frames.iter().cloned().collect();
     inner.active_attach.insert(active_key, attach_id.clone());
     drop(inner);
-    // Register a known session at attach time (idempotent with
-    // the pump fence, which is seeded with this same session and
-    // owns the single registration — see `FenceRegistration`).
-    if let (Some((state, home)), Some(session_id)) = (fence, known_session.as_deref()) {
-        state.register_inflight_session(home, session_id);
+    let mut registration = FenceRegistration::new(fence);
+    if let Some(session_id) = known_session {
+        registration.track(session_id);
     }
-    (attach_id, replay, known_session)
+    (attach_id, replay, registration)
 }
 
 /// Passively observe one outbound (gateway -> browser) text frame:
@@ -675,25 +672,14 @@ fn frame_session_id(frame: &str) -> Option<String> {
 /// visible here; those stay covered by the writer lock plus the
 /// 300s DB activity predicate in bulk-delete.
 ///
-/// A fence seeded with a known session ([`Self::new_seeded`])
-/// owns the single registration `attach_resolve` already made
-/// for that session at attach time: seeding does not register
-/// again, `observe` of the same session stays a no-op, and drop
-/// unregisters exactly once. Residual window (documented): for
-/// a session with no known attach entry, registration still
-/// waits for the pump's first observed frame, and cross-process
-/// turns stay covered only by the writer lock plus the 300s DB
-/// activity predicate — there is no shared lock between the
-/// registry and bulk-delete, so a registration landing between
-/// bulk-delete's in-transaction snapshot and its recheck (see
-/// `bulk_delete_sessions`) is the last line of defense here.
+/// `attach_resolve` seeds the fence before returning. A new entry
+/// with no session is registered when the pump observes its first id.
 struct FenceRegistration {
     fence: Option<(DashboardState, PathBuf)>,
-    registered: Option<String>,
+    registered: Option<(String, crate::state::InflightSessionGuard)>,
 }
 
 impl FenceRegistration {
-    #[cfg(test)]
     fn new(fence: Option<(DashboardState, PathBuf)>) -> Self {
         Self {
             fence,
@@ -701,39 +687,25 @@ impl FenceRegistration {
         }
     }
 
-    /// Seed with a session `attach_resolve` already registered:
-    /// takes ownership of that one registration without
-    /// registering again.
-    fn new_seeded(fence: Option<(DashboardState, PathBuf)>, known_session: Option<String>) -> Self {
-        Self {
-            fence,
-            registered: known_session,
+    fn observe(&mut self, frame: &str) {
+        if let Some(session_id) = frame_session_id(frame) {
+            self.track(session_id);
         }
     }
 
-    fn observe(&mut self, frame: &str) {
+    fn track(&mut self, session_id: String) {
         let Some((state, home)) = self.fence.as_ref() else {
             return;
         };
-        let Some(sid) = frame_session_id(frame) else {
+        if self
+            .registered
+            .as_ref()
+            .is_some_and(|(current, _)| *current == session_id)
+        {
             return;
-        };
-        if self.registered.as_deref() == Some(sid.as_str()) {
-            return;
         }
-        if let Some(old) = self.registered.take() {
-            state.unregister_inflight_session(home, &old);
-        }
-        state.register_inflight_session(home, &sid);
-        self.registered = Some(sid);
-    }
-}
-
-impl Drop for FenceRegistration {
-    fn drop(&mut self) {
-        if let (Some((state, home)), Some(sid)) = (self.fence.as_ref(), self.registered.as_ref()) {
-            state.unregister_inflight_session(home, sid);
-        }
+        let guard = state.track_inflight_session(home, &session_id);
+        self.registered = Some((session_id, guard));
     }
 }
 
@@ -864,14 +836,13 @@ async fn ws_with_upstream(
     let fence_ctx = profile_home(state, query.get("profile").map(String::as_str))
         .ok()
         .map(|home| ((*state).clone(), home));
-    let (attach_id, replay, known_session) = attach_resolve(
+    let (attach_id, replay, fence) = attach_resolve(
         &subject,
         &upstream,
         attach.map(String::as_str),
         Instant::now(),
-        fence_ctx.as_ref(),
+        fence_ctx,
     );
-    let fence = FenceRegistration::new_seeded(fence_ctx, known_session);
     ws.on_upgrade(move |socket| proxy_socket(socket, upstream, subject, attach_id, replay, fence))
         .into_response()
 }
@@ -1616,7 +1587,7 @@ mod tests {
     /// repeat observation of the same session does not
     /// double-register).
     #[test]
-    fn attach_resolve_registers_known_session_and_seeded_fence_owns_it() {
+    fn attach_resolve_returns_the_guard_for_its_registration() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("profiles").join("default");
         std::fs::create_dir_all(&home).expect("home");
@@ -1624,9 +1595,8 @@ mod tests {
         let subject = "subject-attach-fence";
         let upstream = "ws://127.0.0.1:9/ws";
         let t0 = Instant::now();
-        let (attach_id, _replay, known) =
+        let (attach_id, _replay, _fence) =
             attach_resolve(subject, upstream, Some("fence-attach-1"), t0, None);
-        assert_eq!(known, None);
         attach_observe_outbound(
             subject,
             upstream,
@@ -1635,15 +1605,13 @@ mod tests {
         );
         // Observation alone records the mapping; it does not fence.
         assert!(!state.has_inflight_session(&home, "sess-known"));
-        let fence_ctx = (state.clone(), home.clone());
-        let (_again, _replay2, known2) = attach_resolve(
+        let (_again, _replay2, mut seeded) = attach_resolve(
             subject,
             upstream,
             Some("fence-attach-1"),
             t0 + Duration::from_secs(1),
-            Some(&fence_ctx),
+            Some((state.clone(), home.clone())),
         );
-        assert_eq!(known2.as_deref(), Some("sess-known"));
         assert!(
             state.has_inflight_session(&home, "sess-known"),
             "known session registers at attach_resolve time"
@@ -1651,7 +1619,6 @@ mod tests {
         // The seeded pump fence owns the one registration: a
         // repeat frame observation is a no-op, and a single drop
         // fully unregisters (proving there was no double count).
-        let mut seeded = FenceRegistration::new_seeded(Some(fence_ctx.clone()), known2);
         seeded.observe(r#"{"result":{"session_id":"sess-known"}}"#);
         assert!(state.has_inflight_session(&home, "sess-known"));
         drop(seeded);
@@ -2532,11 +2499,10 @@ mod tests {
         let subject = "subject-ttl";
         let upstream = "ws://127.0.0.1:9/ws";
         let t0 = Instant::now();
-        let (attach_id, replay, known) =
+        let (attach_id, replay, _fence) =
             attach_resolve(subject, upstream, Some("ttl-attach-1"), t0, None);
         assert_eq!(attach_id, "ttl-attach-1");
         assert!(replay.is_empty());
-        assert_eq!(known, None);
         attach_observe_outbound(
             subject,
             upstream,
@@ -2550,10 +2516,9 @@ mod tests {
         // After the Python keep-alive TTL the entry is pruned: a
         // reattach mints a fresh, empty entry.
         let later = t0 + ATTACH_TTL + Duration::from_secs(1);
-        let (_id2, replay2, known2) =
+        let (_id2, replay2, _fence) =
             attach_resolve(subject, upstream, Some("ttl-attach-1"), later, None);
         assert!(replay2.is_empty(), "expired entry must not replay");
-        assert_eq!(known2, None, "expired entry knows no session");
         assert_eq!(
             attach_gateway_session(subject, upstream, "ttl-attach-1"),
             None

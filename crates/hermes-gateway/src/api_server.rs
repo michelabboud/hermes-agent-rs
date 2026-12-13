@@ -1089,6 +1089,13 @@ impl ApiServerState {
                     if current.pending && current.owner_token.as_deref() == Some(owner_token) =>
                 {
                     cache.insert(scoped_key.to_owned(), entry);
+                    // Retention age starts when a response can first be replayed.
+                    let mut order = self
+                        .chat_idempotency_order
+                        .lock()
+                        .expect("chat idempotency order lock");
+                    order.retain(|queued| queued != scoped_key);
+                    order.push_back(scoped_key.to_owned());
                     true
                 }
                 _ => false,
@@ -1874,14 +1881,15 @@ fn spawn_turn(
     tokio::task::JoinHandle<Result<TurnOutcome, String>>,
 ) {
     let (events_tx, events_rx) = mpsc::channel::<TurnEvent>(TURN_EVENT_QUEUE_LIMIT);
+    let pending_guard = settlement.as_ref().map(|settlement| {
+        PendingChatGuard(
+            settlement.state.clone(),
+            settlement.scoped_key.clone(),
+            settlement.owner_token.clone(),
+        )
+    });
     let handle = tokio::spawn(async move {
-        let _pending_guard = settlement.as_ref().map(|settlement| {
-            PendingChatGuard(
-                settlement.state.clone(),
-                settlement.scoped_key.clone(),
-                settlement.owner_token.clone(),
-            )
-        });
+        let _pending_guard = pending_guard;
         let result = starter.execute_turn(request, events_tx, cancel).await;
         if let Some(settlement) = &settlement {
             match &result {
@@ -4932,11 +4940,6 @@ mod tests {
             overflow.body["error"]["code"],
             "too_many_pending_idempotency"
         );
-        let overflow_body = overflow.body.clone();
-        assert_eq!(
-            overflow_body["error"]["code"],
-            "too_many_pending_idempotency"
-        );
         let cache = state
             .chat_idempotency
             .lock()
@@ -5262,6 +5265,87 @@ mod tests {
             body.trim_end().ends_with("[DONE]") || !body.contains("run.completed"),
             "stream closed after the gap without a terminal event: {body}"
         );
+    }
+
+    #[test]
+    fn unpolled_stream_worker_releases_its_reservation_when_dropped() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let key = "chat\0scope\0unpolled";
+        let Ok(ChatIdempotencyDecision::Reserved(owner_token)) =
+            state.decide_chat_idempotency(key, "fp", true)
+        else {
+            panic!("first request should reserve");
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        {
+            let _entered = runtime.enter();
+            spawn_turn(
+                state.starter.clone(),
+                TurnRequest {
+                    system_prompt: None,
+                    history: vec![],
+                    user_message: "unpolled".into(),
+                    image_urls: vec![],
+                    session_id: "session".into(),
+                    history_from_session: false,
+                    session_key: None,
+                    model: None,
+                    principal_scope: state.principal_scope(),
+                },
+                CancelFlag::new(),
+                Some(ChatSettlement {
+                    state: state.clone(),
+                    scoped_key: key.into(),
+                    owner_token,
+                    fingerprint: "fp".into(),
+                }),
+            );
+        }
+        // A current-thread runtime dropped before block_on has never
+        // polled the worker, but cancellation still releases the key.
+        drop(runtime);
+        assert!(matches!(
+            state.decide_chat_idempotency(key, "fp", true),
+            Ok(ChatIdempotencyDecision::Reserved(_))
+        ));
+    }
+
+    #[test]
+    fn late_chat_completion_remains_replayable_under_eviction() {
+        let state = keyed_state(ScriptedTurnStarter::new());
+        let key = "chat\0scope\0slow";
+        let Ok(ChatIdempotencyDecision::Reserved(token)) =
+            state.decide_chat_idempotency(key, "slow-fp", true)
+        else {
+            panic!("first request should reserve");
+        };
+        for i in 0..MAX_CHAT_IDEMPOTENCY_ENTRIES {
+            state.insert_chat_idempotency(
+                format!("chat\0scope\0fill-{i}"),
+                ChatIdempotencyEntry::completed("fp".into(), None, None),
+            );
+        }
+        assert!(state.settle_chat_idempotency(
+            key,
+            &token,
+            ChatIdempotencyEntry::completed(
+                "slow-fp".into(),
+                None,
+                Some(scripted_outcome("slow result")),
+            ),
+        ));
+        state.insert_chat_idempotency(
+            "chat\0scope\0next".into(),
+            ChatIdempotencyEntry::completed("fp".into(), None, None),
+        );
+        let Ok(ChatIdempotencyDecision::Replay(replay)) =
+            state.decide_chat_idempotency(key, "slow-fp", true)
+        else {
+            panic!("the just-completed request should still replay under pressure");
+        };
+        assert_eq!(replay.outcome.expect("cached outcome").text, "slow result");
     }
 
     #[test]
