@@ -44,10 +44,17 @@ pub mod schema;
 pub mod search;
 pub mod state_meta;
 
+mod coordination;
 mod error;
+mod file_access;
+mod readiness;
 
+#[cfg(all(test, unix))]
+mod shared_tests;
+
+pub use coordination::{StoreLockState, StoreMaintenanceGuard, probe_store_lock};
 pub use error::{StoreError, StoreResult};
-pub use holder::{StoreHolder, guard_owned_db_path};
+pub use holder::{StoreHolder, WritePatience, guard_owned_db_path};
 pub use portability::{
     ExportReport, ForeignImportOutcome, ForeignParseReport, ForeignSession, ForeignTurn,
     ImportReport, PortabilityError, PortabilityResult, WriterLease,

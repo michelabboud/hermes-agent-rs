@@ -11,7 +11,7 @@ hermes-contracts = { path = "../hermes-contracts" }
 # StateMetaStore trait this crate implements in src/state_meta.rs.
 # Acyclic: hermes-goals depends only on hermes-session-rules.
 hermes-goals = { path = "../hermes-goals" }
-rusqlite = { version = "=0.43.0", features = ["bundled", "backup"] }
+rusqlite = { version = "=0.43.0", features = ["bundled", "backup", "hooks"] }
 # Already-locked workspace pin (hermes-daemon/hermes-browser direct;
 # flock(2) for the owned writer lock in src/holder.rs — replaces
 # fd-lock's borrowed guard). Edge-only addition, no new

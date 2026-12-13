@@ -110,10 +110,9 @@ fn live_columns(conn: &Connection, table: &str) -> StoreResult<BTreeSet<String>>
 /// and the store is correct — skipped. A lock failure propagates so the
 /// caller's jittered whole-init retry replays it (swallowing it would
 /// leave the store half-reconciled behind deferred indexes). Any other
-/// failure is skipped, mirroring Python's warn-and-continue: the column
-/// is one the live table cannot take (for example a declared PK column),
-/// and failing the whole open would strand every legacy store.
-pub(crate) fn reconcile_columns(conn: &Connection) -> StoreResult<()> {
+/// failure aborts shared setup. Legacy exclusive opens retain the old
+/// best-effort behavior for columns that cannot be added in place.
+pub(crate) fn reconcile_columns(conn: &Connection, strict: bool) -> StoreResult<()> {
     for (table, declared) in declared_columns() {
         let live = live_columns(conn, table)?;
         if live.is_empty() {
@@ -131,8 +130,8 @@ pub(crate) fn reconcile_columns(conn: &Connection) -> StoreResult<()> {
             );
             match conn.execute(&sql, []) {
                 Ok(_) => {}
+                Err(err) if strict || is_busy_error(&err) => return Err(err.into()),
                 Err(err) if err.to_string().to_lowercase().contains("duplicate column") => {}
-                Err(err) if is_busy_error(&err) => return Err(err.into()),
                 Err(_) => {}
             }
         }
