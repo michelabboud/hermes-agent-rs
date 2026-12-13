@@ -484,7 +484,7 @@ fn select_chat_tui(
     {
         return Ok(false);
     }
-    Ok(env_tui || (terminals.0 && terminals.1 && config_prefers_tui()?))
+    Ok(terminals.0 && terminals.1 && (env_tui || config_prefers_tui()?))
 }
 
 fn config_prefers_tui(paths: &EffectivePaths) -> bool {
@@ -696,7 +696,8 @@ fn resolve_resume_session(
     })?;
     let rows: Vec<ResumeRow> = store
         .with_connection(|conn| {
-            let order = if matches!(request, ResumeRequest::Latest) {
+            let latest = matches!(request, ResumeRequest::Latest);
+            let order = if latest {
                 // A resumed Rust session has newer message timestamps without
                 // a new started_at. Honor the activity field when present too.
                 // Read-only resume must also work before an older DB is migrated.
@@ -719,9 +720,17 @@ fn resolve_resume_session(
             } else {
                 String::new()
             };
+            // Older Rust CLI runners stamped manual cron and delegate rows as
+            // `cli`. Their reserved IDs still identify them in those stores.
+            let filter = if latest {
+                "WHERE source IN ('cli', 'tui', 'oneshot') \
+                 AND id NOT GLOB 'cronjob-*' AND id NOT GLOB 'delegate-*'"
+            } else {
+                ""
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT id, COALESCE(title, ''), COALESCE(display_name, ''), \
-                        COALESCE(cwd, '') FROM sessions \
+                        COALESCE(cwd, '') FROM sessions {filter} \
                  ORDER BY {order} COALESCE(started_at, 0.0) DESC, id"
             ))?;
             let mapped = stmt.query_map([], |row| {
@@ -1546,25 +1555,6 @@ where
             )),
         },
     }
-}
-
-/// Ensure the session row for `session_id` carries the run's
-/// `--source` tag when it is first created by this run (the store's
-/// ensure-conflict rule keeps an existing row's source, mirroring
-/// upstream's explicit-source session stamping). No-op without a tag.
-fn ensure_chat_session_source(ctx: &ChatContext, session_id: &str, source: Option<&str>) {
-    let Some(source) = source else { return };
-    let _ = hermes_store::SessionRepo::ensure_session(
-        ctx.store.as_ref(),
-        &EnsureSessionRequest {
-            session_id: SessionId::new(session_id.to_owned()),
-            source: source.to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        },
-    );
 }
 
 /// Dispatch-level toolset filter: tools outside the selected
@@ -7652,25 +7642,31 @@ async fn seed_system_once(
     ctx: &ChatContext,
     session_id: &SessionId,
     tool_names: &[String],
+    source: &str,
+    cwd: Option<&Path>,
 ) -> Result<(), String> {
     let needs_seed = match ctx.store.load_messages(session_id).await {
         Ok(messages) => messages.is_empty(),
         Err(_) => true,
     };
+    if needs_seed || cwd.is_some() {
+        ctx.store
+            .ensure_session_with_cwd(
+                &EnsureSessionRequest {
+                    session_id: session_id.clone(),
+                    source: source.to_owned(),
+                    parent_session_id: None,
+                    model: None,
+                    user_id: None,
+                    session_key: None,
+                },
+                cwd,
+            )
+            .map_err(|e| e.to_string())?;
+    }
     if !needs_seed {
         return Ok(());
     }
-    ctx.store
-        .ensure_session(EnsureSessionRequest {
-            session_id: session_id.clone(),
-            source: "cli".to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
     // SOUL.md is the profile's identity text (written by
     // `/personality`); capped so a huge file cannot flood the
     // prompt. Missing file leaves the default identity fallback.
@@ -11633,37 +11629,14 @@ fn gated_registry(
     Arc::new(registry)
 }
 
-async fn run_one_turn(
-    ctx: &ChatContext,
-    user_text: &str,
-    overrides: &ChatOverrides,
-) -> Result<String, String> {
-    run_one_turn_inner(ctx, user_text, 0, overrides).await
-}
-
-/// One standard-path turn returning the raw result (stream-json
-/// terminal envelope; text callers use [`run_one_turn`]).
-async fn run_one_turn_result(
-    ctx: &ChatContext,
-    user_text: &str,
-    overrides: &ChatOverrides,
-) -> Result<hermes_agent::TurnResult, String> {
-    run_one_turn_inner_ex_result(ctx, user_text, 0, overrides, &[], false, None).await
-}
-
-/// One budgeted single turn as final text (budget abort surfaces
-/// as the named `--run-budget` error).
+/// One standard chat turn, subject to the optional --run-budget deadline.
 async fn run_one_turn_budgeted(
     ctx: &ChatContext,
     user_text: &str,
     overrides: &ChatOverrides,
-) -> Result<String, String> {
-    let budget = overrides.run_budget_secs;
-    let turn = run_one_turn(ctx, user_text, overrides);
-    match with_run_budget(budget, turn).await {
-        Ok(result) => result,
-        Err(error) => Err(error),
-    }
+) -> Result<ChatTurnResult, String> {
+    let turn = run_one_turn_inner_ex_result(ctx, user_text, 0, overrides, &[], false, None);
+    with_run_budget(overrides.run_budget_secs, turn).await?
 }
 
 /// Execute one prompt to completion for the chat single-turn
@@ -11695,11 +11668,7 @@ async fn run_single_turn_output(
             }))
         );
         let before = session_token_totals(ctx);
-        let turn = run_one_turn_result(ctx, prompt, overrides);
-        let outcome = match with_run_budget(overrides.run_budget_secs, turn).await {
-            Ok(result) => result,
-            Err(error) => Err(error),
-        };
+        let outcome = run_one_turn_budgeted(ctx, prompt, overrides).await;
         let after = session_token_totals(ctx);
         let delta = |b: i64, a: i64| (a - b).max(0);
         let tokens = serde_json::json!({
@@ -11712,30 +11681,11 @@ async fn run_single_turn_output(
         let duration_ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(result) => {
-                let exit_code = if result.failed { 1 } else { 0 };
-                let failure = turn_failure_detail(&result);
-                let mut event = serde_json::json!({
-                    "type": "result",
-                    "session_id": ctx.session_id,
-                    "exit_code": exit_code,
-                    "text": result.final_response.clone().unwrap_or_default(),
-                    "tokens": tokens,
-                    "duration_ms": duration_ms,
-                });
-                if result.failed
-                    && let serde_json::Value::Object(map) = &mut event
-                {
-                    map.insert(
-                        "error".to_owned(),
-                        serde_json::json!(result.turn_exit_reason),
-                    );
-                }
+                let failure = result.failure_detail();
+                let event = result.stream_result(&ctx.session_id, tokens, duration_ms);
                 println!("{}", stream_json_line(event));
                 eprintln!("\nsession_id: {}", ctx.session_id);
-                match failure {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
+                failure.map_or(Ok(()), Err)
             }
             Err(error) => {
                 let event = serde_json::json!({
@@ -11753,9 +11703,8 @@ async fn run_single_turn_output(
             }
         }
     } else {
-        let text = run_one_turn_budgeted(ctx, prompt, overrides).await?;
-        println!("{text}");
-        Ok(())
+        let result = run_one_turn_budgeted(ctx, prompt, overrides).await?;
+        result.write_text(std::io::stdout().lock())
     }
 }
 
@@ -11787,17 +11736,6 @@ async fn preloaded_prefix(ctx: &ChatContext, overrides: &ChatOverrides) -> Strin
         prefix.push_str("\n\n");
     }
     prefix
-}
-
-/// `run_one_turn` at a cronjob nesting depth (`ContextCronTurnRunner`
-/// passes its own depth + 1 so nested manual runs stay bounded).
-async fn run_one_turn_inner(
-    ctx: &ChatContext,
-    user_text: &str,
-    depth: u8,
-    overrides: &ChatOverrides,
-) -> Result<String, String> {
-    run_one_turn_inner_ex(ctx, user_text, depth, overrides, &[], false).await
 }
 
 /// Gate for a child turn (delegate child, cron job turn):
@@ -11879,7 +11817,7 @@ async fn run_one_turn_inner_ex_steer(
         steer_inbox,
     )
     .await?;
-    final_reply(&result)
+    result.completed_reply()
 }
 
 /// [`run_one_turn_inner_ex_steer`] returning the raw turn result
@@ -11894,7 +11832,7 @@ async fn run_one_turn_inner_ex_result(
     deny_tools: &[&str],
     unattended: bool,
     steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
-) -> Result<hermes_agent::TurnResult, String> {
+) -> Result<ChatTurnResult, String> {
     // REPL/oneshot have no prompt surface: the gate runs with a
     // DenyPrompt (fail closed). Safe commands run; Ask/Dangerous
     // commands are BLOCKED. This deliberately diverges from the
@@ -11943,16 +11881,21 @@ async fn run_one_turn_inner_ex_result(
             denied: deny_tools.iter().map(|name| (*name).to_owned()).collect(),
         })
     };
-    // `--source`: stamp the tag on a session this run creates
-    // before the turn seeds it (existing rows keep their source).
-    ensure_chat_session_source(ctx, &ctx.session_id, overrides.source.as_deref());
+    let mut config = chat_agent_config(ctx);
+    // A child turn has its own source even when the caller passed --source.
+    config.source = match ctx.session_id.as_str() {
+        id if id.starts_with("cronjob-") => "cron",
+        id if id.starts_with("delegate-") => "delegate",
+        _ => overrides.source.as_deref().unwrap_or("cli"),
+    }
+    .to_owned();
     run_turn_with_result_steer(
         ctx,
         &effective_text,
         &overrides.images,
         chat_transport_for(ctx, overrides.provider.as_deref())?,
         registry,
-        chat_agent_config(ctx),
+        config,
         overrides.observer.clone(),
         None,
         steer_inbox,
@@ -12158,7 +12101,7 @@ async fn run_one_turn_with_usage(
         false,
     )
     .await?;
-    Ok((final_reply(&result)?, used))
+    Ok((result.completed_reply()?, used))
 }
 
 /// One turn under the fail-closed unattended gate (the shared
@@ -12184,15 +12127,17 @@ pub(crate) async fn run_one_turn_unattended_gate_outcome(
         ctx, user_text, images, None, cancel, None, None, 0, None, true,
     )
     .await?;
-    if result.failed {
+    if result.raw.failed {
         return Err(result
-            .final_response
-            .clone()
-            .unwrap_or_else(|| format!("turn failed: {}", result.turn_exit_reason)));
+            .failure_detail()
+            .expect("failed turn has a diagnostic"));
     }
     Ok(
         hermes_agent::turn_factory::UnattendedTurnOutcome::from_turn_result(
-            &result, evidence, attempted, blocked,
+            &result.raw,
+            evidence,
+            attempted,
+            blocked,
         ),
     )
 }
@@ -12210,7 +12155,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
     approval_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
     clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
     notice: Option<NoticeSink>,
-) -> Result<(String, Option<usize>), String> {
+) -> Result<(ChatTurnResult, Option<usize>), String> {
     let (result, used, ..) = run_one_turn_with_usage_depth(
         ctx,
         user_text,
@@ -12224,7 +12169,7 @@ pub(crate) async fn run_one_turn_with_usage_notice(
         false,
     )
     .await?;
-    Ok((final_reply(&result)?, used))
+    Ok((result, used))
 }
 
 /// Depth runner returning the raw turn result plus, for the
@@ -12246,7 +12191,7 @@ async fn run_one_turn_with_usage_depth(
     unattended_gate: bool,
 ) -> Result<
     (
-        hermes_agent::TurnResult,
+        ChatTurnResult,
         Option<usize>,
         Vec<hermes_agent::turn_factory::ToolEvidence>,
         usize,
@@ -12333,84 +12278,144 @@ async fn run_one_turn_with_usage_depth(
     Ok((result, used, evidence, attempted, blocked))
 }
 
-/// The turn diagnostic is error output when the agent flagged a failure.
-fn turn_failure_detail(result: &hermes_agent::TurnResult) -> Option<String> {
-    result.failed.then(|| {
-        result
-            .final_response
-            .as_ref()
-            .filter(|text| !text.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| result.turn_exit_reason.clone())
-    })
+/// Chat presentation and bookkeeping share the same turn status. The
+/// original store error is captured at the CLI's session port so the
+/// assistant reply and the cause of a failed save stay separate.
+pub(crate) struct ChatTurnResult {
+    raw: hermes_agent::TurnResult,
+    persistence_error: Option<String>,
 }
 
-/// Extract reply text for the text-returning turn wrappers.
-fn final_reply(result: &hermes_agent::TurnResult) -> Result<String, String> {
-    if let Some(error) = turn_failure_detail(result) {
-        return Err(error);
+impl ChatTurnResult {
+    pub(crate) fn completed(&self) -> bool {
+        self.raw.completed && !self.raw.failed
     }
-    result
-        .final_response
-        .clone()
-        .ok_or_else(|| "turn produced no final response".to_owned())
+
+    pub(crate) fn reply_text(&self) -> Option<&str> {
+        if !self.raw.failed
+            || self.persistence_error.is_some()
+            || self.raw.turn_exit_reason == hermes_agent::REASON_STREAM_INTERRUPTED
+        {
+            self.raw.final_response.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn exit_reason(&self) -> &str {
+        self.raw
+            .turn_exit_reason
+            .split_once(": ")
+            .map_or(self.raw.turn_exit_reason.as_str(), |(reason, _)| reason)
+    }
+
+    fn failure_detail(&self) -> Option<String> {
+        if let Some(error) = &self.persistence_error {
+            return Some(format!(
+                "could not save the turn ({}): {error}",
+                self.exit_reason()
+            ));
+        }
+        if self.raw.failed {
+            return Some(
+                self.raw
+                    .final_response
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty() && self.reply_text().is_none())
+                    .unwrap_or(&self.raw.turn_exit_reason)
+                    .to_owned(),
+            );
+        }
+        if !self.raw.completed && !self.raw.interrupted {
+            return Some(format!("turn incomplete: {}", self.raw.turn_exit_reason));
+        }
+        None
+    }
+
+    pub(crate) fn text_error(&self) -> Option<String> {
+        self.failure_detail().or_else(|| {
+            self.reply_text()
+                .is_none()
+                .then(|| "turn produced no final response".to_owned())
+        })
+    }
+
+    pub(crate) fn completed_reply(&self) -> Result<String, String> {
+        if let Some(error) = self.failure_detail() {
+            return Err(error);
+        }
+        if !self.completed() {
+            return Err(format!("turn incomplete: {}", self.raw.turn_exit_reason));
+        }
+        self.reply_text()
+            .map(str::to_owned)
+            .ok_or_else(|| "turn produced no final response".to_owned())
+    }
+
+    fn write_text(&self, mut out: impl std::io::Write) -> Result<(), String> {
+        if let Some(text) = self.reply_text() {
+            writeln!(out, "{text}").map_err(|e| format!("cannot write the reply: {e}"))?;
+        }
+        self.text_error().map_or(Ok(()), Err)
+    }
+
+    fn stream_result(
+        &self,
+        session_id: &str,
+        tokens: serde_json::Value,
+        duration_ms: u64,
+    ) -> serde_json::Value {
+        let failed = self.raw.failed || (!self.raw.completed && !self.raw.interrupted);
+        let mut event = serde_json::json!({
+            "type": "result",
+            "session_id": session_id,
+            "exit_code": u8::from(failed),
+            "text": self.raw.final_response.as_deref().unwrap_or_default(),
+            "tokens": tokens,
+            "duration_ms": duration_ms,
+        });
+        if failed {
+            event["error"] = serde_json::json!(self.exit_reason());
+        }
+        event
+    }
 }
 
-/// One turn with caller-built transport/registry/config,
-/// returning only the final reply text (chat path defaults
-/// above; the legacy runner path applies flag overrides).
-/// Completion-protocol callers use
-/// [`run_one_turn_unattended_gate_outcome`] instead, which
-/// keeps the turn's completion flags and tool evidence.
-#[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
-async fn run_turn_with(
-    ctx: &ChatContext,
-    user_text: &str,
-    images: &[PathBuf],
-    transport: Arc<dyn Transport>,
-    registry: Arc<dyn hermes_contracts::ToolRegistry>,
-    agent_cfg: AgentConfig,
-    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
-    cancel: Option<hermes_agent::CancellationToken>,
-) -> Result<String, String> {
-    run_turn_with_steer(
-        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
-    )
-    .await
+struct ChatTurnSession {
+    store: Arc<StoreHolder>,
+    append_error: std::sync::Mutex<Option<String>>,
 }
 
-/// [`run_turn_with`] with a live-child steer inbox injected into
-/// the agent (delegate child turns only).
-#[allow(clippy::too_many_arguments)]
-async fn run_turn_with_steer(
-    ctx: &ChatContext,
-    user_text: &str,
-    images: &[PathBuf],
-    transport: Arc<dyn Transport>,
-    registry: Arc<dyn hermes_contracts::ToolRegistry>,
-    agent_cfg: AgentConfig,
-    observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
-    cancel: Option<hermes_agent::CancellationToken>,
-    steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
-) -> Result<String, String> {
-    let result = run_turn_with_result_steer(
-        ctx,
-        user_text,
-        images,
-        transport,
-        registry,
-        agent_cfg,
-        observer,
-        cancel,
-        steer_inbox,
-    )
-    .await?;
-    final_reply(&result)
+#[async_trait::async_trait]
+impl SessionPort for ChatTurnSession {
+    async fn ensure_session(
+        &self,
+        request: EnsureSessionRequest,
+    ) -> hermes_contracts::ContractsResult<hermes_contracts::SessionRecord> {
+        self.store.ensure_session(request).await
+    }
+
+    async fn append_messages(
+        &self,
+        request: AppendMessagesRequest,
+    ) -> hermes_contracts::ContractsResult<usize> {
+        self.store
+            .append_messages(request)
+            .await
+            .inspect_err(|error| {
+                *self.append_error.lock().unwrap() = Some(error.to_string());
+            })
+    }
+
+    async fn load_messages(
+        &self,
+        session_id: &SessionId,
+    ) -> hermes_contracts::ContractsResult<Vec<MessageRecord>> {
+        self.store.load_messages(session_id).await
+    }
 }
 
-/// [`run_turn_with`] returning the raw turn result (completion
-/// flags intact) for callers that must type completion
-/// themselves instead of receiving extracted text.
+/// One turn with the caller's transport, tools and configuration.
 #[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
 async fn run_turn_with_result(
     ctx: &ChatContext,
@@ -12421,7 +12426,7 @@ async fn run_turn_with_result(
     agent_cfg: AgentConfig,
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
-) -> Result<hermes_agent::TurnResult, String> {
+) -> Result<ChatTurnResult, String> {
     run_turn_with_result_steer(
         ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
     )
@@ -12439,7 +12444,7 @@ async fn run_turn_with_result_steer(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
     steer_inbox: Option<Arc<hermes_agent::SteerInbox>>,
-) -> Result<hermes_agent::TurnResult, String> {
+) -> Result<ChatTurnResult, String> {
     // Emergency stop gate on every runner path (the usage path
     // checks earlier too; the legacy runner reaches here
     // directly). Fail closed with the paused notice.
@@ -12448,8 +12453,30 @@ async fn run_turn_with_result_steer(
     }
     let session_id = SessionId::new(ctx.session_id.clone());
     let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
-    seed_system_once(ctx, &session_id, &tool_names).await?;
-    let mut agent = Agent::new(transport, ctx.store.clone(), registry, agent_cfg);
+    let cwd = if session_id.as_str().starts_with("cronjob-")
+        || session_id.as_str().starts_with("delegate-")
+    {
+        None
+    } else {
+        Some(match &ctx.gate_workspace {
+            Some(dir) => dir.clone(),
+            None => std::env::current_dir()
+                .map_err(|e| format!("cannot resolve chat working directory: {e}"))?,
+        })
+    };
+    seed_system_once(
+        ctx,
+        &session_id,
+        &tool_names,
+        &agent_cfg.source,
+        cwd.as_deref(),
+    )
+    .await?;
+    let session = Arc::new(ChatTurnSession {
+        store: ctx.store.clone(),
+        append_error: std::sync::Mutex::new(None),
+    });
+    let mut agent = Agent::new(transport, session.clone(), registry, agent_cfg);
     if let Some(inbox) = steer_inbox {
         agent = agent.with_steer_inbox(inbox);
     }
@@ -12463,7 +12490,11 @@ async fn run_turn_with_result_steer(
         .run_conversation_with_images(&session_id, user_text, images)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(result)
+    let persistence_error = session.append_error.lock().unwrap().take();
+    Ok(ChatTurnResult {
+        raw: result,
+        persistence_error,
+    })
 }
 
 fn is_exit_command(line: &str) -> bool {
@@ -12549,9 +12580,9 @@ async fn run_repl(ctx: &ChatContext, overrides: &ChatOverrides) -> Result<(), St
             owned_overrides.images.clear();
         }
         first_turn = false;
-        match run_one_turn_budgeted(ctx, &text, &owned_overrides).await {
-            Ok(reply) => {
-                println!("{reply}");
+        let outcome = run_one_turn_budgeted(ctx, &text, &owned_overrides).await;
+        match outcome.and_then(|result| result.write_text(std::io::stdout().lock())) {
+            Ok(()) => {
                 if ctx.runtime_footer_enabled {
                     println!(
                         "· model {} · profile {} · session {}",
@@ -14256,8 +14287,8 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
     let model_name = agent_cfg.model.clone();
 
     // Legacy runner: no prompt surface, so the gate wraps with a
-    // DenyPrompt (fail closed — see `run_one_turn`).
-    let outcome = run_turn_with(
+    // DenyPrompt (fail closed).
+    let outcome = run_turn_with_result(
         &ctx,
         &prompt,
         &[],
@@ -14273,14 +14304,12 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         None,
     )
     .await;
-    let (completed, exit) = match &outcome {
-        Ok(text) => {
-            println!("{text}");
-            (true, ExitCode::SUCCESS)
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            (false, ExitCode::FAILURE)
+    let completed = outcome.as_ref().is_ok_and(ChatTurnResult::completed);
+    let exit = match outcome.and_then(|result| result.write_text(std::io::stdout().lock())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
         }
     };
 
@@ -22340,7 +22369,7 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
         );
         let transport = chat_transport_for(ctx, None)?;
         let tool_names: Vec<String> = gated.list().iter().map(|s| s.name.clone()).collect();
-        seed_system_once(ctx, &SessionId::new(session_id), &tool_names).await?;
+        seed_system_once(ctx, &SessionId::new(session_id), &tool_names, "acp", None).await?;
         let mut config = chat_agent_config(ctx);
         config.source = "acp".to_owned();
         Ok(Agent::new(transport, ctx.store.clone(), gated, config)
@@ -23553,13 +23582,14 @@ mod tests {
         );
         assert!(!select(&["chat"], false, tty, true));
         assert!(select(&["chat", "--tui"], false, piped, false));
-        assert!(select(&[], true, piped, false));
+        assert!(select(&[], true, tty, false));
         assert!(!select(&["--tui", "chat", "--cli"], true, tty, false));
         assert!(!select(&["--cli", "chat", "--tui"], true, tty, false));
         std::fs::write(&paths.config, "display:\n  interface: ' TUI '\n").expect("config");
         assert!(select(&[], false, tty, true));
         for terminals in [piped, (true, false), (false, true)] {
             assert!(!select(&["chat"], false, terminals, false));
+            assert!(!select(&["chat"], true, terminals, false));
         }
         for args in [
             &["-q", "hello"][..],
@@ -24131,7 +24161,7 @@ mod tests {
             ]]);
             let registry = Arc::new(legacy_run_registry(&[]).expect("registry"));
             assert_eq!(
-                run_turn_with(
+                run_turn_with_result(
                     &ctx,
                     prompt,
                     &[],
@@ -24142,7 +24172,9 @@ mod tests {
                     None,
                 )
                 .await
-                .expect("send a turn"),
+                .expect("send a turn")
+                .completed_reply()
+                .expect("completed reply"),
                 "reply"
             );
             let messages = reader
@@ -24662,6 +24694,189 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn chat_turn_records_workspace_for_scoped_latest() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+
+        let home = tempfile::tempdir().expect("profile");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut ctx = seed_test_context(home.path());
+        let cwd = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        ctx.gate_workspace = Some(cwd.clone());
+        let db = home.path().join("state.db");
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::from_responses(vec![
+                NormalizedResponse::text("reply"),
+            ])),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config,
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        assert!(result.completed());
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::Latest, Some(&cwd)).expect("scoped resume"),
+            ctx.session_id
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_turn_shows_partial_but_cannot_be_delivered() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+
+        let home = tempfile::tempdir().expect("profile");
+        let ctx = seed_test_context(home.path());
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        config.max_length_continuations = 0;
+        let mut response = NormalizedResponse::text("the partial reply");
+        response.finish_reason = Some("length".to_owned());
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::from_responses(vec![response])),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config.clone(),
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        assert!(
+            !result.completed(),
+            "trajectory must be filed as incomplete"
+        );
+        assert!(
+            result
+                .completed_reply()
+                .expect_err("no delivery")
+                .contains("truncated")
+        );
+        let mut stdout = Vec::new();
+        assert!(
+            result
+                .write_text(&mut stdout)
+                .expect_err("nonzero text exit")
+                .contains("truncated")
+        );
+        assert_eq!(stdout, b"the partial reply\n");
+        let event = result.stream_result(&ctx.session_id, serde_json::json!({}), 0);
+        assert_eq!(event["exit_code"], 1);
+        assert_eq!(event["text"], "the partial reply");
+        assert_eq!(event["error"], "truncated");
+
+        config.max_iterations = 0;
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::new()),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config,
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        let mut stdout = Vec::new();
+        assert!(
+            result
+                .write_text(&mut stdout)
+                .expect_err("nonzero text exit")
+                .contains("budget_exhausted")
+        );
+        assert!(stdout.is_empty());
+        assert!(result.completed_reply().is_err());
+        let event = result.stream_result(&ctx.session_id, serde_json::json!({}), 0);
+        assert_eq!(event["exit_code"], 1);
+        assert_eq!(event["error"], "budget_exhausted");
+    }
+
+    #[tokio::test]
+    async fn unsaved_reply_is_stdout_and_the_store_error_is_stderr() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+
+        let home = tempfile::tempdir().expect("profile");
+        let ctx = seed_test_context(home.path());
+        ctx.store
+            .with_connection(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_assistant BEFORE INSERT ON messages
+                 WHEN NEW.role = 'assistant' BEGIN
+                    SELECT RAISE(ABORT, 'assistant write refused');
+                 END;",
+                )?;
+                Ok(())
+            })
+            .expect("install fixture trigger");
+        let mut config = chat_agent_config(&ctx);
+        config.stream = false;
+        let result = run_turn_with_result(
+            &ctx,
+            "hello",
+            &[],
+            Arc::new(FakeTransport::from_responses(vec![
+                NormalizedResponse::text("the assistant reply"),
+            ])),
+            Arc::new(legacy_run_registry(&[]).expect("registry")),
+            config,
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        let mut stdout = Vec::new();
+        let diagnostic = result
+            .write_text(&mut stdout)
+            .expect_err("nonzero text exit");
+        assert_eq!(stdout, b"the assistant reply\n");
+        assert!(
+            diagnostic.contains("assistant write refused"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("the assistant reply"), "{diagnostic}");
+        assert!(result.completed_reply().is_err());
+        let event = result.stream_result(&ctx.session_id, serde_json::json!({}), 0);
+        assert_eq!(event["exit_code"], 1);
+        assert_eq!(event["text"], "the assistant reply");
+        assert_eq!(event["error"], "session_persistence_failed");
+    }
+
+    #[test]
+    fn interrupted_turn_keeps_display_and_exit_behavior() {
+        for reply in [None, Some("partial".to_owned())] {
+            let result = ChatTurnResult {
+                raw: hermes_agent::TurnResult::interrupted(reply.clone(), 1, 0),
+                persistence_error: None,
+            };
+            let mut stdout = Vec::new();
+            assert_eq!(result.write_text(&mut stdout).is_ok(), reply.is_some());
+            assert_eq!(
+                stdout,
+                if reply.is_some() {
+                    b"partial\n".as_slice()
+                } else {
+                    b""
+                }
+            );
+            let event = result.stream_result("session", serde_json::json!({}), 0);
+            assert_eq!(event["exit_code"], 0);
+            assert!(event.get("error").is_none());
+            assert_eq!(event["text"], reply.unwrap_or_default());
+        }
+    }
+
     async fn seeded_system_contents(ctx: &ChatContext, session_id: &SessionId) -> Vec<String> {
         ctx.store
             .load_messages(session_id)
@@ -24685,11 +24900,11 @@ mod tests {
         std::fs::write(memories.join("USER.md"), "seed user marker fact").expect("write USER.md");
         let ctx = seed_test_context(home);
         let session_id = SessionId::new("seed-memory-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         // Second call is a no-op: the system row lands exactly once.
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed again");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24707,7 +24922,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = seed_test_context(dir.path());
         let session_id = SessionId::new("seed-absent-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24728,7 +24943,7 @@ mod tests {
         std::fs::write(memories.join("USER.md"), "seed user marker fact").expect("write USER.md");
         let ctx = seed_test_context(home);
         let session_id = SessionId::new("seed-corrupt-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24789,7 +25004,7 @@ mod tests {
         .expect("write config");
         let ctx = seed_test_context(home);
         let session_id = SessionId::new("seed-memory-disabled-test");
-        seed_system_once(&ctx, &session_id, &[])
+        seed_system_once(&ctx, &session_id, &[], "cli", None)
             .await
             .expect("seed");
         let systems = seeded_system_contents(&ctx, &session_id).await;
@@ -24907,7 +25122,7 @@ mod tests {
             let mut ctx = seed_test_context(home);
             ctx.context_length = Some(1000);
             ctx.session_id = session.to_owned();
-            seed_system_once(&ctx, &SessionId::new(session.to_owned()), &[])
+            seed_system_once(&ctx, &SessionId::new(session.to_owned()), &[], "cli", None)
                 .await
                 .expect("seed system");
             let big = "x".repeat(4000);
@@ -29665,20 +29880,63 @@ mod tests {
         std::fs::create_dir_all(&ws).expect("mkdir ws");
         {
             let holder = StoreHolder::open_own_db(&db).expect("open db");
-            for (id, title, started, cwd) in [
+            for (id, source, title, started, cwd) in [
                 (
                     "chat-demo",
+                    "tui",
                     "Alpha",
                     100.0f64,
                     ws.to_string_lossy().into_owned(),
                 ),
-                ("s-new", "Beta", 200.0f64, String::new()),
+                ("s-new", "oneshot", "Beta", 200.0f64, String::new()),
+                (
+                    "cronjob-old",
+                    "cli",
+                    "Old Cron",
+                    400.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "delegate-old",
+                    "cli",
+                    "Old Delegate",
+                    410.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "scheduled",
+                    "cron",
+                    "Scheduled",
+                    420.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "fork",
+                    "curator-fork",
+                    "Fork",
+                    430.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "child",
+                    "delegate",
+                    "Child",
+                    440.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
+                (
+                    "gateway-chat",
+                    "gateway",
+                    "Gateway",
+                    450.0,
+                    ws.to_string_lossy().into_owned(),
+                ),
             ] {
                 SessionRepo::ensure_session(
                     &holder,
                     &EnsureSessionRequest {
                         session_id: SessionId::new(id),
-                        source: "test".to_owned(),
+                        source: source.to_owned(),
                         parent_session_id: None,
                         model: None,
                         user_id: None,
@@ -29721,6 +29979,16 @@ mod tests {
             resolve_resume_session(&db, &ResumeRequest::ByName("alpha".to_owned()), None)
                 .expect("by title"),
             "chat-demo"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("scheduled".to_owned()), None)
+                .expect("automation session by ID"),
+            "scheduled"
+        );
+        assert_eq!(
+            resolve_resume_session(&db, &ResumeRequest::ByName("Gateway".to_owned()), None)
+                .expect("gateway session by title"),
+            "gateway-chat"
         );
         assert!(
             sessions_list_lines(&db, None, 20)
@@ -30250,26 +30518,24 @@ mod tests {
         assert!(err.contains("latest"), "{err}");
     }
 
-    #[test]
-    fn source_tag_stamps_created_session_row() {
+    #[tokio::test]
+    async fn source_tag_stamps_created_session_row() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = seed_test_context(dir.path());
-        ensure_chat_session_source(&ctx, "sess-source-test", Some("tool"));
+        let sid = SessionId::new("sess-source-test");
+        seed_system_once(&ctx, &sid, &[], "tool", Some(dir.path()))
+            .await
+            .expect("seed source");
+        seed_system_once(&ctx, &sid, &[], "cli", Some(dir.path()))
+            .await
+            .expect("reuse session");
         use hermes_store::SessionRepo as _;
         let row = ctx
             .store
-            .load_session(&SessionId::new("sess-source-test".to_owned()))
+            .load_session(&sid)
             .expect("load")
             .expect("row stamped");
         assert_eq!(row.source, "tool");
-        // No tag: no row created by the helper.
-        ensure_chat_session_source(&ctx, "sess-no-tag", None);
-        assert!(
-            ctx.store
-                .load_session(&SessionId::new("sess-no-tag".to_owned()))
-                .expect("load")
-                .is_none()
-        );
     }
 
     #[test]

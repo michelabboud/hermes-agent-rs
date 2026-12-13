@@ -481,8 +481,9 @@ fn trajectory_tool_call_turn(msg: &TrajectoryMessageInput, calls: &[Value]) -> S
 
 /// Python `_trajectory_tool_responses` (`agent_runtime_helpers.py:147-171`):
 /// collect `<tool_response>` blocks for the tool run starting at
-/// `start`. Names match positionally against `calls` (never by id);
-/// JSON-looking content is decoded and re-dumped compactly. Returns
+/// `start`. Match names by call ID when available, with positional
+/// matching for older data without IDs. JSON-looking content is
+/// decoded and re-dumped compactly. Returns
 /// the blocks plus the index just past the run.
 fn trajectory_tool_responses(
     calls: &[Value],
@@ -491,6 +492,13 @@ fn trajectory_tool_responses(
 ) -> (Vec<String>, usize) {
     let mut blocks = Vec::new();
     let mut j = start;
+    fn call_id(call: &Value) -> Option<&str> {
+        call.get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+    }
+
+    let has_call_ids = calls.iter().any(|call| call_id(call).is_some());
     while j < messages.len() && messages[j].role == "tool" {
         let tool_msg = &messages[j];
         let content_value: Value = match &tool_msg.content {
@@ -504,8 +512,11 @@ fn trajectory_tool_responses(
                 }
             }
         };
-        let tool_name = calls
-            .get(blocks.len())
+        let call = match tool_msg.tool_call_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) if has_call_ids => calls.iter().find(|call| call_id(call) == Some(id)),
+            _ => calls.get(blocks.len()),
+        };
+        let tool_name = call
             .and_then(tool_call_function)
             .and_then(|function| function.get("name"))
             .and_then(Value::as_str)
@@ -896,6 +907,31 @@ Example:
                 .1
                 .contains(r#"{"tool_call_id": "c1", "name": "read_file", "content": "file body"}"#)
         );
+    }
+
+    #[test]
+    fn tool_results_follow_ids_when_reordered_or_missing() {
+        let calls = [
+            json!({"id": "first", "name": "read_file"}),
+            json!({"id": "second", "name": "search_files"}),
+        ];
+        let result = |id: Option<&str>| TrajectoryMessageInput {
+            tool_call_id: id.map(str::to_owned),
+            ..msg("tool", Some("result"))
+        };
+        let results = [result(Some("second")), result(Some("unmatched"))];
+        let (blocks, _) = trajectory_tool_responses(&calls, &results, 0);
+        assert!(blocks[0].contains(r#""name": "search_files""#));
+        assert!(blocks[1].contains(r#""name": "unknown""#));
+
+        let (blocks, _) = trajectory_tool_responses(&calls, &[result(None)], 0);
+        assert!(blocks[0].contains(r#""name": "read_file""#));
+        let (blocks, _) = trajectory_tool_responses(
+            &[json!({"name": "read_file"})],
+            &[result(Some("legacy"))],
+            0,
+        );
+        assert!(blocks[0].contains(r#""name": "read_file""#));
     }
 
     #[test]

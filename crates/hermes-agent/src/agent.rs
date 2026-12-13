@@ -1162,13 +1162,20 @@ impl Agent {
         } else {
             REASON_SESSION_PERSISTENCE_FAILED
         };
+        let turn_exit_reason = if partial_response.is_some() {
+            reason.to_owned()
+        } else {
+            // There is no assistant text to carry on this failure path.
+            // Keep the diagnostic available to callers through the exit reason.
+            format!("{reason}: {err}")
+        };
         TurnResult {
-            final_response: partial_response.or_else(|| Some(err.to_string())),
+            final_response: partial_response,
             api_calls,
             completed: false,
             failed: true,
             interrupted: false,
-            turn_exit_reason: reason.to_owned(),
+            turn_exit_reason,
             messages_len,
         }
     }

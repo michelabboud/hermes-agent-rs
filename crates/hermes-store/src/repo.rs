@@ -169,19 +169,21 @@ fn coerce_timestamp(value: f64, fallback: f64) -> f64 {
 
 /// Keep-existing session upsert (Python `insert_session_row_in_transaction`,
 /// contract-fields subset). `model`/`user_id`/`session_key`/
-/// `parent_session_id` fill only NULLs; `source` replaces only the
+/// `parent_session_id` fill only NULLs; `cwd` fills an unset value;
+/// `source` replaces only the
 /// `unknown` accounting placeholder; `created_source` follows the
 /// unset-values rule (`''`/`unknown`/`local` never stamp over a real
 /// source, and `local` never stamps at all).
 const ENSURE_SESSION_SQL: &str = r#"INSERT INTO sessions (
-    id, source, created_source, user_id, session_key, parent_session_id, model, started_at
-) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7)
+    id, source, created_source, user_id, session_key, parent_session_id, model, started_at, cwd
+) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
  ON CONFLICT(id) DO UPDATE SET
     source = CASE WHEN sessions.source = 'unknown' THEN excluded.source ELSE sessions.source END,
     model = COALESCE(sessions.model, excluded.model),
     user_id = COALESCE(sessions.user_id, excluded.user_id),
     session_key = COALESCE(sessions.session_key, excluded.session_key),
     parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
+    cwd = COALESCE(NULLIF(sessions.cwd, ''), excluded.cwd, sessions.cwd),
     created_source = CASE WHEN COALESCE(sessions.created_source, '') IN ('', 'unknown', 'local')
         THEN COALESCE(NULLIF(excluded.created_source, 'local'), sessions.created_source)
         ELSE sessions.created_source END"#;
@@ -366,8 +368,14 @@ pub(crate) fn load_user_turns_on_conn(
     Ok(out)
 }
 
-impl SessionRepo for StoreHolder {
-    fn ensure_session(&self, request: &EnsureSessionRequest) -> StoreResult<SessionRecord> {
+impl StoreHolder {
+    /// Ensure the session and fill its working directory if one was supplied
+    /// and the row does not already carry a directory.
+    pub fn ensure_session_with_cwd(
+        &self,
+        request: &EnsureSessionRequest,
+        cwd: Option<&std::path::Path>,
+    ) -> StoreResult<SessionRecord> {
         if request.session_id.as_str().is_empty() {
             return Err(invalid_input("session_id must be non-empty"));
         }
@@ -408,10 +416,17 @@ impl SessionRepo for StoreHolder {
                     request.parent_session_id.as_ref().map(|id| id.as_str()),
                     request.model,
                     now_epoch(),
+                    cwd.map(|dir| dir.to_string_lossy()),
                 ],
             )?;
             stored_session_record(conn, &session_id, created)
         })
+    }
+}
+
+impl SessionRepo for StoreHolder {
+    fn ensure_session(&self, request: &EnsureSessionRequest) -> StoreResult<SessionRecord> {
+        self.ensure_session_with_cwd(request, None)
     }
 
     fn load_session(&self, session_id: &SessionId) -> StoreResult<Option<SessionRecord>> {
@@ -666,6 +681,43 @@ mod tests {
             tool_call_id: None,
             timestamp: 0.0,
             message_uid: None,
+        }
+    }
+
+    #[test]
+    fn session_working_directory_is_filled_once() {
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StoreHolder::open_own_db(&dir.path().join("state.db")).expect("store");
+        let request = |id| EnsureSessionRequest {
+            session_id: SessionId::new(id),
+            source: "cli".to_owned(),
+            parent_session_id: None,
+            model: None,
+            user_id: None,
+            session_key: None,
+        };
+        let new = request("fresh");
+        let legacy = request("legacy");
+        store.ensure_session(&legacy).expect("legacy session");
+        for request in [&new, &legacy] {
+            store
+                .ensure_session_with_cwd(request, Some(Path::new("/original")))
+                .expect("record cwd");
+            store
+                .ensure_session_with_cwd(request, Some(Path::new("/other")))
+                .expect("resume elsewhere");
+            let saved: String = store
+                .with_connection(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT cwd FROM sessions WHERE id = ?1",
+                        [request.session_id.as_str()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("read cwd");
+            assert_eq!(saved, "/original");
         }
     }
 

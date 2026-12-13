@@ -3994,12 +3994,14 @@ impl hermes_agent::TurnObserver for ChannelObserver {
     }
 }
 
+type ChatTurnCompletion = Result<(super::ChatTurnResult, Option<usize>), String>;
+
 /// Spawn one chat turn on a cloned context (session/model
-/// overrides applied), reporting `(reply, ctx estimate)`; live
+/// overrides applied), reporting the outcome and context estimate. Live
 /// fragments stream through `live_tx`'s observer.
 #[allow(clippy::too_many_arguments)] // runner plumbing bundle, mirrors prior call shape
 fn spawn_turn(
-    turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
+    turn_tx: &mpsc::Sender<ChatTurnCompletion>,
     live_tx: &mpsc::Sender<LiveEvent>,
     approval_tx: &mpsc::Sender<super::approval::PendingApprovalRequest>,
     clarify_tx: &mpsc::Sender<super::approval::PendingClarifyRequest>,
@@ -17962,7 +17964,7 @@ fn dispatch_slash<W: Write>(
     text: &str,
     session_override: &mut Option<String>,
     model_override: &mut Option<String>,
-    turn_tx: &mpsc::Sender<Result<(String, Option<usize>), String>>,
+    turn_tx: &mpsc::Sender<ChatTurnCompletion>,
     live_tx: &mpsc::Sender<LiveEvent>,
     approval_tx: &mpsc::Sender<super::approval::PendingApprovalRequest>,
     clarify_tx: &mpsc::Sender<super::approval::PendingClarifyRequest>,
@@ -21045,7 +21047,7 @@ async fn run_loop<W: Write>(
     let reader_shutdown = shutdown.clone();
     let key_handle = tokio::task::spawn_blocking(move || produce_keys(key_tx, reader_shutdown));
 
-    let (turn_tx, mut turn_rx) = mpsc::channel::<Result<(String, Option<usize>), String>>(4);
+    let (turn_tx, mut turn_rx) = mpsc::channel::<ChatTurnCompletion>(4);
     // Background notices (`/connect`, `/update`) stream in as
     // system lines; the kept sender keeps `recv` from ever
     // reporting a closed channel while the loop runs.
@@ -21435,69 +21437,54 @@ async fn run_loop<W: Write>(
                 app.pending_approval = None;
                 app.pending_clarify = None;
                 current_cancel = None;
-                // Driver inputs captured before the arm consumes
-                // the result (suppressed = steered/force-sent,
-                // interrupted = token taken, reply = Ok text).
                 let suppressed = pending_steer.is_some() || force_pending.is_some();
                 let interrupted_now = turn_interrupted;
                 turn_interrupted = false;
-                let driver_reply: Option<String> = match &maybe_turn {
-                    Some(Ok((reply, _))) => Some(reply.clone()),
+                let driver_reply = match &maybe_turn {
+                    Some(Ok((turn, _))) if turn.completed() => turn.reply_text().map(str::to_owned),
                     _ => None,
                 };
-                let driver_ok = matches!(maybe_turn, Some(Ok(_)));
-                // `/cron run` settle inputs, captured before the
-                // match consumes the result: a steered/force-sent or
-                // interrupted cron turn settles as cancelled-failed;
-                // a plain Ok settles delivered; a plain Err settles
-                // failed with the turn's error text.
-                let cron_settle: Option<(bool, Option<String>)> =
-                    if app.pending_cron_run.is_some() {
-                        if suppressed || interrupted_now {
-                            Some((false, Some("cancelled".to_owned())))
-                        } else {
-                            match &maybe_turn {
-                                Some(Ok(_)) => Some((true, None)),
-                                Some(Err(error)) => Some((false, Some(error.clone()))),
-                                None => None,
-                            }
-                        }
+                let driver_ok = driver_reply.is_some();
+                let cron_settle = if app.pending_cron_run.is_some() {
+                    if suppressed || interrupted_now {
+                        Some((false, Some("cancelled".to_owned())))
                     } else {
-                        None
-                    };
+                        match &maybe_turn {
+                            Some(Ok((turn, _))) if turn.completed() => Some((true, None)),
+                            Some(Ok((turn, _))) => Some((false, turn.completed_reply().err())),
+                            Some(Err(error)) => Some((false, Some(error.clone()))),
+                            None => None,
+                        }
+                    }
+                } else {
+                    None
+                };
                 match maybe_turn {
-                    Some(Ok((reply, used))) => {
-                        if pending_steer.is_some() || force_pending.is_some() {
-                            // Steered/force-sent turn: suppress the
-                            // cancelled reply; the loop-top drain
-                            // undoes and resubmits.
-                            app.finish_turn();
-                        } else {
-                            let display_reply =
-                                if app.runtime_footer_enabled {
-                                    attach_runtime_footer(
-                                        &reply,
-                                        &app.model_name,
-                                        used,
-                                        app.context_length,
-                                        app.busy_elapsed(),
-                                    )
-                                } else {
-                                    reply.clone()
-                                };
+                    Some(Ok((turn, used))) if !suppressed => {
+                        if let Some(reply) = turn.reply_text() {
+                            let display_reply = if app.runtime_footer_enabled {
+                                attach_runtime_footer(
+                                    reply,
+                                    &app.model_name,
+                                    used,
+                                    app.context_length,
+                                    app.busy_elapsed(),
+                                )
+                            } else {
+                                reply.to_owned()
+                            };
                             app.append_reply(&display_reply);
                             if used.is_some() {
                                 app.ctx_used = used;
                             }
                         }
-                    }
-                    Some(Err(error)) => {
-                        if pending_steer.is_some() || force_pending.is_some() {
-                            app.finish_turn();
-                        } else {
+                        if let Some(error) = turn.text_error() {
                             app.append_error(&error);
                         }
                     }
+                    Some(Err(error)) if !suppressed => app.append_error(&error),
+                    // The loop-top drain undoes a suppressed turn before resubmitting.
+                    Some(_) => app.finish_turn(),
                     // The sender half is held for the whole loop, so
                     // a closed channel means the loop cannot go on.
                     None => break 'outer,
