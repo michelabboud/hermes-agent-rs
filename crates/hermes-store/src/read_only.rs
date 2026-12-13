@@ -17,7 +17,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
-use crate::coordination::{DbPath, LockFile, LockMode, OPEN_PATIENCE, admit, try_store_lock};
+use crate::coordination::{
+    DbPath, LockFile, LockMode, OPEN_PATIENCE, admit, admit_reader, try_store_lock,
+};
 use crate::file_access::SqliteConnection;
 use crate::readiness::inspect;
 use crate::repo::{
@@ -95,14 +97,16 @@ impl ReadOnlyStore {
     ///
     /// Errors when `path` does not exist (never-create), when it is
     /// the Python live default DB, or when SQLite cannot open it
-    /// read-only.
+    /// read-only. Waits out a restore that is replacing the file.
     pub fn open_read_only(path: &Path) -> StoreResult<Self> {
+        let admission = admit_reader(&existing_db(path)?)?;
+        // A restore may have replaced the file while this waited.
         let db = existing_db(path)?;
         let (conn, _) = db.open(OpenFlags::SQLITE_OPEN_READ_ONLY, READ_BUSY_TIMEOUT)?;
         Ok(Self {
             path: path.to_path_buf(),
             conn,
-            _shared_lock: None,
+            _shared_lock: admission.shared,
         })
     }
 

@@ -70,13 +70,10 @@ pub trait GoalsTurnPort: Send + Sync {
         prompt: &str,
     ) -> Result<String, String>;
     /// Turn over the watcher cycle's already-open `state.db`
-    /// holder. The watcher holds the profile's writer lock for
-    /// the whole cycle, so a turn that opens a second holder for
-    /// the same file waits out the 20 s lock patience and fails;
-    /// production-shaped ports MUST run through this shared
-    /// holder (see `run_unattended_turn_with_store`). The default
-    /// forwards to [`Self::run_turn`] for seams whose turns never
-    /// open `state.db` themselves.
+    /// holder, so one cycle opens the store once (see
+    /// `run_unattended_turn_with_store`). The default forwards to
+    /// [`Self::run_turn`] for seams whose turns never open
+    /// `state.db` themselves.
     fn run_turn_with_store(
         &self,
         info: &ProfileInfo,
@@ -140,9 +137,8 @@ impl GoalsTurnPort for ProductionGoalsTurnPort {
             .build()
             .map_err(|e| format!("cannot build turn runtime: {e}"))?;
         let secrets = info.secrets(&self.env_snapshot);
-        // With a shared cycle holder the turn runs on it directly
-        // (no second open against the watcher's writer lock);
-        // without one it opens the profile's own holder as before.
+        // With a shared cycle holder the turn runs on it directly;
+        // without one it opens the profile's own holder.
         let turn = match store {
             Some(holder) => {
                 runtime.block_on(hermes_agent::turn_factory::run_unattended_turn_with_store(
@@ -197,8 +193,7 @@ pub type GateRunnerFactory =
 /// Per-profile `state_meta` store factory.
 pub type GoalsStoreFactory<S> = dyn Fn(&ProfileInfo) -> Result<S, String> + Send + Sync;
 /// Extracts a cycle store's shared `StoreHolder` (the holder the
-/// store wraps) so turns run on it instead of opening a second
-/// holder against the cycle's writer lock.
+/// store wraps) so turns run on it instead of opening a second one.
 pub type SharedHolderExtractor<S> =
     dyn Fn(&S) -> Option<Arc<hermes_store::StoreHolder>> + Send + Sync;
 
@@ -586,7 +581,7 @@ pub fn production_gate_factory_with_env_snapshot(
 /// through the goals `state_meta` adapter.
 pub fn production_store_factory() -> Arc<GoalsStoreFactory<StateMetaHolder>> {
     Arc::new(|info: &ProfileInfo| -> Result<StateMetaHolder, String> {
-        hermes_store::StoreHolder::open_own_db(&info.home.join("state.db"))
+        hermes_store::StoreHolder::open(&info.home.join("state.db"))
             .map(|holder| StateMetaHolder::new(Arc::new(holder)))
             .map_err(|e| e.to_string())
     })
@@ -648,8 +643,7 @@ pub struct GoalsWatcher<S: StateMetaStore + Clone + 'static> {
     store_factory: Arc<GoalsStoreFactory<S>>,
     /// Extracts the cycle store's shared `StoreHolder` (the same
     /// holder the store wraps) so goal/loop turns run on it via
-    /// `run_turn_with_store` instead of opening a second holder
-    /// against the writer lock this cycle already holds.
+    /// `run_turn_with_store` instead of opening a second one.
     /// `None` for seams whose turns never open `state.db`.
     holder_of: Arc<SharedHolderExtractor<S>>,
     turn_port: Arc<dyn GoalsTurnPort>,
@@ -689,10 +683,7 @@ impl GoalsWatcher<StateMetaHolder> {
             root,
             python_root,
             store_factory: production_store_factory(),
-            // Production turns share the cycle's holder: the
-            // watcher holds state.db's writer lock across the
-            // cycle, so a turn opening its own holder would wait
-            // out the 20 s lock patience and fail every turn.
+            // Production turns share the cycle's holder.
             holder_of: Arc::new(|store: &StateMetaHolder| Some(store.holder().clone())),
             turn_port: Arc::new(ProductionGoalsTurnPort::new(env_snapshot.clone())),
             judge: Arc::new(move |info, state, reply, now| {
@@ -888,9 +879,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             };
             // No fake firing: evaluation below only ever sees a
             // reply a real turn seam actually returned. The turn
-            // runs on the cycle's shared holder (this cycle holds
-            // state.db's writer lock; a second open would wait
-            // out the lock patience and fail).
+            // runs on the cycle's shared holder.
             let reply = match self.turn_port.run_turn_with_store(
                 info,
                 session_id,
@@ -1176,15 +1165,13 @@ mod tests {
     }
 
     fn seed_goal(root: &Path, session: &str, text: &str, max_turns: i64) {
-        let holder =
-            hermes_store::StoreHolder::open_own_db(&root.join("state.db")).expect("holder");
+        let holder = hermes_store::StoreHolder::open(&root.join("state.db")).expect("holder");
         let goals = hermes_goals::GoalStore::new(StateMetaHolder::new(Arc::new(holder)));
         goals.create_goal(session, text, max_turns, 10.0).unwrap();
     }
 
     fn load_goal(root: &Path, session: &str) -> hermes_goals::GoalState {
-        let holder =
-            hermes_store::StoreHolder::open_own_db(&root.join("state.db")).expect("holder");
+        let holder = hermes_store::StoreHolder::open(&root.join("state.db")).expect("holder");
         hermes_goals::GoalStore::new(StateMetaHolder::new(Arc::new(holder)))
             .get_goal(session)
             .unwrap()
@@ -1290,7 +1277,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+            let holder = hermes_store::StoreHolder::open(&root.join("state.db")).unwrap();
             let loops = LoopStore::new(StateMetaHolder::new(Arc::new(holder)));
             loops
                 .set_loop(
@@ -1313,7 +1300,7 @@ mod tests {
         // Same instant again: not due until the interval passes.
         let report = watcher.tick_cycle_at(100.0);
         assert_eq!(report.loops_driven, 0);
-        let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+        let holder = hermes_store::StoreHolder::open(&root.join("state.db")).unwrap();
         let state = LoopStore::new(StateMetaHolder::new(Arc::new(holder)))
             .get_loop("sess-loop")
             .unwrap()
@@ -1326,7 +1313,7 @@ mod tests {
     /// session, append the prompt, load it back) and never opens
     /// a second holder. The plain `run_turn` path refuses, so a
     /// watcher that fails to share the cycle holder fails loudly
-    /// here instead of silently contending for the writer lock.
+    /// here instead of silently opening a second holder.
     #[derive(Clone, Default)]
     struct SharedHolderTurnPort {
         holder_paths: Arc<Mutex<Vec<PathBuf>>>,
@@ -1444,7 +1431,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+            let holder = hermes_store::StoreHolder::open(&root.join("state.db")).unwrap();
             let loops = LoopStore::new(StateMetaHolder::new(Arc::new(holder)));
             loops
                 .set_loop(
@@ -1459,9 +1446,7 @@ mod tests {
         let bare_calls = turn.bare_calls.clone();
         let judged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let mut watcher = sharing_watcher(root.clone(), turn, scripted_judge(vec![], judged));
-        // The watcher holds state.db's writer lock for the whole
-        // cycle; the turn must complete on the shared holder, not
-        // contend for a second open (20 s patience, then failure).
+        // The turn runs on the cycle's holder, not a second one.
         let report = watcher.tick_cycle_at(100.0);
         assert_eq!(report.loops_driven, 1, "{report:?}");
         assert_eq!(
@@ -1474,7 +1459,7 @@ mod tests {
             &[root.join("state.db")],
             "turn ran on the cycle store's own holder"
         );
-        let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+        let holder = hermes_store::StoreHolder::open(&root.join("state.db")).unwrap();
         let state = LoopStore::new(StateMetaHolder::new(Arc::new(holder)))
             .get_loop("sess-loop")
             .unwrap()
@@ -1514,8 +1499,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         seed_goal(&root, "sess1", "ship it", 20);
         let drivers = {
-            let holder =
-                Arc::new(hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap());
+            let holder = Arc::new(hermes_store::StoreHolder::open(&root.join("state.db")).unwrap());
             LoopStore::new(StateMetaHolder::new(holder.clone()))
                 .set_loop(
                     "sess-loop",
@@ -1548,7 +1532,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         seed_goal(&root, "sess1", "ship it", 20);
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap();
+            let holder = hermes_store::StoreHolder::open(&root.join("state.db")).unwrap();
             let loops = LoopStore::new(StateMetaHolder::new(Arc::new(holder)));
             loops
                 .set_loop(

@@ -1,6 +1,8 @@
 //! Shared and exclusive holders for the session database.
 //!
-//! [`StoreHolder::open_own_db`] opens *only* the path it is given (tests
+//! [`StoreHolder::open`] is the everyday opener: any number of processes
+//! share the store. [`StoreHolder::open_own_db`] keeps it to one process.
+//! It opens *only* the path it is given (tests
 //! pass throwaway paths inside `tempfile::TempDir`s; never a Python-owned
 //! database — [`guard_owned_db_path`] refuses the Python live DB
 //! lexically and after canonicalization, plus any existing file that
@@ -249,6 +251,12 @@ fn sleep_before_retry(started: Instant, patience_s: f64) -> bool {
     Instant::now() < deadline
 }
 
+/// How long an everyday open waits for a process that has the store alone.
+const IN_USE_PATIENCE: Duration = Duration::from_secs(5);
+const IN_USE_POLL: Duration = Duration::from_millis(50);
+const EXCLUSIVE_IN_USE: &str = "another Hermes process needs it to itself, such as a restore or a version \
+     older than 0.19.38. Close that process or wait for it to finish";
+
 impl StoreHolder {
     /// Open (creating if absent) the owned database at `path` and initialize
     /// its schema to SCHEMA35.
@@ -297,6 +305,28 @@ impl StoreHolder {
         Ok(Self::new(path, conn, lock, false))
     }
 
+    /// Open the owned session store for everyday use, next to any other
+    /// process that has it open.
+    ///
+    /// Another process can hold the store alone for a moment, to set it up or
+    /// to replace it, so this waits briefly before reporting it in use. A
+    /// store whose layout cannot be made ready for sharing is opened alone.
+    pub fn open(path: &Path) -> StoreResult<Self> {
+        let deadline = Instant::now() + IN_USE_PATIENCE;
+        loop {
+            match Self::open_shared_db(path) {
+                // A restore that finished meanwhile shows up as a replaced file.
+                Err(StoreError::StoreInUse { .. } | StoreError::FileReplaced { .. })
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(IN_USE_POLL);
+                }
+                Err(StoreError::SetupIncomplete { .. }) => return Self::open_own_db(path),
+                result => return result,
+            }
+        }
+    }
+
     /// Open an owned session store with a shared lifetime lock.
     ///
     /// A ready store is inspected without schema writes. If setup is required,
@@ -311,12 +341,7 @@ impl StoreHolder {
         let mut expected_lock = None;
         let mut reason = String::new();
         for pass in 0..=MAX_SETUP_PASSES {
-            let shared = try_store_lock(
-                &db,
-                LockMode::Shared,
-                "exclusive access is active; a shared open cannot proceed",
-                expected_lock,
-            )?;
+            let shared = try_store_lock(&db, LockMode::Shared, EXCLUSIVE_IN_USE, expected_lock)?;
             expected_lock = Some(shared.identity());
             db.recheck(false)?;
             if db.exists() {
@@ -351,7 +376,7 @@ impl StoreHolder {
             let exclusive = try_store_lock(
                 &db,
                 LockMode::Exclusive,
-                "setup needed; shared or exclusive access is active",
+                "it must be prepared for this version, which needs every other Hermes process closed first",
                 expected_lock,
             )?;
             db.recheck(false)?;

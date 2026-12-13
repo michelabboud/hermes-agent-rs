@@ -2572,7 +2572,7 @@ pub async fn delete_session(
     if !db.exists() {
         return not_found("no such session");
     }
-    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+    let holder = match hermes_store::StoreHolder::open(&db) {
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
@@ -2670,7 +2670,7 @@ fn bulk_delete_sessions_inner(
     if !db.exists() || ids.is_empty() {
         return Json(json!({ "ok": true, "deleted": 0, "skipped_active": [] })).into_response();
     }
-    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+    let holder = match hermes_store::StoreHolder::open(&db) {
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
@@ -2765,7 +2765,7 @@ pub async fn delete_empty_sessions(
     if !db.exists() {
         return Json(json!({ "ok": true, "deleted": 0 })).into_response();
     }
-    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+    let holder = match hermes_store::StoreHolder::open(&db) {
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
@@ -2803,7 +2803,7 @@ pub async fn owner_backfill_sessions(
     if !db.exists() {
         return Json(json!({ "ok": true, "stamped": 0, "profile": stamp })).into_response();
     }
-    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+    let holder = match hermes_store::StoreHolder::open(&db) {
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
@@ -2971,7 +2971,7 @@ pub async fn patch_session(
     if !db.exists() {
         return not_found("no such session");
     }
-    let holder = match hermes_store::StoreHolder::open_own_db(&db) {
+    let holder = match hermes_store::StoreHolder::open(&db) {
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
@@ -5863,10 +5863,9 @@ mod tests {
 
     /// Seed sessions/messages into a TempDir home's own state.db.
     fn seed_store(home: &Path, sessions: &[(&str, &str)], messages: &[(&str, &str, &str)]) {
-        let holder =
-            hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+        let holder = hermes_store::StoreHolder::open(&home.join("state.db")).expect("holder");
         holder
-            .with_connection(|conn| {
+            .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                 for (id, source) in sessions {
                     conn.execute(
                         "INSERT INTO sessions (id, source, started_at) VALUES (?1, ?2, 1000.0)",
@@ -6029,10 +6028,10 @@ mod tests {
             &[("a", "user", "hello a"), ("child", "user", "hello child")],
         );
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute(
                         "UPDATE sessions SET parent_session_id = 'a' WHERE id = 'child'",
                         [],
@@ -6125,10 +6124,10 @@ mod tests {
             .expect("clock")
             .as_secs_f64();
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute(
                         "UPDATE messages SET timestamp = ?1 WHERE session_id = 'live'",
                         [now],
@@ -6160,10 +6159,10 @@ mod tests {
         // predicate alone would allow deletion; while THIS session
         // has a registered in-flight turn it is still fenced.
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute("UPDATE sessions SET ended_at = ?1 WHERE id = 'live'", [now])?;
                     Ok(())
                 })
@@ -6215,10 +6214,9 @@ mod tests {
             .expect("clock")
             .as_secs_f64();
         for home in [dir.path().to_path_buf(), other_home.clone()] {
-            let holder =
-                hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+            let holder = hermes_store::StoreHolder::open(&home.join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute("UPDATE sessions SET ended_at = ?1", [now - 3600.0])?;
                     Ok(())
                 })
@@ -6291,10 +6289,10 @@ mod tests {
         let state = test_state(dir.path());
         seed_store(dir.path(), &[("busy", "tui"), ("idle", "tui")], &[]);
         let claim = {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute("UPDATE sessions SET ended_at = 1.0, message_count = 0", [])?;
                     Ok(())
                 })
@@ -6338,10 +6336,10 @@ mod tests {
             .expect("clock")
             .as_secs_f64();
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute("UPDATE sessions SET ended_at = ?1", [now - 3600.0])?;
                     Ok(())
                 })
@@ -6417,10 +6415,10 @@ mod tests {
             &[],
         );
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute("UPDATE sessions SET profile_name = '' WHERE id = 's2'", [])?;
                     conn.execute(
                         "UPDATE sessions SET profile_name = 'other' WHERE id = 's3'",
@@ -6850,10 +6848,10 @@ mod tests {
             ],
         );
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
-                .expect("holder");
+            let holder =
+                hermes_store::StoreHolder::open(&dir.path().join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute(
                         "UPDATE sessions SET message_count = 3, \
                          title = 'thing', input_tokens = 200, output_tokens = 100, \

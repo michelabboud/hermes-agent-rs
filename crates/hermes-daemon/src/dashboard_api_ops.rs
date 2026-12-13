@@ -645,7 +645,7 @@ async fn run_backup(
         }
     };
     let output = backups.join(&file_name);
-    let holder = match hermes_store::StoreHolder::open_own_db(&db_path) {
+    let holder = match hermes_store::StoreHolder::open(&db_path) {
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
@@ -1540,8 +1540,7 @@ mod tests {
     }
 
     fn insert_session(home: &Path, id: &str, source: &str, model: &str, started_at: f64) {
-        let holder =
-            hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+        let holder = hermes_store::StoreHolder::open(&home.join("state.db")).expect("holder");
         let sql = format!(
             "INSERT INTO sessions (id, source, model, billing_provider, started_at, \
              input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, \
@@ -1550,7 +1549,7 @@ mod tests {
              'testprov', {started_at}, 100, 50, 10, 5, 0.25, 0.25, 3, 2, 7, {started_at})"
         );
         holder
-            .with_connection(|conn| {
+            .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                 conn.execute_batch(&sql).expect("insert session");
                 Ok(())
             })

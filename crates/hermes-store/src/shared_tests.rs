@@ -149,7 +149,7 @@ fn child() {
         }
         "shared refuses" => match StoreHolder::open_shared_db(&path) {
             Err(StoreError::StoreInUse { detail, .. }) => {
-                assert!(detail.contains("exclusive access"), "{detail}");
+                assert!(detail.contains("needs it to itself"), "{detail}");
             }
             Err(err) => panic!("expected store in use, got {err}"),
             Ok(_) => panic!("shared open should refuse"),
@@ -539,11 +539,16 @@ fn maintenance_is_bounded_during_arrivals_and_excludes_other_maintenance() {
     let mut other = Process::start("maintenance refuses", &path, None);
     other.go();
     other.finish();
-    let mut opener = Process::start("shared refuses", &path, None);
+    // A chat that starts now waits and then opens.
+    let mut opener = Process::start("shared", &path, Some(("admission busy", &path)));
     opener.go();
-    opener.finish();
+    opener.event("admission busy");
     operator.go();
     operator.finish();
+    opener.go();
+    opener.event("opened");
+    opener.go();
+    opener.finish();
 }
 
 #[test]
@@ -638,7 +643,7 @@ fn incomplete_schema_refuses_setup_during_shared_use_then_repairs() {
     let started = Instant::now();
     assert!(matches!(
         StoreHolder::open_shared_db(&path),
-        Err(StoreError::StoreInUse { detail, .. }) if detail.contains("setup needed")
+        Err(StoreError::StoreInUse { detail, .. }) if detail.contains("must be prepared")
     ));
     assert!(started.elapsed() < Duration::from_secs(2));
     drop(holder);
@@ -1133,4 +1138,75 @@ fn one_process_drives_a_goal_and_turns_still_run() {
     );
     drop(driver);
     assert!(gateway.claim_goal_driver(&sid).unwrap().is_some());
+}
+
+#[test]
+fn everyday_opens_share_and_wait_out_a_short_exclusive_use() {
+    let (_dir, path) = fixture();
+    let first = StoreHolder::open(&path).expect("creates the store");
+    let second = StoreHolder::open(&path).expect("joins at once");
+    assert!(
+        StoreMaintenanceGuard::try_acquire(&path).is_err(),
+        "a chat keeps maintenance out"
+    );
+    drop((first, second));
+
+    let guard = StoreMaintenanceGuard::try_acquire(&path).unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|reader| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                if reader == 0 {
+                    ReadOnlyStore::open_read_only(&path).map(drop)
+                } else {
+                    StoreHolder::open(&path).map(drop)
+                }
+            })
+        })
+        .collect();
+    // Replace the file the way a restore does, while both are waiting.
+    let copy = path.with_file_name("restored.db");
+    std::fs::copy(&path, &copy).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(waiting.iter().all(|thread| !thread.is_finished()));
+    std::fs::rename(&copy, &path).unwrap();
+    drop(guard);
+    for thread in waiting {
+        thread.join().unwrap().expect("opens the restored store");
+    }
+}
+
+#[test]
+fn a_store_held_by_an_older_version_can_still_be_read() {
+    let (_dir, path) = fixture();
+    let older = StoreHolder::open_own_db(&path).unwrap();
+    let sid = seed_session(&older);
+    let reader = ReadOnlyStore::open_read_only(&path).unwrap();
+    assert!(reader.load_session(&sid).unwrap().is_some());
+}
+
+#[test]
+fn a_backup_finishes_while_another_chat_keeps_writing() {
+    let (dir, path) = fixture();
+    let holder = StoreHolder::open(&path).unwrap();
+    let sid = seed_session(&holder);
+    // Larger than the steps a copy used to be taken in.
+    write_message(&holder, &sid, &"x".repeat(4 << 20));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (stop, path, sid) = (stop.clone(), path.clone(), sid.clone());
+        std::thread::spawn(move || {
+            let other = StoreHolder::open(&path).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                write_message(&other, &sid, "still here");
+            }
+        })
+    };
+    let (done, finished) = mpsc::channel();
+    let output = dir.path().join("copy.db");
+    std::thread::spawn(move || done.send(export_snapshot(&holder, &output).unwrap()));
+    let report = finished.recv_timeout(Duration::from_secs(30));
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    assert!(report.expect("the copy finishes").message_count >= 1);
 }

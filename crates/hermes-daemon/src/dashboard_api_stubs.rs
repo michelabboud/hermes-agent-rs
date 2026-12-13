@@ -1121,10 +1121,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir home");
         let home = dir.path();
         {
-            let holder =
-                hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+            let holder = hermes_store::StoreHolder::open(&home.join("state.db")).expect("holder");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute(
                         "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'tui', 1.0)",
                         ["search"],

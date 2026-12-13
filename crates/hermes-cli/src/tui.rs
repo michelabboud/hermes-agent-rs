@@ -11009,7 +11009,7 @@ fn state_meta_set(ctx: &ChatContext, key: &str, value: &str) -> Result<(), Strin
     let key = key.to_owned();
     let value = value.to_owned();
     ctx.store
-        .with_connection(|conn| {
+        .write_transaction(hermes_store::WritePatience::Routine, |conn| {
             conn.execute(
                 "INSERT INTO state_meta (key, value) VALUES (?1, ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -23259,8 +23259,7 @@ mod tests {
     }
 
     fn test_ctx(home: &std::path::Path) -> ChatContext {
-        let store =
-            crate::StoreHolder::open_own_db(&home.join("state.db")).expect("open own temp db");
+        let store = crate::StoreHolder::open(&home.join("state.db")).expect("open own temp db");
         ChatContext {
             profile_name: "default".to_owned(),
             profile_home: home.to_path_buf(),
@@ -28923,6 +28922,31 @@ mod tests {
     }
 
     #[test]
+    fn two_chats_share_one_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = test_ctx(dir.path());
+        let second = test_ctx(dir.path());
+        for (ctx, sid) in [(&first, "one"), (&second, "two")] {
+            let sid = hermes_contracts::SessionId::new(sid);
+            ensure_tui_chat_session(ctx, &sid).expect("each chat writes");
+        }
+        for ctx in [&first, &second] {
+            let reader =
+                hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+                    .expect("reader");
+            assert_eq!(reader.list_sessions().expect("sessions").len(), 2);
+        }
+        let (snapshot, _) = backup_profile_sync(&first).expect("backup while both are open");
+        let copy = hermes_store::ReadOnlyStore::open_read_only(&snapshot.join("state.db"))
+            .expect("snapshot");
+        assert_eq!(copy.list_sessions().expect("sessions").len(), 2);
+        assert!(
+            !snapshot.join("state.db.writer.lock").exists(),
+            "reading a copy leaves nothing beside it"
+        );
+    }
+
+    #[test]
     fn goals_follow_the_conversation_on_screen_and_have_one_driver() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_ctx(dir.path());
@@ -29290,7 +29314,7 @@ mod tests {
         // Peer session row: recent, 5 messages, still open.
         let now = now_epoch_s();
         ctx.store
-            .with_connection(|conn| {
+            .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                 conn.execute(
                     "INSERT INTO sessions (id, source, started_at, message_count)                      VALUES ('peer-1', 'tui', ?1, 5)",
                     [now],
@@ -29337,7 +29361,7 @@ mod tests {
             .expect("repark");
         probe.note_parked("peer-1", 0);
         ctx.store
-            .with_connection(|conn| {
+            .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                 conn.execute(
                     "UPDATE sessions SET message_count = 6 WHERE id = 'peer-1'",
                     [],
@@ -29352,7 +29376,7 @@ mod tests {
             "grown peer session still waits"
         );
         ctx.store
-            .with_connection(|conn| {
+            .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                 conn.execute(
                     "UPDATE sessions SET ended_at = ?1 WHERE id = 'peer-1'",
                     [now + 4.0],

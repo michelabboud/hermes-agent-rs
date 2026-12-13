@@ -17,6 +17,8 @@ use crate::{StoreError, StoreResult};
 
 const ADMISSION_POLL: Duration = Duration::from_millis(20);
 pub(crate) const OPEN_PATIENCE: Duration = Duration::from_secs(20);
+const MAINTENANCE_PATIENCE: Duration = Duration::from_secs(1);
+const READER_PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(crate) struct DbPath {
@@ -270,7 +272,32 @@ fn flock_nonblocking(_file: &File, _mode: LockMode) -> io::Result<bool> {
 }
 
 pub(crate) fn admit(db: &DbPath, deadline: Instant) -> StoreResult<LockFile> {
-    let gate = LockFile::create(&db.admission_path())?;
+    wait_for_gate(db, LockFile::create(&db.admission_path())?, deadline)
+}
+
+/// Pass admission and share the lifetime lock for a plain reader, without
+/// creating lock files: a copy or a fresh store has none. A store that one
+/// process holds alone can still be read, so that lock is optional.
+pub(crate) fn admit_reader(db: &DbPath) -> StoreResult<ReaderAdmission> {
+    let gate = LockFile::open(&db.admission_path(), false)?
+        .map(|gate| wait_for_gate(db, gate, Instant::now() + READER_PATIENCE))
+        .transpose()?;
+    let shared = match LockFile::open(&db.writer_path(), false)? {
+        Some(lock) if lock.try_acquire(LockMode::Shared)? => Some(lock),
+        _ => None,
+    };
+    Ok(ReaderAdmission {
+        _gate: gate,
+        shared,
+    })
+}
+
+pub(crate) struct ReaderAdmission {
+    _gate: Option<LockFile>,
+    pub(crate) shared: Option<LockFile>,
+}
+
+fn wait_for_gate(db: &DbPath, gate: LockFile, deadline: Instant) -> StoreResult<LockFile> {
     loop {
         if gate.try_acquire(LockMode::Exclusive)? {
             return Ok(gate);
@@ -332,21 +359,18 @@ pub fn probe_store_lock(path: &Path) -> StoreResult<StoreLockState> {
 pub struct StoreMaintenanceGuard {
     db: DbPath,
     lock: LockFile,
+    /// Keeps readers out too: they pass admission without the store lock.
+    _gate: LockFile,
 }
 
 impl StoreMaintenanceGuard {
-    /// Acquire exclusive access or immediately report that the store is in use.
+    /// Acquire exclusive access or report that the store is in use. Waits only
+    /// for an open that is passing through admission, never for a holder.
     /// The database itself is never opened or created by this call.
     pub fn try_acquire(path: &Path) -> StoreResult<Self> {
         let db = DbPath::capture(path)?;
         db.create_parent()?;
-        let gate = LockFile::create(&db.admission_path())?;
-        if !gate.try_acquire(LockMode::Exclusive)? {
-            return Err(in_use(
-                &db,
-                "another open or setup is in progress; maintenance needs exclusive access",
-            ));
-        }
+        let gate = admit(&db, Instant::now() + MAINTENANCE_PATIENCE)?;
         let lock = try_store_lock(
             &db,
             LockMode::Exclusive,
@@ -355,7 +379,11 @@ impl StoreMaintenanceGuard {
         )?;
         let db = db.recheck(false)?;
         gate.verify()?;
-        Ok(Self { db, lock })
+        Ok(Self {
+            db,
+            lock,
+            _gate: gate,
+        })
     }
 
     /// Canonical store path for filesystem maintenance.

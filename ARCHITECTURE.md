@@ -20,7 +20,8 @@ hermes-agent-rs is a Cargo workspace of about 40 crates that ports the Python He
 | File | Owner | Writer lock |
 |---|---|---|
 | `config.yaml`, `.env`, `auth.json` | `hermes-config` (`ConfigWriteLock`), `hermes-store::auth_store` | One config lock per profile |
-| `state.db` | `hermes-store` | `state.db.writer.lock` |
+| `state.db` | `hermes-store` | `state.db.writer.lock`, shared by every open chat; exclusive only for creating, migrating, repairing or replacing the file |
+| One conversation in `state.db` | `hermes-store` (`ConversationClaim`, `GoalDriverClaim`) | A file per conversation under `state.db.turns/`: one for the running turn, one for whoever drives its goal and loops |
 | `cron.db` (jobs and delegated tasks) | `hermes-cron` | `cron.db.writer.lock`, held for the life of every delegated task |
 | `kanban.db` and attachments | `hermes-kanban` | SQLite transactions |
 
@@ -30,6 +31,10 @@ Rules that hold everywhere:
   takes the writer lock nor changes rows.
 - Every writer of `config.yaml`, `.env` or `auth.json` takes the profile's config lock. Acquiring it also finishes or
   undoes an update that a crash interrupted ([ADR 0001](docs/adr/0001-recover-paired-settings-under-the-config-lock.md)).
+- Several processes can use `state.db` at once. Everything that depends on an earlier read runs in one write transaction, and
+  a turn, undo, compression or deletion first claims its conversation. A second client is told the conversation is busy
+  ([ADR 0004](docs/adr/0004-share-the-session-store-between-processes.md)).
+- Lock files are never deleted while in use and never followed through links. A dead process releases its locks.
 - An unreadable `auth.json` is never overwritten without first keeping its original bytes
   ([ADR 0002](docs/adr/0002-preserve-corrupt-credential-stores.md)).
 - Locks are not held across model calls or prompts. The one exception is a delegated task, which holds the `cron.db` writer

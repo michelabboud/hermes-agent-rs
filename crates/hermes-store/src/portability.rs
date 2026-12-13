@@ -66,6 +66,12 @@ use crate::holder::{immediate, initialize_database, is_python_live_db_path};
 use crate::schema::SCHEMA_VERSION;
 use crate::{StoreError, StoreHolder};
 
+/// Copy all pages in one step. SQLite starts a stepwise copy again whenever
+/// another process writes in between, so it might never finish while a chat
+/// is busy. Stores use WAL, so reading does not hold up writers.
+const WHOLE_DATABASE: std::ffi::c_int = std::ffi::c_int::MAX;
+const COPY_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// `state_meta` key prefix fencing a deleted session id from reuse
 /// (Python `RETIRED_PREFIX`, same key the repository fence checks).
 pub const RETIRED_PREFIX: &str = "gateway.retired_session.v1.";
@@ -725,7 +731,7 @@ pub fn export_snapshot(
     let mut dest = open_staging_db(&staging)?;
     holder.with_connection(|conn| {
         let backup = rusqlite::backup::Backup::new(conn, &mut dest)?;
-        backup.run_to_completion(256, std::time::Duration::from_millis(100), None)?;
+        backup.run_to_completion(WHOLE_DATABASE, COPY_RETRY, None)?;
         Ok(())
     })?;
     let session_count: i64 =
@@ -915,7 +921,7 @@ pub fn snapshot_db_readonly_checked(
         let staging = created_dst.insert(create_staging_db(dst)?);
         let mut dst_conn = open_staging_db(staging)?;
         let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
-        backup.run_to_completion(256, std::time::Duration::from_millis(100), None)?;
+        backup.run_to_completion(WHOLE_DATABASE, COPY_RETRY, None)?;
         drop(backup);
         verify_snapshot_source(&src_conn, &canonical_src, &captured)?;
         dst_conn.close()?;

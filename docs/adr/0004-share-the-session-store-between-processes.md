@@ -1,6 +1,6 @@
 # 0004 Share the session store between processes, one turn at a time per conversation
 
-Status: Accepted, 2026-12-13. Implementation planned for 0.19.38.
+Status: Accepted, 2026-12-13. Implemented in 0.19.38.
 
 ## Context
 Opening `state.db` takes an exclusive lock on `state.db.writer.lock` for as long as the process lives. One open chat

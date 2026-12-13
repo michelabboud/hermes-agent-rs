@@ -6295,7 +6295,7 @@ fn build_prepared_chat_context(
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
     let skills_roots = skills_roots_for_paths(&paths);
-    let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
+    let store = StoreHolder::open(&paths.state_db).map_err(|e| e.to_string())?;
     let session_id = mint_session_id(&store)?;
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
@@ -12809,41 +12809,10 @@ fn doctor_create_owned_probe(home: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// Short kind label for a writer-lock probe failure (named in
-/// the FAIL detail; never a PASS on an unclassified error).
-fn doctor_lock_error_kind(err: &hermes_cron::CronError) -> &'static str {
-    match err {
-        hermes_cron::CronError::Io(e) => match e.kind() {
-            std::io::ErrorKind::WouldBlock => "would-block",
-            std::io::ErrorKind::PermissionDenied => "permission-denied",
-            std::io::ErrorKind::NotFound => "not-found",
-            std::io::ErrorKind::AlreadyExists => "already-exists",
-            _ => "io",
-        },
-        hermes_cron::CronError::Sqlite(_) => "sqlite",
-        hermes_cron::CronError::InvalidState(_, _) => "invalid-state",
-        hermes_cron::CronError::NotFound(_) => "not-found",
-        _ => "error",
-    }
-}
-
-/// Whether a writer-lock probe error is flock contention (the
-/// lock is held by a live writer): `try_acquire_writer_lock`
-/// maps `WouldBlock` to `WriterBusy` naming the holder, and
-/// any raw `WouldBlock` io error counts too. Every other error
-/// is a real probe failure, never contention.
-fn doctor_lock_is_contention(err: &hermes_cron::CronError) -> bool {
-    match err {
-        hermes_cron::CronError::WriterBusy(..) => true,
-        hermes_cron::CronError::Io(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-        _ => false,
-    }
-}
-
 /// Real bare-`doctor` checks within this build's scope: profile
 /// home exists/writable, own `state.db` opens guard-respecting
-/// (read-only door), `config.yaml` parses, `.env` parses, writer
-/// lock free-or-held-named, model/provider resolves. Missing
+/// (read-only door), `config.yaml` parses, `.env` parses, who has the
+/// store open, model/provider resolves. Missing
 /// optional pieces SKIP (a fresh profile is not a failure);
 /// present-but-broken pieces FAIL. Creates nothing except the
 /// transient writable-probe file inside an existing profile home
@@ -12996,63 +12965,35 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
         }
     }
 
-    // Writer lock free-or-held-named (real non-blocking flock probe
-    // when a lock file exists; held is informational, not a fail).
-    let lock_path = {
-        let file_name = paths
-            .state_db
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "state.db".to_owned());
-        paths
-            .state_db
-            .with_file_name(format!("{file_name}.writer.lock"))
-    };
-    if !lock_path.exists() {
-        if home.is_dir() {
-            checks.push(check(
-                "writer_lock",
-                DoctorVerdict::Pass,
-                "writer lock free (no lock file)".to_owned(),
-            ));
-        } else {
-            checks.push(check(
-                "writer_lock",
-                DoctorVerdict::Skip,
-                "profile home missing; lock not probed".to_owned(),
-            ));
-        }
+    // Who has the session store open. In use is normal, not a fault.
+    if !home.is_dir() {
+        checks.push(check(
+            "writer_lock",
+            DoctorVerdict::Skip,
+            "profile home missing; store access not checked".to_owned(),
+        ));
     } else {
-        match hermes_cron::try_acquire_writer_lock(&paths.state_db) {
-            Ok(_guard) => checks.push(check(
-                "writer_lock",
+        use hermes_store::StoreLockState;
+        let (verdict, detail) = match hermes_store::probe_store_lock(&paths.state_db) {
+            Ok(StoreLockState::Free) => (
                 DoctorVerdict::Pass,
-                "writer lock free".to_owned(),
-            )),
-            Err(e) if doctor_lock_is_contention(&e) => {
-                let holder = std::fs::read_to_string(&lock_path).ok().and_then(|text| {
-                    text.split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse::<u32>().ok())
-                });
-                let detail = match holder {
-                    Some(pid) => {
-                        format!("writer lock held by pid {pid} (contention, not a failure)")
-                    }
-                    None => "writer lock held (holder pid not recorded; contention, not a failure)"
-                        .to_owned(),
-                };
-                checks.push(check("writer_lock", DoctorVerdict::Pass, detail));
-            }
-            Err(e) => {
-                let kind = doctor_lock_error_kind(&e);
-                checks.push(check(
-                    "writer_lock",
-                    DoctorVerdict::Fail,
-                    format!("writer lock probe failed ({kind}): {e}; lock state unknown"),
-                ));
-            }
-        }
+                "session store is free: no chat or gateway has it open".to_owned(),
+            ),
+            Ok(StoreLockState::Shared) => (
+                DoctorVerdict::Pass,
+                "session store is open in at least one chat or gateway; more can join".to_owned(),
+            ),
+            Ok(StoreLockState::Exclusive) => (
+                DoctorVerdict::Pass,
+                "one process has the session store to itself (a restore, or a version older than 0.19.38); chats wait until it finishes"
+                    .to_owned(),
+            ),
+            Err(e) => (
+                DoctorVerdict::Fail,
+                format!("cannot tell who has the session store open: {e}"),
+            ),
+        };
+        checks.push(check("writer_lock", verdict, detail));
     }
 
     // Model/provider resolves (same resolution chat uses). An
@@ -14887,7 +14828,7 @@ fn with_file_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Swap a prepared database while the caller holds the live writer lock.
+/// Swap a prepared database while the caller keeps every other process out of it.
 /// Move the old sidecars aside before installing the new main file. Keep
 /// the old main pathname bound to its locked inode until the atomic rename,
 /// so a kanban opener cannot create a database in a gap between renames.
@@ -15354,22 +15295,35 @@ fn publish_staged_import(
             check_import_target(target)?;
         }
 
-        let mut db_locks = Vec::new();
+        let mut cron_locks = Vec::new();
+        let mut store_guards = Vec::new();
         let mut kanban_locks = Vec::new();
         let mut new_kanban_locks = std::collections::BTreeMap::new();
         for (tmp, target) in &temps {
             let Some(kind) = is_db_target(target) else {
                 continue;
             };
-            let lock_error = |e| {
+            let lock_error = |e: &dyn std::fmt::Display| {
                 format!(
-                    "cannot lock live {kind} {} for publish ({e}); close any open Hermes board or store and retry; nothing was published",
+                    "cannot lock live {kind} {} for publish ({e}); close every Hermes chat, gateway and board and retry; nothing was published",
                     target.display()
                 )
             };
-            if kind != "kanban store" {
-                db_locks.push(hermes_cron::try_acquire_writer_lock(target).map_err(lock_error)?);
-                continue;
+            match kind {
+                "state store" => {
+                    store_guards.push(
+                        hermes_store::StoreMaintenanceGuard::try_acquire(target)
+                            .map_err(|e| lock_error(&e))?,
+                    );
+                    continue;
+                }
+                "cron store" => {
+                    cron_locks.push(
+                        hermes_cron::try_acquire_writer_lock(target).map_err(|e| lock_error(&e))?,
+                    );
+                    continue;
+                }
+                _ => {}
             }
             let live_exists = target.try_exists().map_err(|e| {
                 format!(
@@ -15379,7 +15333,8 @@ fn publish_staged_import(
             })?;
             if live_exists {
                 kanban_locks.push(
-                    hermes_cron::store::try_lock_sqlite_for_import(target).map_err(lock_error)?,
+                    hermes_cron::store::try_lock_sqlite_for_import(target)
+                        .map_err(|e| lock_error(&e))?,
                 );
             } else {
                 let lock = hermes_cron::store::try_lock_sqlite_for_import(tmp).map_err(|e| {
@@ -15391,7 +15346,7 @@ fn publish_staged_import(
                 new_kanban_locks.insert(tmp.clone(), lock);
             }
         }
-        Ok::<_, String>((db_locks, kanban_locks, new_kanban_locks))
+        Ok::<_, String>(((cron_locks, store_guards), kanban_locks, new_kanban_locks))
     })();
     let (_db_locks, _kanban_locks, new_kanban_locks) = match prepared {
         Ok(locks) => locks,
@@ -19081,7 +19036,7 @@ fn sessions_delete_one(db: &Path, needle: &str, confirmed: bool) -> Result<Strin
         .map(|s| s.id)
         .collect();
     let id = session_resolve_id(&ids, needle)?;
-    let report = StoreHolder::open_own_db(db)
+    let report = StoreHolder::open(db)
         .map_err(|e| e.to_string())?
         .delete_conversations_matching(true, |_| Ok(vec![id.clone()]))
         .map_err(|e| e.to_string())?;
@@ -19171,7 +19126,7 @@ fn sessions_prune(
     filter: &PruneFilter,
 ) -> Result<hermes_store::DeletedConversations, String> {
     sessions_guard_delete(db)?;
-    StoreHolder::open_own_db(db)
+    StoreHolder::open(db)
         .and_then(|store| store.delete_conversations_matching(true, |conn| filter.matches(conn)))
         .map_err(|e| e.to_string())
 }
@@ -22755,28 +22710,32 @@ mod tests {
     }
 
     #[test]
-    fn doctor_writer_lock_classifies_errors() {
-        // Contention (flock held) is PASS-occupied-named; every
-        // other probe error is FAIL-named — never a false PASS.
-        let contention = hermes_cron::CronError::WriterBusy(
-            "cron writer lock for /tmp/x/state.db".to_owned(),
-            "writer lock /tmp/x/state.db.writer.lock is held by another process \
-             (held by pid 4242); close that Hermes process or wait for it to exit, then retry"
-                .to_owned(),
-        );
-        assert!(doctor_lock_is_contention(&contention));
-        let would_block = hermes_cron::CronError::Io(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "locked",
-        ));
-        assert!(doctor_lock_is_contention(&would_block));
-        assert_eq!(doctor_lock_error_kind(&would_block), "would-block");
-        let denied = hermes_cron::CronError::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "denied",
-        ));
-        assert!(!doctor_lock_is_contention(&denied));
-        assert_eq!(doctor_lock_error_kind(&denied), "permission-denied");
+    fn doctor_says_who_has_the_session_store_open() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().to_path_buf();
+        let paths = EffectivePaths {
+            root: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            profile_home: home.clone(),
+            python_root: None,
+        };
+        let detail = || {
+            let check = doctor_checks(&paths)
+                .into_iter()
+                .find(|check| check.name == "writer_lock")
+                .expect("store access check");
+            assert_eq!(check.verdict, DoctorVerdict::Pass);
+            check.detail
+        };
+        assert!(detail().contains("is free"));
+        let chat = StoreHolder::open(&paths.state_db).expect("chat");
+        assert!(detail().contains("more can join"));
+        drop(chat);
+        let alone = StoreHolder::open_own_db(&paths.state_db).expect("exclusive");
+        assert!(detail().contains("to itself"));
+        drop(alone);
+        assert!(detail().contains("is free"));
     }
 
     #[test]
@@ -22801,7 +22760,7 @@ mod tests {
             .expect("writer_lock check");
         assert_eq!(lock_check.verdict, DoctorVerdict::Fail);
         assert!(
-            lock_check.detail.contains("probe failed"),
+            lock_check.detail.contains("cannot tell who"),
             "FAIL names the probe failure: {}",
             lock_check.detail
         );
@@ -24763,8 +24722,7 @@ mod tests {
     }
 
     fn seed_test_context(profile_home: &Path) -> ChatContext {
-        let store =
-            StoreHolder::open_own_db(&profile_home.join("state.db")).expect("open own temp db");
+        let store = StoreHolder::open(&profile_home.join("state.db")).expect("open own temp db");
         ChatContext {
             profile_name: "default".to_owned(),
             profile_home: profile_home.to_path_buf(),
@@ -25016,16 +24974,15 @@ mod tests {
 
         let home = tempfile::tempdir().expect("profile");
         let ctx = seed_test_context(home.path());
-        ctx.store
-            .with_connection(|conn| {
-                conn.execute_batch(
-                    "CREATE TRIGGER refuse_assistant BEFORE INSERT ON messages
+        // A shared holder refuses to change the schema.
+        hermes_store::Connection::open(home.path().join("state.db"))
+            .expect("raw store")
+            .execute_batch(
+                "CREATE TRIGGER refuse_assistant BEFORE INSERT ON messages
                  WHEN NEW.role = 'assistant' BEGIN
                     SELECT RAISE(ABORT, 'assistant write refused');
                  END;",
-                )?;
-                Ok(())
-            })
+            )
             .expect("install fixture trigger");
         let mut config = chat_agent_config(&ctx);
         config.stream = false;
@@ -25420,7 +25377,7 @@ mod tests {
             &serde_json::json!({"action": "add"}),
         );
         assert_eq!(bad["success"], false);
-        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let store = Arc::new(StoreHolder::open(&home.join("state.db")).expect("store"));
         let registry =
             cli_tool_registry(&[], home, store, "memory-test-session", None).expect("registry");
         assert!(
@@ -26600,15 +26557,15 @@ mod tests {
     #[test]
     fn publish_refuses_while_live_state_holder_holds_lock() {
         // A live StoreHolder on the target state.db: the
-        // publish must refuse BEFORE any rename, name the
-        // holder, and leave the live profile untouched.
+        // publish must refuse BEFORE any rename, say what to
+        // close, and leave the live profile untouched.
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("profile");
         std::fs::create_dir_all(&home).expect("profile dir");
         seed_holder_db(&home.join("state.db"), "live-session");
         let live_db = std::fs::read(home.join("state.db")).expect("live db bytes");
         std::fs::write(home.join("config.yaml"), "model: live\n").expect("live config");
-        let _live_holder = StoreHolder::open_own_db(&home.join("state.db")).expect("live holder");
+        let _live_holder = StoreHolder::open(&home.join("state.db")).expect("live holder");
         let staging = dir.path().join("staging");
         std::fs::create_dir_all(&staging).expect("staging");
         seed_holder_db(&staging.join("state.db"), "staged-session");
@@ -26618,8 +26575,8 @@ mod tests {
             .expect_err("live state writer lock must refuse the publish");
         assert!(err.contains("cannot lock live state store"), "{err}");
         assert!(
-            err.contains(&std::process::id().to_string()),
-            "refusal names the holder pid: {err}"
+            err.contains("close every Hermes chat, gateway and board"),
+            "refusal says what to close: {err}"
         );
         assert_eq!(
             std::fs::read(home.join("state.db")).expect("live db after"),
@@ -26855,7 +26812,7 @@ mod tests {
             reply: Ok("cron reply".to_owned()),
             seen_prompt: std::sync::Mutex::new(None),
         });
-        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let store = Arc::new(StoreHolder::open(&home.join("state.db")).expect("store"));
         let registry = cli_tool_registry_with_runner(
             std::slice::from_ref(&skills_root),
             home,
@@ -27092,7 +27049,7 @@ mod tests {
             reply: Err("model unavailable".to_owned()),
             seen_prompt: std::sync::Mutex::new(None),
         });
-        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let store = Arc::new(StoreHolder::open(&home.join("state.db")).expect("store"));
         let registry = cli_tool_registry_with_runner(
             &[],
             home,
@@ -27142,7 +27099,7 @@ mod tests {
         // Seed three sessions in the own-profile DB (temp only):
         // interactive, cron (demoted), subagent (hidden).
         {
-            let holder = StoreHolder::open_own_db(&home.join("state.db")).expect("seed store");
+            let holder = StoreHolder::open(&home.join("state.db")).expect("seed store");
             let msg = |role: &str, content: &str, ts: f64| hermes_contracts::MessageRecord {
                 role: role.to_owned(),
                 content: Some(content.to_owned()),
@@ -27195,7 +27152,7 @@ mod tests {
                 .await
                 .expect("append sub");
         }
-        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let store = Arc::new(StoreHolder::open(&home.join("state.db")).expect("store"));
         let registry = cli_tool_registry_with_runner(
             &[],
             home,
@@ -27308,7 +27265,7 @@ mod tests {
     fn todo_tool_roundtrip_merge_and_validation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
-        let store = StoreHolder::open_own_db(&home.join("state.db")).expect("store");
+        let store = StoreHolder::open(&home.join("state.db")).expect("store");
         // Empty read.
         let out = todo_tool_payload(&store, "sess-a", &serde_json::json!({}));
         assert_eq!(out["success"], true, "{out}");
@@ -28995,7 +28952,7 @@ mod tests {
         // The registry the continued child turn builds through
         // (`run_one_turn_inner_ex_steer` -> base-dir wrapper)
         // runs terminal pwd under the stamped cwd.
-        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let store = Arc::new(StoreHolder::open(&home.join("state.db")).expect("store"));
         let child_registry = cli_tool_registry_with_runner_and_base_dir(
             &[],
             home,
@@ -29916,7 +29873,7 @@ mod tests {
             reply: Ok("unused".to_owned()),
             seen_prompt: std::sync::Mutex::new(None),
         });
-        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let store = Arc::new(StoreHolder::open(&home.join("state.db")).expect("store"));
         let registry = cli_tool_registry_with_runner(
             &[],
             home,
@@ -30450,10 +30407,9 @@ mod tests {
                 .expect("ensure session");
                 let esc = |s: &str| s.replace('\'', "''");
                 holder
-                    .with_connection(|conn| {
+                    .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                         conn.execute_batch(&format!(
-                            "UPDATE sessions SET title = '{}', started_at = {}, cwd = '{}' WHERE id = '{}'; \
-                             PRAGMA wal_checkpoint(TRUNCATE);",
+                            "UPDATE sessions SET title = '{}', started_at = {}, cwd = '{}' WHERE id = '{}';",
                             esc(title),
                             started,
                             esc(&cwd),
@@ -30508,7 +30464,7 @@ mod tests {
         {
             let holder = StoreHolder::open_own_db(&db).expect("open db");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute_batch(
                         "INSERT INTO messages (session_id, role, content, timestamp) \
                          VALUES ('chat-demo', 'user', 'continued', 300.0);",
@@ -31033,7 +30989,7 @@ mod tests {
     fn create_if_missing_creates_titled_session_with_source() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("state.db");
-        let store = StoreHolder::open_own_db(&db).expect("store");
+        let store = StoreHolder::open(&db).expect("store");
         // Without the flag: named miss, nothing created.
         let mut resolved = ResolvedChatFlags {
             resume_request: Some(ResumeRequest::ByName("thread-x".to_owned())),
@@ -31086,7 +31042,7 @@ mod tests {
         drop(store);
         let empty_dir = tempfile::tempdir().expect("tempdir");
         let empty_db = empty_dir.path().join("state.db");
-        let empty_store = StoreHolder::open_own_db(&empty_db).expect("empty store");
+        let empty_store = StoreHolder::open(&empty_db).expect("empty store");
         let err = resolve_pending_resume(&empty_store, &empty_db, &mut resolved)
             .expect_err("latest still named without sessions");
         assert!(err.contains("latest"), "{err}");
@@ -31962,8 +31918,8 @@ mod tests {
     #[test]
     fn publish_refuses_while_live_cron_writer_holds_lock() {
         // A live ticker holding the CronStore writer lock: the
-        // publish must refuse BEFORE any rename, name the
-        // holder, and leave the live profile byte-identical.
+        // publish must refuse BEFORE any rename, say what to
+        // close, and leave the live profile byte-identical.
         let home = tempfile::tempdir().expect("home");
         let live_db = home.path().join("cron.db");
         let _ticker = hermes_cron::CronStore::open(&live_db).expect("ticker store");
@@ -33863,9 +33819,9 @@ mod tests {
         let db = dir.path().join("state.db");
         seed_session_store(&db);
         let claim = {
-            let holder = StoreHolder::open_own_db(&db).expect("open seed");
+            let holder = StoreHolder::open(&db).expect("open seed");
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute("UPDATE sessions SET ended_at = 1.0", [])?;
                     Ok(())
                 })
@@ -33968,7 +33924,7 @@ mod tests {
                 .expect("ensure prune seed");
             }
             holder
-                .with_connection(|conn| {
+                .write_transaction(hermes_store::WritePatience::Routine, |conn| {
                     conn.execute_batch(
                         "UPDATE sessions SET ended_at = 100000.0 WHERE id = 'old-se'; \
                          UPDATE sessions SET ended_at = 999999999.0 WHERE id = 'new-se'; \

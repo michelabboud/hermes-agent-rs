@@ -626,10 +626,12 @@ mod tests {
         let home = dir.path();
         let db = home.join("state.db");
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&db).expect("open own db");
+            let holder = hermes_store::StoreHolder::open(&db).expect("open own db");
             let seed = |sql: &str| {
                 holder
-                    .with_connection(|conn| Ok(conn.execute(sql, [])?))
+                    .write_transaction(hermes_store::WritePatience::Routine, |conn| {
+                        Ok(conn.execute(sql, [])?)
+                    })
                     .expect("seed");
             };
             // Counted: ended, zero counter, zero message rows.

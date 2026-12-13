@@ -3,6 +3,32 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.38 — 2026-12-14
+
+Several chats at once. Any number of Hermes windows, one-shot runs, the dashboard and the gateway can now use one profile
+together.
+
+**Before you upgrade:** close every Hermes window and stop the gateway, then start them all on the new version. 0.19.37 and
+older still want the profile to themselves.
+
+### Several chats
+- Opening a second chat no longer waits and exits.
+- One conversation answers one message at a time. A second window on the same conversation can read it, and is told when
+  it is busy.
+- Undo, rewind and compression refuse to run on messages that this window has not shown yet.
+- A goal or loop is continued by one process: the open chat, or the gateway when no chat has it open.
+- Sessions, jobs, memory entries, skill counters and credentials changed by two windows at once are all kept.
+
+### Deleting and maintenance
+- Deleting and pruning leave busy conversations alone and say so. Deleting a parent keeps its branches.
+- A restore refuses to run while any Hermes process uses the profile. Backups and exports work while chats are open.
+- `doctor` says who has the session store open.
+
+### Fixed
+- After `/resume` or `/new`, the full-screen chat follows the goal of the conversation on screen. It used to judge the first
+  conversation's goal.
+- A backup works when the profile is reached through a linked folder.
+
 ## 0.19.37 — 2026-12-13
 
 Fixes from the first live use of 0.19.36, where tool calls failed with every OpenAI model.

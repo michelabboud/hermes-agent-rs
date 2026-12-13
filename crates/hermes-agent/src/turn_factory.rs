@@ -5991,10 +5991,7 @@ pub async fn run_unattended_turn_cancellable_with_kanban_identity(
 
 /// [`run_unattended_turn`] over a caller-shared [`StoreHolder`]
 /// for the same profile `state.db`, instead of opening a second
-/// holder. Callers that already hold the profile's writer lock
-/// for the surrounding cycle (the daemon goals watcher) MUST use
-/// this variant: a second `open_own_db` on the same file waits
-/// out the 20 s writer-lock patience and then fails. Refuses
+/// holder. Refuses
 /// (before any transport or session work) when the holder's path
 /// is not this profile's `state.db`.
 #[allow(clippy::too_many_arguments)]
@@ -6078,7 +6075,7 @@ async fn run_unattended_turn_inner(
     let store = match shared_store {
         Some(store) => store,
         None => Arc::new(
-            hermes_store::StoreHolder::open_own_db(&profile_home.join("state.db"))
+            hermes_store::StoreHolder::open(&profile_home.join("state.db"))
                 .map_err(|e| e.to_string())?,
         ),
     };

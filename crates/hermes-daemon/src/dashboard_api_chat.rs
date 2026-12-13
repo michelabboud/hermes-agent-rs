@@ -669,8 +669,8 @@ fn frame_session_id(frame: &str) -> Option<String> {
 /// to: register on first observation, re-register on session
 /// change, unregister on drop (pump end or cancellation).
 /// Cross-process turns (gateway process, cron ticker) are not
-/// visible here; those stay covered by the writer lock plus the
-/// 300s DB activity predicate in bulk-delete.
+/// visible here; those stay covered by their conversation claims
+/// plus the 300s DB activity predicate in bulk-delete.
 ///
 /// `attach_resolve` seeds the fence before returning. A new entry
 /// with no session is registered when the pump observes its first id.
@@ -2847,8 +2847,8 @@ mod tests {
 
         // Seed the profile's own state.db through hermes-store.
         {
-            let holder = hermes_store::StoreHolder::open_own_db(&home.join("state.db"))
-                .expect("open own db");
+            let holder =
+                hermes_store::StoreHolder::open(&home.join("state.db")).expect("open own db");
             holder
                 .ensure_session(&hermes_contracts::EnsureSessionRequest {
                     session_id: hermes_contracts::SessionId::new("sess-known"),
