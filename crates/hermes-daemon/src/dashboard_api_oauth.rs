@@ -92,6 +92,7 @@ use hermes_providers::oauth_pkce::{
     ExposeSecret as _, PkceAuthorization, PkceConfig, begin_pkce_manual, parse_pasted_code,
 };
 use hermes_providers::{AuthType, ProviderRegistry};
+use hermes_store::auth_store::{read_for_credential_save, read_for_update as load_auth_store};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
@@ -1155,24 +1156,6 @@ fn section_mut<'a>(store: &'a mut Value, name: &str) -> &'a mut serde_json::Map<
         .expect("section object just ensured")
 }
 
-fn load_auth_store(home: &Path) -> std::io::Result<Option<Value>> {
-    let text = match std::fs::read_to_string(home.join("auth.json")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let store: Value = serde_json::from_str(&text).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "auth.json is invalid JSON")
-    })?;
-    if !store.is_object() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "auth.json must contain a JSON object",
-        ));
-    }
-    Ok(Some(store))
-}
-
 fn empty_auth_store() -> Value {
     json!({ "version": 1, "providers": {}, "credential_pool": {} })
 }
@@ -1198,8 +1181,12 @@ impl<'a> AuthWrite<'a> {
             .map_err(|e| std::io::Error::other(format!("auth store write: {e}")))
     }
 
-    fn update(&self, mutate: impl FnOnce(&mut Value)) -> std::io::Result<()> {
-        let mut store = load_auth_store(self.home)?.unwrap_or_else(empty_auth_store);
+    fn load_for_credential_save(&self) -> std::io::Result<Value> {
+        Ok(read_for_credential_save(self.home)?.unwrap_or_else(empty_auth_store))
+    }
+
+    fn update_credentials(&self, mutate: impl FnOnce(&mut Value)) -> std::io::Result<()> {
+        let mut store = self.load_for_credential_save()?;
         mutate(&mut store);
         self.save(&store)
     }
@@ -1246,7 +1233,7 @@ fn save_codex_tokens(
     refresh_token: &str,
 ) -> std::io::Result<()> {
     let last_refresh = iso_at(now_unix_f64());
-    auth.update(|store| {
+    auth.update_credentials(|store| {
         let mut state = existing_provider_state(store, "openai-codex");
         let prev_access = state
             .get("tokens")
@@ -1294,7 +1281,7 @@ fn save_provider_state_file(
     state: Value,
     set_active: bool,
 ) -> std::io::Result<()> {
-    auth.update(|store| {
+    auth.update_credentials(|store| {
         store_provider_state(store, provider_id, state, set_active);
     })
 }
@@ -1303,7 +1290,7 @@ fn save_provider_state_file(
 /// then first-credential activation).
 fn save_xai_tokens(auth: &AuthWrite<'_>, tokens: Value, discovery: Value) -> std::io::Result<()> {
     let last_refresh = iso_at(now_unix_f64());
-    auth.update(|store| {
+    auth.update_credentials(|store| {
         let mut state = existing_provider_state(store, "xai-oauth");
         state["tokens"] = tokens;
         state["last_refresh"] = Value::String(last_refresh);
@@ -1408,7 +1395,7 @@ fn save_anthropic_pkce_credentials(
     refresh_token: Option<&str>,
     expires_at_ms: i64,
 ) -> std::io::Result<()> {
-    let mut store = load_auth_store(auth.home)?.unwrap_or_else(empty_auth_store);
+    let mut store = auth.load_for_credential_save()?;
     let creds = json!({
         "accessToken": access_token,
         "refreshToken": refresh_token,
@@ -4222,7 +4209,7 @@ mod tests {
         let held = hermes_config::ConfigWriteLock::acquire(dir.path()).expect("hold lock");
         let writer = std::thread::spawn(move || {
             let result = AuthWrite::acquire(&home).and_then(|auth| {
-                auth.update(|store| {
+                auth.update_credentials(|store| {
                     store["active_provider"] = Value::String("openai".to_owned());
                 })
             });
@@ -4342,17 +4329,103 @@ mod tests {
     }
 
     #[test]
-    fn oauth_write_retains_a_malformed_auth_store() {
+    fn oauth_credential_save_preserves_malformed_bytes_before_rebuilding() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let path = home.join("auth.json");
-        let before = br#"{"fixture":"#;
+        let preserved = home.join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        let before = b"{malformed\xff";
         std::fs::write(&path, before).expect("write malformed auth store");
         let auth = AuthWrite::acquire(home).expect("auth lock");
+        save_codex_tokens(&auth, "access-fixture", "refresh-fixture").expect("save tokens");
+        assert_eq!(std::fs::read(&preserved).unwrap(), before);
+        let store = load_auth_store(home).unwrap().unwrap();
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "refresh-fixture"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&preserved).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Retry after an interruption between preserving and saving.
+        std::fs::write(&path, before).unwrap();
+        save_anthropic_pkce_credentials(&auth, "other-access", Some("other-refresh"), 100)
+            .expect("reuse the byte-identical preserved copy");
+        assert_eq!(std::fs::read(&preserved).unwrap(), before);
+        assert_eq!(
+            load_auth_store(home).unwrap().unwrap()["active_provider"],
+            "anthropic"
+        );
+    }
+
+    #[test]
+    fn oauth_saves_rotated_tokens_after_two_different_corruptions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+        let first = b"{first-invalid-fixture";
+        let second = b"{second-invalid-fixture";
+        std::fs::write(&path, first).expect("first corruption");
+        save_codex_tokens(&auth, "initial-access", "initial-refresh").expect("first save");
+        std::fs::write(&path, second).expect("second corruption");
+        save_codex_tokens(&auth, "rotated-access", "rotated-refresh").expect("second save");
+        let store = load_auth_store(home).unwrap().unwrap();
+        assert_eq!(
+            store["providers"]["openai-codex"]["tokens"]["refresh_token"],
+            "rotated-refresh"
+        );
+        let original = home.join("auth.json.corrupt");
+        let numbered = home.join("auth.json.corrupt.1");
+        assert_eq!(std::fs::read(&original).unwrap(), first);
+        assert_eq!(std::fs::read(&numbered).unwrap(), second);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for copy in [&original, &numbered] {
+                assert_eq!(
+                    std::fs::metadata(copy).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        std::fs::write(&path, second).expect("repeat the second corruption");
+        save_codex_tokens(&auth, "retry-access", "retry-refresh").expect("reuse numbered copy");
+        assert!(!home.join("auth.json.corrupt.2").exists());
+        assert_eq!(std::fs::read(&original).unwrap(), first);
+        assert_eq!(std::fs::read(&numbered).unwrap(), second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oauth_save_refuses_a_preserved_copy_symlink_without_modifying_auth() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let preserved = home.join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        let target = home.join("unrelated");
+        let before = b"invalid auth data";
+        // Matching bytes and private permissions would permit a normal retry.
+        hermes_config::atomic_write_with_mode(&target, before, 0o600).unwrap();
+        std::os::unix::fs::symlink(&target, &preserved).unwrap();
+        std::fs::write(&path, before).unwrap();
+        let auth = AuthWrite::acquire(home).expect("auth lock");
+
         let err = save_codex_tokens(&auth, "access-fixture", "refresh-fixture")
-            .expect_err("a malformed store cannot be safely updated");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(std::fs::read(path).unwrap(), before);
+            .expect_err("refuse a symlink");
+        assert!(
+            err.to_string()
+                .contains("cannot preserve corrupt auth.json")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(std::fs::symlink_metadata(&preserved).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 
     #[tokio::test]

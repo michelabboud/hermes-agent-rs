@@ -34,6 +34,7 @@
 //! parent-metadata inheritance and turn-lease write guards,
 //! transcript repair/dedupe, and display-identity hashing.
 
+pub mod auth_store;
 pub mod holder;
 pub mod portability;
 pub mod read_only;

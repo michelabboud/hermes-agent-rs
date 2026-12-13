@@ -1065,7 +1065,7 @@ pub fn persist_codex_tokens(
         .map_err(|e| std::io::Error::other(format!("codex token persistence lock: {e}")))?;
     let last_refresh = iso_from_unix_local(now_unix_secs().max(0) as u64);
     let path = profile_home.join("auth.json");
-    let mut store = read_auth_store_for_update(&path)?
+    let mut store = hermes_store::auth_store::read_for_credential_save(profile_home)?
         .unwrap_or_else(|| json!({ "version": 1, "providers": {}, "credential_pool": {} }));
     let mut state = store
         .get("providers")
@@ -1121,22 +1121,6 @@ pub fn persist_codex_tokens(
     let bytes = serde_json::to_vec_pretty(&store)?;
     hermes_config::atomic_write_with_mode(&path, &bytes, 0o600)
         .map_err(|e| std::io::Error::other(format!("codex token write: {e}")))
-}
-
-fn read_auth_store_for_update(path: &Path) -> std::io::Result<Option<serde_json::Value>> {
-    let contents = match std::fs::read(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let store = serde_json::from_slice::<serde_json::Value>(&contents)?;
-    if !store.is_object() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "auth store must be an object",
-        ));
-    }
-    Ok(Some(store))
 }
 
 /// One Codex refresh attempt end to end: read the stored refresh
@@ -2331,7 +2315,7 @@ fn find_pool_row(rows: &[serde_json::Value], identity: &PoolRowIdentity) -> Opti
 /// `hermes-config` flock ([`hermes_config::ConfigWriteLock`],
 /// `<home>/config.yaml.lock`) is held across re-read / mutate /
 /// atomic write, serializing against the dashboard auth store
-/// (`dashboard_api_oauth::update_auth_store`) and Codex token
+/// (`dashboard_api_oauth::AuthWrite`) and Codex token
 /// persistence ([`persist_codex_tokens`]), which take the same
 /// lock. Rows are matched by stable identity (explicit `id`, else
 /// source + secret fingerprint — never the captured row
@@ -2367,7 +2351,8 @@ fn persist_pool_states<'a>(
     let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
         .map_err(|e| std::io::Error::other(format!("pool persistence lock: {e}")))?;
     let auth_path = profile_home.join("auth.json");
-    let mut store = read_auth_store_for_update(&auth_path)?.unwrap_or(serde_json::Value::Null);
+    let mut store =
+        hermes_store::auth_store::read_for_update(profile_home)?.unwrap_or(serde_json::Value::Null);
     let mut rows = store
         .get_mut("credential_pool")
         .and_then(serde_json::Value::as_object_mut)
@@ -8746,6 +8731,11 @@ mod tests {
         std::fs::write(&auth, b"{").unwrap();
         assert_eq!(transport.complete(&request).await.unwrap().text, "two");
         assert_eq!(std::fs::read(&auth).unwrap(), b"{");
+        assert!(
+            !dir.path()
+                .join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME)
+                .exists()
+        );
 
         write_pool_auth(dir.path(), "openai", rows);
         assert_eq!(transport.complete(&request).await.unwrap().text, "three");
@@ -8825,21 +8815,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn persist_codex_tokens_writes_private_mode_and_preserves_invalid_store() {
+    fn persist_codex_tokens_rebuilds_non_object_with_a_private_preserved_copy() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("auth.json");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        let preserved = home.join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         std::fs::write(&path, b"{}").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        persist_codex_tokens(dir.path(), "test-token", "test-refresh").expect("refresh succeeds");
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        persist_codex_tokens(home, "test-token", "test-refresh").expect("refresh succeeds");
+        assert_eq!(mode(&path), 0o600);
+        assert!(!preserved.exists());
 
         std::fs::write(&path, b"[]").unwrap();
-        assert!(persist_codex_tokens(dir.path(), "test-token", "test-refresh").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+        persist_codex_tokens(home, "rotated-token", "rotated-refresh").expect("rebuild auth store");
+        assert_eq!(std::fs::read(&preserved).unwrap(), b"[]");
+        assert_eq!(mode(&preserved), 0o600);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            read_codex_refresh_token(home).as_deref(),
+            Some("rotated-refresh")
+        );
+
+        std::fs::write(&path, b"null").unwrap();
+        let error = persist_codex_tokens(home, "test-token", "test-refresh")
+            .expect_err("refuse to overwrite a different preserved copy");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"null");
+        assert_eq!(std::fs::read(&preserved).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn persist_codex_tokens_leaves_unreadable_store_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("auth.json");
+        std::fs::create_dir(&path).expect("force a read failure");
+        std::fs::write(path.join("marker"), b"unreadable as an auth file").unwrap();
+
+        assert!(persist_codex_tokens(home, "test-token", "test-refresh").is_err());
+        assert_eq!(
+            std::fs::read(path.join("marker")).unwrap(),
+            b"unreadable as an auth file"
+        );
+        assert!(
+            !home
+                .join(hermes_store::auth_store::CORRUPT_AUTH_STORE_NAME)
+                .exists()
+        );
     }
 
     #[test]

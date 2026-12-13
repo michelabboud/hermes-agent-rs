@@ -796,6 +796,276 @@ fn raw_global_flags_refuse_send_before_dispatch() {
     assert!(!home.path().join("state.db").exists());
 }
 
+fn seed_prepared_pair(
+    home: &Path,
+    recovered: &str,
+    interrupted: &str,
+    recovered_env: Option<&str>,
+) {
+    std::fs::write(home.join("config.yaml.hermes-bak"), recovered).expect("previous config");
+    std::fs::write(home.join("config.yaml"), interrupted).expect("interrupted config");
+    if let Some(env) = recovered_env {
+        std::fs::write(home.join(".env.hermes-bak"), env).expect("previous environment");
+        std::fs::write(home.join(".env"), "TERMINAL_ENV=local\n").expect("interrupted environment");
+    }
+    std::fs::write(
+        home.join(hermes_config::AUX_MANIFEST_NAME),
+        serde_json::json!({
+            "generation": "cli-regression",
+            "state": "prepared",
+            "env_existed": recovered_env.is_some(),
+            "config_existed": true,
+        })
+        .to_string(),
+    )
+    .expect("prepared journal");
+}
+
+fn recovered_config(home: &Path) -> serde_json::Value {
+    assert!(!hermes_config::ConfigWriteLock::recovery_pending(home).expect("check artifacts"));
+    hermes_yaml::parse_yaml_to_value(
+        &std::fs::read_to_string(home.join("config.yaml")).expect("read config"),
+    )
+    .expect("parse config")
+}
+
+#[test]
+fn doctor_ack_edits_the_recovered_profile_config() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    seed_prepared_pair(home, "model: recovered\n", "model: interrupted\n", None);
+    let out = run(home, &["doctor", "--ack", "shai-hulud-2026-05"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = recovered_config(home);
+    assert_eq!(config["model"], "recovered");
+    assert_eq!(
+        config["security"]["acked_advisories"],
+        serde_json::json!(["shai-hulud-2026-05"])
+    );
+}
+
+#[test]
+fn config_unset_checks_keys_in_the_recovered_config() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    seed_prepared_pair(
+        home,
+        "model: recovered\nextra: true\n",
+        "model: interrupted\n",
+        None,
+    );
+    let out = run(home, &["config", "unset", "extra"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = recovered_config(home);
+    assert_eq!(config["model"], "recovered");
+    assert!(config.get("extra").is_none());
+
+    let config_path = home.join("config.yaml");
+    let bytes = b"# leave this document byte-identical\nmodel: recovered\n";
+    std::fs::write(&config_path, bytes).expect("config with formatting");
+    let out = run(home, &["config", "unset", "extra"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(config_path).expect("unchanged config"), bytes);
+}
+
+#[test]
+fn fallback_add_validates_and_appends_to_the_recovered_chain() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    let recovered = "model: {provider: openai, default: primary}\nfallback_providers: [{provider: anthropic, model: recovered}]\n";
+    let interrupted = "model: {provider: openai, default: interrupted}\nfallback_providers: [{provider: anthropic, model: interrupted}]\n";
+    seed_prepared_pair(home, recovered, interrupted, None);
+    let out = run(home, &["fallback", "add", "openai", "primary"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("matches the current primary"));
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.yaml")).expect("no rewrite"),
+        recovered
+    );
+
+    seed_prepared_pair(home, recovered, interrupted, None);
+    let out = run(home, &["fallback", "add", "openai", "secondary"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = recovered_config(home);
+    let chain = config["fallback_providers"]
+        .as_array()
+        .expect("fallback chain");
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0]["model"], "recovered");
+    assert_eq!(chain[1]["model"], "secondary");
+}
+
+#[test]
+fn fallback_remove_selects_an_index_in_the_recovered_chain() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    seed_prepared_pair(
+        home,
+        "fallback_providers: [{provider: openai, model: first}, {provider: anthropic, model: keep}]\n",
+        "fallback_providers: [{provider: anthropic, model: keep}, {provider: openai, model: first}]\n",
+        None,
+    );
+    let out = run(home, &["fallback", "remove", "1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = recovered_config(home);
+    let chain = config["fallback_providers"]
+        .as_array()
+        .expect("fallback chain");
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0]["model"], "keep");
+}
+
+#[test]
+fn fallback_confirmed_clear_uses_the_recovered_chain() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    seed_prepared_pair(
+        home,
+        "model: recovered\nfallback_providers: [{provider: openai, model: secondary}]\n",
+        "model: interrupted\nfallback_providers: []\n",
+        None,
+    );
+    let out = run(home, &["fallback", "clear", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = recovered_config(home);
+    assert_eq!(config["model"], "recovered");
+    assert_eq!(config["fallback_providers"], serde_json::json!([]));
+}
+
+#[test]
+fn setup_model_builds_its_draft_from_recovered_config_and_environment() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    let recovered_env = "TERMINAL_ENV=docker\nRECOVERY_MARKER=preserved\n";
+    seed_prepared_pair(
+        home,
+        "model: previous\nterminal: {backend: docker}\nagent: {max_turns: 42}\n",
+        "model: interrupted\nterminal: {backend: local}\nagent: {max_turns: 7}\n",
+        Some(recovered_env),
+    );
+    let out = run(home, &["setup", "model", "gpt-4o"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let config = recovered_config(home);
+    assert_eq!(config["model"], "gpt-4o");
+    assert_eq!(config["terminal"]["backend"], "docker");
+    assert_eq!(config["agent"]["max_turns"], 42);
+    assert_eq!(
+        std::fs::read_to_string(home.join(".env")).expect("environment"),
+        recovered_env
+    );
+}
+
+#[test]
+fn raw_lsp_refuses_missing_or_invalid_trailing_profile_before_mutation() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let config = home.path().join("config.yaml");
+    let original = b"lsp:\n  servers:\n    pyright:\n      disabled: true\n";
+    std::fs::write(&config, original).expect("config");
+    for flags in [
+        &["--profile"][..],
+        &["-p"],
+        &["--profile=Uppercase"],
+        &["--profile", "--"],
+    ] {
+        let mut args = vec!["lsp", "enable", "pyright"];
+        args.extend(flags);
+        let out = run(home.path(), &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(std::fs::read(&config).expect("default config"), original);
+    }
+    let out = run(
+        home.path(),
+        &["-p", "default", "-p", "--tui", "lsp", "enable", "pyright"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read(&config).expect("default config"), original);
+}
+
+#[test]
+fn raw_lsp_trailing_profile_routes_writes_and_leading_selection_wins() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let default = home.path().join("config.yaml");
+    let leading = home.path().join("profiles/leading");
+    let trailing = home.path().join("profiles/trailing");
+    let original = b"lsp:\n  servers:\n    pyright:\n      disabled: true\n";
+    std::fs::write(&default, original).expect("default config");
+    for profile in [&leading, &trailing] {
+        std::fs::create_dir_all(profile).expect("profile");
+        std::fs::write(profile.join("config.yaml"), original).expect("profile config");
+    }
+
+    let out = run(
+        home.path(),
+        &["lsp", "enable", "pyright", "--profile=trailing"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trailing_after = std::fs::read(trailing.join("config.yaml")).expect("trailing config");
+    assert_ne!(trailing_after, original);
+    let out = run(
+        home.path(),
+        &[
+            "-p",
+            "leading",
+            "lsp",
+            "enable",
+            "pyright",
+            "--profile",
+            "trailing",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read(leading.join("config.yaml")).expect("leading config"),
+        trailing_after
+    );
+    assert_eq!(
+        std::fs::read(trailing.join("config.yaml")).expect("trailing config"),
+        trailing_after
+    );
+    assert_eq!(std::fs::read(default).expect("default config"), original);
+}
+
+#[test]
+fn raw_quiet_send_honors_trailing_profile_and_preserves_option_values() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let other = home.path().join("profiles/other");
+    std::fs::create_dir_all(&other).expect("other");
+    for (profile, chat) in [(home.path(), 11), (&other, 22)] {
+        std::fs::write(
+            profile.join("config.yaml"),
+            format!("platforms:\n  telegram:\n    home_channel: '{chat}'\n"),
+        )
+        .expect("config");
+    }
+    for flags in [&["--profile=other"][..], &["-p", "other"]] {
+        let mut args = vec!["send", "-q"];
+        args.extend(flags);
+        args.extend([
+            "--to",
+            "telegram",
+            "--subject",
+            "-pliteral",
+            "--dry-run",
+            "--json",
+            "--",
+            "hello",
+            "--profile=literal",
+        ]);
+        let out = run_with_env(
+            home.path(),
+            &args,
+            &[
+                ("TELEGRAM_BOT_TOKEN", "test-token"),
+                ("TELEGRAM_HOME_CHANNEL", ""),
+            ],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let payload: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dry-run JSON");
+        assert_eq!(payload["chat_id"], "22");
+        assert_eq!(payload["text"], "-pliteral hello --profile=literal");
+    }
+}
+
 #[test]
 fn message_resume_preflight_precedes_resume_lookup() {
     // Hexe #6 R11: keyless --resume refuses on the missing key

@@ -29,6 +29,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::tui::{ConfigEdit, try_update_profile_config};
 use hermes_agent::turn_factory::ProfileSecrets;
 use serde_json::{Value, json};
 
@@ -64,100 +65,43 @@ pub async fn run_tails_a_verb(
     }
 }
 
-/// Extract a trailing GLOBAL profile selection from tails-A
-/// handler args (Hexe #7 raw-profile): clap's `--profile` is a
-/// global arg, so `hermes lsp enable pyright --profile=other`
-/// selects profile `other` — but the raw handlers receive argv
-/// verbatim and skip option-looking words, silently applying to
-/// the default profile. This scan runs on the handler args with
-/// the shared role model (`crate::scan_arg_roles`' token roles,
-/// via `LEGACY_PROMPT_VALUE_FLAGS` plus the tails-A verbs' own
-/// value flags): `--profile`/`-p` in FLAG position (separate,
-/// `=`-joined, or `-pVALUE` attached; first wins) is removed
-/// with its value and returned for the dispatch to resolve;
-/// the same spellings as an option VALUE (e.g. `send --file
-/// -pfoo`, `send --to -p ...`) pass through untouched, as does
-/// everything after `--`. Returns `(profile, cleaned_args)`.
+/// Extract the first trailing global profile selection. Each raw verb
+/// gives its own value flags priority, and `--` ends profile scanning.
 pub(crate) fn extract_global_profile(
     head: &str,
     args: &[String],
 ) -> Result<(Option<String>, Vec<String>), String> {
-    // Separate-token value flags whose following token is data,
-    // never a profile flag: this module's own verbs (`send
-    // --to/-t/--file/-f/--subject/-s/--mention`, `worktree
-    // --repo/...`, `fallback --base-url/--api-mode`). Note: `-q` on
-    // `send` is boolean `--quiet`, NOT legacy `--query`.
-    const TAILS_VALUE_FLAGS: &[&str] = &[
-        "--to",
-        "-t",
-        "--file",
-        "--subject",
-        "--mention",
-        "-f",
-        "-s",
-        "--repo",
-        "--older-than",
-        "--branch",
-        "--base",
-        "--path",
-        "--base-url",
-        "--api-mode",
-    ];
-    let _ = head;
-    let mut profile: Option<String> = None;
-    let mut cleaned: Vec<String> = Vec::with_capacity(args.len());
-    let mut stopped = false;
-    let mut i = 0;
-    while i < args.len() {
-        let token = &args[i];
-        if stopped {
-            cleaned.push(token.clone());
-            i += 1;
-            continue;
-        }
+    let value_flags: &[&str] = match head {
+        "send" => &["--to", "-t", "--file", "-f", "--subject", "-s", "--mention"],
+        "worktree" => &["--repo", "--older-than", "--branch", "--base", "--path"],
+        "fallback" => &["--base-url", "--api-mode"],
+        _ => &[],
+    };
+    let mut profile = None;
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut args = args.iter();
+    while let Some(token) = args.next() {
         if token == "--" {
-            stopped = true;
             cleaned.push(token.clone());
-            i += 1;
-            continue;
+            cleaned.extend(args.cloned());
+            break;
         }
-        let flag = token.split('=').next().unwrap_or(token.as_str());
+        let (flag, joined) = token
+            .split_once('=')
+            .map_or((token.as_str(), None), |(flag, value)| (flag, Some(value)));
         if flag == "--profile" || flag == "-p" {
-            if let Some((_, value)) = token.split_once('=') {
-                if profile.is_none() {
-                    profile = Some(value.to_owned());
-                }
-                i += 1;
-            } else if i + 1 < args.len() {
-                if profile.is_none() {
-                    profile = Some(args[i + 1].clone());
-                }
-                i += 2;
-            } else {
-                return Err(format!("error: {flag} requires a profile name"));
-            }
-            continue;
-        }
-        if !token.starts_with("--")
-            && token.len() > 2
-            && token.strip_prefix("-p").is_some_and(|v| !v.is_empty())
-        {
-            if profile.is_none() {
-                let value = token.strip_prefix("-p").unwrap_or_default();
-                profile = Some(value.strip_prefix('=').unwrap_or(value).to_owned());
-            }
-            i += 1;
-            continue;
-        }
-        cleaned.push(token.clone());
-        // A separate-token value flag consumes its value verbatim:
-        // the value token is never re-read as a profile flag.
-        let takes_value = !token.contains('=') && TAILS_VALUE_FLAGS.contains(&flag);
-        if takes_value && i + 1 < args.len() {
-            cleaned.push(args[i + 1].clone());
-            i += 2;
+            let value = joined
+                .or_else(|| args.next().map(String::as_str))
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .ok_or_else(|| format!("error: {flag} requires a profile name"))?;
+            profile.get_or_insert_with(|| value.to_owned());
+        } else if let Some(value) = token.strip_prefix("-p") {
+            profile.get_or_insert_with(|| value.to_owned());
         } else {
-            i += 1;
+            cleaned.push(token.clone());
+            if joined.is_none() && value_flags.contains(&flag) {
+                cleaned.extend(args.next().cloned());
+            }
         }
     }
     Ok((profile, cleaned))
@@ -408,18 +352,29 @@ fn load_chain_or_report(
     };
     let (chain, dropped) = read_fallback_chain(&doc);
     if chain.is_empty() {
-        if dropped.is_empty() {
-            println!("\n{empty_message}\n");
-        } else {
-            for line in &dropped {
-                println!("  ! {line}");
-            }
-            println!(
-                "\n  Declared fallback entries above are unusable (see hermes fallback check).\n"
-            );
-        }
+        report_empty_fallback_chain(&dropped, empty_message);
     }
     Ok((doc, chain, dropped))
+}
+
+fn report_empty_fallback_chain(dropped: &[String], empty_message: &str) {
+    if dropped.is_empty() {
+        println!("\n{empty_message}\n");
+    } else {
+        for line in dropped {
+            println!("  ! {line}");
+        }
+        println!("\n  Declared fallback entries above are unusable (see hermes fallback check).\n");
+    }
+}
+
+fn set_fallback_chain(root: &mut Value, chain: &[FallbackEntry]) {
+    let map = root.as_object_mut().expect("profile config is a mapping");
+    map.insert(
+        "fallback_providers".into(),
+        Value::Array(chain.iter().map(FallbackEntry::to_json).collect()),
+    );
+    map.remove("fallback_model");
 }
 
 fn fallback_list(home: &Path) -> ExitCode {
@@ -527,130 +482,116 @@ fn fallback_add(home: &Path, rest: &[String]) -> ExitCode {
         base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
         api_mode,
     };
-    let doc = match read_config(home) {
-        Ok(doc) => doc,
-        Err(e) => {
-            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
-            return fail();
+    enum AddOutcome {
+        MatchesPrimary,
+        Duplicate,
+        Added(usize),
+    }
+
+    match try_update_profile_config(home, |root| {
+        if let Some(primary) = primary_entry(root)
+            && !primary.provider.is_empty()
+            && primary.identity() == new_entry.identity()
+        {
+            return Ok(ConfigEdit::Unchanged(AddOutcome::MatchesPrimary));
         }
-    };
-    if let Some(primary) = primary_entry(&doc)
-        && !primary.provider.is_empty()
-        && primary.identity() == new_entry.identity()
-    {
-        println!(
-            "\n  Selected model matches the current primary ({}).",
-            new_entry.describe()
-        );
-        println!("  A provider cannot be a fallback for itself — no change.");
-        return ok();
-    }
-    let (mut chain, _dropped) = read_fallback_chain(&doc);
-    if chain.iter().any(|e| e.identity() == new_entry.identity()) {
-        println!(
-            "\n  {} is already in the fallback chain — skipped.",
-            new_entry.describe()
-        );
-        return ok();
-    }
-    chain.push(new_entry.clone());
-    let chain_json: Vec<Value> = chain.iter().map(FallbackEntry::to_json).collect();
-    let n = chain.len();
-    match write_config(home, move |root| {
-        let Value::Object(map) = root else { return };
-        map.insert("fallback_providers".into(), Value::Array(chain_json));
-        map.remove("fallback_model");
+        let (mut chain, _) = read_fallback_chain(root);
+        if chain.iter().any(|e| e.identity() == new_entry.identity()) {
+            return Ok(ConfigEdit::Unchanged(AddOutcome::Duplicate));
+        }
+        chain.push(new_entry.clone());
+        set_fallback_chain(root, &chain);
+        Ok(ConfigEdit::Write(AddOutcome::Added(chain.len())))
     }) {
-        Ok(()) => {
+        Ok(AddOutcome::MatchesPrimary) => {
+            println!(
+                "\n  Selected model matches the current primary ({}).",
+                new_entry.describe()
+            );
+            println!("  A provider cannot be a fallback for itself — no change.");
+            ok()
+        }
+        Ok(AddOutcome::Duplicate) => {
+            println!(
+                "\n  {} is already in the fallback chain — skipped.",
+                new_entry.describe()
+            );
+            ok()
+        }
+        Ok(AddOutcome::Added(n)) => {
             println!("\n  Added fallback: {}", new_entry.describe());
             println!("  Chain is now {n} long.\n");
             ok()
         }
         Err(e) => {
-            eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+            eprintln!("Cannot update configuration: {e}. Nothing was changed.");
             fail()
         }
     }
 }
 
 fn fallback_remove(home: &Path, rest: &[String]) -> ExitCode {
-    let mut selector: Vec<String> = rest.to_vec();
-    selector.retain(|a| !a.starts_with("--"));
-    if selector.len() > 2 || rest.iter().any(|a| a.starts_with("--")) {
+    if rest.len() > 2 || rest.iter().any(|a| a.starts_with("--")) {
         eprintln!(
             "Usage: hermes fallback remove [<index> | <provider> [model]]. Nothing was changed."
         );
         return fail();
     }
-    let (doc, mut chain, _dropped) = match load_chain_or_report(
-        home,
-        "  No fallback providers configured — nothing to remove.",
-    ) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let _ = doc;
-    if chain.is_empty() {
-        return ok();
+    enum RemoveOutcome {
+        Empty(Vec<String>),
+        Removed(FallbackEntry, usize),
     }
-    let idx = match selector.as_slice() {
-        [] => {
-            return fb_unavailable(
-                "remove",
-                "the interactive entry picker is not available in this build; \
-                 pass a 1-based index or provider: `hermes fallback remove <index|provider>`",
-            );
+
+    match try_update_profile_config(home, |root| {
+        let (mut chain, dropped) = read_fallback_chain(root);
+        if chain.is_empty() {
+            return Ok(ConfigEdit::Unchanged(RemoveOutcome::Empty(dropped)));
         }
-        [one] => {
-            if let Ok(n) = one.parse::<usize>() {
-                if n == 0 || n > chain.len() {
-                    eprintln!(
-                        "hermes fallback remove: index {n} out of range (chain has {} entries). Nothing was changed.",
+        let idx = match rest {
+            [] => {
+                return Err(
+                    "the interactive entry picker is not available in this build; \
+                 pass a 1-based index or provider: hermes fallback remove <index|provider>"
+                        .to_owned(),
+                );
+            }
+            [one] => match one.parse::<usize>() {
+                Ok(n) if (1..=chain.len()).contains(&n) => n - 1,
+                Ok(n) => {
+                    return Err(format!(
+                        "index {n} out of range (chain has {} entries)",
                         chain.len()
-                    );
-                    return fail();
+                    ));
                 }
-                n - 1
-            } else {
-                match chain
+                Err(_) => chain
                     .iter()
                     .position(|e| normalize_provider_id(&e.provider) == normalize_provider_id(one))
-                {
-                    Some(pos) => pos,
-                    None => {
-                        eprintln!(
-                            "hermes fallback remove: no fallback entry for provider '{one}'. Nothing was changed."
-                        );
-                        return fail();
-                    }
-                }
-            }
-        }
-        [provider, model] => {
-            match chain.iter().position(|e| {
-                normalize_provider_id(&e.provider) == normalize_provider_id(provider)
-                    && e.model.eq_ignore_ascii_case(model)
-            }) {
-                Some(pos) => pos,
-                None => {
-                    eprintln!(
-                        "hermes fallback remove: no fallback entry {provider} {model}. Nothing was changed."
-                    );
-                    return fail();
-                }
-            }
-        }
-        _ => unreachable!("selector length checked above"),
-    };
-    let removed = chain.remove(idx);
-    let chain_json: Vec<Value> = chain.iter().map(FallbackEntry::to_json).collect();
-    let remaining = chain.len();
-    match write_config(home, move |root| {
-        let Value::Object(map) = root else { return };
-        map.insert("fallback_providers".into(), Value::Array(chain_json));
-        map.remove("fallback_model");
+                    .ok_or_else(|| format!("no fallback entry for provider '{one}'"))?,
+            },
+            [provider, model] => chain
+                .iter()
+                .position(|e| {
+                    normalize_provider_id(&e.provider) == normalize_provider_id(provider)
+                        && e.model.eq_ignore_ascii_case(model)
+                })
+                .ok_or_else(|| format!("no fallback entry {provider} {model}"))?,
+            _ => unreachable!("selector length checked above"),
+        };
+        let removed = chain.remove(idx);
+        set_fallback_chain(root, &chain);
+        Ok(ConfigEdit::Write(RemoveOutcome::Removed(
+            removed,
+            chain.len(),
+        )))
     }) {
-        Ok(()) => {
+        Ok(RemoveOutcome::Empty(dropped)) => {
+            report_empty_fallback_chain(
+                &dropped,
+                "  No fallback providers configured — nothing to remove.",
+            );
+            ok()
+        }
+        Ok(RemoveOutcome::Removed(removed, remaining)) => {
             println!("\n  Removed fallback: {}", removed.describe());
             if remaining > 0 {
                 println!("  Chain is now {remaining} entries long.\n");
@@ -660,18 +601,16 @@ fn fallback_remove(home: &Path, rest: &[String]) -> ExitCode {
             ok()
         }
         Err(e) => {
-            eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+            eprintln!("hermes fallback remove: {e}. Nothing was changed.");
             fail()
         }
     }
 }
 
 fn fallback_clear(home: &Path, rest: &[String]) -> ExitCode {
+    const EMPTY: &str = "  No fallback providers configured — nothing to clear.";
     if !rest.iter().any(|a| a == "--yes" || a == "-y") {
-        let (_doc, chain, _d) = match load_chain_or_report(
-            home,
-            "  No fallback providers configured — nothing to clear.",
-        ) {
+        let (_doc, chain, _d) = match load_chain_or_report(home, EMPTY) {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -685,27 +624,24 @@ fn fallback_clear(home: &Path, rest: &[String]) -> ExitCode {
         );
         return fail();
     }
-    let (_doc, chain, _d) = match load_chain_or_report(
-        home,
-        "  No fallback providers configured — nothing to clear.",
-    ) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    if chain.is_empty() {
-        return ok();
-    }
-    match write_config(home, move |root| {
-        let Value::Object(map) = root else { return };
-        map.insert("fallback_providers".into(), Value::Array(Vec::new()));
-        map.remove("fallback_model");
+    match try_update_profile_config(home, |root| {
+        let (chain, dropped) = read_fallback_chain(root);
+        if chain.is_empty() {
+            return Ok(ConfigEdit::Unchanged(Some(dropped)));
+        }
+        set_fallback_chain(root, &[]);
+        Ok(ConfigEdit::Write(None))
     }) {
-        Ok(()) => {
+        Ok(Some(dropped)) => {
+            report_empty_fallback_chain(&dropped, EMPTY);
+            ok()
+        }
+        Ok(None) => {
             println!("\n  Fallback chain cleared.\n");
             ok()
         }
         Err(e) => {
-            eprintln!("Cannot write configuration: {e}. Nothing was changed.");
+            eprintln!("Cannot update configuration: {e}. Nothing was changed.");
             fail()
         }
     }
@@ -804,6 +740,18 @@ const SEND_PLATFORMS: &[SendPlatform] = &[
         default_base: "https://slack.com/api",
     },
 ];
+
+/// Capture only messaging settings for the one-shot send command.
+pub(crate) fn load_send_secrets(home: &Path, python_root: Option<&Path>) -> ProfileSecrets {
+    let vars = SEND_PLATFORMS
+        .iter()
+        .flat_map(|platform| [platform.token_env, platform.home_env, platform.base_env])
+        .filter_map(|key| {
+            std::env::var_os(key).map(|value| (key, value.into_string().unwrap_or_default()))
+        });
+    let snapshot = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(vars);
+    ProfileSecrets::load(&snapshot, home, python_root)
+}
 
 fn send_platform(id: &str) -> Option<&'static SendPlatform> {
     SEND_PLATFORMS.iter().find(|p| p.id == id)
@@ -1344,6 +1292,10 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
             v
         };
         match arg {
+            "--" => {
+                message_words.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             "-t" | "--to" => match take_value(&mut i, arg) {
                 Some(v) => to = Some(v),
                 None => return usage(),

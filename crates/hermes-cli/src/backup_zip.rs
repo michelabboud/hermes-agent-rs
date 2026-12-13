@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
+use hermes_store::portability::{open_backup_source, snapshot_db_readonly_checked};
+
 /// Directory names pruned at any depth (Python `_EXCLUDED_DIRS`),
 /// except `hermes-agent`, which is pruned only at the archive root.
 const EXCLUDED_DIRS: &[&str] = &[
@@ -240,6 +242,7 @@ fn should_exclude_file(parts: &[String]) -> bool {
         return true;
     };
     EXCLUDED_NAMES.contains(&name.as_str())
+        || hermes_store::auth_store::is_corrupt_auth_staging_name(name)
         || EXCLUDED_PREFIXES.iter().any(|p| name.starts_with(p))
         || EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
@@ -691,11 +694,23 @@ fn staged_db_path(dest: &Path) -> PathBuf {
     }
 }
 
-/// Remove a staged database file plus any SQLite sidecars.
-fn remove_db_sidecars(path: &Path) {
-    let _ = fs::remove_file(path);
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let _ = fs::remove_file(PathBuf::from(format!("{}{suffix}", path.display())));
+/// Remove the owned staging file and its sidecars, attempting all paths.
+fn remove_db_sidecars(path: &Path) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let path = PathBuf::from(sidecar);
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("cannot remove {}: {err}", path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
 }
 
@@ -817,7 +832,7 @@ fn write_member(
     source: &Path,
     pin: &SourcePin,
 ) -> Result<u64, String> {
-    let mut reader = fs::File::open(source).map_err(|e| format!("cannot read {rel}: {e}"))?;
+    let mut reader = open_backup_source(source).map_err(|e| format!("cannot read {rel}: {e}"))?;
     let opened = reader
         .metadata()
         .map_err(|e| format!("cannot stat {rel} while opening it: {e}"))?;
@@ -837,6 +852,23 @@ fn write_member(
     let copied =
         std::io::copy(&mut reader, writer).map_err(|e| format!("cannot archive {rel}: {e}"))?;
     Ok(copied)
+}
+
+fn write_staged_db(
+    writer: &mut zip::ZipWriter<fs::File>,
+    rel: &str,
+    staged: &Path,
+) -> Result<(), String> {
+    let result = (|| {
+        let meta = fs::symlink_metadata(staged).map_err(|e| format!("cannot stat {rel}: {e}"))?;
+        write_member(writer, rel, staged, &SourcePin::capture(&meta))?;
+        Ok(())
+    })();
+    match (result, remove_db_sidecars(staged)) {
+        (Err(write), Err(cleanup)) => Err(format!("{write}. {cleanup}")),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 /// Run a full whole-home backup of `profile_home` to `out_path`.
@@ -881,35 +913,13 @@ pub fn run_full_backup(
                 .map(|n| n.to_string_lossy().ends_with(".db"))
                 .unwrap_or(false);
             if is_db {
-                // Re-pin against the walk capture before handing
-                // the path to the snapshot helper (which re-pins
-                // lstat against its opened handle).
-                let current = fs::symlink_metadata(&entry.abs)
-                    .map_err(|e| format!("cannot stat {}: {e}", entry.rel))?;
-                if current.file_type().is_symlink() || !entry.pin.matches_inode(&current) {
-                    return Err(format!(
-                        "source changed during backup for {}: identity pinned at scan no longer matches; discarding the partial archive",
-                        entry.rel
-                    ));
-                }
                 let staged = staged_db_path(out_path);
-                let staged_size = hermes_store::portability::snapshot_db_readonly(
-                    profile_home,
-                    &entry.abs,
-                    &staged,
-                )
-                .map_err(|e| format!("SQLite safe copy failed for {}: {e}", entry.rel))?;
-                let staged_meta = match fs::metadata(&staged) {
-                    Ok(meta) => meta,
-                    Err(e) => {
-                        remove_db_sidecars(&staged);
-                        return Err(format!("cannot stat {}: {e}", entry.rel));
-                    }
-                };
-                let staged_pin = SourcePin::capture(&staged_meta);
-                let member = write_member(&mut writer, &entry.rel, &staged, &staged_pin);
-                remove_db_sidecars(&staged);
-                member?;
+                let staged_size =
+                    snapshot_db_readonly_checked(profile_home, &entry.abs, &staged, |meta| {
+                        entry.pin.matches_inode(meta)
+                    })
+                    .map_err(|e| format!("SQLite safe copy failed for {}: {e}", entry.rel))?;
+                write_staged_db(&mut writer, &entry.rel, &staged)?;
                 original_bytes += staged_size;
             } else {
                 let copied = write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)?;
@@ -1165,22 +1175,18 @@ fn copy_quick_file(
         return None;
     }
     if src.extension().map(|e| e == "db").unwrap_or(false) {
-        let pinned = fs::symlink_metadata(src)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && pin.matches_inode(&meta));
-        if !pinned {
-            failed_dbs.push(rel.to_owned());
-            return None;
-        }
-        return match hermes_store::portability::snapshot_db_readonly(profile_home, src, &dst) {
+        return match snapshot_db_readonly_checked(profile_home, src, &dst, |meta| {
+            pin.matches_inode(meta)
+        }) {
             Ok(size) => Some(size),
             Err(_) => {
-                remove_db_sidecars(&dst);
+                // The snapshot helper cleans up only files it created.
                 failed_dbs.push(rel.to_owned());
                 None
             }
         };
     }
-    let mut reader = match fs::File::open(src) {
+    let mut reader = match open_backup_source(src) {
         Ok(reader) => reader,
         Err(_) => {
             failed_captures.push(rel.to_owned());
@@ -1285,22 +1291,27 @@ pub fn run_quick_snapshot(
     let mut manifest: BTreeMap<String, u64> = BTreeMap::new();
     let mut failed_dbs: Vec<String> = Vec::new();
     let mut failed_captures: Vec<String> = Vec::new();
-    for rel in QUICK_STATE_FILES {
+    let recovery_names: Vec<_> = hermes_store::auth_store::corrupt_auth_store_names().collect();
+    for rel in QUICK_STATE_FILES
+        .iter()
+        .copied()
+        .chain(recovery_names.iter().map(String::as_str))
+    {
         let src = profile_home.join(rel);
         if !quick_parent_confinement_ok(profile_home, rel) {
-            failed_captures.push((*rel).to_owned());
+            failed_captures.push(rel.to_owned());
             continue;
         }
         let meta = match fs::symlink_metadata(&src) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                failed_captures.push((*rel).to_owned());
+                failed_captures.push(rel.to_owned());
                 continue;
             }
         };
         if meta.file_type().is_symlink() {
-            failed_captures.push((*rel).to_owned());
+            failed_captures.push(rel.to_owned());
             continue;
         }
         if meta.is_dir() {
@@ -1309,7 +1320,7 @@ pub fn run_quick_snapshot(
                 _ => false,
             };
             if !confined {
-                failed_captures.push((*rel).to_owned());
+                failed_captures.push(rel.to_owned());
                 continue;
             }
             let mut files = Vec::new();
@@ -1342,10 +1353,10 @@ pub fn run_quick_snapshot(
                 &mut failed_dbs,
                 &mut failed_captures,
             ) {
-                manifest.insert((*rel).to_owned(), size);
+                manifest.insert(rel.to_owned(), size);
             }
         } else {
-            failed_captures.push((*rel).to_owned());
+            failed_captures.push(rel.to_owned());
         }
     }
 
@@ -1628,18 +1639,26 @@ mod tests {
     }
 
     #[test]
-    fn full_backup_zip_readback_is_deflated() {
+    fn full_backup_zips_files_privately_and_omits_auth_staging() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         write_file(home, "config.yaml", b"model: x\n");
         write_file(home, "skills/demo/SKILL.md", b"# demo\n");
+        write_file(home, "auth.json.corrupt", b"preserved bytes");
+        write_file(home, "auth.json.corrupt.1", b"second preserved copy");
+        write_file(home, "auth.json.corrupt.1.import-tmp", b"staged import");
+        write_file(
+            home,
+            "auth.json.corrupt.tmp-11-0",
+            b"interrupted staging bytes",
+        );
         let dest = home.join("out.zip");
         let outcome = run_full_backup(home, &dest, 3).expect("backup");
         let report = match outcome {
             FullOutcome::Created(report) => report,
             FullOutcome::Empty { .. } => panic!("expected a created archive"),
         };
-        assert_eq!(report.files, 2);
+        assert_eq!(report.files, 4);
         assert!(report.compressed_bytes > 0);
         assert!(partial_siblings(home).is_empty(), "no partial left");
 
@@ -1668,7 +1687,17 @@ mod tests {
             names.push(name.clone());
             contents.insert(name, data);
         }
-        assert_eq!(names, vec!["config.yaml", "skills/demo/SKILL.md"]);
+        assert_eq!(
+            names,
+            [
+                "auth.json.corrupt",
+                "auth.json.corrupt.1",
+                "config.yaml",
+                "skills/demo/SKILL.md"
+            ]
+        );
+        assert_eq!(contents["auth.json.corrupt"], b"preserved bytes");
+        assert_eq!(contents["auth.json.corrupt.1"], b"second preserved copy");
         assert_eq!(contents["config.yaml"], b"model: x\n");
         assert_eq!(contents["skills/demo/SKILL.md"], b"# demo\n");
         assert!(
@@ -1909,6 +1938,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         seed_quick_home(home);
+        write_file(home, "auth.json", b"{}");
+        write_file(home, "auth.json.corrupt", b"invalid auth fixture");
+        write_file(home, "auth.json.corrupt.1", b"later invalid auth fixture");
+        write_file(home, "auth.json.corrupt.1.import-tmp", b"staged import");
         seed_old_snapshots(home, 25);
         let outcome = run_quick_snapshot(home, Some("test1"), 0).expect("quick snapshot");
         let snap_id = outcome.snap_id.expect("snapshot created");
@@ -1930,6 +1963,9 @@ mod tests {
         for expected in [
             "state.db",
             "config.yaml",
+            "auth.json",
+            "auth.json.corrupt",
+            "auth.json.corrupt.1",
             "cron/jobs.json",
             "kanban/boards/b1/board.db",
         ] {
@@ -1950,6 +1986,24 @@ mod tests {
             fs::read(snap_dir.join("config.yaml")).expect("snap config"),
             b"model: x\n"
         );
+        assert!(!files.contains_key("auth.json.corrupt.1.import-tmp"));
+        let numbered = snap_dir.join("auth.json.corrupt.1");
+        assert_eq!(fs::read(&numbered).unwrap(), b"later invalid auth fixture");
+        let preserved = snap_dir.join("auth.json.corrupt");
+        assert_eq!(
+            fs::read(&preserved).expect("saved auth bytes"),
+            b"invalid auth fixture"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [preserved, numbered] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
         assert_eq!(
             read_state_meta_value(&snap_dir.join("state.db"), "backup_probe").as_deref(),
             Some("wal-row"),
@@ -2007,11 +2061,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn write_member_pin_mismatch_refuses_and_names_member() {
+    fn write_member_refuses_replaced_source_without_archiving_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         write_file(home, "config.yaml", b"model: x\n");
-        write_file(dir.path(), "outside.txt", b"different bytes entirely\n");
         let out = home.join("out.zip");
         let collected = collect_backup_entries(home, &out).expect("collect");
         let entry = collected
@@ -2020,14 +2073,18 @@ mod tests {
             .find(|e| e.rel == "config.yaml")
             .expect("config entry")
             .clone();
-        fs::remove_file(&entry.abs).expect("remove original");
-        std::os::unix::fs::symlink(dir.path().join("outside.txt"), &entry.abs).expect("swap in");
-        let zip_file = fs::File::create(dir.path().join("probe.zip")).expect("probe zip");
+        fs::rename(&entry.abs, home.join("original.yaml")).expect("retain original inode");
+        write_file(home, "config.yaml", b"model: x\n");
+        let zip_file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .expect("probe zip");
         let mut writer = zip::ZipWriter::new(zip_file);
-        let err = write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)
-            .expect_err("swapped source must be refused");
-        assert!(err.contains("config.yaml"), "names the member: {err}");
-        assert!(err.contains("changed"), "names the reason: {err}");
+        assert!(write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin).is_err());
+        let archive = zip::ZipArchive::new(writer.finish().expect("finish zip")).expect("read zip");
+        assert!(archive.is_empty());
     }
 
     #[test]
@@ -2187,47 +2244,82 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn live_wal_db_checkpoint_between_walk_and_snapshot_succeeds_while_swap_refused() {
-        use hermes_store::portability::snapshot_db_readonly;
+    fn staged_db_archive_stat_failure_cleans_sidecars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staged = dir.path().join("staged.db");
+        let sidecar = write_file(dir.path(), "staged.db-wal", b"staging fixture");
+        let file = fs::File::create(dir.path().join("out.zip")).expect("archive");
+        let mut writer = zip::ZipWriter::new(file);
+        assert!(write_staged_db(&mut writer, "state.db", &staged).is_err());
+        assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn quick_db_copy_preserves_a_preexisting_destination() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
-        write_file(home, "config.yaml", b"model: x\n");
+        let _holder = seed_holder_db(home, "state.db");
+        let db = home.join("state.db");
+        let pin = SourcePin::capture(&fs::symlink_metadata(&db).expect("lstat"));
+        let stage = home.join("stage");
+        let output = write_file(&stage, "state.db", b"pre-existing");
+        let mut failed_dbs = Vec::new();
+        let mut failed_captures = Vec::new();
+        assert_eq!(
+            copy_quick_file(
+                home,
+                &db,
+                "state.db",
+                &pin,
+                &stage,
+                &mut failed_dbs,
+                &mut failed_captures
+            ),
+            None
+        );
+        assert_eq!(failed_dbs, ["state.db"]);
+        assert!(failed_captures.is_empty());
+        assert_eq!(fs::read(output).expect("existing output"), b"pre-existing");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn live_wal_db_checkpoint_between_walk_and_quick_copy_is_captured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
         let holder = seed_holder_db(home, "state.db");
         let db_path = home.join("state.db");
         let pin = SourcePin::capture(&fs::symlink_metadata(&db_path).expect("lstat"));
-        // Mutate and WAL-checkpoint state.db in place (size/mtime change, dev/ino stay same).
         holder
             .with_connection(|conn| {
                 conn.execute(
-                    "INSERT INTO state_meta(key, value) VALUES ('checkpoint_probe', 'updated-wal-data')",
+                    "INSERT INTO state_meta(key, value) VALUES ('checkpoint_probe', hex(zeroblob(65536)))",
                     [],
-                )
-                .expect("insert");
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                    .expect("checkpoint");
+                )?;
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
                 Ok(())
             })
-            .expect("wal mutate");
-        let current = fs::symlink_metadata(&db_path).expect("lstat after");
+            .expect("grow and checkpoint the existing DB");
+        assert!(fs::metadata(&db_path).expect("database").len() > pin.size);
+        let stage = home.join("stage");
+        let mut failed_dbs = Vec::new();
+        let mut failed_captures = Vec::new();
         assert!(
-            pin.matches_inode(&current),
-            "live WAL DB must match inode pin across in-place writes/checkpoints"
+            copy_quick_file(
+                home,
+                &db_path,
+                "state.db",
+                &pin,
+                &stage,
+                &mut failed_dbs,
+                &mut failed_captures
+            )
+            .is_some()
         );
-        let outcome = run_quick_snapshot(home, None, 0).expect("quick snapshot succeeds");
-        assert!(
-            outcome.complete,
-            "live WAL DB snapshot must be complete: {outcome:?}"
+        assert!(failed_dbs.is_empty() && failed_captures.is_empty());
+        assert_eq!(
+            read_state_meta_value(&stage.join("state.db"), "checkpoint_probe"),
+            Some("0".repeat(131072))
         );
-        // Replacing state.db with a symlink/new inode must still refuse.
-        let other = write_file(home, "other.db", b"");
-        let _ = fs::remove_file(&db_path);
-        std::os::unix::fs::symlink(&other, &db_path).expect("swap symlink");
-        let swapped = fs::symlink_metadata(&db_path).expect("lstat swapped");
-        assert!(swapped.file_type().is_symlink() || !pin.matches_inode(&swapped));
-        let err = snapshot_db_readonly(home, &db_path, &home.join("staged2.db"))
-            .expect_err("symlink swap refused");
-        assert!(err.to_string().contains("symlink"), "{err}");
-        drop(holder);
     }
 }

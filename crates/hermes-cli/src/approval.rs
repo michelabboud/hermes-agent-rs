@@ -2569,6 +2569,26 @@ mod tests {
         assert!(state.session_grant_count(&SessionId::new("s-turn-1")) > 0);
     }
 
+    #[test]
+    fn allowlist_persistence_merges_with_recovered_profile() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let home = home.path();
+        crate::tests::seed_config_recovery(
+            home,
+            "command_allowlist: [recovered]\nmodel: recovered-model\n",
+            Some("command_allowlist: [interrupted]\n"),
+        );
+
+        persist_allowlist_keys(home, &["added".to_owned()]).expect("persist allowlist");
+
+        let config = crate::tui::read_profile_config(home).expect("config");
+        assert_eq!(
+            config["command_allowlist"],
+            serde_json::json!(["added", "recovered"])
+        );
+        assert_eq!(config["model"], "recovered-model");
+    }
+
     #[tokio::test]
     async fn always_persists_sorted_keys_only_add() {
         let dir = tempfile::tempdir().unwrap();
