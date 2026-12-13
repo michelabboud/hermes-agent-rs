@@ -452,9 +452,13 @@ pub fn extract_archive(bytes: &[u8], dest: &Path) -> Result<usize, String> {
     for m in &members {
         validate_member_name(&m.name)?;
     }
+    extract_members(&members, dest)
+}
+
+pub(crate) fn extract_members(members: &[TarMember], dest: &Path) -> Result<usize, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
     let mut written = 0usize;
-    for m in &members {
+    for m in members {
         let rel = m.name.trim_end_matches('/');
         if rel.is_empty() {
             continue;

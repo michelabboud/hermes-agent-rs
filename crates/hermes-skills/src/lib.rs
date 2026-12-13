@@ -33,6 +33,8 @@ pub mod discovery;
 pub mod ledger;
 pub mod manage;
 pub mod manifest;
+#[path = "../../hermes-context/src/profile_file_lock.rs"]
+mod profile_file_lock;
 pub mod tar;
 #[cfg(feature = "watch")]
 pub mod watch;

@@ -1457,20 +1457,27 @@ async fn reset_memory(
     if !matches!(target.as_str(), "all" | "memory" | "user") {
         return bad("target must be all, memory, or user");
     }
-    let mut deleted = Vec::new();
-    for (fname, key) in MEMORY_FILES {
-        if target != "all" && target != key {
-            continue;
-        }
-        let path = home.join("memories").join(fname);
-        if path.is_file() {
-            match std::fs::remove_file(&path) {
-                Ok(()) => deleted.push(fname),
-                Err(e) => return server_err(format!("Could not delete {fname}: {e}")),
+    match tokio::task::spawn_blocking(move || {
+        let mut deleted = Vec::new();
+        for (fname, key) in MEMORY_FILES {
+            if target != "all" && target != key {
+                continue;
+            }
+            let path = home.join("memories").join(fname);
+            match hermes_context::MemoryStore::reset_file(&path) {
+                Ok(true) => deleted.push(fname),
+                Ok(false) => {}
+                Err(error) => return Err(format!("Could not delete {fname}: {error}")),
             }
         }
+        Ok(deleted)
+    })
+    .await
+    {
+        Ok(Ok(deleted)) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Ok(Err(error)) => server_err(error),
+        Err(error) => server_err(format!("Memory reset worker failed: {error}")),
     }
-    Json(json!({ "ok": true, "deleted": deleted })).into_response()
 }
 
 // ---- route registration ---------------------------------------------------------

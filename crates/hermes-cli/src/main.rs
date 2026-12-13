@@ -8084,7 +8084,7 @@ fn clarify_timeout_at(profile_home: &Path) -> Duration {
 }
 
 /// Register the real `memory` tool (add/remove/patch over
-/// `MemoryStore`, fresh load per call so disk stays truth).
+/// `MemoryStore`, which reloads under its write lock).
 fn register_memory_tool(
     registry: &HermesToolRegistry,
     profile_home: &Path,
@@ -8134,9 +8134,6 @@ fn memory_tool_payload(dir: &Path, args: &serde_json::Value) -> serde_json::Valu
     let caps = MemoryCaps::for_target(target);
     let path = dir.join(target.file_name());
     let mut store = MemoryStore::file_backed(target, caps, &path);
-    if let Err(e) = store.load() {
-        return serde_json::json!({"success": false, "error": format!("memory load failed: {e}")});
-    }
     let result = match action {
         "add" => {
             if content.is_empty() {
@@ -8158,19 +8155,9 @@ fn memory_tool_payload(dir: &Path, args: &serde_json::Value) -> serde_json::Valu
             if old_text.is_empty() || content.is_empty() {
                 return serde_json::json!({"success": false, "error": "'patch' needs old_text and content."});
             }
-            let Some(entry) = store
-                .entries()
-                .iter()
-                .find(|e| e.contains(old_text))
-                .cloned()
-            else {
-                return serde_json::json!({"success": false, "error": format!("No entry matched '{old_text}'.")});
-            };
-            let patched = entry.replacen(old_text, content, 1);
-            match store.remove(old_text).and_then(|_| store.add(&patched)) {
-                Ok(_) => Ok(serde_json::json!({"success": true})),
-                Err(e) => Err(e),
-            }
+            store
+                .patch(old_text, content)
+                .map(|_| serde_json::json!({"success": true}))
         }
         _ => {
             return serde_json::json!({"success": false, "error": format!("unknown memory action '{action}'")});
@@ -15401,14 +15388,33 @@ fn publish_staged_import(
         }
     };
     let mut published = 0usize;
-    for (tmp, target) in &temps {
+    for (rel, (tmp, target)) in members.iter().zip(&temps) {
         if is_db_target(target).is_some() {
             publish_db_locked(tmp, target, new_kanban_locks.contains_key(tmp))?;
-        } else if let Err(e) = std::fs::rename(tmp, target) {
-            return Err(format!(
-                "cannot publish {} ({e}); already-published files were NOT rolled back — restore from the staging directory",
-                target.display()
-            ));
+        } else {
+            let parent = rel
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(std::ffi::OsStr::to_str);
+            let name = rel.file_name().and_then(std::ffi::OsStr::to_str);
+            let result = match (parent, name) {
+                (Some("skills"), Some(".usage.json")) => {
+                    hermes_skills::UsageLedger::publish_staged(tmp, target)
+                        .map_err(|e| e.to_string())
+                }
+                (
+                    Some("memories"),
+                    Some(hermes_context::MEMORY_FILE_NAME | hermes_context::USER_FILE_NAME),
+                ) => hermes_context::MemoryStore::publish_staged(tmp, target)
+                    .map_err(|e| e.to_string()),
+                _ => std::fs::rename(tmp, target).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = result {
+                return Err(format!(
+                    "cannot publish {} ({e}); already-published files were NOT rolled back — restore from the staging directory",
+                    target.display()
+                ));
+            }
         }
         published += 1;
     }
@@ -26305,6 +26311,86 @@ mod tests {
         );
         for profile in [home.path(), &named] {
             assert!(!hermes_config::ConfigWriteLock::recovery_pending(profile).unwrap());
+        }
+    }
+
+    #[test]
+    fn imported_memory_and_usage_wait_for_their_writers() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        const TEST_LOCK: &str = "HERMES_TEST_IMPORT_RESOURCE_LOCK";
+        const READY: &str = "import resource lock acquired";
+        if let Some(path) = std::env::var_os(TEST_LOCK) {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            lock.try_lock().unwrap();
+            println!("{READY}");
+            std::io::stdout().flush().unwrap();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "release");
+            return;
+        }
+
+        for file in ["memories/MEMORY.md", "skills/.usage.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("live");
+            let stage = dir.path().join("stage");
+            let live = home.join(file);
+            let archived = stage.join(file);
+            std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(archived.parent().unwrap()).unwrap();
+            std::fs::write(&live, "{}").unwrap();
+            std::fs::write(&archived, r#"{"restored":{}}"#).unwrap();
+            let mut lock_name = live.as_os_str().to_os_string();
+            lock_name.push(".lock");
+            let lock_path = PathBuf::from(lock_name);
+            let mut sidecar = std::fs::OpenOptions::new();
+            sidecar.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                sidecar.mode(0o600);
+            }
+            sidecar.open(&lock_path).unwrap();
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::imported_memory_and_usage_wait_for_their_writers",
+                    "--nocapture",
+                ])
+                .env(TEST_LOCK, &lock_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                assert_ne!(
+                    output.read_line(&mut line).unwrap(),
+                    0,
+                    "writer exited before acquiring the lock"
+                );
+                if line.trim().ends_with(READY) {
+                    break;
+                }
+                line.clear();
+            }
+            let result = publish_staged_import(&home, &stage, false, false);
+            writeln!(child.stdin.take().unwrap(), "release").unwrap();
+            assert!(child.wait().unwrap().success());
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("another writer holds the lock"),
+                "{file}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&live).unwrap(), "{}");
         }
     }
 

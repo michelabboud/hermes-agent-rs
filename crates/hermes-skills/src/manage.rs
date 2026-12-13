@@ -672,41 +672,28 @@ fn candidate_names(name: &str, entry: Option<&SkillEntry>) -> Vec<String> {
 /// Locked-skill refusal for one op (upstream `_locked_guard`): every
 /// mutating action except create, keyed by any candidate name. An
 /// unreadable ledger fails closed (see module docs).
-fn locked_refusal(ctx: &ManageContext, op: &ManageOp, entry: Option<&SkillEntry>) -> Option<Value> {
+fn locked_refusal(
+    ledger: &UsageLedger,
+    op: &ManageOp,
+    entry: Option<&SkillEntry>,
+) -> Option<Value> {
     if op.action == "create" || op.name.is_empty() {
         return None;
     }
-    match UsageLedger::load(&ctx.ledger_path) {
-        Ok(ledger) => {
-            let locked: HashSet<String> = ledger.locked_skill_names().into_iter().collect();
-            if locked.is_empty() {
-                return None;
-            }
-            let hit = candidate_names(&op.name, entry)
-                .into_iter()
-                .find(|c| locked.contains(c));
-            hit.map(|locked_name| {
-                refusal_extra(
-                    format!(
-                        "Refusing {}: Skill '{locked_name}' is locked by the user, so the agent cannot change it: skill_manage, write_file, patch and terminal all refuse. Don't retry or work around it (no copying it under another name); tell the user what you would change. They can unlock it with `hermes curator unlock {locked_name}` or the lock switch in Desktop.",
-                        op.action
-                    ),
-                    json!({"_locked": true}),
-                )
-            })
-        }
-        Err(e) => Some(refusal_extra(
-            format!(
-                "Refusing {} for skill '{}': its lock state could not be verified because the skills/.usage.json sidecar is unreadable ({e}). Leave the skill alone and tell the user; they can repair the sidecar or move it aside.",
-                op.action, op.name
-            ),
-            json!({"_locked": true}),
-        )),
-    }
+    let locked_name = candidate_names(&op.name, entry)
+        .into_iter()
+        .find(|name| ledger.get(name).is_some_and(|record| record.locked))?;
+    Some(refusal_extra(
+        format!(
+            "Refusing {}: Skill '{locked_name}' is locked by the user, so the agent cannot change it: skill_manage, write_file, patch and terminal all refuse. Don't retry or work around it (no copying it under another name); tell the user what you would change. They can unlock it with `hermes curator unlock {locked_name}` or the lock switch in Desktop.",
+            op.action
+        ),
+        json!({"_locked": true}),
+    ))
 }
 
 /// Pinned/essential delete refusal (upstream `_pinned_guard`).
-fn pinned_refusal(ctx: &ManageContext, op: &ManageOp, entry: &SkillEntry) -> Option<String> {
+fn pinned_refusal(ledger: &UsageLedger, op: &ManageOp, entry: &SkillEntry) -> Option<String> {
     let candidates = candidate_names(&op.name, Some(entry));
     if candidates
         .iter()
@@ -717,10 +704,9 @@ fn pinned_refusal(ctx: &ManageContext, op: &ManageOp, entry: &SkillEntry) -> Opt
             op.name
         ));
     }
-    if let Ok(ledger) = UsageLedger::load(&ctx.ledger_path)
-        && candidates
-            .iter()
-            .any(|c| ledger.get(c).is_some_and(|r| r.pinned))
+    if candidates
+        .iter()
+        .any(|c| ledger.get(c).is_some_and(|r| r.pinned))
     {
         return Some(format!(
             "Skill '{}' is pinned and cannot be deleted by skill_manage. Ask the user to run `hermes curator unpin {}` if they want to delete it. Patches and edits are allowed on pinned skills; only deletion is blocked.",
@@ -758,21 +744,21 @@ fn now_epoch_seconds() -> i64 {
 /// Post-success ledger + audit side effects (upstream
 /// `_record_success` subset). Telemetry failures are surfaced as
 /// `*_warning` keys on the success payload, never swallowed.
-fn record_success(ctx: &ManageContext, op: &ManageOp, payload: &mut Value) {
-    let mut warnings: Vec<String> = Vec::new();
-    match UsageLedger::load(&ctx.ledger_path) {
-        Ok(mut ledger) => {
-            let result = match op.action.as_str() {
-                "create" => ledger.record_created(&op.name, None),
-                "delete" => ledger.forget(&op.name).map(|_| ()),
-                "edit" | "patch" | "write_file" | "remove_file" => ledger.bump_patch(&op.name),
-                _ => Ok(()),
-            };
-            if let Err(e) = result {
-                warnings.push(format!("usage ledger update failed: {e}"));
-            }
-        }
-        Err(e) => warnings.push(format!("usage ledger update failed: {e}")),
+fn record_success(
+    ctx: &ManageContext,
+    ledger: &mut UsageLedger,
+    op: &ManageOp,
+    payload: &mut Value,
+) {
+    let mut warnings = Vec::new();
+    let result = match op.action.as_str() {
+        "create" => ledger.record_created(&op.name, None),
+        "delete" => ledger.forget(&op.name).map(|_| ()),
+        "edit" | "patch" | "write_file" | "remove_file" => ledger.bump_patch(&op.name),
+        _ => Ok(()),
+    };
+    if let Err(error) = result {
+        warnings.push(format!("usage ledger update failed: {error}"));
     }
     let mut evidence = serde_json::Map::new();
     if let Some(file_path) = &op.file_path {
@@ -1354,12 +1340,12 @@ fn patch_skill(ctx: &ManageContext, scanner: Option<&dyn SecretScanner>, op: &Ma
     }
 }
 
-fn delete_skill(ctx: &ManageContext, op: &ManageOp) -> Value {
+fn delete_skill(ctx: &ManageContext, ledger: &UsageLedger, op: &ManageOp) -> Value {
     let entry = match locate(ctx, op, "") {
         Ok(entry) => entry,
         Err(payload) => return payload,
     };
-    if let Some(err) = pinned_refusal(ctx, op, &entry) {
+    if let Some(err) = pinned_refusal(ledger, op, &entry) {
         return refusal(err);
     }
     let absorbed = op.absorbed_into.as_deref().map(str::trim).unwrap_or("");
@@ -1500,7 +1486,30 @@ pub fn apply_manage_op(
     scanner: Option<&Arc<dyn SecretScanner>>,
     op: &ManageOp,
 ) -> Value {
-    apply_manage_op_inner(ctx, scanner, op, true)
+    with_usage_write(ctx, |ledger| {
+        apply_manage_op_inner(ctx, ledger, scanner, op, true)
+    })
+}
+
+fn with_usage_write(ctx: &ManageContext, edit: impl FnOnce(&mut UsageLedger) -> Value) -> Value {
+    let mut payload = Value::Null;
+    let result = UsageLedger::load(&ctx.ledger_path)
+        .and_then(|mut ledger| ledger.update(|current| payload = edit(current)));
+    if let Err(error) = result {
+        if payload["success"] != true {
+            return refusal_extra(
+                format!("Cannot verify skill lock state in skills/.usage.json: {error}"),
+                json!({"_locked": true}),
+            );
+        }
+        let mut warnings = payload["ledger_warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        warnings.push(json!(format!("usage ledger update failed: {error}")));
+        payload["ledger_warnings"] = json!(warnings);
+    }
+    payload
 }
 
 /// As [`apply_manage_op`], with the ledger/audit side effects made
@@ -1509,6 +1518,7 @@ pub fn apply_manage_op(
 /// batch leaves no ledger/audit trace of reverted ops.
 fn apply_manage_op_inner(
     ctx: &ManageContext,
+    ledger: &mut UsageLedger,
     scanner: Option<&Arc<dyn SecretScanner>>,
     op: &ManageOp,
     record: bool,
@@ -1535,14 +1545,14 @@ fn apply_manage_op_inner(
     } else {
         find_skill(ctx, &op.name)
     };
-    if let Some(payload) = locked_refusal(ctx, op, entry.as_ref()) {
+    if let Some(payload) = locked_refusal(ledger, op, entry.as_ref()) {
         return payload;
     }
     let mut payload = match op.action.as_str() {
         "create" => create_skill(ctx, scanner_ref, op),
         "edit" => edit_skill(ctx, scanner_ref, op),
         "patch" => patch_skill(ctx, scanner_ref, op),
-        "delete" => delete_skill(ctx, op),
+        "delete" => delete_skill(ctx, ledger, op),
         "write_file" => write_support_file(ctx, scanner_ref, op),
         "remove_file" => remove_support_file(ctx, op),
         other => {
@@ -1552,7 +1562,7 @@ fn apply_manage_op_inner(
         }
     };
     if record && payload.get("success").and_then(Value::as_bool) == Some(true) {
-        record_success(ctx, op, &mut payload);
+        record_success(ctx, ledger, op, &mut payload);
     }
     payload
 }
@@ -2216,6 +2226,18 @@ pub fn apply_manage_batch(
         }
         return apply_manage_op(ctx, scanner, &op);
     }
+    with_usage_write(ctx, |ledger| {
+        apply_manage_batch_inner(ctx, ledger, scanner, operations, default_name)
+    })
+}
+
+fn apply_manage_batch_inner(
+    ctx: &ManageContext,
+    ledger: &mut UsageLedger,
+    scanner: Option<&Arc<dyn SecretScanner>>,
+    operations: &[ManageOp],
+    default_name: Option<&str>,
+) -> Value {
     // Preflight: shape-check and fully validate EVERY op before
     // any snapshot copy or effect — names, categories, resolved
     // targets, frontmatter/sizes, secret scans, locks, and patch
@@ -2289,7 +2311,7 @@ pub fn apply_manage_batch(
             .clone();
         let mut guard_op = resolved.clone();
         guard_op.name = name.clone();
-        if let Some(payload) = locked_refusal(ctx, &guard_op, entry.as_ref()) {
+        if let Some(payload) = locked_refusal(ledger, &guard_op, entry.as_ref()) {
             return payload;
         }
         if let Err(err) = validate_batch_op(
@@ -2428,7 +2450,7 @@ pub fn apply_manage_batch(
         if let Some(snapshot) = snapshots.get_mut(&names[i]) {
             snapshot.attempted = true;
         }
-        let payload = apply_manage_op_inner(ctx, scanner, &resolved, false);
+        let payload = apply_manage_op_inner(ctx, ledger, scanner, &resolved, false);
         if payload.get("success").and_then(Value::as_bool) != Some(true) {
             let (note, rollback_failed, remaining_paths) =
                 rollback_batch(&snapshots, snap_root.path());
@@ -2492,7 +2514,7 @@ pub fn apply_manage_batch(
     for (i, payload) in payloads.iter_mut().enumerate() {
         let mut resolved = operations[i].clone();
         resolved.name = names[i].clone();
-        record_success(ctx, &resolved, payload);
+        record_success(ctx, ledger, &resolved, payload);
         if let Some(warnings) = payload.get("ledger_warnings").and_then(Value::as_array) {
             ledger_warnings.extend(
                 warnings
@@ -2515,6 +2537,60 @@ pub fn apply_manage_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_edit_holds_ledger_lock_from_policy_check_through_publication() {
+        use crate::profile_file_lock::tests::{TEST_PATH, Worker, wait_for_start};
+
+        if let Some(home) = std::env::var_os(TEST_PATH) {
+            struct PausingScanner(hermes_security::RegexSecretScanner);
+            impl SecretScanner for PausingScanner {
+                fn scan_text(&self, text: &str) -> Vec<crate::ScanFinding> {
+                    wait_for_start();
+                    self.0.scan_text(text)
+                }
+
+                fn redact_text(&self, text: &str) -> String {
+                    self.0.redact_text(text)
+                }
+            }
+            let home = PathBuf::from(home);
+            let ctx = ManageContext::new(vec![home.join("skills")], &home);
+            let scanner: Arc<dyn SecretScanner> =
+                Arc::new(PausingScanner(hermes_security::RegexSecretScanner::new()));
+            let op = ManageOp {
+                action: "edit".to_owned(),
+                name: "demo".to_owned(),
+                content: Some(test_skill_md("demo", "edited")),
+                ..ManageOp::default()
+            };
+            assert_eq!(apply_manage_op(&ctx, Some(&scanner), &op)["success"], true);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let skill = home.join("skills/demo/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, test_skill_md("demo", "original")).unwrap();
+        let ledger_path = home.join("skills/.usage.json");
+        let mut ledger = UsageLedger::load(&ledger_path).unwrap();
+        let mut editor = Worker::spawn(
+            "manage::tests::skill_edit_holds_ledger_lock_from_policy_check_through_publication",
+            home,
+            "edit",
+        );
+        editor.wait_ready();
+        let error = ledger.set_locked("demo", true).unwrap_err();
+        assert!(error.to_string().contains("another writer holds the lock"));
+        editor.start();
+        assert!(editor.finish().success());
+        ledger.set_locked("demo", true).unwrap();
+        let record = ledger.get("demo").unwrap();
+        assert!(record.locked);
+        assert_eq!(record.patch_count, 1);
+        assert!(std::fs::read_to_string(&skill).unwrap().contains("edited"));
+    }
 
     #[test]
     fn shape_errors_name_the_misfiled_slot() {

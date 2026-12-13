@@ -1149,7 +1149,7 @@ pub fn persist_codex_tokens(
     let store = hermes_store::auth_store::read_for_codex_save(profile_home)?.unwrap_or_else(
         || serde_json::json!({ "version": 1, "providers": {}, "credential_pool": {} }),
     );
-    write_codex_tokens(profile_home, store, access_token, refresh_token)
+    write_codex_tokens(profile_home, store, access_token, refresh_token, true)
 }
 
 /// Write the auth store loaded under the caller's writer lock.
@@ -1158,6 +1158,7 @@ fn write_codex_tokens(
     mut store: serde_json::Value,
     access_token: &str,
     refresh_token: &str,
+    activate: bool,
 ) -> std::io::Result<()> {
     use serde_json::{Map, Value, json};
     let last_refresh = iso_from_unix_local(now_unix_secs().max(0) as u64);
@@ -1187,7 +1188,9 @@ fn write_codex_tokens(
             std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid auth providers")
         })?
         .insert("openai-codex".to_owned(), state);
-    store["active_provider"] = Value::String("openai-codex".to_owned());
+    if activate {
+        store["active_provider"] = Value::String("openai-codex".to_owned());
+    }
     let entries = store
         .get_mut("credential_pool")
         .and_then(Value::as_object_mut)
@@ -1334,7 +1337,7 @@ fn install_refreshed_codex_tokens(
         return Ok(current_access.map(str::to_owned));
     }
     let refresh = tokens.refresh_token.as_deref().unwrap_or(old_refresh);
-    write_codex_tokens(profile_home, store, &tokens.access_token, refresh)?;
+    write_codex_tokens(profile_home, store, &tokens.access_token, refresh, false)?;
     Ok(Some(tokens.access_token))
 }
 
@@ -2320,12 +2323,6 @@ fn pool_row_from_state(
     identity: &PoolRowIdentity,
 ) {
     let baseline = &identity.baseline;
-    if state.priority != baseline.priority {
-        row.insert(
-            "priority".to_owned(),
-            serde_json::Value::Number(state.priority.into()),
-        );
-    }
     if state.request_count != baseline.request_count {
         let current = row
             .get("request_count")
@@ -2531,6 +2528,43 @@ fn find_pool_row(rows: &[serde_json::Value], identity: &PoolRowIdentity) -> Opti
     matching.next().is_none().then_some(index)
 }
 
+/// Replay move-to-back operations against the order we read under the config lock.
+fn replay_pool_rotations(
+    rows: &mut [serde_json::Value],
+    rotations: &[String],
+    identities: &HashMap<String, Option<PoolRowIdentity>>,
+) -> bool {
+    let mut picked = rotations
+        .iter()
+        .filter_map(|id| {
+            let identity = identities.get(id)?.as_ref()?;
+            find_pool_row(rows, identity)
+        })
+        .peekable();
+    if picked.peek().is_none() {
+        return false;
+    }
+    let mut order: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| row.is_object().then_some(index))
+        .collect();
+    order.sort_by_key(|&index| {
+        rows[index]
+            .get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    });
+    for index in picked {
+        order.retain(|&row| row != index);
+        order.push(index);
+    }
+    for (priority, index) in order.into_iter().enumerate() {
+        rows[index]["priority"] = serde_json::json!(priority);
+    }
+    true
+}
+
 /// Persist `states` back to the profile's own `auth.json` —
 /// the selected Rust profile home only, never a Python root or
 /// sibling profile.
@@ -2543,9 +2577,10 @@ fn find_pool_row(rows: &[serde_json::Value], identity: &PoolRowIdentity) -> Opti
 /// persistence ([`persist_codex_tokens`]), which take the same
 /// lock. Rows are matched by stable identity (explicit `id`, else
 /// source + secret fingerprint — never the captured row
-/// index, so a concurrent reorder cannot misdirect the write),
-/// and only fields this turn changed are applied onto the
-/// current rows (see [`pool_row_from_state`]): a vanished row is
+/// index, so a concurrent reorder cannot misdirect the write).
+/// Request count deltas and round-robin moves apply to the locked
+/// rows (see [`pool_row_from_state`] and [`replay_pool_rotations`]).
+/// A vanished row is
 /// skipped with a named notice. Env-seeded
 /// entries (no identity) are skipped: no row is created for them
 /// and no env secret is ever written into a pool row. Unknown
@@ -2559,6 +2594,7 @@ fn persist_pool_states<'a>(
     provider_slug: &str,
     states: &'a [PoolEntryState],
     row_identities: &HashMap<String, Option<PoolRowIdentity>>,
+    rotations: &[String],
 ) -> std::io::Result<Vec<&'a PoolEntryState>> {
     let mut pending = states
         .iter()
@@ -2600,7 +2636,8 @@ fn persist_pool_states<'a>(
             );
         }
     }
-    if !persisted.is_empty() {
+    let reordered = rows.is_some_and(|rows| replay_pool_rotations(rows, rotations, row_identities));
+    if reordered || !persisted.is_empty() {
         let bytes = serde_json::to_vec_pretty(&store)?;
         hermes_config::atomic_write_config_file(&auth_path, &bytes)
             .map_err(|e| std::io::Error::other(format!("pool persistence write: {e}")))?;
@@ -2615,19 +2652,30 @@ fn persist_pool_states_best_effort(
     provider_slug: &str,
     states: &[PoolEntryState],
     row_identities: &mut HashMap<String, Option<PoolRowIdentity>>,
-) {
-    match persist_pool_states(profile_home, provider_slug, states, row_identities) {
+    rotations: &[String],
+) -> bool {
+    match persist_pool_states(
+        profile_home,
+        provider_slug,
+        states,
+        row_identities,
+        rotations,
+    ) {
         Ok(persisted) => {
             for state in persisted {
                 if let Some(Some(identity)) = row_identities.get_mut(&state.id) {
                     identity.baseline = state.clone();
                 }
             }
+            true
         }
-        Err(error) => eprintln!(
-            "notice: credential pool state for {provider_slug} was not persisted to {}: {error}",
-            profile_home.join("auth.json").display()
-        ),
+        Err(error) => {
+            eprintln!(
+                "notice: credential pool state for {provider_slug} was not persisted to {}: {error}",
+                profile_home.join("auth.json").display()
+            );
+            false
+        }
     }
 }
 
@@ -2690,12 +2738,33 @@ fn pool_failure_marks(
         )
 }
 
+struct LivePoolEntries {
+    entries: Vec<PoolEntryState>,
+    pending_rotations: Vec<String>,
+}
+
+impl LivePoolEntries {
+    fn new(entries: Vec<PoolEntryState>) -> Self {
+        Self {
+            entries,
+            pending_rotations: Vec::new(),
+        }
+    }
+
+    fn record_pick(&mut self, picked: usize, available_len: usize, strategy: PoolStrategy) -> bool {
+        if strategy == PoolStrategy::RoundRobin && available_len > 1 {
+            self.pending_rotations.push(self.entries[picked].id.clone());
+        }
+        hermes_providers::record_pick(&mut self.entries, picked, available_len, strategy, true)
+    }
+}
+
 /// Live credential state shared by every rung for one provider slug.
 struct PoolServingState {
     profile_home: PathBuf,
     slug: String,
     strategy: PoolStrategy,
-    states: std::sync::Mutex<Vec<PoolEntryState>>,
+    live: std::sync::Mutex<LivePoolEntries>,
     // Lock this before taking the state snapshot. Keep it held
     // through the file write and baseline advance, so a later
     // persist cannot duplicate a delta or publish an older snapshot.
@@ -2720,13 +2789,14 @@ impl PoolServingState {
                 slug,
                 &prepared.states,
                 &mut row_identities,
+                &[],
             );
         }
         Self {
             profile_home: profile_home.to_path_buf(),
             slug: slug.to_owned(),
             strategy,
-            states: std::sync::Mutex::new(prepared.states.clone()),
+            live: std::sync::Mutex::new(LivePoolEntries::new(prepared.states.clone())),
             row_identities: std::sync::Mutex::new(row_identities),
         }
     }
@@ -2736,17 +2806,26 @@ impl PoolServingState {
             .row_identities
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let states = self
-            .states
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        persist_pool_states_best_effort(
+        let (entries, rotations) = {
+            let live = self
+                .live
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (live.entries.clone(), live.pending_rotations.clone())
+        };
+        if persist_pool_states_best_effort(
             &self.profile_home,
             &self.slug,
-            &states,
+            &entries,
             &mut row_identities,
-        );
+            &rotations,
+        ) {
+            self.live
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pending_rotations
+                .drain(..rotations.len());
+        }
     }
 }
 
@@ -2768,20 +2847,24 @@ impl PoolServingRungs {
 
     fn eligible_rungs(&self, request_model: &str, record_pick: bool) -> Vec<usize> {
         let (eligible, changed) = {
-            let mut states = self
+            let mut live = self
                 .pool
-                .states
+                .live
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let now = now_unix_secs() as f64;
-            let cleared = clear_expired_pool_state(&mut states, now);
+            let cleared = clear_expired_pool_state(&mut live.entries, now);
             let model = self.model.as_deref().unwrap_or(request_model);
-            let ordered =
-                hermes_providers::ordered_indices(&states, now, Some(model), self.pool.strategy);
+            let ordered = hermes_providers::ordered_indices(
+                &live.entries,
+                now,
+                Some(model),
+                self.pool.strategy,
+            );
             let eligible: Vec<_> = ordered
                 .iter()
                 .flat_map(|&index| {
-                    let id = states[index].id.as_str();
+                    let id = live.entries[index].id.as_str();
                     self.rung_map
                         .iter()
                         .filter(move |(_, state_id)| state_id == id)
@@ -2792,13 +2875,7 @@ impl PoolServingRungs {
             // must see the pick before computing their own order.
             let picked = record_pick
                 && eligible.first().is_some_and(|&(_, index)| {
-                    hermes_providers::record_pick(
-                        &mut states,
-                        index,
-                        ordered.len(),
-                        self.pool.strategy,
-                        true,
-                    )
+                    live.record_pick(index, ordered.len(), self.pool.strategy)
                 });
             (eligible, cleared || picked)
         };
@@ -2813,24 +2890,18 @@ impl PoolServingRungs {
             return;
         };
         let changed = {
-            let mut states = self
+            let mut live = self
                 .pool
-                .states
+                .live
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let Some(picked) = states.iter().position(|state| state.id == state_id) else {
+            let Some(picked) = live.entries.iter().position(|state| state.id == state_id) else {
                 return;
             };
             let now = now_unix_secs() as f64;
             let available_len =
-                hermes_providers::available_indices(&states, now, Some(model)).len();
-            hermes_providers::record_pick(
-                &mut states,
-                picked,
-                available_len,
-                self.pool.strategy,
-                true,
-            )
+                hermes_providers::available_indices(&live.entries, now, Some(model)).len();
+            live.record_pick(picked, available_len, self.pool.strategy)
         };
         if changed {
             self.pool.persist_latest();
@@ -2848,12 +2919,13 @@ impl PoolServingRungs {
     /// turn construction never holds either lock while reading.
     fn mark_attempts(&self, attempts: &[hermes_providers::AttemptRecord]) {
         let marked = {
-            let mut states = self
+            let mut live = self
                 .pool
-                .states
+                .live
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let now = now_unix_secs() as f64;
+            let states = &mut live.entries;
             let mut marked = false;
             for (offset, attempt) in attempts.iter().enumerate() {
                 let (reason, status_code, advanced) = match &attempt.outcome {
@@ -2902,14 +2974,14 @@ impl PoolServingRungs {
                     attempt.account_window_spent,
                 ) {
                     hermes_providers::mark_model_cooldown(
-                        &mut states,
+                        states,
                         target,
                         &attempt.model,
                         &outcome,
                         now,
                     );
                 } else {
-                    hermes_providers::mark_failure(&mut states, target, &outcome, now);
+                    hermes_providers::mark_failure(states, target, &outcome, now);
                 }
                 marked = true;
             }
@@ -3359,7 +3431,7 @@ fn append_fallback_rungs(
                         profile_home: profile_home.to_path_buf(),
                         slug: slug.to_owned(),
                         strategy: pool_strategy_at(profile_home, slug),
-                        states: std::sync::Mutex::new(states),
+                        live: std::sync::Mutex::new(LivePoolEntries::new(states)),
                         row_identities: std::sync::Mutex::new(identities),
                     });
                     (pool, rows)
@@ -3367,14 +3439,14 @@ fn append_fallback_rungs(
                 (&*pool, rows.as_slice())
             }
         };
-        let pool_states = pool
-            .states
+        let live = pool
+            .live
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let now = now_unix_secs() as f64;
-        let sole = hermes_providers::is_sole_credential(&pool_states);
+        let sole = hermes_providers::is_sole_credential(&live.entries);
         let available = |row: &PoolCredential| {
-            pool_states
+            live.entries
                 .iter()
                 .find(|state| state.id == row.id)
                 .is_some_and(|state| state.is_available_at(now, sole, Some(&entry.model)))
@@ -3417,7 +3489,7 @@ fn append_fallback_rungs(
                 codex_oauth: false,
             });
         }
-        drop(pool_states);
+        drop(live);
         if candidates.is_empty() {
             let reason = if codex_oauth
                 && !base_for(None)
@@ -3470,10 +3542,11 @@ fn append_fallback_rungs(
                 None => ephemeral_ids
                     .entry((slug, candidate.secret))
                     .or_insert_with(|| {
-                        let mut states = pool
-                            .states
+                        let mut live = pool
+                            .live
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner());
+                        let states = &mut live.entries;
                         let mut id = format!("fallback-{slug}-{ladder_index}");
                         while states.iter().any(|state| state.id == id) {
                             id.push('_');
@@ -7399,6 +7472,135 @@ mod tests {
     }
 
     #[test]
+    fn round_robin_replays_stale_picks_under_config_lock() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        const TEST_HOME: &str = "HERMES_TEST_POOL_REORDER_HOME";
+        const TEST_PICK: &str = "HERMES_TEST_POOL_REORDER_PICK";
+        const READY: &str = "pool snapshot ready";
+
+        if let Some(home) = std::env::var_os(TEST_HOME) {
+            let home = PathBuf::from(home);
+            let pick = std::env::var(TEST_PICK).unwrap();
+            let secrets = secrets_with(&[], &home);
+            let candidates = pool_candidates_at(&home, "openai", JudgeWire::OpenAi, &secrets);
+            let strategy = PoolStrategy::RoundRobin;
+            let prepared = prepare_pool(candidates, strategy, None, 1000.0);
+            let pool = PoolServingState::from_prepared(&home, "openai", strategy, &prepared);
+            println!("{READY}");
+            std::io::stdout().flush().unwrap();
+            let mut command = String::new();
+            std::io::stdin().read_line(&mut command).unwrap();
+            assert_eq!(command.trim(), "persist");
+            {
+                let mut live = pool.live.lock().unwrap();
+                let index = live
+                    .entries
+                    .iter()
+                    .position(|entry| entry.id == pick)
+                    .unwrap();
+                let size = live.entries.len();
+                assert!(live.record_pick(index, size, strategy));
+            }
+            pool.persist_latest();
+            assert!(pool.live.lock().unwrap().pending_rotations.is_empty());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write_pool_auth(
+            home,
+            "openai",
+            serde_json::json!([
+                {"id": "a", "priority": 0, "request_count": 0, "access_token": "fixture-a"},
+                {"id": "b", "priority": 1, "request_count": 0, "access_token": "fixture-b"},
+                {"id": "c", "priority": 2, "request_count": 0, "access_token": "fixture-c", "extension": true},
+            ]),
+        );
+        persist_codex_tokens(home, "fixture-login", "fixture-grant").expect("seed login");
+
+        let worker = |pick| {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "turn_factory::tests::round_robin_replays_stale_picks_under_config_lock",
+                    "--nocapture",
+                ])
+                .env(TEST_HOME, home)
+                .env(TEST_PICK, pick)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                assert_ne!(
+                    reader.read_line(&mut line).unwrap(),
+                    0,
+                    "worker exited before reading the pool"
+                );
+                if line.trim().ends_with(READY) {
+                    break;
+                }
+                line.clear();
+            }
+            (child, reader)
+        };
+        let (mut first, _first_output) = worker("a");
+        let (mut second, _second_output) = worker("b");
+        writeln!(first.stdin.take().unwrap(), "persist").unwrap();
+        assert!(first.wait().unwrap().success());
+
+        // A user chooses a different provider while the original grant is in flight.
+        {
+            let _lock = hermes_config::ConfigWriteLock::acquire(home).unwrap();
+            let mut auth = hermes_store::auth_store::read_for_update(home)
+                .unwrap()
+                .unwrap();
+            auth["active_provider"] = serde_json::json!("anthropic");
+            hermes_config::atomic_write_config_file(
+                &home.join("auth.json"),
+                &serde_json::to_vec(&auth).unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(
+            install_refreshed_codex_tokens(
+                home,
+                "fixture-grant",
+                Some("fixture-login"),
+                Some(hermes_llm::CodexRefreshTokens {
+                    access_token: "fixture-new-access".to_owned(),
+                    refresh_token: Some("fixture-new-grant".to_owned()),
+                })
+            )
+            .unwrap()
+            .is_some()
+        );
+        writeln!(second.stdin.take().unwrap(), "persist").unwrap();
+        assert!(second.wait().unwrap().success());
+
+        let mut rows = read_pool_rows(home, "openai");
+        rows.sort_by_key(|row| row["priority"].as_u64().unwrap());
+        let order: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(order, ["c", "a", "b"]);
+        assert_eq!(rows[0]["extension"], true);
+        assert_eq!(rows[1]["request_count"], 1);
+        assert_eq!(rows[2]["request_count"], 1);
+        let store = hermes_store::auth_store::read_for_update(home)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store["active_provider"], "anthropic");
+        assert!(
+            codex_access_token(codex_provider_state(&store).unwrap()) == Some("fixture-new-access")
+        );
+    }
+
+    #[test]
     fn exhausted_skipped_then_clears_after_expiry() {
         let dir = tempfile::tempdir().expect("tempdir");
         write_pool_auth(
@@ -8084,7 +8286,8 @@ mod tests {
                 );
             }
         }
-        persist_pool_states(dir.path(), "openai", &snapshot, &identities).expect("first persist");
+        persist_pool_states(dir.path(), "openai", &snapshot, &identities, &[])
+            .expect("first persist");
 
         // Persist 2 from the SAME baseline: a counted once more.
         // Delta merge must land on 2, and b's bench (absent from
@@ -8095,7 +8298,8 @@ mod tests {
                 state.request_count += 1;
             }
         }
-        persist_pool_states(dir.path(), "openai", &snapshot2, &identities).expect("second persist");
+        persist_pool_states(dir.path(), "openai", &snapshot2, &identities, &[])
+            .expect("second persist");
 
         let text = std::fs::read_to_string(dir.path().join("auth.json")).expect("read auth.json");
         assert!(
@@ -8203,7 +8407,7 @@ mod tests {
             }
             handles.push(std::thread::spawn(move || {
                 persist_codex_tokens(&home, "tok-fixed", "ref-fixed").expect("codex persist");
-                persist_pool_states(&home, "openai", &snapshot, &ids).expect("pool persist");
+                persist_pool_states(&home, "openai", &snapshot, &ids, &[]).expect("pool persist");
             }));
         }
         for handle in handles {
@@ -8351,12 +8555,12 @@ mod tests {
         // entirely (no wrap-to-dead), even though it would succeed.
         let primary = transport.primary.as_ref().expect("primary serving state");
         {
-            let mut states = primary
+            let mut live = primary
                 .pool
-                .states
+                .live
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            for state in states.iter_mut() {
+            for state in &mut live.entries {
                 if state.id == "a" {
                     state.status = CredentialStatus::Dead;
                 }
@@ -8372,12 +8576,12 @@ mod tests {
 
         // Every rung dead/cooling: named error, nothing tried.
         {
-            let mut states = primary
+            let mut live = primary
                 .pool
-                .states
+                .live
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            for state in states.iter_mut() {
+            for state in &mut live.entries {
                 state.status = CredentialStatus::Dead;
             }
         }
@@ -8687,7 +8891,7 @@ mod tests {
         for state in &mut snapshot {
             state.request_count += 1;
         }
-        persist_pool_states(dir.path(), "openai", &snapshot, &identities)
+        persist_pool_states(dir.path(), "openai", &snapshot, &identities, &[])
             .expect("vanished row is skipped, not an error");
         let rows = read_pool_rows(dir.path(), "openai");
         assert_eq!(rows.len(), 1, "vanished row not recreated: {rows:?}");
@@ -8860,7 +9064,7 @@ mod tests {
                 "model_cooldown_kinds": {"expired": "window", "renewed": "transient", "active": "entitlement", "added": "window"}
             }]),
         );
-        persist_pool_states(dir.path(), "anthropic", &prepared.states, &identities)
+        persist_pool_states(dir.path(), "anthropic", &prepared.states, &identities, &[])
             .expect("persist succeeds");
         let rows = read_pool_rows(dir.path(), "anthropic");
         let row = pool_row_by_id(&rows, "a");

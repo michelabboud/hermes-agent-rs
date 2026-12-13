@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ledger::format_iso;
+use crate::profile_file_lock::ProfileFileLock;
 use crate::tar;
 
 /// Default snapshots retained (`curator.backup.keep` default 2,
@@ -47,6 +48,9 @@ pub const SNAPSHOT_ARCHIVE_NAME: &str = "skills.tar.gz";
 /// Pre-gzip snapshot archive name; still listed and rolled back.
 pub const LEGACY_SNAPSHOT_ARCHIVE_NAME: &str = "skills.tar";
 
+const USAGE_FILE_NAME: &str = ".usage.json";
+const USAGE_LOCK_NAME: &str = ".usage.json.lock";
+
 /// Top-level names never archived (upstream
 /// `_EXCLUDE_TOP_LEVEL`): recovery state must survive a rollback.
 const EXCLUDED_TOP_LEVEL: &[&str] = &[
@@ -56,6 +60,7 @@ const EXCLUDED_TOP_LEVEL: &[&str] = &[
     ".git",
     ".archive",
     ".curator_ledger.jsonl",
+    USAGE_LOCK_NAME,
 ];
 
 /// Directory components treated as transient anywhere in the tree
@@ -602,7 +607,12 @@ pub fn rollback_snapshot(
     // a half-staged tree nor delete the staging copies below.
     ensure_backups_root_contained(skills_root)?;
     let lock = acquire_backup_lock(skills_root)?;
-    let outcome = rollback_snapshot_locked(skills_root, id, now_epoch, &lock);
+    let outcome = {
+        // Rollback takes the backup lock before the ledger lock.
+        let _usage_lock = ProfileFileLock::acquire(&skills_root.join(USAGE_FILE_NAME))
+            .map_err(|error| error.to_string())?;
+        rollback_snapshot_locked(skills_root, id, now_epoch, &lock)
+    };
     match outcome {
         Ok(out) => {
             // Retention runs only after the lock drops, through
@@ -616,6 +626,16 @@ pub fn rollback_snapshot(
             Ok(out)
         }
         Err(e) => Err(e),
+    }
+}
+
+fn usage_name_eq(name: &std::ffi::OsStr, expected: &str) -> bool {
+    if cfg!(windows) {
+        name.to_string_lossy()
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(expected)
+    } else {
+        name == expected
     }
 }
 
@@ -644,9 +664,38 @@ fn rollback_snapshot_locked(
         .map_err(|e| format!("cannot read {}: {e}", target.archive.display()))?;
     let bytes = tar::maybe_gunzip(&stored)?;
     // Validate everything before any snapshot/write churn.
-    let members = tar::parse_archive(&bytes)?;
-    for m in &members {
-        tar::validate_member_name(&m.name)?;
+    let mut members = tar::parse_archive(&bytes)?;
+    for member in &members {
+        tar::validate_member_name(&member.name)?;
+    }
+    let mut usage = None;
+    let mut invalid_usage = false;
+    members.retain_mut(|member| {
+        let rel = Path::new(&member.name);
+        let mut components = rel.components().filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        });
+        let Some(top) = components.next() else {
+            return true;
+        };
+        if usage_name_eq(top, USAGE_LOCK_NAME) {
+            return false;
+        }
+        if usage_name_eq(top, USAGE_FILE_NAME) {
+            if member.is_dir || components.next().is_some() || usage.is_some() {
+                invalid_usage = true;
+            } else {
+                usage = Some(std::mem::take(&mut member.data));
+            }
+            return false;
+        }
+        true
+    });
+    if invalid_usage {
+        return Err(
+            "snapshot has more than one usage ledger or stores it as a directory".to_owned(),
+        );
     }
     let safety = snapshot_skills_locked(
         skills_root,
@@ -679,7 +728,10 @@ fn rollback_snapshot_locked(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if EXCLUDED_TOP_LEVEL.contains(&name.as_str()) {
+        if EXCLUDED_TOP_LEVEL.contains(&name.as_str())
+            || usage_name_eq(path.file_name().unwrap_or_default(), USAGE_FILE_NAME)
+            || usage_name_eq(path.file_name().unwrap_or_default(), USAGE_LOCK_NAME)
+        {
             continue;
         }
         crate::curator::move_dir_pub(&path, &staging.join(&name)).map_err(|e| {
@@ -688,8 +740,23 @@ fn rollback_snapshot_locked(
         staged_tops.push(name);
     }
 
-    match tar::extract_archive(&bytes, skills_root) {
-        Ok(_) => {
+    let publish = tar::extract_members(&members, skills_root).and_then(|_| {
+        let path = skills_root.join(USAGE_FILE_NAME);
+        if let Some(data) = usage {
+            crate::atomic_write(&path, &data).map_err(|error| error.to_string())
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!(
+                    "cannot restore absence of {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+    });
+    match publish {
+        Ok(()) => {
             for name in &staged_tops {
                 carry_excluded_back(&staging.join(name), &skills_root.join(name), skills_root);
             }
@@ -817,6 +884,39 @@ mod tests {
             std::fs::create_dir_all(parent).expect("parent");
         }
         std::fs::write(p, body).expect("write");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_usage_without_replacing_its_lock_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        let path = skills.join(USAGE_FILE_NAME);
+        let lock = crate::profile_file_lock::lock_path(&path);
+        let mut ledger = crate::UsageLedger::load(&path).unwrap();
+        ledger.bump_use("one").unwrap();
+        let inode = lock.metadata().unwrap().ino();
+        let snapshot = snapshot_skills(&skills, "test", 2, NOW).unwrap().unwrap();
+        let bytes = tar::maybe_gunzip(&std::fs::read(&snapshot.archive).unwrap()).unwrap();
+        assert!(
+            !tar::parse_archive(&bytes)
+                .unwrap()
+                .iter()
+                .any(|member| member.name == USAGE_LOCK_NAME)
+        );
+        ledger.bump_use("one").unwrap();
+        rollback_snapshot(&skills, Some(&snapshot.id), NOW + 60).unwrap();
+        assert_eq!(lock.metadata().unwrap().ino(), inode);
+        assert_eq!(
+            crate::UsageLedger::load(&path)
+                .unwrap()
+                .get("one")
+                .unwrap()
+                .use_count,
+            1
+        );
     }
 
     #[test]
