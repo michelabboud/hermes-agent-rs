@@ -176,13 +176,12 @@ pub trait HttpTransport: Send + Sync {
     /// `resolutions` with a named error and delegates only an empty
     /// pin set to [`execute`](Self::execute). Fakes that record pins
     /// override this and delegate; [`ReqwestTransport`] overrides
-    /// it with per-host resolve overrides on a freshly built,
+    /// it with a dedicated resolver on a freshly built,
     /// proxy-free client. That implementation parses the request
     /// URL once with the same parser reqwest dials with, matches
     /// pins by canonical host (lowercase, trailing dots stripped)
     /// and URL port, refuses port/IP mismatches before any dial,
-    /// and installs a fail-on-miss DNS resolver so an override
-    /// miss can never fall through to system DNS.
+    /// and refuses any resolver lookup without a matching pin.
     async fn execute_pinned(
         &self,
         req: &HttpRequest,
@@ -419,12 +418,9 @@ mod live {
         /// Refuse pinned execution unless the request URL's host has
         /// a caller-validated pin whose ports (and, for IP-literal
         /// hosts, addresses) match the URL reqwest will actually
-        /// dial. Parse-once: the URL is parsed here with
-        /// `reqwest::Url` — the same parser the send path uses — so
-        /// the host and port checked are exactly the host and port
-        /// dialed, never a hand-split authority that can disagree
-        /// with reqwest on userinfo, casing, trailing dots, or
-        /// ports. Canonical host is `host_str` lowercased with
+        /// dial. The parsed URL goes directly to the request
+        /// builder, so the host and port checked are the ones
+        /// reqwest dials. Canonical host is `host_str` lowercased with
         /// trailing dots stripped, matching pin keys normalized the
         /// same way in [`Self::pinned_client`]; the URL port is
         /// `port_or_known_default()`. Every pinned address for the
@@ -437,8 +433,11 @@ mod live {
         /// through to a normal resolve: that would dial an address
         /// the caller's guard never approved. Errors name the
         /// canonical host and ports only — never userinfo or the
-        /// raw URL. Returns the canonical host.
-        fn ensure_pin_coverage(req_url: &str, resolutions: &PinnedResolutions) -> Result<String> {
+        /// raw URL.
+        fn ensure_pin_coverage(
+            req_url: &str,
+            resolutions: &PinnedResolutions,
+        ) -> Result<reqwest::Url> {
             let refuse = |detail: String| MediaError::Transport {
                 provider: "http".into(),
                 detail,
@@ -470,18 +469,21 @@ mod live {
                     "pinned execution refused: request URL has no known port".into(),
                 ));
             };
-            let ip_literal = host.parse::<std::net::IpAddr>().ok();
-            let matching: Vec<SocketAddr> = resolutions
+            let ip_literal = raw_host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok();
+            let mut matching = resolutions
                 .iter()
                 .filter(|(pinned_host, _)| canonical_host(pinned_host) == host)
-                .map(|(_, addr)| *addr)
-                .collect();
-            if matching.is_empty() {
+                .map(|(_, addr)| addr)
+                .peekable();
+            if matching.peek().is_none() {
                 return Err(refuse(format!(
                     "pinned execution refused: no caller-validated resolution for request host {host:?}"
                 )));
             }
-            for addr in &matching {
+            for addr in matching {
                 if addr.port() != 0 && addr.port() != url_port {
                     return Err(refuse(format!(
                         "pinned execution refused: pinned address port {} does not match request URL port {url_port} for host {host:?}",
@@ -496,11 +498,11 @@ mod live {
                     )));
                 }
             }
-            Ok(host)
+            Ok(parsed_url)
         }
 
-        /// Fresh client carrying per-host resolve overrides for the
-        /// caller-validated `resolutions`, always with
+        /// Fresh client resolving only the caller-validated
+        /// `resolutions`, always with
         /// `Policy::none()`: pinned execution is the
         /// manual-redirect callers' path (a reqwest 0.13 `Policy`
         /// is not cloneable, and following redirects on a pinned
@@ -538,44 +540,35 @@ mod live {
             // addresses directly. With automatic proxies enabled an
             // environment proxy would resolve the host itself,
             // defeating every pin (and the SSRF guard behind it).
-            // `dns_resolver(PinnedResolver)`: reqwest applies
-            // `resolve_to_addrs` overrides on top of the configured
-            // resolver and falls through to that resolver on an
-            // override miss, so the configured resolver must itself
-            // fail on a miss instead of re-resolving through system
-            // DNS (see `PinnedResolver`).
-            let mut builder = reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .dns_resolver(PinnedResolver {
-                    by_host: by_host.clone(),
+                    by_host,
                     pin_refused: pin_refused.clone(),
-                });
-            for (host, addrs) in &by_host {
-                builder = builder.resolve_to_addrs(host, addrs);
-            }
-            let client = builder.build().map_err(|e| MediaError::Transport {
-                provider: "http".into(),
-                detail: Self::error_kind(&e),
-            })?;
+                })
+                .build()
+                .map_err(|e| MediaError::Transport {
+                    provider: "http".into(),
+                    detail: Self::error_kind(&e),
+                })?;
             Ok((client, pin_refused))
         }
 
         /// Error text for a reqwest failure: kind/status only, never
         /// the raw error display (which embeds the request URL and
         /// could leak userinfo stored in a configured base URL).
-        /// Check `is_dns()` before `is_connect()` because hyper wraps
-        /// DNS resolver failures as connect errors (`is_connect()` is
-        /// also true for DNS errors).
-        fn error_kind(e: &reqwest::Error) -> String {
-            if e.is_timeout() {
+        /// A resolver error can also be a connection error or a
+        /// timeout. Report DNS first so callers can fail closed.
+        pub(super) fn error_kind(e: &reqwest::Error) -> String {
+            if e.is_dns() {
+                "DNS resolution failed".to_string()
+            } else if e.is_timeout() {
                 "request timed out".to_string()
             } else if e.is_redirect() {
                 "redirect refused".to_string()
             } else if let Some(status) = e.status() {
                 format!("HTTP {}", status.as_u16())
-            } else if e.is_dns() {
-                "DNS resolution failed".to_string()
             } else if e.is_connect() {
                 "connection failed".to_string()
             } else if e.is_body() || e.is_decode() {
@@ -595,11 +588,12 @@ mod live {
         fn request_builder(
             client: &reqwest::Client,
             req: &HttpRequest,
+            url: impl reqwest::IntoUrl,
         ) -> Result<reqwest::RequestBuilder> {
             let provider = "http";
             let mut builder = match req.method.as_str() {
-                "GET" => client.get(&req.url),
-                "POST" => client.post(&req.url),
+                "GET" => client.get(url),
+                "POST" => client.post(url),
                 other => {
                     return Err(MediaError::Transport {
                         provider: provider.into(),
@@ -656,10 +650,11 @@ mod live {
         async fn send(
             client: &reqwest::Client,
             req: &HttpRequest,
+            url: impl reqwest::IntoUrl,
             max_body_bytes: Option<usize>,
         ) -> Result<HttpResponse> {
             let provider = "http";
-            let builder = Self::request_builder(client, req)?;
+            let builder = Self::request_builder(client, req, url)?;
             let mut resp = builder.send().await.map_err(|e| MediaError::Transport {
                 provider: provider.into(),
                 detail: Self::error_kind(&e),
@@ -695,53 +690,16 @@ mod live {
                 body,
             })
         }
-    }
 
-    #[async_trait::async_trait]
-    impl HttpTransport for ReqwestTransport {
-        async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
-            Self::send(&self.client, req, None).await
-        }
-
-        async fn execute_pinned(
+        async fn send_pinned(
             &self,
             req: &HttpRequest,
             resolutions: PinnedResolutions,
+            max_body_bytes: Option<usize>,
         ) -> Result<HttpResponse> {
-            Self::ensure_pin_coverage(&req.url, &resolutions)?;
+            let url = Self::ensure_pin_coverage(&req.url, &resolutions)?;
             let (client, pin_refused) = self.pinned_client(&resolutions)?;
-            Self::send(&client, req, None).await.map_err(|err| {
-                if pin_refused.load(std::sync::atomic::Ordering::Acquire) {
-                    MediaError::Transport {
-                        provider: "http".into(),
-                        detail:
-                            "pinned execution refused: host not covered by caller-validated pin"
-                                .into(),
-                    }
-                } else {
-                    err
-                }
-            })
-        }
-
-        /// Streaming capped read (see [`Self::send`]).
-        async fn execute_limited(
-            &self,
-            req: &HttpRequest,
-            max_body_bytes: usize,
-        ) -> Result<HttpResponse> {
-            Self::send(&self.client, req, Some(max_body_bytes)).await
-        }
-
-        async fn execute_pinned_limited(
-            &self,
-            req: &HttpRequest,
-            resolutions: PinnedResolutions,
-            max_body_bytes: usize,
-        ) -> Result<HttpResponse> {
-            Self::ensure_pin_coverage(&req.url, &resolutions)?;
-            let (client, pin_refused) = self.pinned_client(&resolutions)?;
-            Self::send(&client, req, Some(max_body_bytes))
+            Self::send(&client, req, url, max_body_bytes)
                 .await
                 .map_err(|err| {
                     if pin_refused.load(std::sync::atomic::Ordering::Acquire) {
@@ -755,6 +713,40 @@ mod live {
                         err
                     }
                 })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for ReqwestTransport {
+        async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+            Self::send(&self.client, req, req.url.as_str(), None).await
+        }
+
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+        ) -> Result<HttpResponse> {
+            self.send_pinned(req, resolutions, None).await
+        }
+
+        /// Streaming capped read (see [`Self::send`]).
+        async fn execute_limited(
+            &self,
+            req: &HttpRequest,
+            max_body_bytes: usize,
+        ) -> Result<HttpResponse> {
+            Self::send(&self.client, req, req.url.as_str(), Some(max_body_bytes)).await
+        }
+
+        async fn execute_pinned_limited(
+            &self,
+            req: &HttpRequest,
+            resolutions: PinnedResolutions,
+            max_body_bytes: usize,
+        ) -> Result<HttpResponse> {
+            self.send_pinned(req, resolutions, Some(max_body_bytes))
+                .await
         }
     }
 }
@@ -1262,7 +1254,7 @@ mod tests {
 
     #[cfg(feature = "live-http")]
     #[tokio::test]
-    async fn live_pinned_trailing_dot_and_uppercase_hosts_match_canonically() {
+    async fn live_pinned_case_trailing_dot_and_idn_hosts_match_canonically() {
         // Regression (hexe R7 parse-once): coverage must parse the
         // URL the way reqwest does and canonicalize host and pin
         // keys identically (lowercase, trailing dots stripped), so
@@ -1275,6 +1267,8 @@ mod tests {
             ("pinned.example.test.", "pinned.example.test"),
             ("pinned.example.test", "PINNED.example.test."),
             ("PINNED.EXAMPLE.TEST", "pinned.example.test"),
+            ("xn--brcke-lva.invalid", "brücke.invalid"),
+            ("brücke.invalid", "XN--BRCKE-LVA.INVALID."),
         ] {
             let (port, captured) = one_shot_capture_server();
             let req = HttpRequest {
@@ -1298,7 +1292,18 @@ mod tests {
                 });
             assert_eq!(resp.status, 200, "url={url_host} pin={pin_host}");
             assert_eq!(resp.body, b"ok", "url={url_host} pin={pin_host}");
-            let _ = captured.recv_timeout(std::time::Duration::from_secs(5));
+            let head = captured
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let expected_host = reqwest::Url::parse(&req.url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains(&format!("\r\nhost: {expected_host}:{port}\r\n"))
+            );
         }
     }
 
@@ -1374,35 +1379,58 @@ mod tests {
 
     #[cfg(feature = "live-http")]
     #[tokio::test]
+    async fn live_pinned_ip_literals_reject_a_different_pinned_address() {
+        let transport = ReqwestTransport::new();
+        for (host, addr) in [("127.0.0.1", "127.0.0.2:3000"), ("[::1]", "[::2]:3000")] {
+            let request = HttpRequest {
+                method: "GET".into(),
+                url: format!("http://{host}:3000/x"),
+                headers: vec![],
+                body: HttpBody::Empty,
+            };
+            let error = transport
+                .execute_pinned_limited(&request, vec![(host.into(), addr.parse().unwrap())], 1024)
+                .await
+                .expect_err("IP-literal mismatch must fail before dial");
+            assert!(
+                matches!(error, MediaError::Transport { detail, .. } if detail.starts_with("pinned execution refused:"))
+            );
+        }
+    }
+
+    #[cfg(feature = "live-http")]
+    #[tokio::test]
     async fn live_dns_failure_is_not_shadowed_by_connect_and_pin_miss_refuses() {
-        struct FailingDns;
+        struct FailingDns(std::io::ErrorKind);
         impl reqwest::dns::Resolve for FailingDns {
             fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                Box::pin(async { Err("simulated dns failure".to_string().into()) })
+                let kind = self.0;
+                Box::pin(async move { Err(std::io::Error::from(kind).into()) })
             }
         }
         let _live_guard = LIVE_HTTP_TEST_LOCK.lock().await;
         use super::ReqwestTransport;
-        let dns_client = reqwest::Client::builder()
-            .no_proxy()
-            .dns_resolver(FailingDns)
-            .build()
-            .expect("client");
-        let dns_transport = ReqwestTransport::with_client(dns_client);
         let req = HttpRequest {
             method: "GET".into(),
             url: "http://dns-fail.example.invalid/x".into(),
             headers: vec![],
             body: HttpBody::Empty,
         };
-        let err = dns_transport
-            .execute_limited(&req, 1024)
-            .await
-            .expect_err("dns failure surfaces");
-        assert!(
-            err.to_string().contains("DNS resolution failed"),
-            "DNS failure must not be shadowed by connection failed: {err}"
-        );
+        for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::TimedOut] {
+            let dns_client = reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(FailingDns(kind))
+                .build()
+                .expect("client");
+            let error = ReqwestTransport::with_client(dns_client)
+                .execute_limited(&req, 1024)
+                .await
+                .expect_err("dns failure surfaces");
+            assert!(
+                matches!(error, MediaError::Transport { detail, .. } if detail == "DNS resolution failed"),
+                "classify {kind:?} as DNS"
+            );
+        }
         // Also test PinnedResolver miss via pinned_client:
         let (pinned_client, pin_refused) = ReqwestTransport::new()
             .pinned_client(&vec![(
@@ -1420,5 +1448,6 @@ mod tests {
             "pin miss must trip pin_refused"
         );
         assert!(err.is_dns(), "pin miss is a DNS error: {err}");
+        assert_eq!(ReqwestTransport::error_kind(&err), "DNS resolution failed");
     }
 }

@@ -1673,31 +1673,40 @@ mod tests {
         assert!(fake.captured().is_empty());
     }
 
-    /// Transport whose pinned execution always refuses the pins,
-    /// standing in for the live transport's pre-send pin check.
-    /// Unpinned calls (provider submit/poll/result) delegate to
-    /// the scripted queue so handler-level tests can drive a full
-    /// generation up to the refused download.
-    struct PinRefusingTransport(Arc<ScriptedTransport>);
+    /// Provider replies are scripted. Delivery uses the production
+    /// HTTP transport with an omitted pin to exercise its refusal.
+    struct PinRefusingTransport {
+        provider: Arc<ScriptedTransport>,
+        delivery: hermes_media::ReqwestTransport,
+    }
+
+    impl PinRefusingTransport {
+        fn new(provider: Arc<ScriptedTransport>) -> Self {
+            Self {
+                provider,
+                delivery: hermes_media::ReqwestTransport::new(),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl HttpTransport for PinRefusingTransport {
-        async fn execute_pinned(
+        async fn execute_pinned_limited(
             &self,
-            _req: &HttpRequest,
+            req: &HttpRequest,
             _resolutions: PinnedResolutions,
+            max_body_bytes: usize,
         ) -> MediaResult<hermes_media::transport::HttpResponse> {
-            Err(MediaError::Transport {
-                provider: "http".into(),
-                detail: "pinned execution refused: no caller-validated resolution for request host \"cdn.example.test\"".into(),
-            })
+            self.delivery
+                .execute_pinned_limited(req, vec![], max_body_bytes)
+                .await
         }
 
         async fn execute(
             &self,
             req: &HttpRequest,
         ) -> MediaResult<hermes_media::transport::HttpResponse> {
-            HttpTransport::execute(&*self.0, req).await
+            self.provider.execute(req).await
         }
     }
 
@@ -1708,7 +1717,7 @@ mod tests {
         // the wire, so the delivery fails closed with no bare-URL
         // fallback and no URL echoed in the reason.
         let public = public_resolver();
-        let refusing = PinRefusingTransport(ScriptedTransport::new(vec![]));
+        let refusing = PinRefusingTransport::new(ScriptedTransport::new(vec![]));
         let got = download_best_effort(
             &refusing,
             "https://cdn.example.test/a.png",
@@ -1950,7 +1959,7 @@ mod tests {
         let cfg = ImageGenToolConfig {
             providers,
             default_provider: None,
-            transport: Arc::new(PinRefusingTransport(fake.clone())),
+            transport: Arc::new(PinRefusingTransport::new(fake.clone())),
             cache_dir: dir.path().join("cache"),
             profile_home: dir.path().to_path_buf(),
             poll_interval: Duration::ZERO,

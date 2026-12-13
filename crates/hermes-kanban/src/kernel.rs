@@ -3063,13 +3063,13 @@ fn completion_has_evidence(
         }
     }
     let boundary = review_cycle_boundary(conn, task_id, cycle.event_id)?;
-    let att_events: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM task_events \
-         WHERE task_id = ?1 AND kind = 'attached' AND id > ?2",
+    let exists = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_events \
+         WHERE task_id = ?1 AND kind = 'attached' AND id > ?2)",
         rusqlite::params![task_id, boundary],
         |row| row.get(0),
     )?;
-    Ok(att_events > 0)
+    Ok(exists)
 }
 
 /// Pure block routing (Python `_route_block`): returns
@@ -4557,14 +4557,29 @@ mod review_cycle_tests {
             db.get_task(&child.id).expect("get").expect("p").status,
             TaskStatus::Todo
         );
+        assert!(!db.promote_task(&child.id, "op", None, T0 + 6).unwrap());
+        db.store_attachment(
+            &child.id,
+            &StoreAttachment {
+                filename: "paused-review.txt",
+                stored_path: "/attachments/paused-review.txt",
+                content_type: None,
+                size: 4,
+                uploaded_by: Some("reviewer"),
+            },
+            T0 + 6,
+        )
+        .unwrap();
+        // Complete the dependency without running automatic promotion, so
+        // the explicit operator promotion wins this scheduling order.
         db.write_txn(|tx| {
             tx.execute(
-                "DELETE FROM task_links WHERE parent_id = ?1 AND child_id = ?2",
-                rusqlite::params![&parent.id, &child.id],
+                "UPDATE tasks SET status = 'done' WHERE id = ?1",
+                [&parent.id],
             )?;
             Ok(())
         })
-        .expect("remove task link before recompute_ready");
+        .expect("finish parent before recompute_ready");
         assert!(
             db.promote_task(&child.id, "op", None, T0 + 7)
                 .expect("promote back to ready")
@@ -4579,6 +4594,154 @@ mod review_cycle_tests {
         assert!(
             matches!(err, KanbanError::EmptyCompletion { .. }),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn ready_review_handoff_with_only_metadata_artifacts_can_be_approved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).unwrap();
+        let task = db.create_task(&spec("metadata handoff"), T0).unwrap();
+        let metadata = json!({"artifacts": ["report.txt"]});
+        assert!(
+            db.request_review_with_metadata(
+                &task.id,
+                &ReviewHandoff {
+                    metadata: Some(&metadata),
+                    ..Default::default()
+                },
+                T0 + 1,
+            )
+            .unwrap()
+        );
+        let events = db.list_events(&task.id).unwrap();
+        let handoff = events
+            .iter()
+            .find(|event| event.kind == "review_requested")
+            .unwrap();
+        let run = db.list_runs(&task.id).unwrap().pop().unwrap();
+        assert_eq!(handoff.run_id, Some(run.id));
+        assert!(db.list_attachments(&task.id).unwrap().is_empty());
+        assert!(
+            db.dry_run_complete_task(&task.id, &CompleteOpts::default(), T0 + 2)
+                .unwrap()
+                .would_complete
+        );
+        assert!(
+            db.complete_task(&task.id, &CompleteOpts::default(), T0 + 3)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn manual_promotion_of_a_blocked_review_starts_new_evidence_window() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).unwrap();
+        let evidence = StoreAttachment {
+            filename: "report.txt",
+            stored_path: "/attachments/report.txt",
+            content_type: None,
+            size: 4,
+            uploaded_by: Some("agent"),
+        };
+        for fresh_evidence in [false, true] {
+            let task = db.create_task(&spec("blocked review"), T0).unwrap();
+            assert!(
+                db.request_review(&task.id, None, None, None, false, T0 + 1)
+                    .unwrap()
+            );
+            db.store_attachment(&task.id, &evidence, T0 + 2).unwrap();
+            assert!(matches!(
+                db.fail_task(&task.id, None, "review failed", 1, T0 + 3)
+                    .unwrap(),
+                FailureDisposition::Blocked
+            ));
+            assert!(db.promote_task(&task.id, "operator", None, T0 + 4).unwrap());
+            if fresh_evidence {
+                db.store_attachment(&task.id, &evidence, T0 + 5).unwrap();
+            }
+            assert!(
+                db.request_review(&task.id, None, None, None, false, T0 + 6)
+                    .unwrap()
+            );
+            let approval = db.complete_task(&task.id, &CompleteOpts::default(), T0 + 7);
+            if fresh_evidence {
+                assert!(approval.unwrap());
+            } else {
+                assert!(matches!(approval, Err(KanbanError::EmptyCompletion { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn review_changes_discard_old_attachments_and_new_handoff_commits_its_own() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).unwrap();
+        let task = db.create_task(&spec("review changes"), T0).unwrap();
+        let att = |filename, stored_path| StoreAttachment {
+            filename,
+            stored_path,
+            content_type: None,
+            size: 4,
+            uploaded_by: Some("agent"),
+        };
+        let handoff = ReviewHandoff {
+            reviewer: Some("reviewer"),
+            ..Default::default()
+        };
+        assert!(
+            db.request_review_with_metadata_and_attachments(
+                &task.id,
+                &handoff,
+                &[att("initial.txt", "/attachments/initial.txt")],
+                T0 + 1,
+            )
+            .unwrap()
+        );
+        let review = db
+            .claim_review_task(&task.id, Some("reviewer"), 600, None, T0 + 2)
+            .unwrap()
+            .unwrap();
+        db.store_attachment(
+            &task.id,
+            &att("review.txt", "/attachments/review.txt"),
+            T0 + 3,
+        )
+        .unwrap();
+        assert_eq!(
+            db.request_changes(&task.id, "Revise the report", Some(review.run_id), T0 + 4)
+                .unwrap()
+                .as_deref(),
+            Some("impl")
+        );
+        assert!(
+            db.request_review_with_metadata(&task.id, &handoff, T0 + 5)
+                .unwrap()
+        );
+        assert!(matches!(
+            db.complete_task(&task.id, &CompleteOpts::default(), T0 + 6),
+            Err(KanbanError::EmptyCompletion { .. })
+        ));
+
+        assert!(db.reopen_review_task(&task.id, T0 + 7).unwrap());
+        assert!(
+            db.request_review_with_metadata_and_attachments(
+                &task.id,
+                &handoff,
+                &[att("updated.txt", "/attachments/updated.txt")],
+                T0 + 8,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.list_attachments(&task.id)
+                .unwrap()
+                .iter()
+                .any(|att| att.filename == "updated.txt")
+        );
+        assert!(
+            db.complete_task(&task.id, &CompleteOpts::default(), T0 + 9)
+                .unwrap()
         );
     }
 }
