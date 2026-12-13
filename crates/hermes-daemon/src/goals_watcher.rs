@@ -622,6 +622,23 @@ impl hermes_goals::TurnFn for LoopTurnAdapter {
     }
 }
 
+/// Become the process that continues this conversation's goal and loop.
+/// `None` while a chat that has it open does.
+fn claim_goal_driver(
+    info: &ProfileInfo,
+    holder: &hermes_store::StoreHolder,
+    session_id: &str,
+) -> Option<hermes_store::GoalDriverClaim> {
+    let sid = hermes_contracts::SessionId::new(session_id.to_owned());
+    holder.claim_goal_driver(&sid).unwrap_or_else(|error| {
+        eprintln!(
+            "hermes-agent gateway: goals: profile {} session {session_id} skipped this cycle: {error}",
+            info.name
+        );
+        None
+    })
+}
+
 /// The 5 s goals/loop watcher over every profile under one
 /// effective root. Generic over the `state_meta` store so tests
 /// drive the real cycle over a TempDir own-profile `state.db`.
@@ -777,6 +794,7 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
     ) -> i64 {
         let mut pending: Option<(String, hermes_goals::GoalGeneration)> = None;
         let mut turns: i64 = 0;
+        let mut driver = None;
         loop {
             let state = match goals.get_goal(session_id) {
                 Ok(Some(state)) => state,
@@ -791,6 +809,17 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
             };
             if !state.is_active() {
                 return turns;
+            }
+            if driver.is_none()
+                && let Some(holder) = &shared_holder
+            {
+                driver = claim_goal_driver(info, holder, session_id);
+                if driver.is_none() {
+                    return turns;
+                }
+                // Another driver may have moved the goal on before
+                // this claim.
+                continue;
             }
             // Stale queued prompt: its goal incarnation is gone.
             // Drop it and recompute from the fresh goal below
@@ -957,6 +986,20 @@ impl<S: StateMetaStore + Clone + 'static> GoalsWatcher<S> {
                     // An active goal owns this session's idle
                     // boundary this cycle (upstream deferral).
                     continue;
+                }
+                let mut _driver = None;
+                if let Some(holder) = &shared_holder {
+                    match loops.is_due(&session_id, now) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            _driver = claim_goal_driver(&info, holder, &session_id);
+                            if _driver.is_none() {
+                                continue;
+                            }
+                        }
+                        // `run_loop` reports the unreadable row.
+                        Err(_) => {}
+                    }
                 }
                 let turn_fn = LoopTurnAdapter {
                     port: self.turn_port.clone(),
@@ -1462,6 +1505,40 @@ mod tests {
             &[root.join("state.db")],
             "goal turn ran on the cycle store's own holder"
         );
+        assert_eq!(load_goal(&root, "sess1").status, GoalStatus::Done);
+    }
+
+    #[test]
+    fn an_open_chat_keeps_its_goal_and_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        seed_goal(&root, "sess1", "ship it", 20);
+        let drivers = {
+            let holder =
+                Arc::new(hermes_store::StoreHolder::open_own_db(&root.join("state.db")).unwrap());
+            LoopStore::new(StateMetaHolder::new(holder.clone()))
+                .set_loop(
+                    "sess-loop",
+                    &LoopDefinition::new("check ci", LoopCadence::IntervalSeconds(30.0)),
+                    0.0,
+                )
+                .unwrap();
+            ["sess1", "sess-loop"].map(|id| {
+                holder
+                    .claim_goal_driver(&hermes_contracts::SessionId::new(id))
+                    .unwrap()
+                    .expect("no other driver")
+            })
+        };
+        let judged: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let judge = scripted_judge(vec![Ok(JudgeVerdict::Done)], judged);
+        let mut watcher = sharing_watcher(root.clone(), SharedHolderTurnPort::default(), judge);
+        let report = watcher.tick_cycle_at(100.0);
+        assert_eq!((report.goal_turns, report.loops_driven), (0, 0));
+
+        drop(drivers);
+        let report = watcher.tick_cycle_at(105.0);
+        assert_eq!((report.goal_turns, report.loops_driven), (1, 1));
         assert_eq!(load_goal(&root, "sess1").status, GoalStatus::Done);
     }
 

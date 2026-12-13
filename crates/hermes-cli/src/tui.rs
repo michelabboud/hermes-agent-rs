@@ -6545,11 +6545,15 @@ fn undo_exchanges(
     count: usize,
 ) -> (usize, usize, Option<String>) {
     let sid = hermes_contracts::SessionId::new(effective_session.to_owned());
+    let claim = match ctx.store.claim_conversation(&sid) {
+        Ok(claim) => claim,
+        Err(e) => return (0, 0, Some(e.to_string())),
+    };
     let mut exchanges = 0usize;
     let mut removed_total = 0usize;
     let mut failure: Option<String> = None;
     for _ in 0..count {
-        match ctx.store.undo_last_exchange(&sid) {
+        match ctx.store.undo_last_exchange(&claim) {
             Ok(0) => break,
             Ok(removed) => {
                 removed_total += removed;
@@ -6893,6 +6897,18 @@ fn slash_name_of(draft: &str) -> String {
         .to_lowercase()
 }
 
+/// Take the last exchange out of the store before its prompt is sent again.
+/// If that is refused the old exchange stays in history, so say so.
+fn undo_before_resend(app: &mut App, ctx: &ChatContext, session: &str) {
+    let undone = ctx
+        .store
+        .claim_conversation(&hermes_contracts::SessionId::new(session.to_owned()))
+        .and_then(|claim| ctx.store.undo_last_exchange(&claim));
+    if let Err(e) = undone {
+        app.push_system(&[format!("The previous exchange was kept: {e}")]);
+    }
+}
+
 /// Resolve a captured steer into its resubmit text: undo the
 /// in-flight exchange in the store, trim its UI rows, and combine
 /// the original prompt with the steering instruction.
@@ -6905,9 +6921,7 @@ fn resolve_steer(
     let effective = session_override
         .clone()
         .unwrap_or_else(|| ctx.session_id.clone());
-    let _ = ctx
-        .store
-        .undo_last_exchange(&hermes_contracts::SessionId::new(effective));
+    undo_before_resend(app, ctx, &effective);
     if steer.original.trim().is_empty() {
         steer.instruction
     } else {
@@ -6982,8 +6996,11 @@ fn apply_pending_rewind(
             );
         }
     }
-    let sid = hermes_contracts::SessionId::new(effective);
-    match ctx.store.undo_to_message(&sid, pending.row_id) {
+    let cut = ctx
+        .store
+        .claim_conversation(&hermes_contracts::SessionId::new(effective))
+        .and_then(|claim| ctx.store.undo_to_message(&claim, pending.row_id));
+    match cut {
         Ok(_) => {
             app.pending_rewind = None;
             app.trim_to_turn(pending.turn.saturating_sub(1));
@@ -7045,7 +7062,7 @@ fn force_resubmit_text(
                 })
                 .unwrap_or(false);
         if intact {
-            let _ = ctx.store.undo_last_exchange(&sid);
+            undo_before_resend(app, ctx, &effective);
         }
         app.trim_last_exchange(&original);
     }
@@ -7058,7 +7075,7 @@ fn fresh_session_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("chat-{nanos:x}")
+    format!("chat-{nanos:x}-{:x}", std::process::id())
 }
 
 /// `/providers` rows from the daemon catalog (no secret material:
@@ -7263,6 +7280,15 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     app.pending_rewind = None;
 }
 
+/// Note the history this window is showing, so a later undo or rewind can
+/// tell when another window has added to it.
+fn mark_seen(app: &mut App, ctx: &ChatContext, session: &str) {
+    let sid = hermes_contracts::SessionId::new(session.to_owned());
+    if let Err(e) = ctx.store.mark_conversation_seen(&sid) {
+        app.push_system(&[format!("Cannot read session {session}: {e}")]);
+    }
+}
+
 /// Shared `/resume` body (command arm and the session picker).
 fn resume_session(
     app: &mut App,
@@ -7276,6 +7302,7 @@ fn resume_session(
                 Some(found) => {
                     let n = found.messages;
                     switch_ui_session(app, session_override, arg);
+                    mark_seen(app, ctx, arg);
                     app.push_system(&[format!("Resumed session {arg} ({n} messages).")]);
                 }
                 None => {
@@ -11451,9 +11478,13 @@ struct StoreSessionProbe {
 }
 
 impl StoreSessionProbe {
-    fn new(ctx: &ChatContext, own_busy: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    fn new(
+        ctx: &ChatContext,
+        own_session_id: &str,
+        own_busy: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
-            own_session_id: ctx.session_id.clone(),
+            own_session_id: own_session_id.to_owned(),
             own_busy,
             store: ctx.store.clone(),
             snapshots: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -11680,15 +11711,62 @@ fn goal_after_turn_fenced(
     }
 }
 
-/// Goal generation captured at turn-submit time (the fence
-/// token for [`goal_after_turn_fenced`]); `None` when no goal
-/// row is readable (evaluation then captures at entry).
-fn goal_generation_at(ctx: &ChatContext) -> Option<hermes_goals::GoalGeneration> {
-    goal_store(ctx)
-        .get_goal(&ctx.session_id)
-        .ok()
-        .flatten()
-        .map(|state| state.generation())
+/// The conversation on screen: the one switched to, else the one the
+/// chat started with.
+fn shown_session(ctx: &ChatContext, session_override: &Option<String>) -> String {
+    session_override
+        .clone()
+        .unwrap_or_else(|| ctx.session_id.clone())
+}
+
+/// What the in-flight turn belongs to, captured when it was submitted.
+struct SubmittedTurn {
+    session_id: String,
+    /// Fence token for [`goal_after_turn_fenced`]; `None` when no goal
+    /// row is readable (evaluation then captures at entry).
+    goal: Option<hermes_goals::GoalGeneration>,
+}
+
+impl SubmittedTurn {
+    fn now(ctx: &ChatContext, session_override: &Option<String>) -> Self {
+        let session_id = shown_session(ctx, session_override);
+        let goal = goal_store(ctx)
+            .get_goal(&session_id)
+            .ok()
+            .flatten()
+            .map(|state| state.generation());
+        Self { session_id, goal }
+    }
+}
+
+/// Keeps this chat the one process that continues the goal and loop of
+/// the conversation on screen. While another chat or the gateway does,
+/// this one leaves them alone and asks again every few seconds.
+#[derive(Default)]
+struct GoalDriver {
+    claim: Option<hermes_store::GoalDriverClaim>,
+    refused: Option<(String, f64)>,
+}
+
+impl GoalDriver {
+    fn follow(&mut self, store: &hermes_store::StoreHolder, session_id: &str, now: f64) {
+        if self.drives(session_id)
+            || self.refused.as_ref().is_some_and(|(refused, at)| {
+                refused == session_id && now - at < GOAL_BARRIER_CHECK_INTERVAL_S
+            })
+        {
+            return;
+        }
+        let sid = hermes_contracts::SessionId::new(session_id.to_owned());
+        self.claim = store.claim_goal_driver(&sid).ok().flatten();
+        self.refused = self.claim.is_none().then(|| (session_id.to_owned(), now));
+    }
+
+    fn drives(&self, session_id: &str) -> bool {
+        self.claim
+            .as_ref()
+            .is_some_and(|claim| claim.session_id().as_str() == session_id)
+    }
 }
 
 /// Idle resume check for a parked goal: when the barrier has
@@ -17993,9 +18071,7 @@ fn dispatch_slash<W: Write>(
             let effective = session_override
                 .clone()
                 .unwrap_or_else(|| ctx.session_id.clone());
-            let _ = ctx
-                .store
-                .undo_last_exchange(&hermes_contracts::SessionId::new(effective));
+            undo_before_resend(app, ctx, &effective);
             app.trim_last_exchange(&retry_text);
             app.begin_turn(&retry_text);
             let spawn_model = effective_spawn_model(&app.model_once, model_override);
@@ -18409,6 +18485,7 @@ fn apply_overlay_select(
                     Ok(turns) => match turns.iter().find(|t| t.row_id == row_id) {
                         Some(target) => {
                             arm_rewind_edit(app, target, &effective);
+                            mark_seen(app, ctx, &effective);
                         }
                         None => app.push_system(&[
                             "That prompt is no longer available to rewind to.".to_owned(),
@@ -18711,6 +18788,7 @@ fn handle_rewind_command(
         Some(word) => match word.parse::<usize>() {
             Ok(n) if n >= 1 && n <= turns.len() => {
                 arm_rewind_edit(app, &turns[n - 1], effective_session);
+                mark_seen(app, ctx, effective_session);
             }
             _ => app.push_system(&[format!(
                 "Usage: /rewind [N|fork [N]] — N is 1..={} ({} prompt(s) here).",
@@ -20359,15 +20437,13 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
     }
     let state_db = home.join("state.db");
     if state_db.is_file() {
-        let target = dest.join("state.db");
-        let sql = vacuum_into_sqlite_path(&target);
-        ctx.store
-            .with_connection(|conn| {
-                conn.execute(&sql, [])
-                    .map_err(hermes_store::StoreError::Sqlite)?;
-                Ok(())
-            })
-            .map_err(|e| format!("cannot snapshot state.db: {e}"))?;
+        super::backup_zip::snapshot_db_readonly_checked(
+            home,
+            &state_db,
+            &dest.join("state.db"),
+            |_| true,
+        )
+        .map_err(|e| format!("cannot snapshot state.db: {e}"))?;
         count += 1;
     }
     let kanban_db = home.join("kanban.db");
@@ -20463,8 +20539,14 @@ async fn run_compress_task(
                 return;
             }
         };
-    let messages = match reader.load_messages(&session_id) {
-        Ok(messages) => messages,
+    // The conversation stays free while the model works. The version read
+    // here makes the write below refuse if a turn landed in between.
+    let loaded = ctx
+        .store
+        .conversation_version(&session_id)
+        .and_then(|version| Ok((version, reader.load_messages(&session_id)?)));
+    let (version, messages) = match loaded {
+        Ok(loaded) => loaded,
         Err(e) => {
             let _ = tx
                 .send(format!("Compression failed: cannot read session: {e}"))
@@ -20524,7 +20606,11 @@ async fn run_compress_task(
         return;
     }
     let carrier = format!("[Context compressed]\n{summary}");
-    match ctx.store.compress_middle(&session_id, keep, &carrier) {
+    let written = ctx.store.claim_conversation(&session_id).and_then(|claim| {
+        ctx.store
+            .compress_middle(&claim, keep, &carrier, Some(version))
+    });
+    match written {
         Ok(0) => {
             let _ = tx.send("Nothing to compress.".to_owned()).await;
         }
@@ -21034,6 +21120,7 @@ async fn run_loop<W: Write>(
         app.skin_name = saved;
         app.skin = palette;
     }
+    mark_seen(&mut app, ctx, &ctx.session_id);
     // Boot YOLO: frozen env bit, overridden by this session's
     // persisted `model_config.yolo_mode` when present.
     if let Ok(Some(cfg)) = ctx
@@ -21140,10 +21227,8 @@ async fn run_loop<W: Write>(
     let mut turn_interrupted = false;
     // Loop wakeup claim owning the in-flight turn, if any.
     let mut active_tick_claim: Option<String> = None;
-    // Goal generation captured at submit time for the in-flight
-    // turn (fences its post-turn evaluation; see
-    // `goal_after_turn_fenced`).
-    let mut pending_goal_generation: Option<hermes_goals::GoalGeneration> = None;
+    let mut submitted_turn: Option<SubmittedTurn> = None;
+    let mut goal_driver = GoalDriver::default();
     let mut pending_loop_slash_complete = false;
     let mut loop_judge_fail_streak: u32 = 0;
     let mut last_goal_barrier_check = 0.0f64;
@@ -21161,6 +21246,11 @@ async fn run_loop<W: Write>(
         if outcome.is_err() {
             break;
         }
+        goal_driver.follow(
+            &ctx.store,
+            &shown_session(ctx, &session_override),
+            now_epoch_s(),
+        );
         // Loop-top drain: while idle with no overlay open, resolve
         // a captured steer first (priority over the queue), then
         // dispatch queued texts one turn per completed turn.
@@ -21219,7 +21309,7 @@ async fn run_loop<W: Write>(
                         if app.model_once.is_some() {
                             turn_used_once = true;
                         }
-                        pending_goal_generation = goal_generation_at(ctx);
+                        submitted_turn = Some(SubmittedTurn::now(ctx, &session_override));
                         break;
                     }
                     SlashDispatch::Turnless => continue,
@@ -21230,7 +21320,7 @@ async fn run_loop<W: Write>(
                     RewindOutcome::Handled => break,
                     RewindOutcome::Started | RewindOutcome::NotPending => {
                         app.begin_turn_with_images(&text, &images);
-                        pending_goal_generation = goal_generation_at(ctx);
+                        submitted_turn = Some(SubmittedTurn::now(ctx, &session_override));
                         let spawn_model = effective_spawn_model(&app.model_once, &model_override);
                         if app.model_once.is_some() {
                             turn_used_once = true;
@@ -21369,7 +21459,7 @@ async fn run_loop<W: Write>(
                                     if app.model_once.is_some() {
                                         turn_used_once = true;
                                     }
-                                    pending_goal_generation = goal_generation_at(ctx);
+                                    submitted_turn = Some(SubmittedTurn::now(ctx, &session_override));
                                     current_cancel = Some(spawn_turn(
                                         &turn_tx,
                                         &live_tx,
@@ -21430,7 +21520,7 @@ async fn run_loop<W: Write>(
                                             if app.model_once.is_some() {
                                                 turn_used_once = true;
                                             }
-                                            pending_goal_generation = goal_generation_at(ctx);
+                                            submitted_turn = Some(SubmittedTurn::now(ctx, &session_override));
                                             current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
@@ -21454,7 +21544,7 @@ async fn run_loop<W: Write>(
                                             if app.model_once.is_some() {
                                                 turn_used_once = true;
                                             }
-                                            pending_goal_generation = goal_generation_at(ctx);
+                                            submitted_turn = Some(SubmittedTurn::now(ctx, &session_override));
                                             current_cancel = Some(spawn_turn(
                                                 &turn_tx,
                                                 &live_tx,
@@ -21543,10 +21633,11 @@ async fn run_loop<W: Write>(
                 // Goal/loop drivers. A loop-owned turn completes
                 // its tick instead of the goal judge; a slash
                 // wakeup completes with an empty response.
+                let shown = shown_session(ctx, &session_override);
+                let turn = submitted_turn
+                    .take()
+                    .unwrap_or_else(|| SubmittedTurn::now(ctx, &session_override));
                 if let Some(claim) = active_tick_claim.take() {
-                    // Loop-owned turns never evaluate goals; drop
-                    // any generation captured for this turn.
-                    pending_goal_generation = None;
                     let loops = loop_store(ctx);
                     let judge = production_loop_judge(ctx, now_epoch_s());
                     let reply_arg = if pending_loop_slash_complete {
@@ -21557,7 +21648,7 @@ async fn run_loop<W: Write>(
                     };
                     let effect = loop_after_turn(
                         &loops,
-                        &ctx.session_id,
+                        &turn.session_id,
                         &claim,
                         reply_arg,
                         interrupted_now || suppressed,
@@ -21570,6 +21661,7 @@ async fn run_loop<W: Write>(
                     }
                     if let Some(prompt) = effect.enqueue
                         && pending_submit.is_none()
+                        && turn.session_id == shown
                     {
                         pending_submit = Some(prompt);
                     }
@@ -21583,36 +21675,48 @@ async fn run_loop<W: Write>(
                         if !reply_text.is_empty()
                             && !queue_has_real_message(&app, &pending_submit)
                         {
-                            note_loop_turn(&mut app, ctx, &ctx.session_id);
+                            note_loop_turn(&mut app, ctx, &turn.session_id);
                             let goals = goal_store(ctx);
-                            let judge = production_goal_judge(ctx, now_epoch_s());
-                            let (gate_runner, gate_cwd, gate_refusal) =
-                                TerminalGateRunner::from_context(ctx);
-                            let probe = StoreSessionProbe::new(
-                                ctx,
-                                Arc::new(std::sync::atomic::AtomicBool::new(
-                                    app.is_busy(),
-                                )),
-                            );
-                            let effect = goal_after_turn_fenced(
-                                &goals,
-                                &ctx.session_id,
-                                reply_text,
-                                now_epoch_s(),
-                                &judge,
-                                &gate_runner,
-                                gate_cwd.as_deref(),
-                                gate_refusal,
-                                &probe,
-                                pending_goal_generation.take().as_ref(),
-                            );
-                            if !effect.lines.is_empty() {
-                                app.push_system(&effect.lines);
-                            }
-                            if let Some(prompt) = effect.enqueue
-                                && pending_submit.is_none()
+                            if goal_driver.drives(&turn.session_id) {
+                                let judge = production_goal_judge(ctx, now_epoch_s());
+                                let (gate_runner, gate_cwd, gate_refusal) =
+                                    TerminalGateRunner::from_context(ctx);
+                                let probe = StoreSessionProbe::new(
+                                    ctx,
+                                    &turn.session_id,
+                                    Arc::new(std::sync::atomic::AtomicBool::new(
+                                        app.is_busy(),
+                                    )),
+                                );
+                                let effect = goal_after_turn_fenced(
+                                    &goals,
+                                    &turn.session_id,
+                                    reply_text,
+                                    now_epoch_s(),
+                                    &judge,
+                                    &gate_runner,
+                                    gate_cwd.as_deref(),
+                                    gate_refusal,
+                                    &probe,
+                                    turn.goal.as_ref(),
+                                );
+                                if !effect.lines.is_empty() {
+                                    app.push_system(&effect.lines);
+                                }
+                                if let Some(prompt) = effect.enqueue
+                                    && pending_submit.is_none()
+                                    && turn.session_id == shown
+                                {
+                                    pending_submit = Some(prompt);
+                                }
+                            } else if goals
+                                .get_goal(&turn.session_id)
+                                .is_ok_and(|goal| goal.is_some_and(|goal| goal.is_active()))
                             {
-                                pending_submit = Some(prompt);
+                                app.push_system(&[
+                                    "Another chat or the gateway is continuing this conversation's goal."
+                                        .to_owned(),
+                                ]);
                             }
                         }
                     }
@@ -21643,7 +21747,7 @@ async fn run_loop<W: Write>(
                                 app.pending_cron_run = Some(pending);
                                 let images = app.take_attached_images();
                                 app.begin_turn_with_images(&prompt, &images);
-                                pending_goal_generation = goal_generation_at(ctx);
+                                submitted_turn = Some(SubmittedTurn::now(ctx, &session_override));
                                 let spawn_model = effective_spawn_model(&app.model_once, &model_override);
                                 turn_used_once = app.model_once.is_some();
                                 current_cancel = Some(spawn_turn(
@@ -21734,16 +21838,18 @@ async fn run_loop<W: Write>(
                         && pending_submit.is_none()
                         && app.queue.is_empty()
                         && active_tick_claim.is_none();
+                    let shown = shown_session(ctx, &session_override);
                     let probe = StoreSessionProbe::new(
                         ctx,
+                        &shown,
                         Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     );
-                    if idle_clear {
+                    if idle_clear && goal_driver.drives(&shown) {
                         if now - last_goal_barrier_check >= GOAL_BARRIER_CHECK_INTERVAL_S {
                             last_goal_barrier_check = now;
                             let goals = goal_store(ctx);
                             if let Some(prompt) =
-                                goal_idle_resume(&goals, &ctx.session_id, now, &probe)
+                                goal_idle_resume(&goals, &shown, now, &probe)
                             {
                                 app.push_system(&[
                                     "▶ Goal barrier lifted — resuming.".to_owned()
@@ -21757,7 +21863,7 @@ async fn run_loop<W: Write>(
                             match loop_idle_fire(
                                 &loops,
                                 &goals,
-                                &ctx.session_id,
+                                &shown,
                                 now,
                                 &mut last_loop_tick_check,
                                 &probe,
@@ -21785,6 +21891,8 @@ async fn run_loop<W: Write>(
                                         &mut turn_interrupted,
                                     ) {
                                         SlashDispatch::TurnStarted => {
+                                            submitted_turn =
+                                                Some(SubmittedTurn::now(ctx, &session_override));
                                             active_tick_claim = Some(claim);
                                             pending_loop_slash_complete = true;
                                             if app.model_once.is_some() {
@@ -21796,7 +21904,7 @@ async fn run_loop<W: Write>(
                                                 production_loop_judge(ctx, now);
                                             let effect = loop_after_turn(
                                                 &loops,
-                                                &ctx.session_id,
+                                                &shown,
                                                 &claim,
                                                 Some(""),
                                                 false,
@@ -28815,6 +28923,36 @@ mod tests {
     }
 
     #[test]
+    fn goals_follow_the_conversation_on_screen_and_have_one_driver() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        for sid in [ctx.session_id.as_str(), "resumed"] {
+            goal_store(&ctx)
+                .create_goal(sid, sid, 5, 1.0)
+                .expect("goal");
+        }
+        let started = SubmittedTurn::now(&ctx, &None);
+        let resumed = SubmittedTurn::now(&ctx, &Some("resumed".to_owned()));
+        assert_eq!(started.session_id, ctx.session_id);
+        assert_eq!(resumed.session_id, "resumed");
+        assert!(started.goal != resumed.goal, "each turn keeps its own goal");
+
+        let mut mine = GoalDriver::default();
+        let mut other = GoalDriver::default();
+        mine.follow(&ctx.store, &ctx.session_id, 0.0);
+        assert!(mine.drives(&ctx.session_id));
+        other.follow(&ctx.store, &ctx.session_id, 0.0);
+        assert!(!other.drives(&ctx.session_id));
+        // Switching conversations hands the first one over.
+        mine.follow(&ctx.store, "resumed", 1.0);
+        assert!(mine.drives("resumed") && !mine.drives(&ctx.session_id));
+        other.follow(&ctx.store, &ctx.session_id, 1.0);
+        assert!(!other.drives(&ctx.session_id), "asks again after a pause");
+        other.follow(&ctx.store, &ctx.session_id, GOAL_BARRIER_CHECK_INTERVAL_S);
+        assert!(other.drives(&ctx.session_id));
+    }
+
+    #[test]
     fn goal_after_turn_fenced_refuses_goal_replaced_mid_turn() {
         // Generation captured before the turn; the goal is then
         // replaced (new created_at). The fenced evaluation must
@@ -29160,8 +29298,11 @@ mod tests {
                 Ok(())
             })
             .expect("seed peer");
-        let probe =
-            StoreSessionProbe::new(&ctx, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let probe = StoreSessionProbe::new(
+            &ctx,
+            &ctx.session_id,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         let effect = goal_after_turn(
             &store,
             sid,

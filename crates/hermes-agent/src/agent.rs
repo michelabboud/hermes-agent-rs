@@ -332,6 +332,7 @@ pub struct Agent {
     partial_transport: Option<Arc<dyn PartialStreamTransport>>,
     observer: Option<Arc<dyn TurnObserver>>,
     steer_inbox: Option<Arc<SteerInbox>>,
+    _claim: Option<hermes_store::ConversationClaim>,
 }
 
 impl Agent {
@@ -355,7 +356,15 @@ impl Agent {
             partial_transport: None,
             observer: None,
             steer_inbox: None,
+            _claim: None,
         }
+    }
+
+    /// Keep the conversation claimed for as long as this agent lives. For
+    /// callers that build an agent and hand it over for a single turn.
+    pub fn with_conversation_claim(mut self, claim: hermes_store::ConversationClaim) -> Self {
+        self._claim = Some(claim);
+        self
     }
 
     /// Persist usage to the store that owns this turn's session row.
@@ -1261,7 +1270,7 @@ impl Agent {
             return;
         }
         let count = |value| i64::try_from(value).unwrap_or(i64::MAX);
-        let result = store.with_connection(|conn| {
+        let result = store.write_transaction(hermes_store::WritePatience::Routine, |conn| {
             Ok(conn.execute(
                 "UPDATE sessions SET
                     input_tokens = MIN(9223372036854775807, COALESCE(input_tokens, 0) + ?2),

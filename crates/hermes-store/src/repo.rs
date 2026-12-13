@@ -190,7 +190,7 @@ const ENSURE_SESSION_SQL: &str = r#"INSERT INTO sessions (
         ELSE sessions.created_source END"#;
 
 /// One stored session row reduced to the contract record.
-fn stored_session_record(
+pub(crate) fn stored_session_record(
     conn: &Connection,
     session_id: &SessionId,
     created: bool,
@@ -237,7 +237,7 @@ pub(crate) fn load_session_on_conn(
     }))
 }
 
-/// Empty-sweep count SQL (Python `_EMPTY_SWEEP_WHERE` in
+/// Ids of empty conversations (Python `_EMPTY_SWEEP_WHERE` in
 /// `persistence/sqlite/conversation/_store/sessions.py`, built from
 /// `_EMPTY_SESSION_WHERE` + `_not_pinned_sql` in `sql_common.py`):
 /// a session is empty only when BOTH the counter reads zero AND no
@@ -247,7 +247,7 @@ pub(crate) fn load_session_on_conn(
 /// pinned nor inside the compression-continuation tail of a pinned
 /// segment (branch/delegate/reset forks and tool sessions are not
 /// continuations). `ended_at` guards a fresh session's first message.
-const COUNT_EMPTY_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
+const EMPTY_SESSION_IDS_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
     SELECT c.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id
      WHERE COALESCE(p.pinned, 0) = 1 AND p.end_reason = 'compression'
        AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
@@ -261,7 +261,7 @@ const COUNT_EMPTY_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
        AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
        AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
        AND COALESCE(c.source, '') != 'tool'
-) SELECT COUNT(*) FROM sessions WHERE
+) SELECT id FROM sessions WHERE
     message_count = 0 AND ended_at IS NOT NULL AND archived = 0
     AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)
     AND COALESCE(sessions.pinned, 0) = 0
@@ -270,8 +270,15 @@ const COUNT_EMPTY_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
 /// Count empty, ended, non-archived, unpinned sessions on an
 /// already-open connection (shared by writer and read-only doors).
 pub(crate) fn count_empty_on_conn(conn: &Connection) -> StoreResult<u64> {
-    let count: i64 = conn.query_row(COUNT_EMPTY_SQL, [], |row| row.get(0))?;
-    Ok(count.max(0) as u64)
+    Ok(empty_session_ids(conn)?.len() as u64)
+}
+
+pub(crate) fn empty_session_ids(conn: &Connection) -> StoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(EMPTY_SESSION_IDS_SQL)?;
+    let ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
 }
 
 /// Load a session's live messages in transcript (id) order on an
@@ -409,53 +416,67 @@ impl StoreHolder {
         initial_cwd: Option<&std::path::Path>,
         existing_cwd: Option<&std::path::Path>,
     ) -> StoreResult<SessionRecord> {
-        if request.session_id.as_str().is_empty() {
-            return Err(invalid_input("session_id must be non-empty"));
-        }
-        if request.source.is_empty() {
-            return Err(invalid_input("source must be non-empty"));
-        }
-        let session_id = request.session_id.clone();
+        validate_ensure_request(request)?;
         self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
-            let prior: Option<Option<String>> = conn
-                .query_row(
-                    "SELECT parent_session_id FROM sessions WHERE id = ?1",
-                    [session_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let created = prior.is_none();
-            if created {
-                let retired: Option<i64> = conn
-                    .query_row(
-                        "SELECT 1 FROM state_meta WHERE key = ?1",
-                        [format!("{RETIRED_PREFIX}{session_id}")],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if retired.is_some() {
-                    return Err(StoreError::Contracts(ContractsError::Conflict(format!(
-                        "session {session_id} was deleted; its id cannot be reused"
-                    ))));
-                }
-            }
-            conn.execute(
-                ENSURE_SESSION_SQL,
-                rusqlite::params![
-                    session_id.as_str(),
-                    request.source,
-                    request.user_id,
-                    request.session_key,
-                    request.parent_session_id.as_ref().map(|id| id.as_str()),
-                    request.model,
-                    now_epoch(),
-                    initial_cwd.map(|dir| dir.to_string_lossy()),
-                    existing_cwd.map(|dir| dir.to_string_lossy()),
-                ],
-            )?;
-            stored_session_record(conn, &session_id, created)
+            ensure_session_on_conn(conn, request, initial_cwd, existing_cwd)
         })
     }
+}
+
+pub(crate) fn validate_ensure_request(request: &EnsureSessionRequest) -> StoreResult<()> {
+    if request.session_id.as_str().is_empty() {
+        return Err(invalid_input("session_id must be non-empty"));
+    }
+    if request.source.is_empty() {
+        return Err(invalid_input("source must be non-empty"));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_session_on_conn(
+    conn: &Connection,
+    request: &EnsureSessionRequest,
+    initial_cwd: Option<&std::path::Path>,
+    existing_cwd: Option<&std::path::Path>,
+) -> StoreResult<SessionRecord> {
+    let session_id = &request.session_id;
+    let prior: Option<Option<String>> = conn
+        .query_row(
+            "SELECT parent_session_id FROM sessions WHERE id = ?1",
+            [session_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let created = prior.is_none();
+    if created {
+        let retired: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM state_meta WHERE key = ?1",
+                [format!("{RETIRED_PREFIX}{session_id}")],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if retired.is_some() {
+            return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                "session {session_id} was deleted; its id cannot be reused"
+            ))));
+        }
+    }
+    conn.execute(
+        ENSURE_SESSION_SQL,
+        rusqlite::params![
+            session_id.as_str(),
+            request.source,
+            request.user_id,
+            request.session_key,
+            request.parent_session_id.as_ref().map(|id| id.as_str()),
+            request.model,
+            now_epoch(),
+            initial_cwd.map(|dir| dir.to_string_lossy()),
+            existing_cwd.map(|dir| dir.to_string_lossy()),
+        ],
+    )?;
+    stored_session_record(conn, session_id, created)
 }
 
 impl SessionRepo for StoreHolder {
@@ -507,7 +528,7 @@ impl StoreHolder {
             }
         }
         let fallback_ts = now_epoch();
-        self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
+        self.write_conversation(session_id.as_str(), |conn| {
             let end_reason: Option<Option<String>> = conn
                 .query_row(
                     "SELECT end_reason FROM sessions WHERE id = ?1",
@@ -664,6 +685,9 @@ fn to_contracts(err: StoreError) -> ContractsError {
         StoreError::WriteBusy { waited_s } => ContractsError::Backend(format!(
             "database is locked: write waited {waited_s:.1}s without acquiring the write lock"
         )),
+        err @ (StoreError::ConversationBusy { .. } | StoreError::ConversationChanged { .. }) => {
+            ContractsError::Conflict(err.to_string())
+        }
         err @ (StoreError::WriterLockHeld { .. }
         | StoreError::StoreInUse { .. }
         | StoreError::FileReplaced { .. }

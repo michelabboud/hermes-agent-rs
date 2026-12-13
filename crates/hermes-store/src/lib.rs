@@ -44,6 +44,7 @@ pub mod schema;
 pub mod search;
 pub mod state_meta;
 
+mod conversation;
 mod coordination;
 mod error;
 mod file_access;
@@ -52,6 +53,14 @@ mod readiness;
 #[cfg(all(test, unix))]
 mod shared_tests;
 
+/// The connection type lent to [`StoreHolder::with_connection`] and
+/// [`StoreHolder::write_transaction`] callbacks.
+pub use rusqlite::Connection;
+
+pub use conversation::{
+    ConversationClaim, ConversationVersion, DeletedConversations, GoalDriverClaim,
+    delete_conversation,
+};
 pub use coordination::{StoreLockState, StoreMaintenanceGuard, probe_store_lock};
 pub use error::{StoreError, StoreResult};
 pub use holder::{StoreHolder, WritePatience, guard_owned_db_path};

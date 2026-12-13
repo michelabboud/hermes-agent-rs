@@ -41,6 +41,8 @@ const EXCLUDED_DIRS: &[&str] = &[
     "backups",
     "state-snapshots",
     "checkpoints",
+    // Claims on running conversations: empty files that come and go.
+    "state.db.turns",
     "browser-profiles",
     "browser-profile",
     ".venv",

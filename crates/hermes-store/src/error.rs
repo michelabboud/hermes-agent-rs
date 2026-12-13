@@ -68,6 +68,18 @@ pub enum StoreError {
         detail: &'static str,
     },
 
+    /// Another process, or another task in this one, holds the conversation.
+    #[error(
+        "conversation {session_id} is busy: Hermes is already working on it, maybe in another window. Wait for that to finish, or fork the conversation to continue separately"
+    )]
+    ConversationBusy { session_id: String },
+
+    /// The conversation moved on since the caller last saw it.
+    #[error(
+        "conversation {session_id} has changed since you last saw it, maybe in another window. Nothing was changed. Resume it to see the latest messages, then try again"
+    )]
+    ConversationChanged { session_id: String },
+
     /// A path changed identity during admission or while held open.
     #[error("{path} was replaced after validation; refusing to use it")]
     FileReplaced { path: std::path::PathBuf },

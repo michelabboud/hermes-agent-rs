@@ -26,6 +26,8 @@ use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
 use axum::extract::{Path as AxPath, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use hermes_contracts::SessionId;
+use hermes_store::{StoreError, WritePatience};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api_models::lock_profile_config;
@@ -2574,34 +2576,24 @@ pub async fn delete_session(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let result = holder.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = state.with_inflight_sessions_for(&home, |is_inflight| {
-            if is_inflight(&id) {
-                conn.execute_batch("ROLLBACK")?;
-                return Ok(None);
-            }
-            // Orphan children first (FK on parent_session_id), then delete.
-            conn.execute(
-                "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
-                [&id],
-            )?;
-            conn.execute("DELETE FROM messages WHERE session_id = ?1", [&id])?;
-            let removed = conn.execute("DELETE FROM sessions WHERE id = ?1", [&id])?;
-            conn.execute_batch("COMMIT")?;
-            Ok(Some(removed))
-        });
-        if result.is_err()
-            && let Err(e) = conn.execute_batch("ROLLBACK")
-        {
-            eprintln!("could not roll back session deletion: {e}");
+    let claim = match holder.claim_conversation(&SessionId::new(id.clone())) {
+        Ok(claim) => claim,
+        Err(StoreError::ConversationBusy { .. }) => {
+            return err(StatusCode::CONFLICT, "Session is active");
         }
-        result
+        Err(e) => return server_err(format!("delete session: {e}")),
+    };
+    let result = holder.write_transaction(WritePatience::Routine, |conn| {
+        if state.inflight_session_ids_for(&home).contains(&id) {
+            return Ok(None);
+        }
+        hermes_store::delete_conversation(conn, &claim).map(Some)
     });
+    drop(claim);
     match result {
         Ok(None) => err(StatusCode::CONFLICT, "Session is active"),
-        Ok(Some(0)) => not_found("no such session"),
-        Ok(Some(_)) => Json(json!({ "ok": true })).into_response(),
+        Ok(Some(false)) => not_found("no such session"),
+        Ok(Some(true)) => Json(json!({ "ok": true })).into_response(),
         Err(e) => server_err(format!("delete session: {e}")),
     }
 }
@@ -2620,59 +2612,6 @@ fn query_i64(uri: &axum::http::Uri, name: &str) -> Option<i64> {
     query_param(uri, name).and_then(|v| v.trim().parse().ok())
 }
 
-/// Empty-sweep DELETE predicate, identical to the count predicate in
-/// `hermes-store` (`COUNT_EMPTY_SQL`, shared with
-/// `ReadOnlyStore::count_empty`): message_count 0, no `messages` rows
-/// at all, ended, unarchived, unpinned, and outside the pinned
-/// compression-continuation tail. Keep the two in step.
-const EMPTY_DELETE_SQL: &str = r#"WITH RECURSIVE tail(id) AS (
-    SELECT c.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id
-     WHERE COALESCE(p.pinned, 0) = 1 AND p.end_reason = 'compression'
-       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
-       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
-       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
-       AND COALESCE(c.source, '') != 'tool'
-    UNION
-    SELECT c.id FROM tail t JOIN sessions p ON p.id = t.id JOIN sessions c ON c.parent_session_id = p.id
-     WHERE p.end_reason = 'compression'
-       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._branched_from'), '') != p.id
-       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._delegate_from'), '') != p.id
-       AND COALESCE(json_extract((CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE json_object() END), '$._reset_from'), '') != p.id
-       AND COALESCE(c.source, '') != 'tool'
-) SELECT id FROM sessions WHERE
-    message_count = 0 AND ended_at IS NOT NULL AND archived = 0
-    AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)
-    AND COALESCE(sessions.pinned, 0) = 0
-    AND sessions.id NOT IN (SELECT id FROM tail)"#;
-
-/// Delete sessions and their messages by id (run inside the
-/// caller's holder closure/transaction); children of deleted
-/// sessions are orphaned (their `parent_session_id` is nulled),
-/// never cascade-deleted. Returns how many of `ids` actually
-/// existed and were deleted.
-macro_rules! delete_sessions_loop {
-    ($conn:expr, $ids:expr) => {{
-        // Orphan children first: sessions.parent_session_id is a
-        // foreign key, so deleting a parent with children still
-        // pointing at it fails the constraint.
-        for id in $ids {
-            $conn.execute(
-                "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
-                [id],
-            )?;
-        }
-        let mut deleted = 0usize;
-        for id in $ids {
-            $conn.execute("DELETE FROM messages WHERE session_id = ?1", [id])?;
-            let removed = $conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
-            if removed > 0 {
-                deleted += 1;
-            }
-        }
-        deleted
-    }};
-}
-
 /// `POST /api/sessions/bulk-delete` — upstream
 /// `web_routers/sessions.py` `bulk_delete_sessions_endpoint`:
 /// delete every requested session in one transaction; unknown ids
@@ -2686,14 +2625,11 @@ macro_rules! delete_sessions_loop {
 /// in-flight turn in the daemon state's per-session registry
 /// (`RuntimeState::track_inflight_session`). The global inflight
 /// counter alone never fences: an unrelated handler running in
-/// another session or profile must not block this delete. The
-/// registry is snapshotted INSIDE the `BEGIN IMMEDIATE`
-/// transaction (after the write lock is held, before
-/// partitioning) and rechecked after partitioning, so a
-/// registration landing after the handler started — but before
-/// the recheck — still fences its session. The final registry check
-/// and commit share the registry lock so they serialize with local
-/// registrations. Other processes rely on the database predicate.
+/// another session or profile must not block this delete. Every
+/// deleted session is claimed until the commit, so a turn in this or
+/// any other process either keeps its session or starts after it is
+/// gone. The registry is read inside the transaction as well, because
+/// a chat socket registers its session before a turn claims it.
 pub async fn bulk_delete_sessions(
     State(state): State<DashboardState>,
     Json(body): Json<Value>,
@@ -2704,7 +2640,7 @@ pub async fn bulk_delete_sessions(
 fn bulk_delete_sessions_inner(
     state: DashboardState,
     body: Value,
-    after_partition: impl FnOnce(),
+    after_partition: impl Fn(),
 ) -> Response {
     let ids_value = match body.get("ids") {
         Some(Value::Array(items)) => items.clone(),
@@ -2738,83 +2674,69 @@ fn bulk_delete_sessions_inner(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let result = holder.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let work = (|| -> Result<(usize, Vec<String>), hermes_store::StoreError> {
-            // Snapshot the in-flight registry INSIDE the
-            // transaction, after `BEGIN IMMEDIATE` holds the
-            // write lock and before partitioning (X11): a
-            // snapshot taken before the transaction could miss a
-            // registration that landed while the handler opened
-            // the store or waited for the lock.
-            let inflight_sessions = state.inflight_session_ids_for(&home);
-            // Partition inside the transaction (M8 fence): a row is
-            // active when it has not ended and its last activity
-            // (latest active message, else `started_at`) is within
-            // the sidebar's 300s live window — the same predicate
-            // `sidebar_row_json` reports as `is_active`. A session
-            // with a registered in-flight turn in this profile is
-            // fenced too; other profiles' turns never fence here.
-            // Unknown ids are neither deleted nor skipped.
-            let now = now_unix_s() as f64;
-            let mut deletable: Vec<String> = Vec::new();
-            let mut skipped_active: Vec<String> = Vec::new();
-            for id in &ids {
-                let row: Option<(Option<f64>, Option<f64>)> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT ended_at, \
-                         COALESCE((SELECT MAX(timestamp) FROM messages \
-                                   WHERE messages.session_id = sessions.id AND active = 1), \
-                                  started_at) \
-                         FROM sessions WHERE id = ?1",
-                    )?;
-                    let mut rows = stmt.query_map([id], |row| {
-                        Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, Option<f64>>(1)?))
-                    })?;
-                    let found = rows.next().transpose()?;
-                    drop(rows);
-                    drop(stmt);
-                    found
-                };
-                let Some((ended_at, last_active)) = row else {
-                    continue;
-                };
-                let active = inflight_sessions.contains(id)
-                    || (ended_at.is_none() && last_active.is_some_and(|ts| now - ts < 300.0));
-                if active {
-                    skipped_active.push(id.clone());
-                } else {
-                    deletable.push(id.clone());
-                }
-            }
-            after_partition();
-            state.with_inflight_sessions_for(&home, |is_inflight| {
-                deletable.retain(|id| {
-                    if is_inflight(id) {
-                        skipped_active.push(id.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                // Keep `skipped_active` in request-id order.
-                skipped_active.sort_by_key(|id| {
-                    ids.iter()
-                        .position(|existing| existing == id)
-                        .unwrap_or(usize::MAX)
-                });
-                let deleted = delete_sessions_loop!(conn, &deletable);
-                conn.execute_batch("COMMIT")?;
-                Ok((deleted, skipped_active))
-            })
-        })();
-        if work.is_err()
-            && let Err(e) = conn.execute_batch("ROLLBACK")
-        {
-            eprintln!("could not roll back bulk session deletion: {e}");
+    let mut claims = Vec::with_capacity(ids.len());
+    for id in &ids {
+        match holder.claim_conversation(&SessionId::new(id.clone())) {
+            Ok(claim) => claims.push(claim),
+            Err(StoreError::ConversationBusy { .. }) => {}
+            Err(e) => return server_err(format!("bulk-delete sessions: {e}")),
         }
-        work
+    }
+    let result = holder.write_transaction(WritePatience::Routine, |conn| {
+        // A row is active when it has not ended and its last activity
+        // (latest active message, else `started_at`) is within the
+        // sidebar's 300s live window: the same predicate
+        // `sidebar_row_json` reports as `is_active`. A claimed or
+        // registered turn in this profile is fenced too. Unknown ids
+        // are neither deleted nor skipped.
+        let now = now_unix_s() as f64;
+        let mut deletable = Vec::new();
+        let mut skipped_active: Vec<String> = Vec::new();
+        for id in &ids {
+            let row: Option<(Option<f64>, Option<f64>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT ended_at, \
+                     COALESCE((SELECT MAX(timestamp) FROM messages \
+                               WHERE messages.session_id = sessions.id AND active = 1), \
+                              started_at) \
+                     FROM sessions WHERE id = ?1",
+                )?;
+                let mut rows = stmt.query_map([id], |row| {
+                    Ok((row.get::<_, Option<f64>>(0)?, row.get::<_, Option<f64>>(1)?))
+                })?;
+                let found = rows.next().transpose()?;
+                drop(rows);
+                drop(stmt);
+                found
+            };
+            let Some((ended_at, last_active)) = row else {
+                continue;
+            };
+            let claim = claims
+                .iter()
+                .find(|claim| claim.session_id().as_str() == id);
+            let recent = ended_at.is_none() && last_active.is_some_and(|ts| now - ts < 300.0);
+            match claim {
+                Some(claim) if !recent => deletable.push(claim),
+                _ => skipped_active.push(id.clone()),
+            }
+        }
+        after_partition();
+        let inflight = state.inflight_session_ids_for(&home);
+        let mut deleted = 0usize;
+        for claim in deletable {
+            let id = claim.session_id().as_str();
+            if inflight.contains(id) {
+                skipped_active.push(id.to_owned());
+            } else if hermes_store::delete_conversation(conn, claim)? {
+                deleted += 1;
+            }
+        }
+        // Keep `skipped_active` in request-id order.
+        skipped_active.sort_by_key(|id| ids.iter().position(|existing| existing == id));
+        Ok((deleted, skipped_active))
     });
+    drop(claims);
     match result {
         Ok((deleted, skipped_active)) => Json(json!({
             "ok": true,
@@ -2828,9 +2750,8 @@ fn bulk_delete_sessions_inner(
 
 /// `DELETE /api/sessions/empty` — upstream
 /// `delete_empty_sessions_endpoint`: delete every empty, ended,
-/// non-archived, unpinned session (the [`EMPTY_DELETE_SQL`]
-/// predicate the count endpoint already reports) in one
-/// transaction, orphaning children.
+/// non-archived, unpinned session (the ones the count endpoint
+/// reports) that no turn is using, orphaning children.
 pub async fn delete_empty_sessions(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -2848,31 +2769,8 @@ pub async fn delete_empty_sessions(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let result = holder.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let work = (|| -> Result<usize, hermes_store::StoreError> {
-            let mut stmt = conn.prepare(EMPTY_DELETE_SQL)?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut ids: Vec<String> = Vec::new();
-            for row in rows {
-                ids.push(row?);
-            }
-            drop(stmt);
-            Ok(delete_sessions_loop!(conn, &ids))
-        })();
-        match work {
-            Ok(deleted) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(deleted)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
-    });
-    match result {
-        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+    match holder.delete_empty_conversations() {
+        Ok(report) => Json(json!({ "ok": true, "deleted": report.deleted.len() })).into_response(),
         Err(e) => server_err(format!("delete empty sessions: {e}")),
     }
 }
@@ -2909,23 +2807,12 @@ pub async fn owner_backfill_sessions(
         Ok(h) => h,
         Err(e) => return server_err(format!("open own state.db: {e}")),
     };
-    let result = holder.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let work = conn.execute(
+    let result = holder.write_transaction(WritePatience::Routine, |conn| {
+        Ok(conn.execute(
             "UPDATE sessions SET profile_name = ?1 \
              WHERE profile_name IS NULL OR TRIM(profile_name) = ''",
             [&stamp],
-        );
-        match work {
-            Ok(stamped) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(stamped)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(hermes_store::StoreError::from(e))
-            }
-        }
+        )?)
     });
     match result {
         Ok(stamped) => {
@@ -3093,85 +2980,72 @@ pub async fn patch_session(
         Conflict(&'static str),
         Missing,
     }
-    let outcome = holder.with_connection(|conn| {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let work = (|| -> Result<PatchOutcome, hermes_store::StoreError> {
-            let current: Option<(i64, i64)> = {
-                let mut stmt = conn.prepare(
-                    "SELECT COALESCE(runtime_revision, 0), COALESCE(runtime_generation, 0) \
-                     FROM sessions WHERE id = ?1",
-                )?;
-                let mut rows = stmt.query([&id])?;
-                match rows.next()? {
-                    Some(row) => Some((row.get(0)?, row.get(1)?)),
-                    None => None,
-                }
-            };
-            let Some((revision, generation)) = current else {
-                return Ok(PatchOutcome::Missing);
-            };
-            if let Some(want) = expected_revision
-                && want != revision
-            {
-                return Ok(PatchOutcome::Conflict("revision_conflict"));
-            }
-            if let Some(want) = expected_generation
-                && want != generation
-            {
-                return Ok(PatchOutcome::Conflict("stale_generation"));
-            }
-            // `unread` is a read-state watermark: unread = 0.0,
-            // read = now (upstream `_set_lineage_column` posture,
-            // session-local here). One UPDATE per present field,
-            // then the revision bump, all in this transaction.
-            if let Some(title) = &title {
-                conn.execute("UPDATE sessions SET title = ?1 WHERE id = ?2", [title, &id])?;
-            }
-            if let Some(flag) = archived {
-                conn.execute(
-                    "UPDATE sessions SET archived = ?1 WHERE id = ?2",
-                    (i64::from(flag), id.as_str()),
-                )?;
-            }
-            if let Some(flag) = hidden {
-                conn.execute(
-                    "UPDATE sessions SET hidden = ?1 WHERE id = ?2",
-                    (i64::from(flag), id.as_str()),
-                )?;
-            }
-            if let Some(flag) = pinned {
-                conn.execute(
-                    "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
-                    (i64::from(flag), id.as_str()),
-                )?;
-            }
-            if let Some(flag) = unread {
-                let watermark = if flag { 0.0f64 } else { now_unix_s() as f64 };
-                conn.execute(
-                    "UPDATE sessions SET last_read_at = ?1 WHERE id = ?2",
-                    (watermark, id.as_str()),
-                )?;
-            }
-            conn.execute(
-                "UPDATE sessions SET runtime_revision = runtime_revision + 1 WHERE id = ?1",
-                [&id],
+    let outcome = holder.write_transaction(WritePatience::Routine, |conn| {
+        let current: Option<(i64, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(runtime_revision, 0), COALESCE(runtime_generation, 0) \
+                 FROM sessions WHERE id = ?1",
             )?;
-            let new_title: Option<String> =
-                conn.query_row("SELECT title FROM sessions WHERE id = ?1", [&id], |row| {
-                    row.get(0)
-                })?;
-            Ok(PatchOutcome::Done(new_title, revision + 1))
-        })();
-        match work {
-            Ok(outcome) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(outcome)
+            let mut rows = stmt.query([&id])?;
+            match rows.next()? {
+                Some(row) => Some((row.get(0)?, row.get(1)?)),
+                None => None,
             }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+        };
+        let Some((revision, generation)) = current else {
+            return Ok(PatchOutcome::Missing);
+        };
+        if let Some(want) = expected_revision
+            && want != revision
+        {
+            return Ok(PatchOutcome::Conflict("revision_conflict"));
         }
+        if let Some(want) = expected_generation
+            && want != generation
+        {
+            return Ok(PatchOutcome::Conflict("stale_generation"));
+        }
+        // `unread` is a read-state watermark: unread = 0.0,
+        // read = now (upstream `_set_lineage_column` posture,
+        // session-local here). One UPDATE per present field,
+        // then the revision bump, all in this transaction.
+        if let Some(title) = &title {
+            conn.execute("UPDATE sessions SET title = ?1 WHERE id = ?2", [title, &id])?;
+        }
+        if let Some(flag) = archived {
+            conn.execute(
+                "UPDATE sessions SET archived = ?1 WHERE id = ?2",
+                (i64::from(flag), id.as_str()),
+            )?;
+        }
+        if let Some(flag) = hidden {
+            conn.execute(
+                "UPDATE sessions SET hidden = ?1 WHERE id = ?2",
+                (i64::from(flag), id.as_str()),
+            )?;
+        }
+        if let Some(flag) = pinned {
+            conn.execute(
+                "UPDATE sessions SET pinned = ?1 WHERE id = ?2",
+                (i64::from(flag), id.as_str()),
+            )?;
+        }
+        if let Some(flag) = unread {
+            let watermark = if flag { 0.0f64 } else { now_unix_s() as f64 };
+            conn.execute(
+                "UPDATE sessions SET last_read_at = ?1 WHERE id = ?2",
+                (watermark, id.as_str()),
+            )?;
+        }
+        conn.execute(
+            "UPDATE sessions SET runtime_revision = runtime_revision + 1 WHERE id = ?1",
+            [&id],
+        )?;
+        let new_title: Option<String> =
+            conn.query_row("SELECT title FROM sessions WHERE id = ?1", [&id], |row| {
+                row.get(0)
+            })?;
+        Ok(PatchOutcome::Done(new_title, revision + 1))
     });
     match outcome {
         Ok(PatchOutcome::Done(title, revision)) => Json(json!({
@@ -6411,6 +6285,44 @@ mod tests {
     /// test seam firing inside the transaction, after
     /// partitioning) is fenced by the recheck — never deleted —
     /// while an unregistered sibling still deletes.
+    #[tokio::test]
+    async fn deletes_leave_a_session_another_process_is_using() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        seed_store(dir.path(), &[("busy", "tui"), ("idle", "tui")], &[]);
+        let claim = {
+            let holder = hermes_store::StoreHolder::open_own_db(&dir.path().join("state.db"))
+                .expect("holder");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET ended_at = 1.0, message_count = 0", [])?;
+                    Ok(())
+                })
+                .expect("end sessions");
+            holder
+                .claim_conversation(&SessionId::new("busy"))
+                .expect("claim")
+        };
+        let uri: axum::http::Uri = "/api/sessions/busy".parse().expect("uri");
+        let resp =
+            delete_session(State(state.clone()), uri.clone(), AxPath("busy".to_owned())).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp =
+            bulk_delete_sessions(State(state.clone()), Json(json!({ "ids": ["busy"] }))).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["deleted"], 0, "{body}");
+        assert_eq!(body["skipped_active"], json!(["busy"]), "{body}");
+        let sweep: axum::http::Uri = "/api/sessions/empty".parse().expect("uri");
+        let body = body_json(delete_empty_sessions(State(state.clone()), sweep).await).await;
+        assert_eq!(body["deleted"], 1, "{body}");
+        assert_eq!(store_session_ids(dir.path()), vec!["busy".to_owned()]);
+
+        drop(claim);
+        let resp = delete_session(State(state), uri, AxPath("busy".to_owned())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(store_session_ids(dir.path()).is_empty());
+    }
+
     #[tokio::test]
     async fn session_bulk_delete_recheck_fences_session_registered_mid_transaction() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -202,6 +202,10 @@ impl LockFile {
         Self::open(path, true)?.ok_or_else(|| replaced(path))
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn verify(&self) -> StoreResult<()> {
         if regular_file_identity(&self.path)? != Some(self.identity) {
             return Err(replaced(&self.path));

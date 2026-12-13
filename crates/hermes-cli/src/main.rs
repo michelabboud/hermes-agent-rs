@@ -1236,7 +1236,8 @@ fn mint_session_id(store: &StoreHolder) -> Result<String, String> {
 /// Create a fresh session titled `title` in the profile's own store
 /// (upstream `create_titled_session`): the row carries the run's
 /// `--source` tag (default `cli`) and the title with user
-/// provenance so auto-titling never overwrites it. Returns the new
+/// provenance so auto-titling never overwrites it. If another process
+/// created the title meanwhile, that session is used. Returns the
 /// session id; creation failure is a named error (programmatic
 /// callers rely on `--create-if-missing` being deterministic).
 fn create_titled_session(
@@ -1246,26 +1247,20 @@ fn create_titled_session(
 ) -> Result<String, String> {
     let cwd = std::env::current_dir()
         .map_err(|e| format!("cannot resolve chat working directory: {e}"))?;
-    let session_id = mint_session_id(store)?;
-    let sid = SessionId::new(session_id.clone());
-    store.ensure_session_with_initial_cwd(
-        &EnsureSessionRequest {
-            session_id: sid.clone(),
-            source: source.unwrap_or("cli").to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        },
-        Some(&cwd),
-    )
+    let request = EnsureSessionRequest {
+        session_id: SessionId::new(mint_session_id(store)?),
+        source: source.unwrap_or("cli").to_owned(),
+        parent_session_id: None,
+        model: None,
+        user_id: None,
+        session_key: None,
+    };
+    store
+        .find_or_create_titled_session(&request, title, Some(&cwd))
+        .map(|record| record.session_id.to_string())
         .map_err(|e| {
             format!("No session found matching '{title}' and a new titled session could not be created ({e}). Nothing was changed.")
-        })?;
-    store.set_session_title(&sid, title).map_err(|e| {
-        format!("No session found matching '{title}' and a new titled session could not be created ({e}). Nothing was changed.")
-    })?;
-    Ok(session_id)
+        })
 }
 
 /// Apply resolved chat overrides onto a built context (model,
@@ -9068,7 +9063,7 @@ fn delegate_child_session_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("delegate-{nanos:x}-{counter}")
+    format!("delegate-{nanos:x}-{:x}-{counter}", std::process::id())
 }
 
 /// Tool-deny decorator for delegate child turns: denied tools are
@@ -11917,6 +11912,12 @@ async fn run_one_turn_inner_ex_result(
     // guardian APPROVE still runs and a guardian DENY blocks at
     // once, but an ESCALATE has no card to escalate to and blocks
     // fail-closed like any other Ask here.
+    let claim = hermes_agent::turn_factory::claim_conversation(
+        &ctx.store,
+        &SessionId::new(ctx.session_id.clone()),
+        hermes_agent::turn_factory::CONVERSATION_PATIENCE,
+    )
+    .await?;
     let effective_text = format!("{}{user_text}", preloaded_prefix(ctx, overrides).await);
     // The child's own nested runners inherit THIS turn's posture
     // (`unattended`), so gate inheritance holds at every depth,
@@ -11959,8 +11960,9 @@ async fn run_one_turn_inner_ex_result(
     };
     let mut config = chat_agent_config(ctx);
     config.source = overrides.source.as_deref().unwrap_or("cli").to_owned();
-    run_turn_with_result_steer(
+    run_claimed_turn(
         ctx,
+        &claim,
         &effective_text,
         &overrides.images,
         chat_transport_for(ctx, overrides.provider.as_deref())?,
@@ -12030,6 +12032,7 @@ fn emit_notice(notice: Option<&NoticeSink>, kind: &str, text: &str) {
 
 async fn maybe_proactive_compress(
     ctx: &ChatContext,
+    claim: &hermes_store::ConversationClaim,
     user_text: &str,
     transport: &dyn Transport,
     notice: Option<&NoticeSink>,
@@ -12123,7 +12126,7 @@ async fn maybe_proactive_compress(
     let carrier = format!("[Context compressed]\n{summary}");
     match ctx
         .store
-        .compress_middle(&session_id, tui::COMPRESS_KEEP_LAST, &carrier)
+        .compress_middle(claim, tui::COMPRESS_KEEP_LAST, &carrier, None)
     {
         // No-progress (the window moved under us): arm the
         // cooldown so the next turns do not re-pay for the
@@ -12272,6 +12275,11 @@ async fn run_one_turn_with_usage_depth(
     if estop_is_engaged(&ctx.profile_home) {
         return Err(estop_paused_notice(&ctx.profile_home));
     }
+    // A person may be watching, so a busy conversation is reported at once.
+    let claim = ctx
+        .store
+        .claim_conversation(&SessionId::new(ctx.session_id.clone()))
+        .map_err(|e| e.to_string())?;
     // Nested runners inherit this turn's posture: an unattended
     // (TUI kanban worker) parent's delegate/cronjob children run
     // under the same deny-prompt gate, never the interactive
@@ -12322,9 +12330,10 @@ async fn run_one_turn_with_usage_depth(
     // itself; the summarizer never fails the turn (see
     // `maybe_proactive_compress`).
     let transport = chat_transport_for(ctx, None)?;
-    maybe_proactive_compress(ctx, user_text, transport.as_ref(), notice.as_ref()).await;
-    let result = run_turn_with_result(
+    maybe_proactive_compress(ctx, &claim, user_text, transport.as_ref(), notice.as_ref()).await;
+    let result = run_claimed_turn(
         ctx,
+        &claim,
         user_text,
         images,
         transport,
@@ -12332,6 +12341,7 @@ async fn run_one_turn_with_usage_depth(
         chat_agent_config(ctx),
         observer,
         cancel,
+        None,
     )
     .await?;
     let session_id = SessionId::new(ctx.session_id.clone());
@@ -12505,7 +12515,8 @@ impl SessionPort for ChatTurnSession {
     }
 }
 
-/// One turn with the caller's transport, tools and configuration.
+/// One turn with the caller's transport, tools and configuration,
+/// waiting for a turn already running in the conversation.
 #[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
 async fn run_turn_with_result(
     ctx: &ChatContext,
@@ -12517,15 +12528,24 @@ async fn run_turn_with_result(
     observer: Option<Arc<dyn hermes_agent::TurnObserver>>,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Result<ChatTurnResult, String> {
-    run_turn_with_result_steer(
-        ctx, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
+    let claim = hermes_agent::turn_factory::claim_conversation(
+        &ctx.store,
+        &SessionId::new(ctx.session_id.clone()),
+        hermes_agent::turn_factory::CONVERSATION_PATIENCE,
+    )
+    .await?;
+    run_claimed_turn(
+        ctx, &claim, user_text, images, transport, registry, agent_cfg, observer, cancel, None,
     )
     .await
 }
 
+/// One turn in a conversation the caller holds. The claim must outlive the
+/// turn, so it is borrowed rather than taken here.
 #[allow(clippy::too_many_arguments)] // turn-builder bundle mirrors prior call shape
-async fn run_turn_with_result_steer(
+async fn run_claimed_turn(
     ctx: &ChatContext,
+    claim: &hermes_store::ConversationClaim,
     user_text: &str,
     images: &[PathBuf],
     transport: Arc<dyn Transport>,
@@ -12541,7 +12561,7 @@ async fn run_turn_with_result_steer(
     if estop_is_engaged(&ctx.profile_home) {
         return Err(estop_paused_notice(&ctx.profile_home));
     }
-    let session_id = SessionId::new(ctx.session_id.clone());
+    let session_id = claim.session_id().clone();
     let tool_names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
     if let Some(source) = background_session_source(session_id.as_str()) {
         agent_cfg.source = source.to_owned();
@@ -18849,11 +18869,6 @@ fn run_profile_at_root(root: &Path, selected: &str, args: ProfileArgs) -> ExitCo
     }
 }
 
-/// `state_meta` key prefix fencing a deleted session id from
-/// recreation (mirrors `hermes-store`'s retired-id prefix,
-/// which is crate-private there).
-const RETIRED_SESSION_PREFIX: &str = "gateway.retired_session.v1.";
-
 /// Default bare-`prune` age in days (upstream: 90 days when no
 /// filter is given).
 const DEFAULT_PRUNE_AGE_DAYS: f64 = 90.0;
@@ -18861,13 +18876,6 @@ const DEFAULT_PRUNE_AGE_DAYS: f64 = 90.0;
 const SECONDS_PER_HOUR: f64 = 3_600.0;
 const SECONDS_PER_DAY: f64 = 86_400.0;
 const SECONDS_PER_WEEK: f64 = 604_800.0;
-
-/// Quote a string as a SQLite literal (single quotes doubled).
-/// Only ever applied to ids resolved from the store itself or
-/// to the retired-marker key derived from one.
-fn sql_quote_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
 
 /// Resolve a session id-or-unique-prefix against known ids:
 /// exact match wins, then a unique prefix; zero or ambiguous
@@ -19036,60 +19044,9 @@ fn sessions_export_refusal(args: &SessionsExportArgs) -> Option<String> {
         })
 }
 
-/// SQL batch deleting `ids` (messages first — the FK has no
-/// cascade — then the session rows) and fencing each id's
-/// recreation with its retired marker, inside one transaction.
-fn sessions_delete_sql(ids: &[String]) -> String {
-    let mut sql = String::from("BEGIN IMMEDIATE;");
-    for id in ids {
-        let quoted = sql_quote_literal(id);
-        sql.push_str(&format!(
-            "DELETE FROM messages WHERE session_id = {quoted};"
-        ));
-        sql.push_str(&format!("DELETE FROM sessions WHERE id = {quoted};"));
-        let marker = sql_quote_literal(&format!("{RETIRED_SESSION_PREFIX}{id}"));
-        sql.push_str(&format!(
-            "INSERT OR REPLACE INTO state_meta (key, value) VALUES ({marker}, '1');"
-        ));
-    }
-    sql.push_str("COMMIT;");
-    sql
-}
-
-/// Run one delete batch through the owned writer holder.
-/// The Python live DB path refuses unconditionally (lexical
-/// shape check plus the store's own guard) before any open.
-fn sessions_apply_delete(db: &Path, ids: &[String]) -> Result<(), String> {
-    if is_python_live_shape(db) {
-        return Err(format!(
-            "refusing to modify the Python live database at {} (set HERMES_HOME to a Rust-owned directory).",
-            db.display()
-        ));
-    }
-    hermes_store::guard_owned_db_path(db)
-        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))?;
-    let holder = StoreHolder::open_own_db(db).map_err(|e| e.to_string())?;
-    let sql = sessions_delete_sql(ids);
-    let outcome = holder.with_connection(|conn| {
-        conn.execute_batch(&sql)
-            .map_err(hermes_store::StoreError::from)
-    });
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = holder.with_connection(|conn| {
-                conn.execute_batch("ROLLBACK;")
-                    .map_err(hermes_store::StoreError::from)
-            });
-            Err(e.to_string())
-        }
-    }
-}
-
-/// Delete one session (id or unique prefix) after resolving
-/// it against the store; returns the resolved id. Requires
-/// `confirmed` (the handler's `--yes` gate).
-fn sessions_delete_one(db: &Path, needle: &str, confirmed: bool) -> Result<String, String> {
+/// The Python live DB path refuses unconditionally (lexical shape
+/// check plus the store's own guard) before any open.
+fn sessions_guard_delete(db: &Path) -> Result<(), String> {
     if is_python_live_shape(db) {
         return Err(format!(
             "refusing to delete from the Python live database at {} (set HERMES_HOME to a Rust-owned directory).",
@@ -19097,7 +19054,15 @@ fn sessions_delete_one(db: &Path, needle: &str, confirmed: bool) -> Result<Strin
         ));
     }
     hermes_store::guard_owned_db_path(db)
-        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))?;
+        .map(|_| ())
+        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))
+}
+
+/// Delete one session (id or unique prefix) after resolving
+/// it against the store; returns the resolved id. Requires
+/// `confirmed` (the handler's `--yes` gate).
+fn sessions_delete_one(db: &Path, needle: &str, confirmed: bool) -> Result<String, String> {
+    sessions_guard_delete(db)?;
     if !confirmed {
         return Err(format!(
             "deleting session '{needle}' requires confirmation in this build: pass --yes."
@@ -19116,7 +19081,17 @@ fn sessions_delete_one(db: &Path, needle: &str, confirmed: bool) -> Result<Strin
         .map(|s| s.id)
         .collect();
     let id = session_resolve_id(&ids, needle)?;
-    sessions_apply_delete(db, std::slice::from_ref(&id))?;
+    let report = StoreHolder::open_own_db(db)
+        .map_err(|e| e.to_string())?
+        .delete_conversations_matching(true, |_| Ok(vec![id.clone()]))
+        .map_err(|e| e.to_string())?;
+    if report.deleted.is_empty() {
+        return Err(if report.busy.is_empty() {
+            format!("Session {id} no longer exists.")
+        } else {
+            format!("Session {id} is answering a message. Try again when it has finished.")
+        });
+    }
     Ok(id)
 }
 
@@ -19153,37 +19128,51 @@ fn parse_prune_age_secs(raw: &str) -> Result<f64, String> {
     }
 }
 
-/// Ids of ended sessions whose `ended_at` is before `cutoff`
-/// (archived/pinned excluded unless their include flag is set).
-fn sessions_prune_matches(
-    db: &Path,
+/// Ended sessions to prune: `ended_at` before the cutoff, with
+/// archived and pinned ones left out unless asked for.
+struct PruneFilter {
     cutoff_epoch: f64,
     include_archived: bool,
     include_pinned: bool,
-) -> Result<Vec<String>, String> {
-    if !cutoff_epoch.is_finite() {
-        return Err("Invalid prune cutoff: not a finite timestamp.".to_owned());
+}
+
+impl PruneFilter {
+    fn matches(
+        &self,
+        conn: &hermes_store::Connection,
+    ) -> Result<Vec<String>, hermes_store::StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?1 \
+             AND (?2 OR COALESCE(archived, 0) = 0) \
+             AND (?3 OR COALESCE(pinned, 0) = 0) ORDER BY id ASC",
+        )?;
+        let ids = stmt
+            .query_map(
+                (
+                    self.cutoff_epoch,
+                    self.include_archived,
+                    self.include_pinned,
+                ),
+                |row| row.get(0),
+            )?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
     }
-    let store = sessions_open_read_only(db)?;
-    // Every interpolated value is a finite number or a
-    // bool-derived 0/1 literal — no user text reaches the SQL.
-    let sql = format!(
-        "SELECT id FROM sessions WHERE ended_at IS NOT NULL AND ended_at < {cutoff_epoch} \
-         AND ({} = 1 OR COALESCE(archived, 0) = 0) \
-         AND ({} = 1 OR COALESCE(pinned, 0) = 0) ORDER BY id ASC",
-        i64::from(include_archived),
-        i64::from(include_pinned)
-    );
-    store
-        .with_connection(|conn| {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+}
+
+fn sessions_prune_matches(db: &Path, filter: &PruneFilter) -> Result<Vec<String>, String> {
+    sessions_open_read_only(db)?
+        .with_connection(|conn| filter.matches(conn))
+        .map_err(|e| e.to_string())
+}
+
+fn sessions_prune(
+    db: &Path,
+    filter: &PruneFilter,
+) -> Result<hermes_store::DeletedConversations, String> {
+    sessions_guard_delete(db)?;
+    StoreHolder::open_own_db(db)
+        .and_then(|store| store.delete_conversations_matching(true, |conn| filter.matches(conn)))
         .map_err(|e| e.to_string())
 }
 
@@ -19377,16 +19366,19 @@ fn run_sessions_prune(db: &Path, prune: SessionsPruneArgs) -> ExitCode {
         eprintln!("No session store at {}. Nothing was changed.", db.display());
         return ExitCode::FAILURE;
     }
-    let cutoff = sessions_now_epoch() - age_secs;
-    let ids = match sessions_prune_matches(db, cutoff, prune.include_archived, prune.include_pinned)
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            eprintln!("Cannot find sessions to prune: {e}. Nothing was changed.");
-            return ExitCode::FAILURE;
-        }
+    let filter = PruneFilter {
+        cutoff_epoch: sessions_now_epoch() - age_secs,
+        include_archived: prune.include_archived,
+        include_pinned: prune.include_pinned,
     };
     if prune.dry_run {
+        let ids = match sessions_prune_matches(db, &filter) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("Cannot find sessions to prune: {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        };
         if ids.is_empty() {
             println!("No sessions match.");
         } else {
@@ -19400,16 +19392,19 @@ fn run_sessions_prune(db: &Path, prune: SessionsPruneArgs) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    match sessions_apply_delete(db, &ids) {
-        Ok(()) => {
-            for id in &ids {
+    match sessions_prune(db, &filter) {
+        Ok(report) => {
+            for id in &report.deleted {
                 println!("Deleted session {id}.");
             }
-            println!("Pruned {} session(s).", ids.len());
+            for id in &report.busy {
+                println!("Kept session {id}: it is answering a message.");
+            }
+            println!("Pruned {} session(s).", report.deleted.len());
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("{e} Nothing was changed.");
+            eprintln!("Pruning stopped: {e}");
             ExitCode::FAILURE
         }
     }
@@ -22466,12 +22461,18 @@ impl hermes_acp::AgentFactory for AcpChatAgentFactory {
         );
         let transport = chat_transport_for(ctx, None)?;
         let tool_names: Vec<String> = gated.list().iter().map(|s| s.name.clone()).collect();
-        seed_system_once(ctx, &SessionId::new(session_id), &tool_names, "acp", None).await?;
+        let session_id = SessionId::new(session_id);
+        let claim = ctx
+            .store
+            .claim_conversation(&session_id)
+            .map_err(|e| e.to_string())?;
+        seed_system_once(ctx, &session_id, &tool_names, "acp", None).await?;
         let mut config = chat_agent_config(ctx);
         config.source = "acp".to_owned();
         Ok(Agent::new(transport, ctx.store.clone(), gated, config)
             .with_cancel_token(cancel)
-            .with_observer(observer))
+            .with_observer(observer)
+            .with_conversation_claim(claim))
     }
 
     async fn load_messages(
@@ -25483,7 +25484,16 @@ mod tests {
                     .push((kind.to_owned(), text.to_owned()));
             })
         };
-        maybe_proactive_compress(&ctx, "next question", &transport, Some(&sink)).await;
+        maybe_proactive_compress(
+            &ctx,
+            &ctx.store
+                .claim_conversation(&SessionId::new(ctx.session_id.clone()))
+                .unwrap(),
+            "next question",
+            &transport,
+            Some(&sink),
+        )
+        .await;
         assert_eq!(transport.request_count(), 1);
         assert_eq!(
             *notices.lock().expect("notices lock"),
@@ -25530,7 +25540,17 @@ mod tests {
                     .push((kind.to_owned(), text.to_owned()));
             })
         };
-        maybe_proactive_compress(&ctx2, "next question", &failing, Some(&fail_sink)).await;
+        maybe_proactive_compress(
+            &ctx2,
+            &ctx2
+                .store
+                .claim_conversation(&SessionId::new(ctx2.session_id.clone()))
+                .unwrap(),
+            "next question",
+            &failing,
+            Some(&fail_sink),
+        )
+        .await;
         assert!(proactive_cooldown_armed(&ctx2));
         assert!(
             fail_notices
@@ -25553,7 +25573,17 @@ mod tests {
                 .is_some_and(|c| c.starts_with("user-0")),
             "transcript must be unchanged after a failed attempt"
         );
-        maybe_proactive_compress(&ctx2, "again", &failing, None).await;
+        maybe_proactive_compress(
+            &ctx2,
+            &ctx2
+                .store
+                .claim_conversation(&SessionId::new(ctx2.session_id.clone()))
+                .unwrap(),
+            "again",
+            &failing,
+            None,
+        )
+        .await;
         assert_eq!(
             failing.request_count(),
             1,
@@ -25564,7 +25594,17 @@ mod tests {
         let ctx3 = seeded_ctx(dir3.path(), "proactive-small", 1).await;
         let idle = FakeTransport::new();
         idle.script_complete([Ok(NormalizedResponse::text("unused"))]);
-        maybe_proactive_compress(&ctx3, "hi", &idle, None).await;
+        maybe_proactive_compress(
+            &ctx3,
+            &ctx3
+                .store
+                .claim_conversation(&SessionId::new(ctx3.session_id.clone()))
+                .unwrap(),
+            "hi",
+            &idle,
+            None,
+        )
+        .await;
         assert_eq!(idle.request_count(), 0);
         assert!(!proactive_cooldown_armed(&ctx3));
         // Disabled in config: never attempts. (Own tempdir:
@@ -25572,7 +25612,17 @@ mod tests {
         let dir4 = tempfile::tempdir().expect("tempdir");
         let mut ctx4 = seeded_ctx(dir4.path(), "proactive-off", 6).await;
         ctx4.compression_enabled = false;
-        maybe_proactive_compress(&ctx4, "hi", &idle, None).await;
+        maybe_proactive_compress(
+            &ctx4,
+            &ctx4
+                .store
+                .claim_conversation(&SessionId::new(ctx4.session_id.clone()))
+                .unwrap(),
+            "hi",
+            &idle,
+            None,
+        )
+        .await;
         assert_eq!(idle.request_count(), 0);
     }
 
@@ -33808,6 +33858,37 @@ mod tests {
     }
 
     #[test]
+    fn sessions_delete_and_prune_keep_a_session_that_is_answering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let claim = {
+            let holder = StoreHolder::open_own_db(&db).expect("open seed");
+            holder
+                .with_connection(|conn| {
+                    conn.execute("UPDATE sessions SET ended_at = 1.0", [])?;
+                    Ok(())
+                })
+                .expect("end sessions");
+            holder
+                .claim_conversation(&SessionId::new("alpha-session"))
+                .expect("claim")
+        };
+        let busy = sessions_delete_one(&db, "alpha-session", true).expect_err("busy delete");
+        assert!(busy.contains("answering a message"), "{busy}");
+        let everything = PruneFilter {
+            cutoff_epoch: f64::MAX,
+            include_archived: true,
+            include_pinned: true,
+        };
+        let report = sessions_prune(&db, &everything).expect("prune");
+        assert_eq!(report.busy, ["alpha-session"]);
+        assert!(!report.deleted.is_empty());
+        drop(claim);
+        sessions_delete_one(&db, "alpha-session", true).expect("free delete");
+    }
+
+    #[test]
     fn sessions_delete_refuses_python_live_shape() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Seed a normal owned store, checkpoint it, then copy
@@ -33831,8 +33912,13 @@ mod tests {
         let err = sessions_delete_one(&db, "alpha-session", true)
             .expect_err("live-shaped DB delete must refuse");
         assert!(err.contains("Python live"), "{err}");
-        let prune_err = sessions_apply_delete(&db, &["alpha-session".to_owned()])
-            .expect_err("live-shaped prune apply must refuse");
+        let everything = PruneFilter {
+            cutoff_epoch: f64::MAX,
+            include_archived: true,
+            include_pinned: true,
+        };
+        let prune_err =
+            sessions_prune(&db, &everything).expect_err("live-shaped prune apply must refuse");
         assert!(prune_err.contains("Python live"), "{prune_err}");
         assert_eq!(
             std::fs::read(&db).expect("live-shaped bytes after"),
@@ -33893,22 +33979,33 @@ mod tests {
                 })
                 .expect("stamp prune rows");
         }
+        let old = PruneFilter {
+            cutoff_epoch: 500_000.0,
+            include_archived: false,
+            include_pinned: false,
+        };
+        let all_old = PruneFilter {
+            include_archived: true,
+            include_pinned: true,
+            ..old
+        };
         assert_eq!(
-            sessions_prune_matches(&db, 500_000.0, false, false).expect("matches"),
+            sessions_prune_matches(&db, &old).expect("matches"),
             vec!["old-se".to_owned()],
             "only ended, unpinned, unarchived, older than cutoff"
         );
         assert_eq!(
-            sessions_prune_matches(&db, 500_000.0, true, true).expect("matches all"),
+            sessions_prune_matches(&db, &all_old).expect("matches all"),
             vec![
                 "arch-old".to_owned(),
                 "old-se".to_owned(),
                 "pinned-old".to_owned()
             ]
         );
-        sessions_apply_delete(&db, &["old-se".to_owned()]).expect("apply prune");
+        let report = sessions_prune(&db, &old).expect("apply prune");
+        assert_eq!(report.deleted, vec!["old-se".to_owned()]);
         assert_eq!(
-            sessions_prune_matches(&db, 500_000.0, false, false).expect("matches after"),
+            sessions_prune_matches(&db, &old).expect("matches after"),
             Vec::<String>::new()
         );
         let remaining = sessions_list_lines(&db, None, 50).expect("list after prune");

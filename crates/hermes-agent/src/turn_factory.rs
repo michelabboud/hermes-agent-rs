@@ -5594,6 +5594,31 @@ fn utc_today_string() -> String {
     )
 }
 
+/// How long a turn without a person watching waits for its conversation.
+/// It matches the time such turns used to wait for the whole store.
+pub const CONVERSATION_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+const CONVERSATION_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Claim a conversation for one turn, waiting up to `patience` for a turn
+/// that is already running in it.
+pub async fn claim_conversation(
+    store: &hermes_store::StoreHolder,
+    session_id: &hermes_contracts::SessionId,
+    patience: std::time::Duration,
+) -> Result<hermes_store::ConversationClaim, String> {
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        match store.claim_conversation(session_id) {
+            Err(hermes_store::StoreError::ConversationBusy { .. })
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(CONVERSATION_POLL).await;
+            }
+            result => return result.map_err(|e| e.to_string()),
+        }
+    }
+}
+
 /// Seed the system row on a fresh unattended session (same facts
 /// the CLI chat path seeds: identity, memory gates, skills index,
 /// tool names). No-op once any message exists.
@@ -6079,6 +6104,12 @@ async fn run_unattended_turn_inner(
         .with_cancel_token(cancel.clone()),
     );
     let registry: Arc<dyn ToolRegistry> = gate.clone();
+    let _claim = claim_conversation(
+        &store,
+        &hermes_contracts::SessionId::new(session_id.to_owned()),
+        CONVERSATION_PATIENCE,
+    )
+    .await?;
     seed_cron_system_once(
         &store,
         profile_home,

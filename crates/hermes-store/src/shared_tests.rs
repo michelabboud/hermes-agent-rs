@@ -233,6 +233,48 @@ fn child() {
             ));
             assert!(started.elapsed() < Duration::from_secs(2));
         }
+        "claim" => {
+            let holder = StoreHolder::open_shared_db(&path).unwrap();
+            let claim = holder.claim_conversation(&SessionId::new(SESSION)).unwrap();
+            send_event("claimed");
+            child_barrier();
+            write_message(&holder, claim.session_id(), "from the other process");
+        }
+        "titled" => {
+            let holder = StoreHolder::open_shared_db(&path).unwrap();
+            send_event("opened");
+            child_barrier();
+            let record = holder
+                .find_or_create_titled_session(
+                    &request(&format!("titled-{}", std::process::id())),
+                    "Same title",
+                    None,
+                )
+                .unwrap();
+            holder.claim_conversation(&record.session_id).ok();
+        }
+        "claim cycles" => {
+            let holder = StoreHolder::open_shared_db(&path).unwrap();
+            send_event("opened");
+            child_barrier();
+            let sid = SessionId::new(SESSION);
+            let mut held = 0;
+            while held < 200 {
+                match holder.claim_conversation(&sid) {
+                    Ok(_claim) => {
+                        held += 1;
+                        // Not atomic on purpose: only the claim keeps
+                        // the two processes' updates apart.
+                        let counter = path.with_file_name("counter");
+                        let value: u32 =
+                            std::fs::read_to_string(&counter).unwrap().parse().unwrap();
+                        std::fs::write(&counter, (value + 1).to_string()).unwrap();
+                    }
+                    Err(StoreError::ConversationBusy { .. }) => std::thread::yield_now(),
+                    Err(err) => panic!("claim failed: {err}"),
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         "sqlite locks present" => {
             for (path, start, len) in [
@@ -271,19 +313,20 @@ fn create(path: &Path) {
     drop(StoreHolder::open_own_db(path).expect("create store"));
 }
 
+fn request(id: &str) -> EnsureSessionRequest {
+    EnsureSessionRequest {
+        session_id: SessionId::new(id),
+        source: "tui".to_owned(),
+        parent_session_id: None,
+        model: None,
+        user_id: None,
+        session_key: None,
+    }
+}
+
 fn seed_session(holder: &StoreHolder) -> SessionId {
-    let sid = SessionId::new(SESSION);
-    holder
-        .ensure_session(&EnsureSessionRequest {
-            session_id: sid.clone(),
-            source: "tui".to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        })
-        .unwrap();
-    sid
+    holder.ensure_session(&request(SESSION)).unwrap();
+    SessionId::new(SESSION)
 }
 
 fn write_message(holder: &StoreHolder, sid: &SessionId, text: &str) {
@@ -859,4 +902,235 @@ fn export_refuses_an_output_created_after_the_snapshot() {
         std::fs::read_to_string(&output).unwrap(),
         "another producer's file"
     );
+}
+
+#[test]
+fn one_conversation_takes_one_turn_at_a_time_and_others_go_on() {
+    let (dir, path) = fixture();
+    create(&path);
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let sid = seed_session(&holder);
+    let mut other = Process::start("claim", &path, None);
+    other.go();
+    other.event("claimed");
+    assert!(matches!(
+        holder.claim_conversation(&sid),
+        Err(StoreError::ConversationBusy { .. })
+    ));
+    let elsewhere = holder
+        .claim_conversation(&SessionId::new("another"))
+        .unwrap();
+    // Reading and forking stay possible while the turn runs.
+    holder.load_messages(&sid).unwrap();
+    holder
+        .fork_session(&sid, &SessionId::new("child"), None, None)
+        .unwrap();
+    other.go();
+    other.finish();
+    let claim = holder.claim_conversation(&sid).unwrap();
+    drop((claim, elsewhere));
+    let left = std::fs::read_dir(dir.path().join("state.db.turns")).unwrap();
+    assert_eq!(left.count(), 0, "finished turns leave no claim file");
+}
+
+#[test]
+fn a_killed_process_frees_its_conversation() {
+    let (_dir, path) = fixture();
+    create(&path);
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let sid = seed_session(&holder);
+    let mut other = Process::start("claim", &path, None);
+    other.go();
+    other.event("claimed");
+    other.kill();
+    holder.claim_conversation(&sid).unwrap();
+}
+
+#[test]
+fn claims_stay_exclusive_while_their_files_come_and_go() {
+    let (dir, path) = fixture();
+    create(&path);
+    std::fs::write(dir.path().join("counter"), "0").unwrap();
+    let mut workers: Vec<_> = (0..3)
+        .map(|_| Process::start("claim cycles", &path, None))
+        .collect();
+    for worker in &mut workers {
+        worker.go();
+        worker.event("opened");
+    }
+    for worker in &mut workers {
+        worker.go();
+    }
+    for worker in workers {
+        worker.finish();
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("counter")).unwrap(),
+        "600"
+    );
+}
+
+#[test]
+fn undo_and_rewind_refuse_history_this_process_has_not_seen() {
+    let (_dir, path) = fixture();
+    create(&path);
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let sid = seed_session(&holder);
+    write_message(&holder, &sid, "mine");
+    let mine: i64 = holder
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT MAX(id) FROM messages", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    let before = holder.conversation_version(&sid).unwrap();
+    let mut other = Process::start("claim", &path, None);
+    other.go();
+    other.event("claimed");
+    other.go();
+    other.finish();
+
+    let claim = holder.claim_conversation(&sid).unwrap();
+    for refused in [
+        holder.undo_last_exchange(&claim),
+        holder.undo_to_message(&claim, mine),
+        holder.compress_middle(&claim, 1, "summary", Some(before)),
+    ] {
+        assert!(
+            matches!(refused, Err(StoreError::ConversationChanged { .. })),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(holder.load_messages(&sid).unwrap().len(), 2);
+    holder.mark_conversation_seen(&sid).unwrap();
+    assert_eq!(holder.undo_last_exchange(&claim).unwrap(), 1);
+    assert_eq!(holder.undo_last_exchange(&claim).unwrap(), 1);
+}
+
+#[test]
+fn one_title_asked_for_twice_is_one_session() {
+    let (_dir, path) = fixture();
+    create(&path);
+    let mut workers: Vec<_> = (0..2)
+        .map(|_| Process::start("titled", &path, None))
+        .collect();
+    for worker in &mut workers {
+        worker.go();
+        worker.event("opened");
+    }
+    for worker in &mut workers {
+        worker.go();
+    }
+    for worker in workers {
+        worker.finish();
+    }
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let sessions: i64 = holder
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(sessions, 1);
+}
+
+#[test]
+fn claim_files_are_not_followed_through_links() {
+    let (dir, path) = fixture();
+    create(&path);
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, dir.path().join("state.db.turns")).unwrap();
+    holder
+        .claim_conversation(&SessionId::new(SESSION))
+        .unwrap_err();
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn a_sweep_deletes_what_still_matches_and_keeps_what_is_in_use() {
+    let (_dir, path) = fixture();
+    create(&path);
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let busy = seed_session(&holder);
+    for id in ["old", "resumed"] {
+        holder.ensure_session(&request(id)).unwrap();
+        write_message(&holder, &SessionId::new(id), "hello");
+    }
+    let mut child = request("child");
+    child.parent_session_id = Some(SessionId::new("old"));
+    holder.ensure_session(&child).unwrap();
+
+    let mut other = Process::start("claim", &path, None);
+    other.go();
+    other.event("claimed");
+    let looks = std::cell::Cell::new(0);
+    let report = holder
+        .delete_conversations_matching(true, |_| {
+            looks.set(looks.get() + 1);
+            let mut ids = vec![busy.to_string(), "old".to_owned()];
+            if looks.get() == 1 {
+                // Matches at first, but not once the claims are held.
+                ids.push("resumed".to_owned());
+            }
+            Ok(ids)
+        })
+        .unwrap();
+    other.go();
+    other.finish();
+
+    assert_eq!(report.deleted, ["old"]);
+    assert_eq!(report.busy, [busy.to_string()]);
+    assert!(
+        holder
+            .load_session(&SessionId::new("old"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(holder.load_session(&busy).unwrap().is_some());
+    assert_eq!(
+        holder
+            .load_messages(&SessionId::new("resumed"))
+            .unwrap()
+            .len(),
+        1
+    );
+    let parent: Option<String> = holder
+        .with_connection(|conn| {
+            Ok(conn.query_row(
+                "SELECT parent_session_id FROM sessions WHERE id = 'child'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(parent, None, "a branch outlives its parent");
+    assert!(
+        holder.ensure_session(&request("old")).is_err(),
+        "a retired id cannot come back"
+    );
+}
+
+#[test]
+fn one_process_drives_a_goal_and_turns_still_run() {
+    let (_dir, path) = fixture();
+    create(&path);
+    let chat = StoreHolder::open_shared_db(&path).unwrap();
+    let gateway = StoreHolder::open_shared_db(&path).unwrap();
+    let sid = seed_session(&chat);
+    let driver = chat.claim_goal_driver(&sid).unwrap().expect("free");
+    assert_eq!(driver.session_id(), &sid);
+    assert!(gateway.claim_goal_driver(&sid).unwrap().is_none());
+    assert!(
+        gateway
+            .claim_goal_driver(&SessionId::new("another"))
+            .unwrap()
+            .is_some()
+    );
+    drop(
+        gateway
+            .claim_conversation(&sid)
+            .expect("turns are separate"),
+    );
+    drop(driver);
+    assert!(gateway.claim_goal_driver(&sid).unwrap().is_some());
 }

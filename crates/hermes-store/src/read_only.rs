@@ -472,15 +472,24 @@ mod tests {
                 ],
             })
             .expect("append");
-        let removed = holder.undo_last_exchange(&sid).expect("undo");
+        let removed = holder
+            .undo_last_exchange(&holder.claim_conversation(&sid).unwrap())
+            .expect("undo");
         assert_eq!(removed, 3, "second user + assistant + tool");
         // Idempotent-ish: a second undo trims the first exchange too.
         assert_eq!(
-            holder.undo_last_exchange(&sid).expect("undo2"),
+            holder
+                .undo_last_exchange(&holder.claim_conversation(&sid).unwrap())
+                .expect("undo2"),
             2,
             "first user + assistant"
         );
-        assert_eq!(holder.undo_last_exchange(&sid).expect("undo3"), 0);
+        assert_eq!(
+            holder
+                .undo_last_exchange(&holder.claim_conversation(&sid).unwrap())
+                .expect("undo3"),
+            0
+        );
         drop(holder);
         let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
         let live = reader.load_messages(&sid).expect("load");
@@ -541,12 +550,22 @@ mod tests {
             })
             .expect("append");
         let dropped = holder
-            .compress_middle(&sid, 2, "SUMMARY")
+            .compress_middle(
+                &holder.claim_conversation(&sid).unwrap(),
+                2,
+                "SUMMARY",
+                None,
+            )
             .expect("compress");
         assert_eq!(dropped, 3, "a1 + u2 + a2");
         assert_eq!(
             holder
-                .compress_middle(&sid, 2, "SUMMARY2")
+                .compress_middle(
+                    &holder.claim_conversation(&sid).unwrap(),
+                    2,
+                    "SUMMARY2",
+                    None
+                )
                 .expect("compress again"),
             0,
             "shortened history has nothing left to drop"
@@ -644,11 +663,21 @@ mod tests {
             })
             .expect("append");
         let dropped = holder
-            .compress_middle(&sid, 2, "SUMMARY")
+            .compress_middle(
+                &holder.claim_conversation(&sid).unwrap(),
+                2,
+                "SUMMARY",
+                None,
+            )
             .expect("compress");
         assert_eq!(dropped, 3, "reply1 + second + reply2 deactivated");
         // Second call: live len 4 <= keep_last 2 + carrier 1 + 1.
-        assert_eq!(holder.compress_middle(&sid, 2, "AGAIN").expect("again"), 0);
+        assert_eq!(
+            holder
+                .compress_middle(&holder.claim_conversation(&sid).unwrap(), 2, "AGAIN", None)
+                .expect("again"),
+            0
+        );
         drop(holder);
         let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
         let live = reader.load_messages(&sid).expect("load");
@@ -866,7 +895,9 @@ mod tests {
         let (_dir, db, holder, sid) = seeded_holder();
         let ids = live_ids(&holder, &sid);
         assert_eq!(
-            holder.undo_to_message(&sid, ids[4]).expect("undo"),
+            holder
+                .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[4])
+                .expect("undo"),
             2,
             "second exchange deactivated before the fork"
         );
@@ -896,7 +927,12 @@ mod tests {
         let (_dir, db, holder, sid) = seeded_holder();
         assert_eq!(
             holder
-                .compress_middle(&sid, 2, "SUMMARY")
+                .compress_middle(
+                    &holder.claim_conversation(&sid).unwrap(),
+                    2,
+                    "SUMMARY",
+                    None
+                )
                 .expect("compress"),
             2,
             "assistant + tool rows folded into the carrier"
@@ -1139,12 +1175,16 @@ mod tests {
         let (_dir, db, holder, sid) = seeded_holder();
         let ids = live_ids(&holder, &sid);
         assert_eq!(
-            holder.undo_to_message(&sid, ids[4]).expect("undo"),
+            holder
+                .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[4])
+                .expect("undo"),
             2,
             "second user + its assistant"
         );
         assert_eq!(
-            holder.undo_to_message(&sid, ids[4]).expect("undo again"),
+            holder
+                .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[4])
+                .expect("undo again"),
             0,
             "already-inactive target changes nothing"
         );
@@ -1181,7 +1221,7 @@ mod tests {
         let ids = live_ids(&holder, &sid);
         // Non-user target refuses.
         let err = holder
-            .undo_to_message(&sid, ids[2])
+            .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[2])
             .expect_err("assistant target must refuse");
         assert!(
             invalid_text(&err).is_some_and(|text| text.contains("must be a 'user' message")),
@@ -1189,7 +1229,7 @@ mod tests {
         );
         // Target outside the session refuses.
         let err = holder
-            .undo_to_message(&sid, 999_999)
+            .undo_to_message(&holder.claim_conversation(&sid).unwrap(), 999_999)
             .expect_err("missing target must refuse");
         assert!(
             invalid_text(&err).is_some_and(|text| text.contains("not found in session")),
@@ -1197,7 +1237,10 @@ mod tests {
         );
         // Missing session refuses NotFound.
         let err = holder
-            .undo_to_message(&SessionId::new("nope"), ids[1])
+            .undo_to_message(
+                &holder.claim_conversation(&SessionId::new("nope")).unwrap(),
+                ids[1],
+            )
             .expect_err("missing session must refuse");
         assert!(
             matches!(
@@ -1212,7 +1255,12 @@ mod tests {
         // Nothing was cut by the refusals above.
         assert_eq!(holder.load_messages(&sid).expect("load").len(), 6);
         // Cutting at the first user turn leaves only the system seed.
-        assert_eq!(holder.undo_to_message(&sid, ids[1]).expect("undo first"), 5);
+        assert_eq!(
+            holder
+                .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[1])
+                .expect("undo first"),
+            5
+        );
         drop(holder);
         let reader = ReadOnlyStore::open_read_only(&db).expect("open read-only");
         let live = reader.load_messages(&sid).expect("load");
@@ -1228,12 +1276,17 @@ mod tests {
         let ids = live_ids(&holder, &sid);
         assert_eq!(
             holder
-                .compress_middle(&sid, 2, "SUMMARY")
+                .compress_middle(
+                    &holder.claim_conversation(&sid).unwrap(),
+                    2,
+                    "SUMMARY",
+                    None
+                )
                 .expect("compress"),
             2
         );
         let err = holder
-            .undo_to_message(&sid, ids[1])
+            .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[1])
             .expect_err("carrier target must refuse");
         match &err {
             StoreError::Contracts(ContractsError::InvalidInput(text)) => {
@@ -1280,7 +1333,12 @@ mod tests {
         drop(reader);
         // Inactive rows drop out of the turn list after a rewind cut.
         let holder = crate::StoreHolder::open_own_db(&db).expect("reopen");
-        assert_eq!(holder.undo_to_message(&sid, ids[4]).expect("undo"), 2);
+        assert_eq!(
+            holder
+                .undo_to_message(&holder.claim_conversation(&sid).unwrap(), ids[4])
+                .expect("undo"),
+            2
+        );
         drop(holder);
         let reader = ReadOnlyStore::open_read_only(&db).expect("reopen read-only");
         let turns = reader.load_user_turns(&sid).expect("turns after undo");
@@ -1295,7 +1353,12 @@ mod tests {
         let ids = live_ids(&holder, &sid);
         assert_eq!(
             holder
-                .compress_middle(&sid, 2, "SUMMARY")
+                .compress_middle(
+                    &holder.claim_conversation(&sid).unwrap(),
+                    2,
+                    "SUMMARY",
+                    None
+                )
                 .expect("compress"),
             2
         );

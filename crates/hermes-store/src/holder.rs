@@ -36,6 +36,7 @@
 //! lock guard remain Wave 1+ work; column additions never need them
 //! (reconciliation is declarative).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,7 @@ use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 
+use crate::conversation::{ConversationClaim, ConversationVersion, version_on_conn};
 use crate::coordination::{DbPath, LockFile, LockMode, OPEN_PATIENCE, admit, try_store_lock};
 use crate::file_access::SqliteConnection;
 use crate::readiness::{Setup, inspect};
@@ -114,6 +116,8 @@ pub struct StoreHolder {
     conn: Mutex<SqliteConnection>,
     _writer_lock: LockFile,
     shared: bool,
+    claims_dir: PathBuf,
+    seen: Mutex<HashMap<String, ConversationVersion>>,
 }
 
 /// Lock retry budget for an immediate write transaction.
@@ -380,9 +384,35 @@ impl StoreHolder {
         Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
+            claims_dir: crate::conversation::claims_dir(lock.path()),
             _writer_lock: lock,
             shared,
+            seen: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn claims_dir(&self) -> &Path {
+        &self.claims_dir
+    }
+
+    pub(crate) fn seen(
+        &self,
+    ) -> StoreResult<std::sync::MutexGuard<'_, HashMap<String, ConversationVersion>>> {
+        self.seen.lock().map_err(|_| StoreError::LockPoisoned)
+    }
+
+    /// A transcript write that records the resulting version as seen here.
+    pub(crate) fn write_conversation<R>(
+        &self,
+        id: &str,
+        f: impl Fn(&Connection) -> StoreResult<R>,
+    ) -> StoreResult<R> {
+        let (result, version) = self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
+            let result = f(conn)?;
+            Ok((result, version_on_conn(conn, id)?))
+        })?;
+        self.seen()?.insert(id.to_owned(), version);
+        Ok(result)
     }
 
     /// The owned database path this holder opened.
@@ -559,9 +589,12 @@ impl StoreHolder {
     /// `/retry` verb (Python `undo` trims to the last user row).
     /// Returns how many live rows were deactivated (0 when the
     /// session has no user message yet).
-    pub fn undo_last_exchange(&self, session_id: &SessionId) -> StoreResult<usize> {
-        let id = session_id.as_str().to_owned();
-        self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+    /// Refuses if another process changed the conversation since this one
+    /// last saw it, so a hidden exchange is never the one removed.
+    pub fn undo_last_exchange(&self, claim: &ConversationClaim) -> StoreResult<usize> {
+        let id = claim.session_id().as_str();
+        self.write_conversation(id, |conn| {
+            self.refuse_unseen_changes(conn, id)?;
             let cut: Option<i64> = conn.query_row(
                 "SELECT MAX(id) FROM messages WHERE session_id = ?1 AND role = 'user' AND active = 1 AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn')",
                 rusqlite::params![id],
@@ -574,7 +607,7 @@ impl StoreHolder {
                 "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id >= ?2 AND active = 1",
                 rusqlite::params![id, cut],
             )?;
-            recount_session_on_conn(conn, &id)?;
+            recount_session_on_conn(conn, id)?;
             Ok(removed)
         })
     }
@@ -586,11 +619,16 @@ impl StoreHolder {
     /// session. Returns how many rows were deactivated (0 when the
     /// live window has nothing droppable or no non-system row; the
     /// carrier is untouched then). The session row stays appendable.
+    ///
+    /// `expected` is the version the summary was made from. Pass it when the
+    /// claim was not held while summarizing; a changed conversation is then
+    /// refused, because rows missing from the summary would be dropped.
     pub fn compress_middle(
         &self,
-        session_id: &SessionId,
+        claim: &ConversationClaim,
         keep_last: usize,
         summary: &str,
+        expected: Option<ConversationVersion>,
     ) -> StoreResult<usize> {
         if summary.trim().is_empty() {
             return Err(StoreError::Contracts(ContractsError::InvalidInput(
@@ -602,16 +640,23 @@ impl StoreHolder {
                 "compress_middle: keep_last must be at least 1".to_owned(),
             )));
         }
-        let id = session_id.as_str().to_owned();
+        let id = claim.session_id().as_str();
         let summary = crate::repo::encode_content(&Some(summary.to_owned()))
             .expect("encode_content of Some is Some");
-        self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+        self.write_conversation(id, |conn| {
+            if let Some(expected) = expected
+                && version_on_conn(conn, id)? != expected
+            {
+                return Err(StoreError::ConversationChanged {
+                    session_id: id.to_owned(),
+                });
+            }
             let active: Vec<(i64, String)> = {
                 let mut stmt = conn.prepare(
                     "SELECT id, role FROM messages \
                      WHERE session_id = ?1 AND active = 1 ORDER BY id ASC",
                 )?;
-                let rows = stmt.query_map([&id], |row| {
+                let rows = stmt.query_map([id], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?;
                 let mut out = Vec::new();
@@ -648,7 +693,7 @@ impl StoreHolder {
                  WHERE session_id = ?1 AND id > ?2 AND id < ?3 AND active = 1",
                 rusqlite::params![id, carrier_id, tail_id],
             )?;
-            recount_session_on_conn(conn, &id)?;
+            recount_session_on_conn(conn, id)?;
             Ok(dropped)
         })
     }
@@ -658,26 +703,28 @@ impl StoreHolder {
     /// cut to a chosen prompt (Python `rewind_to_message`). Returns how
     /// many live rows were deactivated. An already-inactive target
     /// returns 0 and changes nothing. A missing session errors
-    /// `NotFound`; a target outside the session, a non-`user` target,
+    /// `NotFound`; a conversation changed by another process since this one
+    /// last saw it errors `ConversationChanged`; a target outside the session, a non-`user` target,
     /// or a compressed-summary carrier target errors `InvalidInput`
     /// (fail closed: rewinding onto the carrier would orphan the
     /// summary it carries).
     pub fn undo_to_message(
         &self,
-        session_id: &SessionId,
+        claim: &ConversationClaim,
         target_message_id: i64,
     ) -> StoreResult<usize> {
-        let id = session_id.as_str().to_owned();
-        self.run_write::<usize>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+        let id = claim.session_id().as_str();
+        self.write_conversation(id, |conn| {
+            self.refuse_unseen_changes(conn, id)?;
             let session_row: Option<i64> = conn
-                .query_row("SELECT 1 FROM sessions WHERE id = ?1", [&id], |row| {
+                .query_row("SELECT 1 FROM sessions WHERE id = ?1", [id], |row| {
                     row.get(0)
                 })
                 .optional()?;
             if session_row.is_none() {
                 return Err(StoreError::Contracts(ContractsError::NotFound {
                     kind: "session",
-                    id: id.clone(),
+                    id: id.to_owned(),
                 }));
             }
             let target: Option<(String, i64, i64)> = conn
@@ -713,7 +760,7 @@ impl StoreHolder {
                 "UPDATE messages SET active = 0 WHERE session_id = ?1 AND id >= ?2 AND active = 1",
                 rusqlite::params![id, target_message_id],
             )?;
-            recount_session_on_conn(conn, &id)?;
+            recount_session_on_conn(conn, id)?;
             conn.execute(
                 "UPDATE sessions SET rewind_count = COALESCE(rewind_count, 0) + 1 WHERE id = ?1",
                 rusqlite::params![id],
@@ -2667,7 +2714,11 @@ mod tests {
         // Undo recount: deactivating from the user row onward
         // removes everything; counts fall to zero via the same fn.
         let removed = holder
-            .undo_last_exchange(&SessionId::new(sid.to_owned()))
+            .undo_last_exchange(
+                &holder
+                    .claim_conversation(&SessionId::new(sid.to_owned()))
+                    .unwrap(),
+            )
             .expect("undo");
         assert_eq!(removed, 5);
         holder
