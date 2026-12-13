@@ -7,5 +7,6 @@
 | Hardening 0.19.36 | Close the findings on the work after wave 12a ([record](docs/reviews/2026-12-13-hardening-0.19.36.md)) | done 2026-12-13 | 2026-12-13 | 2026-12-13 |
 | Fixes 0.19.37 | Tool calls, OpenAI models and the default chat, found by the first live use ([record](docs/reviews/2026-12-13-fixes-0.19.37.md)) | done 2026-12-13 | 2026-12-13 | 2026-12-13 |
 | [Several chats at once](docs/plans/2026-12-13-shared-session-store.md) | Share the session store between processes (0.19.38) | running, approved 2026-12-13; steps 1 and 4 in progress | 2026-12-13 | 2026-12-13 |
+| [Missing features](docs/plans/muse/README.md) | Eleven task-by-task plans for everything not ported yet, written for muse-ember-1.1 | draft, waiting for the owner | 2026-12-14 | 2026-12-14 |
 
 No dev mode is recorded for this project; only the owner sets it.
