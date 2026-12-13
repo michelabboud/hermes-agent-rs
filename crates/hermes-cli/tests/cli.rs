@@ -628,39 +628,64 @@ fn legacy_no_query_prints_help_and_exits_zero() {
 }
 
 #[test]
-fn chat_falls_back_to_rust_home_when_default_home_is_python_live() {
-    // Bare `hermes` with no HERMES_HOME resolves its DB under
-    // ~/.hermes/state.db (the Python live path the store must refuse).
-    // The CLI should fall back to ~/.hermes-rs with a notice instead
-    // of failing, and must never create/open the Python-live DB.
+fn redirected_stderr_omits_fallback_notice_and_doctor_reports_rust_home() {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
-        .env("HOME", home.path())
-        .env_remove("HERMES_HOME")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("HERMES_LLM_API_KEY")
-        .args(["chat", "--oneshot", "hi"])
-        .output()
-        .unwrap();
-    // The turn fails for lack of a key, but only after the fallback
-    // diverted the store into the Rust home.
-    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    let python_home = home.path().join(".hermes");
+    let rust_home = home.path().join(".hermes-rs");
+    let run_default = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
+            .env("HOME", home.path())
+            .env_remove("HERMES_HOME")
+            .env_remove("HERMES_DATA_DIR_SUFFIX")
+            .env_remove("HERMES_TUI")
+            .args(args)
+            .output()
+            .expect("run with the default home")
+    };
+    let out = run_default(&[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(
-        stderr(&out).contains("no LLM API key configured"),
-        "got: {}",
+        !stderr(&out).contains("Python live home"),
+        "{}",
         stderr(&out)
     );
-    assert!(!stdout(&out).contains("echo:"), "got: {}", stdout(&out));
+    assert!(rust_home.join("state.db").is_file());
+    assert!(!python_home.exists());
+
+    std::fs::create_dir(&python_home).expect("Python fixture home");
+    std::fs::write(python_home.join("config.yaml"), "display: {}\n").expect("Python data");
+    let out = run_default(&["doctor"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains(&format!("profile_home: {}", rust_home.display())));
     assert!(
-        stderr(&out).contains(".hermes-rs"),
-        "fallback notice expected, got: {}",
+        !stderr(&out).contains("Python live home"),
+        "{}",
         stderr(&out)
     );
-    // The credential preflight (R6) fires before the store opens,
-    // so neither home gains a DB for a run that cannot proceed;
-    // the fallback itself is proven by the notice above.
-    assert!(!home.path().join(".hermes-rs").join("state.db").exists());
-    assert!(!home.path().join(".hermes").join("state.db").exists());
+    assert!(!python_home.join("state.db").exists());
+}
+
+#[test]
+fn chat_frontend_overrides_and_one_shots_with_redirected_stdio() {
+    let home = tempfile::tempdir().unwrap();
+    let env = &[("HERMES_TUI", "1")];
+    for args in [&[][..], &["chat"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("requires a terminal on stdin and stdout"));
+    }
+    for args in [&["--cli", "--tui"][..], &["--tui", "chat", "--cli"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+    for args in [&["-q", "hello"][..], &["chat", "-z", "hello"]] {
+        let out = run_with_env(home.path(), args, env);
+        assert!(
+            stderr(&out).contains("no LLM API key configured"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]

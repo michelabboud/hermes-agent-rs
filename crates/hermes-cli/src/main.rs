@@ -87,8 +87,9 @@ pub(crate) use hermes_agent::turn_factory::{
 use legacy_tools::ToolsetFilters;
 use legacy_trajectories::{TrajectoryRecordInput, inputs_from_records};
 
-/// Stable demo session id used by the Wave 1 chat skeleton.
-const DEMO_SESSION_ID: &str = "chat-demo";
+// The Rust port defaults to full-screen chat on a terminal. Upstream defaults to "cli".
+const DEFAULT_CHAT_INTERFACE: &str = "tui";
+const CHAT_INTERFACE_HELP: &str = "On a terminal, interactive chat defaults to the full-screen TUI in this Rust port. Upstream defaults to the classic REPL. Use --cli or set display.interface to cli with `config set`.";
 
 /// Char cap for SOUL.md identity text seeded into the system prompt,
 /// so a huge identity file cannot flood every turn's prompt.
@@ -330,6 +331,24 @@ impl RawChatFlags {
         }
     }
 
+    /// Flags that the explicit full-screen chat refuses.
+    fn tui_refused_flag(&self) -> Option<&'static str> {
+        [
+            (self.toolsets.is_some(), "--toolsets"),
+            (self.enabled_toolsets.is_some(), "--enabled-toolsets"),
+            (self.disabled_toolsets.is_some(), "--disabled-toolsets"),
+            (!self.skills.is_empty(), "--skills"),
+            (self.query.is_some(), "--query"),
+            (self.image.is_some(), "--image"),
+            (self.source.is_some(), "--source"),
+            (self.run_budget.is_some(), "--run-budget"),
+            (self.verbose, "--verbose"),
+            (self.quiet, "--quiet"),
+        ]
+        .into_iter()
+        .find_map(|(present, flag)| present.then_some(flag))
+    }
+
     /// First session flag set on the top-level surface, for the
     /// honest refusal when a non-chat subcommand would otherwise
     /// silently ignore it.
@@ -440,6 +459,57 @@ fn tui_prompt_conflict(tui_intent: bool, intent: &PromptIntent) -> Option<&'stat
         return Some("a positional prompt");
     }
     None
+}
+
+/// Select the frontend for bare and `chat` invocations. Inferred TUI
+/// selection only applies when the full-screen frontend can handle the request.
+fn select_chat_tui(
+    raw: &RawChatFlags,
+    prompt: &PromptIntent,
+    legacy_requested: bool,
+    env_tui: bool,
+    terminals: (bool, bool),
+    config_prefers_tui: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if raw.cli_flag {
+        return Ok(false);
+    }
+    if raw.tui {
+        return Ok(true);
+    }
+    if legacy_requested
+        || tui_prompt_conflict(true, prompt).is_some()
+        || raw.output_format.is_some()
+        || raw.tui_refused_flag().is_some()
+    {
+        return Ok(false);
+    }
+    Ok(env_tui || (terminals.0 && terminals.1 && config_prefers_tui()?))
+}
+
+fn config_prefers_tui(paths: &EffectivePaths) -> bool {
+    let doc = match tui::read_profile_config(&paths.profile_home) {
+        Ok(doc) => doc,
+        Err(_) => {
+            // Parser details may contain configuration values.
+            eprintln!(
+                "warning: cannot read chat interface settings from {}. Using the classic REPL.",
+                paths.config.display()
+            );
+            return false;
+        }
+    };
+    let interface = match doc.pointer("/display/interface") {
+        None | Some(serde_json::Value::Null) => DEFAULT_CHAT_INTERFACE,
+        Some(value) => value.as_str().unwrap_or_default().trim(),
+    };
+    if interface.eq_ignore_ascii_case("tui") {
+        return true;
+    }
+    if !interface.eq_ignore_ascii_case("cli") {
+        eprintln!("warning: display.interface must be tui or cli. Using the classic REPL.");
+    }
+    false
 }
 
 /// Canonical provider slug for `--provider` (clap passes the raw
@@ -566,7 +636,6 @@ struct ResumeRow {
     id: String,
     title: String,
     display_name: String,
-    started_at: f64,
     cwd: String,
 }
 
@@ -601,7 +670,7 @@ fn resume_request(
 
 /// Resolve a resume request against the profile's own read-only
 /// session store: exact id first, then title/display-name
-/// (latest match wins), or the most recent session (`latest`),
+/// (newest match wins), or the most recently active session (`latest`),
 /// optionally scoped to `--in`'s workspace by recorded cwd.
 /// Unknown requests are honest errors naming the request.
 fn resolve_resume_session(
@@ -627,17 +696,40 @@ fn resolve_resume_session(
     })?;
     let rows: Vec<ResumeRow> = store
         .with_connection(|conn| {
-            let mut stmt = conn.prepare(
+            let order = if matches!(request, ResumeRequest::Latest) {
+                // A resumed Rust session has newer message timestamps without
+                // a new started_at. Honor the activity field when present too.
+                // Read-only resume must also work before an older DB is migrated.
+                let has_activity: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') \
+                     WHERE name = 'last_activity_at')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let activity = if has_activity {
+                    "COALESCE(last_activity_at, 0.0), "
+                } else {
+                    ""
+                };
+                format!(
+                    "MAX({activity} COALESCE((SELECT MAX(timestamp) FROM messages \
+                      WHERE messages.session_id = sessions.id), 0.0), \
+                      COALESCE(started_at, 0.0)) DESC, "
+                )
+            } else {
+                String::new()
+            };
+            let mut stmt = conn.prepare(&format!(
                 "SELECT id, COALESCE(title, ''), COALESCE(display_name, ''), \
-                        COALESCE(started_at, 0.0), COALESCE(cwd, '') FROM sessions",
-            )?;
+                        COALESCE(cwd, '') FROM sessions \
+                 ORDER BY {order} COALESCE(started_at, 0.0) DESC, id"
+            ))?;
             let mapped = stmt.query_map([], |row| {
                 Ok(ResumeRow {
                     id: row.get(0)?,
                     title: row.get(1)?,
                     display_name: row.get(2)?,
-                    started_at: row.get(3)?,
-                    cwd: row.get(4)?,
+                    cwd: row.get(3)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -647,31 +739,18 @@ fn resolve_resume_session(
             Ok(out)
         })
         .map_err(|e| format!("cannot list sessions: {e}. Nothing was changed."))?;
-    let latest_of = |rows: &[&ResumeRow]| -> Option<String> {
-        rows.iter()
-            .max_by(|a, b| {
-                a.started_at
-                    .partial_cmp(&b.started_at)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|row| row.id.clone())
-    };
     match request {
         ResumeRequest::Latest => {
-            let scoped: Vec<&ResumeRow> = match in_dir {
-                Some(dir) => rows
-                    .iter()
-                    .filter(|row| {
-                        let recorded = row.cwd.trim();
-                        !recorded.is_empty()
-                            && (recorded == dir.to_string_lossy()
-                                || Path::new(recorded).canonicalize().is_ok_and(|c| c == dir))
-                    })
-                    .collect(),
-                None => rows.iter().collect(),
-            };
-            match latest_of(&scoped) {
-                Some(id) => Ok(id),
+            let latest = rows.into_iter().find(|row| {
+                in_dir.is_none_or(|dir| {
+                    let recorded = row.cwd.trim();
+                    !recorded.is_empty()
+                        && (recorded == dir.to_string_lossy()
+                            || Path::new(recorded).canonicalize().is_ok_and(|c| c == dir))
+                })
+            });
+            match latest {
+                Some(row) => Ok(row.id),
                 None => Err(match in_dir {
                     Some(dir) => format!(
                         "cannot resume 'latest': no session was recorded in workspace {}. Nothing was changed.",
@@ -687,18 +766,17 @@ fn resolve_resume_session(
             if let Some(row) = rows.iter().find(|row| row.id == needle) {
                 return Ok(row.id.clone());
             }
-            let matches: Vec<&ResumeRow> = rows
-                .iter()
-                .filter(|row| {
+            rows.into_iter()
+                .find(|row| {
                     row.title.trim().eq_ignore_ascii_case(needle)
                         || row.display_name.trim().eq_ignore_ascii_case(needle)
                 })
-                .collect();
-            latest_of(&matches).ok_or_else(|| {
-                format!(
-                    "no such session: {name} (no session id or title matches). Nothing was changed."
-                )
-            })
+                .map(|row| row.id)
+                .ok_or_else(|| {
+                    format!(
+                        "no such session: {name} (no session id or title matches). Nothing was changed."
+                    )
+                })
         }
     }
 }
@@ -1133,12 +1211,11 @@ fn resolve_resume_read_only(
     }
 }
 
-/// Mint a fresh session id for `--create-if-missing` (no uuid dep in
-/// this crate): time-nanos x pid x process counter, collision-checked
-/// against the store.
-fn mint_session_id(store: &StoreHolder) -> String {
+/// Mint a fresh session id without creating a row. Combine time, PID and
+/// a process counter, then check for collisions against the store.
+fn mint_session_id(store: &StoreHolder) -> Result<String, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    for _ in 0..32 {
+    loop {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1147,20 +1224,12 @@ fn mint_session_id(store: &StoreHolder) -> String {
         let pid = u128::from(std::process::id());
         let candidate = format!("{:x}{:x}{:x}", nanos ^ (pid << 64), pid, counter);
         if hermes_store::SessionRepo::load_session(store, &SessionId::new(candidate.clone()))
-            .ok()
-            .flatten()
+            .map_err(|e| format!("cannot mint a session id: {e}"))?
             .is_none()
         {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    format!(
-        "hermes-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    )
 }
 
 /// Create a fresh session titled `title` in the profile's own store
@@ -1174,7 +1243,7 @@ fn create_titled_session(
     title: &str,
     source: Option<&str>,
 ) -> Result<String, String> {
-    let session_id = mint_session_id(store);
+    let session_id = mint_session_id(store)?;
     let sid = SessionId::new(session_id.clone());
     hermes_store::SessionRepo::ensure_session(
         store,
@@ -1632,7 +1701,8 @@ fn chat_transport_for(
 #[command(
     name = "hermes-agent",
     disable_version_flag = true,
-    about = "Hermes Agent (Rust port)"
+    about = "Hermes Agent (Rust port)",
+    after_help = CHAT_INTERFACE_HELP
 )]
 struct Cli {
     /// Hermes profile to run under. Pre-scanned from raw argv before
@@ -1903,12 +1973,8 @@ struct Cli {
         help = "launch the modern TUI instead of the classic REPL"
     )]
     tui: bool,
-    /// Force the classic REPL (upstream `--cli`); this build's
-    /// default chat surface, refused only with the `tui` subcommand.
-    #[arg(
-        long = "cli",
-        help = "force the classic REPL (the default chat surface in this build)"
-    )]
+    /// Force the classic REPL (upstream `--cli`).
+    #[arg(long = "cli", help = "force the classic REPL")]
     cli_flag: bool,
     /// Refused-flag family (defined so the refusal names the flag
     /// with exit 1 instead of clap's unknown-flag exit 2; see
@@ -1989,7 +2055,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Interactive chat REPL (the default subcommand)
+    /// Interactive chat (the default subcommand)
+    #[command(after_help = CHAT_INTERFACE_HELP)]
     Chat(ChatArgs),
     /// Gateway daemon (bare/`run` serves gateway HTTP API + dashboard
     /// on PORT_GATEWAY/PORT_DASHBOARD; sub-verbs manage the daemon)
@@ -4202,10 +4269,7 @@ struct ChatArgs {
     )]
     tui: bool,
     /// Force the classic REPL (upstream `--cli`).
-    #[arg(
-        long = "cli",
-        help = "force the classic REPL (the default chat surface in this build)"
-    )]
+    #[arg(long = "cli", help = "force the classic REPL")]
     cli_flag: bool,
     /// Refused-flag family (see [`Cli::dev`]); checked in `main`.
     #[arg(
@@ -5995,14 +6059,26 @@ fn effective_profile_paths<E: hermes_home::EnvSource>(
     })
 }
 
-/// The one fallback notice every bare command prints when the
-/// Python-live default home is diverted to `~/.hermes-rs`.
-fn note_python_live_fallback(python_root: &Path, effective_root: &Path) {
+fn should_note_python_live_fallback(python_root: &Path, stderr_is_terminal: bool) -> bool {
+    stderr_is_terminal
+        && ["config.yaml", "state.db", ".env", "auth.json"]
+            .iter()
+            .any(|name| python_root.join(name).is_file())
+}
+
+/// Show the diversion only to terminal users with an existing Python home.
+fn note_python_live_fallback(paths: &EffectivePaths) {
+    let Some(python_root) = &paths.python_root else {
+        return;
+    };
+    if !should_note_python_live_fallback(python_root, std::io::stderr().is_terminal()) {
+        return;
+    }
     eprintln!(
         "note: {} is the Python live home; using {} for Rust data \
          (set HERMES_HOME to choose a different root)",
         python_root.display(),
-        effective_root.display()
+        paths.root.display()
     );
 }
 
@@ -6221,14 +6297,13 @@ fn build_prepared_chat_context(
         secrets,
         model,
     } = prepared;
-    if let Some(python_root) = &paths.python_root {
-        note_python_live_fallback(python_root, &paths.root);
-    }
+    note_python_live_fallback(&paths);
     let (smart_judge, smart_judge_label) = make_smart_judge(&paths.profile_home, &model, &secrets);
     let context_length =
         resolve_context_length(&paths.profile_home, paths.python_root.as_deref(), &model);
     let skills_roots = skills_roots_for_paths(&paths);
     let store = StoreHolder::open_own_db(&paths.state_db).map_err(|e| e.to_string())?;
+    let session_id = mint_session_id(&store)?;
     let (gate_registry, gate_workspace) =
         gate_registry_for_workspace(&paths.profile_home, Some(&secrets));
     let goal_judge = make_goal_judge(&paths.profile_home, &model, &secrets);
@@ -6242,7 +6317,7 @@ fn build_prepared_chat_context(
         profile_home: paths.profile_home.clone(),
         model,
         secrets,
-        session_id: DEMO_SESSION_ID.to_owned(),
+        session_id,
         store: Arc::new(store),
         context_length,
         skills_roots,
@@ -12919,9 +12994,7 @@ async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String
     let resolver = HomeResolver::<ProcessEnv>::process();
     let paths = effective_profile_paths(&resolver, profile)?;
     guard_doctor_paths(&paths)?;
-    if let Some(python_root) = &paths.python_root {
-        note_python_live_fallback(python_root, &paths.root);
-    }
+    note_python_live_fallback(&paths);
     println!("profile: {profile}");
     println!("hermes_root: {}", paths.root.display());
     println!("profile_home: {}", paths.profile_home.display());
@@ -13347,9 +13420,7 @@ fn diverted_rust_home(profile: &str) -> Option<PathBuf> {
     let resolver = HomeResolver::<ProcessEnv>::process();
     match effective_profile_paths(&resolver, profile) {
         Ok(paths) if paths.python_root.is_some() => {
-            if let Some(python_root) = &paths.python_root {
-                note_python_live_fallback(python_root, &paths.root);
-            }
+            note_python_live_fallback(&paths);
             Some(paths.root)
         }
         Ok(_) => None,
@@ -14244,7 +14315,7 @@ async fn save_legacy_trajectories(
     append: bool,
     sample: bool,
 ) {
-    let session_id = SessionId::new(DEMO_SESSION_ID);
+    let session_id = SessionId::new(ctx.session_id.clone());
     let records = match ctx.store.load_messages(&session_id).await {
         Ok(records) => records,
         Err(e) => {
@@ -15468,9 +15539,7 @@ fn run_import(profile: &str, args: ImportArgs) -> ExitCode {
 fn cli_command_paths(profile: &str) -> Result<EffectivePaths, String> {
     let resolver = HomeResolver::<ProcessEnv>::process();
     let paths = effective_profile_paths(&resolver, profile)?;
-    if let Some(python_root) = &paths.python_root {
-        note_python_live_fallback(python_root, &paths.root);
-    }
+    note_python_live_fallback(&paths);
     Ok(paths)
 }
 
@@ -20781,30 +20850,7 @@ async fn run_tui_subcommand(
     raw: &RawChatFlags,
     resolved: &mut ResolvedChatFlags,
 ) -> ExitCode {
-    let refused: Option<&'static str> = if raw.toolsets.is_some() {
-        Some("--toolsets")
-    } else if raw.enabled_toolsets.is_some() {
-        Some("--enabled-toolsets")
-    } else if raw.disabled_toolsets.is_some() {
-        Some("--disabled-toolsets")
-    } else if !raw.skills.is_empty() {
-        Some("--skills")
-    } else if raw.query.is_some() {
-        Some("--query")
-    } else if raw.image.is_some() {
-        Some("--image")
-    } else if raw.source.is_some() {
-        Some("--source")
-    } else if raw.run_budget.is_some() {
-        Some("--run-budget")
-    } else if raw.verbose {
-        Some("--verbose")
-    } else if raw.quiet {
-        Some("--quiet")
-    } else {
-        None
-    };
-    if let Some(flag) = refused {
+    if let Some(flag) = raw.tui_refused_flag() {
         eprintln!(
             "error: {flag} is not wired for the tui surface in this build (use `chat` for {flag}). Nothing was changed."
         );
@@ -21043,15 +21089,9 @@ async fn main() -> ExitCode {
     let command_is_tui = matches!(cli.command, Some(Command::Tui));
     let command_is_chat = matches!(cli.command, Some(Command::Chat(_)));
     let no_command = cli.command.is_none();
-    // Frontend selection: `--tui` (either surface) launches the TUI
-    // in place of the classic REPL; `--cli` asserts the REPL. Both
-    // conflict honestly with the opposing explicit surface.
-    let raw_tui = cli.tui || chat_tui_flag;
     let raw_cli_flag = cli.cli_flag || chat_cli_flag;
-    if raw_tui && raw_cli_flag {
-        eprintln!("error: --tui and --cli cannot be combined. Nothing was changed.");
-        return ExitCode::from(2);
-    }
+    // On both chat surfaces, --cli takes precedence over --tui.
+    let raw_tui = (cli.tui || chat_tui_flag) && !raw_cli_flag;
     // TUI/prompt intent, resolved ONCE over the merged
     // global+chat scopes (the catch-all fold above already landed
     // bare prompt words in `cli.prompt`). A TUI launch discards
@@ -21153,6 +21193,7 @@ async fn main() -> ExitCode {
         if let Some(Command::Chat(chat)) = &cli.command {
             raw.merge_chat(chat);
         }
+        raw.tui = raw_tui;
         // `--query-file` content lands in `raw.query` before
         // validation (stream-json gate, prompt dispatch) — upstream
         // `_read_query_file` runs before agent init for the same
@@ -21220,7 +21261,32 @@ async fn main() -> ExitCode {
             || cli.save_trajectories
             || cli.save_sample
             || cli.verbose);
-    if legacy_requested {
+    let use_tui = if no_command || command_is_chat {
+        match select_chat_tui(
+            &raw_flags,
+            &prompt_intent,
+            legacy_requested,
+            std::env::var_os("HERMES_TUI").is_some_and(|value| value == "1"),
+            (
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+            ),
+            || {
+                let paths =
+                    effective_profile_paths(&HomeResolver::<ProcessEnv>::process(), &profile)?;
+                Ok(config_prefers_tui(&paths))
+            },
+        ) {
+            Ok(use_tui) => use_tui,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        false
+    };
+    if legacy_requested && !use_tui {
         let request = LegacyRequest {
             fields: LegacyClapFields {
                 prompt: cli.prompt.clone(),
@@ -21262,12 +21328,7 @@ async fn main() -> ExitCode {
     }));
     match command {
         Command::Chat(chat) => {
-            if raw_flags.tui {
-                // --tui starts the interactive frontend. Any
-                // --oneshot/--query/positional prompt on either
-                // surface was already refused once, pre-chdir, by
-                // the merged intent resolution in `main` — nothing
-                // prompt-shaped can reach this arm.
+            if use_tui {
                 run_tui_subcommand(&profile, &raw_flags, &mut resolved_flags).await
             } else {
                 // Mode resolution: an explicit --oneshot value wins;
@@ -23434,6 +23495,95 @@ mod tests {
     }
 
     #[test]
+    fn chat_interface_precedence_and_plain_only_flags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = effective_profile_paths(
+            &HomeResolver::new(FakeEnv {
+                home: dir.path().to_owned(),
+                hermes_home: Some(dir.path().display().to_string()),
+            }),
+            "default",
+        )
+        .expect("paths");
+        let select = |args: &[&str], env, terminals, config_may_load: bool| {
+            let cli =
+                Cli::try_parse_from(std::iter::once("hermes-agent").chain(args.iter().copied()))
+                    .expect("parse args");
+            let chat = match &cli.command {
+                Some(Command::Chat(chat)) => Some(chat),
+                _ => None,
+            };
+            let mut raw = RawChatFlags::from_cli(&cli);
+            if let Some(chat) = chat {
+                raw.merge_chat(chat);
+            }
+            let legacy_requested = cli.list_tools;
+            select_chat_tui(
+                &raw,
+                &resolve_prompt_intent(&cli, chat),
+                legacy_requested,
+                env,
+                terminals,
+                || {
+                    assert!(
+                        config_may_load,
+                        "{args:?} must skip reading interface config"
+                    );
+                    Ok(config_prefers_tui(&paths))
+                },
+            )
+            .expect("select frontend")
+        };
+        let tty = (true, true);
+        let piped = (false, false);
+        assert!(
+            select(&[], false, tty, true),
+            "bare terminal defaults to TUI"
+        );
+        assert!(select(&["chat"], false, tty, true));
+        let config =
+            Cli::try_parse_from(["hermes-agent", "config", "set", "display.interface", "cli"])
+                .expect("parse config set");
+        let Some(Command::Config(config)) = config.command else {
+            panic!("expected config set");
+        };
+        assert_eq!(
+            run_config_at_home(&paths.profile_home, config),
+            ExitCode::SUCCESS
+        );
+        assert!(!select(&["chat"], false, tty, true));
+        assert!(select(&["chat", "--tui"], false, piped, false));
+        assert!(select(&[], true, piped, false));
+        assert!(!select(&["--tui", "chat", "--cli"], true, tty, false));
+        assert!(!select(&["--cli", "chat", "--tui"], true, tty, false));
+        std::fs::write(&paths.config, "display:\n  interface: ' TUI '\n").expect("config");
+        assert!(select(&[], false, tty, true));
+        for terminals in [piped, (true, false), (false, true)] {
+            assert!(!select(&["chat"], false, terminals, false));
+        }
+        for args in [
+            &["-q", "hello"][..],
+            &["--query-file", "prompt.txt"],
+            &["-z"],
+            &["chat", "hello"],
+            &["chat", "--format", "text"],
+            &["chat", "--quiet"],
+            &["chat", "--verbose"],
+            &["chat", "--toolsets", "terminal"],
+            &["--enabled-toolsets", "terminal"],
+            &["--disabled-toolsets", "terminal"],
+            &["chat", "--skills", "sample"],
+            &["chat", "--image", "image.png"],
+            &["chat", "--source", "example"],
+            &["chat", "--run-budget", "2"],
+            &["--list-tools"],
+        ] {
+            assert!(!select(args, false, tty, false), "{args:?}");
+            assert!(!select(args, true, tty, false), "{args:?}");
+        }
+    }
+
+    #[test]
     fn pid_list_parses_and_drops_junk() {
         assert_eq!(parse_pid_list("7, 8,9"), vec![7, 8, 9]);
         assert_eq!(parse_pid_list(""), Vec::<u32>::new());
@@ -23459,6 +23609,22 @@ mod tests {
         }
         fn home_dir(&self) -> Option<PathBuf> {
             Some(self.home.clone())
+        }
+    }
+
+    #[test]
+    fn python_fallback_notice_requires_data_and_terminal_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join(".hermes");
+        assert!(!should_note_python_live_fallback(&root, true));
+        std::fs::create_dir(&root).expect("empty Python home");
+        assert!(!should_note_python_live_fallback(&root, true));
+        for marker in ["config.yaml", "state.db", ".env", "auth.json"] {
+            let home = root.join(marker.replace('.', "-"));
+            std::fs::create_dir(&home).expect("create fixture directory");
+            std::fs::File::create(home.join(marker)).expect("create an empty marker");
+            assert!(should_note_python_live_fallback(&home, true), "{marker}");
+            assert!(!should_note_python_live_fallback(&home, false), "{marker}");
         }
     }
 
@@ -23920,6 +24086,80 @@ mod tests {
         let context = build_prepared_chat_context("default", prepared).expect("open writer");
         assert_eq!(context.model, "gpt-4o-mini");
         assert!(home.join("state.db").exists());
+    }
+
+    #[tokio::test]
+    async fn consecutive_chat_launches_persist_separate_sessions_on_first_message() {
+        use hermes_llm::{FakeTransport, NormalizedEvent};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = HomeResolver::new(FakeEnv {
+            home: dir.path().to_owned(),
+            hermes_home: Some(dir.path().display().to_string()),
+        });
+        let db = dir.path().join("state.db");
+        let mut session_ids = Vec::new();
+        for (prompt, preflight) in [
+            ("first launch", None),
+            (
+                "second launch",
+                Some(ChatTransportPreflight::LegacyOpenAi {
+                    flag_key: false,
+                    flag_base_url: true,
+                }),
+            ),
+        ] {
+            let ctx =
+                build_chat_context_preflight(&resolver, "default", preflight).expect("launch chat");
+            let reader = hermes_store::ReadOnlyStore::open_read_only(&db).expect("reader");
+            assert_eq!(
+                reader.list_sessions().expect("sessions").len(),
+                session_ids.len()
+            );
+            assert!(!session_ids.contains(&ctx.session_id));
+            assert!(
+                reader
+                    .load_session(&SessionId::new(ctx.session_id.clone()))
+                    .expect("look up new session")
+                    .is_none()
+            );
+            let turn = FakeTransport::from_event_batches(vec![vec![
+                NormalizedEvent::TextDelta("reply".to_owned()),
+                NormalizedEvent::Finish {
+                    reason: Some("stop".to_owned()),
+                },
+            ]]);
+            let registry = Arc::new(legacy_run_registry(&[]).expect("registry"));
+            assert_eq!(
+                run_turn_with(
+                    &ctx,
+                    prompt,
+                    &[],
+                    Arc::new(turn),
+                    registry,
+                    chat_agent_config(&ctx),
+                    None,
+                    None,
+                )
+                .await
+                .expect("send a turn"),
+                "reply"
+            );
+            let messages = reader
+                .load_messages(&SessionId::new(ctx.session_id.clone()))
+                .expect("read transcript");
+            let user_messages: Vec<_> = messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .filter_map(|message| message.content.as_deref())
+                .collect();
+            assert_eq!(user_messages, [prompt]);
+            session_ids.push(ctx.session_id.clone());
+            assert_eq!(
+                reader.list_sessions().expect("sessions").len(),
+                session_ids.len()
+            );
+        }
     }
 
     #[test]
@@ -24400,7 +24640,7 @@ mod tests {
             profile_home: profile_home.to_path_buf(),
             model: "gpt-4o-mini".to_owned(),
             secrets: Arc::new(ProfileSecrets::load_from_process_env(profile_home, None)),
-            session_id: DEMO_SESSION_ID.to_owned(),
+            session_id: "test-session".to_owned(),
             store: Arc::new(store),
             context_length: None,
             skills_roots: Vec::new(),
@@ -29427,7 +29667,7 @@ mod tests {
             let holder = StoreHolder::open_own_db(&db).expect("open db");
             for (id, title, started, cwd) in [
                 (
-                    "s-old",
+                    "chat-demo",
                     "Alpha",
                     100.0f64,
                     ws.to_string_lossy().into_owned(),
@@ -29470,17 +29710,39 @@ mod tests {
         let scoped_dir = std::fs::canonicalize(&ws).expect("canonical ws");
         assert_eq!(
             resolve_resume_session(&db, &latest, Some(&scoped_dir)).expect("scoped latest"),
-            "s-old"
+            "chat-demo"
         );
         assert_eq!(
-            resolve_resume_session(&db, &ResumeRequest::ByName("s-old".to_owned()), None)
+            resolve_resume_session(&db, &ResumeRequest::ByName("chat-demo".to_owned()), None)
                 .expect("by id"),
-            "s-old"
+            "chat-demo"
         );
         assert_eq!(
             resolve_resume_session(&db, &ResumeRequest::ByName("alpha".to_owned()), None)
                 .expect("by title"),
-            "s-old"
+            "chat-demo"
+        );
+        assert!(
+            sessions_list_lines(&db, None, 20)
+                .expect("list")
+                .iter()
+                .any(|line| line.starts_with("chat-demo "))
+        );
+        {
+            let holder = StoreHolder::open_own_db(&db).expect("open db");
+            holder
+                .with_connection(|conn| {
+                    conn.execute_batch(
+                        "INSERT INTO messages (session_id, role, content, timestamp) \
+                         VALUES ('chat-demo', 'user', 'continued', 300.0);",
+                    )?;
+                    Ok(())
+                })
+                .expect("continue old session");
+        }
+        assert_eq!(
+            resolve_resume_session(&db, &latest, None).expect("most recently used"),
+            "chat-demo"
         );
         let err = resolve_resume_session(&db, &ResumeRequest::ByName("ghost".to_owned()), None)
             .expect_err("unknown session");
