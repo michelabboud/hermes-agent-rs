@@ -338,6 +338,8 @@ pub struct ProfileSecrets {
     /// Provider chosen for this one turn (a scheduled job's pin), kept apart
     /// from the model id so that the id reaches the provider unchanged.
     provider_pin: Option<String>,
+    /// Endpoint chosen for this one turn, whichever provider serves it.
+    base_url_pin: Option<String>,
 }
 
 impl ProfileSecrets {
@@ -365,12 +367,22 @@ impl ProfileSecrets {
         Self {
             vars,
             provider_pin: None,
+            base_url_pin: None,
         }
     }
 
     /// Route every chat transport built from this snapshot to `provider`.
     pub fn with_provider_pin(mut self, provider: Option<&str>) -> Self {
         self.provider_pin = provider.map(str::to_owned);
+        self
+    }
+
+    /// Send every chat transport built from this snapshot to `base_url`.
+    pub fn with_base_url_pin(mut self, base_url: Option<&str>) -> Self {
+        self.base_url_pin = base_url
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(str::to_owned);
         self
     }
 
@@ -3552,7 +3564,8 @@ fn chat_route_at(
     let has_relay_key = model_config["api_key"]
         .as_str()
         .is_some_and(|key| !key.trim().is_empty());
-    let base_for = |wire| match wire {
+    let pinned_base = secrets.base_url_pin.as_deref();
+    let configured_base_for = |wire| match wire {
         JudgeWire::OpenAi => openai_base,
         JudgeWire::Anthropic => configured_base.unwrap_or(JUDGE_ANTHROPIC_BASE_URL),
         // A saved base URL can belong to the provider used before Codex. It is a
@@ -3562,6 +3575,7 @@ fn chat_route_at(
         }
         JudgeWire::Codex => JUDGE_CODEX_BASE_URL,
     };
+    let base_for = |wire| pinned_base.unwrap_or_else(|| configured_base_for(wire));
     let explicit_wire = named_chat_wire(provider_override)?;
     let nominal_wire = explicit_wire
         .or(configured_wire)
@@ -3576,7 +3590,12 @@ fn chat_route_at(
         None => chat_wire_for(configured, model)?,
     };
     let base_url = base_for(wire).to_owned();
-    let codex_relay_key = if wire == JudgeWire::Codex && !is_official_codex_base_url(&base_url) {
+    // A relay without a Codex key of its own is refused later, never given
+    // the key saved for another provider.
+    let codex_relay_key = if wire == JudgeWire::Codex
+        && configured_wire == Some(JudgeWire::Codex)
+        && !is_official_codex_base_url(&base_url)
+    {
         model_config["api_key"]
             .as_str()
             .map(str::trim)
@@ -9672,6 +9691,35 @@ fallback_providers:
             matches!(result, Err(TransportError::InvalidResponse(ref error))
             if error.contains("requires its own"))
         );
+    }
+
+    #[test]
+    fn a_pinned_base_url_applies_to_every_provider_and_lends_codex_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model:\n  provider: openai\n  base_url: https://profile.example.invalid/v1\n  \
+             api_key: fixture-profile\n",
+        )
+        .unwrap();
+        let pin = "https://job.example.invalid/v1";
+        let secrets = ProfileSecrets::default().with_base_url_pin(Some(pin));
+        for provider in ["openai", "anthropic", "openai-codex"] {
+            let route = chat_route_at("fixture", home, &secrets, Some(provider)).unwrap();
+            assert_eq!(route.base_url, pin, "{provider}");
+            assert!(route.codex_relay_key.is_none(), "{provider}");
+        }
+        let error =
+            match make_transport_with_provider("fixture", home, &secrets, Some("openai-codex")) {
+                Ok(_) => panic!("a Codex relay without its own key must be refused"),
+                Err(error) => error,
+            };
+        assert!(error.contains("requires its own key"), "{error}");
+
+        let blank = ProfileSecrets::default().with_base_url_pin(Some("  "));
+        let route = chat_route_at("fixture", home, &blank, Some("anthropic")).unwrap();
+        assert_eq!(route.base_url, "https://profile.example.invalid/v1");
     }
 
     #[test]

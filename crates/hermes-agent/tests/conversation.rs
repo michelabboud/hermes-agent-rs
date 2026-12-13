@@ -2147,6 +2147,45 @@ mod provider_tool_wire {
         assert!(!requests[0].to_string().contains("signed_opaque"));
     }
 
+    #[tokio::test]
+    async fn kimi_messages_takes_signed_thinking_back_and_deepseek_does_not() {
+        let blocks = json!([
+            {"type": "thinking", "thinking": "Look it up first.", "signature": "sig_fixture"},
+            {"type": "tool_use", "id": "toolu_first", "name": "echo", "input": {"x": 1}},
+        ]);
+        for (base_url, model, returned) in [
+            ("https://api.moonshot.ai/anthropic", "kimi-k2.5", true),
+            ("https://relay.example.invalid/v1", "kimi-k2.5", true),
+            ("https://api.deepseek.com/anthropic", "deepseek-v4", false),
+        ] {
+            let wire = ProviderFixture::new(
+                Provider::Messages(base_url),
+                [
+                    json!({"content": blocks, "stop_reason": "tool_use"}),
+                    messages_reply("Done"),
+                ],
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let agent = offline_agent(wire.clone(), session, model);
+            assert!(
+                agent
+                    .run_conversation(&SessionId::new("signed-kimi"), "Use a tool")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            let requests = wire.requests.lock().unwrap();
+            let replayed = &requests[1]["messages"][1]["content"];
+            if returned {
+                assert_eq!(replayed, &blocks, "{base_url}");
+            } else {
+                assert!(!replayed.to_string().contains("sig_fixture"), "{replayed}");
+            }
+        }
+    }
+
     fn responses_reply(text: &str) -> Value {
         json!({"status": "completed", "output": [
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}

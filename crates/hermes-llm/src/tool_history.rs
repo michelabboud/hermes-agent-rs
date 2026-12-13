@@ -44,6 +44,26 @@ impl ToolPairs {
         wire
     }
 
+    /// Like [`Self::call`] for Mistral, which accepts exactly nine ASCII letters
+    /// and digits. Foreign ids are numbered in transcript order.
+    pub(crate) fn call_mistral(&mut self, raw: &Value) -> String {
+        let raw = raw_tool_id(raw);
+        let valid = raw.len() == 9 && raw.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        let mut wire = raw.clone();
+        let mut number = self.seen.len();
+        if !valid || !self.seen.insert(wire.clone()) {
+            loop {
+                wire = format!("{number:09}");
+                if self.seen.insert(wire.clone()) {
+                    break;
+                }
+                number += 1;
+            }
+        }
+        self.pending.push((raw, wire.clone()));
+        wire
+    }
+
     pub(crate) fn result(&mut self, raw: &Value) -> Option<String> {
         let raw = raw_tool_id(raw);
         let index = self.pending.iter().position(|(id, _)| id == &raw)?;

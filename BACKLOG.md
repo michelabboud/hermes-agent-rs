@@ -27,3 +27,6 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-13 | The model picker lists models that cannot chat, such as image and speech models | 0.19.37 live use | open |
 | 2026-12-13 | The model picker shows no context size for most models, and 128K for `gpt-6-luna`, which looks like a default | 0.19.37 live use | open |
 | 2026-12-13 | A conversation summary or video analysis that the provider cuts off is used as if it were complete | 0.19.37 review | open |
+| 2026-12-13 | When the output cap cuts a tool call off after visible text, the round is requested again and its text is shown twice (as in the Python version) | 0.19.37 review | open |
+| 2026-12-13 | Several reasoning items in one Responses round are replayed before all its calls, not between them | 0.19.37 review | open |
+| 2026-12-13 | Streamed Chat Completions do not ask for usage (`stream_options.include_usage`), so some relays report zero tokens | 0.19.37 review | open |

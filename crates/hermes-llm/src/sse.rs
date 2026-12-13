@@ -604,14 +604,17 @@ pub(crate) fn arguments_complete(raw: &str) -> bool {
 
 /// Chat Completions finish for a response that may hold tool calls. Relays end
 /// complete tool rounds with `stop` or without a reason, so complete calls
-/// decide, except after an output cap or a filter.
+/// decide, except after an output cap, a filter or a reported failure.
 pub(crate) fn tool_round_finish(
     finish: Option<&str>,
     has_calls: bool,
     calls_complete: bool,
 ) -> Option<&str> {
     match finish {
-        Some("length" | "content_filter") => finish,
+        Some(
+            "length" | "content_filter" | "incomplete" | "error" | "failed" | "cancelled"
+            | "canceled" | "abort" | "aborted",
+        ) => finish,
         _ if has_calls && calls_complete => Some("tool_calls"),
         Some(_) if has_calls => Some("incomplete"),
         Some("tool_calls") => Some("incomplete"),
@@ -882,6 +885,16 @@ mod tests {
         assert_eq!(resp.tool_calls[0].name, "a_tool");
         assert_eq!(resp.tool_calls[1].name, "b_tool");
         assert_eq!(resp.tool_calls[1].arguments, serde_json::json!({"k": 1}));
+    }
+
+    #[test]
+    fn a_reported_failure_is_not_turned_into_a_tool_round() {
+        for reason in ["error", "failed", "cancelled", "incomplete", "length"] {
+            assert_eq!(tool_round_finish(Some(reason), true, true), Some(reason));
+        }
+        for reason in [None, Some("stop"), Some("tool_calls")] {
+            assert_eq!(tool_round_finish(reason, true, true), Some("tool_calls"));
+        }
     }
 
     #[test]

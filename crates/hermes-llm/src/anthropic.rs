@@ -27,7 +27,7 @@
 //!   turn is guaranteed. Blank text blocks
 //!   are dropped (with Python's placeholder fallbacks) because the API
 //!   400s on them. Signed thinking replays on its issuing route, and
-//!   Kimi and DeepSeek have their own unsigned replay policy.
+//!   Kimi and DeepSeek each have their own replay policy.
 //! - When the request declares no tools, tool history is rewritten as
 //!   assistant text first (Python `tool_history_for_request`): the API
 //!   hard-400s on `tool_use`/`tool_result` blocks in a tools-free call.
@@ -850,6 +850,9 @@ fn apply_cache_control_to_last(blocks: &mut [Value], cache_control: Option<&Valu
 enum ThinkingRoute {
     Native,
     MiniMax,
+    /// Takes its own thinking back unchanged, signed or not.
+    Kimi,
+    /// DeepSeek: takes thinking back, but only without a signature.
     Unsigned,
     Other,
 }
@@ -887,19 +890,21 @@ fn thinking_route(base_url: &str, host: &str, model: &str) -> ThinkingRoute {
         ]
         .iter()
         .any(|prefix| model.starts_with(prefix))
-        || (!native
-            && (on_host(&["api.deepseek.com"])
-                || [
-                    "deepseek-r",
-                    "deepseek-v4",
-                    "deepseek_v4",
-                    "deepseek-pro",
-                    "deepseek_pro",
-                    "deepseek-flash",
-                    "deepseek_flash",
-                ]
-                .iter()
-                .any(|prefix| model.starts_with(prefix))))
+    {
+        ThinkingRoute::Kimi
+    } else if !native
+        && (on_host(&["api.deepseek.com"])
+            || [
+                "deepseek-r",
+                "deepseek-v4",
+                "deepseek_v4",
+                "deepseek-pro",
+                "deepseek_pro",
+                "deepseek-flash",
+                "deepseek_flash",
+            ]
+            .iter()
+            .any(|prefix| model.starts_with(prefix)))
     {
         ThinkingRoute::Unsigned
     } else if native {
@@ -912,6 +917,11 @@ fn thinking_route(base_url: &str, host: &str, model: &str) -> ThinkingRoute {
 }
 
 fn prepare_thinking_replay(messages: &mut [Value], host: &str, model: &str, route: ThinkingRoute) {
+    let echoes_reasoning = matches!(route, ThinkingRoute::Kimi | ThinkingRoute::Unsigned);
+    let replays_signed = matches!(
+        route,
+        ThinkingRoute::Native | ThinkingRoute::MiniMax | ThinkingRoute::Kimi
+    );
     for message in messages.iter_mut().filter_map(Value::as_object_mut) {
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -933,18 +943,14 @@ fn prepare_thinking_replay(messages: &mut [Value], host: &str, model: &str, rout
             .or_else(|| message.remove("_anthropic_content_blocks"));
         let ordered = stamped.or_else(|| ordered.as_ref().and_then(Value::as_array));
         let keep = |block: &Value| match block_type(block) {
-            Some("thinking") if route == ThinkingRoute::Unsigned => {
-                block["signature"].as_str().is_none_or(str::is_empty)
+            Some("thinking") => {
+                if block["signature"].as_str().is_none_or(str::is_empty) {
+                    echoes_reasoning
+                } else {
+                    stamped.is_some() && replays_signed
+                }
             }
-            Some("thinking")
-                if stamped.is_some()
-                    && matches!(route, ThinkingRoute::Native | ThinkingRoute::MiniMax) =>
-            {
-                block["signature"].as_str().is_some_and(|s| !s.is_empty())
-            }
-            Some("redacted_thinking") => {
-                stamped.is_some() && matches!(route, ThinkingRoute::Native | ThinkingRoute::MiniMax)
-            }
+            Some("redacted_thinking") => stamped.is_some() && replays_signed,
             _ => !block_type(block).is_some_and(is_thinking_type),
         };
         if let Some(blocks) = ordered {
@@ -952,8 +958,7 @@ fn prepare_thinking_replay(messages: &mut [Value], host: &str, model: &str, rout
             if !blocks.is_empty() {
                 message.insert("anthropic_content_blocks".to_owned(), json!(blocks));
             }
-        } else if route == ThinkingRoute::Unsigned
-            && let Some(details) = details.as_ref().and_then(Value::as_array)
+        } else if echoes_reasoning && let Some(details) = details.as_ref().and_then(Value::as_array)
         {
             let blocks: Vec<_> = details
                 .iter()
@@ -964,7 +969,7 @@ fn prepare_thinking_replay(messages: &mut [Value], host: &str, model: &str, rout
                 message.insert("reasoning_details".to_owned(), json!(blocks));
             }
         }
-        if route == ThinkingRoute::Unsigned {
+        if echoes_reasoning {
             let content = message
                 .get("reasoning_content")
                 .and_then(Value::as_str)

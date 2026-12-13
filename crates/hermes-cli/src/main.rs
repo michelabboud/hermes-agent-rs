@@ -7887,6 +7887,10 @@ impl CronTurnRunner for ContextCronTurnRunner {
         {
             overrides.provider = Some(provider.to_owned());
         }
+        if job.base_url.is_some() {
+            let secrets = ctx.secrets.as_ref().clone();
+            ctx.secrets = Arc::new(secrets.with_base_url_pin(job.base_url.as_deref()));
+        }
         run_one_turn_inner_ex(
             &ctx,
             prompt,
@@ -31165,7 +31169,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_cron_sends_the_stored_model_to_the_pinned_messages_provider() {
+    async fn manual_cron_sends_the_stored_model_to_the_pinned_provider_and_url() {
         use hermes_agent::turn_factory::ProcessEnvSnapshot;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -31175,7 +31179,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.yaml"),
-            format!("model:\n  provider: openai\n  base_url: {base_url}\n"),
+            "model:\n  provider: openai\n  base_url: https://profile.example.invalid/v1\n",
         )
         .unwrap();
         let model = "claude-sonnet-4-5";
@@ -31185,6 +31189,7 @@ mod tests {
         );
         request.model = Some(model.to_owned());
         request.provider = Some("anthropic".to_owned());
+        request.base_url = Some(base_url);
         let job = hermes_cron::CronStore::open_interactive(&home.path().join("cron.db"))
             .unwrap()
             .create_job(&request, &jiff::ZonedDateTime::now())

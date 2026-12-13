@@ -346,6 +346,7 @@ impl DaemonCronTurnPort {
         let snapshot = ProcessEnvSnapshot::from_vars(pairs);
         ProfileSecrets::load(&snapshot, &info.home, info.python_root.as_deref())
             .with_provider_pin(native_provider)
+            .with_base_url_pin(overrides.base_url.as_deref())
     }
 
     /// Refusal for a home outside the trusted enumeration: the
@@ -1241,6 +1242,34 @@ mod tests {
             .expect_err("the pinned provider has no key");
         assert!(refusal.contains("ANTHROPIC"), "{refusal}");
         assert!(hermes_agent::turn_factory::cron_preflight(root, None, &pinned).is_ok());
+
+        // The job's own endpoint serves it whatever the provider.
+        let keyed = DaemonCronTurnPort::new(
+            root,
+            None,
+            Arc::new(ProcessEnvSnapshot::from_vars([(
+                "ANTHROPIC_API_KEY",
+                "fixture-key",
+            )])),
+        );
+        let base_url = "https://job.example.invalid/v1";
+        let routed = keyed.pinned_secrets(
+            &info,
+            &CronTurnOverrides {
+                model: Some("pinned-model".to_owned()),
+                provider: Some("anthropic".to_owned()),
+                base_url: Some(base_url.to_owned()),
+            },
+        );
+        assert_eq!(
+            hermes_agent::turn_factory::effective_primary_endpoint_digest(
+                "pinned-model",
+                root,
+                &routed,
+                Some("anthropic"),
+            ),
+            Some(hermes_cron::delegate::sha256_hex(base_url.as_bytes()))
+        );
 
         // A name this build cannot route keeps its old meaning.
         let vendor = port.pinned_secrets(

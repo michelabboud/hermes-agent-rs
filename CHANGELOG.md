@@ -17,6 +17,9 @@ Fixes from the first live use of 0.19.36, where tool calls failed with every Ope
 - Reasoning that a provider needs back after a tool call is stored and returned to that provider only.
 - A cut-off or failed answer never runs a half-received tool call, is never accepted as an approval or a verdict, and is
   not requested again once text has been shown.
+- Mistral models accept conversations with tool calls made by other models. Kimi receives its own signed reasoning back.
+- A scheduled job with its own endpoint uses it with every provider. A Codex job on another endpoint needs a key in
+  `model.api_key`, and is refused without one.
 - Shrinking a long conversation keeps each tool call with its result.
 - Token counts cover all rounds of a turn.
 - The Codex login is sent only to the official Codex host.

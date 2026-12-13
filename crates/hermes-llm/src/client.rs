@@ -189,7 +189,10 @@ impl OpenAiChatTransport {
             &requested_model,
             chat_provider_for_host(&hostname_of(&self.config.base_url)),
         );
-        let mut messages = chat_messages(&req.messages);
+        let mut messages = chat_messages(
+            &req.messages,
+            requires_mistral_tool_ids(&self.config.base_url, &model),
+        );
         apply_reasoning_policy(
             &mut messages,
             &self.config.base_url,
@@ -275,7 +278,24 @@ impl OpenAiChatTransport {
     }
 }
 
-fn chat_messages(messages: &[Value]) -> Vec<Value> {
+/// Mistral models keep their id rule on every host that serves them.
+fn requires_mistral_tool_ids(base_url: &str, model: &str) -> bool {
+    const MODEL_MARKERS: [&str; 8] = [
+        "mistral",
+        "magistral",
+        "mixtral",
+        "devstral",
+        "codestral",
+        "ministral",
+        "pixtral",
+        "voxtral",
+    ];
+    let model = model.to_ascii_lowercase();
+    host_matches(&hostname_of(base_url), "mistral.ai")
+        || MODEL_MARKERS.iter().any(|marker| model.contains(marker))
+}
+
+fn chat_messages(messages: &[Value], mistral_ids: bool) -> Vec<Value> {
     let mut wire = Vec::with_capacity(messages.len());
     let mut pairs = ToolPairs::default();
     for mut message in normalize_tool_calls(messages) {
@@ -325,7 +345,12 @@ fn chat_messages(messages: &[Value]) -> Vec<Value> {
             && let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut)
         {
             for call in calls.iter_mut().filter_map(Value::as_object_mut) {
-                let id = pairs.call(call.get("id").unwrap_or(&Value::Null), str::to_owned);
+                let raw = call.get("id").unwrap_or(&Value::Null);
+                let id = if mistral_ids {
+                    pairs.call_mistral(raw)
+                } else {
+                    pairs.call(raw, str::to_owned)
+                };
                 call.insert("id".to_owned(), json!(id));
             }
         }
@@ -1133,7 +1158,7 @@ mod tests {
             json!({"role":"tool", "tool_call_id":"null", "name":"echo", "content":"null result"}),
             json!({"role":"tool", "tool_call_id":"standard", "name":"echo", "content":"standard result"}),
         ];
-        let wire = chat_messages(&messages);
+        let wire = chat_messages(&messages, false);
         assert_eq!(wire[0], json!({"role":"assistant", "content":"partial"}));
         assert_eq!(
             wire[1]["tool_calls"][0],
@@ -1151,6 +1176,52 @@ mod tests {
     }
 
     #[test]
+    fn mistral_receives_nine_character_tool_ids_that_still_pair() {
+        let call = |id: &str| json!({"id": id, "name": "echo", "arguments": null});
+        let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": id});
+        let messages = vec![
+            json!({"role": "assistant", "tool_calls": [call("call_a1"), call("Abc123xyz")]}),
+            result("Abc123xyz"),
+            result("call_a1"),
+            json!({"role": "assistant", "tool_calls": [call("toolu_b"), call("Abc123xyz")]}),
+            result("toolu_b"),
+            result("Abc123xyz"),
+            json!({"role": "assistant", "tool_calls": [call("call_lost")]}),
+            json!({"role": "user", "content": "go on"}),
+        ];
+        for (base_url, model) in [
+            ("https://api.mistral.ai/v1", "some-model"),
+            ("http://127.0.0.1:1/v1", "devstral-small"),
+        ] {
+            let body = OpenAiChatTransport::new(OpenAiChatConfig::new(base_url, None, None))
+                .build_body(&NormalizedRequest::new(model, messages.clone()), false)
+                .unwrap();
+            let wire = body["messages"].as_array().unwrap();
+            let ids: Vec<&str> = wire
+                .iter()
+                .filter_map(|row| row["tool_calls"].as_array())
+                .flatten()
+                .map(|call| call["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids[1], "Abc123xyz", "a valid id is kept");
+            assert_eq!(
+                ids.iter().collect::<std::collections::HashSet<_>>().len(),
+                5
+            );
+            assert!(
+                ids.iter()
+                    .all(|id| id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric())),
+                "{ids:?}"
+            );
+            let results: Vec<&str> = wire
+                .iter()
+                .filter_map(|row| row["tool_call_id"].as_str())
+                .collect();
+            assert_eq!(results, [ids[1], ids[0], ids[2], ids[3], ids[4]]);
+        }
+    }
+
+    #[test]
     fn chat_tool_outputs_keep_text_parts_and_serialize_other_content() {
         let text = json!([{"type": "text", "text": "first output"}]);
         let image =
@@ -1165,7 +1236,7 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "b", "content": image}),
             json!({"role": "tool", "tool_call_id": "c", "content": []}),
         ];
-        let wire = chat_messages(&messages);
+        let wire = chat_messages(&messages, false);
         assert_eq!(wire[1]["content"], text);
         assert_eq!(wire[2]["content"], image.to_string());
         assert_eq!(wire[3]["content"], "[]");
