@@ -270,6 +270,19 @@ fn read_locked(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
+/// Keep the existing clean, missing-file no-op. A journal can restore a
+/// missing config, so it must take precedence over that fast path.
+fn read_config_for_migration(
+    path: &Path,
+) -> Result<Option<(ConfigWriteLock, String)>, ConfigError> {
+    let home = config_home_for(path);
+    if !ConfigWriteLock::recovery_pending(&home)? && missing_file_probe(path)? {
+        return Ok(None);
+    }
+    let lock = ConfigWriteLock::acquire(&home)?;
+    Ok(read_locked(path)?.map(|raw| (lock, raw)))
+}
+
 /// Migrate the config file at `path` in place (effects-before-commit).
 ///
 /// The shared [`ConfigWriteLock`] is held from the initial read
@@ -277,16 +290,12 @@ fn read_locked(path: &Path) -> Result<Option<String>, ConfigError> {
 /// between our read and our atomic rewrite (or slip a different
 /// document under the backup). Missing file: no-op outcome
 /// (`wrote: false`, versions current) — a missing config reads as
-/// current in Python and is never created here (the probe runs
-/// before locking, so the no-op path creates no lock file either).
+/// current in Python. With no pending recovery, this path creates
+/// neither the config nor the lock file.
 /// Refused stamps (below floor, above current) and parse/non-mapping
 /// errors return `Err` with the file byte-for-byte untouched.
 pub fn migrate_config_file(path: &Path) -> Result<MigrateFileOutcome, ConfigError> {
-    if missing_file_probe(path)? {
-        return Ok(missing_file_outcome());
-    }
-    let _lock = ConfigWriteLock::acquire(&config_home_for(path))?;
-    let Some(raw) = read_locked(path)? else {
+    let Some((_lock, raw)) = read_config_for_migration(path)? else {
         return Ok(missing_file_outcome());
     };
     let options = MigrationOptions {
@@ -306,11 +315,7 @@ pub fn migrate_config_file_with_steps(
     path: &Path,
     steps: &[Box<dyn ConfigMigration>],
 ) -> Result<MigrateFileOutcome, ConfigError> {
-    if missing_file_probe(path)? {
-        return Ok(missing_file_outcome());
-    }
-    let _lock = ConfigWriteLock::acquire(&config_home_for(path))?;
-    let Some(original_text) = read_locked(path)? else {
+    let Some((_lock, original_text)) = read_config_for_migration(path)? else {
         return Ok(missing_file_outcome());
     };
     migrate_config_file_locked(path, steps, &original_text)
@@ -1745,6 +1750,53 @@ mod tests {
             entries.is_empty(),
             "missing-file no-op created: {entries:?}"
         );
+    }
+
+    #[test]
+    fn file_migration_recovers_before_loading_or_backing_up_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let path = home.join("config.yaml");
+        let prior = "_config_version: 49\nsecurity:\n  tirith_enabled: true\n  keep: 1\n";
+        std::fs::write(&path, "_config_version: 9999\n").unwrap();
+        std::fs::write(home.join("config.yaml.hermes-bak"), prior).unwrap();
+        std::fs::write(home.join(".env"), b"UNCOMMITTED=yes\n").unwrap();
+        std::fs::write(
+            home.join("aux-pair-generation.json"),
+            r#"{"generation":"fixture","env_existed":false,"config_existed":true,"state":"prepared"}"#,
+        )
+        .unwrap();
+
+        let outcome = migrate_config_file(&path).expect("migrate the recovered config");
+        assert!(outcome.wrote);
+        assert_eq!(outcome.from_version, 49);
+        assert_eq!(outcome.to_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(
+            std::fs::read_to_string(outcome.backup_path.unwrap()).unwrap(),
+            prior
+        );
+        assert!(!home.join(".env").exists());
+        assert!(!ConfigWriteLock::recovery_pending(home).unwrap());
+    }
+
+    #[test]
+    fn file_migration_with_steps_recovers_even_if_config_is_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let path = home.join("config.yaml");
+        let prior = "_config_version: 30\n";
+        std::fs::write(home.join("config.yaml.hermes-bak"), prior).unwrap();
+        std::fs::write(
+            home.join("aux-pair-generation.json"),
+            r#"{"generation":"fixture","env_existed":false,"config_existed":true,"state":"prepared"}"#,
+        )
+        .unwrap();
+
+        let outcome = migrate_config_file_with_steps(&path, &[]).expect("recover missing config");
+        assert!(!outcome.wrote);
+        assert_eq!(outcome.from_version, 30);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prior);
+        assert!(!ConfigWriteLock::recovery_pending(home).unwrap());
     }
 
     #[test]

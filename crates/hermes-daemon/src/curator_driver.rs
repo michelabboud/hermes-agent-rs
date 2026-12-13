@@ -299,32 +299,15 @@ fn save_curator_state(home: &Path, state: &serde_json::Value) -> Result<(), Stri
 // anyway (upstream), logged here rather than silently.
 // ---------------------------------------------------------------------
 
-/// Per-process-image token for claim owner records (upstream
-/// `_IMAGE`): minted once per process and shared by every driver
-/// in the process, so a manual run (a fresh driver per dashboard
-/// request) sees a live same-process scheduled pass as alive —
-/// never as this pid's abandoned pre-exec claim. An exec image
-/// change still differs across processes: a new process mints a
-/// new token from its pid and start-of-process clock.
+/// One random token per process image. Every driver in this image
+/// recognizes its own live claims, while an exec with the same PID
+/// initializes a new token.
 fn process_image_token() -> String {
-    static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static IMAGE: std::sync::OnceLock<hermes_contracts::Uuid> = std::sync::OnceLock::new();
     IMAGE
-        .get_or_init(|| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let mixed = nanos ^ ((std::process::id() as u128) << 64);
-            format!("{mixed:032x}")
-        })
-        .clone()
-}
-
-/// Backwards-compatible alias: every caller in this process
-/// shares the one process image token (see
-/// [`process_image_token`]).
-fn new_image_token() -> String {
-    process_image_token()
+        .get_or_init(hermes_contracts::Uuid::new_v4)
+        .simple()
+        .to_string()
 }
 
 /// This machine's boot identity: the kernel boot id where procfs
@@ -737,7 +720,7 @@ impl CuratorDriver {
             fork_runner: None,
             idle_fn: None,
             process_start_epoch: hermes_agent::turn_factory::now_unix_secs(),
-            image: new_image_token(),
+            image: process_image_token(),
             warned: HashSet::new(),
             warned_bad: HashSet::new(),
         }
@@ -1001,12 +984,10 @@ impl CuratorDriver {
             }
         };
         let scanner = hermes_security::RegexSecretScanner::new();
-        // Refresh the cron-referenced set under the claim right
-        // before the consolidation apply, and wrap the runner so
-        // a job created *during* the fork turn also refuses the
-        // apply (the applier reads the set after the runner
-        // returns): changed or unreadable at apply => named
-        // refusal, staging cleaned, prune transitions stand.
+        // Keep the pre-turn protections for the entire apply. A removal
+        // during the turn can take effect on the next pass. A newly
+        // protected skill or unreadable set makes this apply refuse
+        // after the runner returns, leaving the prune transitions in place.
         let known_now: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
         let protected_now = match cron_referenced_skill_names(home, &known_now) {
             Ok(set) => set,
@@ -2593,6 +2574,16 @@ mod tests {
     }
 
     #[test]
+    fn process_image_token_is_a_random_uuid() {
+        let image = process_image_token();
+        let token = hermes_contracts::Uuid::parse_str(&image).expect("process image UUID");
+        assert_eq!(image, token.simple().to_string());
+        assert_eq!(token.get_version_num(), 4);
+        // The leading digit of the variant field carries the UUID variant bits.
+        assert!(matches!(image.as_bytes()[16], b'8' | b'9' | b'a' | b'b'));
+    }
+
+    #[test]
     fn concurrent_manual_and_scheduled_refused_while_claim_held() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().to_path_buf();
@@ -2730,6 +2721,59 @@ mod tests {
             home.join("skills/src-a/SKILL.md").exists(),
             "src-a archive refused"
         );
+        assert_eq!(ledger_state(home, "src-a"), "active");
+        assert!(!home.join("skills/umbrella").exists());
+    }
+
+    #[test]
+    fn cron_job_removed_during_fork_keeps_skill_protected_for_that_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_recent_pair(home);
+        write_consolidate_judge_config(home);
+        write_due_state(home);
+
+        let cron_db = home.join("cron.db");
+        let store = hermes_cron::CronStore::open(&cron_db).expect("cron store");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::interval(60).expect("schedule"),
+            "nightly review",
+        );
+        job.skills = vec!["src-a".to_owned()];
+        let now = jiff::Timestamp::new(NOW, 0)
+            .expect("timestamp")
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        let job_id = store.create_job(&job, &now).expect("create cron job").id;
+        drop(store);
+
+        let calls = spy();
+        let stage = staging_runner(calls.clone());
+        let runner: Arc<hermes_skills::ConsolidationForkRunner> = Arc::new(move |req| {
+            let store = hermes_cron::CronStore::open(&cron_db).expect("cron store");
+            assert!(
+                store
+                    .delete_job(&job_id)
+                    .expect("remove protecting cron job")
+            );
+            stage(req)
+        });
+        let mut driver = fork_driver(home, env_with_key(), runner, f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        assert!(
+            matches!(
+                report.outcome_for("default"),
+                Some(CuratorProfileOutcome::Ran { .. })
+            ),
+            "{report:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "fork turn ran");
+        let run = read_run_json(home);
+        assert_eq!(run["consolidation"]["status"], "ran");
+        assert_eq!(
+            run["consolidation"]["refused"],
+            serde_json::json!([{"name": "src-a", "reason": "src-a is referenced by a cron job"}])
+        );
+        assert!(home.join("skills/src-a/SKILL.md").exists());
         assert_eq!(ledger_state(home, "src-a"), "active");
         assert!(!home.join("skills/umbrella").exists());
     }

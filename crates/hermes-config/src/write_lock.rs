@@ -1,19 +1,16 @@
-//! Owned-flock config write lock and mode-from-birth atomic writes.
+//! Owned config write lock and mode-from-birth atomic writes.
 //!
 //! [`ConfigWriteLock`] owns the lock `File` itself (no borrowed
-//! guard, no transmute): acquiring takes an exclusive `flock`
-//! (`LOCK_EX|LOCK_NB`, polled until the patience budget expires)
-//! on `<home>/config.yaml.lock`, and `Drop` issues `LOCK_UN`
-//! before the fd closes. The kernel releases the lock when the
-//! holder process dies, so a stale lock file left behind is
-//! harmless — the file is never unlinked and there is no
-//! stale-by-age breaking and no token check/unlink race. The
-//! lock file is created `0600` on Unix and the holder PID is
-//! stamped into it (best-effort) so a refusals can name it.
+//! guard): acquiring takes an exclusive kernel lock on
+//! `<home>/config.yaml.lock`, polled until the patience budget expires.
+//! Dropping it unlocks the file and closes the handle. The kernel
+//! also releases it when the holder dies, so the persistent lock file
+//! needs no stale-lock cleanup. The lock file is created `0600` on
+//! Unix and stamped with the holder PID for best-effort diagnostics.
 //!
 //! Writers hold this lock across their whole
-//! read-modify-write: acquire, re-read the config, patch, then
-//! [`atomic_write_config_file`]. Readers never take the lock.
+//! read–modify–write: acquire and recover a pending auxiliary pair,
+//! read the profile files, patch, then publish.
 //!
 //! [`atomic_write_with_mode`] creates its same-directory temp
 //! file `O_EXCL` (`create_new`) with the intended Unix mode
@@ -31,12 +28,12 @@ use std::time::{Duration, Instant};
 
 use crate::ConfigError;
 
-/// How long a config writer polls for the flock before refusing
+/// How long a config writer polls for the lock before refusing
 /// honestly. A live holder that finishes within the budget
 /// simply serializes ahead of us; one that never finishes
 /// surfaces as an error naming the lock, not a hang.
 const LOCK_PATIENCE: Duration = Duration::from_secs(2);
-/// Poll interval while waiting for the config flock.
+/// Poll interval while waiting for the config lock.
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -56,7 +53,7 @@ pub fn config_write_lock_path(home: &Path) -> PathBuf {
 
 /// Exclusive config writer lock owning its lock file.
 ///
-/// Dropping it unlocks (`LOCK_UN`) and closes the fd. The lock
+/// Dropping it unlocks and closes the file handle. The lock
 /// file itself stays on disk (unlocked, harmless).
 #[derive(Debug)]
 pub struct ConfigWriteLock {
@@ -65,7 +62,7 @@ pub struct ConfigWriteLock {
 }
 
 #[cfg(unix)]
-fn flock_exclusive_nb(file: &File) -> io::Result<()> {
+fn lock_exclusive_nb(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd as _;
     // SAFETY: `flock` on a valid owned fd; no aliasing concerns —
     // the lock state lives in the kernel keyed by this open file
@@ -78,23 +75,33 @@ fn flock_exclusive_nb(file: &File) -> io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
-fn flock_exclusive_nb(_file: &File) -> io::Result<()> {
+#[cfg(windows)]
+fn lock_exclusive_nb(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(Into::into)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_exclusive_nb(_file: &File) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "exclusive config write locks require Unix flock; refusing to write unlocked",
+        "exclusive config write locks require Unix or Windows; refusing to write unlocked",
     ))
 }
 
 #[cfg(unix)]
-fn flock_unlock(file: &File) {
+fn unlock(file: &File) {
     use std::os::unix::io::AsRawFd as _;
-    // SAFETY: valid owned fd (see `flock_exclusive_nb`).
+    // SAFETY: valid owned fd (see `lock_exclusive_nb`).
     let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
 }
 
-#[cfg(not(unix))]
-fn flock_unlock(_file: &File) {}
+#[cfg(windows)]
+fn unlock(file: &File) {
+    let _ = file.unlock();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock(_file: &File) {}
 
 fn read_holder_pid(lock_path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(lock_path).ok()?;
@@ -107,9 +114,9 @@ impl ConfigWriteLock {
     /// Acquire the exclusive config write lock for `home`'s
     /// profile (creating `<home>` and the lock file as needed),
     /// waiting up to the patience budget for a live holder.
-    /// On refusal the error names the lock file and the holder
-    /// PID when stamped, and states nothing was changed (the
-    /// caller has not read or written anything yet).
+    /// Recover any interrupted auxiliary publish before returning
+    /// the guard. Writers must take it before reading either
+    /// `config.yaml` or `.env` and keep it through publication.
     pub fn acquire(home: &Path) -> Result<Self, ConfigError> {
         std::fs::create_dir_all(home).map_err(|e| io_err(home, &e))?;
         let path = config_write_lock_path(home);
@@ -123,7 +130,7 @@ impl ConfigWriteLock {
         let file = options.open(&path).map_err(|e| io_err(&path, &e))?;
         let started = Instant::now();
         loop {
-            match flock_exclusive_nb(&file) {
+            match lock_exclusive_nb(&file) {
                 Ok(()) => {
                     // Best-effort holder stamp for refusal messages.
                     let mut view = &file;
@@ -132,7 +139,9 @@ impl ConfigWriteLock {
                         let _ = view.set_len(0);
                         let _ = write!(view, "{}", std::process::id());
                     }
-                    return Ok(Self { file, path });
+                    let guard = Self { file, path };
+                    super::aux_pair::recover_aux_pair_artifacts(home)?;
+                    return Ok(guard);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if started.elapsed() >= LOCK_PATIENCE {
@@ -150,13 +159,34 @@ impl ConfigWriteLock {
                     }
                     std::thread::sleep(LOCK_POLL);
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && started.elapsed() < LOCK_PATIENCE =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(io_err(&path, &e)),
             }
         }
     }
 
-    /// The lock file path this guard flocked.
+    /// Whether the profile has artifacts that may need recovery.
+    /// Readers can use this to avoid creating a lock file on a clean
+    /// profile. Writers must acquire the lock regardless of this result.
+    pub fn recovery_pending(home: &Path) -> Result<bool, ConfigError> {
+        super::aux_pair::recovery_pending(home)
+    }
+
+    /// Publish both profile files as one recoverable generation under
+    /// this guard. The bytes must come from reads made after acquisition.
+    /// Consuming the guard ends the transaction even when publication
+    /// fails, so a subsequent write must acquire and recover again.
+    pub fn publish_aux_pair(self, env: &[u8], config: &[u8]) -> Result<(), ConfigError> {
+        let home = self.path.parent().expect("config lock has a parent");
+        super::aux_pair::publish_aux_pair(home, env, config, false)
+    }
+
+    /// The lock file path this guard owns.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -164,7 +194,7 @@ impl ConfigWriteLock {
 
 impl Drop for ConfigWriteLock {
     fn drop(&mut self) {
-        flock_unlock(&self.file);
+        unlock(&self.file);
     }
 }
 
@@ -279,21 +309,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_flock_refuses_second_acquire_and_release_frees_it() {
+    fn held_writer_lock_refuses_second_acquire_and_release_frees_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let _first = ConfigWriteLock::acquire(dir.path()).expect("first lock");
-        // Same process, separate open file description: flock
-        // still conflicts, so the second acquire must refuse
-        // after the patience budget naming the lock holder.
+        let first = ConfigWriteLock::acquire(dir.path()).expect("first lock");
+        // A second handle in the same process still conflicts and
+        // gets a bounded refusal while the first owns the lock.
+        let started = Instant::now();
         let err = ConfigWriteLock::acquire(dir.path()).expect_err("second must refuse");
         let text = err.to_string();
+        assert!(started.elapsed() >= LOCK_PATIENCE);
         assert!(text.contains("locked by another writer"), "{text}");
         assert!(text.contains("Nothing was changed."), "{text}");
-        assert!(text.contains(&std::process::id().to_string()), "{text}");
-        // Drop released the flock (file itself is never unlinked).
-        drop(_first);
+        // A Windows byte-range lock can prevent reading the holder stamp.
+        #[cfg(unix)]
+        assert!(
+            text.contains(&format!("held by pid {}", std::process::id())),
+            "{text}"
+        );
+        drop(first);
         assert!(config_write_lock_path(dir.path()).exists());
         let _again = ConfigWriteLock::acquire(dir.path()).expect("reacquire after drop");
+    }
+
+    #[test]
+    fn waiting_writer_acquires_after_the_holder_releases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let held = ConfigWriteLock::acquire(dir.path()).expect("first lock");
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let home = dir.path().to_path_buf();
+        let contender = std::thread::spawn(move || {
+            acquired_tx
+                .send(ConfigWriteLock::acquire(&home))
+                .expect("report result");
+        });
+        assert!(matches!(
+            acquired_rx.recv_timeout(LOCK_POLL * 3),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(held);
+        let _acquired = acquired_rx
+            .recv_timeout(LOCK_PATIENCE)
+            .expect("waiting writer finished")
+            .expect("waiting writer got the lock");
+        contender.join().expect("contender thread");
     }
 
     #[test]

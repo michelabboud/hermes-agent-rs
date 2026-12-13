@@ -41,10 +41,12 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
 
+mod aux_pair;
 pub mod file_backend;
 pub mod migrations;
 pub mod write_lock;
 
+pub use aux_pair::{AUX_MANIFEST_NAME, AUX_MANIFEST_TEMP};
 pub use file_backend::FileConfigStore;
 pub use hermes_yaml::YamlError;
 pub use migrations::{
