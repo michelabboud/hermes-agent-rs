@@ -169,7 +169,8 @@ fn coerce_timestamp(value: f64, fallback: f64) -> f64 {
 
 /// Keep-existing session upsert (Python `insert_session_row_in_transaction`,
 /// contract-fields subset). `model`/`user_id`/`session_key`/
-/// `parent_session_id` fill only NULLs; `cwd` fills an unset value;
+/// `parent_session_id` fill only NULLs; `cwd` fills an unset value
+/// when the caller supplies a directory for existing sessions;
 /// `source` replaces only the
 /// `unknown` accounting placeholder; `created_source` follows the
 /// unset-values rule (`''`/`unknown`/`local` never stamp over a real
@@ -183,7 +184,7 @@ const ENSURE_SESSION_SQL: &str = r#"INSERT INTO sessions (
     user_id = COALESCE(sessions.user_id, excluded.user_id),
     session_key = COALESCE(sessions.session_key, excluded.session_key),
     parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
-    cwd = COALESCE(NULLIF(sessions.cwd, ''), excluded.cwd, sessions.cwd),
+    cwd = COALESCE(NULLIF(sessions.cwd, ''), ?9, sessions.cwd),
     created_source = CASE WHEN COALESCE(sessions.created_source, '') IN ('', 'unknown', 'local')
         THEN COALESCE(NULLIF(excluded.created_source, 'local'), sessions.created_source)
         ELSE sessions.created_source END"#;
@@ -390,6 +391,24 @@ impl StoreHolder {
         request: &EnsureSessionRequest,
         cwd: Option<&std::path::Path>,
     ) -> StoreResult<SessionRecord> {
+        self.ensure_session_with_cwd_update(request, cwd, cwd)
+    }
+
+    /// Ensure the session, recording the directory only on insertion.
+    pub fn ensure_session_with_initial_cwd(
+        &self,
+        request: &EnsureSessionRequest,
+        cwd: Option<&std::path::Path>,
+    ) -> StoreResult<SessionRecord> {
+        self.ensure_session_with_cwd_update(request, cwd, None)
+    }
+
+    fn ensure_session_with_cwd_update(
+        &self,
+        request: &EnsureSessionRequest,
+        initial_cwd: Option<&std::path::Path>,
+        existing_cwd: Option<&std::path::Path>,
+    ) -> StoreResult<SessionRecord> {
         if request.session_id.as_str().is_empty() {
             return Err(invalid_input("session_id must be non-empty"));
         }
@@ -430,7 +449,8 @@ impl StoreHolder {
                     request.parent_session_id.as_ref().map(|id| id.as_str()),
                     request.model,
                     now_epoch(),
-                    cwd.map(|dir| dir.to_string_lossy()),
+                    initial_cwd.map(|dir| dir.to_string_lossy()),
+                    existing_cwd.map(|dir| dir.to_string_lossy()),
                 ],
             )?;
             stored_session_record(conn, &session_id, created)

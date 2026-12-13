@@ -4098,6 +4098,7 @@ pub(crate) fn clone_context(ctx: &ChatContext) -> ChatContext {
         compression_threshold: ctx.compression_threshold,
         gate_registry: ctx.gate_registry.clone(),
         gate_workspace: ctx.gate_workspace.clone(),
+        workspace_selected: ctx.workspace_selected,
         proactive_cooldown: ctx.proactive_cooldown.clone(),
     }
 }
@@ -15097,18 +15098,12 @@ fn handle_tui_command(
                 let sid = hermes_contracts::SessionId::new(effective_session.clone());
                 // The session row may not exist until the first turn
                 // seeds it; create it so /title works before then.
-                use hermes_store::SessionRepo as _;
-                let _ = ctx
-                    .store
-                    .ensure_session(&hermes_contracts::EnsureSessionRequest {
-                        session_id: sid.clone(),
-                        source: "cli".to_owned(),
-                        parent_session_id: None,
-                        model: None,
-                        user_id: None,
-                        session_key: None,
-                    });
-                match ctx.store.set_session_title(&sid, arg) {
+                let result = ensure_tui_chat_session(ctx, &sid).and_then(|()| {
+                    ctx.store
+                        .set_session_title(&sid, arg)
+                        .map_err(|e| e.to_string())
+                });
+                match result {
                     Ok(()) => app.push_system(&[format!("Title set to: {arg}")]),
                     Err(e) => app.push_system(&[format!("Cannot set title: {e}")]),
                 }
@@ -18278,6 +18273,14 @@ fn dispatch_slash<W: Write>(
     }
 }
 
+fn ensure_tui_chat_session(
+    ctx: &ChatContext,
+    sid: &hermes_contracts::SessionId,
+) -> Result<(), String> {
+    let cwd = super::chat_session_cwd(ctx, sid)?;
+    super::ensure_chat_session(ctx, sid, "cli", cwd.as_deref())
+}
+
 /// Persist-then-flip YOLO (`/yolo`): the new bit lands in the
 /// effective session's `model_config.yolo_mode` (other keys
 /// preserved) before the shared state and status bar flip. A
@@ -18297,21 +18300,12 @@ fn apply_yolo_toggle(
     // The session row may not exist until the first turn seeds
     // it; create it so /yolo works before then (same keep-
     // existing upsert /title uses).
-    use hermes_store::SessionRepo as _;
-    let _ = ctx
-        .store
-        .ensure_session(&hermes_contracts::EnsureSessionRequest {
-            session_id: sid.clone(),
-            source: "cli".to_owned(),
-            parent_session_id: None,
-            model: None,
-            user_id: None,
-            session_key: None,
-        });
-    match ctx
-        .store
-        .set_session_model_config_key(&sid, "yolo_mode", serde_json::json!(desired))
-    {
+    let result = ensure_tui_chat_session(ctx, &sid).and_then(|()| {
+        ctx.store
+            .set_session_model_config_key(&sid, "yolo_mode", serde_json::json!(desired))
+            .map_err(|e| e.to_string())
+    });
+    match result {
         Ok(()) => {
             ctx.approvals.set_yolo(desired);
             app.yolo = ctx.approvals.effective_yolo();
@@ -18542,7 +18536,12 @@ fn fork_and_switch(
         }
     }
     let child_id = hermes_contracts::SessionId::new(fresh_session_id());
-    match ctx.store.fork_session(&sid, &child_id, title, through) {
+    let result = super::chat_session_cwd(ctx, &child_id).and_then(|cwd| {
+        ctx.store
+            .fork_session_with_cwd(&sid, &child_id, title, through, cwd.as_deref())
+            .map_err(|e| e.to_string())
+    });
+    match result {
         Ok(record) => {
             let child = child_id.as_str().to_owned();
             let label = title.map(str::to_owned).unwrap_or_else(|| child.clone());
@@ -20918,6 +20917,42 @@ fn record_cron_result(
     });
 }
 
+fn settle_cron_turn(app: &mut App, home: &Path, result: Result<&ChatTurnCompletion, &str>) {
+    if let Some(pending) = app.pending_cron_run.take() {
+        let (delivered, error) = match result {
+            Ok(Ok((turn, _))) if turn.completed() => (true, None),
+            Ok(Ok((turn, _))) => (false, turn.completed_reply().err()),
+            Ok(Err(error)) => (false, Some(error.clone())),
+            Err(cancelled) => (false, Some(cancelled.to_owned())),
+        };
+        record_cron_result(
+            app.cron_work.as_mut().expect("cron task set"),
+            home.to_path_buf(),
+            pending,
+            delivered,
+            error,
+        );
+    }
+}
+
+const CRON_TUI_EXIT_CANCELLED: &str = "cancelled: TUI exited before the turn completed";
+
+fn settle_cron_turn_on_exit(
+    app: &mut App,
+    home: &Path,
+    turn_rx: &mut mpsc::Receiver<ChatTurnCompletion>,
+    cancelled: bool,
+) {
+    if app.pending_cron_run.is_some() {
+        let queued = if cancelled {
+            None
+        } else {
+            turn_rx.try_recv().ok()
+        };
+        settle_cron_turn(app, home, queued.as_ref().ok_or(CRON_TUI_EXIT_CANCELLED));
+    }
+}
+
 /// Order-sensitive wake-channel drain for `/wake` transcripts:
 /// idle + free submit slot takes the text; busy ignores it with a
 /// notice outcome (never queued behind a running turn silently);
@@ -21434,20 +21469,11 @@ async fn run_loop<W: Write>(
                     _ => None,
                 };
                 let driver_ok = driver_reply.is_some();
-                let cron_settle = if app.pending_cron_run.is_some() {
-                    if suppressed || interrupted_now {
-                        Some((false, Some("cancelled".to_owned())))
-                    } else {
-                        match &maybe_turn {
-                            Some(Ok((turn, _))) if turn.completed() => Some((true, None)),
-                            Some(Ok((turn, _))) => Some((false, turn.completed_reply().err())),
-                            Some(Err(error)) => Some((false, Some(error.clone()))),
-                            None => None,
-                        }
-                    }
-                } else {
-                    None
-                };
+                if suppressed || interrupted_now {
+                    settle_cron_turn(&mut app, &ctx.profile_home, Err("cancelled"));
+                } else if let Some(result) = &maybe_turn {
+                    settle_cron_turn(&mut app, &ctx.profile_home, Ok(result));
+                }
                 match maybe_turn {
                     Some(Ok((turn, used))) if !suppressed => {
                         if let Some(reply) = turn.reply_text() {
@@ -21477,19 +21503,6 @@ async fn run_loop<W: Write>(
                     // The sender half is held for the whole loop, so
                     // a closed channel means the loop cannot go on.
                     None => break 'outer,
-                }
-                // `/cron run` settle: record the manual claim's
-                // outcome now that its turn's result has landed.
-                if let Some((delivered, error)) = cron_settle
-                    && let Some(pending) = app.pending_cron_run.take()
-                {
-                    record_cron_result(
-                        app.cron_work.as_mut().expect("cron task set"),
-                        ctx.profile_home.clone(),
-                        pending,
-                        delivered,
-                        error,
-                    );
                 }
                 // `--once` restore: the armed turn's result has
                 // landed (completed, failed, or cancelled).
@@ -21809,30 +21822,13 @@ async fn run_loop<W: Write>(
     if let Some(token) = current_cancel.take() {
         token.cancel();
     }
+    settle_cron_turn_on_exit(
+        &mut app,
+        &ctx.profile_home,
+        &mut turn_rx,
+        turn_interrupted || pending_steer.is_some() || force_pending.is_some(),
+    );
     let mut cron_work = app.cron_work.take().expect("cron task set");
-    let cancelled = || Some("cancelled: TUI exited before the turn completed".to_owned());
-    if let Some(pending) = app.pending_cron_run.take() {
-        let (delivered, error) = match turn_rx.try_recv() {
-            Ok(Ok(_))
-                if !turn_interrupted && pending_steer.is_none() && force_pending.is_none() =>
-            {
-                (true, None)
-            }
-            Ok(Err(error))
-                if !turn_interrupted && pending_steer.is_none() && force_pending.is_none() =>
-            {
-                (false, Some(error))
-            }
-            _ => (false, cancelled()),
-        };
-        record_cron_result(
-            &mut cron_work,
-            ctx.profile_home.clone(),
-            pending,
-            delivered,
-            error,
-        );
-    }
     disarm_wake_listener(&mut app);
     shutdown.store(true, Ordering::SeqCst);
     drop(key_rx);
@@ -21849,7 +21845,7 @@ async fn run_loop<W: Write>(
                     ctx.profile_home.clone(),
                     pending,
                     false,
-                    cancelled(),
+                    Some(CRON_TUI_EXIT_CANCELLED.to_owned()),
                 );
             }
             Ok(CronWorkEvent::Started(Err(error))) => eprintln!("{error}"),
@@ -23160,6 +23156,7 @@ mod tests {
             compression_threshold: None,
             gate_registry: None,
             gate_workspace: None,
+            workspace_selected: false,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -26066,6 +26063,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tui_quit_settles_the_queued_cron_turn_outcome() {
+        use hermes_agent::TurnResult;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let db = dir.path().join("cron.db");
+        let now = jiff::ZonedDateTime::now();
+        let completed = || TurnResult::completed("done".to_owned(), 1, "text_response", 2);
+        let cases = [
+            (Some(completed()), false, None),
+            (
+                Some(TurnResult::failed(
+                    "provider refused".to_owned(),
+                    1,
+                    "error",
+                    1,
+                )),
+                false,
+                Some("provider refused"),
+            ),
+            (
+                Some(TurnResult {
+                    interrupted: false,
+                    turn_exit_reason: hermes_agent::REASON_TRUNCATED.to_owned(),
+                    ..TurnResult::interrupted(Some("partial".to_owned()), 1, 2)
+                }),
+                false,
+                Some("turn incomplete: truncated"),
+            ),
+            (
+                Some(TurnResult::interrupted(Some("partial".to_owned()), 1, 2)),
+                false,
+                Some("turn incomplete: interrupted"),
+            ),
+            (Some(completed()), true, Some(CRON_TUI_EXIT_CANCELLED)),
+            (None, false, Some(CRON_TUI_EXIT_CANCELLED)),
+        ];
+        for (result, cancelled, expected_error) in cases {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            let job = store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test job",
+                    ),
+                    &now,
+                )
+                .unwrap();
+            drop(store);
+            let mut app = App::new("default");
+            app.cron_work = Some(tokio::task::JoinSet::new());
+            assert!(matches!(
+                run_cmd(&mut app, &ctx, &format!("/cron run {}", job.id)),
+                SlashOutcome::Handled
+            ));
+            let event = app.cron_work.as_mut().unwrap().join_next().await;
+            let Some(Ok(CronWorkEvent::Started(Ok((_, pending))))) = event else {
+                panic!("cron job must be claimed before quitting");
+            };
+            app.pending_cron_run = Some(pending);
+
+            let (tx, mut rx) = mpsc::channel(1);
+            if let Some(raw) = result {
+                let turn = crate::ChatTurnResult {
+                    raw,
+                    persistence_error: None,
+                };
+                assert!(tx.try_send(Ok((turn, None))).is_ok());
+            }
+            settle_cron_turn_on_exit(&mut app, dir.path(), &mut rx, cancelled);
+            assert!(matches!(
+                app.cron_work.as_mut().unwrap().join_next().await,
+                Some(Ok(CronWorkEvent::Notice(lines))) if lines.is_empty()
+            ));
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            let attempts = store.list_attempts(&job.id).unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].error.as_deref(), expected_error);
+            let expected_status = if expected_error.is_some() {
+                "failed"
+            } else {
+                "delivered"
+            };
+            assert_eq!(attempts[0].status, expected_status);
+        }
+    }
+
+    #[tokio::test]
     async fn tui_cron_run_waits_for_claim_and_settlement_in_background() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
@@ -27193,7 +27278,8 @@ mod tests {
     #[test]
     fn rewind_fork_and_branch_fork_into_new_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = test_ctx(dir.path());
+        let mut ctx = test_ctx(dir.path());
+        ctx.gate_workspace = Some(dir.path().to_path_buf());
         seed_exchanges(
             &ctx,
             "test-session",
@@ -27228,6 +27314,18 @@ mod tests {
             store.session_title(&child2).expect("title lookup"),
             Some("my title".to_owned())
         );
+        for id in [&child, &child2] {
+            let cwd: String = store
+                .with_connection(|conn| {
+                    Ok(
+                        conn.query_row("SELECT cwd FROM sessions WHERE id = ?1", [id], |row| {
+                            row.get(0)
+                        })?,
+                    )
+                })
+                .expect("new fork has a workspace before its first turn");
+            assert_eq!(Path::new(&cwd), dir.path());
+        }
         // Empty parent refuses honestly.
         let dir2 = tempfile::tempdir().expect("tempdir");
         let ctx2 = test_ctx(dir2.path());
@@ -29265,7 +29363,17 @@ mod tests {
     #[test]
     fn kanban_dispatch_tick_claims_and_settles_failed_turn() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = test_ctx(dir.path());
+        let mut ctx = test_ctx(dir.path());
+        // Build the real transport but exhaust the turn budget before it can
+        // make a request, leaving the worker's persisted session available.
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars([(
+            "OPENAI_API_KEY",
+            "test-key",
+        )]);
+        ctx.secrets = Arc::new(crate::ProfileSecrets::load(&env, dir.path(), None));
+        ctx.max_turns = Some(0);
+        ctx.gate_workspace = Some(dir.path().to_path_buf());
+        ctx.workspace_selected = true;
         let mut app = App::new("default");
         // Missing board: honest line, nothing spawned.
         run_cmd(&mut app, &ctx, "/kanban dispatch");
@@ -29274,9 +29382,7 @@ mod tests {
             "{}",
             joined(&app)
         );
-        // Seed one ready task; the worker turn cannot reach a
-        // provider in tests (no key), so the tick settles it
-        // failed through the kernel booking path.
+        // The incomplete turn is settled through the kernel booking path.
         let db = hermes_kanban::KanbanDb::open(&dir.path().join("kanban.db")).expect("board");
         let task = db
             .create_task(
@@ -29301,6 +29407,21 @@ mod tests {
             after.status,
             hermes_kanban::TaskStatus::Running,
             "settled task must not stay running"
+        );
+        let session_id = format!("kanban-{}", task.id);
+        let (source, created_source, cwd): (String, String, Option<String>) = ctx
+            .store
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT source, created_source, cwd FROM sessions WHERE id = ?1",
+                    [&session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .expect("worker session persisted");
+        assert_eq!(
+            (source.as_str(), created_source.as_str(), cwd),
+            ("kanban", "kanban", None)
         );
     }
 
