@@ -277,19 +277,40 @@ fn read_monitor_snapshot(home: &Path, job_id: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_default()
 }
 
-/// Persist one detection (snapshot + hash stamp) BEFORE the agent
-/// turn runs — Python `_persist_monitor_state`: detection time is
-/// the state boundary, so a failed agent run never re-alerts on
-/// the same content. Snapshot write failures warn on stderr and
-/// do not block the stamp (upstream logs both independently); a
-/// store failure is returned.
-pub fn persist_monitor_state(
+/// Persist the hash before replacing its best-effort output snapshot.
+/// Wait for the writer on a blocking worker so cron turns can keep running.
+pub async fn persist_monitor_state(
     home: &Path,
     job_id: &str,
     hash: &str,
     output: &str,
     changed_ts: i64,
 ) -> Result<(), String> {
+    let home = home.to_path_buf();
+    let job_id = job_id.to_owned();
+    let hash = hash.to_owned();
+    let output = output.to_owned();
+    tokio::task::spawn_blocking(move || {
+        persist_monitor_state_blocking(&home, &job_id, &hash, &output, changed_ts)
+    })
+    .await
+    .map_err(|e| format!("monitor state write task failed: {e}"))?
+}
+
+fn persist_monitor_state_blocking(
+    home: &Path,
+    job_id: &str,
+    hash: &str,
+    output: &str,
+    changed_ts: i64,
+) -> Result<(), String> {
+    let now = jiff::Timestamp::new(changed_ts, 0)
+        .map_err(|e| e.to_string())?
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+    let store = CronStore::open_interactive(&home.join("cron.db")).map_err(|e| e.to_string())?;
+    store
+        .set_monitor_state(job_id, hash, changed_ts, &now)
+        .map_err(|e| e.to_string())?;
     match verified_job_output_dir(home, job_id) {
         Ok(dir) => {
             let path = dir.join(MONITOR_SNAPSHOT_FILENAME);
@@ -301,13 +322,6 @@ pub fn persist_monitor_state(
             eprintln!("hermes-agent cron: monitor snapshot dir refused for {job_id}: {e}");
         }
     }
-    let now = jiff::Timestamp::new(changed_ts, 0)
-        .map_err(|e| e.to_string())?
-        .to_zoned_datetime(jiff::tz::TimeZone::UTC);
-    let store = CronStore::try_open(&home.join("cron.db")).map_err(|e| e.to_string())?;
-    store
-        .set_monitor_state(job_id, hash, changed_ts, &now)
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2198,13 +2212,11 @@ impl AgentCronRunner {
                     ..
                 } => {
                     let changed_ts = now.timestamp().as_second();
-                    if let Err(e) = persist_monitor_state(home, &job.id, &hash, &output, changed_ts)
-                    {
-                        eprintln!(
-                            "hermes-agent cron: monitor state persist failed for job {}: {e}",
-                            job.id
-                        );
-                    }
+                    persist_monitor_state(home, &job.id, &hash, &output, changed_ts)
+                        .await
+                        .map_err(|e| {
+                            format!("cannot record monitor change for job {}: {e}", job.id)
+                        })?;
                     extra_parts.push(context_block.clone());
                     monitor_block = Some(context_block);
                 }
@@ -3138,6 +3150,65 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_contention_preserves_snapshot_and_retries_change_on_next_tick() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let scripts = home.join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        let script = scripts.join("watch.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf alpha\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = home.join("cron.db");
+        let job = {
+            let store = CronStore::open(&db).unwrap();
+            let mut input = NewJob::prompt(crate::Schedule::interval(1).unwrap(), "watch");
+            input.monitor_script = Some("watch.sh".to_owned());
+            store.create_job(&input, &at(T0)).unwrap()
+        };
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = AgentCronRunner::new(
+            Arc::new(RecordingPort {
+                prompts: Arc::clone(&prompts),
+            }),
+            "test",
+        );
+
+        let first = runner.tick_profile(home, &at(T0 + 61)).await.unwrap();
+        assert_eq!(first[0].outcome, TurnTickOutcome::Delivered);
+        let old = jobs_fresh(home, &job.id).unwrap();
+        let snapshot = read_monitor_snapshot(home, &job.id);
+        assert_eq!(snapshot, "alpha");
+        std::fs::write(&script, "#!/bin/sh\nprintf beta\n").unwrap();
+
+        let held = crate::try_acquire_writer_lock(&db).unwrap();
+        let (release, until) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = until.recv_timeout(Duration::from_secs(7));
+            drop(held);
+        });
+        let refused = runner.tick_profile(home, &at(T0 + 122)).await.unwrap();
+        drop(release);
+        worker.join().unwrap();
+        assert_eq!(refused[0].outcome, TurnTickOutcome::AssembleFailed);
+        assert!(refused[0].error.as_deref().unwrap().contains("writer lock"));
+        assert!(refused[0].attempt_id.is_none());
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        let unchanged = jobs_fresh(home, &job.id).unwrap();
+        assert_eq!(unchanged.monitor_hash, old.monitor_hash);
+        assert_eq!(unchanged.next_due_ts, old.next_due_ts);
+        assert_eq!(read_monitor_snapshot(home, &job.id), snapshot);
+
+        let retried = runner.tick_profile(home, &at(T0 + 123)).await.unwrap();
+        assert_eq!(retried[0].outcome, TurnTickOutcome::Delivered);
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("-alpha"));
+        assert!(prompts[1].contains("+beta"));
+    }
+
     #[tokio::test]
     async fn monitor_script_fires_only_on_change_and_failure_keeps_hash() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3308,7 +3379,9 @@ mod tests {
         let MonitorOutcome::Changed { hash, output, .. } = first else {
             unreachable!()
         };
-        persist_monitor_state(home, &created.id, &hash, &output, T0 + 60).expect("persist");
+        persist_monitor_state(home, &created.id, &hash, &output, T0 + 60)
+            .await
+            .expect("persist");
         let stamped = {
             let store = CronStore::open(&home.join("cron.db")).expect("store");
             store.get_job(&created.id).expect("get").expect("row")

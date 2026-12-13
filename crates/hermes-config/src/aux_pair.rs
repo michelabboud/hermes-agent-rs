@@ -129,9 +129,21 @@ fn aux_recovery_err(home: &Path, detail: impl std::fmt::Display) -> ConfigError 
     }
 }
 
-/// Restore one prior destination from its backup, verified:
-/// backup bytes are staged to a rollback sibling, renamed over
-/// the destination, and the destination is re-read and compared.
+#[cfg(unix)]
+use std::os::unix::fs::symlink as aux_symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as aux_symlink;
+
+#[cfg(not(any(unix, windows)))]
+fn aux_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cannot stage an auxiliary symlink on this platform",
+    ))
+}
+
+/// Restore one prior destination by renaming a rollback sibling over it.
+/// Symlink backups record the link itself. Older backups are regular files.
 /// The caller (`cleanup_aux_artifacts`) drops the backups only
 /// after the full pair rollback succeeds, keeping recovery
 /// retryable if the second file fails after the first restores.
@@ -140,6 +152,33 @@ fn restore_aux_backup(home: &Path, name: &str) -> Result<(), String> {
     let dest = home.join(name);
     let backup = home.join(aux_backup_name(name));
     let rollback = home.join(aux_rollback_name(name));
+    let meta = std::fs::symlink_metadata(&backup)
+        .map_err(|e| format!("inspect backup for {name}: {e}"))?;
+    if meta.is_symlink() {
+        let link =
+            std::fs::read_link(&backup).map_err(|e| format!("read backup link for {name}: {e}"))?;
+        if std::fs::read_link(&dest).is_ok_and(|current| current == link) {
+            return Ok(());
+        }
+        remove_aux_artifact(&rollback)
+            .map_err(|e| format!("clear rollback staging for {name}: {e}"))?;
+        aux_symlink(&link, &rollback)
+            .map_err(|e| format!("stage rollback link for {name}: {e}"))?;
+        std::fs::rename(&rollback, &dest)
+            .map_err(|e| format!("rollback rename for {name}: {e}"))?;
+        let landed = std::fs::read_link(&dest)
+            .map_err(|e| format!("verify rollback link for {name}: {e}"))?;
+        return if landed == link {
+            Ok(())
+        } else {
+            Err(format!("rollback link verification mismatch for {name}"))
+        };
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "backup for {name} is not a regular file or symlink"
+        ));
+    }
     let bytes = std::fs::read(&backup).map_err(|e| format!("read backup for {name}: {e}"))?;
     let default_mode = if name == ".env" { 0o600 } else { 0o644 };
     let mode = aux_target_mode(&backup, default_mode);
@@ -161,6 +200,14 @@ fn restore_aux_backup(home: &Path, name: &str) -> Result<(), String> {
 fn rollback_aux_pair(home: &Path, generation: &mut AuxGeneration) -> Result<(), String> {
     let existed = [generation.env_existed, generation.config_existed];
     for (name, existed) in AUX_PAIR_NAMES.into_iter().zip(existed) {
+        // A remaining stage means this destination was never switched.
+        // That also preserves links in older journals with byte-only backups.
+        if std::fs::symlink_metadata(home.join(name)).is_ok_and(|meta| meta.is_symlink())
+            && aux_artifact_exists(&home.join(aux_staged_name(name)))
+                .map_err(|e| format!("inspect staging for {name}: {e}"))?
+        {
+            continue;
+        }
         if existed {
             restore_aux_backup(home, name)?;
         } else {
@@ -344,9 +391,15 @@ pub(super) fn publish_aux_pair(
                 mode.unwrap_or(original_mode),
                 mode.is_some(),
             )?;
-            match std::fs::read(&dest) {
-                Ok(old) => {
-                    stage_aux_file(&home.join(aux_backup_name(name)), &old, original_mode, true)?;
+            let backup = home.join(aux_backup_name(name));
+            match std::fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_symlink() => {
+                    aux_symlink(&std::fs::read_link(&dest)?, &backup)?;
+                    existed[index] = true;
+                }
+                Ok(_) => {
+                    let old = std::fs::read(&dest)?;
+                    stage_aux_file(&backup, &old, original_mode, true)?;
                     existed[index] = true;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -513,6 +566,80 @@ mod tests {
                 !home.join(artifact).exists(),
                 "no leftover publish artifact: {artifact}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aux_pair_rollback_preserves_and_restores_relative_symlinks() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let env_link = home.join(".env");
+        let config_link = home.join("config.yaml");
+        std::fs::write(home.join("original-env"), b"ORIGINAL=1\n").unwrap();
+        std::fs::write(home.join("original-config"), b"model: prior\n").unwrap();
+        aux_symlink(Path::new("original-env"), &env_link).unwrap();
+        aux_symlink(Path::new("original-config"), &config_link).unwrap();
+        let inode = std::fs::symlink_metadata(&config_link).unwrap().ino();
+        let _lock = ConfigWriteLock::acquire(home).unwrap();
+
+        let error = publish_aux_pair(home, b"NEXT=1\n", b"model: next\n", [None; 2], true)
+            .expect_err("second rename fails after the first changed its destination");
+        assert!(error.to_string().contains("previous pair is intact"));
+        assert_eq!(
+            std::fs::read_link(&env_link).unwrap(),
+            Path::new("original-env")
+        );
+        assert_eq!(
+            std::fs::read_link(&config_link).unwrap(),
+            Path::new("original-config")
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&config_link).unwrap().ino(),
+            inode
+        );
+        assert_eq!(
+            std::fs::read(home.join("original-env")).unwrap(),
+            b"ORIGINAL=1\n"
+        );
+        assert_eq!(
+            std::fs::read(home.join("original-config")).unwrap(),
+            b"model: prior\n"
+        );
+        assert_no_aux_artifacts(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aux_legacy_journals_preserve_unpublished_links_and_never_write_through_new_links() {
+        for has_manifest in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let env = home.join(".env");
+            let config = home.join("config.yaml");
+            std::fs::write(home.join("original-config"), b"model: prior\n").unwrap();
+            std::fs::write(home.join("unrelated"), b"leave intact").unwrap();
+            aux_symlink(Path::new("original-config"), &config).unwrap();
+            aux_symlink(Path::new("unrelated"), &env).unwrap();
+            std::fs::write(home.join(aux_backup_name(".env")), b"ORIGINAL=1\n").unwrap();
+            std::fs::write(home.join(aux_backup_name("config.yaml")), b"model: prior\n").unwrap();
+            std::fs::write(home.join(aux_staged_name("config.yaml")), b"model: next\n").unwrap();
+            if has_manifest {
+                seed_prepared_manifest(home, true, true);
+            }
+            let _lock = ConfigWriteLock::acquire(home).unwrap();
+            assert_eq!(
+                std::fs::read_link(config).unwrap(),
+                Path::new("original-config")
+            );
+            assert!(std::fs::symlink_metadata(&env).unwrap().is_file());
+            assert_eq!(std::fs::read(env).unwrap(), b"ORIGINAL=1\n");
+            assert_eq!(
+                std::fs::read(home.join("unrelated")).unwrap(),
+                b"leave intact"
+            );
+            assert_no_aux_artifacts(home);
         }
     }
 

@@ -137,6 +137,7 @@ const SENSITIVE_DIR_PARTS: &[&str] = &[".ssh", ".aws", ".gnupg", "mcp-tokens"];
 /// The daemon's own database files: reads allowed (own profile), writes
 /// and deletes refused through the file browser.
 const OWN_DB_BASENAMES: &[&str] = &["state.db", "cron.db"];
+const RESTORE_PARTIAL_PREFIX: &str = ".hermes-partial-";
 
 fn is_sensitive_filename(name: &str) -> bool {
     let lowered = name.to_lowercase();
@@ -164,10 +165,10 @@ fn is_sensitive_path(path: &Path) -> bool {
         return true;
     }
     path.components().any(|c| match c {
-        Component::Normal(part) => part
-            .to_str()
-            .map(|s| SENSITIVE_DIR_PARTS.contains(&s.to_lowercase().as_str()))
-            .unwrap_or(false),
+        Component::Normal(part) => {
+            let name = part.to_string_lossy().to_lowercase();
+            name.starts_with(RESTORE_PARTIAL_PREFIX) || SENSITIVE_DIR_PARTS.contains(&name.as_str())
+        }
         _ => false,
     })
 }
@@ -375,13 +376,27 @@ fn lexical_candidate(root: &Path, raw: Option<&str>) -> ApiResult<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ManagedAccess {
+    Read,
+    WriteExisting,
+    WriteAllowMissing,
+}
+
 /// Resolve `raw` under canonical `root`. Existing paths are fully
 /// canonicalized (symlink escapes become 403). For writes of not-yet
 /// existing paths the nearest existing ancestor is canonicalized and
 /// the remaining tail appended, then the prefix is re-checked.
-fn resolve_under(root: &Path, raw: Option<&str>, for_write: bool) -> ApiResult<PathBuf> {
+fn resolve_under(root: &Path, raw: Option<&str>, access: ManagedAccess) -> ApiResult<PathBuf> {
     let candidate = lexical_candidate(root, raw)?;
-    if !for_write || candidate.exists() {
+    let check = |target: &Path| match access {
+        ManagedAccess::Read => refuse_sensitive(target),
+        ManagedAccess::WriteExisting | ManagedAccess::WriteAllowMissing => {
+            refuse_sensitive_write(root, target)
+        }
+    };
+    check(&candidate)?;
+    if !matches!(access, ManagedAccess::WriteAllowMissing) || candidate.exists() {
         let resolved = candidate.canonicalize().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 not_found("Path not found")
@@ -392,6 +407,7 @@ fn resolve_under(root: &Path, raw: Option<&str>, for_write: bool) -> ApiResult<P
         if !resolved.starts_with(root) {
             return Err(forbidden("Path outside managed files root"));
         }
+        check(&resolved)?;
         return Ok(resolved);
     }
     // Write path that does not exist yet: canonicalize the nearest
@@ -422,6 +438,7 @@ fn resolve_under(root: &Path, raw: Option<&str>, for_write: bool) -> ApiResult<P
     if !resolved.starts_with(root) {
         return Err(forbidden("Path outside managed files root"));
     }
+    check(&resolved)?;
     Ok(resolved)
 }
 
@@ -435,13 +452,12 @@ fn refuse_sensitive(target: &Path) -> ApiResult<()> {
 
 /// Refuse writes/deletes on credentials, daemon databases and chat staging.
 fn refuse_sensitive_write(root: &Path, target: &Path) -> ApiResult<()> {
-    if target
-        .strip_prefix(root)
-        .ok()
-        .and_then(|relative| relative.iter().next())
-        .and_then(|part| part.to_str())
-        .is_some_and(|part| part.eq_ignore_ascii_case(CHAT_UPLOAD_DIR))
-    {
+    if target.strip_prefix(root).is_ok_and(|relative| {
+        relative.iter().any(|part| {
+            part.to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(CHAT_UPLOAD_DIR))
+        })
+    }) {
         return Err(forbidden(
             "Writing to the chat upload directory is not allowed",
         ));
@@ -527,7 +543,7 @@ fn entry_json(root: &Path, path: &Path) -> Option<Value> {
             return None;
         }
     };
-    if !resolved.starts_with(root) {
+    if !resolved.starts_with(root) || is_sensitive_path(&resolved) {
         return None;
     }
     let meta = std::fs::metadata(&resolved).ok()?;
@@ -639,7 +655,11 @@ pub async fn list_files(State(state): State<DashboardState>, uri: Uri) -> Respon
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, params.get("path").map(String::as_str), false) {
+    let target = match resolve_under(
+        &root,
+        params.get("path").map(String::as_str),
+        ManagedAccess::Read,
+    ) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -695,8 +715,11 @@ fn resolve_readable_file(
     params: &BTreeMap<String, String>,
 ) -> ApiResult<(PathBuf, PathBuf)> {
     let root = canonical_root(state, query_profile(params).as_deref())?;
-    let target = resolve_under(&root, params.get("path").map(String::as_str), false)?;
-    refuse_sensitive(&target)?;
+    let target = resolve_under(
+        &root,
+        params.get("path").map(String::as_str),
+        ManagedAccess::Read,
+    )?;
     Ok((root, target))
 }
 
@@ -752,8 +775,7 @@ fn resolve_write_target(
     overwrite: bool,
 ) -> ApiResult<(PathBuf, PathBuf)> {
     let root = canonical_root(state, profile)?;
-    let target = resolve_under(&root, Some(raw_path), true)?;
-    refuse_sensitive_write(&root, &target)?;
+    let target = resolve_under(&root, Some(raw_path), ManagedAccess::WriteAllowMissing)?;
     if target.exists() && target.is_dir() {
         return Err(err(
             StatusCode::CONFLICT,
@@ -1932,13 +1954,10 @@ pub async fn create_directory(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, Some(raw_path), true) {
+    let target = match resolve_under(&root, Some(raw_path), ManagedAccess::WriteAllowMissing) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = refuse_sensitive_write(&root, &target) {
-        return e;
-    }
     if target.exists() && !target.is_dir() {
         return err(StatusCode::CONFLICT, "A file already exists at that path");
     }
@@ -1962,13 +1981,10 @@ pub async fn delete_file(State(state): State<DashboardState>, Json(body): Json<V
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, Some(raw_path), false) {
+    let target = match resolve_under(&root, Some(raw_path), ManagedAccess::WriteExisting) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = refuse_sensitive_write(&root, &target) {
-        return e;
-    }
     if target == root {
         return bad("Cannot delete the managed files root");
     }
@@ -2008,7 +2024,11 @@ pub async fn fs_list(State(state): State<DashboardState>, uri: Uri) -> Response 
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, params.get("path").map(String::as_str), false) {
+    let target = match resolve_under(
+        &root,
+        params.get("path").map(String::as_str),
+        ManagedAccess::Read,
+    ) {
         Ok(t) => t,
         Err(e) => {
             if e.status() == StatusCode::NOT_FOUND {
@@ -2041,7 +2061,7 @@ pub async fn fs_list(State(state): State<DashboardState>, uri: Uri) -> Response 
         }
         // Symlink escapes are hidden, as in the managed listing.
         let resolved = match path.canonicalize() {
-            Ok(p) if p.starts_with(&root) => p,
+            Ok(p) if p.starts_with(&root) && !is_sensitive_path(&p) => p,
             Ok(_) => continue,
             Err(_) => path.clone(),
         };
@@ -2140,13 +2160,10 @@ pub async fn fs_write_text(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, Some(raw_path), true) {
+    let target = match resolve_under(&root, Some(raw_path), ManagedAccess::WriteAllowMissing) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = refuse_sensitive_write(&root, &target) {
-        return e;
-    }
     if content.len() > FS_TEXT_WRITE_MAX_BYTES {
         return err(StatusCode::PAYLOAD_TOO_LARGE, "Content too large");
     }
@@ -2193,15 +2210,12 @@ pub async fn fs_rename(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, Some(raw_path), false) {
+    let target = match resolve_under(&root, Some(raw_path), ManagedAccess::WriteExisting) {
         Ok(t) => t,
         Err(e) => return e,
     };
     if target == root {
         return bad("Cannot rename the managed files root");
-    }
-    if let Err(e) = refuse_sensitive_write(&root, &target) {
-        return e;
     }
     let parent = target.parent().expect("file inside root has a parent");
     let dest = parent.join(name);
@@ -2375,7 +2389,11 @@ pub async fn fs_git_root(State(state): State<DashboardState>, uri: Uri) -> Respo
         Ok(r) => r,
         Err(e) => return e,
     };
-    let target = match resolve_under(&root, params.get("path").map(String::as_str), false) {
+    let target = match resolve_under(
+        &root,
+        params.get("path").map(String::as_str),
+        ManagedAccess::Read,
+    ) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -5736,6 +5754,83 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[tokio::test]
+    async fn file_browser_hides_restore_partials_at_every_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let profile = dir.path().join("profiles/work");
+        std::fs::create_dir_all(profile.join(".hermes-partial-dir")).unwrap();
+        std::fs::write(profile.join(".hermes-partial-file"), b"fixture").unwrap();
+        std::fs::write(profile.join(".hermes-partial-dir/member"), b"fixture").unwrap();
+        std::fs::write(profile.join("notes.partial-1-2.md"), b"ordinary file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(".hermes-partial-file", profile.join("alias")).unwrap();
+
+        let listed =
+            body_json(list_files(State(state.clone()), uri("/api/files?path=profiles/work")).await)
+                .await;
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "notes.partial-1-2.md");
+        let listed = list_files(
+            State(state.clone()),
+            uri("/api/files?path=profiles/work/.hermes-partial-dir"),
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::FORBIDDEN);
+
+        for path in [
+            "profiles/work/.hermes-partial-file",
+            "profiles/work/.hermes-partial-dir/member",
+            #[cfg(unix)]
+            "profiles/work/alias",
+        ] {
+            let read = read_file(
+                State(state.clone()),
+                uri(&format!("/api/files/read?path={path}")),
+            )
+            .await;
+            let download = download_file(
+                State(state.clone()),
+                uri(&format!("/api/files/download?path={path}")),
+            )
+            .await;
+            let write = fs_write_text(
+                State(state.clone()),
+                uri("/api/fs/write-text"),
+                Json(json!({"path": path, "content": "replacement"})),
+            )
+            .await;
+            assert_eq!(read.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(download.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(write.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_browser_refuses_nested_profile_chat_upload_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let profile = dir.path().join("profiles/work");
+        std::fs::create_dir_all(profile.join(CHAT_UPLOAD_DIR)).unwrap();
+        let reserved = format!("profiles/work/{CHAT_UPLOAD_DIR}/pending.txt");
+        let ordinary = "profiles/work/pending.txt";
+        for (path, expected) in [
+            (reserved.as_str(), StatusCode::FORBIDDEN),
+            (ordinary, StatusCode::OK),
+        ] {
+            let response = fs_write_text(
+                State(state.clone()),
+                uri("/api/fs/write-text"),
+                Json(json!({"path": path, "content": "fixture"})),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{path}");
+        }
+        assert!(!dir.path().join(reserved).exists());
+        assert!(dir.path().join(ordinary).is_file());
     }
 
     #[tokio::test]

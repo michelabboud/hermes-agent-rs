@@ -1162,7 +1162,13 @@ async fn refresh_codex_judge_key_with(
         )
     };
     let tokens = exchange(&old_refresh).await;
-    match install_refreshed_codex_tokens(profile_home, &old_refresh, old_access.as_deref(), tokens)
+    match install_codex_refresh_off_thread(
+        profile_home.to_path_buf(),
+        old_refresh,
+        old_access,
+        tokens,
+    )
+    .await
     {
         Ok(key) => key,
         Err(error) => {
@@ -1172,14 +1178,52 @@ async fn refresh_codex_judge_key_with(
     }
 }
 
+/// Finish a token exchange on a dedicated thread. The agent's async
+/// interface does not require a particular runtime, and dropping the
+/// caller must still let a successful exchange persist its rotation.
+async fn install_codex_refresh_off_thread(
+    home: PathBuf,
+    old_refresh: String,
+    old_access: Option<String>,
+    tokens: Option<hermes_llm::CodexRefreshTokens>,
+) -> std::io::Result<Option<String>> {
+    let settled = crate::CancellationToken::new();
+    let notify = settled.clone().drop_guard();
+    let result = Arc::new(std::sync::Mutex::new(None));
+    let worker_result = Arc::clone(&result);
+    std::thread::Builder::new()
+        .name("codex-refresh-install".to_owned())
+        .spawn(move || {
+            let _notify = notify;
+            let installed =
+                install_refreshed_codex_tokens(&home, &old_refresh, old_access.as_deref(), tokens);
+            *worker_result.lock().expect("Codex install result lock") = Some(installed);
+        })?;
+    settled.cancelled().await;
+    result
+        .lock()
+        .expect("Codex install result lock")
+        .take()
+        .ok_or_else(|| std::io::Error::other("Codex refresh installation worker stopped"))?
+}
+
+const CODEX_REFRESH_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn install_refreshed_codex_tokens(
     profile_home: &Path,
     old_refresh: &str,
     old_access: Option<&str>,
     tokens: Option<hermes_llm::CodexRefreshTokens>,
 ) -> std::io::Result<Option<String>> {
-    let _lock = hermes_config::ConfigWriteLock::acquire(profile_home)
-        .map_err(|e| std::io::Error::other(format!("codex token persistence lock: {e}")))?;
+    let _lock = if tokens.is_some() {
+        hermes_config::ConfigWriteLock::acquire_with_timeout(
+            profile_home,
+            CODEX_REFRESH_INSTALL_TIMEOUT,
+        )
+    } else {
+        hermes_config::ConfigWriteLock::acquire(profile_home)
+    }
+    .map_err(|e| std::io::Error::other(format!("codex token persistence lock: {e}")))?;
     let Some(store) = hermes_store::auth_store::read_for_codex_refresh(profile_home)? else {
         return Ok(None);
     };
@@ -1195,7 +1239,15 @@ fn install_refreshed_codex_tokens(
             .filter(|_| current_access != old_access)
             .map(str::to_owned));
     };
-    // A concurrent login may have reused the refresh token we just spent.
+    // Only a rotation needs to replace a concurrent login that reused the grant.
+    if tokens
+        .refresh_token
+        .as_deref()
+        .is_none_or(|token| token == old_refresh)
+        && current_access != old_access
+    {
+        return Ok(current_access.map(str::to_owned));
+    }
     let refresh = tokens.refresh_token.as_deref().unwrap_or(old_refresh);
     write_codex_tokens(profile_home, store, &tokens.access_token, refresh)?;
     Ok(Some(tokens.access_token))
@@ -9121,6 +9173,63 @@ mod tests {
         })
         .await;
         assert!(access.is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_persists_rotation_after_lock_outlives_normal_patience() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        persist_codex_tokens(home, "old-access", "old-refresh").unwrap();
+        let held = hermes_config::ConfigWriteLock::acquire(home).unwrap();
+        let owned_home = home.to_path_buf();
+        let (exchanged, exchange_seen) = tokio::sync::oneshot::channel();
+        let mut refresh = tokio::spawn(async move {
+            refresh_codex_judge_key_with(&owned_home, async |_| {
+                exchanged.send(()).unwrap();
+                Some(hermes_llm::CodexRefreshTokens {
+                    access_token: "new-access".to_owned(),
+                    refresh_token: Some("new-refresh".to_owned()),
+                })
+            })
+            .await
+        });
+        exchange_seen.await.unwrap();
+        let started = std::time::Instant::now();
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("refresh gave up while the writer was held"),
+            () = tokio::time::sleep(Duration::from_millis(2300)) => {}
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held);
+
+        let access = tokio::time::timeout(Duration::from_secs(5), refresh)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(access.as_deref() == Some("new-access"));
+        assert!(read_codex_refresh_token(home).as_deref() == Some("new-refresh"));
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_without_rotation_keeps_concurrent_login_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        for returned_grant in [None, Some("same-grant")] {
+            persist_codex_tokens(home, "old-access", "same-grant").unwrap();
+            let access = refresh_codex_judge_key_with(home, async |refresh| {
+                persist_codex_tokens(home, "login-access", refresh).unwrap();
+                Some(hermes_llm::CodexRefreshTokens {
+                    access_token: "stale-exchange-access".to_owned(),
+                    refresh_token: returned_grant.map(str::to_owned),
+                })
+            })
+            .await;
+            assert!(access.as_deref() == Some("login-access"));
+            assert!(codex_oauth_key(home).as_deref() == Some("login-access"));
+            assert!(read_codex_refresh_token(home).as_deref() == Some("same-grant"));
+        }
     }
 
     #[tokio::test]

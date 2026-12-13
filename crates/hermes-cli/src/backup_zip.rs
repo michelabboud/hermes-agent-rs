@@ -129,13 +129,16 @@ const BACKUP_STAGE_DIR_PREFIX: &str = ".hermes-backup-stage-";
 const DB_STAGE_PREFIX: &str = ".backup-db-stage-";
 const PARTIAL_PREFIX: &str = ".hermes-partial-";
 
-/// Recognize both current staging names and siblings left by older backups
-/// and restores. Each can contain a private archive or an individual secret.
-pub(super) fn is_backup_temp_name(name: &str) -> bool {
-    if [PARTIAL_PREFIX, DB_STAGE_PREFIX, BACKUP_STAGE_DIR_PREFIX]
+/// Reserved staging names, including temporary directories.
+pub(super) fn is_backup_temp_dir_name(name: &str) -> bool {
+    [PARTIAL_PREFIX, DB_STAGE_PREFIX, BACKUP_STAGE_DIR_PREFIX]
         .iter()
         .any(|prefix| name.starts_with(prefix))
-    {
+}
+
+/// The old partial-sibling pattern applies only to file leaves.
+pub(super) fn is_backup_temp_file_name(name: &str) -> bool {
+    if is_backup_temp_dir_name(name) {
         return true;
     }
     let legacy_name = ["-wal", "-shm", "-journal"]
@@ -266,7 +269,7 @@ fn should_exclude_file(parts: &[String]) -> bool {
         return true;
     };
     EXCLUDED_NAMES.contains(&name.as_str())
-        || is_backup_temp_name(name)
+        || is_backup_temp_file_name(name)
         || hermes_store::auth_store::is_corrupt_auth_staging_name(name)
         || EXCLUDED_PREFIXES.iter().any(|p| name.starts_with(p))
         || EXCLUDED_SUFFIXES.iter().any(|s| name.ends_with(s))
@@ -276,7 +279,10 @@ fn should_exclude_file(parts: &[String]) -> bool {
 /// descent (the walk half of Python `_iter_backup_files` plus
 /// `_in_excluded_root_dir`).
 fn is_pruned_dir(parts: &[String]) -> bool {
-    if parts.last().is_some_and(|leaf| is_backup_temp_name(leaf)) {
+    if parts
+        .last()
+        .is_some_and(|leaf| is_backup_temp_dir_name(leaf))
+    {
         return true;
     }
     if in_excluded_root_dir(parts) {
@@ -1204,7 +1210,7 @@ fn collect_quick_dir_files(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if is_backup_temp_name(&name) {
+        if is_backup_temp_dir_name(&name) {
             continue;
         }
         let meta = match fs::symlink_metadata(&path) {
@@ -1223,7 +1229,7 @@ fn collect_quick_dir_files(
                 continue;
             }
             collect_quick_dir_files(home, &path, out, failed);
-        } else if meta.is_file() {
+        } else if meta.is_file() && !is_backup_temp_file_name(&name) {
             out.push((
                 path.clone(),
                 rel_posix(home, &path),
@@ -1592,7 +1598,7 @@ mod tests {
             .expect("list dir")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| is_backup_temp_name(name))
+            .filter(|name| is_backup_temp_file_name(name))
             .collect()
     }
 
@@ -1620,10 +1626,17 @@ mod tests {
             b"old partial sidecar",
         );
 
+        let ordinary = "kanban/boards/notes.partial-2026-7/note.txt";
+        write_file(home, ordinary, b"keep");
+        write_file(
+            home,
+            ".hermes-backup-stage-1234/folder/note.txt",
+            b"exclude",
+        );
         let entries = collect_backup_entries(home, &out).unwrap();
         assert_eq!(
             rel_set(&entries),
-            BTreeSet::from(["config.yaml".to_owned()])
+            BTreeSet::from(["config.yaml".to_owned(), ordinary.to_owned()])
         );
         run_full_backup(home, &out, 0).unwrap();
         assert!(out.is_file());
@@ -1640,6 +1653,7 @@ mod tests {
                 .join("kanban/boards/cron.db.partial-1234-5-wal")
                 .exists()
         );
+        assert!(snapshot.join(ordinary).is_file());
         assert!(stale.exists());
     }
 

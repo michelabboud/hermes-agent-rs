@@ -93,7 +93,7 @@ use hermes_providers::oauth_pkce::{
 };
 use hermes_providers::{AuthType, ProviderRegistry};
 use hermes_store::auth_store::{
-    codex_refresh_token, read_for_codex_save, read_for_credential_save,
+    codex_refresh_token, read_for_codex_refresh, read_for_codex_save, read_for_credential_save,
     read_for_update as load_auth_store,
 };
 use serde_json::{Value, json};
@@ -1013,10 +1013,12 @@ fn gc_oauth_sessions() {
         .lock()
         .expect("oauth sessions lock")
         .retain(|_, sess| {
-            sess.lock()
-                .expect("oauth session lock")
-                .expires_at
-                .is_none_or(|exp| exp >= now)
+            let session = sess.lock().expect("oauth session lock");
+            // Keep workers reachable by disconnect until they settle, even
+            // if an exchange or its save outlives the authorization window.
+            (session.status == "pending"
+                && (session.flow == "device_code" || session.exchange_claimed))
+                || session.expires_at.is_none_or(|exp| exp >= now)
         });
 }
 
@@ -3281,7 +3283,7 @@ pub async fn disconnect_oauth_provider(
 /// 200/400/409 mapping without the wire).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderDisconnect {
-    /// Stored credentials were removed from the profile's auth.json.
+    /// Stored credentials were removed or a pending sign-in was cancelled.
     Cleared,
     /// Known provider, but nothing was stored to remove.
     NotConnected,
@@ -3324,7 +3326,11 @@ fn disconnect_known_provider(
     }
 
     let auth = AuthWrite::acquire(home)?;
-    let store = load_auth_store(home)?;
+    let store = if card.id == "openai-codex" {
+        read_for_codex_refresh(home)?
+    } else {
+        load_auth_store(home)?
+    };
     let env = merged_env(home);
     let home_dir = user_home();
     let inputs = StatusInputs {
@@ -3337,6 +3343,22 @@ fn disconnect_known_provider(
     let status = provider_status(&inputs, card);
     if let Some(hint) = disconnect_hint(card, &status) {
         return Ok(refused(hint));
+    }
+    // Save takes the profile writer lock before the session mutex. Keep
+    // the same order so a save either finishes before the clear or sees
+    // cancellation before it can install credentials.
+    let mut cancelled = false;
+    for session in oauth_sessions()
+        .lock()
+        .expect("oauth sessions lock")
+        .values()
+    {
+        let mut session = session.lock().expect("oauth session lock");
+        if session.provider == card.id && session.home == home && session.status == "pending" {
+            session.cancelled.store(true, Ordering::SeqCst);
+            session.status = "cancelled".to_owned();
+            cancelled = true;
+        }
     }
     let anthropic = card.id == "anthropic";
     let mut cleared = false;
@@ -3357,7 +3379,7 @@ fn disconnect_known_provider(
             Err(e) => return Err(e),
         }
     }
-    Ok(if cleared {
+    Ok(if cleared || cancelled {
         ProviderDisconnect::Cleared
     } else {
         ProviderDisconnect::NotConnected
@@ -4589,6 +4611,79 @@ mod tests {
                 .is_some_and(|d| d.contains("cannot be disconnected automatically")),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_codex_preserves_malformed_pool_and_other_providers_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let pool = json!(["malformed", {"keep": true}]);
+        write_auth_store(
+            home,
+            json!({
+                "active_provider": "openai-codex",
+                "providers": {"openai-codex": {"auth_mode": "chatgpt"}, "nous": {}},
+                "credential_pool": pool,
+            }),
+        );
+        let state = test_state(home);
+        let response = disconnect_oauth_provider(
+            State(state.clone()),
+            AxumPath("nous".to_owned()),
+            uri("/api/providers/oauth/nous"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let response = disconnect_oauth_provider(
+            State(state),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let remaining = read_for_codex_refresh(home).unwrap().unwrap();
+        assert!(remaining["providers"].get("openai-codex").is_none());
+        assert!(remaining["providers"].get("nous").is_some());
+        assert!(remaining["active_provider"].is_null());
+        assert_eq!(remaining["credential_pool"], pool);
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_pending_save_for_only_the_same_provider_and_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (_, pending) = register_session(
+            "openai-codex",
+            None,
+            home.to_path_buf(),
+            Some(now_unix_f64() - 1.0),
+        );
+        let (_, other_provider) = register_session("nous", None, home.to_path_buf(), None);
+        let (_, other_profile) = register_session(
+            "openai-codex",
+            Some("work".to_owned()),
+            home.join("profiles/work"),
+            None,
+        );
+        // A device worker may have passed its last expiry check before
+        // starting the exchange. An unrelated login can run the sweep.
+        gc_oauth_sessions();
+        let response = disconnect_oauth_provider(
+            State(test_state(home)),
+            AxumPath("openai-codex".to_owned()),
+            uri("/api/providers/oauth/openai-codex?profile=default"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = save_unless_cancelled(&pending, home, |auth| {
+            save_codex_tokens(auth, "access-fixture", "refresh-fixture")
+        })
+        .await;
+        assert!(!saved);
+        assert!(!home.join("auth.json").exists());
+        assert_eq!(pending.lock().unwrap().status, "cancelled");
+        assert_eq!(other_provider.lock().unwrap().status, "pending");
+        assert_eq!(other_profile.lock().unwrap().status, "pending");
     }
 
     #[tokio::test]
