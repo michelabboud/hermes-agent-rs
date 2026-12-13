@@ -664,14 +664,10 @@ fn to_contracts(err: StoreError) -> ContractsError {
         StoreError::WriteBusy { waited_s } => ContractsError::Backend(format!(
             "database is locked: write waited {waited_s:.1}s without acquiring the write lock"
         )),
-        StoreError::WriterLockHeld {
-            db_path,
-            holder_pid: _,
-            holder_detail,
-            waited_s,
-        } => ContractsError::Backend(format!(
-            "another hermes process{holder_detail} holds the writer lock for {db_path} (waited {waited_s:.1}s); close that session's terminal or send it SIGTERM to release the lock (SIGKILL only as a last resort), or use a different HERMES_HOME/profile for a concurrent session"
-        )),
+        err @ (StoreError::WriterLockHeld { .. }
+        | StoreError::StoreInUse { .. }
+        | StoreError::FileReplaced { .. }
+        | StoreError::SetupIncomplete { .. }) => ContractsError::Backend(err.to_string()),
         StoreError::UnsupportedVersion { found } => ContractsError::Backend(format!(
             "unsupported schema version {found}: newer than this build"
         )),

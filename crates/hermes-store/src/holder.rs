@@ -1,4 +1,4 @@
-//! Single-writer holder for the one database this crate owns.
+//! Shared and exclusive holders for the session database.
 //!
 //! [`StoreHolder::open_own_db`] opens *only* the path it is given (tests
 //! pass throwaway paths inside `tempfile::TempDir`s; never a Python-owned
@@ -36,15 +36,20 @@
 //! lock guard remain Wave 1+ work; column additions never need them
 //! (reconciliation is declarative).
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hermes_contracts::{ContractsError, SessionId, SessionRecord};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
+
+use crate::coordination::{DbPath, LockFile, LockMode, OPEN_PATIENCE, admit, try_store_lock};
+use crate::file_access::SqliteConnection;
+use crate::readiness::{Setup, inspect};
 
 use crate::schema::{
     DEFERRED_INDEX_SQL, FTS_SQL, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, PLATFORM_MESSAGE_INDEX_SQL,
@@ -56,9 +61,10 @@ use crate::schema::{
 use crate::{StoreError, StoreResult};
 
 /// `state_meta` key stamped when the FTS layout settles at the current version.
-const FTS_STORAGE_VERSION_KEY: &str = "fts_storage_version";
+pub(crate) const FTS_STORAGE_VERSION_KEY: &str = "fts_storage_version";
 /// `state_meta` markers that mean an FTS rebuild is still in flight.
-const FTS_REBUILD_MARKERS: [&str; 2] = ["fts_rebuild_high_water", "fts_rebuild_progress"];
+pub(crate) const FTS_REBUILD_MARKERS: [&str; 2] =
+    ["fts_rebuild_high_water", "fts_rebuild_progress"];
 /// Provenance/backfill markers a fresh Python store stamps alongside v35.
 const FRESH_META_KEYS: [&str; 2] = ["message_uid_backfill", "legacy_refusal_repair"];
 /// `state_meta` key listing the data-repair ids this build has applied
@@ -70,7 +76,7 @@ const FRESH_META_KEYS: [&str; 2] = ["message_uid_backfill", "legacy_refusal_repa
 /// before re-stamping the complete list; an exact complete list is
 /// the only no-op. Re-running still matters beyond idempotence: an
 /// already-current store may hold rows newer code touched.
-const SCHEMA_REPAIRS_MARKER_KEY: &str = "schema_repairs_applied";
+pub(crate) const SCHEMA_REPAIRS_MARKER_KEY: &str = "schema_repairs_applied";
 /// Data-repair ids the marker lists: every version-gated row backfill
 /// in the ladder. v29/v30 share one trigram step but keep both ids,
 /// matching the versions that introduced them.
@@ -96,59 +102,27 @@ const WRITE_RETRY_MAX_S: f64 = 0.150;
 const WRITE_RETRY_SLOW_AFTER_S: f64 = 2.0;
 const WRITE_RETRY_SLOW_MIN_S: f64 = 0.250;
 const WRITE_RETRY_SLOW_MAX_S: f64 = 1.000;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_SETUP_PASSES: usize = 4;
+const SETUP_PROGRESS_INTERVAL: i32 = 1_000;
 
-/// Sole writer holder for one owned `state.db` file.
+/// A session database connection with a lifetime flock.
 ///
-/// Holds the single writer [`Connection`] behind a [`Mutex`] and an
-/// exclusive owned-flock writer lock on a `<db>.writer.lock` sidecar for the
-/// holder's lifetime, so a second process cannot open the same file as a
-/// writer. Read pools and the OFD SQLite-fd guard are Wave 1+ work.
+/// Field order closes SQLite before releasing the flock.
 pub struct StoreHolder {
     path: PathBuf,
-    conn: Mutex<Connection>,
-    _writer_lock: OwnedWriterLock,
+    conn: Mutex<SqliteConnection>,
+    _writer_lock: LockFile,
+    shared: bool,
 }
 
-/// Owned writer lock: owns the lock sidecar `File` itself and
-/// the kernel flock on it — no borrowed guard, no transmute.
-/// `Drop` issues `LOCK_UN`, then the fd closes (which would
-/// release the flock anyway). Dropping the holder therefore
-/// unlocks and closes exactly one fd, acquired once for the
-/// whole patience loop in [`acquire_writer_lock`].
-struct OwnedWriterLock {
-    file: File,
-}
-
-#[cfg(unix)]
-fn flock_exclusive_nb(file: &File) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd as _;
-    // SAFETY: `flock` on a valid owned fd; the lock state lives
-    // in the kernel keyed by this open file description.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-fn flock_exclusive_nb(_file: &File) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "exclusive writer locks require Unix flock; refusing to open the store unlocked",
-    ))
-}
-
-impl Drop for OwnedWriterLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            // SAFETY: valid owned fd (see `flock_exclusive_nb`).
-            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-        }
-    }
+/// Lock retry budget for an immediate write transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritePatience {
+    /// Wait up to 20 seconds for routine writes.
+    Routine,
+    /// Wait up to 60 seconds for transcript writes.
+    Transcript,
 }
 
 /// Whether a rusqlite failure is lock contention worth a jittered retry
@@ -286,88 +260,129 @@ impl StoreHolder {
     /// [`StoreHolder::open_own_db`] with an explicit writer-lock patience
     /// budget in seconds. The public open uses [`WRITE_PATIENCE_S`]; tests
     /// pass a short budget so contention fails fast instead of waiting.
-    fn open_own_db_patience(path: &Path, lock_patience_s: f64) -> StoreResult<Self> {
-        let (resolved, identity) = guard_owned_db_path_bound(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let lock_path = writer_lock_path(path);
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let writer_lock = acquire_writer_lock(lock_file, &lock_path, path, lock_patience_s)?;
-
-        let mut conn = Connection::open(path)?;
-        // Post-open identity check (TOCTOU): the lexical `path` is
-        // reopened here, so a symlink swapped in after the guard ran
-        // could steer SQLite at a different file than the one the
-        // guard validated. Refuse before any pragma or schema write
-        // touches the wrong file. The identity recorded by the
-        // guard BEFORE this open binds the check (see
-        // `verify_opened_db_identity_bound` for the residual).
-        verify_opened_db_identity_bound(&conn, &resolved, identity.as_ref())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;\
-             PRAGMA foreign_keys=ON;\
-             PRAGMA busy_timeout=1000;",
-        )?;
-        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(StoreError::Contracts(
-                hermes_contracts::ContractsError::Backend(format!(
-                    "journal_mode is {mode:?}, expected WAL"
-                )),
-            ));
-        }
-
-        // Init under the FK-off window the PK heals need (the pragma is a
-        // no-op inside a transaction, so it is set before BEGIN and
-        // restored after COMMIT/rollback), retrying the whole init under
-        // jittered lock patience: a sibling's VACUUM or checkpoint must
-        // not fail the entire open (Python `_connect_and_init_with_lock_patience`).
-        conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    pub(crate) fn open_own_db_patience(path: &Path, lock_patience_s: f64) -> StoreResult<Self> {
+        let db = DbPath::capture(path)?;
+        db.create_parent()?;
+        let lock = LockFile::create(&db.writer_path())?;
         let started = Instant::now();
-        let init_result = loop {
-            match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(tx) => {
-                    match init_schema(&tx, path)
-                        .and_then(|()| tx.commit().map_err(StoreError::from))
-                    {
-                        Ok(()) => break Ok(()),
-                        Err(err) if matches!(&err, StoreError::Sqlite(e) if is_busy_error(e)) => {
-                            if !sleep_before_retry(started, WRITE_PATIENCE_S) {
-                                break Err(StoreError::WriteBusy {
-                                    waited_s: started.elapsed().as_secs_f64(),
-                                });
-                            }
-                        }
-                        Err(err) => break Err(err),
-                    }
-                }
-                Err(err) if is_busy_error(&err) => {
-                    if !sleep_before_retry(started, WRITE_PATIENCE_S) {
-                        break Err(StoreError::WriteBusy {
-                            waited_s: started.elapsed().as_secs_f64(),
-                        });
-                    }
-                }
-                Err(err) => break Err(err.into()),
+        let budget = Duration::from_secs_f64(lock_patience_s);
+        while !lock.try_acquire(LockMode::Exclusive)? {
+            #[cfg(all(test, unix))]
+            crate::shared_tests::pause_at("legacy busy", path);
+            let left = budget.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(StoreError::WriterLockHeld {
+                    db_path: path.display().to_string(),
+                    holder_pid: None,
+                    holder_detail: String::new(),
+                    waited_s: started.elapsed().as_secs_f64(),
+                });
             }
-        };
-        let _ = conn.execute_batch("PRAGMA foreign_keys=ON");
-        init_result?;
+            std::thread::sleep(left.min(Duration::from_millis(250)));
+        }
+        let db = db.recheck(true)?;
+        let (mut conn, db) = db.open(
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            SQLITE_BUSY_TIMEOUT,
+        )?;
+        lock.verify()?;
+        lock.record_legacy_pid()?;
+        initialize_database(&mut conn, db.path(), None, None)?;
+        lock.verify()?;
+        db.recheck(false)?;
+        Ok(Self::new(path, conn, lock, false))
+    }
 
-        Ok(Self {
+    /// Open an owned session store with a shared lifetime lock.
+    ///
+    /// A ready store is inspected without schema writes. If setup is required,
+    /// this call closes SQLite and releases shared access before trying exclusive
+    /// access. Other live holders cause setup to be refused promptly.
+    pub fn open_shared_db(path: &Path) -> StoreResult<Self> {
+        let deadline = Instant::now() + OPEN_PATIENCE;
+        let db = DbPath::capture(path)?;
+        db.create_parent()?;
+        let gate = admit(&db, deadline)?;
+        let mut db = db.recheck(true)?;
+        let mut expected_lock = None;
+        let mut reason = String::new();
+        for pass in 0..=MAX_SETUP_PASSES {
+            let shared = try_store_lock(
+                &db,
+                LockMode::Shared,
+                "exclusive access is active; a shared open cannot proceed",
+                expected_lock,
+            )?;
+            expected_lock = Some(shared.identity());
+            db.recheck(false)?;
+            if db.exists() {
+                let (mut conn, _) =
+                    db.open(OpenFlags::SQLITE_OPEN_READ_WRITE, SQLITE_BUSY_TIMEOUT)?;
+                gate.verify()?;
+                shared.verify()?;
+                match inspect(&mut conn, deadline)? {
+                    None => {
+                        conn.pragma_update(None, "foreign_keys", true)?;
+                        conn.set_db_config(
+                            rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE,
+                            true,
+                        )?;
+                        restrict_shared_sql(&mut conn, true)?;
+                        db.recheck(false)?;
+                        shared.verify()?;
+                        gate.verify()?;
+                        return Ok(Self::new(path, conn, shared, true));
+                    }
+                    Some(needed) => reason = needed.reason().to_owned(),
+                }
+                conn.close()?;
+            } else {
+                reason = "database is absent".to_owned();
+            }
+            drop(shared);
+
+            if pass == MAX_SETUP_PASSES || Instant::now() >= deadline {
+                break;
+            }
+            let exclusive = try_store_lock(
+                &db,
+                LockMode::Exclusive,
+                "setup needed; shared or exclusive access is active",
+                expected_lock,
+            )?;
+            db.recheck(false)?;
+            gate.verify()?;
+            let (mut conn, current) = db.open(
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                SQLITE_BUSY_TIMEOUT,
+            )?;
+            exclusive.verify()?;
+            gate.verify()?;
+            if let Some(setup) = inspect(&mut conn, deadline)? {
+                #[cfg(all(test, unix))]
+                crate::shared_tests::pause_at("before setup", current.path());
+                initialize_database(&mut conn, current.path(), Some(setup), Some(deadline))?;
+            }
+            conn.close()?;
+            db = current.recheck(false)?;
+            exclusive.verify()?;
+            drop(exclusive);
+            #[cfg(all(test, unix))]
+            crate::shared_tests::pause_at("setup released exclusive", db.path());
+        }
+        Err(StoreError::SetupIncomplete {
+            path: path.to_path_buf(),
+            detail: reason,
+        })
+    }
+
+    fn new(path: &Path, conn: SqliteConnection, lock: LockFile, shared: bool) -> Self {
+        Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
-            _writer_lock: writer_lock,
-        })
+            _writer_lock: lock,
+            shared,
+        }
     }
 
     /// The owned database path this holder opened.
@@ -377,14 +392,30 @@ impl StoreHolder {
 
     /// Run `f` against the writer connection under the holder mutex.
     ///
-    /// Read/inspection hook (schema inventory, pragma checks in tests);
-    /// repository verbs own the real read/write surface.
+    /// An inspection hook on shared holders. Use [`Self::write_transaction`]
+    /// or a repository method to write rows.
     pub fn with_connection<R>(
         &self,
         f: impl FnOnce(&Connection) -> StoreResult<R>,
     ) -> StoreResult<R> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         f(&conn)
+    }
+
+    /// Execute an immediate write transaction with the store's busy retry policy.
+    ///
+    /// The callback can be replayed after a rollback. Keep its effects inside
+    /// SQLite and let the holder commit or roll back the transaction.
+    pub fn write_transaction<R>(
+        &self,
+        patience: WritePatience,
+        f: impl Fn(&Connection) -> StoreResult<R>,
+    ) -> StoreResult<R> {
+        let seconds = match patience {
+            WritePatience::Routine => WRITE_PATIENCE_S,
+            WritePatience::Transcript => TRANSCRIPT_WRITE_PATIENCE_S,
+        };
+        self.run_write(seconds, f)
     }
 
     /// Run `f` inside `BEGIN IMMEDIATE` with jittered lock retry; commit
@@ -400,58 +431,34 @@ impl StoreHolder {
         patience_s: f64,
         f: impl Fn(&Connection) -> StoreResult<R>,
     ) -> StoreResult<R> {
-        /// One attempt's outcome, with the transaction fully settled
-        /// before the mutex guard drops (the guard cannot drop while a
-        /// transaction borrows the connection).
-        enum Attempt<R> {
-            Done(R),
-            Busy,
-            Fatal(StoreError),
-        }
-        let attempt = |conn: &mut Connection| -> Attempt<R> {
-            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(tx) => tx,
-                Err(err) if is_busy_error(&err) => return Attempt::Busy,
-                Err(err) => return Attempt::Fatal(err.into()),
-            };
-            match f(&tx) {
-                Ok(value) => match tx.commit() {
-                    Ok(()) => Attempt::Done(value),
-                    // Commit contention: nothing is known durable, so
-                    // the whole callback replays after rollback.
-                    Err(err) if is_busy_error(&err) => Attempt::Busy,
-                    Err(err) => Attempt::Fatal(err.into()),
-                },
-                Err(err) => {
-                    let _ = tx.rollback();
-                    let busy = matches!(&err, StoreError::Sqlite(e) if is_busy_error(e));
-                    if busy {
-                        Attempt::Busy
-                    } else {
-                        Attempt::Fatal(err)
-                    }
-                }
-            }
-        };
         let started = Instant::now();
         loop {
-            let outcome = {
+            let result = {
                 let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-                attempt(&mut conn)
-                // Guard drops here, before any jitter sleep, so a
-                // same-holder sibling thread can take the writer mutex
-                // while this write waits out SQLite contention.
+                if self.shared {
+                    restrict_shared_sql(&mut conn, false)?;
+                }
+                let result = immediate(&mut conn, |tx| {
+                    #[cfg(all(test, unix))]
+                    crate::shared_tests::pause_at("write started", &self.path);
+                    f(tx)
+                });
+                if self.shared {
+                    restrict_shared_sql(&mut conn, true)?;
+                }
+                result
             };
-            match outcome {
-                Attempt::Done(value) => return Ok(value),
-                Attempt::Fatal(err) => return Err(err),
-                Attempt::Busy => {
+            match result {
+                Err(StoreError::Sqlite(ref err)) if is_busy_error(err) => {
+                    #[cfg(all(test, unix))]
+                    crate::shared_tests::pause_at("write busy", &self.path);
                     if !sleep_before_retry(started, patience_s) {
                         return Err(StoreError::WriteBusy {
                             waited_s: started.elapsed().as_secs_f64(),
                         });
                     }
                 }
+                outcome => return outcome,
             }
         }
     }
@@ -989,217 +996,6 @@ fn next_title_in_lineage(conn: &Connection, parent_title: &str) -> StoreResult<S
     })
 }
 
-/// Take the exclusive writer lock without ever blocking silently or
-/// forever: announce the holder once (its PID is recorded in the lock
-/// file), retry the non-blocking flock until the patience budget expires, then fail
-/// with [`StoreError::WriterLockHeld`] naming the database and holder.
-fn acquire_writer_lock(
-    lock_file: File,
-    lock_path: &Path,
-    db_path: &Path,
-    patience_s: f64,
-) -> StoreResult<OwnedWriterLock> {
-    // One owned lock file for the whole patience loop: retries
-    // reuse the same fd, so a contended open leaks no fd per
-    // attempt, and the winner's lock is owned by the holder and
-    // unlocked + closed on drop.
-    let started = Instant::now();
-    let mut announced = false;
-    loop {
-        match flock_exclusive_nb(&lock_file) {
-            Ok(()) => {
-                record_holder_pid(&lock_file);
-                return Ok(OwnedWriterLock { file: lock_file });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if !announced {
-                    announced = true;
-                    let (holder_pid, detail) = holder_detail(lock_path, db_path);
-                    eprintln!(
-                        "note: another hermes process{detail} holds the writer lock for {}; \
-                         waiting up to {:.0}s for it to exit (Ctrl-C to cancel)",
-                        db_path.display(),
-                        patience_s
-                    );
-                    if let Some(pid) = holder_pid {
-                        eprintln!(
-                            "note: free the lock now by closing that session or its terminal, \
-                             or gracefully with: kill {pid} (kill -9 {pid} only as a last resort)"
-                        );
-                    }
-                }
-                if started.elapsed().as_secs_f64() >= patience_s {
-                    let (holder_pid, detail) = holder_detail(lock_path, db_path);
-                    return Err(StoreError::WriterLockHeld {
-                        db_path: db_path.display().to_string(),
-                        holder_pid,
-                        holder_detail: detail,
-                        waited_s: started.elapsed().as_secs_f64(),
-                    });
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-/// Stamp this process's PID into the lock file so a contender can name
-/// the holder. Best-effort: the lock itself is already held.
-fn record_holder_pid(file: &File) {
-    let mut file: &File = file;
-    if file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = file.set_len(0);
-        let _ = write!(file, "{}", std::process::id());
-    }
-}
-
-/// Read the holder PID recorded in the lock file, if present and parsable.
-fn read_holder_pid(lock_path: &Path) -> Option<u32> {
-    let mut file = File::open(lock_path).ok()?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents).ok()?;
-    contents.split_whitespace().next()?.parse().ok()
-}
-
-/// Identified lock-holding process: PID plus best-effort terminal and
-/// command line, used to tell the user exactly what to close or signal.
-struct HolderInfo {
-    pid: u32,
-    tty: Option<String>,
-    cmdline: Option<String>,
-}
-
-/// Identify the process holding the writer lock: first the PID recorded
-/// in the lock file, then (Linux) a `/proc` scan for another process
-/// with the lock file or database open — which also catches holders
-/// from builds that never wrote their PID. Self is always excluded.
-fn describe_holder(lock_path: &Path, db_path: &Path) -> Option<HolderInfo> {
-    let self_pid = std::process::id();
-    let mut candidates: Vec<u32> = Vec::new();
-    if let Some(pid) = read_holder_pid(lock_path)
-        && pid != self_pid
-        && pid_looks_alive(pid)
-    {
-        candidates.push(pid);
-    }
-    for pid in scan_lock_holders(lock_path, db_path) {
-        if pid != self_pid && !candidates.contains(&pid) {
-            candidates.push(pid);
-        }
-    }
-    let chosen = candidates
-        .iter()
-        .copied()
-        .find(|&pid| read_cmdline_lossy(pid).is_some_and(|cmd| cmd.contains("hermes")))
-        .or_else(|| candidates.first().copied())?;
-    Some(HolderInfo {
-        pid: chosen,
-        tty: read_tty(chosen),
-        cmdline: read_cmdline_lossy(chosen),
-    })
-}
-
-/// `(pid, detail)` for messages: the identified holder when known, else
-/// the raw lock-file PID, else `(None, "")`.
-fn holder_detail(lock_path: &Path, db_path: &Path) -> (Option<u32>, String) {
-    if let Some(info) = describe_holder(lock_path, db_path) {
-        return (Some(info.pid), format_holder(&info));
-    }
-    match read_holder_pid(lock_path) {
-        Some(pid) => (Some(pid), format!(" (PID {pid})")),
-        None => (None, String::new()),
-    }
-}
-
-/// Format ` (PID 1234, terminal /dev/pts/3, hermes …)` for messages.
-fn format_holder(info: &HolderInfo) -> String {
-    let mut text = format!(" (PID {}", info.pid);
-    if let Some(tty) = &info.tty {
-        text.push_str(&format!(", terminal {tty}"));
-    }
-    if let Some(cmdline) = &info.cmdline {
-        text.push_str(&format!(", {cmdline}"));
-    }
-    text.push(')');
-    text
-}
-
-/// Whether `pid` looks alive: `/proc/<pid>` exists (Linux); elsewhere
-/// the recorded PID is trusted.
-fn pid_looks_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-/// `/proc/<pid>/cmdline` flattened to one line, truncated; `None` when
-/// unreadable (process gone, or no `/proc`).
-fn read_cmdline_lossy(pid: u32) -> Option<String> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let text: String = String::from_utf8_lossy(&bytes)
-        .replace('\0', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let truncated: String = text.chars().take(80).collect();
-    (!truncated.is_empty()).then_some(truncated)
-}
-
-/// The process's stdin terminal (`/dev/pts/N`) via `/proc/<pid>/fd/0`.
-fn read_tty(pid: u32) -> Option<String> {
-    let target = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
-    let text = target.to_string_lossy().into_owned();
-    text.starts_with("/dev/").then_some(text)
-}
-
-/// PIDs (excluding self) with an open fd to the lock file or the
-/// database, found by scanning `/proc` (Linux; empty elsewhere).
-#[cfg(target_os = "linux")]
-fn scan_lock_holders(lock_path: &Path, db_path: &Path) -> Vec<u32> {
-    let lock_canon = std::fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf());
-    let db_canon = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
-    let mut holders = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return holders;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == std::process::id() {
-            continue;
-        }
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
-        };
-        let holds = fds.flatten().any(|fd| {
-            fd.path()
-                .symlink_metadata()
-                .ok()
-                .and_then(|_| std::fs::read_link(fd.path()).ok())
-                .is_some_and(|target| target == lock_canon || target == db_canon)
-        });
-        if holds {
-            holders.push(pid);
-        }
-    }
-    holders
-}
-
-#[cfg(not(target_os = "linux"))]
-fn scan_lock_holders(_lock_path: &Path, _db_path: &Path) -> Vec<u32> {
-    Vec::new()
-}
-
 /// `<db>.writer.lock` sidecar path next to the database file.
 pub(crate) fn writer_lock_path(path: &Path) -> PathBuf {
     let file_name = path
@@ -1209,288 +1005,136 @@ pub(crate) fn writer_lock_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{file_name}.writer.lock"))
 }
 
-/// Constraint 1 guard, symlink-aware: refuse to open `path` when it
-/// is the Python live DB either lexically (the
-/// [`is_python_live_db_path`] shape) or after canonicalization —
-/// a symlinked `state.db`, or a symlinked profile directory,
-/// resolving onto `<home>/.hermes/state.db` must not pass. Also
-/// refuse when an existing database file resolves outside its own
-/// directory (a `state.db` symlink aliasing another profile's DB):
-/// the resolved parent must stay the expected profile home.
-/// Runs before any lock file or database is touched, and creates
-/// nothing. Shared by the writer holder and the read-only door so
-/// every store caller inherits the same boundary.
-///
-/// Honest residuals (accepted, documented rather than hidden): the
-/// expected directory is derived from the supplied path, so a
-/// direct caller passing a whole aliased home outside `.hermes`
-/// still passes this guard — daemon-side enumeration (trusted
-/// canonical roots) is the mitigation at that layer, not this
-/// guard. Reopening the lexical path after validation leaves a
-/// TOCTOU window between guard and SQLite open; the writer door
-/// records the file's (device, inode, link count) here and binds
-/// the post-open check to that record
-/// ([`verify_opened_db_identity_bound`]); the read-only door uses
-/// the unbound form. A swap between verification and first write
-/// remains a documented residual (see the bound verifier).
+/// Validate an owned database path without creating or opening any file.
 pub fn guard_owned_db_path(path: &Path) -> StoreResult<()> {
     guard_owned_db_path_resolved(path)?;
     Ok(())
 }
 
-/// [`guard_owned_db_path`] returning the validated resolved path
-/// (canonical existing file, or canonical parent joined with the
-/// file name for an absent file) so both doors can compare the
-/// actually-opened file against it after the SQLite open.
 pub(crate) fn guard_owned_db_path_resolved(path: &Path) -> StoreResult<PathBuf> {
     Ok(guard_owned_db_path_bound(path)?.0)
 }
 
-/// File identity recorded BEFORE the SQLite open (H5): the
-/// (device, inode, link count) of the guard-validated file, so the
-/// post-open check can prove the directory entry still names the
-/// same file (and is still singly linked) instead of re-deriving
-/// the "expected" inode from the path after opening — which a
-/// swapped-in alias would satisfy by construction.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DbFileIdentity {
-    pub dev: u64,
-    pub ino: u64,
-    pub nlink: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
-/// [`guard_owned_db_path_resolved`] plus the pre-open identity of
-/// an existing file (`None` when the file is absent at guard time
-/// and will be created by the SQLite open, or on non-Unix).
+impl DbFileIdentity {
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    pub(crate) fn single_regular_file(path: &Path, meta: &std::fs::Metadata) -> StoreResult<Self> {
+        if !meta.is_file() {
+            return Err(ContractsError::InvalidInput(format!(
+                "refusing to open {}: a regular file is required",
+                path.display()
+            ))
+            .into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if meta.nlink() != 1 {
+                return Err(ContractsError::InvalidInput(format!(
+                    "refusing to open {} with {} hard links; a single link is required",
+                    path.display(),
+                    meta.nlink()
+                ))
+                .into());
+            }
+            Ok(Self::from_metadata(meta))
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+}
+
 pub(crate) fn guard_owned_db_path_bound(
     path: &Path,
 ) -> StoreResult<(PathBuf, Option<DbFileIdentity>)> {
     if is_python_live_db_path(path) {
         return Err(python_live_refusal(path, path));
     }
-    let canonical_parent = canonical_parent_dir(path)?;
-    let file_name = path.file_name().map(|name| name.to_os_string());
-    // An existing entry (including a dangling symlink) must resolve;
-    // an absent file resolves through its canonical parent instead.
-    let entry_exists = path.symlink_metadata().is_ok();
-    let resolved = if entry_exists {
-        match path.canonicalize() {
-            Ok(resolved) => resolved,
-            Err(source) => {
-                return Err(StoreError::Contracts(
-                    hermes_contracts::ContractsError::InvalidInput(format!(
-                        "refusing to open database at {}: it cannot be resolved ({source}); \
-                         a symlink alias must not be followed into another home",
-                        path.display()
-                    )),
-                ));
-            }
-        }
-    } else {
-        match file_name {
-            Some(name) => canonical_parent.join(name),
-            None => canonical_parent.clone(),
-        }
-    };
-    // Checked for absent files too: creating through a symlinked
-    // parent would mint the Python live DB.
+    let parent = canonical_parent_dir(path)?;
+    let name = path.file_name().ok_or_else(|| {
+        ContractsError::InvalidInput(format!("database path {} has no file name", path.display()))
+    })?;
+    let resolved = parent.join(name);
     if is_python_live_db_path(&resolved) {
         return Err(python_live_refusal(path, &resolved));
     }
-    if entry_exists
-        && let Some(resolved_parent) = resolved.parent()
-        && resolved_parent != canonical_parent
-    {
-        return Err(StoreError::Contracts(
-            hermes_contracts::ContractsError::InvalidInput(format!(
-                "refusing to open database at {}: it resolves to {}, outside its profile \
-                 home directory {}; remove the symlink alias or import into an owned DB instead",
+    let identity = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = path.canonicalize().map_err(|source| {
+                ContractsError::InvalidInput(format!(
+                    "refusing to open database at {}: symlink target cannot be resolved ({source})",
+                    path.display()
+                ))
+            })?;
+            if is_python_live_db_path(&target) {
+                return Err(python_live_refusal(path, &target));
+            }
+            let detail = if target.parent() == Some(parent.as_path()) {
+                "a symlink would bypass the database's writer lock"
+            } else {
+                "it resolves outside its profile home directory"
+            };
+            return Err(ContractsError::InvalidInput(format!(
+                "refusing to open database at {}, resolving to {}: {detail}",
                 path.display(),
-                resolved.display(),
-                canonical_parent.display()
-            )),
-        ));
-    }
-    // Hardlink policy: an existing database file with a link count
-    // other than 1 is reachable under another pathname that no
-    // canonical-path check in this process can see (the alias sits
-    // in a different directory, possibly the Python live home).
-    // Canonicalization sees only the supplied name, so refuse any
-    // multiply-linked existing file outright. A fresh copy (the
-    // import/publish path) has its own inode with link count 1.
-    #[cfg(unix)]
-    let mut recorded_identity: Option<DbFileIdentity> = None;
-    #[cfg(not(unix))]
-    let recorded_identity: Option<DbFileIdentity> = None;
-    #[cfg(unix)]
-    if entry_exists {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(&resolved).map_err(StoreError::from)?;
-        if meta.is_file() {
-            recorded_identity = Some(DbFileIdentity {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                nlink: meta.nlink(),
-            });
+                target.display()
+            ))
+            .into());
         }
-        if meta.is_file() && meta.nlink() != 1 {
-            return Err(StoreError::Contracts(
-                hermes_contracts::ContractsError::InvalidInput(format!(
-                    "refusing to open database at {}: it resolves to {} with {} hard links; \
-                     a hardlink alias under another pathname cannot be trusted, so this \
-                     file must not be opened as an owned database (replace it with an \
-                     independent copy that has a single link)",
-                    path.display(),
-                    resolved.display(),
-                    meta.nlink()
-                )),
-            ));
-        }
-    }
-    Ok((resolved, recorded_identity))
+        Ok(meta) => Some(DbFileIdentity::single_regular_file(path, &meta)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    Ok((resolved, identity))
 }
 
-/// Post-open identity verification (unbound form, used by the
-/// read-only door): like [`verify_opened_db_identity_bound`] but
-/// without a pre-open identity record — the post-open stat must
-/// still show a singly-linked file.
-pub(crate) fn verify_opened_db_identity(conn: &Connection, resolved: &Path) -> StoreResult<()> {
-    verify_opened_db_identity_bound(conn, resolved, None)
-}
-
-/// Post-open identity verification for both doors: after rusqlite
-/// opens the lexical path, prove SQLite actually opened the file
-/// the guard validated (`resolved`). The `database_list` pragma
-/// names the file SQLite opened and its canonical form must equal
-/// the validated path's canonical form; on Unix we additionally
-/// re-stat the validated path and require the SAME (device,
-/// inode) recorded BEFORE the open (when one was recorded) with
-/// link count 1 — so a directory entry swapped between guard and
-/// open is caught even if the replacement is itself singly
-/// linked. On Linux we further require an open fd in this
-/// process referencing that inode. On non-Unix platforms the
-/// pragma check is best-effort only (no `/proc/self/fd` to scan).
-///
-/// Residual TOCTOU (documented, not hidden): rusqlite exposes no
-/// file descriptor for its connection, so the fd scan is
-/// process-wide — another holder in this same process holding the
-/// validated file can satisfy it while our connection points
-/// elsewhere; the pragma equality + pre-open (device, inode)
-/// identity are what bind our connection and the guarded entry.
-/// A swap landing BETWEEN this verification and the first write
-/// is outside what pathname-based checks can close; the writer
-/// lock sidecar and trusted-root enumeration at the daemon layer
-/// are the mitigations there.
-#[allow(unused_variables)]
+/// Check the SQLite VFS's own handle and the captured inode without taking
+/// a data descriptor whose close would release SQLite's POSIX locks.
 pub(crate) fn verify_opened_db_identity_bound(
     conn: &Connection,
     resolved: &Path,
     identity: Option<&DbFileIdentity>,
 ) -> StoreResult<()> {
-    // Force the main file open so the fd scan below sees SQLite's fd.
-    let _: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-    let opened: Option<String> = conn
-        .query_row(
-            "SELECT file FROM pragma_database_list WHERE name = 'main'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(opened) = opened.filter(|f| !f.is_empty()) else {
-        return Err(StoreError::Contracts(
-            hermes_contracts::ContractsError::InvalidInput(format!(
-                "refusing to use opened database for {}: SQLite reports no main database \
-                 file (in-memory or temporary), which does not match the validated path {}",
-                resolved.display(),
-                resolved.display()
-            )),
-        ));
+    let replaced = || StoreError::FileReplaced {
+        path: resolved.to_path_buf(),
     };
-    let opened_canonical = PathBuf::from(&opened).canonicalize().map_err(|source| {
-        StoreError::Contracts(hermes_contracts::ContractsError::InvalidInput(format!(
-            "refusing to use opened database at {opened}: it cannot be resolved \
-                 ({source}) to compare against the validated path {}",
-            resolved.display()
-        )))
-    })?;
-    let expected = resolved.canonicalize().map_err(|source| {
-        StoreError::Contracts(hermes_contracts::ContractsError::InvalidInput(format!(
-            "refusing to use opened database for {}: the validated path cannot be \
-             resolved now ({source}), so the opened file cannot be bound to it",
-            resolved.display()
-        )))
-    })?;
-    if opened_canonical != expected {
-        return Err(StoreError::Contracts(
-            hermes_contracts::ContractsError::InvalidInput(format!(
-                "refusing to use opened database: SQLite opened {} but the guard validated \
-                 {}; the path changed after validation, so nothing was read or written \
-                 through this connection",
-                opened_canonical.display(),
-                expected.display()
-            )),
-        ));
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let post_meta = std::fs::metadata(&expected).map_err(StoreError::from)?;
-        if let Some(recorded) = identity
-            && (post_meta.dev() != recorded.dev || post_meta.ino() != recorded.ino)
-        {
-            return Err(StoreError::Contracts(
-                hermes_contracts::ContractsError::InvalidInput(format!(
-                    "refusing to use opened database for {}: the validated path now resolves \
-                     to device {}, inode {} but the guard recorded device {}, inode {} \
-                     before opening; the file was replaced after validation, so nothing \
-                     was read or written through this connection",
-                    expected.display(),
-                    post_meta.dev(),
-                    post_meta.ino(),
-                    recorded.dev,
-                    recorded.ino
-                )),
-            ));
-        }
-        if post_meta.is_file() && post_meta.nlink() != 1 {
-            return Err(StoreError::Contracts(
-                hermes_contracts::ContractsError::InvalidInput(format!(
-                    "refusing to use opened database for {}: it now has {} hard links; \
-                     a singly-linked owned database is required (a hardlink alias \
-                     cannot be trusted)",
-                    expected.display(),
-                    post_meta.nlink()
-                )),
-            ));
+        let mut moved = 0;
+        conn.file_control(
+            rusqlite::DEFAULT_NAME,
+            rusqlite::FileControl::HasMoved(&mut moved),
+        )?;
+        if moved != 0 {
+            return Err(replaced());
         }
     }
-    #[cfg(target_os = "linux")]
+    let (current, actual) = guard_owned_db_path_bound(resolved)?;
+    if current != resolved || actual.as_ref() != identity {
+        return Err(replaced());
+    }
+    if conn
+        .path()
+        .and_then(|path| Path::new(path).canonicalize().ok())
+        .as_deref()
+        != Some(resolved)
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let expected_meta = std::fs::metadata(&expected).map_err(StoreError::from)?;
-        let (dev, ino) = (expected_meta.dev(), expected_meta.ino());
-        let mut found = false;
-        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
-            for entry in entries.flatten() {
-                if let Ok(meta) = std::fs::metadata(entry.path())
-                    && meta.dev() == dev
-                    && meta.ino() == ino
-                {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !found {
-            return Err(StoreError::Contracts(
-                hermes_contracts::ContractsError::InvalidInput(format!(
-                    "refusing to use opened database for {}: no open file descriptor in \
-                     this process references the validated file, so SQLite did not open it",
-                    expected.display()
-                )),
-            ));
-        }
+        return Err(replaced());
     }
     Ok(())
 }
@@ -1571,6 +1215,139 @@ pub(crate) fn is_python_live_db_path(path: &Path) -> bool {
     false
 }
 
+pub(crate) fn immediate<R>(
+    conn: &mut Connection,
+    f: impl FnOnce(&Transaction<'_>) -> StoreResult<R>,
+) -> StoreResult<R> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = f(&tx).and_then(|value| {
+        tx.commit()?;
+        Ok(value)
+    });
+    // SQLite can roll back on its own after an I/O or resource error.
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK")?;
+    }
+    result
+}
+
+pub(crate) fn initialize_database(
+    conn: &mut Connection,
+    path: &Path,
+    setup: Option<Setup>,
+    deadline: Option<Instant>,
+) -> StoreResult<()> {
+    if let Some(deadline) = deadline {
+        conn.progress_handler(
+            SETUP_PROGRESS_INTERVAL,
+            Some(move || Instant::now() >= deadline),
+        )?;
+    }
+    let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(
+            ContractsError::Backend(format!("journal_mode is {mode:?}, expected WAL")).into(),
+        );
+    }
+    // Primary-key repairs need the foreign-key pragma off before BEGIN.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let started = Instant::now();
+    let patience = deadline.map_or(WRITE_PATIENCE_S, |deadline| {
+        deadline.saturating_duration_since(started).as_secs_f64()
+    });
+    let result = loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break Err(StoreError::SetupIncomplete {
+                path: path.to_path_buf(),
+                detail: "exclusive setup exceeded its time budget".to_owned(),
+            });
+        }
+        match immediate(conn, |tx| init_schema(tx, path, setup.as_ref())) {
+            Err(StoreError::Sqlite(ref err)) if is_busy_error(err) => {
+                if !sleep_before_retry(started, patience) {
+                    break Err(StoreError::WriteBusy {
+                        waited_s: started.elapsed().as_secs_f64(),
+                    });
+                }
+            }
+            outcome => break outcome,
+        }
+    };
+    if deadline.is_some() {
+        conn.progress_handler(0, None::<fn() -> bool>)?;
+    }
+    result?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
+fn restrict_shared_sql(conn: &mut Connection, read_only: bool) -> StoreResult<()> {
+    use AuthAction as Action;
+    conn.authorizer(Some(move |context: AuthContext<'_>| {
+        let deny = match context.action {
+            // VACUUM also uses ATTACH to make its working database.
+            Action::Unknown { .. }
+            | Action::Attach { .. }
+            | Action::Detach { .. }
+            | Action::CreateTable { .. }
+            | Action::CreateIndex { .. }
+            | Action::CreateTrigger { .. }
+            | Action::CreateView { .. }
+            | Action::CreateVtable { .. }
+            | Action::CreateTempTrigger { .. }
+            | Action::DropTable { .. }
+            | Action::DropIndex { .. }
+            | Action::DropTrigger { .. }
+            | Action::DropView { .. }
+            | Action::DropVtable { .. }
+            | Action::AlterTable { .. }
+            | Action::Reindex { .. }
+            | Action::Analyze { .. } => true,
+            Action::Pragma {
+                pragma_name,
+                pragma_value,
+            } => {
+                ["incremental_vacuum", "wal_checkpoint"]
+                    .iter()
+                    .any(|name| pragma_name.eq_ignore_ascii_case(name))
+                    || (pragma_value.is_some()
+                        && [
+                            "journal_mode",
+                            "locking_mode",
+                            "foreign_keys",
+                            "writable_schema",
+                            "schema_version",
+                            "ignore_check_constraints",
+                            "auto_vacuum",
+                            "page_size",
+                            "legacy_alter_table",
+                            "recursive_triggers",
+                        ]
+                        .iter()
+                        .any(|name| pragma_name.eq_ignore_ascii_case(name)))
+            }
+            Action::Insert { table_name }
+            | Action::Delete { table_name }
+            | Action::Update { table_name, .. } => {
+                // The declared triggers maintain both indexes. Direct writes
+                // include special FTS commands such as rebuild and delete-all.
+                read_only
+                    || (context.accessor.is_none()
+                        && ["messages_fts", "messages_fts_trigram"]
+                            .iter()
+                            .any(|name| table_name.eq_ignore_ascii_case(name)))
+            }
+            _ => false,
+        };
+        if deny {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))?;
+    Ok(())
+}
+
 /// Probe FTS5 support the way Python does: a throwaway temp virtual table.
 fn sqlite_supports_fts5(tx: &Transaction<'_>) -> bool {
     match tx.execute(
@@ -1599,15 +1376,24 @@ fn sqlite_supports_fts5(tx: &Transaction<'_>) -> bool {
 /// failure aborts the init transaction, leaving the stored version
 /// unchanged. `db_path` locates the v18 `sessions.json` backfill
 /// source next to the database.
-fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
-    let fts5_available = sqlite_supports_fts5(tx);
+pub(crate) fn init_schema(
+    tx: &Transaction<'_>,
+    db_path: &Path,
+    setup: Option<&Setup>,
+) -> StoreResult<()> {
+    let fts5_available = if let Some(setup) = setup {
+        setup.prepare(tx)?;
+        true
+    } else {
+        sqlite_supports_fts5(tx)
+    };
 
     tx.execute_batch(SCHEMA_SQL)?;
 
     // Column reconciliation, then the table-shape repairs ADD COLUMN
     // cannot express. Deferred indexes referencing reconciler-added
     // columns must be created after this point.
-    crate::reconcile::reconcile_columns(tx)?;
+    crate::reconcile::reconcile_columns(tx, setup.is_some())?;
     crate::reconcile::heal_gateway_routing_pk(tx)?;
     crate::reconcile::heal_session_model_usage_pk(tx)?;
     crate::reconcile::heal_reset_delegate_marker(tx)?;
@@ -1618,6 +1404,19 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
     tx.execute_batch(PLATFORM_MESSAGE_INDEX_SQL)?;
     tx.execute_batch(DEFERRED_INDEX_SQL)?;
     tx.execute_batch(SESSIONS_LIST_REVISION_SQL)?;
+
+    if setup.is_some() {
+        // Older stores can have a cursor left behind without a valid completion marker.
+        tx.execute(
+            "DELETE FROM state_meta WHERE key = 'message_uid_backfill' AND value IS NOT '1'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM state_meta WHERE key = 'message_uid_backfill_id'
+             AND EXISTS (SELECT 1 FROM state_meta WHERE key = 'message_uid_backfill' AND value = '1')",
+            [],
+        )?;
+    }
 
     // Heal NULL `active` rows (older reconcilers could add the column
     // without NOT NULL DEFAULT 1); probe first so a clean store writes
@@ -1700,6 +1499,8 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
             )?;
             advance_message_uid_backfill(tx)?;
             if fts5_available && fts_migrations_complete {
+                #[cfg(all(test, unix))]
+                crate::shared_tests::pause_at("migration before marker", db_path);
                 tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
                 // The ladder just landed every repair this store was
                 // missing, so stamp the marker with the version bump
@@ -1765,10 +1566,24 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
         // Trigram is optional: a missing tokenizer disables only that index.
         let trigram_created = match tx.execute_batch(FTS_TRIGRAM_SQL) {
             Ok(()) => true,
-            Err(err) if err.to_string().contains("no such tokenizer: trigram") => false,
+            Err(err)
+                if setup.is_none() && err.to_string().contains("no such tokenizer: trigram") =>
+            {
+                false
+            }
             Err(err) => return Err(err.into()),
         };
-        if trigram_created && (trigram_rebuild_needed || trigram_triggers_missing) {
+        if setup.is_some_and(Setup::rebuild_word) {
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')",
+                [],
+            )?;
+        }
+        if trigram_created
+            && (trigram_rebuild_needed
+                || trigram_triggers_missing
+                || setup.is_some_and(Setup::rebuild_trigram))
+        {
             // v29/v30: purge historical rows the new source-filtered
             // view excludes (cron/subagent/tool/delegate rows indexed
             // by older view/trigger definitions) by rebuilding from
@@ -1779,9 +1594,17 @@ fn init_schema(tx: &Transaction<'_>, db_path: &Path) -> StoreResult<()> {
                 [],
             ) {
                 Ok(_) => {}
-                Err(err) if err.to_string().contains("no such tokenizer: trigram") => {}
+                Err(err)
+                    if setup.is_none()
+                        && err.to_string().contains("no such tokenizer: trigram") => {}
                 Err(err) => return Err(err.into()),
             }
+        }
+        if setup.is_some() {
+            tx.execute(
+                "DELETE FROM state_meta WHERE key IN (?1, ?2)",
+                FTS_REBUILD_MARKERS,
+            )?;
         }
         stamp_settled_fts_layout(tx)?;
     }
@@ -1900,15 +1723,20 @@ fn backfill_gateway_metadata_from_sessions_json(
         return Ok(());
     };
     let sessions_file = parent.join("sessions").join("sessions.json");
-    if !sessions_file.exists() {
-        return Ok(());
-    }
-    let text = std::fs::read_to_string(&sessions_file).map_err(|e| {
+    use std::io::Read as _;
+    let read_error = |err| {
         migration_error(
             "v18",
-            format!("cannot read {}: {e}", sessions_file.display()),
+            format!("cannot read {}: {err}", sessions_file.display()),
         )
-    })?;
+    };
+    let mut file = match crate::file_access::open_raw(&sessions_file) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(read_error(err)),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(read_error)?;
     let data: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
         migration_error(
             "v18",
@@ -2260,18 +2088,18 @@ fn schema_repairs_marker_state(tx: &Transaction<'_>) -> StoreResult<(bool, Vec<&
         )
         .optional()?;
     let value = stored.flatten().unwrap_or_default();
-    let listed: Vec<&str> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .collect();
+    let listed: Vec<&str> = value.split(',').map(str::trim).collect();
     let missing: Vec<&'static str> = REPAIR_STEP_IDS
         .iter()
         .copied()
         .filter(|id| !listed.contains(id))
         .collect();
-    let has_unknown = listed.iter().any(|token| !REPAIR_STEP_IDS.contains(token));
-    Ok((missing.is_empty() && !has_unknown, missing))
+    Ok((repairs_marker_complete(&value), missing))
+}
+
+pub(crate) fn repairs_marker_complete(value: &str) -> bool {
+    let listed: Vec<&str> = value.split(',').map(str::trim).collect();
+    listed.len() == REPAIR_STEP_IDS.len() && REPAIR_STEP_IDS.iter().all(|id| listed.contains(id))
 }
 
 /// Stamp the repairs marker listing every repair id, inside `tx` so
@@ -2637,7 +2465,10 @@ fn advance_message_uid_backfill(tx: &Transaction<'_>) -> StoreResult<()> {
             |row| row.get(0),
         )
         .optional()?;
-    let mut done_through: i64 = cursor_value.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut done_through: i64 = cursor_value
+        .and_then(|v| v.parse().ok())
+        .filter(|&cursor| cursor >= 0)
+        .unwrap_or(0);
     let high: i64 = tx
         .query_row("SELECT MAX(rowid) FROM messages", [], |row| {
             row.get::<_, Option<i64>>(0)
@@ -2646,7 +2477,7 @@ fn advance_message_uid_backfill(tx: &Transaction<'_>) -> StoreResult<()> {
     let started = Instant::now();
     let mut first_chunk = true;
     while done_through < high {
-        let upper = done_through + 2000;
+        let upper = done_through.saturating_add(2000).min(high);
         tx.execute(
             "UPDATE messages SET message_uid = lower(hex(randomblob(16))) \
              WHERE rowid > ?1 AND rowid <= ?2 AND message_uid IS NULL",
@@ -2754,77 +2585,25 @@ mod tests {
     }
 
     #[test]
-    fn second_writer_fails_fast_naming_holder_after_short_patience() {
-        // A live holder records its PID in the lock file; a second open
-        // with a short patience budget fails with WriterLockHeld naming
-        // that PID instead of blocking forever, and an open after the
-        // holder drops succeeds.
+    fn second_writer_fails_fast_after_short_patience() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("state.db");
         let holder = StoreHolder::open_own_db(&path).expect("open holder");
-
-        let recorded = std::fs::read_to_string(writer_lock_path(&path)).expect("read lock file");
-        assert_eq!(
-            recorded.trim().parse::<u32>().ok(),
-            Some(std::process::id()),
-            "lock file must record the holder PID, got {recorded:?}"
-        );
-
         let started = Instant::now();
         let err = match StoreHolder::open_own_db_patience(&path, 0.3) {
             Ok(_) => panic!("contended open must fail after the patience budget"),
             Err(err) => err,
         };
-        assert!(
-            started.elapsed().as_secs_f64() < 5.0,
-            "contended open took {:?}, want a fast fail",
-            started.elapsed()
-        );
-        match err {
-            StoreError::WriterLockHeld { holder_pid, .. } => {
-                assert_eq!(holder_pid, Some(std::process::id()));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            err,
+            StoreError::WriterLockHeld {
+                holder_pid: None,
+                ..
             }
-            other => panic!("expected WriterLockHeld, got {other:?}"),
-        }
-
+        ));
         drop(holder);
         let _reopened = StoreHolder::open_own_db(&path).expect("open after holder drops");
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn describe_holder_finds_external_process_via_proc_scan() {
-        // An external process holding the lock file (no PID written into
-        // it) is still identified by the /proc scan, with its PID named.
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let db_path = dir.path().join("state.db");
-        let lock_path = writer_lock_path(&db_path);
-        let mut child = std::process::Command::new("flock")
-            .arg(&lock_path)
-            .arg("sleep")
-            .arg("10")
-            .spawn()
-            .expect("flock available");
-        let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let found = loop {
-            if let Some(info) = describe_holder(&lock_path, &db_path) {
-                break info;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "holder scan never found flock pid {pid}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(found.pid, pid);
-        assert!(
-            format_holder(&found).contains(&pid.to_string()),
-            "detail must name the holder pid: {}",
-            format_holder(&found)
-        );
     }
 
     #[test]

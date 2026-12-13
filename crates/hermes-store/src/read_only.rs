@@ -11,12 +11,15 @@
 //! the plain open).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use hermes_contracts::{ContractsError, MessageRecord, SessionId, SessionRecord};
 
-use crate::holder::{guard_owned_db_path_resolved, verify_opened_db_identity};
+use crate::coordination::{DbPath, LockFile, LockMode, OPEN_PATIENCE, admit, try_store_lock};
+use crate::file_access::SqliteConnection;
+use crate::readiness::inspect;
 use crate::repo::{
     count_empty_on_conn, decode_content, load_messages_on_conn, load_session_on_conn,
     load_user_turns_on_conn,
@@ -26,7 +29,7 @@ use crate::{StoreError, StoreResult};
 
 /// Read-only busy timeout in seconds (Python `_READ_BUSY_TIMEOUT_S`):
 /// readers wait out writer checkpoints instead of racing them.
-const READ_BUSY_TIMEOUT_S: f64 = 5.0;
+const READ_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One session row for listings (`/list` in the TUI, pickers):
 /// id, source, and the maintained live message count.
@@ -83,7 +86,8 @@ pub struct TranscriptRow {
 #[derive(Debug)]
 pub struct ReadOnlyStore {
     path: PathBuf,
-    conn: Connection,
+    conn: SqliteConnection,
+    _shared_lock: Option<LockFile>,
 }
 
 impl ReadOnlyStore {
@@ -93,30 +97,43 @@ impl ReadOnlyStore {
     /// the Python live default DB, or when SQLite cannot open it
     /// read-only.
     pub fn open_read_only(path: &Path) -> StoreResult<Self> {
-        // Same symlink-aware Constraint 1 guard as the writer door:
-        // a symlinked path resolving onto the Python live DB (or
-        // outside its own directory) refuses here too.
-        let resolved = guard_owned_db_path_resolved(path)?;
-        if !path.exists() {
-            return Err(StoreError::Contracts(ContractsError::NotFound {
-                kind: "database",
-                id: path.display().to_string(),
-            }));
-        }
-        let absolute = absolute_path(path);
-        let uri = format!("file:{}?mode=ro", percent_encode_path(&absolute));
-        let conn = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        // Post-open identity check (TOCTOU), same as the writer
-        // door: the lexical path was reopened above, so prove
-        // SQLite opened the validated file before any read.
-        verify_opened_db_identity(&conn, &resolved)?;
-        conn.busy_timeout(std::time::Duration::from_secs_f64(READ_BUSY_TIMEOUT_S))?;
+        let db = existing_db(path)?;
+        let (conn, _) = db.open(OpenFlags::SQLITE_OPEN_READ_ONLY, READ_BUSY_TIMEOUT)?;
         Ok(Self {
             path: path.to_path_buf(),
             conn,
+            _shared_lock: None,
+        })
+    }
+
+    /// Open a ready store read-only while holding its shared lifetime lock.
+    /// This opener never initializes the database.
+    pub fn open_shared_read_only(path: &Path) -> StoreResult<Self> {
+        let db = existing_db(path)?;
+        let deadline = Instant::now() + OPEN_PATIENCE;
+        let gate = admit(&db, deadline)?;
+        let shared = try_store_lock(
+            &db,
+            LockMode::Shared,
+            "exclusive access is active; a shared read cannot proceed",
+            None,
+        )?;
+        let (mut conn, _) = db.open(OpenFlags::SQLITE_OPEN_READ_ONLY, READ_BUSY_TIMEOUT)?;
+        shared.verify()?;
+        gate.verify()?;
+        if let Some(setup) = inspect(&mut conn, deadline)? {
+            return Err(StoreError::SetupIncomplete {
+                path: path.to_path_buf(),
+                detail: setup.reason().to_owned(),
+            });
+        }
+        db.recheck(false)?;
+        shared.verify()?;
+        gate.verify()?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn,
+            _shared_lock: Some(shared),
         })
     }
 
@@ -249,36 +266,16 @@ impl ReadOnlyStore {
     }
 }
 
-/// Lexically absolute form of `path` without touching the filesystem
-/// beyond `current_dir` (the URI open needs an absolute target for
-/// `?`/`#` in relative components to encode correctly).
-fn absolute_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    }
-}
-
-/// Percent-encode a path for a `file:` URI (Python
-/// `Path.as_uri()`: `?`/`#` in the path must not truncate the URI).
-/// Keeps unreserved characters and `/`; encodes everything else as
-/// uppercase `%XX` over the UTF-8 bytes.
-fn percent_encode_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        let keep =
-            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~' | b':');
-        if keep {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
+fn existing_db(path: &Path) -> StoreResult<DbPath> {
+    let db = DbPath::capture(path)?;
+    if !db.exists() {
+        return Err(ContractsError::NotFound {
+            kind: "database",
+            id: path.display().to_string(),
         }
+        .into());
     }
-    out
+    Ok(db)
 }
 
 #[cfg(test)]
@@ -286,11 +283,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uri_encoding_neutralizes_query_breakers() {
-        let encoded = percent_encode_path(Path::new("/tmp/a?b#c d/state.db"));
-        assert_eq!(encoded, "/tmp/a%3Fb%23c%20d/state.db");
-        assert!(!encoded.contains('?'));
-        assert!(!encoded.contains('#'));
+    fn path_with_uri_punctuation_opens_verbatim() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("a?b#c d").join("state.db");
+        drop(crate::StoreHolder::open_own_db(&db).expect("create db"));
+        let reader = ReadOnlyStore::open_read_only(&db).expect("open literal path");
+        assert_eq!(
+            reader.schema_version().unwrap(),
+            Some(crate::schema::SCHEMA_VERSION)
+        );
     }
 
     #[test]

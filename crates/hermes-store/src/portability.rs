@@ -50,6 +50,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,7 +59,10 @@ use hermes_contracts::{SessionId, Uuid};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use crate::holder::is_python_live_db_path;
+use crate::coordination::DbPath;
+pub use crate::file_access::BackupSource;
+use crate::file_access::{SqliteConnection, open_raw};
+use crate::holder::{immediate, initialize_database, is_python_live_db_path};
 use crate::schema::SCHEMA_VERSION;
 use crate::{StoreError, StoreHolder};
 
@@ -344,9 +348,9 @@ fn check_writer_lease(holder: &StoreHolder) -> PortabilityResult<()> {
     Ok(())
 }
 
-/// Temporary sibling path for the atomic-rename publish step:
+/// Temporary sibling path for atomic publication:
 /// `<name>.portability-tmp-<pid>-<nanos>` next to the output, so the
-/// rename stays on one filesystem.
+/// snapshot and output are on the same filesystem.
 fn temp_sibling_path(output_path: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -363,15 +367,15 @@ fn temp_sibling_path(output_path: &Path) -> PathBuf {
 }
 
 /// Removes the temporary export file (and any journal sidecars) on
-/// drop unless disarmed by a successful rename.
-struct TempExportGuard {
-    path: PathBuf,
+/// drop unless disarmed by successful publication.
+struct TempExportGuard<'a> {
+    db: &'a DbPath,
     armed: bool,
 }
 
-impl TempExportGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+impl<'a> TempExportGuard<'a> {
+    fn new(db: &'a DbPath) -> Self {
+        Self { db, armed: true }
     }
 
     fn disarm(&mut self) {
@@ -379,10 +383,10 @@ impl TempExportGuard {
     }
 }
 
-impl Drop for TempExportGuard {
+impl Drop for TempExportGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = remove_db_files(&self.path);
+        if self.armed && self.db.recheck(false).is_ok() {
+            let _ = remove_db_files(self.db.path());
         }
     }
 }
@@ -414,28 +418,90 @@ fn remove_db_files(path: &Path) -> Result<(), String> {
     }
 }
 
-/// fsync a finished temporary export file before the rename publishes
+fn create_staging_db(path: &Path) -> PortabilityResult<DbPath> {
+    for suffix in DB_SIDECAR_SUFFIXES {
+        let sidecar = db_sidecar(path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => {
+                return Err(PortabilityError::RefusedPath {
+                    path: sidecar,
+                    reason: "snapshot destination already has a database sidecar",
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    let db = DbPath::capture(path)?;
+    if !same_source_identity(&file.metadata()?, &fs::symlink_metadata(db.path())?) {
+        return Err(StoreError::FileReplaced {
+            path: path.to_path_buf(),
+        }
+        .into());
+    }
+    Ok(db)
+}
+
+fn open_staging_db(db: &DbPath) -> PortabilityResult<SqliteConnection> {
+    let (conn, _) = db.open(
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+        std::time::Duration::from_secs(5),
+    )?;
+    Ok(conn)
+}
+
+/// fsync a finished temporary export file before publishing
 /// it, so a crash cannot expose a half-written snapshot.
 fn sync_file(path: &Path) -> PortabilityResult<()> {
-    let file = fs::OpenOptions::new().write(true).open(path)?;
+    let file = open_raw(path)?;
     file.sync_all()?;
     Ok(())
 }
 
-/// Publish a completed temporary export by atomic rename, refusing
+/// Publish a completed temporary export without overwriting an existing path, refusing
 /// to leave a non-empty WAL sidecar behind (its frames would not
-/// survive the rename and the snapshot would be silently truncated).
-fn publish_temp_export(temp: &Path, output_path: &Path) -> PortabilityResult<()> {
-    let sidecar = PathBuf::from(format!("{}-wal", temp.display()));
-    if let Ok(meta) = fs::metadata(&sidecar)
-        && meta.len() > 0
-    {
-        return Err(PortabilityError::Io(std::io::Error::other(
-            "export temp file still has an uncheckpointed WAL sidecar",
-        )));
+/// survive publication and the snapshot would be silently truncated).
+fn publish_temp_export(temp: &DbPath, output_path: &Path) -> PortabilityResult<()> {
+    temp.recheck(false)?;
+    let temp = temp.path();
+    let sidecar = db_sidecar(temp, "-wal");
+    match fs::symlink_metadata(&sidecar) {
+        Ok(meta) if !meta.is_file() || meta.len() > 0 => {
+            return Err(PortabilityError::Io(std::io::Error::other(
+                "export temp file still has an uncheckpointed or invalid WAL sidecar",
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
-    fs::rename(temp, output_path)?;
-    // Best-effort directory sync so the rename itself is durable.
+    #[cfg(all(test, unix))]
+    crate::shared_tests::pause_at("snapshot before publish", output_path);
+    match fs::hard_link(temp, output_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(PortabilityError::OutputExists {
+                path: output_path.to_path_buf(),
+            });
+        }
+        Err(err) => return Err(err.into()),
+    }
+    fs::remove_file(temp).map_err(|err| {
+        std::io::Error::other(format!(
+            "snapshot published at {}, but could not release staging link {}: {err}",
+            output_path.display(),
+            temp.display()
+        ))
+    })?;
+    // Best-effort directory sync for durable publication.
     if let Some(parent) = output_path.parent()
         && let Ok(dir) = fs::File::open(parent)
     {
@@ -636,7 +702,7 @@ fn session_depths(sessions: &[StagedRow]) -> HashMap<String, usize> {
 
 /// Snapshot the whole owned database to `output_path` with SQLite's
 /// online backup API: a consistent point-in-time copy taken while
-/// the holder stays open, published by temp-file + atomic rename.
+/// the holder stays open, then published atomically at a new path.
 /// The output is a standalone snapshot database (same schema version
 /// as the source), suitable for [`import_snapshot`] into another
 /// owned store. Refuses while a writer lease is held, when the
@@ -653,29 +719,26 @@ pub fn export_snapshot(
     {
         fs::create_dir_all(parent)?;
     }
-    let (session_count, message_count, schema_version) = holder.with_connection(|conn| {
-        let sessions: i64 =
-            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
-        let messages: i64 =
-            conn.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
-        let version: i64 =
-            conn.query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-                row.get(0)
-            })?;
-        Ok((sessions, messages, version))
-    })?;
     let temp_path = temp_sibling_path(output_path);
-    let mut guard = TempExportGuard::new(temp_path.clone());
+    let staging = create_staging_db(&temp_path)?;
+    let mut guard = TempExportGuard::new(&staging);
+    let mut dest = open_staging_db(&staging)?;
     holder.with_connection(|conn| {
-        conn.backup(
-            rusqlite::MAIN_DB,
-            &temp_path,
-            None::<fn(rusqlite::backup::Progress)>,
-        )?;
+        let backup = rusqlite::backup::Backup::new(conn, &mut dest)?;
+        backup.run_to_completion(256, std::time::Duration::from_millis(100), None)?;
         Ok(())
     })?;
-    sync_file(&temp_path)?;
-    publish_temp_export(&temp_path, output_path)?;
+    let session_count: i64 =
+        dest.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+    let message_count: i64 =
+        dest.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
+    let schema_version =
+        dest.query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+            row.get(0)
+        })?;
+    dest.close()?;
+    sync_file(staging.path())?;
+    publish_temp_export(&staging, output_path)?;
     guard.disarm();
     Ok(ExportReport {
         output_path: output_path.to_path_buf(),
@@ -702,52 +765,15 @@ fn same_source_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     }
 }
 
-/// Open a backup source for streaming. A final symlink is refused, and
-/// on Unix a replacement FIFO cannot block the open before the type check.
-pub fn open_backup_source(path: &Path) -> std::io::Result<fs::File> {
-    open_regular_file_no_follow(path)
+/// Stream an ordinary file or a staged database. For a live SQLite
+/// database use [`snapshot_db_readonly`] to take a snapshot first.
+/// Keep the descriptor borrowed from the stream within its lifetime.
+pub fn open_backup_source(path: &Path) -> std::io::Result<BackupSource> {
+    open_raw(path)
 }
 
-pub(crate) fn open_regular_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "path is a reparse point",
-            ));
-        }
-    }
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "opened path is not a regular file",
-        ));
-    }
-    Ok(file)
+pub(crate) fn open_regular_file_no_follow(path: &Path) -> std::io::Result<BackupSource> {
+    open_raw(path)
 }
 
 /// WAL-safe snapshot of any SQLite database file `src` into a fresh
@@ -858,7 +884,7 @@ pub fn snapshot_db_readonly_checked(
             reason: "source canonical path differs from the validated profile-relative path",
         });
     }
-    let mut created_dst = false;
+    let mut created_dst = None;
     let mut snapshot = || -> PortabilityResult<u64> {
         // Linux can pin the inode without opening a data handle. Closing a
         // regular descriptor would release any POSIX locks held by SQLite
@@ -886,50 +912,27 @@ pub fn snapshot_db_readonly_checked(
                 path: src.to_path_buf(),
                 reason: format!("cannot read SQLite schema: {err}"),
             })?;
-        // Create the staged inode owner-only (and exclusively)
-        // before SQLite writes to it, mirroring Python's
-        // `O_CREAT|O_EXCL, 0600` staging create.
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        for suffix in DB_SIDECAR_SUFFIXES {
-            let path = db_sidecar(dst, suffix);
-            match fs::symlink_metadata(&path) {
-                Ok(_) => {
-                    return Err(PortabilityError::RefusedPath {
-                        path,
-                        reason: "snapshot destination already has a database sidecar",
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-        options.open(dst)?;
-        created_dst = true;
-        let mut dst_conn = Connection::open_with_flags(
-            dst,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let staging = created_dst.insert(create_staging_db(dst)?);
+        let mut dst_conn = open_staging_db(staging)?;
         let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
         backup.run_to_completion(256, std::time::Duration::from_millis(100), None)?;
         drop(backup);
         verify_snapshot_source(&src_conn, &canonical_src, &captured)?;
-        drop(dst_conn);
-        drop(src_conn);
-        sync_file(dst)?;
-        Ok(fs::metadata(dst)?.len())
+        dst_conn.close()?;
+        src_conn.close()?;
+        staging.recheck(false)?;
+        sync_file(staging.path())?;
+        Ok(fs::metadata(staging.path())?.len())
     };
     match snapshot() {
         Ok(size) => Ok(size),
         Err(err) => {
-            if created_dst && let Err(cleanup) = remove_db_files(dst) {
+            if let Some(staging) = created_dst
+                && let Err(cleanup) = staging
+                    .recheck(false)
+                    .map_err(|err| err.to_string())
+                    .and_then(|_| remove_db_files(staging.path()))
+            {
                 return Err(PortabilityError::InvalidSnapshot {
                     path: dst.to_path_buf(),
                     reason: format!("{err}. Staging cleanup failed: {cleanup}"),
@@ -947,8 +950,11 @@ fn changed_snapshot_source(path: &Path) -> PortabilityError {
     }
 }
 
-fn open_snapshot_connection(path: &Path, pinned: &fs::Metadata) -> PortabilityResult<Connection> {
-    let conn = Connection::open_with_flags(
+fn open_snapshot_connection(
+    path: &Path,
+    pinned: &fs::Metadata,
+) -> PortabilityResult<SqliteConnection> {
+    let conn = SqliteConnection::open(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -1151,43 +1157,39 @@ pub fn export_subtree(
     {
         fs::create_dir_all(parent)?;
     }
-    // Subtree ids, parents first (recursive CTE with depth ordering).
-    let subtree_ids: Vec<String> = holder.with_connection(|conn| {
-        let mut stmt = conn.prepare(
-            "WITH RECURSIVE sub(id, depth) AS ( \
-                 SELECT id, 0 FROM sessions WHERE id = ?1 \
-                 UNION ALL \
-                 SELECT s.id, sub.depth + 1 FROM sessions s \
-                 JOIN sub ON s.parent_session_id = sub.id \
-             ) SELECT id FROM sub ORDER BY depth ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([root_session_id.as_str()], |row| row.get::<_, String>(0))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row?);
-        }
-        Ok(ids)
+    // Select the lineage and its rows from one snapshot.
+    let (subtree_ids, mut sessions, messages, prompts) = holder.with_connection(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE sub(id, depth) AS (
+                     SELECT id, 0 FROM sessions WHERE id = ?1
+                     UNION ALL
+                     SELECT s.id, sub.depth + 1 FROM sessions s
+                     JOIN sub ON s.parent_session_id = sub.id
+                 ) SELECT id FROM sub ORDER BY depth ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([root_session_id.as_str()], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let sessions =
+            read_rows_where_in(&tx, "sessions", "id", &ids).map_err(portability_to_store)?;
+        let messages = read_rows_where_in(&tx, "messages", "session_id", &ids)
+            .map_err(portability_to_store)?;
+        let hashes: Vec<String> = sessions
+            .iter()
+            .filter_map(|row| staged_text(row, "system_prompt_hash"))
+            .collect();
+        let prompts = read_rows_where_in(&tx, "system_prompts", "hash", &hashes)
+            .map_err(portability_to_store)?;
+        tx.rollback()?;
+        Ok((ids, sessions, messages, prompts))
     })?;
     if subtree_ids.is_empty() {
         return Err(PortabilityError::SessionNotFound {
             session_id: root_session_id.to_string(),
         });
     }
-    let (mut sessions, messages, prompts) = holder.with_connection(|conn| {
-        let sessions = read_rows_where_in(conn, "sessions", "id", &subtree_ids)
-            .map_err(portability_to_store)?;
-        let messages = read_rows_where_in(conn, "messages", "session_id", &subtree_ids)
-            .map_err(portability_to_store)?;
-        let mut hashes: Vec<String> = sessions
-            .iter()
-            .filter_map(|row| staged_text(row, "system_prompt_hash"))
-            .collect();
-        hashes.sort();
-        hashes.dedup();
-        let prompts = read_rows_where_in(conn, "system_prompts", "hash", &hashes)
-            .map_err(portability_to_store)?;
-        Ok((sessions, messages, prompts))
-    })?;
     // The IN reads above do not preserve CTE order; restore
     // parents-first order so the destination's foreign keys hold.
     let order: HashMap<String, usize> = subtree_ids
@@ -1203,35 +1205,20 @@ pub fn export_subtree(
     let message_count = messages.len();
     let session_count = sessions.len();
     let temp_path = temp_sibling_path(output_path);
-    let mut guard = TempExportGuard::new(temp_path.clone());
-    {
-        let dest = StoreHolder::open_own_db(&temp_path)?;
-        dest.with_connection(|conn| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let copied = (|| -> PortabilityResult<()> {
-                insert_staged_rows(conn, "system_prompts", &prompts, &[], false)?;
-                insert_staged_rows(conn, "sessions", &sessions, &[], false)?;
-                insert_staged_rows(conn, "messages", &messages, &[], false)?;
-                Ok(())
-            })();
-            match copied {
-                Ok(()) => conn.execute_batch("COMMIT")?,
-                Err(err) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(portability_to_store(err));
-                }
-            }
-            Ok(())
-        })?;
-        // `dest` drops here: its connection close checkpoints the WAL
-        // so the temp file is a complete standalone database.
-    }
-    // The destination holder's writer-lock sidecar belongs to the
-    // temp path, not the published output; remove it so no litter
-    // survives the rename.
-    let _ = fs::remove_file(format!("{}.writer.lock", temp_path.display()));
-    sync_file(&temp_path)?;
-    publish_temp_export(&temp_path, output_path)?;
+    let staging = create_staging_db(&temp_path)?;
+    let mut guard = TempExportGuard::new(&staging);
+    let mut dest = open_staging_db(&staging)?;
+    initialize_database(&mut dest, &temp_path, None, None)?;
+    immediate(&mut dest, |tx| {
+        insert_staged_rows(tx, "system_prompts", &prompts, &[], false)
+            .map_err(portability_to_store)?;
+        insert_staged_rows(tx, "sessions", &sessions, &[], false).map_err(portability_to_store)?;
+        insert_staged_rows(tx, "messages", &messages, &[], false).map_err(portability_to_store)?;
+        Ok(())
+    })?;
+    dest.close()?;
+    sync_file(staging.path())?;
+    publish_temp_export(&staging, output_path)?;
     guard.disarm();
     Ok(ExportReport {
         output_path: output_path.to_path_buf(),
@@ -1254,14 +1241,17 @@ enum ImportOutcome {
 
 /// Open a snapshot source read-only (never create, never write):
 /// `SQLITE_OPEN_READ_ONLY` without `CREATE`.
-fn open_snapshot_read_only(path: &Path) -> PortabilityResult<Connection> {
-    let conn =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
-            PortabilityError::InvalidSnapshot {
-                path: path.to_path_buf(),
-                reason: format!("cannot open read-only: {err}"),
-            }
-        })?;
+fn open_snapshot_read_only(path: &Path) -> PortabilityResult<SqliteConnection> {
+    let canonical = path.canonicalize()?;
+    refuse_unowned_db_path(&canonical)?;
+    let conn = SqliteConnection::open(
+        &canonical,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|err| PortabilityError::InvalidSnapshot {
+        path: path.to_path_buf(),
+        reason: format!("cannot open read-only: {err}"),
+    })?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(conn)
 }
@@ -1301,8 +1291,9 @@ pub fn import_snapshot(
     }
     // Stage + version-gate before any destination write.
     let (sessions, messages, prompts) = {
-        let conn = open_snapshot_read_only(source_path)?;
-        let found: Option<i64> = conn
+        let mut conn = open_snapshot_read_only(source_path)?;
+        let tx = conn.transaction()?;
+        let found: Option<i64> = tx
             .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
                 row.get(0)
             })
@@ -1333,7 +1324,7 @@ pub fn import_snapshot(
             });
         }
         let stage = |table: &str| -> PortabilityResult<Vec<StagedRow>> {
-            read_rows(&conn, &format!("SELECT * FROM {table}"), &[]).map_err(|err| {
+            read_rows(&tx, &format!("SELECT * FROM {table}"), &[]).map_err(|err| {
                 PortabilityError::InvalidSnapshot {
                     path: source_path.to_path_buf(),
                     reason: format!("cannot stage table {table}: {err}"),
@@ -2083,10 +2074,15 @@ pub fn parse_foreign_file(source: &str, path: &Path) -> PortabilityResult<Foreig
             foreign_source: source.to_string(),
         });
     }
-    let bytes = fs::read(path).map_err(|err| PortabilityError::InvalidSnapshot {
+    let invalid = |err| PortabilityError::InvalidSnapshot {
         path: path.to_path_buf(),
         reason: format!("cannot read foreign session file: {err}"),
-    })?;
+    };
+    let mut bytes = Vec::new();
+    open_raw(path)
+        .map_err(invalid)?
+        .read_to_end(&mut bytes)
+        .map_err(invalid)?;
     let text_owned = String::from_utf8_lossy(&bytes).into_owned();
     let text = text_owned.strip_prefix('\u{feff}').unwrap_or(&text_owned);
     let mut parsed = if normalized == "claude" {

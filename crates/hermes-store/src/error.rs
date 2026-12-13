@@ -46,25 +46,37 @@ pub enum StoreError {
         waited_s: f64,
     },
 
-    /// Another process holds the exclusive writer lock for this database
-    /// and did not release it within the patience budget. The lock file
-    /// records the holder's PID when the holder wrote one; the holder
-    /// detail names the identified process (PID, terminal, command)
-    /// when one could be established.
+    /// The database lock did not become exclusive within the legacy opener's patience budget.
     #[error(
-        "another hermes process{} holds the writer lock for {db_path} (waited {waited_s:.1}s); close that session's terminal or send it SIGTERM to release the lock (SIGKILL only as a last resort), or use a different HERMES_HOME/profile for a concurrent session",
-        holder_detail
+        "store in use at {db_path}: shared or exclusive access is active (waited {waited_s:.1}s for exclusive access)"
     )]
     WriterLockHeld {
         /// Display path of the database whose writer lock is held.
         db_path: String,
-        /// PID recorded in the lock file by the holder, if any.
+        /// Retained for compatibility. Current opens leave it empty.
         holder_pid: Option<u32>,
-        /// Preformatted holder identification, e.g.
-        /// ` (PID 1234, terminal /dev/pts/3, hermes …)`; empty when unknown.
+        /// Retained for compatibility. Current opens leave it empty.
         holder_detail: String,
         /// Seconds spent retrying before giving up.
         waited_s: f64,
+    },
+
+    /// The requested access conflicts with a lock held on this store.
+    #[error("store in use at {path}: {detail}")]
+    StoreInUse {
+        path: std::path::PathBuf,
+        detail: &'static str,
+    },
+
+    /// A path changed identity during admission or while held open.
+    #[error("{path} was replaced after validation; refusing to use it")]
+    FileReplaced { path: std::path::PathBuf },
+
+    /// Exclusive initialization could not make the store ready within the open budget.
+    #[error("store setup incomplete at {path}: {detail}")]
+    SetupIncomplete {
+        path: std::path::PathBuf,
+        detail: String,
     },
 }
 
