@@ -903,7 +903,7 @@ fn raw_quiet_send_honors_trailing_profile_and_preserves_option_values() {
         assert!(out.status.success(), "{}", stderr(&out));
         let payload: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dry-run JSON");
         assert_eq!(payload["chat_id"], "22");
-        assert_eq!(payload["text"], "-pliteral\n\nhello --profile=literal");
+        assert_eq!(payload["text"], "-pliteral hello --profile=literal");
     }
 }
 

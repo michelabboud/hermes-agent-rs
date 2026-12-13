@@ -2012,11 +2012,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn write_member_pin_mismatch_refuses_and_names_member() {
+    fn write_member_refuses_replaced_source_without_archiving_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         write_file(home, "config.yaml", b"model: x\n");
-        write_file(dir.path(), "outside.txt", b"different bytes entirely\n");
         let out = home.join("out.zip");
         let collected = collect_backup_entries(home, &out).expect("collect");
         let entry = collected
@@ -2025,14 +2024,18 @@ mod tests {
             .find(|e| e.rel == "config.yaml")
             .expect("config entry")
             .clone();
-        fs::remove_file(&entry.abs).expect("remove original");
-        std::os::unix::fs::symlink(dir.path().join("outside.txt"), &entry.abs).expect("swap in");
-        let zip_file = fs::File::create(dir.path().join("probe.zip")).expect("probe zip");
+        fs::rename(&entry.abs, home.join("original.yaml")).expect("retain original inode");
+        write_file(home, "config.yaml", b"model: x\n");
+        let zip_file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(out)
+            .expect("probe zip");
         let mut writer = zip::ZipWriter::new(zip_file);
-        let err = write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin)
-            .expect_err("swapped source must be refused");
-        assert!(err.contains("config.yaml"), "names the member: {err}");
-        assert!(err.contains("changed"), "names the reason: {err}");
+        assert!(write_member(&mut writer, &entry.rel, &entry.abs, &entry.pin).is_err());
+        let archive = zip::ZipArchive::new(writer.finish().expect("finish zip")).expect("read zip");
+        assert!(archive.is_empty());
     }
 
     #[test]

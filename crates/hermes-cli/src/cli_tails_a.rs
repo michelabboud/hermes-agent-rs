@@ -748,6 +748,18 @@ const SEND_PLATFORMS: &[SendPlatform] = &[
     },
 ];
 
+/// Capture only messaging settings for the one-shot send command.
+pub(crate) fn load_send_secrets(home: &Path, python_root: Option<&Path>) -> ProfileSecrets {
+    let vars = SEND_PLATFORMS
+        .iter()
+        .flat_map(|platform| [platform.token_env, platform.home_env, platform.base_env])
+        .filter_map(|key| {
+            std::env::var_os(key).map(|value| (key, value.into_string().unwrap_or_default()))
+        });
+    let snapshot = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(vars);
+    ProfileSecrets::load(&snapshot, home, python_root)
+}
+
 fn send_platform(id: &str) -> Option<&'static SendPlatform> {
     SEND_PLATFORMS.iter().find(|p| p.id == id)
 }

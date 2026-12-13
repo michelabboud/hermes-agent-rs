@@ -973,11 +973,44 @@ fn snapshot_connection_must_match_the_pinned_file() {
             .expect("seed database");
     }
     let pin = fs::symlink_metadata(&first).expect("source identity");
-    assert!(open_snapshot_connection(&first, &pin).is_ok());
+    let source = open_snapshot_connection(&first, &pin).expect("pinned source");
     assert!(matches!(
         open_snapshot_connection(&second, &pin),
         Err(PortabilityError::InvalidSnapshot { path, .. }) if path == second
     ));
+
+    fs::rename(&first, dir.path().join("moved.db")).expect("move open database");
+    fs::rename(&second, &first).expect("replacement database");
+    let replacement = fs::symlink_metadata(&first).expect("replacement identity");
+    assert!(matches!(
+        verify_snapshot_source(&source, &first, &replacement),
+        Err(PortabilityError::InvalidSnapshot { path, .. }) if path == first
+    ));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn backup_source_refuses_a_fifo_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("backup-input");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("FIFO path");
+    // SAFETY: name is a live, NUL-terminated path in this test's temporary directory.
+    let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "create FIFO: {}", std::io::Error::last_os_error());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opener =
+        std::thread::spawn(move || tx.send(open_backup_source(&fifo)).expect("test receiver"));
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("opening a non-regular source must return promptly");
+    opener.join().expect("backup source opener");
+    assert_eq!(
+        result.expect_err("FIFO source refused").kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 #[cfg(test)]

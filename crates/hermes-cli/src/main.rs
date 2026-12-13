@@ -2953,6 +2953,12 @@ fn unknown_subverb_notice(phrase: &str) -> String {
     )
 }
 
+struct TailsAInvocation {
+    head: String,
+    handler_args: Vec<String>,
+    trailing_profile: Option<String>,
+}
+
 /// Pre-scan raw argv for an unknown sub-verb under a known
 /// subcommand head and return the `{head} {subverb}` phrase
 /// when it should be refused honestly. Mirrors
@@ -2974,8 +2980,8 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// flags, and non-owned heads (including other `config`
 /// sub-verbs) return `None` so the existing clap/prescan flow
 /// owns them unchanged.
-/// Full tails-A raw invocation: `(head, cleaned handler args,
-/// trailing global profile)`. Leading (head-position) profile
+/// The parsed invocation includes the cleaned handler arguments and
+/// any trailing global profile. Leading (head-position) profile
 /// tokens are stripped by the shared scan as before; a trailing
 /// GLOBAL `--profile`/`-p` anywhere in the handler args (flag
 /// position, before `--`) is additionally extracted by
@@ -2984,9 +2990,7 @@ fn unknown_subverb_notice(phrase: &str) -> String {
 /// applying to the default (Hexe #7 raw-profile; clap's
 /// `--profile` is global). Option-value spellings (`send --file
 /// -pfoo`) and tokens after `--` pass through verbatim.
-fn tails_a_invocation_checked(
-    raw: &[String],
-) -> Result<Option<(String, Vec<String>, Option<String>)>, String> {
+fn tails_a_invocation_checked(raw: &[String]) -> Result<Option<TailsAInvocation>, String> {
     let scan = scan_arg_roles(raw);
     if scan.leading_deferred || scan.query_before_head {
         return Ok(None);
@@ -3010,12 +3014,25 @@ fn tails_a_invocation_checked(
     {
         return Ok(None);
     }
-    Ok(Some((head, rest, trailing_profile)))
+    Ok(Some(TailsAInvocation {
+        head,
+        handler_args: rest,
+        trailing_profile,
+    }))
 }
 
 #[cfg(test)]
 fn tails_a_invocation_full(raw: &[String]) -> Option<(String, Vec<String>, Option<String>)> {
-    tails_a_invocation_checked(raw).ok().flatten()
+    tails_a_invocation_checked(raw)
+        .ok()
+        .flatten()
+        .map(|invocation| {
+            (
+                invocation.head,
+                invocation.handler_args,
+                invocation.trailing_profile,
+            )
+        })
 }
 
 #[cfg(test)]
@@ -9959,8 +9976,8 @@ fn delegate_steer_payload(
 ///    the latest row owned by this conversation (exact stamped
 ///    parent OR stamped ancestor `root_session`); a phase-1
 ///    delegation id still names its exact row. A legacy source
-///    row without a stable id is backfilled (minted + persisted)
-///    before proceeding. A live child gets the steer-pointer
+///    row without a stable id is backfilled when its successor
+///    is published. A live child gets the steer-pointer
 ///    refusal.
 /// 3. Transcript: a probed-empty saved transcript refuses by name
 ///    (upstream `_start`); a seam that cannot probe keeps the
@@ -10021,8 +10038,8 @@ async fn delegate_continue_payload(
     // delegation id its exact row. Unknown or unowned resolves
     // to the same named not-found refusal phase 1 used (and no
     // claim is ever taken on a stranger's row).
-    let source = match runner.resolve_owned(&sid, parent_session) {
-        Ok(Some(row)) => row,
+    let source_id = match runner.resolve_owned(&sid, parent_session) {
+        Ok(Some(row)) => row.id,
         Ok(None) => {
             return delegate_action_error(format!(
                 "No finished subagent '{sid}' in this conversation's spawn tree can be continued \
@@ -10031,7 +10048,6 @@ async fn delegate_continue_payload(
         }
         Err(e) => return delegate_action_error(e.to_string()),
     };
-    let source_id = source.id.clone();
     // Resume spec for the resolved source row (claim semantics
     // below still gate on that row's CAS claim_owner).
     let spec = match runner.resume_spec(&source_id) {
@@ -10051,16 +10067,34 @@ async fn delegate_continue_payload(
     match runner.claim_continue_status(&source_id, &claim_token) {
         Ok(Claim::Claimed) => {}
         Ok(Claim::Superseded) => {
-            let guidance = if source.subagent_id.as_deref() == Some(sid.as_str()) {
-                "The newer generation is unavailable from this conversation."
-            } else {
-                "Continue the child using its stable subagent id."
+            let latest = match runner.list_records() {
+                Ok(rows) => rows
+                    .into_iter()
+                    .find(|row| {
+                        row.child_session_id.as_deref() == Some(spec.child_session_id.as_str())
+                    })
+                    .filter(|row| hermes_cron::delegate::record_owned_by(row, parent_session)),
+                Err(e) => {
+                    return delegate_action_error(format!(
+                        "Delegation '{sid}' has a newer generation. Cannot look it up: {e}"
+                    ));
+                }
+            };
+            let guidance = match &latest {
+                Some(row) if row.subagent_id.is_some() => {
+                    "Continue the child using its stable subagent id or latest delegation id."
+                }
+                Some(_) => "Continue the child using its latest delegation id.",
+                None => "The newer generation is unavailable from this conversation.",
             };
             let mut payload = delegate_action_error(format!(
                 "Delegation '{sid}' has a newer generation. {guidance}"
             ));
             payload["reason"] = serde_json::json!("superseded");
-            payload["subagent_id"] = serde_json::json!(source.subagent_id);
+            if let Some(row) = latest {
+                payload["subagent_id"] = serde_json::json!(row.subagent_id);
+                payload["latest_delegation_id"] = serde_json::json!(row.id);
+            }
             return payload;
         }
         Ok(Claim::Missing) => {
@@ -10174,11 +10208,9 @@ async fn delegate_continue_payload(
     // workspace) refuses as changed-workspace. The explicit
     // exceptions are recorded-absent stamps (`Some("")`, stamped
     // when spawn could not record a cwd) and legacy unstamped
-    // rows (`None`): both run under the parent cwd explicitly.
+    // rows (`None`): both inherit the replay factory's parent workspace.
     let restored_cwd = match spec.cwd.as_deref() {
-        None | Some("") => std::env::current_dir()
-            .ok()
-            .map(|dir| dir.to_string_lossy().into_owned()),
+        None | Some("") => None,
         Some(stamped) => {
             let stamped_path = PathBuf::from(stamped);
             match stamped_path.canonicalize() {
@@ -10227,7 +10259,7 @@ async fn delegate_continue_payload(
     // later continue replays them), with the intersected toolsets
     // the replay actually runs under.
     // Phase-2 identity carried to the new generation: same
-    // stable subagent_id (backfilled above when legacy), same
+    // stable subagent_id (backfilled on publish when legacy), same
     // ancestor root (the caller's own session when the source
     // row was unstamped — a top-level parent continuing here).
     let effective_sid = spec
@@ -20670,7 +20702,11 @@ async fn main() -> ExitCode {
             eprintln!("{msg}");
             return ExitCode::from(2);
         }
-        Ok(Some((head, rest, trailing_profile))) => {
+        Ok(Some(TailsAInvocation {
+            head,
+            handler_args,
+            trailing_profile,
+        })) => {
             // Leading global refusals gate the raw dispatch (Hexe #6
             // R12): `--safe-mode`/`--tui` before the head refuse by
             // name (exit 1/2, matching the clap path) instead of
@@ -20694,13 +20730,24 @@ async fn main() -> ExitCode {
             }
             match cli_command_paths(&profile) {
                 Ok(paths) => {
-                    let secrets = ProfileSecrets::load_from_process_env(
+                    let secrets = if head == "send" {
+                        cli_tails_a::load_send_secrets(
+                            &paths.profile_home,
+                            paths.python_root.as_deref(),
+                        )
+                    } else {
+                        ProfileSecrets::load_from_process_env(
+                            &paths.profile_home,
+                            paths.python_root.as_deref(),
+                        )
+                    };
+                    if let Some(code) = cli_tails_a::run_tails_a_verb(
+                        &head,
+                        &handler_args,
                         &paths.profile_home,
-                        paths.python_root.as_deref(),
-                    );
-                    if let Some(code) =
-                        cli_tails_a::run_tails_a_verb(&head, &rest, &paths.profile_home, &secrets)
-                            .await
+                        &secrets,
+                    )
+                    .await
                     {
                         return code;
                     }
@@ -23635,8 +23682,6 @@ mod tests {
         let home = dir.path();
         let config = home.join("config.yaml");
         std::fs::write(&config, "model:\n  default: gpt-4o-mini\n").expect("original config");
-        let env = ScopedEnv::cleared(&TRANSPORT_ENV_KEYS);
-        env.set("HERMES_LLM_API_KEY", "test-preflight-key");
         let resolver = HomeResolver::new(FakeEnv {
             home: home.to_path_buf(),
             hermes_home: Some(home.to_string_lossy().into_owned()),
@@ -23644,9 +23689,9 @@ mod tests {
         let prepared = credential_preflight_only(
             &resolver,
             "default",
-            &Some(ChatTransportPreflight::Standard {
-                model_override: None,
-                provider_override: None,
+            &Some(ChatTransportPreflight::LegacyOpenAi {
+                flag_key: true,
+                flag_base_url: false,
             }),
         )
         .expect("credential preflight");
@@ -26220,12 +26265,11 @@ mod tests {
         let out = tool_payload(&out);
         assert_eq!(out["success"], false, "{out}");
         drop(registry2);
-        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
-        let foreign = store
-            .get_delegation("foreign-1")
-            .expect("get")
-            .expect("row");
+        // Observe the row read-only. Reopening a writer first would recover the
+        // pending fixture as an interrupted delegation.
+        let foreign = probe_row(home, "foreign-1");
         assert_eq!(foreign.state, hermes_cron::DelegationState::Pending);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
         // The resumed run is its own row, stamped with the SAME
         // child session as the original (same-conversation resume).
         let resumed = store
@@ -26697,6 +26741,7 @@ mod tests {
         assert_eq!(stale["success"], false);
         assert_eq!(stale["reason"], "superseded");
         assert_eq!(stale["subagent_id"], first["subagent_id"]);
+        assert_eq!(stale["latest_delegation_id"], first["delegation_id"]);
         assert_eq!(probe_row_count(home), 2);
         let latest = probe_dispatch(
             &registry,
@@ -26712,6 +26757,74 @@ mod tests {
             control.prompts.lock().expect("prompts")[1..],
             ["second turn", "third turn"]
         );
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_superseded_legacy_id_points_to_latest_owned_row() {
+        use hermes_cron::DelegationState;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let now = jiff::ZonedDateTime::now();
+        {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("cron store");
+            for (id, child, parent) in [
+                ("old", "owned-child", "parent"),
+                ("latest", "owned-child", "parent"),
+                ("other-old", "other-child", "parent"),
+                ("other-latest", "other-child", "other-parent"),
+            ] {
+                store
+                    .create_delegation(id, "legacy task", Some(parent), &now)
+                    .expect("legacy row");
+                assert!(
+                    store
+                        .set_delegation_child_session(id, child)
+                        .expect("stamp child")
+                );
+                assert!(
+                    store
+                        .transition_delegation(
+                            id,
+                            DelegationState::Pending,
+                            DelegationState::Done,
+                            None,
+                            None,
+                            &now,
+                        )
+                        .expect("finish delegation")
+                );
+            }
+        }
+        let control = ProbeControl::new(probe_stamps("openai", "test-digest", None));
+        let registry = probe_registry(home, "parent", control);
+        let stale = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "continue", "subagent_id": "old", "message": "next"}),
+        )
+        .await;
+        assert_eq!(stale["reason"], "superseded");
+        assert!(stale["subagent_id"].is_null());
+        assert_eq!(stale["latest_delegation_id"], "latest");
+        let other = probe_dispatch(
+            &registry,
+            serde_json::json!({"action": "continue", "subagent_id": "other-old", "message": "next"}),
+        )
+        .await;
+        assert_eq!(other["reason"], "superseded");
+        assert!(other["latest_delegation_id"].is_null());
+        assert!(other["subagent_id"].is_null());
+        assert_eq!(probe_row_count(home), 4);
+        let continued = probe_dispatch(
+            &registry,
+            serde_json::json!({
+                "action": "continue", "subagent_id": stale["latest_delegation_id"], "message": "next",
+            }),
+        )
+        .await;
+        assert_eq!(continued["success"], true);
+        assert_eq!(continued["child_session_id"], "owned-child");
+        assert_eq!(probe_row_count(home), 5);
     }
 
     #[tokio::test]
@@ -27173,6 +27286,30 @@ mod tests {
         );
         // The claim was handed back after the settled failure.
         assert_eq!(probe_row(home, &sid).claim_owner, None);
+    }
+
+    #[tokio::test]
+    async fn delegate_continue_without_stamped_cwd_inherits_parent_workspace() {
+        for cwd in [None, Some(String::new())] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let digest = hermes_cron::delegate::sha256_hex(b"https://first.invalid/v1");
+            let mut stamps = probe_stamps("openai", &digest, None);
+            stamps.cwd = cwd;
+            let control = ProbeControl::new(stamps);
+            let registry = probe_registry(dir.path(), "parent-session", control.clone());
+            let id = probe_spawn(&registry, "legacy task", "").await;
+            let continued = probe_dispatch(
+                &registry,
+                serde_json::json!({
+                    "action": "continue", "subagent_id": id, "message": "next",
+                }),
+            )
+            .await;
+            assert_eq!(continued["success"], true);
+            let replays = control.replays.lock().expect("replays");
+            assert_eq!(replays.len(), 1);
+            assert_eq!(replays[0].1.cwd, None);
+        }
     }
 
     #[tokio::test]
@@ -29760,7 +29897,7 @@ mod tests {
             "dangling --profile must error"
         );
         assert_eq!(
-            tails_a_invocation_checked(&argv(&[
+            tails_a_invocation_full(&argv(&[
                 "send",
                 "-q",
                 "--profile=other",
@@ -29768,11 +29905,11 @@ mod tests {
                 "telegram",
                 "hi"
             ])),
-            Ok(Some((
+            Some((
                 "send".to_owned(),
                 argv(&["-q", "--to", "telegram", "hi"]),
                 Some("other".to_owned())
-            )))
+            ))
         );
         // `--` stops head-position stripping: everything after
         // the head (including the terminator) is verbatim.
