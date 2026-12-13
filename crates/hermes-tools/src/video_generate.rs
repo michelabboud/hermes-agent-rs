@@ -781,6 +781,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redirect_exhaustion_refuses_video_without_url_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let original_url = "https://cdn.example.test/video.mp4";
+        let mut responses = vec![
+            submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(200, json!({"video":{"url": original_url}})),
+        ];
+        responses.extend((0..=crate::image_generate::IMAGE_MAX_REDIRECTS).map(|hop| {
+            HttpResponse {
+                status: 302,
+                headers: vec![("location".into(), format!("/next-{}.mp4", hop + 1))],
+                body: vec![],
+            }
+        }));
+        let fake = ScriptedTransport::new(responses);
+        let providers = HashMap::from([("fal".to_owned(), fal_endpoint("k"))]);
+        let out =
+            video_generate_handler(config(fake, dir.path(), providers))(json!({"prompt": "waves"}))
+                .await
+                .unwrap();
+        assert_eq!(out["success"], false);
+        assert_eq!(out["error_type"], "guard_refused");
+        assert!(!out.to_string().contains(original_url));
+    }
+
+    #[tokio::test]
     async fn private_delivery_url_refused_without_bare_url() {
         // Regression (hexe R1): a guard-refused delivery video must
         // fail closed with a named refusal, never bare-URL success.

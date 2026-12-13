@@ -648,23 +648,23 @@ pub(crate) fn latest_review_requested_event(
     }))
 }
 
-/// Start of the implementation phase for a new review request. A
-/// dependency wait can resume the existing review automatically. A
-/// manual promotion into Ready ends any outstanding review cycle.
-/// Attachments committed with the new handoff precede its request event
-/// and must remain after this boundary.
+/// Start of the implementation phase for the latest review request, or
+/// `None` if that request no longer belongs to an active review. Derive
+/// the boundary from lifecycle events, including events written before
+/// this check existed. Attachments committed with a handoff precede
+/// its request event and must remain after the boundary.
 pub(crate) fn review_cycle_boundary(
     conn: &Connection,
     task_id: &str,
     cycle_event_id: i64,
-) -> KanbanResult<i64> {
+) -> KanbanResult<Option<i64>> {
     let (mut boundary, mut review_pending): (i64, bool) = conn
         .query_row(
             "SELECT id, kind = 'review_requested' FROM task_events \
-         WHERE task_id = ?1 AND id < ?2 \
-           AND kind IN ('review_requested', 'changes_requested', \
-                        'review_reopened', 'completed', 'archived') \
-         ORDER BY id DESC LIMIT 1",
+             WHERE task_id = ?1 AND id < ?2 \
+               AND kind IN ('review_requested', 'changes_requested', \
+                            'review_reopened', 'completed', 'archived') \
+             ORDER BY id DESC LIMIT 1",
             rusqlite::params![task_id, cycle_event_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -672,33 +672,71 @@ pub(crate) fn review_cycle_boundary(
         .unwrap_or_default();
     let mut stmt = conn.prepare(
         "SELECT id, kind, payload FROM task_events \
-         WHERE task_id = ?1 AND id > ?2 AND id < ?3 \
-           AND kind IN ('claimed', 'dependency_wait', 'promoted_manual') ORDER BY id",
+         WHERE task_id = ?1 AND id > ?2 \
+           AND kind IN ('review_requested', 'changes_requested', 'review_reopened', \
+                        'completed', 'archived', 'claimed', 'dependency_wait', \
+                        'scheduled', 'unblocked', 'promoted', 'promoted_manual', \
+                        'status', 'blocked', 'block_loop_detected', 'decomposed', \
+                        'reclaimed', 'stale', 'timed_out', 'failed', 'crashed', \
+                        'spawn_failed', 'rate_limited', 'cancelled', 'gave_up') ORDER BY id",
     )?;
-    let mut rows = stmt.query(rusqlite::params![task_id, boundary, cycle_event_id])?;
+    let mut rows = stmt.query(rusqlite::params![task_id, boundary])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let kind: String = row.get(1)?;
-        if kind == "promoted_manual" {
-            if review_pending {
-                boundary = id;
-                review_pending = false;
-            }
+        if id == cycle_event_id {
+            review_pending = true;
             continue;
         }
-        let payload: Option<String> = row.get(2)?;
-        let from_review = payload
+        if !review_pending {
+            continue;
+        }
+        let kind: String = row.get(1)?;
+        let raw: Option<String> = row.get(2)?;
+        let payload = raw
             .as_deref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .is_some_and(|value| {
-                value.get("source_status").and_then(|v| v.as_str()) == Some("review")
-            });
-        if from_review {
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .unwrap_or_default();
+        let phase = |key| payload.get(key).and_then(serde_json::Value::as_str);
+        let from_review = phase("source_status") == Some("review");
+        let ends_review = match kind.as_str() {
+            "changes_requested"
+            | "review_reopened"
+            | "completed"
+            | "archived"
+            | "scheduled"
+            | "promoted_manual"
+            | "block_loop_detected"
+            | "decomposed" => true,
+            "claimed" | "dependency_wait" => {
+                // Before a replacement request, exclude evidence from
+                // before the reviewer took over. A wait or claim after
+                // the current request keeps that request's evidence.
+                if from_review && id < cycle_event_id {
+                    boundary = id;
+                }
+                !from_review
+            }
+            // Legacy Ready promotions/unblocks omitted the payload.
+            "promoted" => phase("status") != Some("review"),
+            "unblocked" => !matches!(
+                (phase("status"), phase("resume_status")),
+                (Some("review"), _) | (Some("todo"), Some("review"))
+            ),
+            "status" => phase("status")
+                .or_else(|| phase("to"))
+                .or_else(|| phase("new_status"))
+                .is_some_and(|status| status != "review"),
+            "blocked" => phase("source_status") == Some("ready"),
+            "reclaimed" | "stale" | "timed_out" | "failed" | "crashed" | "spawn_failed"
+            | "rate_limited" | "cancelled" | "gave_up" => phase("retry_status") != Some("review"),
+            _ => false,
+        };
+        if ends_review {
             boundary = id;
-            review_pending = true;
+            review_pending = false;
         }
     }
-    Ok(boundary)
+    Ok(review_pending.then_some(boundary))
 }
 
 /// True when the newest `blocked`/`unblocked` event is `blocked`, or a

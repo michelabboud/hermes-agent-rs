@@ -3032,6 +3032,9 @@ fn completion_has_evidence(
     let Some(cycle) = latest_review_requested_event(conn, task_id)? else {
         return Ok(false);
     };
+    let Some(boundary) = review_cycle_boundary(conn, task_id, cycle.event_id)? else {
+        return Ok(false);
+    };
     if let Some(summary) = cycle
         .payload
         .as_ref()
@@ -3062,7 +3065,6 @@ fn completion_has_evidence(
             }
         }
     }
-    let boundary = review_cycle_boundary(conn, task_id, cycle.event_id)?;
     let exists = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_events \
          WHERE task_id = ?1 AND kind = 'attached' AND id > ?2)",
@@ -4594,6 +4596,140 @@ mod review_cycle_tests {
         assert!(
             matches!(err, KanbanError::EmptyCompletion { .. }),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn scheduled_review_abandonment_with_base_events_requires_new_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).unwrap();
+        for timed_wakeup in [false, true] {
+            let task = db.create_task(&spec("scheduled review"), T0).unwrap();
+            assert!(
+                db.request_review(&task.id, None, None, None, false, T0 + 1)
+                    .unwrap()
+            );
+            let claim = db
+                .claim_review_task(&task.id, Some("reviewer"), 600, None, T0 + 2)
+                .unwrap()
+                .unwrap();
+            // Upload after the claim, so the old claim-based boundary
+            // would count this review upload as fresh on a later request.
+            let attachment = StoreAttachment {
+                filename: "review.txt",
+                stored_path: "/attachments/review.txt",
+                content_type: None,
+                size: 4,
+                uploaded_by: Some("reviewer"),
+            };
+            db.store_attachment(&task.id, &attachment, T0 + 3).unwrap();
+            let until = timed_wakeup.then_some(T0 + 5);
+            assert!(
+                db.schedule_task(&task.id, until, None, Some(claim.run_id), T0 + 4)
+                    .unwrap()
+            );
+            if timed_wakeup {
+                db.recompute_ready(3, T0 + 5).unwrap();
+            } else {
+                assert!(db.unblock_task(&task.id, T0 + 5).unwrap());
+            }
+            assert_eq!(
+                db.get_task(&task.id).unwrap().unwrap().status,
+                TaskStatus::Ready
+            );
+            assert!(
+                db.request_review(&task.id, None, None, None, false, T0 + 6)
+                    .unwrap()
+            );
+            assert!(matches!(
+                db.complete_task(&task.id, &CompleteOpts::default(), T0 + 7),
+                Err(KanbanError::EmptyCompletion { .. })
+            ));
+            db.store_attachment(&task.id, &attachment, T0 + 8).unwrap();
+            assert!(
+                db.complete_task(&task.id, &CompleteOpts::default(), T0 + 9)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn manual_return_to_review_cannot_restore_an_abandoned_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).unwrap();
+        let task = db.create_task(&spec("manual status changes"), T0).unwrap();
+        assert!(
+            db.request_review(
+                &task.id,
+                Some("abandoned handoff"),
+                None,
+                None,
+                false,
+                T0 + 1
+            )
+            .unwrap()
+        );
+        // Imported task history can include manual status events
+        // without a new review_requested handoff.
+        db.write_txn(|tx| {
+            for (time, status) in [(T0 + 2, "ready"), (T0 + 3, "review")] {
+                tx.execute(
+                    "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                    (status, &task.id),
+                )?;
+                append_event(
+                    tx,
+                    &task.id,
+                    "status",
+                    Some(json!({"status": status})),
+                    None,
+                    time,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            db.complete_task(&task.id, &CompleteOpts::default(), T0 + 4),
+            Err(KanbanError::EmptyCompletion { .. })
+        ));
+    }
+
+    #[test]
+    fn reclaim_and_unblock_into_review_preserve_the_current_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).unwrap();
+        let task = db.create_task(&spec("resume review"), T0).unwrap();
+        assert!(
+            db.request_review(&task.id, Some("current handoff"), None, None, false, T0 + 1)
+                .unwrap()
+        );
+        let claim_review = |now| {
+            db.claim_review_task(&task.id, Some("reviewer"), 600, None, now)
+                .unwrap()
+                .unwrap()
+        };
+        claim_review(T0 + 2);
+        assert!(db.reclaim_task(&task.id, None, T0 + 3).unwrap());
+        let claim = claim_review(T0 + 4);
+        assert!(
+            db.block_task(
+                &task.id,
+                Some(BlockKind::NeedsInput),
+                None,
+                Some(claim.run_id),
+                T0 + 5
+            )
+            .unwrap()
+        );
+        assert!(db.unblock_task(&task.id, T0 + 6).unwrap());
+        assert_eq!(
+            db.get_task(&task.id).unwrap().unwrap().status,
+            TaskStatus::Review
+        );
+        assert!(
+            db.complete_task(&task.id, &CompleteOpts::default(), T0 + 7)
+                .unwrap()
         );
     }
 

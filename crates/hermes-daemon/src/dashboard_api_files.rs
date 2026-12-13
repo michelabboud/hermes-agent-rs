@@ -20,6 +20,7 @@
 //! A missing `git` binary is a structured 503, never a panic.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -887,6 +888,41 @@ pub async fn upload_stream(
 /// never recreates a deleted home).
 const CHAT_UPLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const CHAT_UPLOAD_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+const UPLOAD_NONCE_BYTES: usize = 8;
+
+struct ChatUploadName;
+
+impl ChatUploadName {
+    const PREFIX: &'static str = "web-";
+    const MAX_LEAF_LEN: usize = 120;
+
+    fn generate(filename: &str) -> String {
+        format!(
+            "{}{}-{}",
+            Self::PREFIX,
+            chat_upload_random_hex(),
+            chat_upload_safe_filename(filename)
+        )
+    }
+
+    fn recognizes(name: &str) -> bool {
+        let Some((nonce, leaf)) = name
+            .strip_prefix(Self::PREFIX)
+            .and_then(|s| s.split_once('-'))
+        else {
+            return false;
+        };
+        let safe_edge = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        let leaf = leaf.as_bytes();
+        nonce.len() == UPLOAD_NONCE_BYTES * 2
+            && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && leaf.len() <= Self::MAX_LEAF_LEN
+            && leaf.first().is_some_and(safe_edge)
+            // A leaf truncated at the length cap may end in punctuation.
+            && (leaf.len() == Self::MAX_LEAF_LEN || leaf.last().is_some_and(safe_edge))
+            && leaf.iter().all(|b| safe_edge(b) || matches!(b, b'.' | b'-'))
+    }
+}
 
 fn chat_upload_safe_filename(filename: &str) -> String {
     fn sanitize(part: &str) -> String {
@@ -912,19 +948,22 @@ fn chat_upload_safe_filename(filename: &str) -> String {
     let stem_trimmed = stem_sanitized.trim_matches(['.', '-']);
     let suffix_sanitized = sanitize(suffix);
     let suffix_trimmed = suffix_sanitized.trim_end_matches(['.', '-']);
-    let suffix_capped: String = suffix_trimmed.chars().take(119).collect();
+    let suffix_capped: String = suffix_trimmed
+        .chars()
+        .take(ChatUploadName::MAX_LEAF_LEN - 1)
+        .collect();
     let stem_base = if stem_trimmed.is_empty() {
         "attachment".to_owned()
     } else {
         stem_trimmed.to_owned()
     };
-    let stem_cap = 120usize.saturating_sub(suffix_capped.chars().count());
+    let stem_cap = ChatUploadName::MAX_LEAF_LEN - suffix_capped.len();
     let stem_capped: String = stem_base.chars().take(stem_cap).collect();
     format!("{stem_capped}{suffix_capped}")
 }
 
 fn chat_upload_random_hex() -> String {
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; UPLOAD_NONCE_BYTES];
     let filled = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
         .is_ok();
@@ -934,7 +973,7 @@ fn chat_upload_random_hex() -> String {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let mixed = nanos ^ ((std::process::id() as u128) << 64);
-        buf.copy_from_slice(&mixed.to_le_bytes()[..8]);
+        buf.copy_from_slice(&mixed.to_le_bytes()[..UPLOAD_NONCE_BYTES]);
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -987,7 +1026,7 @@ fn prune_stale_chat_uploads(dir_handle: &UploadsDirHandle, _canonical_uploads: &
             break;
         }
         let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr().cast()) };
-        if !name.to_bytes().starts_with(b"web-") {
+        if !name.to_str().is_ok_and(ChatUploadName::recognizes) {
             continue;
         }
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -1019,8 +1058,11 @@ fn prune_stale_chat_uploads(_dir_handle: &UploadsDirHandle, canonical_uploads: &
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("web-") {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(ChatUploadName::recognizes)
+        {
             continue;
         }
         let path = entry.path();
@@ -1407,15 +1449,16 @@ fn publish_staged_upload_file(
     dir_handle: &UploadsDirHandle,
     _canonical_parent: &Path,
     temp_name: &str,
-    final_name: &str,
+    final_name: &OsStr,
     overwrite: bool,
 ) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::AsRawFd as _;
     let dir_fd = dir_handle.as_raw_fd();
     let c_temp = std::ffi::CString::new(temp_name).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "staged name contains NUL")
     })?;
-    let c_final = std::ffi::CString::new(final_name).map_err(|_| {
+    let c_final = std::ffi::CString::new(final_name.as_bytes()).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "final name contains NUL")
     })?;
     if overwrite {
@@ -1488,7 +1531,7 @@ fn publish_staged_upload_file(
     _dir_handle: &UploadsDirHandle,
     canonical_parent: &Path,
     temp_name: &str,
-    final_name: &str,
+    final_name: &OsStr,
     overwrite: bool,
 ) -> std::io::Result<()> {
     if std::fs::canonicalize(canonical_parent).ok().as_deref() != Some(canonical_parent) {
@@ -1554,10 +1597,10 @@ fn pinned_atomic_write_inner(
     after_publish: impl FnOnce(),
 ) -> ApiResult<()> {
     use std::io::Write as _;
-    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
+    let Some(file_name) = target.file_name() else {
         return Err(bad("Path points to a directory"));
     };
-    if file_name.contains('\0') {
+    if file_name.as_encoded_bytes().contains(&0) {
         return Err(bad("Upload filename contains NUL"));
     }
     let Some(parent) = target.parent().filter(|parent| parent.starts_with(root)) else {
@@ -1639,9 +1682,10 @@ fn pinned_atomic_write_inner(
 }
 
 #[cfg(unix)]
-fn existing_upload_mode(dir: &UploadsDirHandle, name: &str) -> std::io::Result<Option<u32>> {
+fn existing_upload_mode(dir: &UploadsDirHandle, name: &OsStr) -> std::io::Result<Option<u32>> {
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::AsRawFd as _;
-    let name = std::ffi::CString::new(name)?;
+    let name = std::ffi::CString::new(name.as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe {
         libc::fstatat(
@@ -1774,11 +1818,7 @@ pub async fn chat_file_upload(
             .unwrap_or_else(|| "attachment".to_owned());
         // Mint the staged name; retry on the (astronomical) clash.
         for _attempt in 0..16 {
-            let candidate_name = format!(
-                "web-{}-{}",
-                chat_upload_random_hex(),
-                chat_upload_safe_filename(&filename)
-            );
+            let candidate_name = ChatUploadName::generate(&filename);
             // Create relative to the pinned dir handle (openat on
             // Unix), never by pathname: a swapped `uploads` path
             // cannot redirect the staged file (G).
@@ -4758,7 +4798,7 @@ mod tests {
         let outside = tempfile::tempdir().expect("outside tempdir");
         let real_uploads = dir.path().join("uploads");
         std::fs::create_dir_all(&real_uploads).expect("uploads dir");
-        let stale_name = "web-stale-old.txt";
+        let stale_name = "web-0123456789abcdef-stale-old.txt";
         let real_stale = real_uploads.join(stale_name);
         let outside_stale = outside.path().join(stale_name);
         std::fs::write(&real_stale, b"real stale").expect("write real stale");
@@ -4823,8 +4863,14 @@ mod tests {
         let hidden = dir.path().join("parent-hidden");
         std::fs::rename(&parent, &hidden).expect("rename parent aside");
         std::os::unix::fs::symlink(outside.path(), &parent).expect("symlink swap");
-        publish_staged_upload_file(&handle, &canonical_parent, temp_name, "final.txt", true)
-            .expect("pinned publish");
+        publish_staged_upload_file(
+            &handle,
+            &canonical_parent,
+            temp_name,
+            OsStr::new("final.txt"),
+            true,
+        )
+        .expect("pinned publish");
         assert!(
             !outside.path().join("final.txt").exists(),
             "published file must not land in the symlink target"
@@ -4840,8 +4886,13 @@ mod tests {
             .expect("stage second");
         staged2.write_all(b"second").expect("write second");
         drop(staged2);
-        let refused =
-            publish_staged_upload_file(&handle, &canonical_parent, temp2, "final.txt", false);
+        let refused = publish_staged_upload_file(
+            &handle,
+            &canonical_parent,
+            temp2,
+            OsStr::new("final.txt"),
+            false,
+        );
         assert_eq!(
             refused.unwrap_err().kind(),
             std::io::ErrorKind::AlreadyExists,
@@ -5467,13 +5518,58 @@ mod tests {
     }
 
     #[test]
+    fn stale_prune_preserves_files_page_uploads_and_recognizes_base_chat_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = dir.path().canonicalize().unwrap();
+        let dir_handle = open_uploads_dir_handle(&uploads).unwrap();
+        let stale =
+            std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS + 60);
+        // The base release used an eight-byte lowercase hex nonce and
+        // the same sanitized leaf, including punctuation at the cap.
+        let capped_leaf = format!("{}-", "a".repeat(119));
+        let staged = [
+            "web-0123456789abcdef-report.txt".to_owned(),
+            format!("web-0123456789abcdef-{capped_leaf}"),
+            ChatUploadName::generate("new chat upload.txt"),
+        ];
+        let saved = [
+            "web-report.txt",
+            "web-0123456789abcde-short-nonce.txt",
+            "web-0123456789abcdeF-uppercase-nonce.txt",
+            "web-0123456789abcdeg-invalid-nonce.txt",
+            "web-0123456789abcdef-report with spaces.txt",
+            "web-0123456789abcdef-",
+        ];
+        for name in staged.iter().map(String::as_str).chain(saved) {
+            let path = uploads.join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+        prune_stale_chat_uploads(&dir_handle, &uploads);
+        for name in staged {
+            assert!(!uploads.join(&name).exists(), "stale chat upload: {name}");
+        }
+        for name in saved {
+            assert_eq!(std::fs::read(uploads.join(name)).unwrap(), b"fixture");
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn repeated_pruning_on_the_same_handle_can_find_new_stale_files() {
         let dir = tempfile::tempdir().unwrap();
         let dir_handle = open_uploads_dir_handle(dir.path()).unwrap();
         let stale =
             std::time::SystemTime::now() - Duration::from_secs(CHAT_UPLOAD_RETENTION_SECS + 60);
-        for name in ["web-before.txt", "web-after.txt"] {
+        for name in [
+            "web-0123456789abcdef-before.txt",
+            "web-0123456789abcdef-after.txt",
+        ] {
             let path = dir.path().join(name);
             std::fs::File::create(&path)
                 .unwrap()
@@ -5482,6 +5578,27 @@ mod tests {
             prune_stale_chat_uploads(&dir_handle, dir.path());
             assert!(!path.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_write_text_through_symlink_preserves_non_utf8_target_name() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(OsStr::from_bytes(b"report-\xff.txt"));
+        let link = dir.path().join("report.txt");
+        std::fs::write(&target, b"before").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let response = fs_write_text(
+            State(test_state(dir.path())),
+            uri("/api/fs/write-text"),
+            Json(json!({"path": "report.txt", "content": "updated"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
     }
 
     #[tokio::test]
