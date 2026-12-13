@@ -762,16 +762,23 @@ impl OwnedWriterLock {
                     return Ok(Self { file });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let holder = read_lock_pid(lock_path)
-                        .map(|pid| format!(" (held by pid {pid})"))
-                        .unwrap_or_default();
+                    let pid = read_lock_pid(lock_path);
+                    let this_pid = std::process::id().to_string();
+                    let advice = if pid.as_deref() == Some(this_pid.as_str()) {
+                        format!(
+                            "this process (pid {this_pid}); wait for its active cron or delegation work to finish, then retry"
+                        )
+                    } else {
+                        let holder = pid
+                            .map(|pid| format!(" (held by pid {pid})"))
+                            .unwrap_or_default();
+                        format!(
+                            "another process{holder}; close that Hermes process or wait for it to exit, then retry"
+                        )
+                    };
                     return Err(CronError::InvalidState(
                         format!("cron writer lock for {}", db_path.display()),
-                        format!(
-                            "writer lock {} is held by another process{holder}; \
-                             close that Hermes process or wait for it to exit, then retry",
-                            lock_path.display()
-                        ),
+                        format!("writer lock {} is held by {advice}", lock_path.display()),
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1225,6 +1232,79 @@ fn settle_legacy_delegations(path: &Path) -> CronResult<()> {
     Ok(())
 }
 
+/// SQLite lease on an existing database which has no application writer
+/// flock. Keep it through the filesystem swap.
+pub struct SqliteImportLock {
+    _conn: Connection,
+}
+
+/// Refuse replacement of an initialized WAL database while another
+/// connection still has it open, even if it has no active transaction.
+pub fn try_lock_sqlite_for_import(path: &Path) -> CronResult<SqliteImportLock> {
+    let conn = open_restore_connection(path)?;
+    // Closing the old inode after replacement must not checkpoint it
+    // or unlink sidecars at the new database's live pathname.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")?;
+    Ok(SqliteImportLock { _conn: conn })
+}
+
+/// Checkpoint a copied WAL into an offline import file. The caller must
+/// supply a private main/WAL pair with no copied SHM or other connection.
+pub fn checkpoint_import_wal(copy: &Path) -> CronResult<()> {
+    let conn = open_restore_connection(copy)?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    let (busy, frames, written): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    // SQLite can ignore a malformed WAL and still open a valid main
+    // file. Require committed frames and a complete checkpoint.
+    if busy != 0 || frames <= 0 || written != frames {
+        return Err(CronError::InvalidState(
+            "WAL checkpoint".into(),
+            format!(
+                "cannot recover the backup WAL (busy={busy}, frames={frames}, checkpointed={written})"
+            ),
+        ));
+    }
+    require_delete_journal(&conn)?;
+    conn.close().map_err(|(_, error)| error)?;
+    Ok(())
+}
+
+fn open_restore_connection(path: &Path) -> CronResult<Connection> {
+    let leaf = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing database filename",
+        )
+    })?;
+    let conn = Connection::open_with_flags(
+        canonical_parent_dir_cron(path)?.join(leaf),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok(conn)
+}
+
+fn require_delete_journal(conn: &Connection) -> CronResult<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(CronError::InvalidState(
+            "journal_mode".into(),
+            format!("journal_mode is {mode:?} for the backup copy, expected DELETE"),
+        ));
+    }
+    Ok(())
+}
+
 impl CronStore {
     /// Open (creating if needed) the owned `cron.db` at `path` — only that
     /// path is opened, plus its sidecar lock. Sibling-owned basenames and
@@ -1386,32 +1466,37 @@ impl CronStore {
     /// The caller must supply a private copy with no attached WAL or
     /// live owner. Commit directly to the file that will be installed.
     pub fn settle_imported_delegations(copy: &Path) -> CronResult<()> {
-        let conn = Connection::open_with_flags(
-            copy,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'delegations' AND type = 'table')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !exists {
+        let mut conn = open_restore_connection(copy)?;
+        let columns: std::collections::HashSet<String> = conn
+            .prepare(
+                "SELECT name FROM pragma_table_info('delegations') WHERE EXISTS (\
+                 SELECT 1 FROM sqlite_schema WHERE name = 'delegations' AND type = 'table')",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        if columns.is_empty() {
+            conn.close().map_err(|(_, error)| error)?;
             return Ok(());
         }
-        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return Err(CronError::InvalidState(
-                "journal_mode".into(),
-                format!("journal_mode is {mode:?} for the cron backup copy, expected DELETE"),
-            ));
-        }
-        // Some backups predate continuation claims altogether.
-        conn.execute(
+        require_delete_journal(&conn)?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE delegations SET state = 'failed', finished_ts = ?1, \
              error = 'delegation interrupted before its result was saved' \
              WHERE state IN ('pending', 'running')",
             [now_ts(&Zoned::now())],
         )?;
+        // A resumable terminal row can also carry a claim from the
+        // exporting process. Older schemas may have either column absent.
+        for claim in ["claim_owner", "claim_expires_ts"] {
+            if columns.contains(claim) {
+                tx.execute(
+                    &format!("UPDATE delegations SET {claim} = NULL WHERE {claim} IS NOT NULL"),
+                    [],
+                )?;
+            }
+        }
+        tx.commit()?;
         conn.close().map_err(|(_, error)| error)?;
         Ok(())
     }
@@ -3586,6 +3671,45 @@ fn verify_opened_cron_db_identity(conn: &Connection, resolved: &Path) -> CronRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn settle_imported_legacy_schema_resolves_parent_and_rejects_symlink_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let real_db = real.join("cron-backup.db");
+        let conn = Connection::open(&real_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE delegations(state TEXT, finished_ts INTEGER, error TEXT); \
+             INSERT INTO delegations(state) VALUES ('running'), ('done');",
+        )
+        .unwrap();
+        conn.close().unwrap();
+
+        std::os::unix::fs::symlink(&real_db, real.join("leaf-link")).unwrap();
+        assert!(CronStore::settle_imported_delegations(&alias.join("leaf-link")).is_err());
+        CronStore::settle_imported_delegations(&alias.join("cron-backup.db")).unwrap();
+        let conn = Connection::open(&real_db).unwrap();
+        let states = conn
+            .prepare("SELECT state FROM delegations ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(states, ["failed", "done"]);
+        let columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('delegations') WHERE name LIKE 'claim_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 0);
+    }
 
     #[test]
     fn post_open_identity_matches_opened_file_and_refuses_other_paths() {

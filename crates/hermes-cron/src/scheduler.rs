@@ -304,7 +304,7 @@ pub fn persist_monitor_state(
     let now = jiff::Timestamp::new(changed_ts, 0)
         .map_err(|e| e.to_string())?
         .to_zoned_datetime(jiff::tz::TimeZone::UTC);
-    let store = CronStore::open(&home.join("cron.db")).map_err(|e| e.to_string())?;
+    let store = CronStore::try_open(&home.join("cron.db")).map_err(|e| e.to_string())?;
     store
         .set_monitor_state(job_id, hash, changed_ts, &now)
         .map_err(|e| e.to_string())?;

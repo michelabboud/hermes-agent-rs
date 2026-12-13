@@ -9214,7 +9214,7 @@ fn cron_run(app: &mut App, ctx: &ChatContext, rest: &str) -> SlashOutcome {
         }
     };
     let now = jiff::ZonedDateTime::now();
-    let store = match hermes_cron::CronStore::open(&db_path) {
+    let store = match hermes_cron::CronStore::try_open(&db_path) {
         Ok(store) => store,
         Err(e) => {
             app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
@@ -9570,7 +9570,7 @@ fn suggestions_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                     )]);
                 }
                 Ok(Some(_)) => {
-                    let cron = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db"))
+                    let cron = match hermes_cron::CronStore::try_open(&ctx.profile_home.join("cron.db"))
                     {
                         Ok(store) => store,
                         Err(e) => {
@@ -9758,7 +9758,7 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                 return;
             }
         };
-    let store = match hermes_cron::CronStore::open(&ctx.profile_home.join("cron.db")) {
+    let store = match hermes_cron::CronStore::try_open(&ctx.profile_home.join("cron.db")) {
         Ok(store) => store,
         Err(e) => {
             app.push_system(&[format!("Cannot open cron store: {e}. Nothing was changed.")]);
@@ -19030,6 +19030,9 @@ fn collect_backup_plan(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if super::backup_zip::is_backup_temp_name(&name) {
+            continue;
+        }
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         let kind = metadata.file_type();
@@ -19851,7 +19854,9 @@ fn plan_backup_import(
                 caps.max_total_bytes
             ));
         }
-        plans.push(PlannedImportMember { entry, rel });
+        if !name.split('/').any(super::backup_zip::is_backup_temp_name) {
+            plans.push(PlannedImportMember { entry, rel });
+        }
     }
     if !plans
         .iter()
@@ -20049,6 +20054,12 @@ fn collect_backup_zip_entries(root: &std::path::Path) -> Result<Vec<(String, Vec
         }
         paths.sort();
         for path in paths {
+            if path
+                .file_name()
+                .is_some_and(|name| super::backup_zip::is_backup_temp_name(&name.to_string_lossy()))
+            {
+                continue;
+            }
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
             if meta.file_type().is_symlink() {
@@ -20317,8 +20328,13 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
     }
     let cron_db = home.join("cron.db");
     if cron_db.is_file() {
-        hermes_store::portability::snapshot_db_readonly(home, &cron_db, &dest.join("cron.db"))
-            .map_err(|e| format!("cannot snapshot cron.db: {e}"))?;
+        super::backup_zip::snapshot_db_readonly_checked(
+            home,
+            &cron_db,
+            &dest.join("cron.db"),
+            |_| true,
+        )
+        .map_err(|e| format!("cannot snapshot cron.db: {e}"))?;
         count += 1;
     }
     for dir_name in ["skills", "memories", "plugins"] {
@@ -29194,6 +29210,36 @@ mod tests {
         writer.finish().expect("finish zip fixture");
     }
 
+    #[test]
+    fn backup_zip_staging_omits_private_backup_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.zip");
+        write_deflated_zip_for_test(
+            &path,
+            &[
+                ("profile/config.yaml", b"model: fixture"),
+                ("profile/skills/legitimate.md", b"content"),
+                ("profile/skills/.hermes-partial-leftover", b"stale temp"),
+                ("profile/skills/.hermes-partial-dir/child", b"stale temp"),
+                ("profile/skills/auth.json.partial-12345-6", b"legacy temp"),
+            ],
+        );
+        let (staged, count) = backup_import_stage(dir.path(), &path).unwrap();
+        assert_eq!(count, 2);
+        assert!(staged.join("skills/legitimate.md").is_file());
+        assert!(!staged.join("skills/.hermes-partial-leftover").exists());
+        assert!(!staged.join("skills/.hermes-partial-dir").exists());
+        assert!(!staged.join("skills/auth.json.partial-12345-6").exists());
+
+        let skills = staged.join("skills");
+        std::fs::write(skills.join(".hermes-partial-leftover"), b"stale temp").unwrap();
+        let mut plan = Vec::new();
+        collect_backup_plan(&skills, &dir.path().join("target"), &mut plan).unwrap();
+        assert_eq!(plan.len(), 1);
+        let entries = collect_backup_zip_entries(&staged).unwrap();
+        assert_eq!(entries.len(), 2);
+    }
+
     fn restored_staging_names(home: &std::path::Path) -> Vec<String> {
         let backups = home.join("backups");
         match std::fs::read_dir(&backups) {
@@ -30289,10 +30335,15 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn backup_snapshot_includes_committed_cron_wal_jobs_without_sidecars() {
+    fn backup_snapshot_includes_committed_cron_wal_jobs_through_profile_alias() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let real = dir.path().join("real-profile");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("profile-alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let home = alias.as_path();
         let ctx = test_ctx(home);
         let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
         store.wal_checkpoint_truncate().unwrap();

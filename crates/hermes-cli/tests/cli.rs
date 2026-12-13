@@ -2124,7 +2124,7 @@ fn backup_zip_e2e_under_temp_home() {
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains(".partial"))
+        .filter(|name| name.starts_with(".hermes-partial-") || name.contains(".partial"))
         .collect();
     assert!(leftovers.is_empty(), "partials left: {leftovers:?}");
     // The archive does not contain itself (member names are
