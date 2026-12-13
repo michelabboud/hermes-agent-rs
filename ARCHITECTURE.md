@@ -35,6 +35,12 @@ Rules that hold everywhere:
 - Locks are not held across model calls or prompts. The one exception is a delegated task, which holds the `cron.db` writer
   lock until it ends ([ADR 0003](docs/adr/0003-settle-delegations-only-with-proof.md)).
 
+## Model requests
+
+Conversations are stored in a neutral form and converted for each provider when a request is built. The endpoint's host
+selects the format: OpenAI itself gets the Responses API, other compatible endpoints get Chat Completions, and Anthropic
+gets Messages ([ADR 0005](docs/adr/0005-choose-the-model-wire-from-the-endpoint.md)).
+
 ## Trust boundaries
 
 The dashboard listens on loopback only and has no login: any program running on the same machine can use it. Host and

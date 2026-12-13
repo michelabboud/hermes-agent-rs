@@ -24,3 +24,6 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-13 | `gateway install` is not ported, so the services do not start again after a reboot | 0.19.36 deployment | open |
 | 2026-12-13 | `/health` reports version 0.1.0 instead of the release version | 0.19.36 deployment | open |
 | 2026-12-13 | Only one process at a time can use the session store, so a second chat waits 20 seconds and exits ([plan](docs/plans/2026-12-13-shared-session-store.md)) | 0.19.36 live use | planned for 0.19.38 |
+| 2026-12-13 | The model picker lists models that cannot chat, such as image and speech models | 0.19.37 live use | open |
+| 2026-12-13 | The model picker shows no context size for most models, and 128K for `gpt-6-luna`, which looks like a default | 0.19.37 live use | open |
+| 2026-12-13 | A conversation summary or video analysis that the provider cuts off is used as if it were complete | 0.19.37 review | open |
