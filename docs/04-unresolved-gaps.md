@@ -136,6 +136,11 @@ MISSING groups carried forward as the standing live list (final-audit enumeratio
 
 ### Still live (confirmed current at wave 12a)
 
+- **Messaging bots do not answer (checked in source 2026-12-13, 0.19.37).** The gateway gives every inbound platform message to
+  `LoggingHandler` (`crates/hermes-daemon/src/serve.rs:45`), which writes a log line and runs no agent turn. It starts only
+  WhatsApp (bridge), WhatsApp Cloud and Google Chat (`register_wave113_platforms`). The Telegram, Discord, Slack and Matrix
+  crates are complete as libraries, but no other crate depends on them, so they are not in the binary. The other adapters in
+  `crates/hermes-platforms` are not started either.
 - Ink `ui-tui/` frontend unported (the tui-gateway backend is real; see Corrected).
 - TTS: the `text_to_speech` tool is absent and most speech providers are unported; only the traits exist (`crates/hermes-media/src/tts.rs:93`, `crates/hermes-media/src/stt.rs:89`). No wave-12a worker landed TTS.
 - `computer_use` agent tool unregistered/unported. The dashboard status endpoint is real (worker A, above) — that does not close the tool gap.
