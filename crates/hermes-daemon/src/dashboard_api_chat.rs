@@ -16,8 +16,8 @@
 //!   upgrade; an unreachable upstream after upgrade is a JSON error
 //!   frame plus close 1011.
 //! - `GET /api/pty` spawns the configured TUI command
-//!   (`HERMES_TUI_BIN`, else a `hermes` sibling of the current exe,
-//!   else `hermes`) with arg `chat` behind a portable-pty. Client
+//!   (`HERMES_TUI_BIN`, else a `hermes-agent` sibling of the current exe,
+//!   else `hermes-agent`) with arg `chat` behind a portable-pty. Client
 //!   binary/text frames are terminal input; the resize escape
 //!   `\x1b[RESIZE:cols;rows]` (and a JSON `{"type":"resize",...}`
 //!   frame) is consumed locally. Child output is binary frames.
@@ -40,7 +40,7 @@
 //! the SPA's `EventsFeedClient` dials it, and SSE `GET` with
 //! heartbeats + `Last-Event-ID` resume) on the same `?channel=`.
 //! The PTY pump stays legacy 1:1; `?resume=` is validated against
-//! the profile's own `state.db` before `HERMES_TUI_RESUME` is set.
+//! the profile's own `state.db` before it is passed to the child.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -270,8 +270,8 @@ enum Credential {
 /// value matches the dashboard token. A wrong or empty token value
 /// is rejected — presence of the key alone authenticates nothing.
 /// `?internal=` is rejected: this daemon mints no internal
-/// credential (the PTY child attaches to the tui-gateway directly
-/// via `HERMES_TUI_GATEWAY_URL`).
+/// credential. An external PTY child can attach to the tui-gateway
+/// directly via `HERMES_TUI_GATEWAY_URL`.
 fn ws_credential(state: &DashboardState, query: &HashMap<String, String>) -> Credential {
     if query.contains_key("ticket") {
         if authenticate_subject(state, query).is_some() {
@@ -925,13 +925,18 @@ fn spawn_pty_command(
     })
 }
 
-/// Configured TUI command: `HERMES_TUI_BIN` (arg `chat`), else a
-/// `hermes` sibling of the current exe when it exists, else `hermes`.
-fn resolve_tui_command() -> (String, Vec<String>) {
+enum PtyCommand {
+    BuiltIn(String),
+    External(String, Vec<String>),
+}
+
+/// Use the configured external program, or find the Rust CLI beside
+/// the daemon and fall back to PATH.
+fn resolve_tui_command() -> PtyCommand {
     if let Ok(bin) = std::env::var("HERMES_TUI_BIN") {
-        let bin = bin.trim().to_string();
+        let bin = bin.trim();
         if !bin.is_empty() {
-            return (bin, vec!["chat".to_string()]);
+            return PtyCommand::External(bin.to_owned(), vec!["chat".to_owned()]);
         }
     }
     if let Ok(exe) = std::env::current_exe()
@@ -939,10 +944,10 @@ fn resolve_tui_command() -> (String, Vec<String>) {
     {
         let sibling = dir.join("hermes-agent");
         if sibling.exists() {
-            return (sibling.display().to_string(), vec!["chat".to_string()]);
+            return PtyCommand::BuiltIn(sibling.display().to_string());
         }
     }
-    ("hermes-agent".to_string(), vec!["chat".to_string()])
+    PtyCommand::BuiltIn("hermes-agent".to_owned())
 }
 
 /// Full-frame resize escape `\x1b[RESIZE:cols;rows]` (Python
@@ -1186,22 +1191,30 @@ fn validate_resume_session(home: &Path, resume: &str) -> Result<String, String> 
 /// `profile` is validated by the owning dashboard helper and scopes
 /// the child via `HERMES_HOME` (that profile's own home only).
 /// `resume` is validated against that profile's own session DB and
-/// only then passed as `HERMES_TUI_RESUME`.
+/// passed as an argument to the Rust CLI or as an environment variable
+/// to the external program.
 fn pty_plan(
     state: &DashboardState,
     query: &HashMap<String, String>,
-    program: (String, Vec<String>),
+    command: PtyCommand,
 ) -> PtyPlan {
     if bad_value(query, "resume") || bad_value(query, "profile") || bad_value(query, "cwd") {
         return PtyPlan::Fail("invalid chat parameters".to_string());
     }
-    let (program, args) = program;
-    let mut envs: Vec<(String, String)> = vec![
-        ("HERMES_TUI_DASHBOARD".to_string(), "1".to_string()),
-        ("HERMES_TUI_DISABLE_MOUSE".to_string(), "1".to_string()),
-        ("HERMES_TUI_INLINE".to_string(), "1".to_string()),
-        ("COLORTERM".to_string(), "truecolor".to_string()),
+    let (program, mut args, external) = match command {
+        PtyCommand::BuiltIn(program) => (program, vec!["chat".to_owned()], false),
+        PtyCommand::External(program, args) => (program, args, true),
+    };
+    let mut envs = vec![
+        ("HERMES_TUI_DISABLE_MOUSE".to_owned(), "1".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
     ];
+    if external {
+        envs.extend([
+            ("HERMES_TUI_DASHBOARD".to_owned(), "1".to_owned()),
+            ("HERMES_TUI_INLINE".to_owned(), "1".to_owned()),
+        ]);
+    }
     let profile_name = query.get("profile").filter(|v| !v.is_empty());
     let home = match crate::dashboard_api::profile_home(state, profile_name.map(String::as_str)) {
         Ok(home) => home,
@@ -1215,7 +1228,8 @@ fn pty_plan(
     if let Some(resume) = query.get("resume").filter(|v| !v.trim().is_empty()) {
         let resume = resume.trim();
         match validate_resume_session(&home, resume) {
-            Ok(validated) => envs.push(("HERMES_TUI_RESUME".to_string(), validated)),
+            Ok(validated) if external => envs.push(("HERMES_TUI_RESUME".to_owned(), validated)),
+            Ok(validated) => args.extend(["--resume".to_owned(), validated]),
             Err(detail) => return PtyPlan::Fail(detail),
         }
     }
@@ -1228,12 +1242,14 @@ fn pty_plan(
         if !path.is_absolute() || !path.is_dir() {
             return PtyPlan::Fail(format!("workspace `{raw}` is not an existing directory"));
         }
-        envs.push(("HERMES_TUI_CWD".to_string(), raw.clone()));
-        envs.push(("HERMES_CWD".to_string(), raw.clone()));
+        if external {
+            envs.push(("HERMES_TUI_CWD".to_owned(), raw.clone()));
+            envs.push(("HERMES_CWD".to_owned(), raw.clone()));
+        }
         cwd = Some(path);
     }
-    if let Some(url) = upstream_url() {
-        envs.push(("HERMES_TUI_GATEWAY_URL".to_string(), url));
+    if external && let Some(url) = upstream_url() {
+        envs.push(("HERMES_TUI_GATEWAY_URL".to_owned(), url));
     }
     PtyPlan::Spawn {
         program,
@@ -1248,7 +1264,7 @@ async fn get_pty_with_program(
     headers: &HeaderMap,
     uri: Uri,
     ws: WebSocketUpgrade,
-    program: (String, Vec<String>),
+    command: PtyCommand,
 ) -> Response {
     if let Some(refusal) = ws_browser_refusal(headers) {
         return refusal;
@@ -1260,7 +1276,7 @@ async fn get_pty_with_program(
             "invalid or missing websocket ticket",
         );
     }
-    let plan = pty_plan(&state, &query, program);
+    let plan = pty_plan(&state, &query, command);
     ws.on_upgrade(move |socket| handle_pty_socket(socket, plan))
         .into_response()
 }
@@ -1966,7 +1982,15 @@ mod tests {
         uri: Uri,
         ws: WebSocketUpgrade,
     ) -> Response {
-        get_pty_with_program(state, &headers, uri, ws, program).await
+        let (program, args) = program;
+        get_pty_with_program(
+            state,
+            &headers,
+            uri,
+            ws,
+            PtyCommand::External(program, args),
+        )
+        .await
     }
 
     fn pty_test_router(state: DashboardState, program: (String, Vec<String>)) -> Router {
@@ -2804,18 +2828,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let state = test_state(home);
-        let program = (
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), "true".to_string()],
-        );
-        let plan_with = |resume: &str| {
-            let mut query: HashMap<String, String> = HashMap::new();
-            query.insert("resume".to_string(), resume.to_string());
-            pty_plan(&state, &query, program.clone())
+        let plan_with = |resume: &str, command: PtyCommand| {
+            let query = HashMap::from([
+                ("resume".to_owned(), resume.to_owned()),
+                ("cwd".to_owned(), home.display().to_string()),
+            ]);
+            pty_plan(&state, &query, command)
         };
+        let builtin = || PtyCommand::BuiltIn("hermes-agent".to_owned());
+        let external = || PtyCommand::External("custom-hermes".to_owned(), vec!["chat".to_owned()]);
 
         // No state.db at all: nothing can validate -> typed failure.
-        assert!(matches!(plan_with("sess-any"), PtyPlan::Fail(_)));
+        assert!(matches!(plan_with("sess-any", builtin()), PtyPlan::Fail(_)));
 
         // Seed the profile's own state.db through hermes-store.
         {
@@ -2834,8 +2858,23 @@ mod tests {
         }
 
         // Known session passes and is handed to the child verbatim.
-        match plan_with("sess-known") {
-            PtyPlan::Spawn { envs, .. } => {
+        match plan_with("sess-known", builtin()) {
+            PtyPlan::Spawn {
+                args, cwd, envs, ..
+            } => {
+                assert_eq!(args, ["chat", "--resume", "sess-known"]);
+                assert_eq!(cwd.as_deref(), Some(home));
+                assert!(
+                    envs.iter()
+                        .any(|(k, v)| k == "HERMES_TUI_DISABLE_MOUSE" && v == "1")
+                );
+                assert!(!envs.iter().any(|(k, _)| k == "HERMES_TUI_RESUME"));
+            }
+            PtyPlan::Fail(detail) => panic!("known session must pass, got fail: {detail}"),
+        }
+        match plan_with("sess-known", external()) {
+            PtyPlan::Spawn { args, envs, .. } => {
+                assert_eq!(args, ["chat"]);
                 assert!(
                     envs.iter()
                         .any(|(k, v)| k == "HERMES_TUI_RESUME" && v == "sess-known"),
@@ -2846,7 +2885,7 @@ mod tests {
         }
 
         // Unknown session is a typed failure, never passed through.
-        match plan_with("sess-missing") {
+        match plan_with("sess-missing", builtin()) {
             PtyPlan::Fail(detail) => {
                 assert!(detail.contains("not found"), "typed detail: {detail}");
             }

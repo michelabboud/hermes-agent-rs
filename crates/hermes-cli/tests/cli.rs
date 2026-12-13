@@ -671,6 +671,10 @@ fn chat_frontend_overrides_and_one_shots_with_redirected_stdio() {
     let env = &[("HERMES_TUI", "1")];
     for args in [&[][..], &["chat"]] {
         let out = run_with_env(home.path(), args, env);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+    for args in [&["--tui"][..], &["chat", "--tui"]] {
+        let out = run_with_env(home.path(), args, env);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
         assert!(stderr(&out).contains("requires a terminal on stdin and stdout"));
     }
