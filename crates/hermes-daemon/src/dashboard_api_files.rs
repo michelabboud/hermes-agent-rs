@@ -111,7 +111,7 @@ const SENSITIVE_BASENAMES: &[&str] = &[
     "credentials.db",
     "config.yaml",
     "config.yaml.lock",
-    crate::dashboard_api_models::AUX_MANIFEST_NAME,
+    hermes_config::AUX_MANIFEST_NAME,
     ".anthropic_oauth.json",
     "google_token.json",
     "google_client_secret.json",
@@ -143,8 +143,11 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lowered == ".envrc"
         || lowered.starts_with("config.yaml.hermes-")
         || lowered.starts_with("config.yaml.tmp-")
+        || lowered.starts_with("auth.json.tmp-")
+        || lowered.starts_with(".anthropic_oauth.json.tmp-")
+        || lowered.starts_with(".anthropic_oauth.json.tmp.")
         || lowered.starts_with(".upload.tmp-")
-        || lowered.starts_with(crate::dashboard_api_models::AUX_MANIFEST_TEMP)
+        || lowered.starts_with(hermes_config::AUX_MANIFEST_TEMP)
     {
         return true;
     }
@@ -4215,6 +4218,26 @@ mod tests {
         .await;
         assert_eq!(body_json(gone).await["ok"], true);
         assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn auth_write_temporary_files_are_hidden_and_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        for name in ["auth.json.tmp-1-0", ".anthropic_oauth.json.tmp-1-1"] {
+            std::fs::write(dir.path().join(name), b"fixture").expect("auth staging fixture");
+            let response = read_file(
+                State(state.clone()),
+                uri(&format!(
+                    "/api/files/read?path={}",
+                    enc(&dir.path().join(name))
+                )),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let listing = body_json(list_files(State(state), uri("/api/files")).await).await;
+        assert_eq!(listing["entries"], json!([]));
     }
 
     #[tokio::test]
