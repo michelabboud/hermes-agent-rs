@@ -12985,7 +12985,7 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
             ),
             Ok(StoreLockState::Exclusive) => (
                 DoctorVerdict::Pass,
-                "one process has the session store to itself (a restore, or a version older than 0.19.38); chats wait until it finishes"
+                "one process has the session store to itself (a restore, a long upgrade, or a version older than 0.19.38); chats wait until it finishes"
                     .to_owned(),
             ),
             Err(e) => (
@@ -14983,9 +14983,12 @@ fn publish_db_locked_with_link(
 
 /// Whether one staged relative path belongs to the publish
 /// set: excludes the `backups/` subtree, WAL/SHM/journal
-/// sidecars, auxiliary recovery artifacts and `*.lock` files. A staged
-/// `config.yaml.lock` must not replace a held lock inode. Pair
-/// recovery artifacts belong exclusively to the live writer.
+/// sidecars, auxiliary recovery artifacts, `*.lock` files, store
+/// admission gates and conversation claims. A staged `config.yaml.lock`
+/// must not replace a held lock inode, and a staged
+/// `state.db.writer.lock.admission` must not replace the gate this restore
+/// holds to keep every other open out. Pair recovery artifacts belong
+/// exclusively to the live writer.
 fn import_member_publishable(rel: &Path) -> bool {
     let first = rel.components().next().map(|c| c.as_os_str());
     if first == Some(std::ffi::OsStr::new("backups")) {
@@ -14996,7 +14999,8 @@ fn import_member_publishable(rel: &Path) -> bool {
         matches!(
             name.as_ref(),
             hermes_config::AUX_MANIFEST_NAME | hermes_config::AUX_MANIFEST_TEMP
-        ) || hermes_store::auth_store::is_corrupt_auth_staging_name(&name)
+        ) || name == "state.db.turns"
+            || hermes_store::auth_store::is_corrupt_auth_staging_name(&name)
             || backup_zip::is_backup_temp_dir_name(&name)
             || [".env", "config.yaml"].iter().any(|base| {
                 matches!(
@@ -15015,7 +15019,8 @@ fn import_member_publishable(rel: &Path) -> bool {
         || name.ends_with("-wal")
         || name.ends_with("-shm")
         || name.ends_with("-journal")
-        || name.ends_with(".lock"))
+        || name.ends_with(".lock")
+        || name.ends_with(".lock.admission"))
 }
 
 /// Verify the prepared main file after any archived WAL has been folded
@@ -26416,9 +26421,41 @@ mod tests {
         std::fs::write(staging.join("config.yaml.lock"), "staged-lock\n").expect("staged lock");
         std::fs::write(staging.join("state.db.writer.lock"), "staged-writer-lock\n")
             .expect("staged writer lock");
+        // The gate a restore holds to keep every other open out of the store.
+        let gate_path = home.join("state.db.writer.lock.admission");
+        std::fs::write(&gate_path, "").expect("live gate");
+        #[cfg(unix)]
+        let gate_before = std::fs::metadata(&gate_path).expect("live gate metadata");
+        std::fs::write(
+            staging.join("state.db.writer.lock.admission"),
+            "staged-gate\n",
+        )
+        .expect("staged gate");
+        std::fs::create_dir_all(staging.join("state.db.turns")).expect("staged claims");
+        std::fs::write(staging.join("state.db.turns").join("abc123.lock"), "")
+            .expect("staged claim");
+        std::fs::write(staging.join("state.db.turns").join("note.txt"), "")
+            .expect("staged claim neighbour");
 
         let published = publish_staged_import(&home, &staging, false, false).expect("publish");
         assert_eq!(published.files, 1, "only config.yaml publishes");
+        assert_eq!(
+            std::fs::read_to_string(&gate_path).expect("live gate after"),
+            "",
+            "the staged admission gate never publishes over the live one"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::metadata(&gate_path).unwrap().ino(),
+                gate_before.ino()
+            );
+        }
+        assert!(
+            !home.join("state.db.turns").exists(),
+            "staged conversation claims never publish"
+        );
         assert_eq!(
             std::fs::read_to_string(&lock_path).expect("live lock after"),
             std::process::id().to_string(),

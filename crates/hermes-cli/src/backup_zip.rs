@@ -101,13 +101,31 @@ const BRIDGE_LOG_PATHS: &[&[&str]] = &[
     &["whatsapp", "bridge.log.1"],
 ];
 
-/// File names skipped at any depth (Python `_EXCLUDED_NAMES`).
-const EXCLUDED_NAMES: &[&str] = &[".backup.lock", "gateway.pid", "cron.pid"];
+/// File names skipped at any depth (Python `_EXCLUDED_NAMES`), plus the
+/// lock files that guard live profile files while they are rewritten. A
+/// restore holds its own copies of these; an archived one would only race it.
+const EXCLUDED_NAMES: &[&str] = &[
+    ".backup.lock",
+    "gateway.pid",
+    "cron.pid",
+    "config.yaml.lock",
+    ".env.lock",
+    "auth.json.lock",
+];
 
 /// File-name suffixes skipped at any depth (Python
 /// `_EXCLUDED_SUFFIXES`): bytecode caches and SQLite sidecars
-/// (every `*.db` member is snapshotted WAL-safely instead).
-const EXCLUDED_SUFFIXES: &[&str] = &[".pyc", ".pyo", ".db-wal", ".db-shm", ".db-journal"];
+/// (every `*.db` member is snapshotted WAL-safely instead), and each
+/// store's lifetime lock and admission gate, which live processes hold.
+const EXCLUDED_SUFFIXES: &[&str] = &[
+    ".pyc",
+    ".pyo",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".writer.lock",
+    ".lock.admission",
+];
 
 /// File-name prefixes skipped at any depth (Python
 /// `_EXCLUDED_PREFIXES`; the retired-WAL suffix is
@@ -1694,6 +1712,17 @@ mod tests {
         write_file(home, "cron.pid", b"456");
         write_file(home, "state.db.pre-update-emergency-1.bak", b"emergency");
         write_file(home, ".backup.lock", b" ");
+        // Live coordination files of the stores and profile files.
+        write_file(home, "state.db.writer.lock", b"");
+        write_file(home, "state.db.writer.lock.admission", b"");
+        write_file(home, "cron.db.writer.lock", b"");
+        write_file(home, "profiles/foo/state.db.writer.lock.admission", b"");
+        write_file(home, "state.db.turns/abc123.lock", b"");
+        write_file(home, "config.yaml.lock", b"");
+        write_file(home, ".env.lock", b"");
+        write_file(home, "auth.json.lock", b"");
+        // A project's own lockfile is data, not a live lock.
+        write_file(home, "skills/demo/uv.lock", b"version = 1\n");
         // Profiles rebasing: root-scoped rules apply per profile.
         write_file(home, "profiles/foo/config.yaml", b"foo config\n");
         write_file(home, "profiles/foo/models/big.bin", b"weights");
@@ -1715,6 +1744,7 @@ mod tests {
         for kept in [
             "config.yaml",
             "skills/demo/SKILL.md",
+            "skills/demo/uv.lock",
             "skills/hermes-agent/keep.txt",
             "skills/models/keep.txt",
             "cache/images/pic.txt",
@@ -1745,6 +1775,14 @@ mod tests {
             "cron.pid",
             "state.db.pre-update-emergency-1.bak",
             ".backup.lock",
+            "state.db.writer.lock",
+            "state.db.writer.lock.admission",
+            "cron.db.writer.lock",
+            "profiles/foo/state.db.writer.lock.admission",
+            "state.db.turns/abc123.lock",
+            "config.yaml.lock",
+            ".env.lock",
+            "auth.json.lock",
             "profiles/foo/models/big.bin",
             "profiles/foo/cache/junkdir/blob",
             "out/hermes-backup-test.zip",

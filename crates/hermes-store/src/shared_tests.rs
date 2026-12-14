@@ -1012,6 +1012,42 @@ fn undo_and_rewind_refuse_history_this_process_has_not_seen() {
 }
 
 #[test]
+fn an_own_write_does_not_mark_another_process_change_as_seen() {
+    let (_dir, path) = fixture();
+    create(&path);
+    let holder = StoreHolder::open_shared_db(&path).unwrap();
+    let sid = seed_session(&holder);
+    write_message(&holder, &sid, "mine");
+    let mine: i64 = holder
+        .with_connection(|conn| {
+            Ok(conn.query_row("SELECT MAX(id) FROM messages", [], |row| row.get(0))?)
+        })
+        .unwrap();
+    let mut other = Process::start("claim", &path, None);
+    other.go();
+    other.event("claimed");
+    other.go();
+    other.finish();
+
+    // This window's next turn lands on top of the exchange it never saw.
+    write_message(&holder, &sid, "mine again");
+    let claim = holder.claim_conversation(&sid).unwrap();
+    for refused in [
+        holder.undo_last_exchange(&claim),
+        holder.undo_to_message(&claim, mine),
+    ] {
+        assert!(
+            matches!(refused, Err(StoreError::ConversationChanged { .. })),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(holder.load_messages(&sid).unwrap().len(), 3);
+    holder.mark_conversation_seen(&sid).unwrap();
+    assert_eq!(holder.undo_last_exchange(&claim).unwrap(), 1);
+    assert_eq!(holder.load_messages(&sid).unwrap().len(), 2);
+}
+
+#[test]
 fn one_title_asked_for_twice_is_one_session() {
     let (_dir, path) = fixture();
     create(&path);

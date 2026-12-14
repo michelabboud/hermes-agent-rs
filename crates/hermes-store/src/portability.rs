@@ -472,6 +472,81 @@ fn sync_file(path: &Path) -> PortabilityResult<()> {
     Ok(())
 }
 
+/// Move `temp` to `output_path` unless something is already there.
+///
+/// A hard link publishes atomically and fails on an existing path. Where the
+/// filesystem has no hard links (FAT, exFAT, some network and FUSE mounts),
+/// the output name is reserved with an exclusive create and the export renamed
+/// over that placeholder. `link` is the hard-link call, passed in so tests can
+/// stand in for such a filesystem.
+fn publish_linked_or_reserved(
+    temp: &Path,
+    output_path: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> PortabilityResult<()> {
+    use std::io::ErrorKind;
+    let exists = || PortabilityError::OutputExists {
+        path: output_path.to_path_buf(),
+    };
+    match link(temp, output_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Err(exists()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) =>
+        {
+            match fs::symlink_metadata(output_path) {
+                Ok(_) => return Err(exists()),
+                Err(probe) if probe.kind() == ErrorKind::NotFound => {}
+                Err(probe) => return Err(probe.into()),
+            }
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output_path)
+            {
+                Ok(_) => {}
+                Err(reserve) if reserve.kind() == ErrorKind::AlreadyExists => return Err(exists()),
+                // A directory we may not write to refused the link for that reason.
+                Err(reserve) if reserve.kind() == ErrorKind::PermissionDenied => {
+                    return Err(err.into());
+                }
+                Err(reserve) => return Err(reserve.into()),
+            }
+            if let Err(rename) = fs::rename(temp, output_path) {
+                let detail = match fs::remove_file(output_path) {
+                    Ok(()) => String::new(),
+                    Err(cleanup) => format!(
+                        "; the empty placeholder at {} could not be removed: {cleanup}",
+                        output_path.display()
+                    ),
+                };
+                return Err(std::io::Error::new(
+                    rename.kind(),
+                    format!(
+                        "cannot move export {} to {}: {rename}{detail}",
+                        temp.display(),
+                        output_path.display()
+                    ),
+                )
+                .into());
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    fs::remove_file(temp).map_err(|err| {
+        std::io::Error::other(format!(
+            "snapshot published at {}, but could not release staging link {}: {err}",
+            output_path.display(),
+            temp.display()
+        ))
+    })?;
+    Ok(())
+}
+
 /// Publish a completed temporary export without overwriting an existing path, refusing
 /// to leave a non-empty WAL sidecar behind (its frames would not
 /// survive publication and the snapshot would be silently truncated).
@@ -491,22 +566,7 @@ fn publish_temp_export(temp: &DbPath, output_path: &Path) -> PortabilityResult<(
     }
     #[cfg(all(test, unix))]
     crate::shared_tests::pause_at("snapshot before publish", output_path);
-    match fs::hard_link(temp, output_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(PortabilityError::OutputExists {
-                path: output_path.to_path_buf(),
-            });
-        }
-        Err(err) => return Err(err.into()),
-    }
-    fs::remove_file(temp).map_err(|err| {
-        std::io::Error::other(format!(
-            "snapshot published at {}, but could not release staging link {}: {err}",
-            output_path.display(),
-            temp.display()
-        ))
-    })?;
+    publish_linked_or_reserved(temp, output_path, |from, to| fs::hard_link(from, to))?;
     // Best-effort directory sync for durable publication.
     if let Some(parent) = output_path.parent()
         && let Ok(dir) = fs::File::open(parent)
@@ -2329,4 +2389,62 @@ pub fn import_foreign_session(
         }),
         ForeignOutcome::Retired(session_id) => Err(PortabilityError::RetiredSession { session_id }),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn export_publishes_by_rename_where_hard_links_are_unsupported() {
+    for refusal in [
+        std::io::ErrorKind::Unsupported,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = dir.path().join("export.tmp");
+        let output = dir.path().join("export.db");
+        fs::write(&temp, b"snapshot").expect("staged export");
+
+        publish_linked_or_reserved(&temp, &output, |_, _| Err(refusal.into()))
+            .expect("fallback publishes");
+        assert_eq!(fs::read(&output).expect("published"), b"snapshot");
+        assert!(!temp.exists(), "staging file moved into place");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn export_fallback_never_overwrites_an_existing_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let temp = dir.path().join("export.tmp");
+    let output = dir.path().join("export.db");
+    fs::write(&temp, b"snapshot").expect("staged export");
+    fs::write(&output, b"keep me").expect("existing output");
+
+    let result = publish_linked_or_reserved(&temp, &output, |_, _| {
+        Err(std::io::ErrorKind::Unsupported.into())
+    });
+    assert!(
+        matches!(&result, Err(PortabilityError::OutputExists { path }) if *path == output),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&output).expect("untouched"), b"keep me");
+    assert_eq!(fs::read(&temp).expect("staging kept"), b"snapshot");
+}
+
+#[cfg(test)]
+#[test]
+fn export_link_failures_other_than_unsupported_are_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let temp = dir.path().join("export.tmp");
+    let output = dir.path().join("export.db");
+    fs::write(&temp, b"snapshot").expect("staged export");
+
+    let result = publish_linked_or_reserved(&temp, &output, |_, _| {
+        Err(std::io::Error::other("disk on fire"))
+    });
+    assert!(
+        matches!(&result, Err(PortabilityError::Io(err)) if err.to_string() == "disk on fire"),
+        "{result:?}"
+    );
+    assert!(!output.exists());
+    assert!(temp.exists());
 }

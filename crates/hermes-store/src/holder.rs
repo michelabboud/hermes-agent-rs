@@ -254,8 +254,8 @@ fn sleep_before_retry(started: Instant, patience_s: f64) -> bool {
 /// How long an everyday open waits for a process that has the store alone.
 const IN_USE_PATIENCE: Duration = Duration::from_secs(5);
 const IN_USE_POLL: Duration = Duration::from_millis(50);
-const EXCLUSIVE_IN_USE: &str = "another Hermes process needs it to itself, such as a restore or a version \
-     older than 0.19.38. Close that process or wait for it to finish";
+const EXCLUSIVE_IN_USE: &str = "another Hermes process needs it to itself, such as a restore, a long \
+     upgrade, or a version older than 0.19.38. Close that process or wait for it to finish";
 
 impl StoreHolder {
     /// Open (creating if absent) the owned database at `path` and initialize
@@ -349,7 +349,7 @@ impl StoreHolder {
                     db.open(OpenFlags::SQLITE_OPEN_READ_WRITE, SQLITE_BUSY_TIMEOUT)?;
                 gate.verify()?;
                 shared.verify()?;
-                match inspect(&mut conn, deadline)? {
+                match inspect_in_time(&mut conn, path, deadline)? {
                     None => {
                         conn.pragma_update(None, "foreign_keys", true)?;
                         conn.set_db_config(
@@ -387,7 +387,7 @@ impl StoreHolder {
             )?;
             exclusive.verify()?;
             gate.verify()?;
-            if let Some(setup) = inspect(&mut conn, deadline)? {
+            if let Some(setup) = inspect_in_time(&mut conn, path, deadline)? {
                 #[cfg(all(test, unix))]
                 crate::shared_tests::pause_at("before setup", current.path());
                 initialize_database(&mut conn, current.path(), Some(setup), Some(deadline))?;
@@ -426,17 +426,27 @@ impl StoreHolder {
         self.seen.lock().map_err(|_| StoreError::LockPoisoned)
     }
 
-    /// A transcript write that records the resulting version as seen here.
+    /// A transcript write that records the resulting version as seen here,
+    /// unless the conversation had already moved past what this process saw.
     pub(crate) fn write_conversation<R>(
         &self,
         id: &str,
         f: impl Fn(&Connection) -> StoreResult<R>,
     ) -> StoreResult<R> {
-        let (result, version) = self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
+        let (result, before, after) = self.run_write(TRANSCRIPT_WRITE_PATIENCE_S, |conn| {
+            let before = version_on_conn(conn, id)?;
             let result = f(conn)?;
-            Ok((result, version_on_conn(conn, id)?))
+            Ok((result, before, version_on_conn(conn, id)?))
         })?;
-        self.seen()?.insert(id.to_owned(), version);
+        let mut seen = self.seen()?;
+        match seen.get(id) {
+            // Another process changed the conversation since this one last
+            // saw it. Writing on top must not mark that change as seen.
+            Some(recorded) if *recorded != before => {}
+            _ => {
+                seen.insert(id.to_owned(), after);
+            }
+        }
         Ok(result)
     }
 
@@ -1303,6 +1313,48 @@ pub(crate) fn immediate<R>(
     result
 }
 
+/// Whether SQLite stopped a statement because a progress handler asked it to.
+fn is_interrupted(err: &rusqlite::Error) -> bool {
+    err.sqlite_error_code() == Some(ErrorCode::OperationInterrupted)
+}
+
+/// Report work that a deadline's progress handler cut short as incomplete
+/// setup, so [`StoreHolder::open`] opens the store alone without a deadline.
+fn cut_short_is_incomplete<T>(
+    result: StoreResult<T>,
+    path: &Path,
+    deadline: Option<Instant>,
+    detail: &str,
+) -> StoreResult<T> {
+    match result {
+        Err(StoreError::Sqlite(ref err))
+            if is_interrupted(err)
+                && deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+        {
+            Err(StoreError::SetupIncomplete {
+                path: path.to_path_buf(),
+                detail: detail.to_owned(),
+            })
+        }
+        other => other,
+    }
+}
+
+/// Inspect the store for setup, reporting a probe that ran past `deadline`
+/// as incomplete setup.
+fn inspect_in_time(
+    conn: &mut Connection,
+    path: &Path,
+    deadline: Instant,
+) -> StoreResult<Option<Setup>> {
+    cut_short_is_incomplete(
+        inspect(conn, deadline),
+        path,
+        Some(deadline),
+        "store inspection exceeded its time budget",
+    )
+}
+
 pub(crate) fn initialize_database(
     conn: &mut Connection,
     path: &Path,
@@ -1327,11 +1379,12 @@ pub(crate) fn initialize_database(
     let patience = deadline.map_or(WRITE_PATIENCE_S, |deadline| {
         deadline.saturating_duration_since(started).as_secs_f64()
     });
+    const OVER_BUDGET: &str = "exclusive setup exceeded its time budget";
     let result = loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break Err(StoreError::SetupIncomplete {
                 path: path.to_path_buf(),
-                detail: "exclusive setup exceeded its time budget".to_owned(),
+                detail: OVER_BUDGET.to_owned(),
             });
         }
         match immediate(conn, |tx| init_schema(tx, path, setup.as_ref())) {
@@ -1342,7 +1395,7 @@ pub(crate) fn initialize_database(
                     });
                 }
             }
-            outcome => break outcome,
+            outcome => break cut_short_is_incomplete(outcome, path, deadline, OVER_BUDGET),
         }
     };
     if deadline.is_some() {
@@ -1691,6 +1744,20 @@ fn migration_error(step: &str, detail: String) -> StoreError {
     )))
 }
 
+/// A migration statement's failure. Lock contention keeps its SQLite error so
+/// the open-level retry replays the whole init, and so does an interrupt from
+/// the setup deadline so the open can fall back to setting the store up alone.
+/// Every other failure is a named [`migration_error`].
+fn migration_sqlite_error(step: &str, err: impl Into<StoreError>) -> StoreError {
+    match err.into() {
+        StoreError::Sqlite(err) if is_busy_error(&err) || is_interrupted(&err) => {
+            StoreError::Sqlite(err)
+        }
+        StoreError::Sqlite(err) => migration_error(step, err.to_string()),
+        other => migration_error(step, other.to_string()),
+    }
+}
+
 /// Non-throwing JSON marker lookup (Python `_sql_json_extract`): an
 /// invalid-JSON `model_config` reads as an empty object instead of
 /// raising, so one malformed row never blocks the whole backfill.
@@ -1880,7 +1947,7 @@ fn backfill_gateway_metadata_from_sessions_json(
                 session_id,
             ],
         )
-        .map_err(|e| migration_error("v18", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v18", e))?;
     }
     Ok(())
 }
@@ -1902,9 +1969,9 @@ fn migrate_v22_session_model_usage(tx: &Transaction<'_>) -> StoreResult<()> {
         return Ok(());
     }
     tx.execute_batch("ALTER TABLE session_model_usage RENAME TO session_model_usage_v21;")
-        .map_err(|e| migration_error("v22", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v22", e))?;
     tx.execute_batch(SESSION_MODEL_USAGE_HEAL_DDL)
-        .map_err(|e| migration_error("v22", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v22", e))?;
     tx.execute(
         "INSERT INTO session_model_usage (\
              session_id, model, billing_provider, billing_base_url, billing_mode, task, \
@@ -1918,12 +1985,12 @@ fn migrate_v22_session_model_usage(tx: &Transaction<'_>) -> StoreResult<()> {
          FROM session_model_usage_v21",
         [],
     )
-    .map_err(|e| migration_error("v22", e.to_string()))?;
+    .map_err(|e| migration_sqlite_error("v22", e))?;
     tx.execute_batch("DROP TABLE session_model_usage_v21;")
-        .map_err(|e| migration_error("v22", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v22", e))?;
     for sql in SESSION_MODEL_USAGE_INDEX_SQL {
         tx.execute_batch(sql)
-            .map_err(|e| migration_error("v22", e.to_string()))?;
+            .map_err(|e| migration_sqlite_error("v22", e))?;
     }
     Ok(())
 }
@@ -1952,12 +2019,12 @@ fn dedupe_legacy_system_prompts(tx: &Transaction<'_>) -> StoreResult<()> {
             "INSERT OR IGNORE INTO system_prompts (hash, prompt) VALUES (?1, ?2)",
             rusqlite::params![prompt_hash, prompt],
         )
-        .map_err(|e| migration_error("v25", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v25", e))?;
         tx.execute(
             "UPDATE sessions SET system_prompt_hash = ?1, system_prompt = NULL WHERE id = ?2",
             rusqlite::params![prompt_hash, session_id],
         )
-        .map_err(|e| migration_error("v25", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v25", e))?;
     }
     Ok(())
 }
@@ -2331,10 +2398,10 @@ fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
                 "messages_fts_trigram_update",
             ] {
                 tx.execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger};"))
-                    .map_err(|e| migration_error("v29/v30", e.to_string()))?;
+                    .map_err(|e| migration_sqlite_error("v29/v30", e))?;
             }
             tx.execute_batch("DROP VIEW IF EXISTS messages_fts_trigram_src;")
-                .map_err(|e| migration_error("v29/v30", e.to_string()))?;
+                .map_err(|e| migration_sqlite_error("v29/v30", e))?;
             Ok((true, true))
         }
         Err(err) => {
@@ -2349,7 +2416,7 @@ fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
                 // doomed rebuild attempt.
                 Ok((true, false))
             } else {
-                Err(migration_error("v29/v30", err.to_string()))
+                Err(migration_sqlite_error("v29/v30", err))
             }
         }
     }
@@ -2361,8 +2428,10 @@ fn plan_trigram_migration(tx: &Transaction<'_>) -> StoreResult<(bool, bool)> {
 /// migrations completed (the stamp gate); sets
 /// `trigram_rebuild_needed` when the v29/v30 view replacement must
 /// rebuild after the FTS ensure step. Every failure is fail-closed
-/// (named [`migration_error`]); busy/lock errors propagate as-is so
-/// the open-level jittered retry replays the whole init.
+/// (named [`migration_error`]); busy/lock errors and setup-deadline
+/// interrupts propagate as-is (see [`migration_sqlite_error`]) so the
+/// open-level jittered retry replays the whole init, or the open falls
+/// back to setting the store up alone.
 ///
 /// `repair_ids` distinguishes the two callers: `None` is the genuine
 /// version-gated ladder (stored version below current), where every
@@ -2407,7 +2476,7 @@ fn run_data_migrations(
             ),
             [],
         )
-        .map_err(|e| migration_error("v16", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v16", e))?;
         // Repair pass only (already-v35 store): the heuristic shape
         // above also matches an ordinary untitled root chat that used
         // a tool, so stamping it `__orphaned__` would permanently hide
@@ -2434,14 +2503,14 @@ fn run_data_migrations(
             ),
             [],
         )
-        .map_err(|e| migration_error("v16", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v16", e))?;
     }
     if step_runs(18, &["v18"]) {
         backfill_gateway_metadata_from_sessions_json(tx, db_path)?;
     }
     if step_runs(20, &["v20"]) {
         tx.execute(SESSION_MODEL_USAGE_V20_SEED_SQL, [])
-            .map_err(|e| migration_error("v20", e.to_string()))?;
+            .map_err(|e| migration_sqlite_error("v20", e))?;
     }
     if step_runs(22, &["v22"]) {
         migrate_v22_session_model_usage(tx)?;
@@ -2449,7 +2518,7 @@ fn run_data_migrations(
     if step_runs(23, &["v23"])
         && fts5_available
         && !fts_layout_drift_tables(tx)
-            .map_err(|e| migration_error("v23", e.to_string()))?
+            .map_err(|e| migration_sqlite_error("v23", e))?
             .is_empty()
     {
         // v23 is opt-in (no automatic FTS rewrite, as in Python):
@@ -2457,7 +2526,7 @@ fn run_data_migrations(
         // either FTS index still sits on an older layout (upstream
         // `_db_needs_fts_storage_upgrade` = `fts_layout_drift`).
         set_meta_on_tx(tx, "fts_optimize_available", "1")
-            .map_err(|e| migration_error("v23", e.to_string()))?;
+            .map_err(|e| migration_sqlite_error("v23", e))?;
     }
     if step_runs(25, &["v25"]) {
         dedupe_legacy_system_prompts(tx)?;
@@ -2480,7 +2549,7 @@ fn run_data_migrations(
             ),
             [],
         )
-        .map_err(|e| migration_error("v33", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v33", e))?;
     }
     if step_runs(34, &["v34"]) {
         // v34: adopt markerless subagent rows a user asked to hand
@@ -2495,7 +2564,7 @@ fn run_data_migrations(
             ),
             [],
         )
-        .map_err(|e| migration_error("v34", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("v34", e))?;
     }
     if step_runs(35, &["v35"]) {
         // v35: re-bind a continued subagent's `_delegate_from` to
@@ -2506,7 +2575,7 @@ fn run_data_migrations(
                  WHERE id = ?2",
                 rusqlite::params![parent_id, session_id],
             )
-            .map_err(|e| migration_error("v35", e.to_string()))?;
+            .map_err(|e| migration_sqlite_error("v35", e))?;
         }
     }
     Ok(fts_migrations_complete)
@@ -2555,22 +2624,22 @@ fn advance_message_uid_backfill(tx: &Transaction<'_>) -> StoreResult<()> {
              WHERE rowid > ?1 AND rowid <= ?2 AND message_uid IS NULL",
             rusqlite::params![done_through, upper],
         )
-        .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("message_uid backfill", e))?;
         done_through = upper;
         if done_through < high && !first_chunk && started.elapsed().as_secs_f64() >= 1.0 {
             set_meta_on_tx(tx, "message_uid_backfill_id", &done_through.to_string())
-                .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+                .map_err(|e| migration_sqlite_error("message_uid backfill", e))?;
             return Ok(());
         }
         first_chunk = false;
     }
     set_meta_on_tx(tx, "message_uid_backfill", "1")
-        .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+        .map_err(|e| migration_sqlite_error("message_uid backfill", e))?;
     tx.execute(
         "DELETE FROM state_meta WHERE key = 'message_uid_backfill_id'",
         [],
     )
-    .map_err(|e| migration_error("message_uid backfill", e.to_string()))?;
+    .map_err(|e| migration_sqlite_error("message_uid backfill", e))?;
     Ok(())
 }
 
@@ -3524,5 +3593,111 @@ mod tests {
                 Ok(())
             })
             .expect("trigram assertions");
+    }
+
+    /// A body for a connection-local trigger that keeps SQLite busy for a
+    /// while: one firing visits a million rows, so setup with a short time
+    /// budget is cut short by its progress handler mid-statement.
+    const SLOW_TRIGGER_BODY: &str = "SELECT COUNT(*) FROM temp.slow AS a, temp.slow AS b;";
+
+    /// A ready store reopened on a plain connection with a table the slow
+    /// trigger body reads.
+    fn raw_store_with_slow_table(path: &Path) -> Connection {
+        drop(StoreHolder::open_own_db(path).expect("create store"));
+        let conn = Connection::open(path).expect("raw connection");
+        conn.execute_batch(
+            "CREATE TEMP TABLE slow (x INTEGER);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+             INSERT INTO temp.slow SELECT i FROM n;",
+        )
+        .expect("slow table");
+        conn
+    }
+
+    fn assert_cut_short(started: Instant, result: StoreResult<()>) {
+        assert!(
+            matches!(result, Err(StoreError::SetupIncomplete { .. })),
+            "a setup past its deadline must ask for the store to be opened alone, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "setup must stop at its deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn setup_cut_short_by_its_deadline_inside_a_migration_is_incomplete() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let mut conn = raw_store_with_slow_table(&path);
+        conn.execute_batch(&format!(
+            "INSERT INTO sessions (id, source, started_at) VALUES ('s', 'tui', 1.0);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+             INSERT INTO messages (session_id, role, content, timestamp)
+             SELECT 's', 'user', 'x', 1.0 FROM n;
+             UPDATE messages SET message_uid = NULL;
+             DELETE FROM state_meta WHERE key = 'message_uid_backfill';
+             CREATE TEMP TRIGGER slow_backfill AFTER UPDATE OF message_uid ON main.messages
+             BEGIN {SLOW_TRIGGER_BODY} END;"
+        ))
+        .expect("store needing the message_uid backfill");
+
+        let started = Instant::now();
+        let result = initialize_database(
+            &mut conn,
+            &path,
+            None,
+            Some(started + Duration::from_millis(200)),
+        );
+        assert_cut_short(started, result);
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE message_uid IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(pending, 200, "the interrupted setup rolled back");
+    }
+
+    #[test]
+    fn setup_cut_short_by_its_deadline_inside_the_schema_pass_is_incomplete() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let mut conn = raw_store_with_slow_table(&path);
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO sessions (id, source, started_at) SELECT 's' || i, 'tui', 1.0 FROM n;
+             UPDATE sessions SET message_count = 7;
+             CREATE TEMP TRIGGER slow_recount AFTER UPDATE OF message_count ON main.sessions
+             BEGIN {SLOW_TRIGGER_BODY} END;"
+        ))
+        .expect("store with drifted counts");
+
+        let started = Instant::now();
+        let result = initialize_database(
+            &mut conn,
+            &path,
+            None,
+            Some(started + Duration::from_millis(200)),
+        );
+        assert_cut_short(started, result);
+    }
+
+    #[test]
+    fn inspection_cut_short_by_its_deadline_is_incomplete() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        drop(StoreHolder::open_own_db(&path).expect("create store"));
+        let mut conn = Connection::open(&path).expect("raw connection");
+        let tables: String = (0..600)
+            .map(|i| format!("CREATE TABLE extra_{i} (x INTEGER);"))
+            .collect();
+        conn.execute_batch(&tables).expect("a long catalog");
+
+        let started = Instant::now();
+        let result = inspect_in_time(&mut conn, &path, started).map(|_| ());
+        assert_cut_short(started, result);
     }
 }

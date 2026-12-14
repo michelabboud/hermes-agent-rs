@@ -360,7 +360,7 @@ pub struct StoreMaintenanceGuard {
     db: DbPath,
     lock: LockFile,
     /// Keeps readers out too: they pass admission without the store lock.
-    _gate: LockFile,
+    gate: LockFile,
 }
 
 impl StoreMaintenanceGuard {
@@ -379,11 +379,7 @@ impl StoreMaintenanceGuard {
         )?;
         let db = db.recheck(false)?;
         gate.verify()?;
-        Ok(Self {
-            db,
-            lock,
-            _gate: gate,
-        })
+        Ok(Self { db, lock, gate })
     }
 
     /// Canonical store path for filesystem maintenance.
@@ -393,6 +389,7 @@ impl StoreMaintenanceGuard {
 
     /// Recheck the path identities just before operating on the database family.
     pub fn verify_identity(&self) -> StoreResult<()> {
+        self.gate.verify()?;
         self.lock.verify()?;
         self.db.recheck(false)?;
         Ok(())
@@ -430,5 +427,36 @@ mod tests {
         let contender = LockFile::create(&path).unwrap();
         assert!(contender.try_acquire(LockMode::Exclusive).unwrap());
         drop(inherited);
+    }
+
+    #[test]
+    fn maintenance_refuses_once_its_admission_gate_is_unlinked_or_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("state.db");
+        let gate_path = dir.path().join("state.db.writer.lock.admission");
+
+        let guard = StoreMaintenanceGuard::try_acquire(&path).unwrap();
+        guard.verify_identity().unwrap();
+        std::fs::remove_file(&gate_path).unwrap();
+        assert!(
+            matches!(
+                guard.verify_identity(),
+                Err(StoreError::FileReplaced { .. })
+            ),
+            "an unlinked gate no longer keeps other opens out"
+        );
+        drop(guard);
+
+        let guard = StoreMaintenanceGuard::try_acquire(&path).unwrap();
+        let replacement = dir.path().join("admission.new");
+        std::fs::write(&replacement, b"").unwrap();
+        std::fs::rename(&replacement, &gate_path).unwrap();
+        assert!(
+            matches!(
+                guard.verify_identity(),
+                Err(StoreError::FileReplaced { .. })
+            ),
+            "a replaced gate no longer keeps other opens out"
+        );
     }
 }
