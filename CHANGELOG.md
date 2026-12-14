@@ -15,7 +15,7 @@ older still want the profile to themselves.
 - Opening a second chat no longer waits and exits.
 - One conversation answers one message at a time. A second window on the same conversation can read it, and is told when
   it is busy.
-- Undo, rewind and compression refuse to run on messages that this window has not shown yet.
+- Undo and rewind refuse to run on messages that this window has not shown yet; compression refuses if the conversation changed while it was summarizing.
 - A goal or loop is continued by one process: the open chat, or the gateway when no chat has it open.
 - Sessions, jobs, memory entries, skill counters and credentials changed by two windows at once are all kept.
 

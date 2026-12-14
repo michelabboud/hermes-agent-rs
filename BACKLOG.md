@@ -31,3 +31,8 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-13 | Several reasoning items in one Responses round are replayed before all its calls, not between them | 0.19.37 review | open |
 | 2026-12-13 | Streamed Chat Completions do not ask for usage (`stream_options.include_usage`), so some relays report zero tokens | 0.19.37 review | open |
 | 2026-12-13 | Resuming a conversation in the full-screen chat does not show its earlier messages; the Python version prints them (`display.resume_display`) | 0.19.37 live check | open |
+| 2026-12-14 | `/curator restore <name>` takes the skills usage-ledger lock before the backup lock, inverting `rollback_snapshot` lock order (bounded waits) | 0.19.38 review | open |
+| 2026-12-14 | `GoalDriver.follow` claims the goal-driver role while displaying a conversation, pausing an active gateway goal until the window closes or switches | 0.19.38 review | open |
+| 2026-12-14 | Dashboard delete handlers run blocking `StoreHolder::open` and write retries directly on Tokio worker threads | 0.19.38 review | open |
+| 2026-12-14 | Shared-pass `inspect_in_time` maps a tight-budget interrupt to `SetupIncomplete`, which can take the store exclusively on a ready DB (`holder.rs`) | 0.19.38 review | open |
+| 2026-12-14 | Exclusive-in-use messages say chats wait for it to finish, though `open()` times out after 5 s and a long-upgrade exclusive hold lasts until exit | 0.19.38 review | open |
