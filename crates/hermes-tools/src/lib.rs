@@ -52,6 +52,7 @@ mod browser_exec;
 mod catalog;
 mod clarify;
 mod coerce;
+pub mod computer_use;
 mod connections;
 mod execute_code;
 mod executor;
@@ -95,6 +96,7 @@ pub use clarify::{
     normalize_questions, questions_to_json, strip_recommended,
 };
 pub use coerce::coerce_tool_args;
+pub use computer_use::{COMPUTER_USE_NAME, ComputerUseCall, computer_use_spec};
 pub use connections::{
     ConnectionAction, ConnectionRequest, HostedTarget, MANAGE_CATALOG_NAME,
     MANAGE_CONNECTIONS_NAME, manage_catalog_spec, manage_connections_spec,
