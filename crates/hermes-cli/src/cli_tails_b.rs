@@ -4167,12 +4167,13 @@ pub fn run_skin_at_home(home: &Path, args: SkinArgs) -> ExitCode {
 // (`hermes_cli/clipboard_cmd.py`, exit codes 0 written / 1 no image
 // / 3 no tool / 4 write failed) over the extractor in
 // `hermes_cli/clipboard.py`. This build ports the Linux
-// (wl-paste/xclip) and macOS (pngpaste/pbpaste/pbcopy) paths plus
-// the text read/write helpers upstream's TUI uses; Windows
-// PowerShell extraction and WSL `powershell.exe` are named below
-// where upstream would run them. Non-PNG Wayland images are written
-// byte-for-byte with their real mime reported (upstream transcodes
-// to PNG via Pillow/ImageMagick; no transcoder exists here).
+// (wl-paste/xclip), macOS (pngpaste/pbpaste/pbcopy), and Windows
+// PowerShell paths plus the text read/write helpers upstream's
+// TUI uses; on WSL `powershell.exe` is tried ahead of the Unix
+// backends and they remain the fallback after its failure.
+// Non-PNG Wayland images are written byte-for-byte with their
+// real mime reported (upstream transcodes to PNG via
+// Pillow/ImageMagick; no transcoder exists here).
 
 /// Exit codes mirroring upstream `clipboard_cmd` exactly.
 const CLIP_EXIT_OK: u8 = 0;
@@ -4223,6 +4224,9 @@ impl ClipboardEnv {
             ClipboardPlatform::Windows => vec!["powershell", "pwsh"],
             ClipboardPlatform::Linux => {
                 let mut tools = Vec::new();
+                if self.resolve("powershell.exe").is_some() {
+                    tools.push("powershell.exe");
+                }
                 if self.has_wayland {
                     tools.push("wl-paste");
                 }
@@ -4296,11 +4300,121 @@ fn clip_run_tool(
     (run.spawn_error.is_none() && !run.timed_out).then_some(run)
 }
 
-/// Extract the clipboard image bytes in `env` (Linux/macOS paths).
+/// Fixed PowerShell image extraction (upstream `_windows_save` /
+/// `_ps_clipboard`): Windows Forms clipboard image converted to
+/// PNG in memory and emitted as base64 on stdout. The script text
+/// is constant — no path or clipboard content is interpolated.
+const CLIP_PS_IMAGE_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) { exit 1 }; $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))";
+
+/// Fixed PowerShell text read: Windows Forms clipboard text to
+/// stdout (the child encodes the console output stream).
+const CLIP_PS_GET_TEXT_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; $text = [System.Windows.Forms.Clipboard]::GetText(); if ($null -eq $text) { exit 1 }; [Console]::Out.Write($text)";
+
+/// Fixed PowerShell text write: stdin text becomes the Windows
+/// Forms clipboard text. The payload travels on stdin only.
+const CLIP_PS_SET_TEXT_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; $text = [Console]::In.ReadToEnd(); [System.Windows.Forms.Clipboard]::SetText($text)";
+
+/// Resolve PowerShell through the injected tool lookup: Windows
+/// tries `powershell` then `pwsh` (with `.exe` spellings); on
+/// Linux only a WSL `powershell.exe`/`pwsh.exe` interop binary
+/// qualifies, so plain Linux never spawns it.
+fn clip_powershell_tool(env: &ClipboardEnv) -> Option<PathBuf> {
+    let names: &[&str] = match env.platform {
+        ClipboardPlatform::Windows => &["powershell", "powershell.exe", "pwsh", "pwsh.exe"],
+        ClipboardPlatform::Linux => &["powershell.exe", "pwsh.exe"],
+        ClipboardPlatform::Macos | ClipboardPlatform::Other => &[],
+    };
+    names.iter().find_map(|name| env.resolve(name))
+}
+
+/// Argument-vector PowerShell launch with one fixed script
+/// argument (never a shell, never interpolated content).
+fn clip_powershell_argv(tool: &Path, script: &str) -> Vec<OsString> {
+    vec![
+        tool.as_os_str().to_os_string(),
+        OsString::from("-NoProfile"),
+        OsString::from("-NonInteractive"),
+        OsString::from("-Command"),
+        OsString::from(script),
+    ]
+}
+
+/// Decode standard base64 (whitespace ignored, padding optional)
+/// output by the PowerShell image script. `None` on malformed
+/// input, mirroring a backend that produced no usable image.
+fn clip_base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut sextets: Vec<u8> = Vec::new();
+    let mut padding = false;
+    for &byte in input {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if padding {
+            if byte == b'=' {
+                continue;
+            }
+            return None;
+        }
+        if byte == b'=' {
+            padding = true;
+            continue;
+        }
+        sextets.push(match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        });
+    }
+    if sextets.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(sextets.len() * 3 / 4);
+    for chunk in sextets.chunks(4) {
+        match chunk.len() {
+            4 => {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+                out.push(((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2));
+                out.push(((chunk[2] & 0x03) << 6) | chunk[3]);
+            }
+            3 => {
+                out.push((chunk[0] << 2) | (chunk[1] >> 4));
+                out.push(((chunk[1] & 0x0f) << 4) | (chunk[2] >> 2));
+            }
+            2 => out.push((chunk[0] << 2) | (chunk[1] >> 4)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Windows/WSL PowerShell image: base64 PNG from the fixed
+/// script above under the upstream 15-second bound, validated as
+/// PNG bytes before the caller ever stages a write. A present
+/// PowerShell without the Windows Forms backend (or without an
+/// image) fails here as `None`, a truthful no-image outcome.
+fn clip_powershell_image_bytes(env: &ClipboardEnv) -> Option<Vec<u8>> {
+    let tool = clip_powershell_tool(env)?;
+    let run = clip_run_tool(clip_powershell_argv(&tool, CLIP_PS_IMAGE_SCRIPT), None, 15)?;
+    if run.exit_code != Some(0) {
+        return None;
+    }
+    let bytes = clip_base64_decode(&run.stdout)?;
+    (clipboard_image_mime(&bytes) == "image/png").then_some(bytes)
+}
+
+/// Extract the clipboard image bytes in `env`.
 /// `None` means no image was available through any present tool.
+/// On Linux (WSL) `powershell.exe` is tried ahead of Wayland then
+/// X11, and the Unix backends still run when it yields nothing.
 fn clipboard_extract_image_bytes(env: &ClipboardEnv) -> Option<Vec<u8>> {
     match env.platform {
         ClipboardPlatform::Linux => {
+            if let Some(bytes) = clip_powershell_image_bytes(env) {
+                return Some(bytes);
+            }
             if env.has_wayland
                 && let Some(bytes) = clip_wayland_image(env)
             {
@@ -4309,7 +4423,8 @@ fn clipboard_extract_image_bytes(env: &ClipboardEnv) -> Option<Vec<u8>> {
             clip_xclip_image(env)
         }
         ClipboardPlatform::Macos => clip_pngpaste_bytes(env),
-        ClipboardPlatform::Windows | ClipboardPlatform::Other => None,
+        ClipboardPlatform::Windows => clip_powershell_image_bytes(env),
+        ClipboardPlatform::Other => None,
     }
 }
 
@@ -4423,16 +4538,6 @@ fn clipboard_image_core(env: &ClipboardEnv, out_raw: &str) -> (serde_json::Value
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(&dest);
     }
-    if matches!(env.platform, ClipboardPlatform::Windows) {
-        return (
-            serde_json::json!({
-                "ok": false,
-                "reason": "unsupported_platform",
-                "message": "clipboard image extraction via PowerShell is not wired in this build (no Windows clipboard tool path exists on this surface)",
-            }),
-            CLIP_EXIT_NO_TOOL,
-        );
-    }
     let write_failed = |message: String| {
         (
             serde_json::json!({
@@ -4526,30 +4631,46 @@ fn clipboard_image_core(env: &ClipboardEnv, out_raw: &str) -> (serde_json::Value
     )
 }
 
-/// Clipboard text read (upstream TUI helper shape): Wayland
-/// `wl-paste`, X11 `xclip -o`, macOS `pbpaste`, in that order.
+/// Clipboard text read (upstream TUI helper shape): Windows /
+/// WSL PowerShell, then Wayland `wl-paste`, X11 `xclip -o`, macOS
+/// `pbpaste`. PowerShell bytes must decode as strict UTF-8
+/// (embedded newlines kept verbatim); other backends keep the
+/// lossy decode they always had. Absence of any tool is exit 3;
+/// a present tool that fails (including invalid UTF-8 or a
+/// missing Windows Forms backend) falls through and ends as
+/// exit 1, so absence and backend failure stay distinct.
 /// Returns `(text, exit code, error message)`; no tool → exit 3.
 fn clipboard_read_text(env: &ClipboardEnv) -> (Option<String>, u8, Option<String>) {
-    let candidates: Vec<Vec<OsString>> = match env.platform {
+    // Each candidate is `(argv, strict_utf8)`.
+    let candidates: Vec<(Vec<OsString>, bool)> = match env.platform {
         ClipboardPlatform::Macos => match env.resolve("pbpaste") {
-            Some(tool) => vec![vec![tool.into_os_string()]],
+            Some(tool) => vec![(vec![tool.into_os_string()], false)],
             None => Vec::new(),
         },
-        ClipboardPlatform::Windows => Vec::new(),
+        ClipboardPlatform::Windows => match clip_powershell_tool(env) {
+            Some(tool) => vec![(clip_powershell_argv(&tool, CLIP_PS_GET_TEXT_SCRIPT), true)],
+            None => Vec::new(),
+        },
         ClipboardPlatform::Linux | ClipboardPlatform::Other => {
             let mut argv_list = Vec::new();
+            if let Some(tool) = clip_powershell_tool(env) {
+                argv_list.push((clip_powershell_argv(&tool, CLIP_PS_GET_TEXT_SCRIPT), true));
+            }
             if env.has_wayland
                 && let Some(tool) = env.resolve("wl-paste")
             {
-                argv_list.push(vec![tool.into_os_string()]);
+                argv_list.push((vec![tool.into_os_string()], false));
             }
             if let Some(tool) = env.resolve("xclip") {
-                argv_list.push(vec![
-                    tool.into_os_string(),
-                    OsString::from("-selection"),
-                    OsString::from("clipboard"),
-                    OsString::from("-o"),
-                ]);
+                argv_list.push((
+                    vec![
+                        tool.into_os_string(),
+                        OsString::from("-selection"),
+                        OsString::from("clipboard"),
+                        OsString::from("-o"),
+                    ],
+                    false,
+                ));
             }
             argv_list
         }
@@ -4576,10 +4697,21 @@ fn clipboard_read_text(env: &ClipboardEnv) -> (Option<String>, u8, Option<String
             )),
         );
     }
-    for argv in &candidates {
+    for (argv, strict_utf8) in &candidates {
         if let Some(run) = clip_run_tool(argv.clone(), None, 5)
             && run.exit_code == Some(0)
         {
+            if *strict_utf8 {
+                // Invalid UTF-8 is a backend failure: fall
+                // through to the next backend instead of
+                // returning replacement characters. On
+                // Windows there is none, so this ends as the
+                // exit-1 failure below.
+                if let Ok(text) = String::from_utf8(run.stdout) {
+                    return (Some(text), CLIP_EXIT_OK, None);
+                }
+                continue;
+            }
             return (
                 Some(String::from_utf8_lossy(&run.stdout).into_owned()),
                 CLIP_EXIT_OK,
@@ -4595,7 +4727,9 @@ fn clipboard_read_text(env: &ClipboardEnv) -> (Option<String>, u8, Option<String
 }
 
 /// Clipboard text write with the payload on stdin (upstream
-/// `write_clipboard_text` order): pbcopy → wl-copy → xclip → xsel.
+/// `write_clipboard_text` order): PowerShell (Windows, and WSL
+/// `powershell.exe` ahead of the Unix tools) → pbcopy → wl-copy
+/// → xclip → xsel. The payload always travels on stdin.
 /// Returns `(exit code, error message)`; no tool → exit 3.
 fn clipboard_write_text(env: &ClipboardEnv, text: &str) -> (u8, Option<String>) {
     let mut candidates: Vec<Vec<OsString>> = Vec::new();
@@ -4605,9 +4739,14 @@ fn clipboard_write_text(env: &ClipboardEnv, text: &str) -> (u8, Option<String>) 
         }
     } else if matches!(
         env.platform,
-        ClipboardPlatform::Linux | ClipboardPlatform::Other
+        ClipboardPlatform::Windows | ClipboardPlatform::Linux | ClipboardPlatform::Other
     ) {
-        if env.has_wayland
+        if let Some(tool) = clip_powershell_tool(env) {
+            candidates.push(clip_powershell_argv(&tool, CLIP_PS_SET_TEXT_SCRIPT));
+        }
+        if env.platform == ClipboardPlatform::Windows {
+            // Windows text write is PowerShell-only here.
+        } else if env.has_wayland
             && let Some(tool) = env.resolve("wl-copy")
         {
             candidates.push(vec![
@@ -4616,33 +4755,28 @@ fn clipboard_write_text(env: &ClipboardEnv, text: &str) -> (u8, Option<String>) 
                 OsString::from("text/plain"),
             ]);
         }
-        if let Some(tool) = env.resolve("xclip") {
-            candidates.push(vec![
-                tool.into_os_string(),
-                OsString::from("-selection"),
-                OsString::from("clipboard"),
-                OsString::from("-in"),
-            ]);
-        }
-        if let Some(tool) = env.resolve("xsel") {
-            candidates.push(vec![
-                tool.into_os_string(),
-                OsString::from("--clipboard"),
-                OsString::from("--input"),
-            ]);
+        if env.platform != ClipboardPlatform::Windows {
+            if let Some(tool) = env.resolve("xclip") {
+                candidates.push(vec![
+                    tool.into_os_string(),
+                    OsString::from("-selection"),
+                    OsString::from("clipboard"),
+                    OsString::from("-in"),
+                ]);
+            }
+            if let Some(tool) = env.resolve("xsel") {
+                candidates.push(vec![
+                    tool.into_os_string(),
+                    OsString::from("--clipboard"),
+                    OsString::from("--input"),
+                ]);
+            }
         }
     }
     if candidates.is_empty() {
-        if env.platform == ClipboardPlatform::Windows {
-            return (
-                CLIP_EXIT_NO_TOOL,
-                Some(
-                    "clipboard text write via PowerShell is not wired in this build (no Windows clipboard tool path exists on this surface)"
-                        .to_owned(),
-                ),
-            );
-        }
-        let tools: Vec<&str> = if env.platform == ClipboardPlatform::Macos {
+        let tools: Vec<&str> = if env.platform == ClipboardPlatform::Windows {
+            vec!["powershell", "pwsh"]
+        } else if env.platform == ClipboardPlatform::Macos {
             vec!["pbcopy"]
         } else if env.has_wayland {
             vec!["wl-copy", "xclip", "xsel"]
@@ -7266,6 +7400,111 @@ mod tests {
         let (_text, code, err) = clipboard_read_text(&bare);
         assert_eq!(code, CLIP_EXIT_NO_TOOL);
         assert!(err.expect("named error").contains("wl-paste"));
+    }
+
+    #[cfg(unix)]
+    fn clipboard_fake_powershell(bin: &Path, name: &str, image_ok: bool) -> PathBuf {
+        std::fs::create_dir_all(bin).expect("bin dir");
+        let tool = bin.join(name);
+        // A /bin/sh fake (not Python) keeps tool startup near
+        // zero so the bounded spawns stay deterministic under
+        // load. The base64 below is the PNG fixture asserted in
+        // clipboard_windows_png_and_utf8_text.
+        let body = format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *GetImage*)\n\
+             \x20 if [ {} = 1 ]; then printf '%s\\n' 'iVBORw0KGgpQU0lNRw=='; else exit 1; fi ;;\n\
+             *GetText*) printf 'héllo\\nwörld ✓' ;;\n\
+             *SetText*) cat > \"${{0%/*}}/copied.txt\" ;;\n\
+             *) exit 2 ;;\n\
+             esac\n",
+            if image_ok { 1 } else { 0 }
+        );
+        write_file(&tool, &body);
+        make_executable(&tool);
+        tool
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_windows_png_and_utf8_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        clipboard_fake_powershell(&bin, "powershell", true);
+        let env = ClipboardEnv {
+            path_dirs: vec![bin.clone()],
+            has_wayland: false,
+            platform: ClipboardPlatform::Windows,
+        };
+        let expected: &[u8] = b"\x89PNG\r\n\x1a\nPSIMG";
+        let out = dir.path().join("shot.png");
+        let (reply, code) = clipboard_image_core(&env, &out.display().to_string());
+        assert_eq!(code, CLIP_EXIT_OK, "{reply}");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["mime"], "image/png");
+        assert_eq!(reply["bytes"].as_u64(), Some(expected.len() as u64));
+        assert_eq!(std::fs::read(&out).expect("image written"), expected);
+
+        let (text, code, err) = clipboard_read_text(&env);
+        assert_eq!(code, CLIP_EXIT_OK, "{err:?}");
+        assert_eq!(text.as_deref(), Some("héllo\nwörld ✓"));
+
+        let payload = "héllo\nwörld ✓ write";
+        let (code, err) = clipboard_write_text(&env, payload);
+        assert_eq!(code, CLIP_EXIT_OK, "{err:?}");
+        assert_eq!(
+            std::fs::read(bin.join("copied.txt")).expect("copied payload"),
+            payload.as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_windows_no_image_preserves_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        clipboard_fake_powershell(&bin, "powershell", false);
+        let env = ClipboardEnv {
+            path_dirs: vec![bin],
+            has_wayland: false,
+            platform: ClipboardPlatform::Windows,
+        };
+        let out = dir.path().join("clip.png");
+        std::fs::write(&out, b"sentinel").expect("sentinel");
+        let (reply, code) = clipboard_image_core(&env, &out.display().to_string());
+        assert_eq!(code, CLIP_EXIT_NO_IMAGE, "{reply}");
+        assert_eq!(reply["reason"], "no_image");
+        assert_eq!(std::fs::read(&out).expect("target kept"), b"sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_windows_wsl_powershell_exe_precedes_and_falls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = clipboard_fake_bin(dir.path());
+        clipboard_fake_powershell(&bin, "powershell.exe", true);
+        let env = ClipboardEnv {
+            path_dirs: vec![bin.clone()],
+            has_wayland: true,
+            platform: ClipboardPlatform::Linux,
+        };
+        let out = dir.path().join("wsl.png");
+        let (reply, code) = clipboard_image_core(&env, &out.display().to_string());
+        assert_eq!(code, CLIP_EXIT_OK, "{reply}");
+        assert_eq!(
+            std::fs::read(&out).expect("wsl image"),
+            b"\x89PNG\r\n\x1a\nPSIMG"
+        );
+
+        clipboard_fake_powershell(&bin, "powershell.exe", false);
+        let out2 = dir.path().join("wsl-fallback.png");
+        let (reply, code) = clipboard_image_core(&env, &out2.display().to_string());
+        assert_eq!(code, CLIP_EXIT_OK, "{reply}");
+        assert_eq!(
+            std::fs::read(&out2).expect("wayland fallback image"),
+            b"\x89PNG\r\n\x1a\nFAKE"
+        );
     }
 
     #[test]
