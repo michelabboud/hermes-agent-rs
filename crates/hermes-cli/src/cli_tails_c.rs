@@ -692,8 +692,9 @@ pub(crate) fn moa_delete_preset(home: &Path, name: &str) -> Result<(), String> {
 // portal — Nous Portal entry point (upstream
 // `hermes_cli/portal_cli.py`). `info`/`status` report sign-in
 // presence over the daemon OAuth catalog plus the configured
-// model provider; Tool Gateway routing resolution, interactive
-// onboarding, and browser launching refuse by name.
+// model provider; `open` launches the fixed subscription URL;
+// Tool Gateway routing resolution and interactive onboarding
+// refuse by name.
 // ---------------------------------------------------------------------------
 
 /// `hermes portal` arguments.
@@ -751,17 +752,54 @@ pub(crate) fn run_portal_at_home(home: &Path, args: PortalArgs) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(PortalCommand::Open) => refuse(
-            "portal",
-            "open",
-            "this build does not launch a desktop browser (visit https://portal.nousresearch.com/manage-subscription manually)",
-        ),
+        Some(PortalCommand::Open) => portal_open(launch_system_browser),
         Some(PortalCommand::Tools) => refuse(
             "portal",
             "tools",
             "Tool Gateway routing resolution (subscription feature state) is not ported in this build, so routing cannot be reported honestly here",
         ),
     }
+}
+
+/// Fixed Portal subscription page (upstream
+/// `hermes_cli/portal_cli.py::SUBSCRIPTION_URL`). No account
+/// data is read or appended to it.
+const PORTAL_SUBSCRIPTION_URL: &str = "https://portal.nousresearch.com/manage-subscription";
+
+/// `hermes portal open`: announce the fixed subscription URL and
+/// hand it to the system URL handler. Exit 0 only on a confirmed
+/// launch; otherwise name the manual fallback and exit 1.
+fn portal_open(launch: impl FnOnce(&str) -> bool) -> ExitCode {
+    println!("Opening {PORTAL_SUBSCRIPTION_URL}");
+    if launch(PORTAL_SUBSCRIPTION_URL) {
+        return ExitCode::SUCCESS;
+    }
+    println!();
+    println!("Could not launch a browser. Visit the URL above manually.");
+    ExitCode::FAILURE
+}
+
+/// Launch `url` with the platform URL handler as a single argv
+/// entry (never through a shell, so the URL cannot expand).
+/// True only when the handler runs and exits successfully; a
+/// missing handler is a launch failure. Handler output is
+/// discarded so CLI output stays exactly the lines above.
+fn launch_system_browser(url: &str) -> bool {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(windows)]
+    let mut command = Command::new("rundll32");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = Command::new("xdg-open");
+    #[cfg(windows)]
+    command.arg("url.dll,FileProtocolHandler");
+    command.arg(url);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    matches!(command.status(), Ok(status) if status.success())
 }
 
 /// Non-secret Nous fields from the profile `auth.json` (presence
@@ -2216,6 +2254,30 @@ mod tests {
     }
 
     #[test]
+    fn portal_open_uses_fixed_subscription_url() {
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let opened = portal_open(|url| {
+            seen.borrow_mut().push(url.to_owned());
+            true
+        });
+        assert_eq!(opened, ExitCode::SUCCESS, "confirmed launch exits 0");
+        let refused = portal_open(|url| {
+            seen.borrow_mut().push(url.to_owned());
+            false
+        });
+        assert_eq!(refused, ExitCode::FAILURE, "failed launch exits 1");
+        let seen = seen.into_inner();
+        assert_eq!(
+            seen,
+            vec![
+                "https://portal.nousresearch.com/manage-subscription".to_owned(),
+                "https://portal.nousresearch.com/manage-subscription".to_owned(),
+            ],
+            "only the fixed subscription URL is launched, with no account data"
+        );
+    }
+
+    #[test]
     fn proxy_providers_and_status_without_token_leak() {
         let lines = proxy_provider_lines();
         let joined = lines.join("\n");
@@ -2428,7 +2490,7 @@ mod tests {
     fn inline_refusals_exit_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
-        // portal login/open/tools and proxy start, moa configure refuse.
+        // portal login/tools and proxy start, moa configure refuse.
         assert_eq!(
             run_portal_at_home(home, PortalArgs { command: None }),
             ExitCode::FAILURE
