@@ -38,6 +38,7 @@ pub mod dashboard_api;
 pub mod dashboard_api_chat;
 pub mod dashboard_api_config_raw;
 pub mod dashboard_api_consent;
+pub mod dashboard_api_desktop_sessions;
 pub mod dashboard_api_ext;
 pub mod dashboard_api_files;
 pub mod dashboard_api_messaging;

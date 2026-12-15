@@ -165,6 +165,7 @@ async fn spa_index_assets_and_api_surface_all_serve() {
         "/api/model/options",
         "/api/env",
         "/api/sessions",
+        "/api/profiles/sessions",
         "/api/sessions/stats",
         "/api/cron/jobs",
         "/api/skills",

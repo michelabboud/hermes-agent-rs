@@ -43,7 +43,7 @@ fn err(status: StatusCode, detail: impl Into<String>) -> Response {
         .into_response()
 }
 
-fn bad(detail: impl Into<String>) -> Response {
+pub(crate) fn bad(detail: impl Into<String>) -> Response {
     err(StatusCode::BAD_REQUEST, detail)
 }
 
@@ -55,7 +55,7 @@ fn conflict(detail: impl Into<String>) -> Response {
     err(StatusCode::CONFLICT, detail)
 }
 
-fn server_err(detail: impl Into<String>) -> Response {
+pub(crate) fn server_err(detail: impl Into<String>) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, detail)
 }
 
@@ -129,7 +129,7 @@ fn url_decode(value: &str) -> String {
 }
 
 /// Hermes root (parent of `profiles/`) for this daemon.
-fn root_of(state: &DashboardState) -> PathBuf {
+pub(crate) fn root_of(state: &DashboardState) -> PathBuf {
     state.home().clone()
 }
 
@@ -222,7 +222,7 @@ fn confine_named_profile(root: &Path, candidate: &Path) -> ApiResult<()> {
     }
 }
 
-fn profile_names(root: &Path) -> Vec<String> {
+pub(crate) fn profile_names(root: &Path) -> Vec<String> {
     let mut names = vec!["default".to_owned()];
     if let Ok(entries) = std::fs::read_dir(root.join("profiles")) {
         let mut extra: Vec<String> = entries
@@ -236,7 +236,7 @@ fn profile_names(root: &Path) -> Vec<String> {
     names
 }
 
-fn now_unix_s() -> u64 {
+pub(crate) fn now_unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2221,7 +2221,7 @@ pub async fn auth_me(request: Request) -> Response {
 
 // ---- sessions (own store, read-only except explicit delete) ----------------
 
-fn state_db_of(home: &Path) -> PathBuf {
+pub(crate) fn state_db_of(home: &Path) -> PathBuf {
     home.join("state.db")
 }
 
@@ -2608,7 +2608,7 @@ pub async fn delete_session(
 
 /// Generic query-param reader (the shared [`parse_query`] only
 /// understands profile/limit/offset).
-fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
+pub(crate) fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
     let raw = uri.query().unwrap_or("");
     raw.split('&')
         .filter_map(|pair| pair.split_once('='))
@@ -3213,7 +3213,7 @@ fn open_session_reader(
         .map_err(|e| server_err(format!("open own state.db: {e}")))
 }
 
-fn serving_profile_name(profile: Option<&str>) -> String {
+pub(crate) fn serving_profile_name(profile: Option<&str>) -> String {
     match profile.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("default" | "current") => "default".to_owned(),
         Some(name) => name.to_owned(),
@@ -5104,6 +5104,10 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
         .route("/api/skills/hub/search", get(search_skills_hub))
         .route("/api/system/stats", get(get_system_stats))
         .route("/api/health/idle", get(get_health_idle))
+        .route(
+            "/api/profiles/sessions",
+            get(crate::dashboard_api_desktop_sessions::get_profiles_sessions),
+        )
         .route(
             "/api/profiles/sessions/sidebar",
             get(get_profiles_sessions_sidebar),
