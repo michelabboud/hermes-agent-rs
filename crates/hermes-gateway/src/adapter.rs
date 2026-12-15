@@ -6,12 +6,15 @@
 //! apply ledger-before-send semantics above this trait.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::messaging::{Download, Event, Limits, RemoteFile, Route};
 
 /// Provider acknowledgement for one delivered message.
 pub type ReceiptId = String;
 
 /// One inbound message normalised from any platform.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboundMessage {
     /// Owning platform id, e.g. `"telegram"`, `"discord"`.
     pub platform: String,
@@ -24,7 +27,22 @@ pub struct InboundMessage {
     /// Provider message id, when the platform exposes one.
     pub message_id: Option<String>,
     /// Seconds since the Unix epoch, as reported by the platform.
+    /// Non-finite values are rejected at deserialisation ingress.
+    #[serde(deserialize_with = "deserialize_finite_timestamp")]
     pub timestamp: f64,
+}
+
+/// Deserialise a timestamp, rejecting non-finite values at ingress.
+fn deserialize_finite_timestamp<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let timestamp = f64::deserialize(deserializer)?;
+    if timestamp.is_finite() {
+        Ok(timestamp)
+    } else {
+        Err(serde::de::Error::custom("timestamp must be finite"))
+    }
 }
 
 /// One outbound message handed to an adapter.
@@ -253,6 +271,111 @@ pub trait PlatformAdapter: Send + Sync {
     async fn get_chat_info(&self, _chat_id: &str) -> Result<ChatInfo, AdapterError> {
         Err(AdapterError::unsupported(self.platform(), "get_chat_info"))
     }
+
+    /// Yield the next rich inbound event, or `None` when closed.
+    /// Default: map [`Self::next_inbound`] through
+    /// [`Event::legacy`], dropping messages whose timestamp is not
+    /// finite (rejected at ingress).
+    async fn next_event(&self) -> Option<Event> {
+        while let Some(msg) = self.next_inbound().await {
+            if msg.timestamp.is_finite() {
+                return Some(Event::legacy(msg));
+            }
+        }
+        None
+    }
+
+    /// Platform size limits. Default: [`Limits::default`].
+    fn limits(&self) -> Limits {
+        Limits::default()
+    }
+
+    /// Send `msg` to `route`. Default: forward unthreaded sends to
+    /// [`Self::send`]; refuse a mismatched chat or a nonempty thread
+    /// by name instead of silently falling back to the parent chat.
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        ensure_forwardable_route(self.platform(), route, &msg.chat_id, "send_to")?;
+        self.send(msg).await
+    }
+
+    /// Send media or voice to `route`. Default: forward unthreaded
+    /// sends to [`Self::send_voice`] when `voice` is true, otherwise
+    /// to [`Self::send_media`]; refuse a mismatched chat or a
+    /// nonempty thread by name.
+    async fn media_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<ReceiptId, AdapterError> {
+        ensure_forwardable_route(self.platform(), route, &msg.chat_id, "media_to")?;
+        if voice {
+            self.send_voice(msg).await
+        } else {
+            self.send_media(msg).await
+        }
+    }
+
+    /// Show a typing indicator in `route`. Default: forward
+    /// unthreaded routes to [`Self::send_typing`]; refuse a nonempty
+    /// thread by name.
+    async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
+        ensure_forwardable_route(self.platform(), route, &route.chat, "typing_in")?;
+        self.send_typing(&route.chat).await
+    }
+
+    /// Download `file`, refusing reads over `max` bytes. Default:
+    /// named refusal.
+    async fn download(&self, _file: &RemoteFile, _max: usize) -> Result<Download, AdapterError> {
+        Err(AdapterError::unsupported(self.platform(), "download"))
+    }
+
+    /// Answer a callback query. Default: named refusal.
+    async fn answer_callback(&self, _id: &str, _text: &str) -> Result<(), AdapterError> {
+        Err(AdapterError::unsupported(
+            self.platform(),
+            "answer_callback",
+        ))
+    }
+
+    /// Start receiving. Default: succeed, for adapters that are
+    /// ready on construction.
+    async fn start(&self) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    /// Quiesce before shutdown. Default: succeed.
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    /// Report durable acceptance of `event_id` before its work runs.
+    /// Default: inert, for transports without a provider
+    /// acknowledgment. [`Self::shutdown`] remains unchanged.
+    async fn settled(&self, _event_id: &str, _accepted: bool) {}
+}
+
+/// Refuse a route the default forwarding verbs cannot honour: a chat
+/// that disagrees with the message chat, or a nonempty thread the
+/// adapter does not route. Never fall back to the parent chat.
+fn ensure_forwardable_route(
+    platform: &str,
+    route: &Route,
+    chat_id: &str,
+    operation: &str,
+) -> Result<(), AdapterError> {
+    let has_thread = route
+        .thread
+        .as_deref()
+        .is_some_and(|thread| !thread.is_empty());
+    if route.chat != chat_id || has_thread {
+        return Err(AdapterError::unsupported(platform, operation));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -404,5 +527,234 @@ mod tests {
             err.to_string(),
             "unsupported operation send_voice on platform telegram"
         );
+    }
+
+    use crate::messaging::{Download, Event, FileKind, Kind, RemoteFile, Route};
+
+    fn sample_inbound() -> InboundMessage {
+        InboundMessage {
+            platform: "fake".to_owned(),
+            chat_id: "c1".to_owned(),
+            user_id: "u1".to_owned(),
+            text: "hi".to_owned(),
+            message_id: Some("m1".to_owned()),
+            timestamp: 1.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_event_round_trip() {
+        let expected = sample_inbound();
+        let adapter: Box<dyn PlatformAdapter> = Box::new(Fake::new(vec![sample_inbound()]));
+        let event = adapter.next_event().await.expect("one event");
+        let json = serde_json::to_string(&event).expect("serialize event");
+        let round_tripped: Event = serde_json::from_str(&json).expect("deserialize event");
+        assert_eq!(round_tripped.msg, expected);
+        assert!(round_tripped.files.is_empty());
+        assert!(round_tripped.callback.is_none());
+        assert_eq!(round_tripped.event_id, "m1");
+        assert_eq!(round_tripped.route.chat, "c1");
+        assert_eq!(round_tripped.route.kind, Kind::Group);
+        assert!(round_tripped.route.thread.is_none());
+        assert!(round_tripped.route.scope.is_none());
+        assert!(round_tripped.addressed);
+        assert!(!round_tripped.bot);
+    }
+
+    #[tokio::test]
+    async fn legacy_topic_refused() {
+        let fake = Fake::new(vec![]);
+        let adapter: &dyn PlatformAdapter = &fake;
+        let route = Route {
+            chat: "c1".to_owned(),
+            kind: Kind::Thread,
+            thread: Some("8".to_owned()),
+            scope: None,
+        };
+        let err = adapter
+            .send_to(
+                &route,
+                &OutboundMessage {
+                    chat_id: "c1".to_owned(),
+                    text: "hello".to_owned(),
+                    reply_to: None,
+                },
+            )
+            .await
+            .expect_err("threaded send refused");
+        assert_unsupported(err, "send_to");
+        assert!(fake.sent.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn fallback_event_id_hashes_serialized_message() {
+        let mut msg = sample_inbound();
+        msg.message_id = None;
+        let first = Event::legacy(msg.clone());
+        let again = Event::legacy(msg.clone());
+        assert_eq!(first.event_id, again.event_id);
+        assert_eq!(first.event_id.len(), 64);
+        assert!(first.event_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut other = msg;
+        other.text = "different".to_owned();
+        assert_ne!(first.event_id, Event::legacy(other).event_id);
+    }
+
+    #[tokio::test]
+    async fn default_rich_verbs_forward_unthreaded_and_refuse_threaded() {
+        let fake = Fake::new(vec![]);
+        let adapter: &dyn PlatformAdapter = &fake;
+        let route = Route {
+            chat: "c1".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let receipt = adapter
+            .send_to(
+                &route,
+                &OutboundMessage {
+                    chat_id: "c1".to_owned(),
+                    text: "hello".to_owned(),
+                    reply_to: None,
+                },
+            )
+            .await
+            .expect("unthreaded send forwards");
+        assert_eq!(receipt, "receipt-1");
+        assert_eq!(fake.sent.lock().expect("lock").len(), 1);
+
+        let limits = adapter.limits();
+        assert_eq!(limits.text, 4096);
+        assert_eq!(limits.caption, 1024);
+        assert!(!limits.utf16);
+        assert_eq!(limits.max_parts, None);
+
+        assert_unsupported(
+            adapter
+                .media_to(&route, &media("c1"), false)
+                .await
+                .expect_err("media refused by fake"),
+            "send_media",
+        );
+        assert_unsupported(
+            adapter
+                .media_to(&route, &media("c1"), true)
+                .await
+                .expect_err("voice refused by fake"),
+            "send_voice",
+        );
+        assert_unsupported(
+            adapter
+                .typing_in(&route)
+                .await
+                .expect_err("typing refused by fake"),
+            "send_typing",
+        );
+
+        let mismatched = Route {
+            chat: "c2".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        assert_unsupported(
+            adapter
+                .send_to(
+                    &mismatched,
+                    &OutboundMessage {
+                        chat_id: "c1".to_owned(),
+                        text: "hello".to_owned(),
+                        reply_to: None,
+                    },
+                )
+                .await
+                .expect_err("mismatched chat refused"),
+            "send_to",
+        );
+
+        let threaded = Route {
+            chat: "c1".to_owned(),
+            kind: Kind::Thread,
+            thread: Some("8".to_owned()),
+            scope: None,
+        };
+        assert_unsupported(
+            adapter
+                .media_to(&threaded, &media("c1"), false)
+                .await
+                .expect_err("threaded media refused"),
+            "media_to",
+        );
+        assert_unsupported(
+            adapter
+                .typing_in(&threaded)
+                .await
+                .expect_err("threaded typing refused"),
+            "typing_in",
+        );
+
+        let file = RemoteFile {
+            id: "f1".to_owned(),
+            kind: FileKind::Image,
+            name: None,
+            mime: None,
+            size: None,
+        };
+        assert_unsupported(
+            adapter
+                .download(&file, 1024)
+                .await
+                .expect_err("download refused"),
+            "download",
+        );
+        assert_unsupported(
+            adapter
+                .answer_callback("q1", "ok")
+                .await
+                .expect_err("answer_callback refused"),
+            "answer_callback",
+        );
+        let _download: Option<Download> = None;
+        adapter.start().await.expect("start succeeds");
+        adapter.quiesce().await.expect("quiesce succeeds");
+        adapter.settled("m1", true).await;
+        adapter.settled("m1", false).await;
+    }
+
+    #[test]
+    fn event_wire_names_are_lowercase_and_debug_redacts_contents() {
+        let mut msg = sample_inbound();
+        msg.text = "secret-body-xyz".to_owned();
+        let event = Event::legacy(msg);
+        let json = serde_json::to_string(&event).expect("serialize event");
+        assert!(json.contains("\"kind\":\"group\""), "{json}");
+        let file = RemoteFile {
+            id: "f1".to_owned(),
+            kind: FileKind::Document,
+            name: Some("notes.txt".to_owned()),
+            mime: Some("text/plain".to_owned()),
+            size: Some(3),
+        };
+        let file_json = serde_json::to_string(&file).expect("serialize file");
+        assert!(file_json.contains("\"kind\":\"document\""), "{file_json}");
+        let route_json = serde_json::to_string(&Route {
+            chat: "c1".to_owned(),
+            kind: Kind::Dm,
+            thread: None,
+            scope: None,
+        })
+        .expect("serialize route");
+        assert!(route_json.contains("\"kind\":\"dm\""), "{route_json}");
+        let rendered = format!("{event:?}");
+        assert!(!rendered.contains("secret-body-xyz"), "{rendered}");
+    }
+
+    #[test]
+    fn nonfinite_timestamp_rejected_on_deserialize() {
+        let raw = r#"{"platform":"fake","chat_id":"c1","user_id":"u1","text":"hi","message_id":null,"timestamp":1e999}"#;
+        assert!(serde_json::from_str::<InboundMessage>(raw).is_err());
+        let raw_inf = r#"{"platform":"fake","chat_id":"c1","user_id":"u1","text":"hi","message_id":null,"timestamp":-1e999}"#;
+        assert!(serde_json::from_str::<InboundMessage>(raw_inf).is_err());
     }
 }

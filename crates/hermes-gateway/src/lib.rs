@@ -16,6 +16,10 @@
 //! - [`admission`]: pure deny-by-default allowlist ladder.
 //! - [`ledger`]: ledger-before-send bracket (record obligation, send,
 //!   settle) with an in-memory default implementation.
+//! - [`messaging`]: rich inbound/outbound wire records ([`Event`],
+//!   [`Route`], [`RemoteFile`]) and platform [`Limits`]; adapters keep
+//!   the frozen verbs and gain defaulted rich verbs on
+//!   [`PlatformAdapter`].
 //! - [`webhook`]: HMAC-SHA256 verification (constant-time) and a TTL
 //!   idempotency guard.
 //! - [`api`]: axum server — `GET /health`, `POST /runs`,
@@ -34,6 +38,7 @@ pub mod admission;
 pub mod api;
 pub mod api_server;
 pub mod ledger;
+pub mod messaging;
 pub mod registry;
 pub mod router;
 pub mod webhook;
@@ -57,6 +62,7 @@ pub use api_server::{
 pub use ledger::{
     InMemoryLedger, LedgerEntry, LedgerStatus, SendLedger, SendLedgerError, send_ledgered,
 };
+pub use messaging::{Download, Event, FileKind, Kind, Limits, RemoteFile, Route};
 pub use registry::{AdapterRegistry, RegistryError};
 pub use router::{
     DispatchOutcome, MessageHandler, ResolvedSession, Router, RouterError,
