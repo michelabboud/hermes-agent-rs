@@ -25,6 +25,9 @@
 //!   `InvalidResponse`. The API key travels only in the
 //!   `Authorization` header and never appears in errors or `Debug`.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
+
 use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -128,10 +131,24 @@ impl OpenAiChatConfig {
     }
 }
 
+/// Detail fragments (matched case-insensitively) that, together with
+/// `stream_options`, mark a provider rejection of that field. Mirrors
+/// Python `chat_completion_helpers._rejects_stream_options`.
+const STREAM_OPTIONS_REJECTION_MARKERS: [&str; 5] = [
+    "extra",
+    "not supported",
+    "unrecognized",
+    "unexpected",
+    "unknown",
+];
+
 /// `Transport` for OpenAI-compatible chat-completions endpoints.
 pub struct OpenAiChatTransport {
     client: reqwest::Client,
     config: OpenAiChatConfig,
+    /// Wire models proven to reject `stream_options`; later streamed
+    /// requests for these models omit the option up front.
+    stream_options_rejected_models: Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for OpenAiChatTransport {
@@ -148,12 +165,31 @@ impl OpenAiChatTransport {
         OpenAiChatTransport {
             client: reqwest::Client::new(),
             config,
+            stream_options_rejected_models: Mutex::new(HashSet::new()),
         }
     }
 
     /// Build with a caller-provided client (timeouts, proxies).
     pub fn with_client(config: OpenAiChatConfig, client: reqwest::Client) -> Self {
-        OpenAiChatTransport { client, config }
+        OpenAiChatTransport {
+            client,
+            config,
+            stream_options_rejected_models: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn stream_options_rejected(&self, wire_model: &str) -> bool {
+        self.stream_options_rejected_models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(wire_model)
+    }
+
+    fn record_stream_options_rejected(&self, wire_model: &str) {
+        self.stream_options_rejected_models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(wire_model.to_string());
     }
 
     /// Borrow the config (key stays redacted in its `Debug`).
@@ -204,6 +240,17 @@ impl OpenAiChatTransport {
             "messages": messages,
             "stream": stream,
         });
+        // Streamed requests ask for a final usage-only frame unless the
+        // endpoint speaks Gemini's native wire (which rejects the
+        // OpenAI-only field) or this wire model already proved it
+        // rejects the option. Complete requests never send it; the
+        // non-streaming body already carries usage.
+        if stream
+            && !is_native_gemini_base_url(&self.config.base_url)
+            && !self.stream_options_rejected(&model)
+        {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         if !req.tools.is_empty() {
             body["tools"] = Value::Array(req.tools.clone());
         }
@@ -276,6 +323,33 @@ impl OpenAiChatTransport {
         }
         request
     }
+}
+
+/// Whether the endpoint speaks Gemini's native REST wire rather than
+/// the OpenAI-compatible one. Mirrors Python
+/// `agent/gemini_urls.is_native_gemini_base_url`: a base ending in
+/// `/openai` is the compatibility shim and stays off this list, as
+/// does a Vertex OpenAI-compat (`/endpoints/…`) base.
+fn is_native_gemini_base_url(base_url: &str) -> bool {
+    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if normalized.ends_with("/openai") {
+        return false;
+    }
+    normalized.contains("generativelanguage.googleapis.com")
+        || (normalized.contains("aiplatform.googleapis.com") && !normalized.contains("/endpoints/"))
+}
+
+/// Whether a sanitized error detail proves the provider rejected the
+/// `stream_options` field itself (Python `_rejects_stream_options`).
+fn rejects_stream_options(status: reqwest::StatusCode, sanitized_detail: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 422) {
+        return false;
+    }
+    let detail = sanitized_detail.to_ascii_lowercase();
+    detail.contains("stream_options")
+        && STREAM_OPTIONS_REJECTION_MARKERS
+            .iter()
+            .any(|marker| detail.contains(marker))
 }
 
 /// Mistral models keep their id rule on every host that serves them.
@@ -805,15 +879,39 @@ impl Transport for OpenAiChatTransport {
     ) -> Result<Vec<NormalizedEvent>, TransportError> {
         let body = self.build_body(req, true)?;
         let model = body["model"].as_str().unwrap_or_default().to_owned();
-        let resp = self
-            .post(body)
+        let sent_stream_options = body.get("stream_options").is_some();
+        let mut resp = self
+            .post(body.clone())
             .send()
             .await
             .map_err(|e| TransportError::Transport(e.to_string()))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let detail = error_body(resp, self.config.api_key.as_ref()).await;
-            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+            // Retry once without the option only when the provider
+            // proved it rejects that field. No stream event has been
+            // emitted yet (the response failed before streaming), so
+            // the retry is invisible to the observer. Any other
+            // failure keeps its normal sanitized provider error.
+            if !sent_stream_options || !rejects_stream_options(status, &detail) {
+                return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+            }
+            // Recording drops the mutex before the retry is sent.
+            self.record_stream_options_rejected(&model);
+            let mut retry_body = body;
+            if let Some(obj) = retry_body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            resp = self
+                .post(retry_body)
+                .send()
+                .await
+                .map_err(|e| TransportError::Transport(e.to_string()))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let detail = error_body(resp, self.config.api_key.as_ref()).await;
+                return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+            }
         }
         let mut acc = SseAccumulator::new();
         let mut events = Vec::new();
