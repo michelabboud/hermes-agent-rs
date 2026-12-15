@@ -309,6 +309,15 @@ pub enum Action {
     /// the `/rewind` picker body; nothing mutates until a target
     /// is confirmed and resubmitted).
     BrowseRewind,
+    /// Ctrl+O: open the same model chooser as bare `/model`
+    /// without submitting or deleting the draft. The runner
+    /// runs the bare-`/model` listing body; while busy a pick
+    /// applies to the next spawned turn only.
+    OpenModelPicker,
+    /// Ctrl+G / Alt+G: compose the current draft in the
+    /// external editor. The runner seeds the editor with the
+    /// draft and replaces it only on a successful edit.
+    ComposeDraft,
 }
 
 /// Runtime TUI palette a `/skin` repaints across surfaces
@@ -1319,6 +1328,17 @@ pub(crate) const SLASH_COMMANDS: &[&str] = &[
     "quit",
 ];
 
+/// Palette commands whose name starts with the typed slash
+/// prefix (case-insensitive), in palette order.
+fn slash_completion_matches(prefix: &str) -> Vec<&'static str> {
+    let needle = prefix.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|name| name.to_lowercase().starts_with(&needle))
+        .collect()
+}
+
 fn palette_overlay(filter: &str) -> Overlay {
     Overlay {
         kind: OverlayKind::Palette,
@@ -1464,6 +1484,15 @@ pub struct App {
     /// plain Esc within `DOUBLE_ESC_MS` fires. Any other accepted
     /// key and any session swap clears it.
     last_plain_esc: Option<Instant>,
+    /// Slash completion highlight index into the current
+    /// prefix matches; reset whenever the typed prefix changes.
+    completion_selected: usize,
+    /// Last synced slash-completion prefix (`None` outside a
+    /// single initial slash token with the cursor at its end).
+    completion_prefix_seen: Option<String>,
+    /// Prefix whose completion list Esc dismissed; typing a
+    /// different prefix (or discarding the draft) clears it.
+    completion_dismissed: Option<String>,
     /// Normalized mouse tracking mode (`/mouse` presets).
     mouse_mode: MouseTrackingMode,
     /// Wizard picker row geometry for mouse clicks (same
@@ -1996,6 +2025,9 @@ impl App {
             pending_rewind: None,
             last_empty_enter: None,
             last_plain_esc: None,
+            completion_selected: 0,
+            completion_prefix_seen: None,
+            completion_dismissed: None,
             mouse_mode: mouse_mode_from_env(&|name| std::env::var(name).ok()),
             setup_hits: RefCell::new(Vec::new()),
             queue_edit: None,
@@ -2104,6 +2136,94 @@ impl App {
         self.last_empty_enter = None;
         self.queue_edit = None;
         self.pending_rewind = None;
+        self.completion_selected = 0;
+        self.completion_prefix_seen = None;
+        self.completion_dismissed = None;
+    }
+
+    /// The initial slash token's typed prefix when completion
+    /// can apply: the whole draft is one `/`-prefixed token (no
+    /// separating whitespace) and the cursor sits at its end.
+    fn completion_prefix(&self) -> Option<String> {
+        if self.cursor != self.input.len() {
+            return None;
+        }
+        let input = self.input.as_str();
+        if !input.starts_with('/') || input.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(input[1..].to_owned())
+    }
+
+    /// Keep the completion highlight in step with the draft:
+    /// a changed prefix re-highlights the first match, and
+    /// leaving slash-token shape clears any Esc dismissal.
+    fn sync_completion(&mut self) {
+        let prefix = self.completion_prefix();
+        if prefix != self.completion_prefix_seen {
+            self.completion_selected = 0;
+            if prefix.is_none() {
+                self.completion_dismissed = None;
+            }
+            self.completion_prefix_seen = prefix;
+        }
+    }
+
+    /// Prefix-matching palette commands for the current draft,
+    /// empty when no completion applies or Esc dismissed the
+    /// list for this exact prefix.
+    fn completion_items(&self) -> Vec<&'static str> {
+        match self.completion_prefix() {
+            Some(prefix) if self.completion_dismissed.as_deref() != Some(prefix.as_str()) => {
+                slash_completion_matches(&prefix)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the completion list owns keys right now. Popup
+    /// and editor owners (cards, setup, picker overlay, queue
+    /// edit) outrank it, so it only preempts composer keys.
+    fn completion_active(&self) -> bool {
+        self.pending_approval.is_none()
+            && self.pending_clarify.is_none()
+            && self.setup.is_none()
+            && self.overlay.is_none()
+            && self.queue_edit.is_none()
+            && !self.completion_items().is_empty()
+    }
+
+    fn completion_move(&mut self, delta: i64) {
+        let count = self.completion_items().len();
+        if count == 0 {
+            return;
+        }
+        let next =
+            (self.completion_selected.min(count - 1) as i64 + delta).clamp(0, count as i64 - 1);
+        self.completion_selected = next as usize;
+    }
+
+    /// Tab: replace the slash token with the highlighted
+    /// command plus a trailing space. Never submits.
+    fn completion_fill(&mut self) {
+        let items = self.completion_items();
+        let Some(name) = items.get(self.completion_selected.min(items.len().saturating_sub(1)))
+        else {
+            return;
+        };
+        self.input = format!("/{name} ");
+        self.cursor = self.input.len();
+        self.completion_selected = 0;
+        self.completion_dismissed = None;
+        self.completion_prefix_seen = None;
+    }
+
+    /// Esc: dismiss the list for the current prefix only;
+    /// typing a different prefix brings completion back.
+    fn completion_dismiss(&mut self) {
+        if let Some(prefix) = self.completion_prefix() {
+            self.completion_dismissed = Some(prefix);
+        }
     }
 
     /// Preserve submission order while running the blocking work off-thread.
@@ -3652,6 +3772,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.sync_completion();
         // Plain Esc is Esc without Ctrl/Alt (Shift state is
         // ignored). Non-plain Esc reaches no general action
         // (voice owns it once G10 exists).
@@ -3668,6 +3789,7 @@ impl App {
                 || self.setup.is_some()
                 || self.overlay.is_some()
                 || self.queue_edit.is_some()
+                || self.completion_active()
                 || (!self.is_busy() && self.detail_focus.is_some()));
         if !plain_esc || esc_owned_early {
             self.last_plain_esc = None;
@@ -3684,10 +3806,48 @@ impl App {
         if self.setup.is_some() {
             return self.handle_setup_key(key);
         }
+        // Slash completion owns its keys ahead of the YOLO
+        // toggle and the G1 Esc handling, but behind every
+        // popup/editor owner above: Tab fills the highlighted
+        // command (never submits), Up/Down and Shift+Tab move
+        // the highlight, plain Esc dismisses the list for this
+        // prefix and keeps the draft.
+        if self.completion_active() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            match key.code {
+                KeyCode::Esc if plain_esc => {
+                    self.completion_dismiss();
+                    return Action::None;
+                }
+                KeyCode::Tab if !ctrl && !alt && !shift => {
+                    self.completion_fill();
+                    return Action::None;
+                }
+                KeyCode::BackTab if !ctrl && !alt => {
+                    self.completion_move(-1);
+                    return Action::None;
+                }
+                KeyCode::Tab if !ctrl && !alt => {
+                    self.completion_move(-1);
+                    return Action::None;
+                }
+                KeyCode::Up if !ctrl && !alt => {
+                    self.completion_move(-1);
+                    return Action::None;
+                }
+                KeyCode::Down if !ctrl && !alt => {
+                    self.completion_move(1);
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         // Shift+Tab toggles YOLO (persist-then-flip in the
         // runner). The approval card and setup wizard above own
         // their keys; an open picker does not block the toggle.
-        // Plain Tab is untouched (no completions in this TUI).
+        // Plain Tab fills a slash completion instead (above).
         if matches!(key.code, KeyCode::BackTab | KeyCode::Tab)
             && key.modifiers.contains(KeyModifiers::SHIFT)
             && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -3842,6 +4002,17 @@ impl App {
             KeyCode::Char('p' | 'P') if ctrl => {
                 self.overlay = Some(palette_overlay(""));
                 Action::None
+            }
+            // Ctrl+O: the same chooser as bare `/model` (the
+            // runner opens it); the draft is neither submitted
+            // nor deleted. While busy, a pick lands on the
+            // next spawned turn only.
+            KeyCode::Char('o' | 'O') if ctrl => Action::OpenModelPicker,
+            // Ctrl+G / Alt+G: compose the current draft in the
+            // external editor (the runner replaces the draft
+            // only on a successful edit).
+            KeyCode::Char('g' | 'G') if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+                Action::ComposeDraft
             }
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
             KeyCode::Esc if plain_esc => {
@@ -6163,6 +6334,42 @@ fn queue_preview_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// Slash completion rows drawn above the composer: at most
+/// eight prefix matches, windowed so the highlighted row
+/// stays visible, with the completion-menu skin colors.
+fn completion_lines(app: &App) -> Vec<Line<'static>> {
+    if !app.completion_active() {
+        return Vec::new();
+    }
+    let items = app.completion_items();
+    let selected = app.completion_selected.min(items.len() - 1);
+    let shown = items.len().min(8);
+    let start = selected.saturating_sub(shown - 1).min(items.len() - shown);
+    items[start..start + shown]
+        .iter()
+        .enumerate()
+        .map(|(offset, name)| {
+            let row = start + offset;
+            if row == selected {
+                Line::from(Span::styled(
+                    format!("❯ /{name}"),
+                    Style::default()
+                        .fg(TEXT)
+                        .bg(app.skin.completion_menu_current_bg)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    format!("  /{name}"),
+                    Style::default()
+                        .fg(app.skin.status_bar_dim)
+                        .bg(app.skin.completion_menu_bg),
+                ))
+            }
+        })
+        .collect()
+}
+
 fn render(app: &App, frame: &mut ratatui::Frame) {
     // Zone order: [status rule+bar (top mode)], transcript
     // (flex), [queue preview], rule, [image badge], composer,
@@ -6175,10 +6382,12 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         Queue,
         Rule,
         Badge,
+        Completion,
         Composer,
     }
     let has_badge = !app.attached_images.is_empty();
     let queue_lines = queue_preview_lines(app, frame.area().width as usize);
+    let completion_lines = completion_lines(app);
     let mut zones: Vec<(Zone, Constraint)> = Vec::new();
     if app.statusbar_mode == StatusBarMode::Top {
         zones.push((Zone::StatusRule, Constraint::Length(1)));
@@ -6191,6 +6400,12 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     zones.push((Zone::Rule, Constraint::Length(1)));
     if has_badge {
         zones.push((Zone::Badge, Constraint::Length(1)));
+    }
+    if !completion_lines.is_empty() {
+        zones.push((
+            Zone::Completion,
+            Constraint::Length(completion_lines.len() as u16),
+        ));
     }
     zones.push((Zone::Composer, Constraint::Length(1)));
     if app.statusbar_mode == StatusBarMode::Bottom {
@@ -6263,6 +6478,9 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     }
     if !queue_lines.is_empty() {
         frame.render_widget(Paragraph::new(queue_lines), rect_of(Zone::Queue));
+    }
+    if !completion_lines.is_empty() {
+        frame.render_widget(Paragraph::new(completion_lines), rect_of(Zone::Completion));
     }
     let rule_rect = rect_of(Zone::Rule);
     frame.render_widget(rule_at(rule_rect), rule_rect);
@@ -21528,6 +21746,41 @@ async fn run_loop<W: Write>(
                             Action::ToggleYolo => {
                                 apply_yolo_toggle(&mut app, ctx, &session_override, None);
                             }
+                            Action::OpenModelPicker => {
+                                // Ctrl+O: the exact bare-`/model`
+                                // chooser (listing, notices, and
+                                // overlay). The draft was not
+                                // touched by handle_key; while a
+                                // turn runs, a pick lands through
+                                // model_override at the next spawn.
+                                let _ = handle_tui_command(
+                                    &mut app,
+                                    ctx,
+                                    "/model",
+                                    &mut session_override,
+                                    &mut model_override,
+                                );
+                            }
+                            Action::ComposeDraft => {
+                                // Ctrl+G / Alt+G: seed the editor
+                                // with the current draft; replace
+                                // the draft only on a successful
+                                // edit (closing keeps it).
+                                let seed = app.input.clone();
+                                match run_editor_compose(terminal, &app, &seed) {
+                                    ComposeResult::Composed(text) => {
+                                        app.input = text;
+                                        app.cursor = app.input.len();
+                                        app.sync_completion();
+                                    }
+                                    ComposeResult::Cancelled => {}
+                                    ComposeResult::Failed(error) => {
+                                        app.push_system(&[format!(
+                                            "Cannot open editor: {error}. Draft unchanged."
+                                        )]);
+                                    }
+                                }
+                            }
                             Action::ForceSend(text) => {
                                 // Ctrl-K discards any armed rewind
                                 // edit (its composer draft is gone).
@@ -22606,6 +22859,79 @@ mod tests {
         );
         assert_eq!(app.input(), "");
         assert!(app.is_busy(), "discard must not interrupt the turn");
+    }
+
+    #[test]
+    fn shortcuts_keep_draft_and_open_model_or_editor() {
+        let mut app = App::new("default");
+        type_str(&mut app, "draft text");
+        // Ctrl+O opens the model chooser without touching the draft.
+        assert_eq!(app.handle_key(ctrl('o')), Action::OpenModelPicker);
+        assert_eq!(app.input(), "draft text");
+        assert_eq!(app.handle_key(ctrl('O')), Action::OpenModelPicker);
+        assert_eq!(app.input(), "draft text");
+        // Ctrl+G and Alt+G open the external editor compose.
+        assert_eq!(app.handle_key(ctrl('g')), Action::ComposeDraft);
+        assert_eq!(app.input(), "draft text");
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)),
+            Action::ComposeDraft
+        );
+        assert_eq!(app.input(), "draft text");
+        // While busy the same shortcuts still only return the
+        // action (the runner applies the pick to the next turn);
+        // the in-flight draft is untouched.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.is_busy());
+        type_str(&mut app, "next draft");
+        assert_eq!(app.handle_key(ctrl('o')), Action::OpenModelPicker);
+        assert_eq!(app.input(), "next draft");
+        assert_eq!(app.handle_key(ctrl('g')), Action::ComposeDraft);
+        assert_eq!(app.input(), "next draft");
+    }
+
+    #[test]
+    fn slash_completion_uses_tab_without_turn() {
+        let mut app = App::new("default");
+        type_str(&mut app, "/rea");
+        // The suggestion list is drawn above the composer: the
+        // composer holds only "/rea", so the full "/reasoning"
+        // text can only come from the completion row.
+        let terminal = render_terminal(&app, 80, 24);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("/reasoning"), "{text}");
+        // Tab fills the highlighted command and never submits.
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), Action::None);
+        assert_eq!(app.input(), "/reasoning ");
+        assert!(!app.is_busy(), "completion must not start a turn");
+    }
+
+    #[test]
+    fn slash_completion_arrows_escape_and_shift_tab() {
+        // Down moves the highlight (second prefix match in
+        // SLASH_COMMANDS order) and Tab fills that row.
+        let mut app = App::new("default");
+        type_str(&mut app, "/r");
+        assert_eq!(app.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), Action::None);
+        assert_eq!(app.input(), "/retry ");
+        // Esc dismisses the completion before G1 would discard
+        // the draft: the text stays, Tab no longer fills, and
+        // Shift+Tab toggles YOLO again once nothing is active.
+        let mut app = App::new("default");
+        type_str(&mut app, "/rea");
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_ne!(
+            app.handle_key(shift_tab),
+            Action::ToggleYolo,
+            "active completion claims Shift+Tab"
+        );
+        assert_eq!(app.input(), "/rea");
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
+        assert_eq!(app.input(), "/rea", "Esc dismisses completion, keeps draft");
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), Action::None);
+        assert_eq!(app.input(), "/rea", "dismissed completion must not fill");
+        assert_eq!(app.handle_key(shift_tab), Action::ToggleYolo);
     }
 
     fn start_pending_cron_claim(app: &mut App) {
