@@ -125,39 +125,157 @@ pub(crate) fn env_or_troll(key: &str) -> Option<String> {
     troll_env_map().and_then(|map| map.get(key)).cloned()
 }
 
-/// Run `troll env hermes-agent-rs`: via `PATH` first, then the
-/// standard Cargo install location, so a bare launch with a minimal
-/// `PATH` (no `~/.cargo/bin`) still finds the lease.
-fn troll_env_output() -> Option<std::process::Output> {
-    let args = ["env", "hermes-agent-rs"];
-    match std::process::Command::new("troll").args(args).output() {
-        Ok(output) => Some(output),
-        Err(_) => {
-            let home = std::env::var_os("HOME")?;
-            std::process::Command::new(
-                std::path::Path::new(&home)
-                    .join(".cargo")
-                    .join("bin")
-                    .join("troll"),
-            )
-            .args(args)
-            .output()
-            .ok()
+/// Troll app holding this daemon's permanent ports.
+const TROLL_APP: &str = "hermes-agent-rs";
+
+/// Registry and configuration failure kinds worth naming in the
+/// warning: each means the troll registry or its configuration is
+/// broken, so unset ports fall back to ephemeral binds until it is
+/// fixed. `AppNotFound` completes the allow-list: the app simply is
+/// not registered, which is the normal optional fallback and stays
+/// silent, as does a missing troll executable.
+const TROLL_REGISTRY_WARNING_KINDS: [&str; 5] = [
+    "RegistryParse",
+    "InvalidRegistry",
+    "RegistryIo",
+    "InvalidConfig",
+    "NewerSchema",
+];
+
+/// Troll error kind for an app with no registration.
+const TROLL_APP_NOT_FOUND_KIND: &str = "AppNotFound";
+
+/// A failed run of a discovered troll executable: its exit code
+/// (`None` when terminated by a signal) and, when the `--json`
+/// retry produced one, the `error.kind` from its stdout. The raw
+/// stderr and error message are never carried here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrollFailure {
+    exit_code: Option<i32>,
+    error_kind: Option<String>,
+}
+
+/// Pure diagnostic for a failed troll lookup. `None` (no executable
+/// was found) and `AppNotFound` warn never: both are the normal
+/// optional fallback. Registry kinds are named; anything else
+/// names the exit status, or signal termination when there is no
+/// code. The warning always states the ephemeral loopback fallback
+/// so the bind that follows is never a surprise.
+fn troll_failure_warning(failure: Option<&TrollFailure>) -> Option<String> {
+    let failure = failure?;
+    let fallback = "unset ports use ephemeral loopback binds";
+    match failure.error_kind.as_deref() {
+        Some(kind) if kind == TROLL_APP_NOT_FOUND_KIND => None,
+        Some(kind) if TROLL_REGISTRY_WARNING_KINDS.contains(&kind) => Some(format!(
+            "warning: troll port lookup for {TROLL_APP} failed ({kind}); {fallback}"
+        )),
+        _ => {
+            let detail = match failure.exit_code {
+                Some(code) => format!("exit status {code}"),
+                None => "terminated by signal".to_owned(),
+            };
+            Some(format!(
+                "warning: troll port lookup for {TROLL_APP} failed ({detail}); {fallback}"
+            ))
         }
     }
 }
 
-fn troll_env_map() -> Option<&'static HashMap<String, String>> {
-    static MAP: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let output = troll_env_output()?;
-        if !output.status.success() {
+/// Extract `error.kind` from troll `--json` error output on stdout.
+/// The `message` field is deliberately not read: it can carry raw
+/// paths and diagnostics that must not reach this process's stderr.
+fn parse_troll_error_kind(stdout: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    value.get("error")?.get("kind")?.as_str().map(str::to_owned)
+}
+
+/// Validate the `variables` of a successful troll `--json env`
+/// lookup: each entry must be a `[name, port]` pair with a
+/// non-blank name and a port in `u16` range. Any other shape
+/// refuses the whole lookup rather than guessing at a bind.
+fn parse_troll_json_variables(stdout: &[u8]) -> Option<HashMap<String, String>> {
+    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let variables = value.get("variables")?.as_array()?;
+    let mut map = HashMap::with_capacity(variables.len());
+    for entry in variables {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 {
             return None;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        Some(parse_troll_env_text(&text))
-    })
-    .as_ref()
+        let name = pair[0].as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let port = u16::try_from(pair[1].as_u64()?).ok()?;
+        map.insert(name.to_owned(), port.to_string());
+    }
+    Some(map)
+}
+
+/// Run troll with `args`: via `PATH` first, then the standard
+/// Cargo install location, so a bare launch with a minimal `PATH`
+/// (no `~/.cargo/bin`) still finds the lease. Returns the
+/// executable that ran alongside its output; `None` means no
+/// executable could be spawned at either location. Output is
+/// captured, never inherited, so troll's raw stderr stays local.
+fn run_troll(args: &[&str]) -> Option<(std::path::PathBuf, std::process::Output)> {
+    if let Ok(output) = std::process::Command::new("troll").args(args).output() {
+        return Some((std::path::PathBuf::from("troll"), output));
+    }
+    let home = std::env::var_os("HOME")?;
+    let exe = std::path::Path::new(&home)
+        .join(".cargo")
+        .join("bin")
+        .join("troll");
+    let output = std::process::Command::new(&exe).args(args).output().ok()?;
+    Some((exe, output))
+}
+
+/// Re-run the exact executable that produced a failed lookup, so
+/// the `--json` diagnosis describes the same binary that failed.
+fn run_troll_at(exe: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new(exe).args(args).output().ok()
+}
+
+/// Consult the troll lease once. A successful plain
+/// `troll env hermes-agent-rs` keeps the original text path. On
+/// failure the same executable is retried once with
+/// `--json env hermes-agent-rs`: a successful retry contributes
+/// its validated variables, and a failed one contributes only the
+/// diagnostic from [`troll_failure_warning`] (printed once, here
+/// in the `OnceLock` initializer, never with raw stderr). A
+/// missing executable or an unregistered app stays silent.
+fn troll_env_map_once() -> Option<HashMap<String, String>> {
+    let (exe, first) = run_troll(&["env", TROLL_APP])?;
+    if first.status.success() {
+        let text = String::from_utf8_lossy(&first.stdout);
+        return Some(parse_troll_env_text(&text));
+    }
+    let failure = match run_troll_at(&exe, &["--json", "env", TROLL_APP]) {
+        Some(second) if second.status.success() => {
+            return parse_troll_json_variables(&second.stdout);
+        }
+        Some(second) => TrollFailure {
+            // The first run's status names the original failure;
+            // an older binary may reject `--json` itself, and that
+            // usage status must not mask the real lookup failure.
+            exit_code: first.status.code(),
+            error_kind: parse_troll_error_kind(&second.stdout),
+        },
+        None => TrollFailure {
+            exit_code: first.status.code(),
+            error_kind: None,
+        },
+    };
+    if let Some(warning) = troll_failure_warning(Some(&failure)) {
+        eprintln!("{warning}");
+    }
+    None
+}
+
+fn troll_env_map() -> Option<&'static HashMap<String, String>> {
+    static MAP: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(troll_env_map_once).as_ref()
 }
 
 /// Parse `KEY=value` lines from `troll env` output.
@@ -364,6 +482,137 @@ mod tests {
         let blank = parse_bind("PORT_GATEWAY", Some("   ".to_owned())).expect("blank valid");
         assert_eq!(none.port(), 0);
         assert_eq!(blank, none);
+    }
+
+    #[test]
+    fn failed_troll_registry_lookup_explains_ephemeral_fallback() {
+        // Synthetic `--json` failure for a broken registry file. The
+        // raw message stays out of the warning; only its kind is named.
+        let stdout = br#"{"schema":1,"error":{"kind":"RegistryParse","message":"registry file is not valid at /home/example/registry.toml","exit_code":1}}"#;
+        let kind = parse_troll_error_kind(stdout).expect("error kind parses");
+        assert_eq!(kind, "RegistryParse");
+        let failure = TrollFailure {
+            exit_code: Some(1),
+            error_kind: Some(kind),
+        };
+        let warning =
+            troll_failure_warning(Some(&failure)).expect("registry failure must warn once");
+        assert_eq!(
+            warning,
+            "warning: troll port lookup for hermes-agent-rs failed (RegistryParse); unset ports use ephemeral loopback binds"
+        );
+        assert!(!warning.contains("registry.toml"), "{warning}");
+
+        // A missing executable and an unregistered app are the normal
+        // optional fallback: silent, no warning.
+        assert_eq!(troll_failure_warning(None), None);
+        let unregistered = TrollFailure {
+            exit_code: Some(3),
+            error_kind: Some("AppNotFound".to_owned()),
+        };
+        assert_eq!(troll_failure_warning(Some(&unregistered)), None);
+    }
+
+    #[test]
+    fn troll_failure_warning_names_registry_kinds_and_falls_back_to_status() {
+        for kind in [
+            "RegistryParse",
+            "InvalidRegistry",
+            "RegistryIo",
+            "InvalidConfig",
+            "NewerSchema",
+        ] {
+            let failure = TrollFailure {
+                exit_code: Some(1),
+                error_kind: Some(kind.to_owned()),
+            };
+            assert_eq!(
+                troll_failure_warning(Some(&failure)).as_deref(),
+                Some(
+                    format!(
+                        "warning: troll port lookup for hermes-agent-rs failed ({kind}); unset ports use ephemeral loopback binds"
+                    )
+                    .as_str()
+                ),
+                "{kind}"
+            );
+        }
+        // No usable kind (older binary): name the exit status instead.
+        let failure = TrollFailure {
+            exit_code: Some(2),
+            error_kind: None,
+        };
+        assert_eq!(
+            troll_failure_warning(Some(&failure)).as_deref(),
+            Some(
+                "warning: troll port lookup for hermes-agent-rs failed (exit status 2); unset ports use ephemeral loopback binds"
+            )
+        );
+        // An unlisted kind also falls back to the exit status; its
+        // name is not echoed as a registry diagnosis.
+        let failure = TrollFailure {
+            exit_code: Some(4),
+            error_kind: Some("Locked".to_owned()),
+        };
+        assert_eq!(
+            troll_failure_warning(Some(&failure)).as_deref(),
+            Some(
+                "warning: troll port lookup for hermes-agent-rs failed (exit status 4); unset ports use ephemeral loopback binds"
+            )
+        );
+        // Terminated by a signal: there is no exit code to name.
+        let failure = TrollFailure {
+            exit_code: None,
+            error_kind: None,
+        };
+        assert_eq!(
+            troll_failure_warning(Some(&failure)).as_deref(),
+            Some(
+                "warning: troll port lookup for hermes-agent-rs failed (terminated by signal); unset ports use ephemeral loopback binds"
+            )
+        );
+    }
+
+    #[test]
+    fn troll_json_helpers_read_error_kind_and_validated_variables() {
+        assert_eq!(
+            parse_troll_error_kind(
+                br#"{"schema":1,"error":{"kind":"NewerSchema","message":"x","exit_code":1}}"#
+            )
+            .as_deref(),
+            Some("NewerSchema")
+        );
+        assert_eq!(parse_troll_error_kind(b"not json"), None);
+        assert_eq!(
+            parse_troll_error_kind(br#"{"schema":1,"variables":[["PORT_GATEWAY",10001]]}"#),
+            None
+        );
+
+        let map = parse_troll_json_variables(
+            br#"{"schema":1,"variables":[["PORT_GATEWAY",10001],["PORT_DASHBOARD",10002]]}"#,
+        )
+        .expect("valid variables parse");
+        assert_eq!(map.get("PORT_GATEWAY").map(String::as_str), Some("10001"));
+        assert_eq!(map.get("PORT_DASHBOARD").map(String::as_str), Some("10002"));
+        assert_eq!(
+            parse_troll_json_variables(br#"{"schema":1,"variables":[]}"#),
+            Some(HashMap::new())
+        );
+        // Out-of-range or wrongly typed ports refuse rather than guess.
+        assert_eq!(
+            parse_troll_json_variables(br#"{"schema":1,"variables":[["PORT_GATEWAY",70000]]}"#),
+            None
+        );
+        assert_eq!(
+            parse_troll_json_variables(br#"{"schema":1,"variables":[["PORT_GATEWAY","10001"]]}"#),
+            None
+        );
+        assert_eq!(
+            parse_troll_json_variables(
+                br#"{"schema":1,"error":{"kind":"RegistryParse","message":"x","exit_code":1}}"#
+            ),
+            None
+        );
     }
 
     #[test]
