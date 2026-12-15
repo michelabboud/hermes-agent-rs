@@ -25,10 +25,12 @@
 //! `unresolved` notes in the Wave 3 integration report).
 
 pub mod adapter;
+pub mod address;
 pub mod config;
 pub mod parse;
 pub mod webhook;
 
 pub use adapter::TelegramAdapter;
 pub use config::TelegramConfig;
+pub use parse::update_to_event;
 pub use webhook::{WEBHOOK_SECRET_HEADER, parse_update_payload, verify_webhook_secret};
