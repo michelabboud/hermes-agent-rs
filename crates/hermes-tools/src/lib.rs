@@ -52,6 +52,7 @@ mod browser_exec;
 mod catalog;
 mod clarify;
 mod coerce;
+mod connections;
 mod execute_code;
 mod executor;
 mod file_read;
@@ -93,6 +94,11 @@ pub use clarify::{
     normalize_questions, questions_to_json, strip_recommended,
 };
 pub use coerce::coerce_tool_args;
+pub use connections::{
+    ConnectionAction, ConnectionRequest, HostedTarget, MANAGE_CATALOG_NAME,
+    MANAGE_CONNECTIONS_NAME, manage_catalog_spec, manage_connections_spec,
+    parse_connection_request, validate_manage_catalog,
+};
 pub use execute_code::{
     EXECUTE_CODE_MAX_OUTPUT_CHARS, EXECUTE_CODE_TIMEOUT_SECS, ExecuteCodeConfig, ExecuteCodeKernel,
     cap_output, execute_code_handler, execute_code_spec, execute_code_tool_error,
