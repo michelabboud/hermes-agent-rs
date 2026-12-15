@@ -5,7 +5,9 @@
 //! Implemented providers (this build): `fal` (queue submit -> poll ->
 //! result, optional Clarity upscale), `deepinfra` (synchronous
 //! OpenAI-shaped POST, text-to-image), `openai` (POST
-//! `/images/generations` + multipart `/images/edits`). Selection mirrors
+//! `/images/generations` + multipart `/images/edits`), `meta-ai`
+//! (alias `meta`; OpenAI-compatible POST, text-to-image only, WebP
+//! results). Selection mirrors
 //! upstream `image_gen.provider`: the registering layer resolves it (and
 //! every key/base/model) into [`ImageGenToolConfig`] from profile secrets —
 //! this crate never reads env or config files, and keys are never logged.
@@ -52,20 +54,16 @@ use serde_json::{Value, json};
 
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
+mod meta;
+
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
-pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 3] = ["fal", "deepinfra", "openai"];
+pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 4] = ["fal", "deepinfra", "openai", "meta-ai"];
 /// Upstream provider ids deliberately not implemented here (named in
 /// `unsupported_provider` errors, never silently rerouted).
-pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 6] = [
-    "krea",
-    "meta-ai",
-    "openrouter",
-    "xai",
-    "openai-codex",
-    "nous",
-];
+pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 5] =
+    ["krea", "openrouter", "xai", "openai-codex", "nous"];
 /// Delivery-image download timeout (upstream `save_url_image` timeout).
 pub const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Local source inlining cap (bytes read from a profile-local file).
@@ -259,9 +257,20 @@ pub fn image_generate_spec() -> ToolSpec {
     })
 }
 
+/// Canonical provider id: `meta` is the user-facing shorthand alias
+/// for the upstream `meta-ai` provider id.
+fn canonical_image_provider(provider: &str) -> String {
+    let lowered = provider.trim().to_ascii_lowercase();
+    if lowered == "meta" {
+        "meta-ai".to_string()
+    } else {
+        lowered
+    }
+}
+
 fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabilities {
-    match provider {
-        "deepinfra" => ImageCapabilities {
+    match canonical_image_provider(provider).as_str() {
+        "meta-ai" | "deepinfra" => ImageCapabilities {
             modalities: vec!["text".into()],
             max_reference_images: 0,
             supports_upscale: false,
@@ -305,8 +314,8 @@ impl HermesToolRegistry {
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
-            .unwrap_or("fal")
-            .to_ascii_lowercase();
+            .map(canonical_image_provider)
+            .unwrap_or_else(|| "fal".to_string());
         let caps = caps_for_provider(&config, &provider);
         self.register_with_handler_opts(
             image_generate_spec_for(&caps),
@@ -365,6 +374,7 @@ fn key_env_for(provider: &str) -> &'static str {
         "fal" => "FAL_KEY",
         "deepinfra" => "DEEPINFRA_API_KEY",
         "openai" => "OPENAI_API_KEY",
+        "meta-ai" => "META_MODEL_API_KEY",
         _ => "the provider API key",
     }
 }
@@ -373,6 +383,7 @@ fn default_base_for(provider: &str) -> &'static str {
     match provider {
         "deepinfra" => DEEPINFRA_DEFAULT_BASE_URL,
         "openai" => OPENAI_DEFAULT_BASE_URL,
+        "meta-ai" => meta::DEFAULT_BASE_URL,
         _ => FAL_DEFAULT_BASE_URL,
     }
 }
@@ -387,13 +398,13 @@ fn resolve_provider<'a>(
     aspect: &str,
 ) -> Result<(&'a str, &'a ProviderEndpoint), Value> {
     let wanted = arg_string(args, "provider")
-        .map(|p| p.trim().to_ascii_lowercase())
+        .map(|p| canonical_image_provider(&p))
         .filter(|p| !p.is_empty())
         .or_else(|| {
             config
                 .default_provider
                 .as_deref()
-                .map(|p| p.trim().to_ascii_lowercase())
+                .map(canonical_image_provider)
                 .filter(|p| !p.is_empty())
         })
         .unwrap_or_else(|| "fal".to_string());
@@ -970,7 +981,8 @@ pub(crate) async fn download_best_effort(
     }
     DownloadOutcome::GuardRefused("validation-incomplete: too many redirects".into())
 }
-/// Upstream `_handle_image_generate` order: prompt check -> source
+/// Flow: prompt check -> provider resolution (text-only providers
+/// refuse or ignore sources before any file read) -> source
 /// confinement/inlining -> provider dispatch -> materialise -> envelope.
 async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Value {
     let prompt = arg_string(args, "prompt").unwrap_or_default();
@@ -993,18 +1005,34 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         raw_sources.push(u);
     }
     raw_sources.extend(arg_ref_list(args, "reference_image_urls"));
-    let sources = match inline_local_sources(&config.profile_home, &raw_sources).await {
-        Ok(s) => s,
-        Err(message) => {
-            return image_error(&message, "io_error", "", "", &prompt, aspect);
-        }
-    };
-    let modality = if sources.is_empty() { "text" } else { "image" };
 
+    // Resolve the provider (and its capabilities) before touching any
+    // source file: text-only providers must never trigger local reads.
     let (provider, endpoint) = match resolve_provider(config, args, &prompt, aspect) {
         Ok(pair) => pair,
         Err(envelope) => return envelope,
     };
+    let sources = if provider == "meta-ai" {
+        // Upstream Meta generation ignores source arguments entirely.
+        Vec::new()
+    } else if provider == "deepinfra" && raw_sources.iter().any(|s| !s.trim().is_empty()) {
+        return image_error(
+            "DeepInfra image generation is text-to-image only in this backend; image_url and reference_image_urls are unsupported.",
+            "modality_unsupported",
+            provider,
+            "",
+            &prompt,
+            aspect,
+        );
+    } else {
+        match inline_local_sources(&config.profile_home, &raw_sources).await {
+            Ok(s) => s,
+            Err(message) => {
+                return image_error(&message, "io_error", "", "", &prompt, aspect);
+            }
+        }
+    };
+    let modality = if sources.is_empty() { "text" } else { "image" };
     if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir).await {
         return image_error(&message, "io_error", provider, "", &prompt, aspect);
     }
@@ -1070,6 +1098,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             };
             client.generate(&request).await
         }
+        "meta-ai" => meta::generate_meta(config, endpoint, &request).await,
         _ => {
             let client =
                 match FalImageClient::new(&base, key, configured_model, config.transport.clone()) {
@@ -1113,7 +1142,12 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
                 );
             }
             let prefix = safe_prefix(provider, &result.model, "image");
-            match save_bytes(&dir, &prefix, "png", bytes) {
+            let ext = if provider == "meta-ai" {
+                meta::IMAGE_EXTENSION
+            } else {
+                "png"
+            };
+            match save_bytes(&dir, &prefix, ext, bytes) {
                 Ok(path) => path.to_string_lossy().into_owned(),
                 Err(e) => {
                     let (_, msg) = map_media_error(&e);
@@ -1468,7 +1502,7 @@ mod tests {
         assert_eq!(out["error_type"], "auth_required");
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("FAL_KEY"), "{err}");
-        assert!(err.contains("fal, deepinfra, openai"), "{err}");
+        assert!(err.contains("fal, deepinfra, openai, meta-ai"), "{err}");
         assert!(fake.captured().is_empty());
 
         // No endpoint configured at all (default falls back to fal).
@@ -1497,7 +1531,7 @@ mod tests {
             assert_eq!(out["error_type"], expected_type, "{out}");
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
-            assert!(err.contains("fal, deepinfra, openai"), "{err}");
+            assert!(err.contains("fal, deepinfra, openai, meta-ai"), "{err}");
             assert!(err.contains(provider), "{err}");
             assert!(fake.captured().is_empty());
         }

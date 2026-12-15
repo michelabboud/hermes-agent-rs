@@ -4518,11 +4518,13 @@ fn media_roots(profile_home: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// `image_generate` config: implemented providers only (`fal`,
-/// `deepinfra`, `openai` endpoints keyed from profile secrets;
-/// `xai`/`openrouter`/`krea` keys are captured but their handlers
-/// are named `unsupported_provider` refusals in this build, selected
-/// via `image_gen.provider`). Unset selection keeps the fal
-/// fallback inside the handler.
+/// `deepinfra`, `openai`, `meta-ai` endpoints keyed from profile
+/// secrets; `meta-ai` keys in order `MODEL_API_KEY` >
+/// `META_API_KEY` > `META_MODEL_API_KEY`, with `META_BASE_URL` /
+/// `META_IMAGE_MODEL` env overrides; `xai`/`openrouter`/`krea`
+/// selections reach the handler's named `unsupported_provider`
+/// refusal). Unset selection keeps the fal fallback inside the
+/// handler.
 fn image_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -4534,9 +4536,25 @@ fn image_gen_config(
         ("fal", &["FAL_KEY"][..]),
         ("deepinfra", &["DEEPINFRA_API_KEY"][..]),
         ("openai", &["OPENAI_API_KEY", "HERMES_LLM_API_KEY"][..]),
+        (
+            "meta-ai",
+            &["MODEL_API_KEY", "META_API_KEY", "META_MODEL_API_KEY"][..],
+        ),
     ] {
         if let Some(endpoint) = media_endpoint(config, "image_gen", provider, key_envs, secrets) {
             providers.insert(provider.to_owned(), endpoint);
+        }
+    }
+    // Meta env overrides outrank scoped config (upstream precedence);
+    // unknown ids fall back to the catalog default in the handler.
+    if let Some(endpoint) = providers.get_mut("meta-ai") {
+        if endpoint.base_url.is_empty()
+            && let Some(base) = secret_nonempty(secrets, "META_BASE_URL")
+        {
+            endpoint.base_url = base;
+        }
+        if let Some(model) = secret_nonempty(secrets, "META_IMAGE_MODEL") {
+            endpoint.model = Some(model);
         }
     }
     // OpenAI image endpoint base: `image_gen.openai.base_url`
@@ -11070,6 +11088,72 @@ fallback_providers:
             home,
             None,
         )
+    }
+
+    #[test]
+    fn meta_auth_precedence_base_and_model() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport: std::sync::Arc<dyn hermes_media::HttpTransport> =
+            std::sync::Arc::new(hermes_media::ReqwestTransport::new());
+
+        // MODEL_API_KEY outranks the META_* aliases; META_BASE_URL and
+        // META_IMAGE_MODEL override config for the meta-ai endpoint.
+        let secrets = secrets_with(
+            &[
+                ("MODEL_API_KEY", "model-key"),
+                ("META_API_KEY", "meta-key"),
+                ("META_MODEL_API_KEY", "meta-model-key"),
+                ("META_BASE_URL", "https://meta-env.example.test/v1"),
+                ("META_IMAGE_MODEL", "muse-image-1.0"),
+            ],
+            dir.path(),
+        );
+        let cfg = image_gen_config(dir.path(), None, Some(&secrets), transport.clone());
+        let endpoint = cfg.providers.get("meta-ai").expect("meta-ai endpoint");
+        assert_eq!(endpoint.api_key.as_deref(), Some("model-key"));
+        assert_eq!(endpoint.base_url, "https://meta-env.example.test/v1");
+        assert_eq!(endpoint.model.as_deref(), Some("muse-image-1.0"));
+
+        // Alias fallbacks in upstream order.
+        for (vars, expected_key) in [
+            (
+                vec![
+                    ("META_API_KEY", "meta-key"),
+                    ("META_MODEL_API_KEY", "meta-model-key"),
+                ],
+                "meta-key",
+            ),
+            (
+                vec![("META_MODEL_API_KEY", "meta-model-key")],
+                "meta-model-key",
+            ),
+        ] {
+            let secrets = secrets_with(&vars, dir.path());
+            let cfg = image_gen_config(dir.path(), None, Some(&secrets), transport.clone());
+            let endpoint = cfg.providers.get("meta-ai").expect("meta-ai endpoint");
+            assert_eq!(endpoint.api_key.as_deref(), Some(expected_key));
+            assert!(
+                endpoint.base_url.is_empty(),
+                "handler picks the default base"
+            );
+            assert_eq!(endpoint.model, None);
+        }
+
+        // Scoped config model/base apply when the env overrides are absent.
+        let config = serde_json::json!({
+            "image_gen": {
+                "provider": "meta",
+                "meta-ai": {
+                    "model": "cfg-model",
+                    "base_url": "https://cfg.example.test/v1"
+                }
+            }
+        });
+        let secrets = secrets_with(&[("META_MODEL_API_KEY", "meta-model-key")], dir.path());
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport);
+        let endpoint = cfg.providers.get("meta-ai").expect("meta-ai endpoint");
+        assert_eq!(endpoint.base_url, "https://cfg.example.test/v1");
+        assert_eq!(endpoint.model.as_deref(), Some("cfg-model"));
     }
 
     #[tokio::test]
