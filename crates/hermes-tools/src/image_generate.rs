@@ -7,8 +7,9 @@
 //! OpenAI-shaped POST, text-to-image), `openai` (POST
 //! `/images/generations` + multipart `/images/edits`), `meta-ai`
 //! (alias `meta`; OpenAI-compatible POST, text-to-image only, WebP
-//! results), `krea` (async submit -> poll -> result URL,
-//! text-to-image only in this build), `openrouter` (POST
+//! results), `krea` (async submit -> poll -> result URL, Krea 2
+//! style references, Krea 3 edits, optional Enhance upscale),
+//! `openrouter` (POST
 //! `/chat/completions` with `modalities: ["image", "text"]`
 //! and up to three `image_url` reference parts; default model
 //! chain with classified fallback). Selection mirrors
@@ -282,11 +283,22 @@ fn canonical_image_provider(provider: &str) -> String {
 
 fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabilities {
     match canonical_image_provider(provider).as_str() {
-        "meta-ai" | "deepinfra" | "krea" => ImageCapabilities {
+        "meta-ai" | "deepinfra" => ImageCapabilities {
             modalities: vec!["text".into()],
             max_reference_images: 0,
             supports_upscale: false,
         },
+        "krea" => {
+            let model_pin = config
+                .providers
+                .get("krea")
+                .and_then(|endpoint| endpoint.model.as_deref());
+            ImageCapabilities {
+                modalities: vec!["text".into(), "image".into()],
+                max_reference_images: krea::advertised_max_references(model_pin),
+                supports_upscale: true,
+            }
+        }
         "openai" => ImageCapabilities {
             modalities: vec!["text".into(), "image".into()],
             max_reference_images: 16,
@@ -334,8 +346,74 @@ impl HermesToolRegistry {
             .map(canonical_image_provider)
             .unwrap_or_else(|| "fal".to_string());
         let caps = caps_for_provider(&config, &provider);
+        let mut spec = image_generate_spec_for(&caps);
+        if provider == "krea" {
+            // Advertise only the resolved model's knobs (upstream
+            // `capabilities()` creative controls): Krea 3 takes
+            // thinking/resolution, Krea 2 takes creativity and the
+            // generative sliders; seed applies to both payloads.
+            let model_pin = config
+                .providers
+                .get("krea")
+                .and_then(|endpoint| endpoint.model.as_deref());
+            let model = krea::resolve_model(None, model_pin);
+            if let Some(properties) = spec
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                properties.insert(
+                    "seed".into(),
+                    json!({
+                        "type": "integer",
+                        "description": "Random seed passed to Krea when set."
+                    }),
+                );
+                if model == "krea-3" {
+                    properties.insert(
+                        "thinking".into(),
+                        json!({
+                            "type": "string",
+                            "enum": ["fast", "high"],
+                            "description": "Krea 3 thinking mode; 'high' costs more and takes longer.",
+                            "default": "fast"
+                        }),
+                    );
+                    properties.insert(
+                        "resolution".into(),
+                        json!({
+                            "type": "string",
+                            "enum": ["1K", "2K"],
+                            "description": "Krea 3 output resolution.",
+                            "default": "1K"
+                        }),
+                    );
+                } else {
+                    properties.insert(
+                        "creativity".into(),
+                        json!({
+                            "type": "string",
+                            "enum": ["raw", "low", "medium", "high"],
+                            "description": "Krea 2 creativity level.",
+                            "default": "medium"
+                        }),
+                    );
+                    for slider in ["intensity", "complexity", "movement"] {
+                        properties.insert(
+                            slider.into(),
+                            json!({
+                                "type": "integer",
+                                "minimum": -100,
+                                "maximum": 100,
+                                "description": "Krea 2 generative slider (-100..100); omit to leave it off."
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         self.register_with_handler_opts(
-            image_generate_spec_for(&caps),
+            spec,
             image_generate_handler(config),
             RegistrationOptions {
                 parallel_safe: true,
@@ -509,6 +587,10 @@ fn map_media_error(error: &MediaError) -> (&'static str, String) {
         MediaError::InvalidArgument(_) => {
             if message.contains("No DeepInfra image-gen model") {
                 ("no_model_available", message)
+            } else if message.contains("Local reference images total over") {
+                ("source_too_large", message)
+            } else if message.contains("Could not read source image") {
+                ("invalid_image_url", message)
             } else {
                 ("invalid_argument", message)
             }
@@ -699,6 +781,48 @@ async fn read_confined_source(
     if bytes.is_empty() {
         return Err(format!("source image {source:?} is empty"));
     }
+    Ok(bytes)
+}
+
+/// Bounded variant of [`read_confined_source`] for providers whose
+/// budget covers several files together (Krea's 3 MiB local total):
+/// reads at most `max_bytes + 1` bytes from the confined file, so
+/// the caller can refuse an over-budget total by length without
+/// ever loading an arbitrarily large file. Unlike the generic
+/// reader it does not reject empty files; callers that inline by
+/// extension (Krea) accept them as upstream does.
+pub(crate) async fn read_confined_source_bounded(
+    profile_home: &Path,
+    source: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+
+    let root = tokio::fs::canonicalize(profile_home)
+        .await
+        .map_err(|e| format!("profile home {} unavailable: {e}", profile_home.display()))?;
+    let candidate = Path::new(source);
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let resolved = tokio::fs::canonicalize(&absolute)
+        .await
+        .map_err(|e| format!("Could not read source image {source:?}: {e}"))?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "Could not read source image {source:?}: outside profile home"
+        ));
+    }
+    let file = tokio::fs::File::open(&resolved)
+        .await
+        .map_err(|e| format!("Could not read source image {source:?}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("Could not read source image {source:?}: {e}"))?;
     Ok(bytes)
 }
 
@@ -1058,16 +1182,15 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             &prompt,
             aspect,
         );
-    } else if provider == "krea" && raw_sources.iter().any(|s| !s.trim().is_empty()) {
-        // Text-only in this task; style refs and edits arrive in F1c.
-        return image_error(
-            "Krea image generation is text-to-image only in this backend; image_url and reference_image_urls are unsupported.",
-            "modality_unsupported",
-            provider,
-            "",
-            &prompt,
-            aspect,
-        );
+    } else if provider == "krea" {
+        // Krea inlines raw sources itself under its own caps and
+        // 3 MiB local budget (F1c); the generic 25 MiB/sniff inlining
+        // would erase the raw lengths it needs before encoding.
+        raw_sources
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     } else {
         match inline_local_sources(&config.profile_home, &raw_sources).await {
             Ok(s) => s,
@@ -1076,7 +1199,23 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             }
         }
     };
-    let modality = if sources.is_empty() { "text" } else { "image" };
+    // Krea 2 legacy-only style references (no image sources) still
+    // make the call an image modality (upstream `has_images` on the
+    // built payload).
+    let krea_legacy_refs = provider == "krea"
+        && matches!(
+            args.get("image_style_references"),
+            Some(Value::Array(items))
+                if items.iter().any(|item| !matches!(item, Value::Null | Value::Bool(false))
+                    && item
+                        .as_str()
+                        .is_none_or(|text| !text.trim().is_empty()))
+        );
+    let modality = if sources.is_empty() && !krea_legacy_refs {
+        "text"
+    } else {
+        "image"
+    };
     if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir).await {
         return image_error(&message, "io_error", provider, "", &prompt, aspect);
     }
@@ -1107,7 +1246,41 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         output_format: None,
     };
 
+    // Krea knobs (upstream `generate()` kwargs) parsed from args;
+    // only the integer-shaped values survive `as_i64`, matching the
+    // upstream integer checks. Styles/moodboards pass as given.
+    let krea_options = krea::KreaOptions {
+        creativity: arg_string(args, "creativity"),
+        thinking: arg_string(args, "thinking").or_else(|| arg_string(args, "thinking_mode")),
+        resolution: arg_string(args, "resolution"),
+        seed: args.get("seed").and_then(Value::as_i64),
+        intensity: args.get("intensity").and_then(Value::as_i64),
+        complexity: args.get("complexity").and_then(Value::as_i64),
+        movement: args.get("movement").and_then(Value::as_i64),
+        styles: match args.get("styles") {
+            Some(value @ Value::Array(_))
+                if value.as_array().is_some_and(|items| !items.is_empty()) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        },
+        moodboards: match args.get("moodboards") {
+            Some(value @ Value::Array(_))
+                if value.as_array().is_some_and(|items| !items.is_empty()) =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        },
+        image_style_references: match args.get("image_style_references") {
+            Some(Value::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+    };
+
     let mut openrouter_usage: Option<Value> = None;
+    let mut krea_extras: Option<Value> = None;
     let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match provider {
         "deepinfra" => {
             let client = match DeepInfraImageClient::new(
@@ -1144,7 +1317,13 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             client.generate(&request).await
         }
         "meta-ai" => meta::generate_meta(config, endpoint, &request).await,
-        "krea" => krea::generate_krea(config, endpoint, &request).await,
+        "krea" => match krea::generate_krea(config, endpoint, &request, &krea_options).await {
+            Ok(outcome) => {
+                krea_extras = Some(outcome.extras);
+                Ok(outcome.result)
+            }
+            Err(error) => Err(error),
+        },
         "openrouter" => match openrouter::generate_openrouter(config, endpoint, &request).await {
             Ok(outcome) => {
                 openrouter_usage = outcome.usage;
@@ -1301,6 +1480,14 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     }
     if let Some(usage) = openrouter_usage {
         payload["usage"] = usage;
+    }
+    if let Some(extras) = krea_extras
+        && let Some(extras) = extras.as_object()
+        && let Some(envelope) = payload.as_object_mut()
+    {
+        for (key, value) in extras {
+            envelope.insert(key.clone(), value.clone());
+        }
     }
     payload
 }
