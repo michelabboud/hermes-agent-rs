@@ -25,6 +25,10 @@ use crate::transport::{HttpBody, HttpRequest, HttpTransport, join_url, validate_
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod providers;
+
+pub use providers::WebProviderEndpoint;
+
 /// Default DuckDuckGo lite endpoint (HTML scrape, no key; upstream
 /// `ddgs` package scrapes the same lite surface).
 pub const DEFAULT_DDG_BASE_URL: &str = "https://lite.duckduckgo.com";
@@ -103,6 +107,12 @@ pub struct WebSearchClient {
     brave_timeout: Duration,
     tavily_timeout: Duration,
     exa_timeout: Duration,
+    /// Typed provider slots by canonical backend name (see
+    /// [`providers`]): implemented providers mirror the live fields
+    /// above; later-landing providers retain their resolved endpoint
+    /// here until their wire exists. Keys live only in this map and
+    /// the per-provider fields; nothing here derives `Debug`.
+    provider_endpoints: std::collections::HashMap<&'static str, WebProviderEndpoint>,
 }
 
 impl WebSearchClient {
@@ -172,19 +182,36 @@ impl WebSearchClient {
         tavily_api_key: Option<String>,
         exa_api_key: Option<String>,
     ) -> Result<Self> {
+        let ddg_base_url = validate_base_url(ddg_base_url)?;
+        let brave_base_url = validate_base_url(brave_base_url)?;
+        let tavily_base_url = validate_base_url(tavily_base_url)?;
+        let exa_base_url = validate_base_url(exa_base_url)?;
+        let brave_api_key = brave_api_key.filter(|k| !k.trim().is_empty());
+        let tavily_api_key = tavily_api_key.filter(|k| !k.trim().is_empty());
+        let exa_api_key = exa_api_key.filter(|k| !k.trim().is_empty());
+        let provider_endpoints = Self::seeded_provider_endpoints(
+            &ddg_base_url,
+            &brave_base_url,
+            &tavily_base_url,
+            &exa_base_url,
+            &brave_api_key,
+            &tavily_api_key,
+            &exa_api_key,
+        );
         Ok(Self {
             transport,
-            ddg_base_url: validate_base_url(ddg_base_url)?,
-            brave_base_url: validate_base_url(brave_base_url)?,
-            tavily_base_url: validate_base_url(tavily_base_url)?,
-            exa_base_url: validate_base_url(exa_base_url)?,
-            brave_api_key: brave_api_key.filter(|k| !k.trim().is_empty()),
-            tavily_api_key: tavily_api_key.filter(|k| !k.trim().is_empty()),
-            exa_api_key: exa_api_key.filter(|k| !k.trim().is_empty()),
+            ddg_base_url,
+            brave_base_url,
+            tavily_base_url,
+            exa_base_url,
+            brave_api_key,
+            tavily_api_key,
+            exa_api_key,
             ddg_timeout: DDG_TIMEOUT,
             brave_timeout: BRAVE_TIMEOUT,
             tavily_timeout: TAVILY_TIMEOUT,
             exa_timeout: EXA_TIMEOUT,
+            provider_endpoints,
         })
     }
 
@@ -194,6 +221,9 @@ impl WebSearchClient {
     /// never selects keyless Tavily, mirroring upstream).
     pub fn with_tavily_api_key(mut self, api_key: Option<String>) -> Self {
         self.tavily_api_key = api_key.filter(|k| !k.trim().is_empty());
+        if let Some(slot) = self.provider_endpoints.get_mut(TAVILY_BACKEND_NAME) {
+            slot.api_key.clone_from(&self.tavily_api_key);
+        }
         self
     }
 
@@ -203,14 +233,20 @@ impl WebSearchClient {
     /// does not port).
     pub fn with_exa_api_key(mut self, api_key: Option<String>) -> Self {
         self.exa_api_key = api_key.filter(|k| !k.trim().is_empty());
+        if let Some(slot) = self.provider_endpoints.get_mut(EXA_BACKEND_NAME) {
+            slot.api_key.clone_from(&self.exa_api_key);
+        }
         self
     }
 
     /// Backend that `search(..., None)` would dispatch to, following
     /// upstream's autodetect ladder over the implemented subset
     /// (`tavily` > `exa` > `brave-free` > keyless `ddgs`): the first
-    /// keyed backend wins, else keyless DuckDuckGo. Keyless Tavily is
-    /// opt-in by explicit pin only and never autodetected.
+    /// keyed backend wins, else keyless DuckDuckGo. This is the
+    /// landed subset of [`providers::KEYED_SEARCH_PRECEDENCE`] in
+    /// upstream relative order; each later rung joins as its wire
+    /// lands. Keyless Tavily is opt-in by explicit pin only and
+    /// never autodetected.
     pub fn default_backend(&self) -> &'static str {
         if self.tavily_api_key.is_some() {
             TAVILY_BACKEND_NAME

@@ -215,7 +215,8 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 }
 
 /// Process-env keys the resolution plumbing reads: the transport
-/// keys, `BRAVE_SEARCH_API_KEY` (web search),
+/// keys, `BRAVE_SEARCH_API_KEY` plus the Tavily/Exa key and base-URL
+/// envs (web search; resolved per profile, never borrowed ambient),
 /// `AUXILIARY_VISION_MODEL` (vision aux model), the media
 /// generation provider keys (`FAL_KEY`, `DEEPINFRA_API_KEY`,
 /// `XAI_API_KEY`, `OPENROUTER_API_KEY`, `KREA_API_KEY`; the
@@ -229,7 +230,7 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// two gating keys is what lets a snapshot-backed caller resolve
 /// them per profile (`.env` layer included) instead of reading
 /// live process env at dispatch time.
-pub const CAPTURED_ENV_KEYS: [&str; 16] = [
+pub const CAPTURED_ENV_KEYS: [&str; 20] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -240,6 +241,10 @@ pub const CAPTURED_ENV_KEYS: [&str; 16] = [
     "HERMES_NO_TERMINAL_TOOL",
     "SUDO_PASSWORD",
     "BRAVE_SEARCH_API_KEY",
+    "TAVILY_API_KEY",
+    "EXA_API_KEY",
+    "TAVILY_BASE_URL",
+    "EXA_BASE_URL",
     "AUXILIARY_VISION_MODEL",
     "FAL_KEY",
     "DEEPINFRA_API_KEY",
@@ -4162,15 +4167,17 @@ fn profile_config_value_with_secrets_at(
     profile_config_values_with_secrets_at(home, secrets).map(|values| values.merged)
 }
 
-/// `web.search_backend`, else legacy `web.backend`, from the
-/// profile config (upstream `_get_search_backend` pin order);
-/// `None` lets the web-search client autodetect its implemented
-/// subset. File-explicit keys are consulted FIRST (in pin order):
-/// the merged defaults always carry `web.search_backend: ""`, so
-/// reading the merged view alone would let that empty default
-/// mask an explicitly configured legacy `web.backend`. Only when
-/// neither key is file-explicit does the merged chain apply.
-fn config_web_search_backend_at(home: &Path) -> Option<String> {
+/// One capability pin from the profile config: `web.<capability>`
+/// (`search_backend` or `extract_backend`), else legacy
+/// `web.backend` (upstream `_get_search_backend` /
+/// `_get_extract_backend` pin order); `None` lets the capability
+/// autodetect. File-explicit keys are consulted FIRST (in pin
+/// order): the merged defaults always carry
+/// `web.search_backend: ""`, so reading the merged view alone
+/// would let that empty default mask an explicitly configured
+/// legacy `web.backend`. Only when neither key is file-explicit
+/// does the merged chain apply.
+fn config_web_backend_pin_at(home: &Path, capability_key: &str) -> Option<String> {
     let values = profile_config_values_at(home)?;
     let merged_web = values.merged.get("web")?;
     let non_empty = |value: Option<&serde_json::Value>| {
@@ -4180,13 +4187,29 @@ fn config_web_search_backend_at(home: &Path) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     };
-    for key in ["search_backend", "backend"] {
+    for key in [capability_key, "backend"] {
         let explicit = values.raw.get("web").and_then(|web| web.get(key)).is_some();
         if explicit && let Some(pinned) = non_empty(merged_web.get(key)) {
             return Some(pinned);
         }
     }
-    non_empty(merged_web.get("search_backend")).or_else(|| non_empty(merged_web.get("backend")))
+    non_empty(merged_web.get(capability_key)).or_else(|| non_empty(merged_web.get("backend")))
+}
+
+/// `web.search_backend`, else legacy `web.backend`, from the
+/// profile config; `None` lets the web-search client autodetect
+/// its implemented subset.
+fn config_web_search_backend_at(home: &Path) -> Option<String> {
+    config_web_backend_pin_at(home, "search_backend")
+}
+
+/// `web.extract_backend`, else legacy `web.backend`, from the
+/// profile config. Carried separately from the search pin (a
+/// search pin never reroutes extraction and vice versa) for the
+/// extract dispatch in E3a; `None` keeps the direct-fetch extract
+/// default.
+pub fn config_web_extract_backend_at(home: &Path) -> Option<String> {
+    config_web_backend_pin_at(home, "extract_backend")
 }
 
 /// The upstream auxiliary slot fields beyond the model:
@@ -4433,6 +4456,55 @@ fn media_endpoint(
         base_url: media_provider_base_url(config, section, provider),
         model: media_provider_model(config, section, provider),
     })
+}
+
+/// Core `web_search` client from one profile's secret snapshot:
+/// Brave key via the constructor, Tavily/Exa keys and their
+/// `TAVILY_BASE_URL`/`EXA_BASE_URL` overrides (else the provider
+/// defaults) via typed provider slots
+/// ([`hermes_media::web_search::WebProviderEndpoint`]). Reads only
+/// `secrets` (profile `.env` over the captured process snapshot);
+/// ambient process env is never borrowed when a profile scope is
+/// authoritative, and no HTTP probe runs at config load. An
+/// invalid operator base URL fails the build visibly with the same
+/// message shape as the constructor. No keys at all keeps the
+/// keyless DDGS default inside the client.
+fn core_web_search_client(
+    transport: Arc<dyn hermes_media::HttpTransport>,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<hermes_media::WebSearchClient, String> {
+    let brave_key = secret_nonempty(secrets, "BRAVE_SEARCH_API_KEY");
+    let mut client = hermes_media::WebSearchClient::new(transport, brave_key)
+        .map_err(|e| format!("web search client build failed: {e}"))?;
+    for (provider, key_env, base_env, default_base) in [
+        (
+            hermes_media::web_search::TAVILY_BACKEND_NAME,
+            "TAVILY_API_KEY",
+            "TAVILY_BASE_URL",
+            hermes_media::web_search::DEFAULT_TAVILY_BASE_URL,
+        ),
+        (
+            hermes_media::web_search::EXA_BACKEND_NAME,
+            "EXA_API_KEY",
+            "EXA_BASE_URL",
+            hermes_media::web_search::DEFAULT_EXA_BASE_URL,
+        ),
+    ] {
+        let base_url =
+            secret_nonempty(secrets, base_env).unwrap_or_else(|| default_base.to_owned());
+        // Pre-validate so an operator-supplied base fails the build
+        // here; the slot builder itself falls back to the default.
+        hermes_media::transport::validate_base_url(&base_url)
+            .map_err(|e| format!("web search client build failed: {e}"))?;
+        client = client.with_provider_endpoint(
+            provider,
+            hermes_media::web_search::WebProviderEndpoint {
+                base_url,
+                api_key: secret_nonempty(secrets, key_env),
+            },
+        );
+    }
+    Ok(client)
 }
 
 /// Media cache root under the (canonicalized when possible)
@@ -4812,20 +4884,14 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
     // Web search + vision (handlers in hermes-tools; this builder
     // owns profile config/secrets, so it constructs the clients).
     // Web search always registers: the keyless DuckDuckGo rung
-    // needs no key, and Brave enables when BRAVE_SEARCH_API_KEY is
-    // configured. Vision registers when a transport resolves (aux
-    // vision model or main model); without secrets or with a
-    // missing key it is omitted with a notice, mirroring the
-    // terminal-backend omission above.
+    // needs no key, and Brave/Tavily/Exa enable from this profile's
+    // secrets (see `core_web_search_client`). Vision registers when
+    // a transport resolves (aux vision model or main model);
+    // without secrets or with a missing key it is omitted with a
+    // notice, mirroring the terminal-backend omission above.
     let http_transport: Arc<dyn hermes_media::HttpTransport> =
         Arc::new(hermes_media::ReqwestTransport::new());
-    let brave_key = secrets
-        .and_then(|s| s.get("BRAVE_SEARCH_API_KEY"))
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(str::to_owned);
-    let web_client = hermes_media::WebSearchClient::new(http_transport.clone(), brave_key)
-        .map_err(|e| format!("web search client build failed: {e}"))?;
+    let web_client = core_web_search_client(http_transport.clone(), secrets)?;
     registry
         .register_web_search(
             Arc::new(web_client),
@@ -10597,6 +10663,214 @@ fallback_providers:
         );
     }
 
+    /// Recording fake for the profile-scoped web-search client:
+    /// queued JSON responses, captured requests for wire assertions.
+    struct RecordingWebTransport {
+        responses: StdMutex<std::collections::VecDeque<hermes_media::HttpResponse>>,
+        captured: Arc<StdMutex<Vec<hermes_media::HttpRequest>>>,
+    }
+
+    impl RecordingWebTransport {
+        fn new(bodies: Vec<serde_json::Value>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: StdMutex::new(
+                    bodies
+                        .into_iter()
+                        .map(|body| hermes_media::HttpResponse {
+                            status: 200,
+                            headers: vec![],
+                            body: serde_json::to_vec(&body).unwrap_or_default(),
+                        })
+                        .collect(),
+                ),
+                captured: Arc::new(StdMutex::new(Vec::new())),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_media::HttpTransport for RecordingWebTransport {
+        async fn execute(
+            &self,
+            req: &hermes_media::HttpRequest,
+        ) -> hermes_media::Result<hermes_media::HttpResponse> {
+            self.captured.lock().unwrap().push(req.clone());
+            self.responses.lock().unwrap().pop_front().ok_or_else(|| {
+                hermes_media::MediaError::Transport {
+                    provider: "recording-web-test".into(),
+                    detail: "no queued response".into(),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn core_web_search_reads_profile_tavily_and_exa() {
+        // Each profile's own .env supplies only its own provider
+        // credential + base URL; the other profile's credential is
+        // never borrowed (scope is authoritative, no ambient env).
+        let tavily_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tavily_dir.path().join(".env"),
+            "TAVILY_API_KEY=fake-tavily-a\nTAVILY_BASE_URL=https://tavily-a.example.invalid\n",
+        )
+        .expect("write tavily profile env");
+        let empty_env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let tavily_secrets = ProfileSecrets::load(&empty_env, tavily_dir.path(), None);
+        let tavily_fake = RecordingWebTransport::new(vec![serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "content": "C1"}
+        ]})]);
+        let tavily_client = core_web_search_client(tavily_fake.clone(), Some(&tavily_secrets))
+            .expect("tavily profile client builds");
+        assert_eq!(tavily_client.default_backend(), "tavily");
+        let hits = tavily_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        {
+            let captured = tavily_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://tavily-a.example.invalid/search");
+            let bearer = format!("Bearer {}", "fake-tavily-a");
+            assert!(
+                captured[0]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &bearer),
+                "profile A tavily credential reaches only its own client"
+            );
+        }
+        // Profile A has no Exa key: an exa pin fails missing-key and
+        // makes no transport call (no fallback, no borrowing).
+        let err = tavily_client.search("q", 5, Some("exa")).await.unwrap_err();
+        assert!(err.to_string().contains("EXA_API_KEY"), "{err}");
+        assert_eq!(tavily_fake.captured.lock().unwrap().len(), 1);
+
+        let exa_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            exa_dir.path().join(".env"),
+            "EXA_API_KEY=fake-exa-b\nEXA_BASE_URL=https://exa-b.example.invalid\n",
+        )
+        .expect("write exa profile env");
+        let exa_secrets = ProfileSecrets::load(&empty_env, exa_dir.path(), None);
+        let exa_fake = RecordingWebTransport::new(vec![
+            serde_json::json!({"results": [
+                {"title": "T1", "url": "https://a.test/1", "highlights": ["h1"]}
+            ]}),
+            serde_json::json!({"results": []}),
+        ]);
+        let exa_client = core_web_search_client(exa_fake.clone(), Some(&exa_secrets))
+            .expect("exa profile client builds");
+        assert_eq!(exa_client.default_backend(), "exa");
+        let hits = exa_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        {
+            let captured = exa_fake.captured.lock().unwrap();
+            assert_eq!(captured[0].url, "https://exa-b.example.invalid/search");
+            assert!(
+                captured[0]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("x-api-key") && v == "fake-exa-b")
+            );
+        }
+        // Profile B has no Tavily key: an explicit tavily pin goes
+        // keyless, proving profile A's credential was not borrowed.
+        let _ = exa_client.search("q", 5, Some("tavily")).await.unwrap();
+        {
+            let captured = exa_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert!(
+                !captured[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+                "no foreign tavily credential on profile B"
+            );
+        }
+
+        // Invalid profile base URL fails the build visibly.
+        let bad_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            bad_dir.path().join(".env"),
+            "TAVILY_API_KEY=fake-tavily-a\nTAVILY_BASE_URL=ftp://not-https.example\n",
+        )
+        .expect("write bad-base env");
+        let bad_secrets = ProfileSecrets::load(&empty_env, bad_dir.path(), None);
+        let bad_fake = RecordingWebTransport::new(vec![]);
+        let err = core_web_search_client(bad_fake, Some(&bad_secrets))
+            .err()
+            .expect("invalid base URL refuses the build");
+        assert!(err.contains("web search client build failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn web_search_backend_explicit_pin_beats_legacy_and_missing_key_does_not_fallback() {
+        // Config: explicit search_backend beats legacy web.backend;
+        // extract pin is carried separately, falling back to
+        // web.backend only when unset.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "web:\n  search_backend: exa\n  extract_backend: tavily\n  backend: brave-free\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            config_web_search_backend_at(dir.path()).as_deref(),
+            Some("exa"),
+            "explicit search pin beats legacy backend"
+        );
+        assert_eq!(
+            config_web_extract_backend_at(dir.path()).as_deref(),
+            Some("tavily"),
+            "extract pin is independent of the search pin"
+        );
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "web:\n  backend: brave-free\n",
+        )
+        .expect("rewrite config");
+        assert_eq!(
+            config_web_search_backend_at(dir.path()).as_deref(),
+            Some("brave-free")
+        );
+        assert_eq!(
+            config_web_extract_backend_at(dir.path()).as_deref(),
+            Some("brave-free"),
+            "legacy backend backs both capabilities when unset"
+        );
+
+        // Strict selection: Brave is configured, Exa is not. An exa
+        // pin must fail missing-key with zero transport calls — no
+        // silent fallback to Brave/DDGS. A tavily pin goes to Tavily
+        // keyless (explicit-pin opt-in), never rerouted to Brave.
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("BRAVE_SEARCH_API_KEY", "fake-brave")]),
+            dir.path(),
+            None,
+        );
+        let fake = RecordingWebTransport::new(vec![serde_json::json!({"results": []})]);
+        let client =
+            core_web_search_client(fake.clone(), Some(&secrets)).expect("brave-only client builds");
+        assert_eq!(client.default_backend(), "brave-free");
+        let err = client.search("q", 5, Some("exa")).await.unwrap_err();
+        assert!(err.to_string().contains("EXA_API_KEY"), "{err}");
+        assert!(
+            fake.captured.lock().unwrap().is_empty(),
+            "missing-key pin never falls back to another vendor"
+        );
+        let hits = client.search("q", 5, Some("tavily")).await.unwrap();
+        assert!(hits.is_empty());
+        let captured = fake.captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].url, "https://api.tavily.com/search");
+        assert!(
+            !captured[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-subscription-token")),
+            "tavily pin is not rerouted to brave"
+        );
+    }
+
     #[test]
     fn config_string_readers_expand_env_refs() {
         // R4: turn-factory string readers share the file backend's
@@ -12224,11 +12498,15 @@ fallback_providers:
         // AUXILIARY_VISION_MODEL vanished from the startup
         // snapshot while the same `.env` settings worked.
         assert!(CAPTURED_ENV_KEYS.contains(&"BRAVE_SEARCH_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"TAVILY_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"EXA_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"TAVILY_BASE_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"EXA_BASE_URL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"AUXILIARY_VISION_MODEL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"FAL_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"DEEPINFRA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KREA_API_KEY"));
-        assert_eq!(CAPTURED_ENV_KEYS.len(), 16);
+        assert_eq!(CAPTURED_ENV_KEYS.len(), 20);
     }
 
     #[test]
