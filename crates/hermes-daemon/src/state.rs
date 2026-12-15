@@ -430,7 +430,7 @@ impl RuntimeState {
             gateway_state,
             gateway_running,
             pid: self.pid,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: hermes_update::selfupdate::workspace_version(),
             started_at_unix_s: self.started_at_unix_s,
             home: self.home.display().to_string(),
             platforms,
@@ -633,7 +633,7 @@ pub struct StatusPayload {
     pub gateway_running: bool,
     /// Daemon PID.
     pub pid: u32,
-    /// Daemon crate version.
+    /// Release version.
     pub version: String,
     /// Process start time, seconds since the Unix epoch.
     pub started_at_unix_s: u64,

@@ -45,7 +45,7 @@ pub struct HealthBody {
     pub status: String,
     /// Serving component id.
     pub platform: String,
-    /// Crate version.
+    /// Release version.
     pub version: String,
 }
 
@@ -53,7 +53,7 @@ fn health_body(platform: &str) -> HealthBody {
     HealthBody {
         status: "ok".to_owned(),
         platform: platform.to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: hermes_update::selfupdate::workspace_version(),
     }
 }
 
@@ -728,6 +728,7 @@ mod tests {
             .expect("health json");
         assert_eq!(health["status"], "ok");
         assert_eq!(health["platform"], "hermes-dashboard");
+        assert_eq!(health["version"], include_str!("../../../VERSION").trim());
 
         let alias: serde_json::Value = client
             .get(format!("{base}/api/health"))
@@ -738,6 +739,7 @@ mod tests {
             .await
             .expect("alias json");
         assert_eq!(alias["status"], "ok");
+        assert_eq!(alias["version"], include_str!("../../../VERSION").trim());
 
         let status: serde_json::Value = client
             .get(format!("{base}/api/status"))
@@ -755,7 +757,7 @@ mod tests {
         assert_eq!(status["components"]["platforms"]["connected"], 1);
         assert_eq!(status["components"]["platforms"]["configured"], 1);
         assert_eq!(status["platforms"]["telegram"], "running");
-        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(status["version"], include_str!("../../../VERSION").trim());
         assert_eq!(status["home"], "/tmp/hermes-http-test");
         assert_eq!(status["handler_failures"], 0);
         assert!(
@@ -779,7 +781,7 @@ mod tests {
             .expect("health json");
         assert_eq!(health["status"], "ok");
         assert_eq!(health["platform"], "hermes-agent");
-        assert!(health["version"].as_str().is_some_and(|v| !v.is_empty()));
+        assert_eq!(health["version"], include_str!("../../../VERSION").trim());
 
         let detailed: serde_json::Value = client
             .get(format!("{base}/health/detailed"))
@@ -791,6 +793,7 @@ mod tests {
             .expect("detailed json");
         assert_eq!(detailed["gateway_state"], "running");
         assert_eq!(detailed["gateway_running"], true);
+        assert_eq!(detailed["version"], include_str!("../../../VERSION").trim());
     }
 
     #[tokio::test]
