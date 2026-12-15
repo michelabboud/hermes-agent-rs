@@ -299,6 +299,11 @@ pub enum Action {
     /// Ctrl-K: force-send the front queued draft now (upstream
     /// Ink `dequeue(true)` + immediate dispatch).
     ForceSend(String),
+    /// Second plain Esc within `DOUBLE_ESC_MS` while idle and
+    /// empty: open the existing rewind browse (the runner runs
+    /// the `/rewind` picker body; nothing mutates until a target
+    /// is confirmed and resubmitted).
+    BrowseRewind,
 }
 
 /// Runtime TUI palette a `/skin` repaints across surfaces
@@ -1161,6 +1166,10 @@ pub(crate) struct BatteryReading {
 const BATTERY_CACHE_TTL: Duration = Duration::from_secs(8);
 /// Double-Enter window (upstream `DOUBLE_ENTER_MS = 450`).
 const DOUBLE_ENTER_MS: u64 = 450;
+/// Double-Esc window (upstream Ink `DOUBLE_ESC_MS`): a second
+/// plain Esc on an empty composer within this span interrupts a
+/// busy turn or browses rewind when idle.
+const DOUBLE_ESC_MS: u64 = 500;
 /// Queued-prompt preview rows (upstream `QUEUE_WINDOW = 3`).
 const QUEUE_WINDOW: usize = 3;
 
@@ -1440,6 +1449,10 @@ pub struct App {
     pending_rewind: Option<PendingRewind>,
     /// Last empty-Enter press time (double-Enter dispatch).
     last_empty_enter: Option<Instant>,
+    /// First plain-Esc press time on an empty composer; a second
+    /// plain Esc within `DOUBLE_ESC_MS` fires. Any other accepted
+    /// key and any session swap clears it.
+    last_plain_esc: Option<Instant>,
     /// Normalized mouse tracking mode (`/mouse` presets).
     mouse_mode: MouseTrackingMode,
     /// Wizard picker row geometry for mouse clicks (same
@@ -1950,6 +1963,7 @@ impl App {
             focus_stash: None,
             pending_rewind: None,
             last_empty_enter: None,
+            last_plain_esc: None,
             mouse_mode: mouse_mode_from_env(&|name| std::env::var(name).ok()),
             setup_hits: RefCell::new(Vec::new()),
             queue_edit: None,
@@ -2038,6 +2052,26 @@ impl App {
 
     pub fn is_busy(&self) -> bool {
         self.busy || self.cron_starting.is_some()
+    }
+
+    /// Whether the composer holds a real draft: non-whitespace
+    /// text or any staged attachment (an image-only composer can
+    /// still submit a turn, so it counts).
+    fn has_draft(&self) -> bool {
+        !self.input.trim().is_empty() || !self.attached_images.is_empty()
+    }
+
+    /// Discard the composer draft (text + staged attachments)
+    /// for Ctrl-C / plain Esc. Ends any queue edit or armed
+    /// rewind edit riding on that draft; the queue itself and
+    /// the live turn are untouched.
+    fn discard_draft(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.attached_images.clear();
+        self.last_empty_enter = None;
+        self.queue_edit = None;
+        self.pending_rewind = None;
     }
 
     /// Preserve submission order while running the blocking work off-thread.
@@ -3576,8 +3610,35 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    /// [`App::handle_key`] with an explicit clock, for
+    /// deterministic double-Esc tests. `now` also timestamps the
+    /// double-Enter windows below.
+    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> Action {
         if key.kind == KeyEventKind::Release {
             return Action::None;
+        }
+        // Plain Esc is Esc without Ctrl/Alt (Shift state is
+        // ignored). Non-plain Esc reaches no general action
+        // (voice owns it once G10 exists).
+        let plain_esc = key.code == KeyCode::Esc
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        // Any other accepted key resets the double-Esc window,
+        // as does a plain Esc consumed by an early owner (modal
+        // cards, setup, overlay, queue edit, idle detail focus)
+        // instead of reaching the general Esc arm.
+        let esc_owned_early = plain_esc
+            && (self.pending_approval.is_some()
+                || self.pending_clarify.is_some()
+                || self.setup.is_some()
+                || self.overlay.is_some()
+                || self.queue_edit.is_some()
+                || (!self.is_busy() && self.detail_focus.is_some()));
+        if !plain_esc || esc_owned_early {
+            self.last_plain_esc = None;
         }
         // The approval card outranks setup/overlay/composer: its
         // keys answer the waiting turn and never leak into editing.
@@ -3719,7 +3780,16 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
-                if self.is_busy() {
+                // A real draft discards (attachments included)
+                // and the live turn keeps running. A pending
+                // cron claim (`cron_starting`, no live turn yet)
+                // keeps the older interrupt-and-keep-the-draft
+                // semantics so Ctrl-C can still cancel the claim
+                // acquisition without losing the typed draft.
+                if self.cron_starting.is_none() && self.has_draft() {
+                    self.discard_draft();
+                    Action::None
+                } else if self.is_busy() {
                     Action::Interrupt
                 } else {
                     Action::Quit
@@ -3742,11 +3812,33 @@ impl App {
                 Action::None
             }
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
-            KeyCode::Esc => {
-                if self.is_busy() {
+            KeyCode::Esc if plain_esc => {
+                if self.cron_starting.is_some() {
+                    // Pending cron claim: interrupt wins and the
+                    // draft survives (see the Ctrl-C arm).
                     Action::Interrupt
+                } else if self.has_draft() {
+                    // Single plain Esc with a draft discards it
+                    // (never quits, never interrupts) and does
+                    // not arm the double-Esc window.
+                    self.last_plain_esc = None;
+                    self.discard_draft();
+                    Action::None
                 } else {
-                    Action::Quit
+                    let second = self.last_plain_esc.is_some_and(|at| {
+                        now.saturating_duration_since(at) <= Duration::from_millis(DOUBLE_ESC_MS)
+                    });
+                    self.last_plain_esc = None;
+                    if second {
+                        if self.is_busy() {
+                            Action::Interrupt
+                        } else {
+                            Action::BrowseRewind
+                        }
+                    } else {
+                        self.last_plain_esc = Some(now);
+                        Action::None
+                    }
                 }
             }
             KeyCode::Enter => {
@@ -3765,9 +3857,9 @@ impl App {
                         return Action::Submit("/stop".to_owned());
                     }
                     if self.input.trim().is_empty() {
-                        let now = Instant::now();
                         let double = self.last_empty_enter.is_some_and(|at| {
-                            at.elapsed() <= Duration::from_millis(DOUBLE_ENTER_MS)
+                            now.saturating_duration_since(at)
+                                <= Duration::from_millis(DOUBLE_ENTER_MS)
                         });
                         self.last_empty_enter = Some(now);
                         if double {
@@ -3791,10 +3883,9 @@ impl App {
                 if self.input.trim().is_empty() && self.attached_images.is_empty() {
                     // Idle double-Enter with queued drafts dispatches
                     // the front draft now (upstream parity).
-                    let now = Instant::now();
-                    let double = self
-                        .last_empty_enter
-                        .is_some_and(|at| at.elapsed() <= Duration::from_millis(DOUBLE_ENTER_MS));
+                    let double = self.last_empty_enter.is_some_and(|at| {
+                        now.saturating_duration_since(at) <= Duration::from_millis(DOUBLE_ENTER_MS)
+                    });
                     self.last_empty_enter = Some(now);
                     if double && !self.queue.is_empty() {
                         self.last_empty_enter = None;
@@ -7258,6 +7349,7 @@ fn render_save(
 fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: &str) {
     *session_override = Some(arg.to_owned());
     app.session_id = arg.to_owned();
+    app.last_plain_esc = None;
     app.transcript.clear();
     app.detail_overrides.clear();
     app.detail_focus = None;
@@ -18508,6 +18600,7 @@ fn rotate_fresh_session(app: &mut App, session_override: &mut Option<String>) {
     let id = fresh_session_id();
     *session_override = Some(id.clone());
     app.session_id = id.clone();
+    app.last_plain_esc = None;
     app.transcript.clear();
     app.scroll_offset = 0;
     app.last_user_text.clear();
@@ -18567,6 +18660,7 @@ fn fork_and_switch(
             let _ = record;
             *session_override = Some(child.clone());
             app.session_id = child.clone();
+            app.last_plain_esc = None;
             app.transcript.clear();
             app.scroll_offset = 0;
             app.last_user_text.clear();
@@ -21297,6 +21391,27 @@ async fn run_loop<W: Write>(
                                 }
                                 app.push_system(&["[turn interrupted]".to_owned()]);
                             }
+                            Action::BrowseRewind => {
+                                // Idle double-Esc: same body as bare
+                                // `/rewind` (picker only; the confirm
+                                // + resubmit path mutates history).
+                                if app.is_busy() {
+                                    app.push_system(&[
+                                        "Wait for the turn to finish first.".to_owned(),
+                                    ]);
+                                } else {
+                                    let effective = session_override
+                                        .clone()
+                                        .unwrap_or_else(|| ctx.session_id.clone());
+                                    handle_rewind_command(
+                                        &mut app,
+                                        ctx,
+                                        &mut session_override,
+                                        "",
+                                        &effective,
+                                    );
+                                }
+                            }
                             Action::OverlaySelect(kind, value) => {
                                 apply_overlay_select(
                                     &mut app,
@@ -22310,18 +22425,91 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(app.is_busy());
         assert_eq!(app.handle_key(ctrl('c')), Action::Interrupt);
+        app.append_reply("done");
+        assert!(!app.is_busy());
+        // A real draft discards on Ctrl-C (with staged
+        // attachments) and leaves the live turn running.
+        type_str(&mut app, "again");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.is_busy());
+        type_str(&mut app, "next draft");
+        app.attach_image(std::path::PathBuf::from("/tmp/pic.png"));
+        assert_eq!(app.handle_key(ctrl('c')), Action::None);
+        assert_eq!(app.input(), "");
+        assert!(app.attached_images.is_empty());
+        assert!(app.is_busy(), "discard must not interrupt the turn");
+        // Idle draft: discard instead of quitting; empty quits.
+        app.append_reply("done");
+        type_str(&mut app, "idle draft");
+        assert_eq!(app.handle_key(ctrl('c')), Action::None);
+        assert_eq!(app.input(), "");
+        assert_eq!(app.handle_key(ctrl('c')), Action::Quit);
     }
 
     #[test]
-    fn esc_quits_idle_and_interrupts_busy() {
+    fn esc_twice_browses_or_interrupts() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut app = App::new("default");
-        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+        // Idle empty: first Esc only arms (never quits); a second
+        // within 500 ms browses rewind.
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(0)), Action::None);
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), at(499)),
+            Action::BrowseRewind
+        );
+        // The window is consumed; the next Esc arms again, and
+        // 501 ms later is too late (re-arms instead of firing).
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(500)), Action::None);
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(1001)), Action::None);
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), at(1500)),
+            Action::BrowseRewind
+        );
+        // Any other accepted key resets the window.
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(2000)), Action::None);
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Left), at(2100)),
+            Action::None
+        );
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(2200)), Action::None);
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), at(2300)),
+            Action::BrowseRewind
+        );
+        // A session swap resets the window.
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(3000)), Action::None);
+        let mut session_override = None;
+        switch_ui_session(&mut app, &mut session_override, "other-session");
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(3100)), Action::None);
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), at(3200)),
+            Action::BrowseRewind
+        );
+        // A draft discards on a single Esc without quitting.
+        type_str(&mut app, "draft");
+        app.attach_image(std::path::PathBuf::from("/tmp/pic.png"));
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), at(4000)), Action::None);
+        assert_eq!(app.input(), "", "single Esc discards the draft");
+        assert!(app.attached_images.is_empty());
+        // Busy empty: first Esc arms, second within 500 ms interrupts.
         type_str(&mut app, "hi");
         app.handle_key(key(KeyCode::Enter));
         assert!(app.is_busy());
-        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Interrupt);
-        app.append_reply("done");
-        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+        let b0 = Instant::now();
+        assert_eq!(app.handle_key_at(key(KeyCode::Esc), b0), Action::None);
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), b0 + Duration::from_millis(499)),
+            Action::Interrupt
+        );
+        // Busy draft: single Esc discards it, turn keeps running.
+        type_str(&mut app, "busy draft");
+        assert_eq!(
+            app.handle_key_at(key(KeyCode::Esc), b0 + Duration::from_millis(600)),
+            Action::None
+        );
+        assert_eq!(app.input(), "");
+        assert!(app.is_busy(), "discard must not interrupt the turn");
     }
 
     fn start_pending_cron_claim(app: &mut App) {
@@ -24407,7 +24595,7 @@ mod tests {
         // Keyboard parity for the mouse-click detail toggle:
         // Alt+Down/Alt+Up focus a visible detail row,
         // Alt+Enter toggles only that row, Esc clears focus
-        // (idle), typing clears focus, busy Esc still interrupts.
+        // (idle), typing clears focus, busy Esc discards then interrupts.
         let alt = KeyModifiers::ALT;
         let mut app = App::new("default");
         app.transcript.push("You: hi".to_owned());
@@ -24465,9 +24653,21 @@ mod tests {
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.detail_focus, None, "typing drops focus");
         assert_eq!(app.input, "x");
-        // Busy Esc still interrupts even with a focus set.
+        // Busy Esc with a draft discards it first (even with a
+        // focus set); the discard does not arm the window, so
+        // the next empty Esc arms and the one after interrupts.
         app.begin_turn("busy now");
         app.detail_focus = Some(DetailRowId::Stored(1));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Action::None
+        );
+        assert_eq!(app.input(), "");
+        assert!(app.is_busy());
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Action::None
+        );
         assert_eq!(
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             Action::Interrupt
@@ -26546,14 +26746,29 @@ mod tests {
             "{}",
             joined(&app)
         );
-        // A plain temp dir is not a git repository.
-        let lines = worktree_list_lines(dir.path());
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("Not inside a git repository")),
-            "{lines:?}"
-        );
+        // A plain temp dir is not a git repository, unless the
+        // test TMPDIR itself sits inside a checkout (11.14
+        // integration fix: enclosing-repo discovery is covered
+        // by the ceiling regression in tests/cli.rs).
+        let enclosing_repo = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "--show-toplevel"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !enclosing_repo {
+            let lines = worktree_list_lines(dir.path());
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("Not inside a git repository")),
+                "{lines:?}"
+            );
+        }
     }
 
     #[test]
