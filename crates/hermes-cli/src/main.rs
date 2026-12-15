@@ -12833,10 +12833,75 @@ fn doctor_lock_is_contention(err: &hermes_cron::CronError) -> bool {
     }
 }
 
+/// FAIL detail for a port value that is unparseable or
+/// non-loopback. Fixed text: the raw offending value is never
+/// echoed into the doctor report.
+const DOCTOR_PORT_INVALID_DETAIL: &str =
+    "invalid or non-loopback bind; set a loopback address or port";
+
+/// One `doctor` port row from a single [`hermes_daemon::config::resolve_port`]
+/// outcome. Pure over the injected result (unit fixtures never
+/// depend on the host registry): a concrete validated loopback
+/// PASSes naming its resolved address and source, port 0 SKIPs as
+/// ephemeral, an invalid or non-loopback value FAILs with
+/// [`DOCTOR_PORT_INVALID_DETAIL`], and a typed registry failure
+/// FAILs with its scrubbed error text as-is. Performs no bind and
+/// no network probe.
+fn doctor_port_check(
+    key: &'static str,
+    result: hermes_daemon::DaemonResult<(Option<String>, hermes_daemon::config::PortSource)>,
+) -> DoctorCheck {
+    match result {
+        Err(err) => {
+            let detail = match &err {
+                hermes_daemon::DaemonError::InvalidBind { .. } => {
+                    DOCTOR_PORT_INVALID_DETAIL.to_owned()
+                }
+                _ => err.to_string(),
+            };
+            DoctorCheck {
+                name: key,
+                verdict: DoctorVerdict::Fail,
+                detail,
+            }
+        }
+        Ok((raw, source)) => {
+            let source_label = match source {
+                hermes_daemon::config::PortSource::Environment => "environment",
+                hermes_daemon::config::PortSource::Troll => "troll lease",
+                hermes_daemon::config::PortSource::Ephemeral => "ephemeral",
+            };
+            match hermes_daemon::config::parse_bind(key, raw) {
+                Err(_) => DoctorCheck {
+                    name: key,
+                    verdict: DoctorVerdict::Fail,
+                    detail: DOCTOR_PORT_INVALID_DETAIL.to_owned(),
+                },
+                Ok(addr) if !addr.ip().is_loopback() => DoctorCheck {
+                    name: key,
+                    verdict: DoctorVerdict::Fail,
+                    detail: DOCTOR_PORT_INVALID_DETAIL.to_owned(),
+                },
+                Ok(addr) if addr.port() == 0 => DoctorCheck {
+                    name: key,
+                    verdict: DoctorVerdict::Skip,
+                    detail: format!("ephemeral port {addr} via {source_label}"),
+                },
+                Ok(addr) => DoctorCheck {
+                    name: key,
+                    verdict: DoctorVerdict::Pass,
+                    detail: format!("{addr} via {source_label}"),
+                },
+            }
+        }
+    }
+}
+
 /// Real bare-`doctor` checks within this build's scope: profile
 /// home exists/writable, own `state.db` opens guard-respecting
 /// (read-only door), `config.yaml` parses, `.env` parses, writer
-/// lock free-or-held-named, model/provider resolves. Missing
+/// lock free-or-held-named, model/provider resolves, port registry
+/// binds resolve. Missing
 /// optional pieces SKIP (a fresh profile is not a failure);
 /// present-but-broken pieces FAIL. Creates nothing except the
 /// transient writable-probe file inside an existing profile home
@@ -13092,6 +13157,15 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
                 }
             }
         }
+    }
+
+    // Port registry binds resolve (validation only: no bind, no
+    // network probe, and `doctor --fix` never rewrites ports).
+    for key in ["PORT_GATEWAY", "PORT_DASHBOARD", "PORT_TUI_WS"] {
+        checks.push(doctor_port_check(
+            key,
+            hermes_daemon::config::resolve_port(key),
+        ));
     }
 
     checks
@@ -22629,7 +22703,24 @@ mod tests {
             state_db: home.join("state.db"),
             python_root: None,
         };
+        // Pin explicit ephemeral ports so the port rows skip
+        // instead of consulting the host troll lease, which may
+        // be broken on the test machine (04-I05 integration fix).
+        let port_keys = ["PORT_GATEWAY", "PORT_DASHBOARD", "PORT_TUI_WS"];
+        let saved_ports: Vec<Option<String>> =
+            port_keys.iter().map(|k| std::env::var(k).ok()).collect();
+        for key in port_keys {
+            // SAFETY: test-local env pin, restored below before asserts.
+            unsafe { std::env::set_var(key, "0") };
+        }
         let checks = doctor_checks(&paths);
+        for (key, saved) in port_keys.iter().zip(saved_ports) {
+            match saved {
+                // SAFETY: restoring this test's own env pins.
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+        }
         assert!(
             checks.iter().all(|c| c.verdict != DoctorVerdict::Fail),
             "fresh profile must not fail: {:?}",
@@ -22702,6 +22793,115 @@ mod tests {
         assert_eq!(verdict("config"), DoctorVerdict::Pass);
         assert_eq!(verdict("env"), DoctorVerdict::Pass);
         assert_eq!(verdict("writer_lock"), DoctorVerdict::Pass);
+    }
+
+    #[test]
+    fn doctor_port_reports_invalid_and_registry_failure() {
+        use hermes_daemon::config::PortSource;
+
+        // Concrete loopback port passes naming address and source.
+        let pass = doctor_port_check(
+            "PORT_GATEWAY",
+            Ok((Some("10001".to_owned()), PortSource::Environment)),
+        );
+        assert_eq!(pass.name, "PORT_GATEWAY");
+        assert_eq!(pass.verdict, DoctorVerdict::Pass);
+        assert!(
+            pass.detail.contains("127.0.0.1:10001"),
+            "address: {}",
+            pass.detail
+        );
+        assert!(
+            pass.detail.contains("environment"),
+            "source: {}",
+            pass.detail
+        );
+
+        // Troll-sourced concrete loopback also passes.
+        let troll_pass = doctor_port_check(
+            "PORT_TUI_WS",
+            Ok((Some("127.0.0.1:10003".to_owned()), PortSource::Troll)),
+        );
+        assert_eq!(troll_pass.verdict, DoctorVerdict::Pass);
+        assert!(
+            troll_pass.detail.contains("127.0.0.1:10003"),
+            "{}",
+            troll_pass.detail
+        );
+        assert!(
+            troll_pass.detail.contains("troll"),
+            "source: {}",
+            troll_pass.detail
+        );
+
+        // Non-loopback fails with fixed guidance; raw bind not echoed.
+        let invalid = doctor_port_check(
+            "PORT_GATEWAY",
+            Ok((Some("0.0.0.0:10001".to_owned()), PortSource::Environment)),
+        );
+        assert_eq!(invalid.verdict, DoctorVerdict::Fail);
+        assert_eq!(
+            invalid.detail,
+            "invalid or non-loopback bind; set a loopback address or port"
+        );
+
+        // Unparseable value fails the same scrubbed way.
+        let garbage = doctor_port_check(
+            "PORT_DASHBOARD",
+            Ok((Some("not-a-port".to_owned()), PortSource::Environment)),
+        );
+        assert_eq!(garbage.verdict, DoctorVerdict::Fail);
+        assert_eq!(
+            garbage.detail,
+            "invalid or non-loopback bind; set a loopback address or port"
+        );
+
+        // Typed invalid-bind error (e.g. non-Unicode env value) too.
+        let non_unicode = doctor_port_check(
+            "PORT_GATEWAY",
+            Err(hermes_daemon::DaemonError::InvalidBind {
+                var: "PORT_GATEWAY".to_owned(),
+                value: "<non-Unicode>".to_owned(),
+                detail: "environment value is not valid Unicode".to_owned(),
+            }),
+        );
+        assert_eq!(non_unicode.verdict, DoctorVerdict::Fail);
+        assert_eq!(
+            non_unicode.detail,
+            "invalid or non-loopback bind; set a loopback address or port"
+        );
+
+        // Missing troll tool resolves ephemeral: SKIP, not PASS/FAIL.
+        let missing = doctor_port_check("PORT_GATEWAY", Ok((None, PortSource::Ephemeral)));
+        assert_eq!(missing.verdict, DoctorVerdict::Skip);
+        assert!(
+            missing.detail.contains("ephemeral port"),
+            "{}",
+            missing.detail
+        );
+
+        // Explicit port 0 is ephemeral too.
+        let zero = doctor_port_check(
+            "PORT_DASHBOARD",
+            Ok((Some("0".to_owned()), PortSource::Environment)),
+        );
+        assert_eq!(zero.verdict, DoctorVerdict::Skip);
+        assert!(zero.detail.contains("ephemeral port"), "{}", zero.detail);
+
+        // Failed registry fails with the scrubbed error text as-is.
+        let failed = doctor_port_check(
+            "PORT_GATEWAY",
+            Err(hermes_daemon::DaemonError::PortRegistry {
+                key: "PORT_GATEWAY".to_owned(),
+                reason: "exit status 17".to_owned(),
+            }),
+        );
+        assert_eq!(failed.verdict, DoctorVerdict::Fail);
+        assert_eq!(
+            failed.detail,
+            "PORT_GATEWAY: troll port lookup failed (exit status 17); \
+             run troll env hermes-agent-rs or set PORT_GATEWAY"
+        );
     }
 
     #[test]
