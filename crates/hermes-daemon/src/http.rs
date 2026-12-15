@@ -45,7 +45,7 @@ pub struct HealthBody {
     pub status: String,
     /// Serving component id.
     pub platform: String,
-    /// Release version.
+    /// Repository release version.
     pub version: String,
 }
 
@@ -53,7 +53,7 @@ fn health_body(platform: &str) -> HealthBody {
     HealthBody {
         status: "ok".to_owned(),
         platform: platform.to_owned(),
-        version: hermes_update::selfupdate::workspace_version(),
+        version: include_str!("../../../VERSION").trim().to_owned(),
     }
 }
 
@@ -771,14 +771,13 @@ mod tests {
         let base = serve_on_ephemeral(gateway_router(test_state())).await;
         let client = reqwest::Client::new();
 
-        let health: serde_json::Value = client
+        let resp = client
             .get(format!("{base}/health"))
             .send()
             .await
-            .expect("health ok")
-            .json()
-            .await
-            .expect("health json");
+            .expect("health ok");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let health: serde_json::Value = resp.json().await.expect("health json");
         assert_eq!(health["status"], "ok");
         assert_eq!(health["platform"], "hermes-agent");
         assert_eq!(health["version"], include_str!("../../../VERSION").trim());
@@ -794,6 +793,23 @@ mod tests {
         assert_eq!(detailed["gateway_state"], "running");
         assert_eq!(detailed["gateway_running"], true);
         assert_eq!(detailed["version"], include_str!("../../../VERSION").trim());
+    }
+
+    #[tokio::test]
+    async fn dashboard_health_reports_repository_version() {
+        let base = serve_on_ephemeral(dashboard_router(test_state())).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("health ok");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let health: serde_json::Value = resp.json().await.expect("health json");
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["platform"], "hermes-dashboard");
+        assert_eq!(health["version"], include_str!("../../../VERSION").trim());
     }
 
     #[tokio::test]
