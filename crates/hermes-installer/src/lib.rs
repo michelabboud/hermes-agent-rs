@@ -35,6 +35,7 @@ pub mod error;
 pub mod extract;
 pub mod install;
 pub mod manifest;
+pub mod service_manager;
 pub mod transport;
 pub mod units;
 
