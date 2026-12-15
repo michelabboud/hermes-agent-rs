@@ -2691,25 +2691,20 @@ fn configured_computer_use_backend(config: &Map<String, Value>) -> String {
         .to_owned()
 }
 
-/// `GET /api/tools/computer-use/status` — upstream
-/// `computer_use_status` (`tools/computer_use/permissions.py:85`)
-/// for the requested profile: binary resolution, `--version`,
+/// Computer-use status snapshot for one profile home — the shared
+/// probe behind `GET /api/tools/computer-use/status` and the CLI
+/// `computer-use status`/`doctor`/`permissions status` verbs
+/// (upstream `computer_use_status`,
+/// `tools/computer_use/permissions.py:85`): binary resolution
+/// (`HERMES_CUA_DRIVER_CMD` via [`cua_driver_binary`]), `--version`,
 /// `doctor --json` health (readiness off macOS), and macOS TCC
 /// booleans from `permissions status --json`. A non-default
 /// `computer_use.backend` has no provider this daemon can load, so
-/// it answers the upstream lookup-failure error shape.
-pub async fn get_computer_use_status(
-    State(state): State<DashboardState>,
-    uri: axum::http::Uri,
-) -> Response {
-    let home = match query_home(&state, &uri) {
-        Ok(h) => h,
-        Err(e) => return e,
-    };
-    let config = match read_config(&home) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
+/// the snapshot carries the upstream lookup-failure error shape in
+/// its `error` field instead of probing cua-driver. Each call runs
+/// the probe set exactly once; callers must not re-probe.
+pub fn computer_use_status_at(home: &Path) -> Result<Value, String> {
+    let config = read_config_map(home)?;
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -2767,10 +2762,10 @@ pub async fn get_computer_use_status(
              or pick a backend with `hermes tools`.",
             available.join(", ")
         ));
-        return Json(out).into_response();
+        return Ok(out);
     }
     let Some(binary) = binary else {
-        return Json(out).into_response();
+        return Ok(out);
     };
     if let Some(version) =
         run_probe_output(&binary, &["--version"], std::time::Duration::from_secs(5))
@@ -2821,7 +2816,27 @@ pub async fn get_computer_use_status(
     } else if let Some((ok, _checks)) = doctor {
         out["ready"] = json!(ok);
     }
-    Json(out).into_response()
+    Ok(out)
+}
+
+/// `GET /api/tools/computer-use/status` — the authorization and
+/// profile-resolution wrapper (`query_home`) around
+/// [`computer_use_status_at`]. The probe spawns bounded
+/// synchronous subprocesses, so it runs on a blocking thread
+/// instead of occupying the dashboard executor.
+pub async fn get_computer_use_status(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    match tokio::task::spawn_blocking(move || computer_use_status_at(&home)).await {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(e)) => server_err(e),
+        Err(e) => server_err(format!("computer-use status probe join: {e}")),
+    }
 }
 
 pub async fn grant_computer_use_permissions() -> Response {
@@ -7558,6 +7573,8 @@ mod tests {
                 .await,
         )
         .await;
+        // The shared snapshot the CLI verbs consume probes the same.
+        let direct = computer_use_status_at(dir.path()).expect("direct snapshot");
         // A bogus override resolves to nothing: installed flips back.
         // SAFETY: see the PATH_LOCK note at the first mutation.
         unsafe {
@@ -7586,6 +7603,7 @@ mod tests {
             assert_eq!(found["ready"], true, "{found}");
         }
         assert_eq!(missing["installed"], false, "{missing}");
+        assert_eq!(direct, found, "{direct}");
     }
 
     fn write_plugin_fixture(home: &Path) -> PathBuf {

@@ -7,7 +7,10 @@
 //! named refusal (the 11.1 prescan/`longtail_unavailable` floor):
 //! nothing prints success for work no backing store performed.
 //! `pets` local verbs run over `crate::pets`; its gallery and
-//! renderer verbs refuse by name.
+//! renderer verbs refuse by name. `computer-use` probe verbs
+//! (`status`/`doctor`/`permissions status`) share the dashboard
+//! snapshot (`hermes_daemon::dashboard_api_ext::computer_use_status_at`);
+//! install, permission grants, and the screen runtime refuse by name.
 //! Integration wires the clap arms; the `run_*` signatures below
 //! are the contract (`run_<cmd>(profile, args)` resolving paths,
 //! `run_<cmd>_at_home(home, args)` doing the work in tests).
@@ -1047,7 +1050,7 @@ const EGRESS_REASON: &str = "the iron-proxy egress firewall (managed binary inst
 const BROWSER_CLOSE_REASON: &str = "closing the browser that locks your real profile has no Rust backing surface in this build (the browser supervisor only reaps browsers Hermes itself launched; there is no real-profile detect/close surface)";
 const BROWSER_EXPORT_REASON: &str = "real-profile sign-in export needs the Desktop real-profile CDP snapshot surface, which is not ported in this build (cookie values are never printed by this CLI)";
 const CONNECTORS_REASON: &str = "hosted Nous Portal connector accounts have no Rust portal client in this build (list/connect/rename/remove all run through the Portal gateway with a minted portal identity)";
-const COMPUTER_USE_REASON: &str = "cua-driver install/status/doctor, TCC permission grants, and the Bot Desktop screen runtime are not ported in this build (hermes-browser speaks the CUA wire protocol to an already-running driver only)";
+const COMPUTER_USE_REASON: &str = "cua-driver install, TCC permission grants, and the Bot Desktop screen runtime are not ported in this build (status/doctor probe the configured driver via the shared dashboard snapshot; hermes-browser speaks the CUA wire protocol to an already-running driver only)";
 const PETS_REASON: &str = "the petdex gallery manifest, gallery install, and pet renderer are not ported in this build (local `pets list --installed`/`select`/`off`/`scale` only read already-installed pets under the profile `pets/` directory)";
 const PLUGINS_REASON: &str = "plugin catalog/registry management is not wired in this build (provider plugins are not loaded by this build)";
 const PLUGINS_TOGGLE_REASON: &str = "the interactive plugin toggle (bare `hermes plugins`) is not available in this build (interactive toggle unavailable; use a named verb such as `hermes plugins list`)";
@@ -1064,7 +1067,11 @@ fn refusal_reason(cmd: &str, verb: &str) -> &'static str {
         ("secrets", _) => SECRETS_REASON,
         ("egress", _) => EGRESS_REASON,
         ("connectors", _) => CONNECTORS_REASON,
-        ("computer-use", _) => COMPUTER_USE_REASON,
+        (
+            "computer-use",
+            "install" | "permissions grant" | "screen status" | "screen start" | "screen stop"
+            | "screen install",
+        ) => COMPUTER_USE_REASON,
         ("pets", "list" | "install" | "show" | "remove" | "doctor") => PETS_REASON,
         ("plugins", _) => PLUGINS_REASON,
         _ => "this subcommand is not implemented in the Rust build yet",
@@ -1525,7 +1532,9 @@ fn connectors_verb(args: &ConnectorsArgs) -> Option<&'static str> {
 
 // --- computer-use (+ screen) -------------------------------------------------
 
-/// `hermes computer-use` arguments (all refused; see module docs).
+/// `hermes computer-use` arguments (the probe verbs run over the
+/// shared dashboard snapshot; install/grant/screen refuse — see
+/// module docs).
 #[derive(Args, Debug)]
 pub(crate) struct ComputerUseArgs {
     #[command(subcommand)]
@@ -1610,10 +1619,225 @@ pub(crate) enum ComputerUseScreenCommand {
     },
 }
 
-/// `hermes computer-use` — refused by name (no cua-driver runtime).
-/// Bare `computer-use`, bare `permissions`, and bare `screen`
-/// print help and exit 0 upstream.
-pub(crate) fn run_computer_use(_profile: &str, args: ComputerUseArgs) -> ExitCode {
+/// Which `computer-use` probe verb is reporting. All three read
+/// the one shared dashboard snapshot; they differ only in which
+/// lines they print.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComputerUseProbe {
+    Status,
+    Doctor,
+    PermissionsStatus,
+}
+
+/// The readiness gate every probe verb shares: success only for a
+/// valid `ready: true`; false or unknown (null) readiness exits 1.
+fn computer_use_ready(snapshot: &Value) -> bool {
+    snapshot.get("ready").and_then(Value::as_bool) == Some(true)
+}
+
+fn computer_use_health_word(snapshot: &Value) -> &'static str {
+    match snapshot.get("ready").and_then(Value::as_bool) {
+        Some(true) => "ready",
+        Some(false) => "not ready",
+        None => "unknown",
+    }
+}
+
+fn computer_use_tcc_word(granted: Option<bool>) -> &'static str {
+    match granted {
+        Some(true) => "granted",
+        Some(false) => "not granted",
+        None => "unknown",
+    }
+}
+
+/// Flatten probe-supplied text for terminal display: control
+/// characters (ANSI escapes, newlines) become spaces and
+/// whitespace collapses, so a driver report cannot forge
+/// terminal lines (house pattern, cf. `crate::pets`).
+fn clean_probe_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Doctor checks kept after the `--include`/`--skip` label filters
+/// (empty include keeps every check). Filtering is local to the
+/// already-probed snapshot: one CLI call never spawns two probes.
+fn computer_use_filtered_checks(
+    checks: &[Value],
+    include: &[String],
+    skip: &[String],
+) -> Vec<Value> {
+    checks
+        .iter()
+        .filter(|check| {
+            let label = check.get("label").and_then(Value::as_str).unwrap_or("");
+            (include.is_empty() || include.iter().any(|name| name == label))
+                && !skip.iter().any(|name| name == label)
+        })
+        .cloned()
+        .collect()
+}
+
+fn computer_use_header_lines(snapshot: &Value) -> Vec<String> {
+    let version = snapshot
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.is_empty());
+    let platform = snapshot
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    vec![
+        format!(
+            "cua-driver: {}",
+            clean_probe_text(version.unwrap_or("installed"))
+        ),
+        format!("platform: {platform}"),
+        format!("health: {}", computer_use_health_word(snapshot)),
+    ]
+}
+
+/// macOS TCC results, shown only on darwin (the only platform the
+/// snapshot probes permissions on).
+fn computer_use_tcc_lines(snapshot: &Value) -> Vec<String> {
+    if snapshot.get("platform").and_then(Value::as_str) != Some("darwin") {
+        return Vec::new();
+    }
+    vec![
+        format!(
+            "Accessibility: {}",
+            computer_use_tcc_word(snapshot.get("accessibility").and_then(Value::as_bool))
+        ),
+        format!(
+            "Screen Recording: {}",
+            computer_use_tcc_word(snapshot.get("screen_recording").and_then(Value::as_bool))
+        ),
+    ]
+}
+
+fn computer_use_error_line(snapshot: &Value) -> Option<String> {
+    snapshot
+        .get("error")
+        .and_then(Value::as_str)
+        .map(clean_probe_text)
+        .filter(|error| !error.is_empty())
+}
+
+/// Non-JSON `status`/`permissions status` lines over one snapshot.
+/// No binary and no config error prints the install hint; a
+/// plugin backend or a failed permissions probe surfaces its
+/// honest `error` text instead of pretending cua-driver applies.
+fn computer_use_snapshot_lines(snapshot: &Value) -> Vec<String> {
+    let installed = snapshot.get("installed").and_then(Value::as_bool) == Some(true);
+    if !installed {
+        return match computer_use_error_line(snapshot) {
+            Some(error) => vec![error],
+            None => vec![
+                "cua-driver: not installed".into(),
+                "  Run: hermes computer-use install".into(),
+            ],
+        };
+    }
+    let mut lines = computer_use_header_lines(snapshot);
+    lines.extend(computer_use_tcc_lines(snapshot));
+    if let Some(error) = computer_use_error_line(snapshot) {
+        lines.push(error);
+    }
+    lines
+}
+
+/// Non-JSON `doctor` lines: the header plus the actual
+/// `cua-doctor` checks from the snapshot (label-filtered), so a
+/// malformed doctor report reads as no checks, never as healthy.
+fn computer_use_doctor_lines(snapshot: &Value, include: &[String], skip: &[String]) -> Vec<String> {
+    let installed = snapshot.get("installed").and_then(Value::as_bool) == Some(true);
+    if !installed {
+        return computer_use_snapshot_lines(snapshot);
+    }
+    let mut lines = computer_use_header_lines(snapshot);
+    let checks = snapshot
+        .get("checks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let shown = computer_use_filtered_checks(&checks, include, skip);
+    if shown.is_empty() {
+        lines.push("doctor: no checks reported".into());
+    } else {
+        for check in &shown {
+            let text =
+                |key: &str| clean_probe_text(check.get(key).and_then(Value::as_str).unwrap_or(""));
+            let mut line = format!("  {}: {}", text("label"), text("status"));
+            let message = text("message");
+            if !message.is_empty() {
+                line.push_str(&format!(" — {message}"));
+            }
+            lines.push(line);
+        }
+    }
+    lines.extend(computer_use_tcc_lines(snapshot));
+    if let Some(error) = computer_use_error_line(snapshot) {
+        lines.push(error);
+    }
+    lines
+}
+
+/// One probe report for `home`: the printed lines plus the exit
+/// code (success only when readiness is validly true). The
+/// snapshot is probed exactly once; `--json` prints it unchanged
+/// (doctor filters narrow its `checks` locally), so the fields
+/// match the dashboard response field for field.
+pub(crate) fn computer_use_report_at_home(
+    home: &Path,
+    probe: ComputerUseProbe,
+    json: bool,
+    include: &[String],
+    skip: &[String],
+) -> Result<(Vec<String>, ExitCode), String> {
+    let snapshot = hermes_daemon::dashboard_api_ext::computer_use_status_at(home)?;
+    let code = if computer_use_ready(&snapshot) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    };
+    if json {
+        let shown = if probe == ComputerUseProbe::Doctor
+            && (!include.is_empty() || !skip.is_empty())
+        {
+            let checks = snapshot
+                .get("checks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut shown = snapshot.clone();
+            shown["checks"] = Value::Array(computer_use_filtered_checks(&checks, include, skip));
+            shown
+        } else {
+            snapshot
+        };
+        let text = serde_json::to_string_pretty(&shown).map_err(|e| e.to_string())?;
+        return Ok((vec![text], code));
+    }
+    let lines = if probe == ComputerUseProbe::Doctor {
+        computer_use_doctor_lines(&snapshot, include, skip)
+    } else {
+        computer_use_snapshot_lines(&snapshot)
+    };
+    Ok((lines, code))
+}
+
+/// `hermes computer-use` at the selected profile. The probe verbs
+/// (`status`, `doctor`, `permissions status`) run over the shared
+/// dashboard snapshot; install, permission grants, and the screen
+/// lifecycle refuse by name without touching the profile. Bare
+/// `computer-use`, bare `permissions`, and bare `screen` print
+/// help and exit 0 upstream.
+pub(crate) fn run_computer_use(profile: &str, args: ComputerUseArgs) -> ExitCode {
     match &args.command {
         None => return print_head_help(&["computer-use"], ExitCode::SUCCESS),
         Some(ComputerUseCommand::Permissions(inner)) if inner.command.is_none() => {
@@ -1623,6 +1847,83 @@ pub(crate) fn run_computer_use(_profile: &str, args: ComputerUseArgs) -> ExitCod
             return print_head_help(&["computer-use", "screen"], ExitCode::SUCCESS);
         }
         _ => {}
+    }
+    let probe = match &args.command {
+        Some(ComputerUseCommand::Status) | Some(ComputerUseCommand::Doctor { .. }) => true,
+        Some(ComputerUseCommand::Permissions(inner)) => {
+            matches!(
+                inner.command,
+                Some(ComputerUsePermissionsCommand::Status { .. })
+            )
+        }
+        _ => false,
+    };
+    if !probe {
+        return match computer_use_verb(&args) {
+            Some(verb) => refuse("computer-use", &verb, COMPUTER_USE_REASON),
+            None => print_head_help(&["computer-use"], ExitCode::SUCCESS),
+        };
+    }
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_computer_use_at_home(&paths.profile_home, args)
+}
+
+/// `hermes computer-use` over one profile home.
+pub(crate) fn run_computer_use_at_home(home: &Path, args: ComputerUseArgs) -> ExitCode {
+    match &args.command {
+        None => return print_head_help(&["computer-use"], ExitCode::SUCCESS),
+        Some(ComputerUseCommand::Permissions(inner)) if inner.command.is_none() => {
+            return print_head_help(&["computer-use", "permissions"], ExitCode::SUCCESS);
+        }
+        Some(ComputerUseCommand::Screen(inner)) if inner.command.is_none() => {
+            return print_head_help(&["computer-use", "screen"], ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+    let probe = match &args.command {
+        Some(ComputerUseCommand::Status) => {
+            Some((ComputerUseProbe::Status, false, Vec::new(), Vec::new()))
+        }
+        Some(ComputerUseCommand::Doctor {
+            include,
+            skip,
+            json,
+        }) => Some((
+            ComputerUseProbe::Doctor,
+            *json,
+            include.clone(),
+            skip.clone(),
+        )),
+        Some(ComputerUseCommand::Permissions(inner)) => match &inner.command {
+            Some(ComputerUsePermissionsCommand::Status { json }) => Some((
+                ComputerUseProbe::PermissionsStatus,
+                *json,
+                Vec::new(),
+                Vec::new(),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((probe, json, include, skip)) = probe {
+        return match computer_use_report_at_home(home, probe, json, &include, &skip) {
+            Ok((lines, code)) => {
+                for line in &lines {
+                    println!("{line}");
+                }
+                code
+            }
+            Err(e) => {
+                eprintln!("✗ {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     match computer_use_verb(&args) {
         Some(verb) => refuse("computer-use", &verb, COMPUTER_USE_REASON),
@@ -2430,9 +2731,6 @@ mod tests {
             ("connectors", "rename"),
             ("connectors", "disconnect"),
             ("computer-use", "install"),
-            ("computer-use", "status"),
-            ("computer-use", "doctor"),
-            ("computer-use", "permissions status"),
             ("computer-use", "permissions grant"),
             ("computer-use", "screen status"),
             ("computer-use", "screen start"),
@@ -2955,5 +3253,308 @@ mod tests {
             assert!(!line.contains(secret), "secret leaked in {line}");
             assert!(!line.contains("tok-secret"), "secret leaked in {line}");
         }
+    }
+
+    /// F19: the CLI status/doctor/permissions-status verbs report
+    /// the same snapshot the dashboard serves
+    /// (`computer_use_status_at`), one probe per call: success only
+    /// for valid readiness, exit 1 on a malformed report, the
+    /// two-line hint when no binary resolves, and the honest
+    /// config error for a plugin backend. Install/grant/screen
+    /// stay refused. Env mutation is serialized and restored
+    /// before any assertion probes again.
+    #[cfg(unix)]
+    #[test]
+    fn computer_use_text_lines_strip_control_characters() {
+        let snapshot = serde_json::json!({
+            "installed": true,
+            "version": "0.20.0\u{1b}[31m\nForged version",
+            "platform": "linux",
+            "checks": [
+                {"label": "driver\u{1b}", "status": "ok", "message": "fine\nForged line"}
+            ],
+            "error": "backend bad\u{7}name"
+        });
+        let lines = computer_use_doctor_lines(&snapshot, &[], &[]);
+        let joined = lines.join("\n");
+        assert!(
+            joined.chars().all(|c| !c.is_control() || c == '\n'),
+            "no control characters survive in text lines: {lines:?}"
+        );
+        assert!(
+            joined.contains("cua-driver: 0.20.0 [31m Forged version"),
+            "{lines:?}"
+        );
+        assert!(
+            joined.contains("driver: ok — fine Forged line"),
+            "{lines:?}"
+        );
+        assert!(joined.contains("backend bad name"), "{lines:?}");
+    }
+
+    #[test]
+    fn cua_cli_reports_existing_dashboard_probe() {
+        use std::os::unix::fs::PermissionsExt as _;
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("profile dir");
+        let bin = dir.path().join("cua-driver");
+        let calls = dir.path().join("calls.log");
+        let write_driver = |doctor_out: &str| {
+            let script = concat!(
+                "#!/bin/sh\n",
+                "printf '%s\\n' \"$*\" >> '__CALLS__'\n",
+                "if [ \"$1\" = \"--version\" ]; then echo \"cua-driver 0.20.0\"; exit 0; fi\n",
+                "if [ \"$1\" = \"doctor\" ]; then echo '__DOCTOR__'; exit 0; fi\n",
+                "exit 1\n",
+            )
+            .replace("__CALLS__", &calls.display().to_string())
+            .replace("__DOCTOR__", doctor_out);
+            std::fs::write(&bin, script).expect("fake driver");
+            let mut mode = std::fs::metadata(&bin).expect("meta").permissions();
+            mode.set_mode(0o755);
+            std::fs::set_permissions(&bin, mode).expect("chmod");
+        };
+        let call_count = |needle: &str| -> usize {
+            std::fs::read_to_string(&calls)
+                .map(|text| text.lines().filter(|line| *line == needle).count())
+                .unwrap_or(0)
+        };
+        let old_override = std::env::var_os("HERMES_CUA_DRIVER_CMD");
+        // SAFETY: ENV_LOCK serializes this test's env mutation and
+        // the original is restored below before the guard drops.
+        unsafe {
+            std::env::set_var("HERMES_CUA_DRIVER_CMD", &bin);
+        }
+        // Ready driver.
+        write_driver(r#"{"ok":true,"probes":[{"label":"driver","status":"ok","message":"fine"}]}"#);
+        let _ = std::fs::remove_file(&calls);
+        let status_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Status, false, &[], &[])
+                .expect("status report");
+        let status_doctor_calls = call_count("doctor --json");
+        let status_version_calls = call_count("--version");
+        let _ = std::fs::remove_file(&calls);
+        let doctor_json_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Doctor, true, &[], &[])
+                .expect("doctor json report");
+        let doctor_json_calls = call_count("doctor --json");
+        let perm_json_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::PermissionsStatus, true, &[], &[])
+                .expect("permissions json report");
+        let doctor_lines_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Doctor, false, &[], &[])
+                .expect("doctor lines report");
+        let filtered_in_report = computer_use_report_at_home(
+            &home,
+            ComputerUseProbe::Doctor,
+            true,
+            &["driver".to_owned()],
+            &[],
+        )
+        .expect("doctor include report");
+        let filtered_out_report = computer_use_report_at_home(
+            &home,
+            ComputerUseProbe::Doctor,
+            true,
+            &["nope".to_owned()],
+            &[],
+        )
+        .expect("doctor include-miss report");
+        // Malformed doctor report: no usable readiness.
+        write_driver("not-json");
+        let malformed_status_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Status, false, &[], &[])
+                .expect("malformed status report");
+        let malformed_doctor_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Doctor, true, &[], &[])
+                .expect("malformed doctor report");
+        // No binary resolves.
+        // SAFETY: see the ENV_LOCK note at the first mutation.
+        unsafe {
+            std::env::set_var("HERMES_CUA_DRIVER_CMD", "/nonexistent/cua-driver");
+        }
+        let missing_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Status, false, &[], &[])
+                .expect("missing report");
+        // Plugin backend selected by config: honest error, not the
+        // not-installed hint.
+        write_driver(r#"{"ok":true,"probes":[{"label":"driver","status":"ok","message":"fine"}]}"#);
+        // SAFETY: see the ENV_LOCK note at the first mutation.
+        unsafe {
+            std::env::set_var("HERMES_CUA_DRIVER_CMD", &bin);
+        }
+        write_config(&home, "computer_use:\n  backend: other\n");
+        let plugin_report =
+            computer_use_report_at_home(&home, ComputerUseProbe::Status, false, &[], &[])
+                .expect("plugin report");
+        let install_code = run_computer_use_at_home(
+            &home,
+            ComputerUseArgs {
+                command: Some(ComputerUseCommand::Install { upgrade: false }),
+            },
+        );
+        let grant_code = run_computer_use_at_home(
+            &home,
+            ComputerUseArgs {
+                command: Some(ComputerUseCommand::Permissions(
+                    ComputerUsePermissionsArgs {
+                        command: Some(ComputerUsePermissionsCommand::Grant),
+                    },
+                )),
+            },
+        );
+        let screen_code = run_computer_use_at_home(
+            &home,
+            ComputerUseArgs {
+                command: Some(ComputerUseCommand::Screen(ComputerUseScreenArgs {
+                    command: Some(ComputerUseScreenCommand::Status { json: false }),
+                })),
+            },
+        );
+        // SAFETY: see the ENV_LOCK note at the first mutation.
+        unsafe {
+            match old_override {
+                Some(value) => std::env::set_var("HERMES_CUA_DRIVER_CMD", value),
+                None => std::env::remove_var("HERMES_CUA_DRIVER_CMD"),
+            }
+        }
+        // Ready driver: same fields as the dashboard fixture.
+        let parse = |report: &(Vec<String>, ExitCode)| -> Value {
+            serde_json::from_str(&report.0.join("\n")).expect("snapshot json")
+        };
+        let doctor_value = parse(&doctor_json_report);
+        let mut keys: Vec<&str> = doctor_value
+            .as_object()
+            .expect("snapshot object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "accessibility",
+                "can_grant",
+                "checks",
+                "error",
+                "installed",
+                "platform",
+                "platform_supported",
+                "ready",
+                "screen_recording",
+                "screen_recording_capturable",
+                "source",
+                "version",
+            ],
+            "{doctor_value}"
+        );
+        assert_eq!(doctor_value["installed"], true, "{doctor_value}");
+        assert_eq!(
+            doctor_value["version"], "cua-driver 0.20.0",
+            "{doctor_value}"
+        );
+        assert_eq!(
+            doctor_value["checks"][0]["label"], "driver",
+            "{doctor_value}"
+        );
+        assert_eq!(parse(&perm_json_report), doctor_value);
+        let ready = doctor_value["ready"].as_bool();
+        assert_eq!(
+            doctor_json_report.1 == ExitCode::SUCCESS,
+            ready == Some(true)
+        );
+        assert_eq!(perm_json_report.1 == ExitCode::SUCCESS, ready == Some(true));
+        if std::env::consts::OS != "macos" {
+            assert_eq!(ready, Some(true), "{doctor_value}");
+        }
+        let health_line = match ready {
+            Some(true) => "health: ready",
+            Some(false) => "health: not ready",
+            None => "health: unknown",
+        };
+        assert!(
+            status_report.0.iter().any(|line| line == health_line),
+            "{:?}",
+            status_report.0
+        );
+        assert!(
+            status_report
+                .0
+                .iter()
+                .any(|line| line.starts_with("platform: ")),
+            "{:?}",
+            status_report.0
+        );
+        assert_eq!(status_report.1 == ExitCode::SUCCESS, ready == Some(true));
+        assert_eq!(status_doctor_calls, 1, "one doctor probe per status call");
+        assert_eq!(status_version_calls, 1, "one version probe per status call");
+        assert_eq!(doctor_json_calls, 1, "one doctor probe per doctor call");
+        assert!(
+            doctor_lines_report
+                .0
+                .iter()
+                .any(|line| line.contains("driver")
+                    && line.contains("ok")
+                    && line.contains("fine")),
+            "{:?}",
+            doctor_lines_report.0
+        );
+        assert_eq!(
+            parse(&filtered_in_report)["checks"]
+                .as_array()
+                .expect("checks")
+                .len(),
+            1
+        );
+        assert_eq!(
+            parse(&filtered_out_report)["checks"]
+                .as_array()
+                .expect("checks")
+                .len(),
+            0
+        );
+        // Malformed report: readiness unknown, never success.
+        let malformed_value = parse(&malformed_doctor_report);
+        assert_eq!(malformed_value["installed"], true, "{malformed_value}");
+        assert!(malformed_value["ready"].is_null(), "{malformed_value}");
+        assert_eq!(
+            malformed_value["checks"].as_array().expect("checks").len(),
+            0,
+            "{malformed_value}"
+        );
+        assert_eq!(malformed_doctor_report.1, ExitCode::FAILURE);
+        assert_eq!(malformed_status_report.1, ExitCode::FAILURE);
+        assert!(
+            malformed_status_report
+                .0
+                .iter()
+                .any(|line| line == "health: unknown"),
+            "{:?}",
+            malformed_status_report.0
+        );
+        // No binary: the exact two-line hint, exit 1.
+        assert_eq!(
+            missing_report.0,
+            [
+                "cua-driver: not installed",
+                "  Run: hermes computer-use install"
+            ]
+        );
+        assert_eq!(missing_report.1, ExitCode::FAILURE);
+        // Plugin backend: the honest config error, exit 1.
+        assert_eq!(plugin_report.0.len(), 1, "{:?}", plugin_report.0);
+        assert!(
+            plugin_report.0[0].contains("computer_use.backend is 'other'"),
+            "{:?}",
+            plugin_report.0
+        );
+        assert_eq!(plugin_report.1, ExitCode::FAILURE);
+        // Lifecycle verbs stay refused by name.
+        assert_eq!(install_code, ExitCode::FAILURE);
+        assert_eq!(grant_code, ExitCode::FAILURE);
+        assert_eq!(screen_code, ExitCode::FAILURE);
     }
 }
