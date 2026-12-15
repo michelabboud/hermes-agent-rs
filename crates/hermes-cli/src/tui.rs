@@ -20544,6 +20544,20 @@ async fn run_compress_task(
     keep_rows: Option<usize>,
     tx: mpsc::Sender<String>,
 ) {
+    run_compress_task_inner(ctx, focus, keep_rows, None, tx).await;
+}
+
+/// `run_compress_task` with the summary transport injected at the
+/// summary call (tests pass a fake). `None` builds the chat
+/// transport at the same point the task always has, after the
+/// stored window is read.
+async fn run_compress_task_inner(
+    ctx: ChatContext,
+    focus: Option<String>,
+    keep_rows: Option<usize>,
+    transport_override: Option<Arc<dyn hermes_llm::Transport>>,
+    tx: mpsc::Sender<String>,
+) {
     let session_id = hermes_contracts::SessionId::new(ctx.session_id.clone());
     let reader =
         match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
@@ -20586,12 +20600,15 @@ async fn run_compress_task(
     }
     let prompt = compress_prompt_for(&excerpt, focus.as_deref());
     let model = ctx.model.clone();
-    let transport = match super::chat_transport_for(&ctx, None) {
-        Ok(transport) => transport,
-        Err(e) => {
-            let _ = tx.send(format!("Compression failed: {e}")).await;
-            return;
-        }
+    let transport = match transport_override {
+        Some(transport) => transport,
+        None => match super::chat_transport_for(&ctx, None) {
+            Ok(transport) => transport,
+            Err(e) => {
+                let _ = tx.send(format!("Compression failed: {e}")).await;
+                return;
+            }
+        },
     };
     let request = hermes_llm::NormalizedRequest::new(
         model,
@@ -20604,6 +20621,16 @@ async fn run_compress_task(
             return;
         }
     };
+    if !response.has_complete_text_finish() {
+        let _ = tx
+            .send(
+                "Compression failed: model returned an incomplete summary; \
+                 history unchanged."
+                    .to_owned(),
+            )
+            .await;
+        return;
+    }
     let summary = response.text.trim();
     if summary.is_empty() {
         let _ = tx
@@ -27892,6 +27919,79 @@ mod tests {
             joined(&app).contains("aggressive compression is not wired"),
             "{}",
             joined(&app)
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_compression_rejects_partial_summary() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+        let pairs: Vec<(String, String)> = (0..8)
+            .map(|i| (format!("prompt {i}"), format!("reply {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(u, a)| (u.as_str(), a.as_str()))
+            .collect();
+        // Incomplete summary: exact notice, history unchanged.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        seed_exchanges(&ctx, "test-session", &refs);
+        let before = load_messages_for(&ctx, "test-session").expect("load before");
+        let fake = FakeTransport::from_responses(vec![NormalizedResponse {
+            text: "half a summary".to_owned(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("incomplete".to_owned()),
+            usage: None,
+        }]);
+        let probe = fake.clone();
+        let (tx, mut rx) = mpsc::channel(4);
+        run_compress_task_inner(
+            clone_context(&ctx),
+            None,
+            None,
+            Some(Arc::new(fake) as Arc<dyn hermes_llm::Transport>),
+            tx,
+        )
+        .await;
+        assert_eq!(probe.request_count(), 1);
+        let line = rx.recv().await.expect("status line");
+        assert_eq!(
+            line,
+            "Compression failed: model returned an incomplete summary; history unchanged."
+        );
+        let after = load_messages_for(&ctx, "test-session").expect("load after");
+        assert_eq!(
+            before
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>(),
+            "stored rows must be identical after a partial summary"
+        );
+        // A complete `stop` summary still replaces the center.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let ctx2 = test_ctx(dir2.path());
+        seed_exchanges(&ctx2, "test-session", &refs);
+        let fake2 =
+            FakeTransport::from_responses(vec![NormalizedResponse::text("the full summary")]);
+        let (tx2, mut rx2) = mpsc::channel(4);
+        run_compress_task_inner(
+            clone_context(&ctx2),
+            None,
+            None,
+            Some(Arc::new(fake2) as Arc<dyn hermes_llm::Transport>),
+            tx2,
+        )
+        .await;
+        let line2 = rx2.recv().await.expect("status line");
+        assert!(line2.starts_with("Compressed "), "{line2}");
+        let loaded = load_messages_for(&ctx2, "test-session").expect("load compressed");
+        assert_eq!(
+            loaded[0].content.as_deref(),
+            Some("[Context compressed]\nthe full summary")
         );
     }
 

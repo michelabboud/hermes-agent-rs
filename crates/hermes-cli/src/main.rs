@@ -12110,7 +12110,19 @@ async fn maybe_proactive_compress(
     );
     emit_notice(notice, "compressing", "Compressing conversation context…");
     let summary = match transport.complete(&request).await {
-        Ok(response) => response.text,
+        Ok(response) if response.has_complete_text_finish() => response.text,
+        Ok(_) => {
+            arm_proactive_cooldown(ctx);
+            eprintln!(
+                "warning: proactive compression skipped: model returned an incomplete summary"
+            );
+            emit_notice(
+                notice,
+                "compression_failed",
+                "warning: proactive compression skipped: model returned an incomplete summary",
+            );
+            return;
+        }
         Err(e) => {
             arm_proactive_cooldown(ctx);
             eprintln!("warning: proactive compression skipped: {e}");
@@ -25762,6 +25774,111 @@ mod tests {
         ctx4.compression_enabled = false;
         maybe_proactive_compress(&ctx4, "hi", &idle, None).await;
         assert_eq!(idle.request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn proactive_compression_rejects_partial_summary() {
+        use hermes_llm::{FakeTransport, NormalizedResponse};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = seed_test_context(dir.path());
+        ctx.context_length = Some(1000);
+        ctx.session_id = "proactive-partial".to_owned();
+        seed_system_once(
+            &ctx,
+            &SessionId::new("proactive-partial".to_owned()),
+            &[],
+            "cli",
+            None,
+        )
+        .await
+        .expect("seed system");
+        let big = "x".repeat(4000);
+        let mut messages = Vec::new();
+        for i in 0..6 {
+            for role in ["user", "assistant"] {
+                messages.push(MessageRecord {
+                    role: role.to_owned(),
+                    content: Some(format!("{role}-{i} {big}")),
+                    tool_name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    timestamp: 0.0,
+                    message_uid: None,
+                });
+            }
+        }
+        ctx.store
+            .append_messages(AppendMessagesRequest {
+                session_id: SessionId::new("proactive-partial".to_owned()),
+                messages,
+            })
+            .await
+            .expect("append transcript");
+        let before = ctx
+            .store
+            .load_messages(&SessionId::new("proactive-partial".to_owned()))
+            .await
+            .expect("load before");
+        let transport = FakeTransport::new();
+        transport.script_complete([Ok(NormalizedResponse {
+            text: "half a summary".to_owned(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("length".to_owned()),
+            usage: None,
+        })]);
+        let notices: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: NoticeSink = {
+            let notices = notices.clone();
+            Arc::new(move |kind: &str, text: &str| {
+                notices
+                    .lock()
+                    .expect("notices lock")
+                    .push((kind.to_owned(), text.to_owned()));
+            })
+        };
+        maybe_proactive_compress(&ctx, "next question", &transport, Some(&sink)).await;
+        assert_eq!(transport.request_count(), 1);
+        assert!(
+            proactive_cooldown_armed(&ctx),
+            "a partial summary must arm the failure cooldown"
+        );
+        assert_eq!(
+            *notices.lock().expect("notices lock"),
+            vec![
+                (
+                    "compressing".to_owned(),
+                    "Compressing conversation context…".to_owned()
+                ),
+                (
+                    "compression_failed".to_owned(),
+                    "warning: proactive compression skipped: model returned an incomplete summary"
+                        .to_owned()
+                ),
+            ]
+        );
+        let after = ctx
+            .store
+            .load_messages(&SessionId::new("proactive-partial".to_owned()))
+            .await
+            .expect("load after");
+        assert_eq!(
+            before
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>(),
+            "stored rows must be identical after a partial summary"
+        );
+        maybe_proactive_compress(&ctx, "again", &transport, None).await;
+        assert_eq!(
+            transport.request_count(),
+            1,
+            "cooldown must suppress the retry"
+        );
     }
 
     #[tokio::test]
