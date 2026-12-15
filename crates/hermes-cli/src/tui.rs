@@ -1583,6 +1583,23 @@ pub struct App {
     /// the logo is rebuilt on every frame otherwise (see the
     /// typed-line perf note at the composer insert site).
     logo_cache: RefCell<Option<(usize, String, Vec<Line<'static>>)>>,
+    /// Store backing the live to-do card, installed by the
+    /// runner at boot. Refreshes happen only on state events
+    /// (attach, resume, todo-tool settle, turn finish) into the
+    /// cached `live_todo` view; rendering never polls the store.
+    todo_store: Option<Arc<crate::StoreHolder>>,
+    /// Cached to-do snapshot for the active session, keyed by
+    /// session id and monotonic revision.
+    live_todo: Option<LiveTodoView>,
+}
+
+/// Cached live to-do snapshot (`load_session_todos` result for
+/// one session at one revision). Rendered only while its
+/// session is the active one and its list is nonempty.
+struct LiveTodoView {
+    session_id: String,
+    revision: u64,
+    items: Vec<crate::TodoItem>,
 }
 
 /// Events from the `/wake` listener task into the run loop.
@@ -2115,6 +2132,8 @@ impl App {
             wake_handle: None,
             wake_cancel: None,
             logo_cache: RefCell::new(None),
+            todo_store: None,
+            live_todo: None,
         }
     }
 
@@ -2536,12 +2555,70 @@ impl App {
         // Live detail rows die with the turn; their click
         // overrides must not alias the next turn's rows.
         self.clear_live_detail_overrides();
+        // Turn finish refreshes the to-do card even when the
+        // live event channel dropped the todo-tool update.
+        self.refresh_live_todo_from_store();
+    }
+
+    /// Install the store backing the live to-do card (runner
+    /// boot; unit tests seed it directly). No load happens here:
+    /// callers refresh on attach/resume state events.
+    fn set_todo_store(&mut self, store: Arc<crate::StoreHolder>) {
+        self.todo_store = Some(store);
+    }
+
+    /// Cache one session's to-do snapshot. A snapshot older
+    /// (lower revision) than the cached one for the same session
+    /// is stale and dropped; a different session always replaces.
+    fn set_live_todos(&mut self, session_id: &str, items: Vec<crate::TodoItem>, revision: u64) {
+        if let Some(current) = &self.live_todo
+            && current.session_id == session_id
+            && revision < current.revision
+        {
+            return;
+        }
+        self.live_todo = Some(LiveTodoView {
+            session_id: session_id.to_owned(),
+            revision,
+            items,
+        });
+    }
+
+    /// Reload one session's to-dos through the shared
+    /// `load_session_todos` key and cache the snapshot.
+    fn refresh_live_todos(
+        &mut self,
+        store: &crate::StoreHolder,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let (items, revision) = crate::load_session_todos(store, session_id)?;
+        self.set_live_todos(session_id, items, revision);
+        Ok(())
+    }
+
+    /// Refresh the card for the active session from the held
+    /// store, if any. Failures surface as a system line (never
+    /// swallowed) and leave the previous snapshot in place.
+    fn refresh_live_todo_from_store(&mut self) {
+        let Some(store) = self.todo_store.clone() else {
+            return;
+        };
+        let session_id = self.session_id.clone();
+        if let Err(e) = self.refresh_live_todos(&store, &session_id) {
+            self.push_system(&[format!("Cannot load to-dos: {e}")]);
+        }
     }
 
     /// Fold one live streaming update into the in-flight rows:
     /// text fragments merge into the trailing text row, argument
     /// fragments append to the matching pending tool row.
     pub fn on_live(&mut self, event: LiveEvent) {
+        // The native todo tool writes the store before its
+        // result event arrives, so that settle event refreshes
+        // the cached card (even when tool rows are gated off).
+        if matches!(&event, LiveEvent::ToolResult { name, .. } if name == "todo_list") {
+            self.refresh_live_todo_from_store();
+        }
         // tool_progress gating: Off drops tool rows entirely; New
         // keeps start/result but never accumulates argument tails.
         match &event {
@@ -5752,13 +5829,21 @@ fn mark_detail_rows(
 /// the stable [`DetailRowId`] when the line belongs to a tool or
 /// reasoning detail row (`None` for plain text/system lines) —
 /// the hit model behind per-turn click-collapse.
-fn transcript_lines_detailed(
-    app: &App,
-    width: usize,
-) -> (Vec<Line<'static>>, Vec<Option<DetailRowId>>) {
+/// `(wrapped lines, detail-row hits, first visual line of
+/// each user row)` returned by [`transcript_lines_detailed`].
+type TranscriptDetailed = (
+    Vec<Line<'static>>,
+    Vec<Option<DetailRowId>>,
+    Vec<(usize, String)>,
+);
+
+fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
     let palette = &app.skin;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut hits: Vec<Option<DetailRowId>> = Vec::new();
+    // First visual line of each user row: `(visual index, plain
+    // text)` for the sticky-question tracker in the renderer.
+    let mut user_first_lines: Vec<(usize, String)> = Vec::new();
     let mut mode = Mode::System;
     let mut fence: Option<String> = None;
     let mut user_seen = 0usize;
@@ -5796,6 +5881,7 @@ fn transcript_lines_detailed(
                     Style::default().fg(palette.input_rule),
                 )));
             }
+            let first_index = lines.len();
             // Sent paste spans fold to their chip in place;
             // expanded sections (per-span or the Ctrl+P
             // global) show the exact submitted lines.
@@ -5826,6 +5912,13 @@ fn transcript_lines_detailed(
                     width,
                     false,
                 );
+            }
+            if let Some(first_line) = lines.get(first_index) {
+                let mut plain = String::new();
+                for span in &first_line.spans {
+                    plain.push_str(&span.content);
+                }
+                user_first_lines.push((first_index, plain));
             }
             continue;
         }
@@ -6134,7 +6227,7 @@ fn transcript_lines_detailed(
             }
         }
     }
-    (lines, hits)
+    (lines, hits, user_first_lines)
 }
 
 fn has_turns(app: &App) -> bool {
@@ -6699,32 +6792,189 @@ fn transcript_scrollbar(content: usize, visible: usize, offset: usize) -> Option
     Some((start, thumb_len))
 }
 
+/// Sticky-question text for the row above the viewport: the
+/// first visual line of the nearest user row hidden above
+/// `visible_start`, labelled and truncated through
+/// [`clip_chars`]. `None` when that row is visible (including
+/// at the tail), when no user row precedes the viewport, and
+/// for empty or brand-new sessions.
+fn sticky_question_text(
+    user_first_lines: &[(usize, String)],
+    visible_start: usize,
+    width: usize,
+) -> Option<String> {
+    if width == 0 {
+        return None;
+    }
+    // A user row starting exactly at the viewport top is
+    // visible: no sticky row (the sticky row would push that
+    // row off the top instead of revealing the previous one).
+    if user_first_lines
+        .iter()
+        .any(|(index, _)| *index == visible_start)
+    {
+        return None;
+    }
+    let (_, first) = user_first_lines
+        .iter()
+        .rfind(|(index, _)| *index < visible_start)?;
+    if first.trim().is_empty() {
+        return None;
+    }
+    Some(clip_chars(&format!("↑ {first}"), width))
+}
+
+/// Status glyph for one live to-do row.
+fn todo_status_symbol(status: &str) -> &'static str {
+    match status {
+        "in_progress" => "◐",
+        "completed" => "✓",
+        "cancelled" => "✗",
+        _ => "○",
+    }
+}
+
+/// Parent depth of item `index` (0 = top-level), following the
+/// parent chain with cycle and dangling-reference guards.
+fn todo_item_depth(
+    items: &[crate::TodoItem],
+    index: usize,
+    by_id: &std::collections::HashMap<&str, usize>,
+) -> usize {
+    let mut depth = 0usize;
+    let mut cursor = index;
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::from([items[index].id.as_str()]);
+    while let Some(parent) = items[cursor].parent.as_deref() {
+        if !seen.insert(parent) {
+            break;
+        }
+        match by_id.get(parent) {
+            Some(&next) => {
+                depth += 1;
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    depth
+}
+
+/// Live to-do card rows for the cached snapshot: header plus
+/// one row per task (status symbol, parent-depth indent,
+/// single-line content clipped to the frame width). Empty
+/// when there is no snapshot, the snapshot belongs to another
+/// session, or the list is empty.
+fn live_todo_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let Some(view) = &app.live_todo else {
+        return Vec::new();
+    };
+    if width == 0 || view.session_id != app.session_id || view.items.is_empty() {
+        return Vec::new();
+    }
+    let by_id: std::collections::HashMap<&str, usize> = view
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.id.as_str(), index))
+        .collect();
+    let dim = Style::default().fg(app.skin.banner_dim);
+    let mut lines = vec![Line::from(Span::styled(
+        "Todos",
+        dim.add_modifier(Modifier::BOLD),
+    ))];
+    for (index, item) in view.items.iter().enumerate() {
+        let depth = todo_item_depth(&view.items, index, &by_id);
+        // Flatten every control character (ESC/CR included), not
+        // just newlines: todo content is model/file-controlled
+        // text headed for raw terminal spans.
+        let content: String = item
+            .content
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let text = clip_chars(
+            &format!(
+                "{}{} {}",
+                "  ".repeat(depth),
+                todo_status_symbol(&item.status),
+                content
+            ),
+            width,
+        );
+        let style = if item.status == "completed" || item.status == "cancelled" {
+            dim
+        } else {
+            Style::default().fg(app.skin.banner_text)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines
+}
+
 fn render(app: &App, frame: &mut ratatui::Frame) {
-    // Zone order: [status rule+bar (top mode)], transcript
-    // (flex), [queue preview], rule, [image badge], composer,
+    // Zone order: [status rule+bar (top mode)], [sticky
+    // question], transcript (flex), [queue preview], [live
+    // to-dos], rule, [image badge], composer,
     // [rule+status bar (bottom mode)].
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Zone {
         StatusRule,
         Status,
+        Sticky,
         Transcript,
         Queue,
+        Todo,
         Rule,
         Badge,
         Completion,
         Composer,
     }
     let has_badge = !app.attached_images.is_empty();
-    let queue_lines = queue_preview_lines(app, frame.area().width as usize);
+    let frame_width = frame.area().width as usize;
+    let queue_lines = queue_preview_lines(app, frame_width);
     let completion_lines = completion_lines(app);
+    let todo_lines = live_todo_lines(app, frame_width);
+    // Wrapped transcript rows up front (the flex transcript is
+    // always full-width): the sticky tracker decides from the
+    // nominal window height before its own row is reserved, so
+    // reserving the row (which only moves the start down) can
+    // never flip the decision.
+    let (all_lines, all_hits, user_first_lines) = transcript_lines_detailed(app, frame_width);
+    let mut fixed_height = queue_lines.len() + completion_lines.len() + todo_lines.len() + 2;
+    if app.statusbar_mode == StatusBarMode::Top {
+        fixed_height += 2;
+    }
+    if has_badge {
+        fixed_height += 1;
+    }
+    if app.statusbar_mode == StatusBarMode::Bottom {
+        fixed_height += 2;
+    }
+    let fixed_height = u16::try_from(fixed_height).unwrap_or(u16::MAX);
+    let nominal_height = frame.area().height.saturating_sub(fixed_height);
+    let nominal_start = if all_lines.is_empty() || nominal_height == 0 {
+        0
+    } else {
+        let max_scroll = all_lines.len() - 1;
+        let end = all_lines.len() - app.scroll_offset().min(max_scroll);
+        end.saturating_sub(nominal_height as usize)
+    };
+    let sticky_text = sticky_question_text(&user_first_lines, nominal_start, frame_width);
     let mut zones: Vec<(Zone, Constraint)> = Vec::new();
     if app.statusbar_mode == StatusBarMode::Top {
         zones.push((Zone::StatusRule, Constraint::Length(1)));
         zones.push((Zone::Status, Constraint::Length(1)));
     }
+    if sticky_text.is_some() {
+        zones.push((Zone::Sticky, Constraint::Length(1)));
+    }
     zones.push((Zone::Transcript, Constraint::Min(0)));
     if !queue_lines.is_empty() {
         zones.push((Zone::Queue, Constraint::Length(queue_lines.len() as u16)));
+    }
+    if !todo_lines.is_empty() {
+        zones.push((Zone::Todo, Constraint::Length(todo_lines.len() as u16)));
     }
     zones.push((Zone::Rule, Constraint::Length(1)));
     if has_badge {
@@ -6762,7 +7012,6 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
 
     // Transcript: flush-left flex area, bottom-pinned by rows.
     let inner = rect_of(Zone::Transcript);
-    let (all_lines, all_hits) = transcript_lines_detailed(app, inner.width as usize);
     let (visible, visible_hits): (Vec<Line<'static>>, Vec<Option<DetailRowId>>) =
         if all_lines.is_empty() || inner.height == 0 {
             (Vec::new(), Vec::new())
@@ -6776,6 +7025,18 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
             )
         };
     frame.render_widget(Paragraph::new(visible), inner);
+    if let Some(sticky) = sticky_text {
+        let sticky_rect = rect_of(Zone::Sticky);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                sticky,
+                Style::default()
+                    .fg(app.skin.ui_label)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            sticky_rect,
+        );
+    }
     // Native scrollbar in the transcript's last column when the
     // wrapped rows overflow the window: track `│`, thumb `█`.
     // Offset zero pins the thumb to the bottom, the maximum
@@ -6833,6 +7094,9 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     }
     if !queue_lines.is_empty() {
         frame.render_widget(Paragraph::new(queue_lines), rect_of(Zone::Queue));
+    }
+    if !todo_lines.is_empty() {
+        frame.render_widget(Paragraph::new(todo_lines), rect_of(Zone::Todo));
     }
     if !completion_lines.is_empty() {
         frame.render_widget(Paragraph::new(completion_lines), rect_of(Zone::Completion));
@@ -7969,6 +8233,7 @@ fn render_save(
 fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: &str) {
     *session_override = Some(arg.to_owned());
     app.session_id = arg.to_owned();
+    app.live_todo = None;
     app.last_plain_esc = None;
     app.transcript.clear();
     app.clear_paste_session();
@@ -7993,6 +8258,9 @@ fn resume_session(
                     let n = found.messages;
                     switch_ui_session(app, session_override, arg);
                     app.push_system(&[format!("Resumed session {arg} ({n} messages).")]);
+                    if let Err(e) = app.refresh_live_todos(&ctx.store, arg) {
+                        app.push_system(&[format!("Cannot load to-dos: {e}")]);
+                    }
                 }
                 None => {
                     app.push_system(&[format!("No such session: {arg} (try /list).")]);
@@ -19262,6 +19530,7 @@ fn rotate_fresh_session(app: &mut App, session_override: &mut Option<String>) {
     let id = fresh_session_id();
     *session_override = Some(id.clone());
     app.session_id = id.clone();
+    app.live_todo = None;
     app.last_plain_esc = None;
     app.transcript.clear();
     app.clear_paste_session();
@@ -19323,6 +19592,7 @@ fn fork_and_switch(
             let _ = record;
             *session_override = Some(child.clone());
             app.session_id = child.clone();
+            app.live_todo = None;
             app.last_plain_esc = None;
             app.transcript.clear();
             app.clear_paste_session();
@@ -19333,6 +19603,9 @@ fn fork_and_switch(
                 format!("Branched into {label} ({child})."),
                 format!("Original session: {parent}"),
             ]);
+            if let Err(e) = app.refresh_live_todos(&ctx.store, &child) {
+                app.push_system(&[format!("Cannot load to-dos: {e}")]);
+            }
             true
         }
         Err(e) => {
@@ -21894,6 +22167,11 @@ async fn run_loop<W: Write>(
     app.append_line(BANNER_LINE);
     app.append_line(format!("Plain: {WELCOME_LINE}"));
     app.append_line(format!("Plain: {TIP_LINE}"));
+    // Attach state event: install the to-do store and load the
+    // active session's saved card into the cache (rendering
+    // itself never polls the store).
+    app.set_todo_store(ctx.store.clone());
+    app.refresh_live_todo_from_store();
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (key_tx, mut key_rx) = mpsc::channel::<InputEvent>(32);
@@ -23688,6 +23966,167 @@ mod tests {
         assert_eq!(visible.len(), 10);
         assert_eq!(visible[0], "line 5");
         assert_eq!(visible[9], "line 14");
+    }
+
+    #[test]
+    fn live_todo_tracks_revision_and_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            crate::StoreHolder::open_own_db(&dir.path().join("state.db")).expect("own temp db"),
+        );
+        let write = crate::todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({"todos": [
+                {"id": "1", "content": "alpha task", "status": "pending"},
+                {"id": "2", "content": "alpha child", "status": "pending", "parent": "1"},
+                {"id": "3", "content": "done task", "status": "completed"},
+            ]}),
+        );
+        assert_eq!(write["success"], true, "{write}");
+        assert_eq!(write["revision"], 1, "{write}");
+        let beta = crate::todo_tool_payload(
+            &store,
+            "sess-b",
+            &serde_json::json!({"todos": [
+                {"id": "9", "content": "beta task", "status": "in_progress"},
+            ]}),
+        );
+        assert_eq!(beta["success"], true, "{beta}");
+
+        let mut app = App::new("default");
+        app.session_id = "sess-a".to_owned();
+        app.set_todo_store(store.clone());
+        app.refresh_live_todos(&store, "sess-a")
+            .expect("load sess-a todos");
+        let view = app.live_todo.as_ref().expect("cached todo view");
+        assert_eq!(view.session_id, "sess-a");
+        assert_eq!(view.revision, 1);
+        let text = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(text.contains("Todos"), "{text}");
+        assert!(text.contains("○ alpha task"), "{text}");
+        assert!(text.contains("✓ done task"), "{text}");
+        // Child indents one depth level under its parent.
+        assert!(text.contains("  ○ alpha child"), "{text}");
+        assert!(!text.contains("beta task"), "{text}");
+
+        // A stale (lower-revision) snapshot never replaces the cached view.
+        app.set_live_todos("sess-a", Vec::new(), 0);
+        let view = app.live_todo.as_ref().expect("cached todo view");
+        assert_eq!(view.revision, 1);
+        assert_eq!(view.items.len(), 3);
+
+        // The native tool settles: the live result event refreshes the card.
+        let write2 = crate::todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({"merge": true, "todos": [
+                {"id": "1", "content": "alpha task", "status": "completed"},
+            ]}),
+        );
+        assert_eq!(write2["revision"], 2, "{write2}");
+        app.on_live(LiveEvent::ToolResult {
+            name: "todo_list".to_owned(),
+            is_error: false,
+            preview: "ok".to_owned(),
+        });
+        let view = app.live_todo.as_ref().expect("cached todo view");
+        assert_eq!(view.revision, 2);
+        let text = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(text.contains("✓ alpha task"), "{text}");
+
+        // A dropped live update still lands at turn finish.
+        let write3 = crate::todo_tool_payload(
+            &store,
+            "sess-a",
+            &serde_json::json!({"merge": true, "todos": [
+                {"id": "3", "content": "done task", "status": "cancelled"},
+            ]}),
+        );
+        assert_eq!(write3["revision"], 3, "{write3}");
+        app.finish_turn();
+        assert_eq!(app.live_todo.as_ref().expect("view").revision, 3);
+        let text = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(text.contains("✗ done task"), "{text}");
+
+        // Switching sessions drops the old card; the new session loads its own.
+        let mut session_override = None;
+        switch_ui_session(&mut app, &mut session_override, "sess-b");
+        assert!(
+            app.live_todo.is_none(),
+            "old-session view must not survive switch"
+        );
+        app.refresh_live_todos(&store, "sess-b")
+            .expect("load sess-b todos");
+        let text = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(text.contains("◐ beta task"), "{text}");
+        assert!(!text.contains("alpha task"), "{text}");
+        assert!(!text.contains("done task"), "{text}");
+    }
+
+    #[test]
+    fn sticky_question_only_for_hidden_user_row() {
+        const MARKER: &str = "sticky-question-marker";
+        let mut app = App::new("default");
+        app.statusbar_mode = StatusBarMode::Off;
+        app.append_line(format!("You: {MARKER} please explain this output"));
+        for i in 0..30 {
+            app.append_line(format!("Assistant: output line {i}"));
+        }
+        // Tail: 30 output rows push the question above the viewport.
+        let text = buffer_text(&render_terminal(&app, 40, 10));
+        assert!(text.contains(&format!("↑ ❯ {MARKER}")), "{text}");
+        assert!(text.contains("output line 29"), "{text}");
+
+        // Scrolled up inside the same turn: still hidden, still sticky.
+        app.handle_key(key(KeyCode::PageUp));
+        let text = buffer_text(&render_terminal(&app, 40, 10));
+        assert!(text.contains(&format!("↑ ❯ {MARKER}")), "{text}");
+
+        // Scrolled to the very top the original row is visible: no sticky.
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::PageUp));
+        }
+        let text = buffer_text(&render_terminal(&app, 40, 10));
+        assert!(text.contains(MARKER), "{text}");
+        assert!(!text.contains("↑ ❯"), "{text}");
+
+        // Brand-new / empty sessions stay clean.
+        let empty = App::new("default");
+        let text = buffer_text(&render_terminal(&empty, 40, 10));
+        assert!(!text.contains("↑ ❯"), "{text}");
+
+        // Short turn at the tail: original visible, no sticky duplicate.
+        let mut short = App::new("default");
+        short.statusbar_mode = StatusBarMode::Off;
+        short.append_line(format!("You: {MARKER} short question"));
+        short.append_line("Assistant: short answer");
+        let text = buffer_text(&render_terminal(&short, 40, 10));
+        assert!(text.contains(MARKER), "{text}");
+        assert!(!text.contains("↑ ❯"), "{text}");
+    }
+
+    #[test]
+    fn sticky_question_hidden_at_viewport_top_row() {
+        let rows = vec![
+            (2usize, "first question".to_string()),
+            (9usize, "second question".to_string()),
+        ];
+        // Second row starts exactly at the viewport top: it is
+        // visible, so no sticky row (never the previous turn's
+        // question, which the sticky row would also push the
+        // visible row off-screen to show).
+        assert_eq!(sticky_question_text(&rows, 9, 40), None);
+        // Below both rows: the nearest hidden row sticks.
+        assert_eq!(
+            sticky_question_text(&rows, 12, 40).as_deref(),
+            Some("↑ second question")
+        );
+        // Between the rows: the first row is the hidden one.
+        assert_eq!(
+            sticky_question_text(&rows, 5, 40).as_deref(),
+            Some("↑ first question")
+        );
     }
 
     #[test]

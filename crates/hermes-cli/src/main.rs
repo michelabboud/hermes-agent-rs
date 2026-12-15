@@ -8746,11 +8746,11 @@ const TODO_VALID_STATUSES: [&str; 4] = ["pending", "in_progress", "completed", "
 
 /// One validated todo item (`{id, content, status, parent?}`).
 #[derive(Clone, PartialEq)]
-struct TodoItem {
-    id: String,
-    content: String,
-    status: String,
-    parent: Option<String>,
+pub(crate) struct TodoItem {
+    pub(crate) id: String,
+    pub(crate) content: String,
+    pub(crate) status: String,
+    pub(crate) parent: Option<String>,
 }
 
 impl TodoItem {
@@ -9002,6 +9002,18 @@ fn todo_load(store: &StoreHolder, key: &str) -> Result<(Vec<TodoItem>, u64), Str
         }
     }
     Ok((items, revision))
+}
+
+/// Load `(items, revision)` for one session through the same
+/// `todo:<session_id>` key the `todo_list` tool derives. The TUI
+/// caches the result and refreshes on state events (attach,
+/// resume, todo-tool settle, turn finish); rendering never reads
+/// the store.
+pub(crate) fn load_session_todos(
+    store: &StoreHolder,
+    session_id: &str,
+) -> Result<(Vec<TodoItem>, u64), String> {
+    todo_load(store, &format!("todo:{session_id}"))
 }
 
 /// `todo_list` dispatch: read when `todos` is absent, else replace
