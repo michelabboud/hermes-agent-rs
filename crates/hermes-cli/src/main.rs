@@ -7571,6 +7571,67 @@ fn known_context_length(model: &str) -> Option<usize> {
         .map(|(_, window)| *window)
 }
 
+/// Canonical provider identity for listing-route matching:
+/// native slugs fold to their canonical name (`openai-api`
+/// → `openai`); anything else compares trimmed-lowercase.
+pub(crate) fn listing_provider_key(provider: &str) -> String {
+    hermes_llm::native_provider_slug(provider)
+        .map_or_else(|| provider.trim().to_ascii_lowercase(), str::to_owned)
+}
+
+/// Whether a listing's provider is the configured route's
+/// provider (canonical slug identity, see
+/// [`listing_provider_key`]).
+pub(crate) fn listing_provider_is_route(listing_provider: &str, route_provider: &str) -> bool {
+    listing_provider_key(listing_provider) == listing_provider_key(route_provider)
+}
+
+/// Whether a listing row is the configured route's own row:
+/// the listed provider must be the route provider and the
+/// row id must equal the route-normalized current id. A
+/// cross-provider row whose basename merely matches the
+/// current model is never the current row.
+pub(crate) fn listing_row_is_current(
+    listing_provider: &str,
+    model_id: &str,
+    route_provider: &str,
+    normalized_current: &str,
+) -> bool {
+    listing_provider_is_route(listing_provider, route_provider) && model_id == normalized_current
+}
+
+/// Listing-row id for the configured current model under
+/// `route_provider`, mirroring turn_factory's listing
+/// convention: native-wire providers use
+/// `normalize_model_for_provider`; namespaced providers
+/// (openrouter and kin) likewise; every other provider
+/// (custom slugs included) strips a matching
+/// `<provider>/` prefix or takes the basename, so a
+/// qualified current like `my-api/my-model` matches its
+/// listing row `my-model`.
+pub(crate) fn listing_current_id(current: &str, route_provider: &str) -> String {
+    let current = current.trim();
+    if hermes_llm::native_provider_slug(route_provider).is_some()
+        || matches!(
+            listing_provider_key(route_provider).as_str(),
+            "openrouter" | "nous" | "ai-gateway" | "kilocode"
+        )
+    {
+        return hermes_llm::normalize_model_for_provider(current, route_provider).into_owned();
+    }
+    if let Some((prefix, name)) = hermes_llm::split_model_prefix(current)
+        && listing_provider_key(prefix) == listing_provider_key(route_provider)
+    {
+        return name.to_owned();
+    }
+    current
+        .rsplit('/')
+        .next()
+        .unwrap_or(current)
+        .trim()
+        .to_owned()
+}
+
 /// Mirrors hermes-store's live-path guard shape: a `.hermes` path
 /// component immediately followed by `state.db`.
 fn is_python_live_shape(path: &std::path::Path) -> bool {
@@ -17850,12 +17911,33 @@ fn run_model(profile: &str, args: ModelArgs) -> ExitCode {
                 &current,
             ),
         };
-        let base = current.rsplit('/').next().unwrap_or(&current);
+        // Route-specific consumption: the header window and
+        // the current marker come from the listing row that
+        // is the configured route's own row (provider +
+        // normalized id); every row shows exactly the window
+        // the shared listing resolved for it (endpoint size,
+        // route pin, or verified offline size), never a
+        // basename-keyed guess.
+        let route_provider =
+            hermes_agent::turn_factory::resolved_route_provider_at(&paths.profile_home, &current);
+        let normalized_current = listing_current_id(&current, &route_provider);
+        let header_window = listing
+            .models
+            .iter()
+            .find(|model| {
+                listing_row_is_current(
+                    &listing.provider,
+                    &model.id,
+                    &route_provider,
+                    &normalized_current,
+                )
+            })
+            .and_then(|model| model.context_length);
         println!("Current model: {current}");
         println!("Provider: {}", listing.provider);
         println!(
             "Context: {}",
-            known_context_length(&current)
+            header_window
                 .map(tui::format_context_length)
                 .unwrap_or_else(|| "unknown".to_owned())
         );
@@ -17865,11 +17947,17 @@ fn run_model(profile: &str, args: ModelArgs) -> ExitCode {
         }
         println!("Models:");
         for model in &listing.models {
-            let marker = if model.id == base { "  <- current" } else { "" };
-            let window = model
-                .context_length
-                .or_else(|| known_context_length(&model.id));
-            match window {
+            let marker = if listing_row_is_current(
+                &listing.provider,
+                &model.id,
+                &route_provider,
+                &normalized_current,
+            ) {
+                "  <- current"
+            } else {
+                ""
+            };
+            match model.context_length {
                 Some(window) => println!(
                     "  {} ({} context){marker}",
                     model.id,
@@ -22672,6 +22760,29 @@ mod tests {
             .to_string(),
         )
         .expect("prepared journal");
+    }
+
+    #[test]
+    fn listing_current_id_matches_qualified_custom_provider_rows() {
+        // A custom-provider current is configured qualified
+        // (`my-api/my-model`) while its listing row id is the
+        // bare `my-model`: the row must still count as current,
+        // and only on its own provider.
+        let qualified = listing_current_id("my-api/my-model", "my-api");
+        assert_eq!(qualified, "my-model");
+        assert!(listing_row_is_current(
+            "my-api", "my-model", "my-api", &qualified
+        ));
+        assert!(!listing_row_is_current(
+            "other-api",
+            "my-model",
+            "my-api",
+            &qualified
+        ));
+        assert_eq!(listing_current_id("my-model", "my-api"), "my-model");
+        // Native-wire normalization is unchanged.
+        assert_eq!(listing_current_id("openai/gpt-4o", "openai"), "gpt-4o");
+        assert_eq!(listing_current_id("gpt-4o", "openai"), "gpt-4o");
     }
 
     #[cfg(unix)]

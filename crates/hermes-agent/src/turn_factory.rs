@@ -832,7 +832,106 @@ pub fn model_listing_for_provider_at(
     } else {
         model.rsplit('/').next().unwrap_or(model).into()
     };
-    hermes_llm::list_provider_models_blocking(&slug, &base, key.as_deref(), &current)
+    let mut listing =
+        hermes_llm::list_provider_models_blocking(&slug, &base, key.as_deref(), &current);
+    apply_route_context_pin(home, &mut listing, model);
+    listing
+}
+
+/// Canonical provider identity for route matching: native
+/// slugs fold to their canonical name (`openai-api` →
+/// `openai`); anything else compares trimmed-lowercase.
+fn listing_provider_key(provider: &str) -> String {
+    let trimmed = provider.trim().to_ascii_lowercase();
+    native_provider_slug(&trimmed).map_or_else(|| trimmed.clone(), str::to_owned)
+}
+
+/// Slugify a `custom_providers` entry name the way provider
+/// slugs are derived from it (`My API` → `my-api`).
+fn slugify_provider_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Positive `custom_providers[].models.<id>.context_length`
+/// pin for the route `(provider, model_id)`, when an entry
+/// naming that provider carries one for that model.
+fn custom_provider_context_pin(home: &Path, provider: &str, model_id: &str) -> Option<usize> {
+    let config = merged_profile_config_at(home)?;
+    let entries = config.get("custom_providers")?.as_array()?;
+    let want = listing_provider_key(provider);
+    let positive = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .or_else(|| {
+                value
+                    .get("context_length")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    for entry in entries {
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if listing_provider_key(&slugify_provider_name(name)) != want
+            && !name.trim().eq_ignore_ascii_case(provider)
+        {
+            continue;
+        }
+        let Some(models) = entry.get("models") else {
+            continue;
+        };
+        for key in [model_id, model_id.rsplit('/').next().unwrap_or(model_id)] {
+            if let Some(window) = models.get(key).and_then(positive) {
+                return Some(window);
+            }
+        }
+    }
+    None
+}
+
+/// Apply the configured route's context pin to its listing
+/// row: a positive `custom_providers` pin wins, then the
+/// row's own (endpoint/curated) size stands, then a verified
+/// offline OpenAI size fills a route-matched row only. Rows
+/// of any other provider — and non-route rows — keep exactly
+/// the sizes the listing reported.
+fn apply_route_context_pin(home: &Path, listing: &mut hermes_llm::ModelListing, model: &str) {
+    let route_provider = resolved_route_provider_at(home, model);
+    if listing_provider_key(&listing.provider) != listing_provider_key(&route_provider) {
+        return;
+    }
+    let normalized = if native_provider_wire(&listing.provider).is_some() {
+        normalize_model_for_provider(model, &listing.provider).into_owned()
+    } else {
+        model.rsplit('/').next().unwrap_or(model).trim().to_owned()
+    };
+    let Some(row) = listing.models.iter_mut().find(|m| m.id == normalized) else {
+        return;
+    };
+    if let Some(pin) = custom_provider_context_pin(home, &route_provider, &normalized) {
+        row.context_length = Some(pin);
+    } else if row.context_length.is_none()
+        && native_provider_slug(&route_provider) == Some("openai")
+    {
+        row.context_length = hermes_llm::OPENAI_CURATED_MODELS
+            .iter()
+            .find(|(name, _)| *name == normalized)
+            .map(|(_, window)| *window);
+    }
 }
 
 pub fn judge_env_key(envs: &[&str], secrets: &ProfileSecrets) -> Option<String> {
@@ -13117,6 +13216,54 @@ fallback_providers:
         // `auto` defers to effective-provider inference.
         let listing = model_listing_for_provider_at(dir.path(), &secrets, "auto", "gpt-4o");
         assert_eq!(listing.provider, "openai");
+    }
+
+    #[test]
+    fn model_listing_context_pin_is_route_specific() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: my-api\n  default: my-model\ncustom_providers:\n  - name: My API\n    models:\n      my-model:\n        context_length: 65536\n",
+        )
+        .expect("seed config");
+        let secrets = empty_secrets(dir.path());
+        // The configured route's listing carries the custom
+        // provider's context pin for the configured model.
+        let listing =
+            model_listing_for_provider_at(dir.path(), &secrets, "my-api", "my-api/my-model");
+        assert_eq!(listing.provider, "my-api");
+        let row = listing
+            .models
+            .iter()
+            .find(|m| m.id == "my-model")
+            .expect("configured model row");
+        assert_eq!(
+            row.context_length,
+            Some(65536),
+            "route pin applies: {listing:?}"
+        );
+        // The shared effective-provider listing pins the same row.
+        let listing = model_listing_at(dir.path(), &secrets, "my-api/my-model");
+        let row = listing
+            .models
+            .iter()
+            .find(|m| m.id == "my-model")
+            .expect("configured model row");
+        assert_eq!(
+            row.context_length,
+            Some(65536),
+            "effective listing pins: {listing:?}"
+        );
+        // Another provider serving the same model id never
+        // inherits the route's pin.
+        let listing =
+            model_listing_for_provider_at(dir.path(), &secrets, "other-api", "other-api/my-model");
+        let row = listing
+            .models
+            .iter()
+            .find(|m| m.id == "my-model")
+            .expect("same-id row on other provider");
+        assert_eq!(row.context_length, None, "pin must not leak: {listing:?}");
     }
 
     #[test]

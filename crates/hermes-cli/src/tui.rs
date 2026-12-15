@@ -908,10 +908,13 @@ pub(crate) struct SetupDraft {
 
 /// Result of the off-thread model listing behind the wizard's
 /// Model step: picker values (listing ids + custom/keep
-/// sentinels) plus the listing's honest notice, when any.
+/// sentinels), the visible label stored next to each value
+/// (empty for sentinels, whose text the renderer owns), plus
+/// the listing's honest notice, when any.
 #[derive(Debug)]
 struct SetupModelListing {
     values: Vec<String>,
+    labels: Vec<String>,
     notice: Option<String>,
 }
 
@@ -929,6 +932,9 @@ struct SetupWizard {
     /// custom/keep sentinels; the async listing replaces this
     /// list when it lands (see `poll_setup_model_listing`).
     model_values: Vec<String>,
+    /// Visible label stored next to each `model_values` entry
+    /// (empty for the sentinels; kept parallel by the poll).
+    model_labels: Vec<String>,
     model_selected: usize,
     /// The user moved the Model-step selection themselves;
     /// the async fill then preserves their row instead of
@@ -1848,12 +1854,6 @@ fn setup_model_listing_at(
     effective_model: &str,
 ) -> SetupModelListing {
     let listing = hermes_agent::turn_factory::model_listing_at(home, secrets, effective_model);
-    // Carry the listing provider with each pick: a bare id under
-    // a non-OpenAI listing provider would be written into the
-    // draft unqualified and silently route to OpenAI
-    // (`setup_split_model` treats bare ids as OpenAI). OpenAI
-    // listings stay bare (OpenAI is the unqualified default).
-    let provider = listing.provider.clone();
     let notice = listing.notice.as_ref().map(|text| {
         format!(
             "Model list for {} ({}): {text}",
@@ -1861,20 +1861,47 @@ fn setup_model_listing_at(
             listing.source.label()
         )
     });
-    let mut values: Vec<String> = listing
-        .models
-        .into_iter()
-        .map(|m| {
-            if provider == "openai" {
-                m.id
-            } else {
-                format!("{provider}/{}", m.id)
-            }
-        })
-        .collect();
+    let pairs = setup_model_labels(&listing);
+    let (mut values, mut labels): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
     values.push(SETUP_MODEL_CUSTOM.to_owned());
+    labels.push(String::new());
     values.push(SETUP_MODEL_KEEP.to_owned());
-    SetupModelListing { values, notice }
+    labels.push(String::new());
+    SetupModelListing {
+        values,
+        labels,
+        notice,
+    }
+}
+
+/// `(selector, label)` pairs for one listing: the selector
+/// is the value submitted on pick, the label the visible
+/// row text. Carry the listing provider with each pick: a
+/// bare id under a non-OpenAI listing provider would be
+/// written into the draft unqualified and silently route to
+/// OpenAI (`setup_split_model` treats bare ids as OpenAI).
+/// OpenAI listings stay bare (OpenAI is the unqualified
+/// default). The label shows the row's context window when
+/// the listing knows one and omits the suffix otherwise —
+/// the same label the `/model` picker shows.
+fn setup_model_labels(listing: &hermes_llm::ModelListing) -> Vec<(String, String)> {
+    let provider = &listing.provider;
+    listing
+        .models
+        .iter()
+        .map(|model| {
+            let value = if provider == "openai" {
+                model.id.clone()
+            } else {
+                format!("{provider}/{}", model.id)
+            };
+            let label = match model.context_length {
+                Some(window) => format!("{} ({} context)", model.id, format_context_length(window)),
+                None => model.id.clone(),
+            };
+            (value, label)
+        })
+        .collect()
 }
 
 /// Spawn the blocking model listing off the TUI thread and
@@ -5931,6 +5958,7 @@ fn draw_setup(
     match wizard.step {
         SetupStep::Model => {
             let values = wizard.model_values.clone();
+            let labels = wizard.model_labels.clone();
             let base = model_basename(&wizard.draft.model);
             // The async listing lands on a later tick; until
             // then the picker shows its loading row above the
@@ -5962,7 +5990,11 @@ fn draw_setup(
                         } else {
                             ""
                         };
-                        format!("{name}{marker}")
+                        let shown = labels
+                            .get(index)
+                            .filter(|label| !label.is_empty())
+                            .map_or(name, String::as_str);
+                        format!("{shown}{marker}")
                     }
                 };
                 let marker = if selected { "▸ " } else { "  " };
@@ -8405,6 +8437,7 @@ fn build_setup_wizard(
         home: home.to_path_buf(),
         text,
         model_values,
+        model_labels: vec![String::new(); 2],
         model_selected,
         model_touched: false,
         model_rx: None,
@@ -8434,6 +8467,7 @@ impl App {
             Some(Ok(listing)) => {
                 let previous = wizard.model_values.get(wizard.model_selected).cloned();
                 wizard.model_values = listing.values;
+                wizard.model_labels = listing.labels;
                 wizard.model_notice = listing.notice;
                 wizard.model_loading = false;
                 wizard.model_rx = None;
@@ -8467,6 +8501,7 @@ impl App {
                 wizard.model_rx = None;
                 wizard.model_loading = false;
                 wizard.model_deadline = None;
+                wizard.model_labels = vec![String::new(); wizard.model_values.len()];
                 wizard.model_notice = Some(
                     "Model list unavailable (listing worker stopped); Custom and Keep current still work."
                         .to_owned(),
@@ -8480,6 +8515,7 @@ impl App {
                     wizard.model_rx = None;
                     wizard.model_loading = false;
                     wizard.model_deadline = None;
+                    wizard.model_labels = vec![String::new(); wizard.model_values.len()];
                     wizard.model_notice = Some(
                         "Model list timed out; showing Custom and Keep current. Use Custom to enter any model id."
                             .to_owned(),
@@ -14784,53 +14820,81 @@ fn handle_tui_command(
                         listing.source.label()
                     )]);
                 }
-                let current_base = model_basename(&effective_model);
-                let items: Vec<(String, String)> = listing
-                    .models
-                    .iter()
-                    .map(|model| {
-                        let marker = if model.id == current_base {
-                            "  <- current"
+                if listing.models.is_empty() {
+                    // No chat rows survive filtering: say so
+                    // and keep the overlay closed.
+                    if listing.notice.is_none() {
+                        app.push_system(&["No chat models found for this provider.".to_owned()]);
+                    }
+                } else {
+                    // Route-specific rows only: the current
+                    // marker (and preselection) require the
+                    // listing provider and normalized id to
+                    // match the configured route — a bare
+                    // basename match on another provider's
+                    // row never counts as current.
+                    let route_provider = hermes_agent::turn_factory::resolved_route_provider_at(
+                        &ctx.profile_home,
+                        &effective_model,
+                    );
+                    let normalized_current =
+                        super::listing_current_id(&effective_model, &route_provider);
+                    let items: Vec<(String, String)> = listing
+                        .models
+                        .iter()
+                        .map(|model| {
+                            let marker = if super::listing_row_is_current(
+                                &listing.provider,
+                                &model.id,
+                                &route_provider,
+                                &normalized_current,
+                            ) {
+                                "  <- current"
+                            } else {
+                                ""
+                            };
+                            let label = match model.context_length {
+                                Some(window) => format!(
+                                    "{} ({} context){marker}",
+                                    model.id,
+                                    format_context_length(window)
+                                ),
+                                None => format!("{}{marker}", model.id),
+                            };
+                            // Every pick carries the listing entry's
+                            // explicit `provider/id`: a bare id loses
+                            // routing the listing knew — an inferred
+                            // `openai-codex/` prefix (same-provider
+                            // case) would fall back to the OpenAI wire,
+                            // and a cross-provider pick must override
+                            // the configured provider at apply time.
+                            let value = format!("{}/{}", listing.provider, model.id);
+                            (value, label)
+                        })
+                        .collect();
+                    let selected =
+                        if super::listing_provider_is_route(&listing.provider, &route_provider) {
+                            let current_value =
+                                format!("{}/{normalized_current}", listing.provider);
+                            items
+                                .iter()
+                                .position(|(value, _)| value == &current_value)
+                                .unwrap_or(0)
                         } else {
-                            ""
+                            0
                         };
-                        let window = model
-                            .context_length
-                            .or_else(|| super::known_context_length(&model.id));
-                        let label = match window {
-                            Some(window) => format!(
-                                "{} ({} context){marker}",
-                                model.id,
-                                format_context_length(window)
-                            ),
-                            None => format!("{}{marker}", model.id),
-                        };
-                        // Every pick carries the listing entry's
-                        // explicit `provider/id`: a bare id loses
-                        // routing the listing knew — an inferred
-                        // `openai-codex/` prefix (same-provider
-                        // case) would fall back to the OpenAI wire,
-                        // and a cross-provider pick must override
-                        // the configured provider at apply time.
-                        let value = format!("{}/{}", listing.provider, model.id);
-                        (value, label)
-                    })
-                    .collect();
-                let selected = items
-                    .iter()
-                    .position(|(value, _)| value.rsplit('/').next() == Some(current_base))
-                    .unwrap_or(0);
-                app.overlay = Some(Overlay {
-                    kind: OverlayKind::Model,
-                    title: format!(
-                        "Select model ({}, {}, current: {effective_model})",
-                        listing.provider,
-                        listing.source.label()
-                    ),
-                    items,
-                    selected,
-                    filter: String::new(),
-                });
+                    app.overlay = Some(Overlay {
+                        kind: OverlayKind::Model,
+                        title: format!(
+                            "Select model ({}, {}, current: {effective_model})",
+                            listing.provider,
+                            listing.source.label()
+                        ),
+                        items,
+                        selected,
+                        filter: String::new(),
+                    });
+                }
             }
             Ok(parsed) if parsed.target.is_none() => {
                 app.push_system(&[
@@ -23630,6 +23694,64 @@ mod tests {
     }
 
     #[test]
+    fn setup_model_labels_preserve_selectors() {
+        // Provider-qualified selectors survive next to their
+        // visible labels, and a measured row shows its context.
+        let listing = hermes_llm::ModelListing {
+            provider: "anthropic".to_owned(),
+            source: hermes_llm::ModelSource::Curated,
+            models: vec![
+                hermes_llm::ListedModel {
+                    id: "claude-x".to_owned(),
+                    context_length: Some(32768),
+                },
+                hermes_llm::ListedModel {
+                    id: "claude-y".to_owned(),
+                    context_length: None,
+                },
+            ],
+            notice: None,
+        };
+        let pairs = setup_model_labels(&listing);
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "anthropic/claude-x".to_owned(),
+                    "claude-x (32.8K context)".to_owned()
+                ),
+                ("anthropic/claude-y".to_owned(), "claude-y".to_owned()),
+            ]
+        );
+        // Labels ride the worker result into the wizard poll
+        // next to their values.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut wizard =
+            build_setup_wizard(dir.path(), "anthropic/claude-x", None).expect("wizard");
+        let (tx, rx) = std::sync::mpsc::channel::<SetupModelListing>();
+        tx.send(SetupModelListing {
+            values: pairs.iter().map(|(value, _)| value.clone()).collect(),
+            labels: pairs.iter().map(|(_, label)| label.clone()).collect(),
+            notice: None,
+        })
+        .expect("send listing");
+        wizard.attach_model_listing(rx);
+        let mut app = App::new("default");
+        app.setup = Some(wizard);
+        app.poll_setup_model_listing();
+        let wizard = app.setup.as_ref().expect("wizard");
+        assert_eq!(
+            wizard.model_values,
+            ["anthropic/claude-x", "anthropic/claude-y"]
+        );
+        assert_eq!(
+            wizard.model_labels,
+            ["claude-x (32.8K context)", "claude-y"],
+            "labels stored next to values"
+        );
+    }
+
+    #[test]
     fn wizard_pick_writes_provider_prefixed_draft() {
         // Listing provider is anthropic (config): picking a row
         // must land `anthropic/<id>` in the draft so confirm
@@ -23656,6 +23778,7 @@ mod tests {
                 SETUP_MODEL_CUSTOM.to_owned(),
                 SETUP_MODEL_KEEP.to_owned(),
             ],
+            labels: vec![String::new(); 4],
             notice: None,
         })
         .expect("send listing");
@@ -23718,6 +23841,7 @@ mod tests {
                 SETUP_MODEL_CUSTOM.to_owned(),
                 SETUP_MODEL_KEEP.to_owned(),
             ],
+            labels: vec![String::new(); 4],
             notice: Some("Model list for openai (curated): no key".to_owned()),
         })
         .expect("send");
@@ -23759,6 +23883,7 @@ mod tests {
                 SETUP_MODEL_CUSTOM.to_owned(),
                 SETUP_MODEL_KEEP.to_owned(),
             ],
+            labels: vec![String::new(); 4],
             notice: None,
         })
         .expect("send");
@@ -23839,7 +23964,8 @@ mod tests {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
-            let body = "{\"data\":[{\"id\":\"gpt-live-a\"},{\"id\":\"gpt-live-b\"}]}";
+            let body =
+                "{\"data\":[{\"id\":\"gpt-live-a\",\"context_length\":65536},{\"id\":\"gpt-4o\"}]}";
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -23859,7 +23985,21 @@ mod tests {
         run_cmd(&mut app, &ctx, "/model");
         let overlay = app.overlay.as_ref().expect("picker opens");
         let values: Vec<&str> = overlay.items.iter().map(|(v, _)| v.as_str()).collect();
-        assert_eq!(values, ["openai/gpt-live-a", "openai/gpt-live-b"]);
+        assert_eq!(values, ["openai/gpt-live-a", "openai/gpt-4o"]);
+        // Only the endpoint-measured row carries a context
+        // suffix; the unmeasured row stays bare even though
+        // its id has a built-in offline window (custom route).
+        let labels: Vec<&str> = overlay.items.iter().map(|(_, l)| l.as_str()).collect();
+        assert!(
+            labels[0].contains("65.5K context"),
+            "measured row label: {:?}",
+            overlay.items
+        );
+        assert_eq!(
+            labels[1], "gpt-4o",
+            "unmeasured row has no suffix: {:?}",
+            overlay.items
+        );
         assert!(overlay.title.contains("live"), "{}", overlay.title);
         assert!(
             !joined(&app).contains("live list unavailable"),
