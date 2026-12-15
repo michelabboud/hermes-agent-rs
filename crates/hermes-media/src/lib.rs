@@ -42,6 +42,7 @@ pub mod transport;
 pub mod tts;
 pub mod tts_cloud;
 pub mod tts_elevenlabs;
+pub mod tts_minimax;
 pub mod video;
 pub mod video_gen;
 pub mod vision;
