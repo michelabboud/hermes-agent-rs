@@ -65,6 +65,7 @@ mod legacy_query;
 mod legacy_tools;
 #[allow(dead_code)]
 mod legacy_trajectories;
+mod pets;
 mod tui;
 
 use legacy_query::{LegacyClapFields, LegacyRunOptions};

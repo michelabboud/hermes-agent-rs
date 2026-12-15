@@ -6,6 +6,8 @@
 //! Every handler here is REAL over an existing Rust surface or a
 //! named refusal (the 11.1 prescan/`longtail_unavailable` floor):
 //! nothing prints success for work no backing store performed.
+//! `pets` local verbs run over `crate::pets`; its gallery and
+//! renderer verbs refuse by name.
 //! Integration wires the clap arms; the `run_*` signatures below
 //! are the contract (`run_<cmd>(profile, args)` resolving paths,
 //! `run_<cmd>_at_home(home, args)` doing the work in tests).
@@ -1046,7 +1048,7 @@ const BROWSER_CLOSE_REASON: &str = "closing the browser that locks your real pro
 const BROWSER_EXPORT_REASON: &str = "real-profile sign-in export needs the Desktop real-profile CDP snapshot surface, which is not ported in this build (cookie values are never printed by this CLI)";
 const CONNECTORS_REASON: &str = "hosted Nous Portal connector accounts have no Rust portal client in this build (list/connect/rename/remove all run through the Portal gateway with a minted portal identity)";
 const COMPUTER_USE_REASON: &str = "cua-driver install/status/doctor, TCC permission grants, and the Bot Desktop screen runtime are not ported in this build (hermes-browser speaks the CUA wire protocol to an already-running driver only)";
-const PETS_REASON: &str = "the petdex pet store, gallery manifest, and renderer are not ported in this build (no Rust surface reads `display.pet.*`)";
+const PETS_REASON: &str = "the petdex gallery manifest, gallery install, and pet renderer are not ported in this build (local `pets list --installed`/`select`/`off`/`scale` only read already-installed pets under the profile `pets/` directory)";
 const PLUGINS_REASON: &str = "plugin catalog/registry management is not wired in this build (provider plugins are not loaded by this build)";
 const PLUGINS_TOGGLE_REASON: &str = "the interactive plugin toggle (bare `hermes plugins`) is not available in this build (interactive toggle unavailable; use a named verb such as `hermes plugins list`)";
 const PLUGINS_PACK_BARE_REASON: &str =
@@ -1063,7 +1065,7 @@ fn refusal_reason(cmd: &str, verb: &str) -> &'static str {
         ("egress", _) => EGRESS_REASON,
         ("connectors", _) => CONNECTORS_REASON,
         ("computer-use", _) => COMPUTER_USE_REASON,
-        ("pets", _) => PETS_REASON,
+        ("pets", "list" | "install" | "show" | "remove" | "doctor") => PETS_REASON,
         ("plugins", _) => PLUGINS_REASON,
         _ => "this subcommand is not implemented in the Rust build yet",
     }
@@ -1657,7 +1659,9 @@ fn computer_use_verb(args: &ComputerUseArgs) -> Option<String> {
 
 // --- pets --------------------------------------------------------------------
 
-/// `hermes pets` arguments (all refused; see module docs).
+/// `hermes pets` arguments (`list --installed`/`select`/`off`/
+/// `scale` run over local installed pets; the gallery and
+/// renderer verbs refuse by name — see `crate::pets`).
 #[derive(Args, Debug)]
 pub(crate) struct PetsArgs {
     #[command(subcommand)]
@@ -1729,12 +1733,97 @@ pub(crate) enum PetsCommand {
     Doctor,
 }
 
-/// `hermes pets` — refused by name (no petdex store/renderer).
-/// Bare `hermes pets` prints help and exits 0 upstream.
-pub(crate) fn run_pets(_profile: &str, args: PetsArgs) -> ExitCode {
-    match pets_verb(&args) {
-        Some(verb) => refuse("pets", verb, PETS_REASON),
+/// `hermes pets` at the selected profile. Local verbs
+/// (`list --installed`, `select`, `off`, `scale`) run over
+/// already-installed pets (`crate::pets`); gallery/render verbs
+/// refuse by name without touching the profile. Bare
+/// `hermes pets` prints help and exits 0 upstream.
+pub(crate) fn run_pets(profile: &str, args: PetsArgs) -> ExitCode {
+    let local = matches!(
+        &args.command,
+        Some(PetsCommand::List {
+            installed: true,
+            ..
+        }) | Some(PetsCommand::Select { .. })
+            | Some(PetsCommand::Off)
+            | Some(PetsCommand::Scale { .. })
+    );
+    if !local {
+        return match pets_verb(&args) {
+            Some(verb) => refuse("pets", verb, PETS_REASON),
+            None => print_head_help(&["pets"], ExitCode::SUCCESS),
+        };
+    }
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_pets_at_home(&paths.profile_home, args)
+}
+
+/// `hermes pets` over one profile home.
+pub(crate) fn run_pets_at_home(home: &Path, args: PetsArgs) -> ExitCode {
+    match args.command {
         None => print_head_help(&["pets"], ExitCode::SUCCESS),
+        Some(PetsCommand::List {
+            installed: true, ..
+        }) => {
+            for line in crate::pets::installed_pets_lines(home) {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Some(PetsCommand::Select { slug }) => {
+            let slug = slug.unwrap_or_default();
+            let outcome = if slug.trim().is_empty() {
+                match crate::pets::prompt_pet_selection(home) {
+                    Ok(pet) => crate::pets::select_pet_line(home, &pet.slug),
+                    Err(e) => Err(e),
+                }
+            } else {
+                crate::pets::select_pet_line(home, &slug)
+            };
+            match outcome {
+                Ok(line) => {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(PetsCommand::Off) => match crate::pets::off_pet_line(home) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("✗ {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(PetsCommand::Scale { factor }) => {
+            match crate::pets::set_pet_scale_line(home, &factor) {
+                Ok(line) => {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(PetsCommand::List { .. }) => refuse("pets", "list", PETS_REASON),
+        Some(PetsCommand::Install { .. }) => refuse("pets", "install", PETS_REASON),
+        Some(PetsCommand::Show { .. }) => refuse("pets", "show", PETS_REASON),
+        Some(PetsCommand::Remove { .. }) => refuse("pets", "remove", PETS_REASON),
+        Some(PetsCommand::Doctor) => refuse("pets", "doctor", PETS_REASON),
     }
 }
 
@@ -2351,10 +2440,7 @@ mod tests {
             ("computer-use", "screen install"),
             ("pets", "list"),
             ("pets", "install"),
-            ("pets", "select"),
             ("pets", "show"),
-            ("pets", "off"),
-            ("pets", "scale"),
             ("pets", "remove"),
             ("pets", "doctor"),
             ("plugins", "install"),
@@ -2442,7 +2528,11 @@ mod tests {
             run_pets(
                 "default",
                 PetsArgs {
-                    command: Some(PetsCommand::Off)
+                    command: Some(PetsCommand::Install {
+                        slug: "boba".into(),
+                        force: false,
+                        select: false,
+                    })
                 }
             ),
             ExitCode::FAILURE
