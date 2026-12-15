@@ -58,12 +58,17 @@
 //! I/O; oversize server output is a named error and the
 //! connection respawns on the next call.
 //!
-//! Named unsupported surface: HTTP/SSE transports and OAuth (a
-//! config selecting them fails registration by name), server-
-//! initiated requests such as elicitation/sampling (answered with a
-//! JSON-RPC method-not-found error; capabilities declare none),
-//! resources/prompts utility tools, OSV preflight and managed-
-//! launcher PATH rewriting from upstream `transport.py`.
+//! Named unsupported surface: OAuth (a config selecting it is
+//! handled by the integration stage, never by this crate),
+//! server-initiated requests such as elicitation/sampling
+//! (answered with a JSON-RPC method-not-found error; capabilities
+//! declare none), resources/prompts utility tools, OSV preflight
+//! and managed-launcher PATH rewriting from upstream
+//! `transport.py`. HTTP/SSE configs register the same lazy
+//! placeholder as stdio (nothing connects at registration); the
+//! HTTP wire connection itself is a separate stage, so a first
+//! call to an HTTP server answers a named error and never fake
+//! success.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -131,17 +136,41 @@ const MAX_STRUCTURED_CONTENT_BYTES: usize = 1_000_000;
 /// name collides with the placeholder and registers nothing.
 const LAZY_PROXY_RAW_NAME: &str = "call";
 
-/// Resolved stdio configuration for one MCP server, built by the
+/// Default HTTP connect timeout in seconds (upstream
+/// `_DEFAULT_CONNECT_TIMEOUT`, `tools/mcp/models.py:74`).
+pub const DEFAULT_MCP_CONNECT_TIMEOUT_SECS: u64 = 60;
+/// Minimum idle HTTP/SSE read timeout in seconds (upstream
+/// `_MIN_HTTP_READ_TIMEOUT`, `tools/mcp/transport.py`); the
+/// effective read timeout is this floor raised to the server's
+/// tool timeout when that is larger (`_resolve_http_read_timeout`).
+pub const MIN_MCP_HTTP_READ_TIMEOUT_SECS: u64 = 300;
+
+/// Idle HTTP/SSE read timeout for one server: at least
+/// [`MIN_MCP_HTTP_READ_TIMEOUT_SECS`] seconds for idle streams,
+/// raised to the tool timeout when larger (upstream
+/// `_resolve_http_read_timeout`, `tools/mcp/transport.py`).
+pub fn mcp_http_read_timeout(tool_timeout: Duration) -> Duration {
+    tool_timeout.max(Duration::from_secs(MIN_MCP_HTTP_READ_TIMEOUT_SECS))
+}
+
+/// Resolved configuration for one MCP server, built by the
 /// integration stage from profile config (`mcp_servers` entries:
-/// `command`, `args`, `env`, `timeout` — see upstream
-/// `cli-config.yaml.example`). This crate never reads profile
-/// files or secret stores itself.
-#[derive(Debug, Clone, PartialEq)]
+/// stdio `command`/`args`/`env`, or HTTP `url` plus optional
+/// `transport`/`headers`/`connect_timeout`, with `timeout`,
+/// `enabled`/`disabled` — see upstream
+/// `cli-config.yaml.example`). A non-empty `url` selects the HTTP
+/// transport exactly as the upstream `"url" in config` predicate
+/// (`tools/mcp/connection.py:_is_http`), even when `command` is
+/// also set. This crate never reads profile files or secret
+/// stores itself: the integration stage resolves every
+/// `${VAR}` / `${env:VAR}` reference from the profile secret
+/// view before this config exists.
+#[derive(Clone, PartialEq)]
 pub struct McpServerConfig {
     /// Logical server name; used in `mcp__{server}__{tool}` names.
     pub name: String,
-    /// Program to spawn (stdio transport). Empty with `url` set
-    /// selects an HTTP server, which this build refuses by name.
+    /// Program to spawn (stdio transport). Ignored when `url`
+    /// selects the HTTP transport.
     pub command: String,
     /// Fixed arguments for `command`.
     pub args: Vec<String>,
@@ -153,27 +182,208 @@ pub struct McpServerConfig {
     /// `mcp_server_enabled`, `tools/mcp/models.py:245-249`).
     pub enabled: bool,
     /// HTTP/SSE endpoint, when the upstream config selected one.
-    /// Always refused by name at registration in this build.
+    /// A non-empty value selects the HTTP transport at
+    /// registration (lazy placeholder, no connection attempted).
     pub url: Option<String>,
-    /// Explicit transport selector (`http`/`sse`/...), when set.
+    /// Explicit transport selector (`http`/`sse`/
+    /// `streamable-http`/`streamable_http`/`stdio`), when set.
+    /// With `url` set and no selector, the transport defaults
+    /// to HTTP (streamable).
     pub transport: Option<String>,
+    /// Request headers for the HTTP transport (string map only),
+    /// already resolved from the profile secret view by the
+    /// integration stage. Never printed by `Debug`.
+    pub headers: BTreeMap<String, String>,
+    /// HTTP connect timeout (upstream `connect_timeout`,
+    /// default [`DEFAULT_MCP_CONNECT_TIMEOUT_SECS`] seconds).
+    pub connect_timeout: Duration,
+    /// Idle HTTP/SSE read timeout: [`mcp_http_read_timeout`] of
+    /// `timeout` (300s floor, raised to the tool timeout).
+    pub read_timeout: Duration,
+    /// Upstream `strict_redirect_headers` (default `false`):
+    /// configured auth headers are never forwarded across a
+    /// redirect to a different origin in strict mode.
+    pub strict_redirect_headers: bool,
+    /// TLS certificate verification must stay on: `false`
+    /// (`ssl_verify: false` in profile config) is refused by
+    /// name at registration.
+    pub ssl_verify: bool,
+    /// Custom client certificate path (`client_cert` in profile
+    /// config). Unsupported in this build: a `Some` value is
+    /// refused by name at registration.
+    pub client_cert: Option<String>,
+    /// Custom client key path (`client_key` in profile config).
+    /// Unsupported in this build: a `Some` value is refused by
+    /// name at registration.
+    pub client_key: Option<String>,
+}
+
+/// `scheme://userinfo@host` with the userinfo (often a
+/// credential) stripped, for `Debug` output only.
+fn debug_url_without_userinfo(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            match rest[..authority_end].rsplit_once('@') {
+                Some((_, host)) => format!("{scheme}://{host}{}", &rest[authority_end..]),
+                None => url.to_owned(),
+            }
+        }
+        None => url.to_owned(),
+    }
+}
+
+/// Flatten config text echoed into a registration failure
+/// (server, transport and header names): control characters
+/// become spaces, whitespace collapses, capped at 80
+/// characters, so a hostile config value cannot forge or
+/// flood error lines.
+fn mcp_notice_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Header and env values are credentials (resolved
+        // secrets): `Debug` shows their names only, never
+        // values, and never URL userinfo.
+        let header_names: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+        let env_names: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        let url = self.url.as_deref().map(debug_url_without_userinfo);
+        f.debug_struct("McpServerConfig")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_names", &env_names)
+            .field("timeout", &self.timeout)
+            .field("enabled", &self.enabled)
+            .field("url", &url)
+            .field("transport", &self.transport)
+            .field("header_names", &header_names)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("strict_redirect_headers", &self.strict_redirect_headers)
+            .field("ssl_verify", &self.ssl_verify)
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key)
+            .finish()
+    }
 }
 
 impl McpServerConfig {
     /// A minimal enabled stdio config with the upstream default
     /// 300s timeout and no extra environment.
     pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+        let timeout = Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS);
         Self {
             name: name.into(),
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
-            timeout: Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS),
+            timeout,
             enabled: true,
             url: None,
             transport: None,
+            headers: BTreeMap::new(),
+            connect_timeout: Duration::from_secs(DEFAULT_MCP_CONNECT_TIMEOUT_SECS),
+            read_timeout: mcp_http_read_timeout(timeout),
+            strict_redirect_headers: false,
+            ssl_verify: true,
+            client_cert: None,
+            client_key: None,
         }
     }
+
+    /// Whether this config selects the HTTP transport: a
+    /// non-empty `url`, or an explicit HTTP/SSE `transport`
+    /// name. Mirrors the upstream `"url" in config` predicate
+    /// plus its transport names (`connection.py:_run_http`).
+    pub fn selects_http(&self) -> bool {
+        http_transport_name(self.transport.as_deref()).is_some()
+            || self
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
+    }
+}
+
+/// Normalized HTTP transport name (`http`, `sse`,
+/// `streamable-http`, `streamable_http`) for a configured
+/// `transport` value, matched case-insensitively with
+/// surrounding whitespace ignored (`None` for `stdio`, empty,
+/// absent, and unknown names).
+fn http_transport_name(transport: Option<&str>) -> Option<String> {
+    let normalized = transport?.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "http" | "sse" | "streamable-http" | "streamable_http" => Some(normalized),
+        _ => None,
+    }
+}
+
+/// Effective HTTP transport for a config that selects HTTP: the
+/// configured name when it names one, else `http` (the upstream
+/// streamable-HTTP default in `_run_http`).
+fn effective_http_transport(config: &McpServerConfig) -> String {
+    http_transport_name(config.transport.as_deref()).unwrap_or_else(|| "http".to_string())
+}
+
+/// Whether one header name/value pair is wire-safe to carry:
+/// the name is a non-empty token without separators, whitespace,
+/// or controls, and the value carries no CR/LF/NUL or other
+/// control characters (tab allowed, per HTTP field values).
+fn http_header_is_valid(name: &str, value: &str) -> bool {
+    let name_ok = !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        });
+    let value_ok = value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f));
+    name_ok && value_ok
+}
+
+/// Registration-time shape check for an HTTP endpoint: an
+/// absolute `http`/`https` URL with a non-empty authority, no
+/// userinfo, no fragment, and no whitespace or controls. The
+/// full URL parse belongs to the HTTP wire stage; this refuses
+/// values that can never name an MCP endpoint.
+fn http_url_is_valid(url: &str) -> bool {
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f) || url.contains('#') {
+        return false;
+    }
+    let Some((scheme, authority)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let host = authority.split(['/', '?']).next().unwrap_or_default();
+    !host.is_empty() && !host.contains('@')
 }
 
 impl Default for McpServerConfig {
@@ -669,15 +879,38 @@ fn shutdown_conn(mut conn: Conn) {
     }
 }
 
+/// HTTP transport settings carried from the resolved config to
+/// the client. Registration connects nothing; the HTTP wire
+/// stage consumes these settings when it opens the connection.
+#[derive(Clone)]
+struct HttpSettings {
+    #[allow(dead_code)]
+    url: String,
+    /// Effective transport name (`http` default, `sse`, or a
+    /// streamable-HTTP spelling).
+    transport: String,
+    #[allow(dead_code)]
+    headers: BTreeMap<String, String>,
+    #[allow(dead_code)]
+    connect_timeout: Duration,
+    #[allow(dead_code)]
+    read_timeout: Duration,
+    #[allow(dead_code)]
+    strict_redirect_headers: bool,
+}
+
 /// Spawn details for one server, copied out of its resolved config
-/// so respawns reuse the exact same launch.
-#[derive(Debug, Clone)]
+/// so respawns reuse the exact same launch. `http` set means the
+/// config selected the HTTP transport and `command` is unused.
+/// No `Debug`: `http.headers` are resolved credentials.
+#[derive(Clone)]
 struct SpawnSpec {
     name: String,
     command: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     timeout: Duration,
+    http: Option<HttpSettings>,
 }
 
 struct ClientState {
@@ -730,6 +963,18 @@ impl McpClient {
     /// half-started child and returns a named error.
     fn connect(&self, deadline: Instant) -> Result<Conn, String> {
         let name = &self.spec.name;
+        if let Some(http) = &self.spec.http {
+            // Registration is lazy and connects nothing; the HTTP
+            // wire stage is separate from this stdio client, so a
+            // first call answers this named error instead of
+            // silently spawning `command` or faking success. No
+            // network activity happens here.
+            return Err(format!(
+                "mcp server '{name}' HTTP transport ({}) is not connected \
+                 in this build; no connection was attempted",
+                http.transport
+            ));
+        }
         let env = build_child_env(&self.spec.env);
         let program = resolve_program(&self.spec.command, &env);
         let mut command = Command::new(&program);
@@ -1354,29 +1599,36 @@ fn mcp_tool_handler(client: Arc<McpClient>, raw_tool: String) -> ToolHandler {
 }
 
 impl HermesToolRegistry {
-    /// Lazily register every enabled stdio server in `servers`:
+    /// Lazily register every enabled server in `servers`:
     /// store its resolved config and register one placeholder
     /// proxy tool per server (`mcp__<server>__call`) without
-    /// spawning anything, so discovery can never block turn
-    /// startup. The first proxy call connects, handshakes, and
-    /// lists the server's tools; the real tools then register
-    /// under `mcp__<server>__<tool>` names (atomically — a
-    /// sanitized-name collision registers none of that server's
-    /// tools and the proxy call returns the named collision).
-    /// An empty or config-less list registers nothing and
-    /// succeeds.
+    /// spawning or connecting anything, so discovery can never
+    /// block turn startup. HTTP/SSE configs (a non-empty `url`,
+    /// or a `transport` naming one of them — `url` wins over
+    /// `command` exactly as upstream's `_is_http` predicate)
+    /// register the same placeholder; no connection happens at
+    /// registration. The first proxy call connects, handshakes,
+    /// and lists the server's tools; the real tools then
+    /// register under `mcp__<server>__<tool>` names (atomically —
+    /// a sanitized-name collision registers none of that
+    /// server's tools and the proxy call returns the named
+    /// collision). An empty or config-less list registers
+    /// nothing and succeeds.
     ///
     /// Failure contract (never silent): empty or duplicate server
     /// names fail fast with [`ContractsError::InvalidInput`]
-    /// before anything is registered. A server that selects
-    /// HTTP/SSE, has no command, has a non-positive timeout, or
-    /// whose placeholder name collides with an existing tool
-    /// contributes a named failure: healthy servers still
-    /// register, and the returned [`ContractsError::Backend`]
-    /// names every failed server and cause. Spawn/handshake/list
-    /// failures are deferred to the first call (a named error
-    /// payload, retried on the next call); dropping this registry
-    /// kills every spawned server.
+    /// before anything is registered. A server that refuses its
+    /// TLS posture (`ssl_verify: false`), carries unsupported
+    /// custom certificates (`client_cert`/`client_key`), selects
+    /// HTTP without a valid `url`, names an unknown transport,
+    /// carries an invalid header or a non-positive timeout, has
+    /// no command (stdio), or whose placeholder name collides
+    /// with an existing tool contributes a named failure:
+    /// healthy servers still register, and the returned
+    /// [`ContractsError::Backend`] names every failed server and
+    /// cause. Spawn/handshake/list failures are deferred to the
+    /// first call (a named error payload, retried on the next
+    /// call); dropping this registry kills every spawned server.
     pub fn register_mcp_tools(&self, servers: Vec<McpServerConfig>) -> ContractsResult<()> {
         let mut seen: HashSet<&str> = HashSet::new();
         for server in &servers {
@@ -1397,31 +1649,111 @@ impl HermesToolRegistry {
             if !config.enabled {
                 continue;
             }
-            let transport = config.transport.as_deref().map(str::to_ascii_lowercase);
-            let selects_http = config.url.is_some()
-                || transport.as_deref().is_some_and(|t| {
-                    t == "http" || t == "sse" || t == "streamable-http" || t == "streamable_http"
-                });
-            if selects_http {
+            // Failure messages below echo the server name;
+            // flatten it once so a hostile config name cannot
+            // forge or flood error lines.
+            let notice_name = mcp_notice_text(&config.name);
+            let transport_name = config
+                .transport
+                .as_deref()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty());
+            let known_transport = transport_name
+                .as_deref()
+                .is_none_or(|t| t == "stdio" || http_transport_name(Some(t)).is_some());
+            if !known_transport {
                 failures.push(format!(
-                    "mcp server '{}': HTTP/SSE transport is not supported by this \
-                     build (url/transport configured); only stdio servers \
-                     (command + args) register",
-                    config.name
+                    "mcp server '{}' names unknown transport '{}'; nothing was registered for it",
+                    notice_name,
+                    mcp_notice_text(transport_name.as_deref().unwrap_or_default())
                 ));
                 continue;
             }
-            if config.command.trim().is_empty() {
+            let http = if config.selects_http() {
+                // TLS verification stays on, and custom client
+                // certificates are unsupported: both refuse by
+                // name before anything registers.
+                if !config.ssl_verify {
+                    failures.push(format!(
+                        "mcp server '{}': ssl_verify: false is refused \
+                         (TLS verification must stay on); nothing was \
+                         registered for it",
+                        notice_name
+                    ));
+                    continue;
+                }
+                if config.client_cert.is_some() || config.client_key.is_some() {
+                    failures.push(format!(
+                        "mcp server '{}': custom client certificates \
+                         (client_cert/client_key) are not supported in \
+                         this build; nothing was registered for it",
+                        notice_name
+                    ));
+                    continue;
+                }
+                let url = config.url.as_deref().map(str::trim).unwrap_or_default();
+                if url.is_empty() {
+                    failures.push(format!(
+                        "mcp server '{}' selects an HTTP transport but has \
+                         no 'url' in config; nothing was registered for it",
+                        notice_name
+                    ));
+                    continue;
+                }
+                if !http_url_is_valid(url) {
+                    failures.push(format!(
+                        "mcp server '{}' has an invalid 'url' (must be an \
+                         absolute http(s) URL without userinfo or \
+                         fragment); nothing was registered for it",
+                        notice_name
+                    ));
+                    continue;
+                }
+                if let Some((name, _)) = config
+                    .headers
+                    .iter()
+                    .find(|(name, value)| !http_header_is_valid(name, value))
+                {
+                    failures.push(format!(
+                        "mcp server '{}' carries invalid header '{}' \
+                         (names must be tokens and values must not \
+                         contain control characters); nothing was \
+                         registered for it",
+                        notice_name,
+                        mcp_notice_text(name)
+                    ));
+                    continue;
+                }
+                if config.connect_timeout.is_zero() {
+                    failures.push(format!(
+                        "mcp server '{}' connect_timeout must be positive; \
+                         nothing was registered for it",
+                        notice_name
+                    ));
+                    continue;
+                }
+                Some(HttpSettings {
+                    url: url.to_string(),
+                    transport: effective_http_transport(&config),
+                    headers: config.headers.clone(),
+                    connect_timeout: config.connect_timeout,
+                    read_timeout: config.read_timeout,
+                    strict_redirect_headers: config.strict_redirect_headers,
+                })
+            } else {
+                None
+            };
+            if http.is_none() && config.command.trim().is_empty() {
                 failures.push(format!(
                     "mcp server '{}' has no 'command' in config; nothing was registered for it",
-                    config.name
+                    notice_name
                 ));
                 continue;
             }
             if config.timeout.is_zero() {
                 failures.push(format!(
                     "mcp server '{}' timeout must be positive; nothing was registered for it",
-                    config.name
+                    notice_name
                 ));
                 continue;
             }
@@ -1431,6 +1763,7 @@ impl HermesToolRegistry {
                 args: config.args.clone(),
                 env: config.env.clone(),
                 timeout: config.timeout,
+                http,
             }));
             let placeholder_name = mcp_prefixed_tool_name(&config.name, LAZY_PROXY_RAW_NAME);
             if self.describe(&placeholder_name).is_some() {
@@ -1438,7 +1771,7 @@ impl HermesToolRegistry {
                     "mcp server '{}' tool name collision: lazy proxy tool \
                      '{placeholder_name}' is already registered; no tools \
                      from this server were registered",
-                    config.name
+                    notice_name
                 ));
                 continue;
             }
@@ -1450,7 +1783,7 @@ impl HermesToolRegistry {
                      its real tools then register as mcp__* tools; or call \
                      with a tool name and arguments to invoke that tool \
                      through this proxy.",
-                    config.name
+                    notice_name
                 ),
                 parameters: json!({
                     "type": "object",
@@ -1475,7 +1808,7 @@ impl HermesToolRegistry {
                 Ok(()) => {}
                 Err(error) => failures.push(format!(
                     "mcp server '{}' lazy registration failed: {error}",
-                    config.name
+                    notice_name
                 )),
             }
         }
@@ -1677,6 +2010,13 @@ for line in sys.stdin:
             enabled: true,
             url: None,
             transport: None,
+            headers: BTreeMap::new(),
+            connect_timeout: Duration::from_secs(DEFAULT_MCP_CONNECT_TIMEOUT_SECS),
+            read_timeout: mcp_http_read_timeout(Duration::from_secs(timeout_secs)),
+            strict_redirect_headers: false,
+            ssl_verify: true,
+            client_cert: None,
+            client_key: None,
         }
     }
 
@@ -1948,21 +2288,133 @@ for line in sys.stdin:
         assert!(registry.list().is_empty());
     }
 
+    #[tokio::test]
+    async fn http_config_registers_lazy_placeholder_without_network() {
+        // An HTTP config registers the same lazy proxy placeholder
+        // as stdio: registration spawns/connects nothing, so an
+        // unresolvable host cannot block or fail turn startup.
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("notion", "");
+        config.url = Some("https://example.invalid/mcp".to_string());
+        config.headers.insert(
+            "Authorization".to_string(),
+            "Bearer resolved-from-profile".to_string(),
+        );
+        let started = Instant::now();
+        registry
+            .register_mcp_tools(vec![config])
+            .expect("http server registers lazily");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "registration must not connect, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            registry.describe("mcp__notion__call").is_some(),
+            "lazy proxy placeholder registered at registration time"
+        );
+        assert_eq!(
+            registry.list().len(),
+            1,
+            "only the placeholder exists before first use"
+        );
+        // A first call answers a named error (never fake success,
+        // never a spawned stdio command): the HTTP wire stage is
+        // separate from this stdio client.
+        let envelope = call(&registry, "mcp__notion__call", json!({})).await;
+        assert_error_contains(&envelope, "notion");
+        assert_error_contains(&envelope, "HTTP");
+        assert!(
+            !envelope.to_string().contains("resolved-from-profile"),
+            "header credential must never surface: {envelope}"
+        );
+    }
+
     #[test]
-    fn http_config_is_refused_by_name() {
+    fn http_config_with_tls_refusals_is_named() {
+        // ssl_verify:false refuses by name (TLS verification
+        // stays on); nothing registers for that server.
         let registry = HermesToolRegistry::new();
         let mut config = McpServerConfig::new("webby", "");
         config.url = Some("https://example.invalid/mcp".to_string());
+        config.ssl_verify = false;
         let error = registry
             .register_mcp_tools(vec![config])
-            .expect_err("http server must be refused");
+            .expect_err("ssl_verify:false must be refused");
         let message = error.to_string();
         assert!(message.contains("webby"), "names the server: {message}");
         assert!(
-            message.contains("not supported"),
-            "names the refusal: {message}"
+            message.contains("ssl_verify"),
+            "names the refused setting: {message}"
         );
         assert!(registry.list().is_empty(), "nothing registered");
+    }
+
+    #[test]
+    fn http_config_with_custom_cert_is_named() {
+        // Custom client certificates are unsupported and refuse
+        // by name rather than being silently ignored.
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("webby", "");
+        config.url = Some("https://example.invalid/mcp".to_string());
+        config.client_cert = Some("/tmp/client.pem".to_string());
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("custom client_cert must be refused");
+        let message = error.to_string();
+        assert!(message.contains("webby"), "names the server: {message}");
+        assert!(
+            message.contains("client_cert"),
+            "names the refused field: {message}"
+        );
+        assert!(registry.list().is_empty(), "nothing registered");
+    }
+
+    #[test]
+    fn http_transport_without_url_and_unknown_transport_are_named() {
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("nourl", "");
+        config.transport = Some("streamable-http".to_string());
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("HTTP transport without url must be refused");
+        let message = error.to_string();
+        assert!(message.contains("nourl"), "names the server: {message}");
+        assert!(message.contains("url"), "names the gap: {message}");
+        assert!(registry.list().is_empty(), "nothing registered");
+
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("sockety", "python3");
+        config.transport = Some("websocket".to_string());
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("unknown transport must be refused");
+        let message = error.to_string();
+        assert!(message.contains("sockety"), "names the server: {message}");
+        assert!(
+            message.contains("websocket"),
+            "names the transport: {message}"
+        );
+        assert!(registry.list().is_empty(), "nothing registered");
+    }
+
+    #[test]
+    fn http_read_timeout_is_300s_floor_raised_to_tool_timeout() {
+        // Upstream `_resolve_http_read_timeout`: idle HTTP/SSE
+        // reads wait at least 300s, and longer when the server's
+        // tool timeout is larger.
+        assert_eq!(
+            mcp_http_read_timeout(Duration::from_secs(10)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            mcp_http_read_timeout(Duration::from_secs(300)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            mcp_http_read_timeout(Duration::from_secs(900)),
+            Duration::from_secs(900)
+        );
     }
 
     #[tokio::test]

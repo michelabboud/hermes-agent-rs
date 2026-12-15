@@ -120,20 +120,16 @@ fn profile_config_values_at(home: &Path) -> Option<ProfileConfigValues> {
 }
 
 /// [`profile_config_values_at`] with a [`ProfileSecrets`] snapshot
-/// as the expansion source (profile-scoped resolution: snapshot
-/// first — its load already applied the captured-env-over-`.env`
-/// precedence — then the process env for names the snapshot does
-/// not carry, e.g. uncaptured variables referenced from config).
+/// as the expansion source (profile-scoped resolution only: the
+/// snapshot's load already applied the captured-env-over-`.env`
+/// precedence; names it does not carry stay unresolved literal
+/// references for callers to fail closed on, never silently
+/// resolved from the live process environment).
 fn profile_config_values_with_secrets_at(
     home: &Path,
     secrets: &ProfileSecrets,
 ) -> Option<ProfileConfigValues> {
-    profile_config_values_with_lookup_at(home, &|name: &str| {
-        secrets
-            .get(name)
-            .map(str::to_owned)
-            .or_else(|| std::env::var(name).ok())
-    })
+    profile_config_values_with_lookup_at(home, &|name: &str| secrets.get(name).map(str::to_owned))
 }
 
 /// One home's parsed `config.yaml` with upstream `DEFAULT_CONFIG`
@@ -5012,16 +5008,110 @@ fn browser_exec_config(
     hermes_tools::BrowserExecConfig::new(cdp_ws_url).allow_private_urls(allow_private_urls)
 }
 
-/// Parse profile-config `mcp_servers` into stdio
+/// Boolean-ish MCP config value (upstream `_parse_boolish`,
+/// `tools/mcp/models.py`): bools pass through, numbers are true
+/// when non-zero, and the words `true`/`1`/`yes`/`on` /
+/// `false`/`0`/`no`/`off` (trimmed, case-insensitive) map to
+/// their booleans; anything else reads as `default`.
+fn mcp_config_boolish(value: Option<&serde_json::Value>, default: bool) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::Number(number)) => number.as_f64().map_or(default, |n| n != 0.0),
+        Some(serde_json::Value::String(text)) => {
+            let word = text.trim().to_ascii_lowercase();
+            if matches!(word.as_str(), "true" | "1" | "yes" | "on") {
+                true
+            } else if matches!(word.as_str(), "false" | "0" | "no" | "off") {
+                false
+            } else {
+                default
+            }
+        }
+        _ => default,
+    }
+}
+
+/// Flatten config text echoed into a skip notice (server and
+/// transport names): control characters become spaces,
+/// whitespace collapses, capped at 80 characters, so a hostile
+/// config value cannot forge or flood stderr log lines.
+fn mcp_notice_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// Whether a string still carries an unresolved `${...}`
+/// reference. Profile-config expansion (through the
+/// [`ProfileSecrets`] view) runs before this parser and leaves
+/// unresolved references literal, so any remaining reference in
+/// an HTTP `url` or header value is one the profile secret view
+/// could not resolve: fail closed instead of sending the
+/// literal placeholder (or another profile's value) remotely.
+fn mcp_config_has_unresolved_ref(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        match after.find('}') {
+            Some(close) if close > 0 => return true,
+            Some(_) => rest = &after[1..],
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Registration-shape check for an HTTP MCP endpoint (the full
+/// URL parse belongs to the tools crate's HTTP stage): absolute
+/// `http`/`https` URL, non-empty authority, no userinfo, no
+/// fragment, no whitespace or controls.
+fn mcp_config_http_url_is_valid(url: &str) -> bool {
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f) || url.contains('#') {
+        return false;
+    }
+    let Some((scheme, authority)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let host = authority.split(['/', '?']).next().unwrap_or_default();
+    !host.is_empty() && !host.contains('@')
+}
+
+/// Parse profile-config `mcp_servers` into
 /// [`hermes_tools::McpServerConfig`]s (upstream
-/// `cli-config.yaml.example` shape: `command`, `args`, `env`,
-/// `timeout`, `enabled`/`disabled`). Servers selecting an
-/// HTTP/SSE `url` or `transport`, naming an unknown transport, or
-/// carrying malformed `args`/`env`/`timeout` are skipped with a
-/// stderr notice naming the server — never silent, never passed
-/// to registration (whose own failure contract would otherwise
-/// abort the healthy servers' notice path). Disabled servers are
-/// skipped without a notice (operator-turned-off is not a fault).
+/// `cli-config.yaml.example` shape: stdio `command`/`args`/`env`,
+/// or HTTP `url` with optional `transport`
+/// (`http`/`sse`/`streamable-http`/`streamable_http`, default
+/// HTTP), `headers`, `connect_timeout`, plus `timeout` and
+/// `enabled`/`disabled`). A configured `url` selects HTTP even
+/// when `command` is also set, exactly as upstream's
+/// `"url" in config` predicate (`_is_http`). TLS verification
+/// stays on: explicit `ssl_verify: false` and unsupported
+/// custom certificate fields (`client_cert`/`client_key`, or a
+/// path-valued `ssl_verify`) skip the server with a named
+/// notice. The input config must already have its `${VAR}` /
+/// `${env:VAR}` references resolved from the profile secret
+/// view (see [`profile_config_values_with_secrets_at`]); an
+/// entry whose `url`/`headers` (HTTP) or
+/// `command`/`args`/`env` values (stdio) still carry an
+/// unresolved reference is skipped, never sent remotely or
+/// spawned with a literal placeholder. Entries naming
+/// an unknown transport or carrying malformed
+/// `args`/`env`/`headers`/`timeout`/`connect_timeout` likewise
+/// skip with a stderr notice naming the server — never silent,
+/// never passed to registration (whose own failure contract
+/// would otherwise abort the healthy servers' notice path).
+/// Disabled servers are skipped without a notice
+/// (operator-turned-off is not a fault); an explicit `enabled`
+/// wins over the legacy `disabled` flag.
 fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::McpServerConfig> {
     let Some(servers) = config.and_then(|c| c.get("mcp_servers")) else {
         return Vec::new();
@@ -5038,18 +5128,21 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
     for name in names {
         let entry = &servers[name];
         let Some(entry) = entry.as_object() else {
-            eprintln!("notice: mcp server '{name}' skipped: entry is not a mapping.");
+            eprintln!(
+                "notice: mcp server '{}' skipped: entry is not a mapping.",
+                mcp_notice_text(name)
+            );
             continue;
         };
-        let enabled = entry
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or_else(|| {
-                !entry
-                    .get("disabled")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-            });
+        // Notices below echo the server name; flatten it once so
+        // a hostile config name cannot forge log lines. The
+        // registered identity uses the same flattened name.
+        let name = mcp_notice_text(name);
+        // Explicit `enabled` wins over legacy `disabled`.
+        let enabled = match entry.get("enabled") {
+            Some(value) if !value.is_null() => mcp_config_boolish(Some(value), true),
+            _ => !mcp_config_boolish(entry.get("disabled"), false),
+        };
         if !enabled {
             continue;
         }
@@ -5057,28 +5150,172 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
             .get("url")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|u| !u.is_empty());
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned);
         let transport = entry
             .get("transport")
             .and_then(serde_json::Value::as_str)
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty());
-        let selects_http = url.is_some()
-            || transport.as_deref().is_some_and(|t| {
-                t == "http" || t == "sse" || t == "streamable-http" || t == "streamable_http"
-            });
-        if selects_http {
+        let is_http_name = transport
+            .as_deref()
+            .is_some_and(|t| matches!(t, "http" | "sse" | "streamable-http" | "streamable_http"));
+        if let Some(transport) = &transport
+            && transport != "stdio"
+            && !is_http_name
+        {
             eprintln!(
-                "notice: mcp server '{name}' skipped: HTTP/SSE transport (url/transport configured) is not supported in this build; only stdio servers (command + args) register."
+                "notice: mcp server '{name}' skipped: unknown transport '{}' in profile config.",
+                mcp_notice_text(&transport)
             );
             continue;
         }
-        if let Some(transport) = &transport
-            && transport != "stdio"
-        {
-            eprintln!(
-                "notice: mcp server '{name}' skipped: transport '{transport}' is not supported in this build; only stdio servers register."
+        // `url` selects HTTP even when `command` is also set,
+        // exactly as upstream's `"url" in config` predicate.
+        let selects_http = url.is_some() || is_http_name;
+        if selects_http {
+            if !matches!(
+                entry.get("ssl_verify"),
+                None | Some(serde_json::Value::Null)
+            ) {
+                let ssl_verify = entry.get("ssl_verify");
+                let word = ssl_verify
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let refused_false = matches!(ssl_verify, Some(serde_json::Value::Bool(false)))
+                    || matches!(ssl_verify, Some(serde_json::Value::Number(number)) if number.as_f64().is_some_and(|n| n == 0.0))
+                    || word
+                        .as_deref()
+                        .is_some_and(|w| matches!(w, "false" | "0" | "no" | "off"));
+                if refused_false {
+                    eprintln!(
+                        "notice: mcp server '{name}' skipped: 'ssl_verify: false' is refused (TLS verification must stay on)."
+                    );
+                    continue;
+                }
+                let verified = matches!(ssl_verify, Some(serde_json::Value::Bool(true)))
+                    || matches!(ssl_verify, Some(serde_json::Value::Number(number)) if number.as_f64().is_some_and(|n| n != 0.0))
+                    || word
+                        .as_deref()
+                        .is_some_and(|w| matches!(w, "true" | "1" | "yes" | "on"));
+                if !verified {
+                    eprintln!(
+                        "notice: mcp server '{name}' skipped: path-valued 'ssl_verify' (custom certificate) is not supported in this build."
+                    );
+                    continue;
+                }
+            }
+            if !matches!(
+                entry.get("client_cert"),
+                None | Some(serde_json::Value::Null)
+            ) {
+                eprintln!(
+                    "notice: mcp server '{name}' skipped: custom 'client_cert' certificates are not supported in this build."
+                );
+                continue;
+            }
+            if !matches!(
+                entry.get("client_key"),
+                None | Some(serde_json::Value::Null)
+            ) {
+                eprintln!(
+                    "notice: mcp server '{name}' skipped: custom 'client_key' certificates are not supported in this build."
+                );
+                continue;
+            }
+            let Some(url) = url else {
+                eprintln!(
+                    "notice: mcp server '{name}' skipped: 'transport' selects HTTP but no 'url' in profile config."
+                );
+                continue;
+            };
+            if mcp_config_has_unresolved_ref(&url) {
+                eprintln!(
+                    "notice: mcp server '{name}' skipped: 'url' carries an environment reference the profile secret view did not resolve."
+                );
+                continue;
+            }
+            if !mcp_config_http_url_is_valid(&url) {
+                eprintln!(
+                    "notice: mcp server '{name}' skipped: 'url' must be an absolute http(s) URL without userinfo or fragment."
+                );
+                continue;
+            }
+            let mut headers = std::collections::BTreeMap::new();
+            let mut headers_valid = true;
+            match entry.get("headers") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Object(map)) => {
+                    for (key, value) in map {
+                        match value.as_str() {
+                            Some(value) if !mcp_config_has_unresolved_ref(value) => {
+                                headers.insert(key.clone(), value.to_owned());
+                            }
+                            _ => headers_valid = false,
+                        }
+                    }
+                }
+                Some(_) => headers_valid = false,
+            }
+            if !headers_valid {
+                eprintln!(
+                    "notice: mcp server '{name}' skipped: 'headers' must be a string map whose values the profile secret view resolved."
+                );
+                continue;
+            }
+            let command = entry
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let mut server = hermes_tools::McpServerConfig::new(name.clone(), command.to_owned());
+            server.url = Some(url);
+            server.transport = Some(
+                transport
+                    .clone()
+                    .filter(|_| is_http_name)
+                    .unwrap_or_else(|| "http".to_owned()),
             );
+            server.headers = headers;
+            server.strict_redirect_headers =
+                mcp_config_boolish(entry.get("strict_redirect_headers"), false);
+            if let Some(connect_timeout) = entry.get("connect_timeout") {
+                match connect_timeout
+                    .as_f64()
+                    .filter(|t| *t > 0.0 && t.is_finite())
+                    .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+                {
+                    Some(dur) => {
+                        server.connect_timeout = dur;
+                    }
+                    None => {
+                        eprintln!(
+                            "notice: mcp server '{name}' skipped: 'connect_timeout' must be a positive number of seconds."
+                        );
+                        continue;
+                    }
+                }
+            }
+            if let Some(timeout) = entry.get("timeout") {
+                match timeout
+                    .as_f64()
+                    .filter(|t| *t > 0.0 && t.is_finite())
+                    .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+                {
+                    Some(dur) => server.timeout = dur,
+                    None => {
+                        eprintln!(
+                            "notice: mcp server '{name}' skipped: 'timeout' must be a positive number of seconds."
+                        );
+                        continue;
+                    }
+                }
+            }
+            // Idle HTTP/SSE reads: the upstream 300s floor
+            // raised to the tool timeout when larger
+            // (`_resolve_http_read_timeout`).
+            server.read_timeout = server.timeout.max(std::time::Duration::from_secs(300));
+            parsed.push(server);
             continue;
         }
         let command = entry
@@ -5092,7 +5329,13 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
             );
             continue;
         }
-        let mut server = hermes_tools::McpServerConfig::new(name, command.to_owned());
+        if mcp_config_has_unresolved_ref(&command) {
+            eprintln!(
+                "notice: mcp server '{name}' skipped: 'command' carries an environment reference the profile secret view did not resolve."
+            );
+            continue;
+        }
+        let mut server = hermes_tools::McpServerConfig::new(name.clone(), command.to_owned());
         match entry.get("args") {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Array(items)) => {
@@ -5107,6 +5350,12 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
                 if !valid {
                     eprintln!(
                         "notice: mcp server '{name}' skipped: 'args' must be an array of strings."
+                    );
+                    continue;
+                }
+                if args.iter().any(|arg| mcp_config_has_unresolved_ref(arg)) {
+                    eprintln!(
+                        "notice: mcp server '{name}' skipped: 'args' carry an environment reference the profile secret view did not resolve."
                     );
                     continue;
                 }
@@ -5135,6 +5384,16 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
                     eprintln!("notice: mcp server '{name}' skipped: 'env' values must be strings.");
                     continue;
                 }
+                if server
+                    .env
+                    .values()
+                    .any(|value| mcp_config_has_unresolved_ref(value))
+                {
+                    eprintln!(
+                        "notice: mcp server '{name}' skipped: 'env' values carry an environment reference the profile secret view did not resolve."
+                    );
+                    continue;
+                }
             }
             Some(_) => {
                 eprintln!("notice: mcp server '{name}' skipped: 'env' must be a mapping.");
@@ -5142,8 +5401,12 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
             }
         }
         if let Some(timeout) = entry.get("timeout") {
-            match timeout.as_f64().filter(|t| *t > 0.0 && t.is_finite()) {
-                Some(secs) => server.timeout = std::time::Duration::from_secs_f64(secs),
+            match timeout
+                .as_f64()
+                .filter(|t| *t > 0.0 && t.is_finite())
+                .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
+            {
+                Some(dur) => server.timeout = dur,
                 None => {
                     eprintln!(
                         "notice: mcp server '{name}' skipped: 'timeout' must be a positive number of seconds."
@@ -5152,6 +5415,7 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
                 }
             }
         }
+        server.read_timeout = server.timeout.max(std::time::Duration::from_secs(300));
         parsed.push(server);
     }
     parsed
@@ -7511,10 +7775,13 @@ mod tests {
     }
 
     #[test]
-    fn mcp_server_configs_keep_stdio_skip_http_and_disabled() {
-        // Unsupported transports and malformed entries are skipped
-        // (with stderr notices naming the server); a well-formed
-        // stdio entry keeps command/args/env/timeout.
+    fn mcp_server_configs_keep_stdio_and_url_skip_disabled_and_malformed() {
+        // URL entries parse into HTTP configs (default HTTP
+        // transport, 60s connect timeout, 300s-floored read
+        // timeout); a well-formed stdio entry keeps
+        // command/args/env/timeout; disabled and malformed
+        // entries (unknown transport, TLS refusal, custom certs,
+        // unresolved refs, bad headers/timeouts) drop out.
         let config = serde_json::json!({
             "mcp_servers": {
                 "time": {
@@ -7523,24 +7790,142 @@ mod tests {
                     "env": {"TZ": "UTC"},
                     "timeout": 120
                 },
-                "notion": {"url": "https://example.invalid/mcp"},
+                "notion": {
+                    "url": "https://example.invalid/mcp",
+                    "headers": {"Authorization": "Bearer resolved"},
+                    "timeout": 900
+                },
+                "both": {
+                    "command": "uvx",
+                    "url": "https://example.invalid/both"
+                },
+                "pleasant": {
+                    "transport": "streamable_http",
+                    "url": "https://example.invalid/pleasant",
+                    "connect_timeout": 15,
+                    "strict_redirect_headers": true
+                },
                 "broken": {"args": ["x"]},
                 "off": {"command": "false", "disabled": true},
+                "off_http": {"url": "https://example.invalid/off", "enabled": false},
+                "enabled_wins": {
+                    "command": "uvx",
+                    "enabled": true,
+                    "disabled": true
+                },
+                "weird": {
+                    "transport": "websocket",
+                    "url": "https://example.invalid/weird"
+                },
+                "nourl": {"transport": "sse"},
+                "notls": {
+                    "url": "https://example.invalid/notls",
+                    "ssl_verify": false
+                },
+                "certy": {
+                    "url": "https://example.invalid/certy",
+                    "client_cert": "/tmp/client.pem"
+                },
+                "unresolved": {
+                    "url": "https://example.invalid/unresolved",
+                    "headers": {"Authorization": "Bearer ${env:NOTION_TOKEN}"}
+                },
+                "badheaders": {
+                    "url": "https://example.invalid/badheaders",
+                    "headers": {"X-Count": 3}
+                },
+                "badtimeout": {
+                    "url": "https://example.invalid/badtimeout",
+                    "connect_timeout": 0
+                }
             }
         });
         let servers = mcp_server_configs(Some(&config));
-        assert_eq!(servers.len(), 1, "{servers:?}");
-        assert_eq!(servers[0].name, "time");
-        assert_eq!(servers[0].command, "uvx");
-        assert_eq!(servers[0].args, ["mcp-server-time"]);
-        assert_eq!(servers[0].env.get("TZ").map(String::as_str), Some("UTC"));
-        assert_eq!(servers[0].timeout, std::time::Duration::from_secs(120));
+        let by_name: std::collections::HashMap<&str, &hermes_tools::McpServerConfig> =
+            servers.iter().map(|s| (s.name.as_str(), s)).collect();
+        assert_eq!(
+            servers.len(),
+            5,
+            "time, notion, both, pleasant, enabled_wins: {servers:?}"
+        );
+        let time = by_name["time"];
+        assert_eq!(time.command, "uvx");
+        assert_eq!(time.args, ["mcp-server-time"]);
+        assert_eq!(time.env.get("TZ").map(String::as_str), Some("UTC"));
+        assert_eq!(time.timeout, std::time::Duration::from_secs(120));
+        assert!(time.url.is_none(), "stdio entry selects no HTTP");
+        let notion = by_name["notion"];
+        assert_eq!(notion.url.as_deref(), Some("https://example.invalid/mcp"));
+        assert_eq!(notion.transport.as_deref(), Some("http"));
+        assert_eq!(
+            notion.headers.get("Authorization").map(String::as_str),
+            Some("Bearer resolved")
+        );
+        assert_eq!(notion.connect_timeout, std::time::Duration::from_secs(60));
+        assert_eq!(notion.timeout, std::time::Duration::from_secs(900));
+        assert_eq!(
+            notion.read_timeout,
+            std::time::Duration::from_secs(900),
+            "read timeout is max(300s, tool timeout)"
+        );
+        assert!(notion.ssl_verify, "TLS verification stays on");
+        let both = by_name["both"];
+        assert_eq!(
+            both.url.as_deref(),
+            Some("https://example.invalid/both"),
+            "url wins over command, as upstream's HTTP predicate"
+        );
+        let pleasant = by_name["pleasant"];
+        assert_eq!(pleasant.transport.as_deref(), Some("streamable_http"));
+        assert_eq!(pleasant.connect_timeout, std::time::Duration::from_secs(15));
+        assert_eq!(pleasant.read_timeout, std::time::Duration::from_secs(300));
+        assert!(pleasant.strict_redirect_headers);
+        assert!(
+            by_name.contains_key("enabled_wins"),
+            "enabled wins: {by_name:?}"
+        );
+        // Header values are credentials: Debug names them only.
+        let debug = format!("{notion:?}");
+        assert!(
+            !debug.contains("Bearer resolved"),
+            "header value must not appear in Debug: {debug}"
+        );
     }
 
     #[test]
-    fn core_registry_with_http_only_mcp_config_builds_without_mcp_tools() {
-        // An HTTP-only mcp_servers config must not fail the whole
-        // registry build (servers are skipped with a notice).
+    fn mcp_server_configs_resolve_refs_from_profile_secret_view() {
+        // `${env:VAR}` references resolve through the profile
+        // secret view (profile `.env` here) before parsing; a
+        // reference the view cannot resolve drops the HTTP
+        // entry instead of reaching the wire literally.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".env"), "NOTION_TOKEN=profile-secret\n")
+            .expect("seed .env");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "mcp_servers:\n  notion:\n    url: https://example.invalid/mcp\n    headers:\n      Authorization: \"Bearer ${env:NOTION_TOKEN}\"\n  missing:\n    url: https://example.invalid/missing\n    headers:\n      Authorization: \"Bearer ${env:ABSENT_TOKEN_XYZ}\"\n",
+        )
+        .expect("seed config");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let config =
+            profile_config_value_with_secrets_at(dir.path(), &secrets).expect("merged config");
+        let servers = mcp_server_configs(Some(&config));
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        assert_eq!(servers[0].name, "notion");
+        assert_eq!(
+            servers[0].headers.get("Authorization").map(String::as_str),
+            Some("Bearer profile-secret")
+        );
+    }
+
+    #[test]
+    fn core_registry_with_http_mcp_config_registers_lazy_placeholder() {
+        // An HTTP mcp_servers config builds the whole registry
+        // and registers the lazy `mcp__notion__call` placeholder
+        // with no network activity at registration (the host is
+        // unresolvable `.invalid`, so any connection attempt
+        // would fail the build or hang).
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("config.yaml"),
@@ -7550,8 +7935,8 @@ mod tests {
         let registry = build_core_tool_registry(&[], dir.path(), None).expect("registry builds");
         let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
         assert!(
-            !names.iter().any(|n| n.starts_with("mcp__")),
-            "HTTP servers register nothing: {names:?}"
+            names.contains(&"mcp__notion__call".to_owned()),
+            "lazy HTTP placeholder registered: {names:?}"
         );
         assert!(names.contains(&"web_extract".to_owned()), "{names:?}");
     }
