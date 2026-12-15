@@ -100,6 +100,10 @@ use theme::*;
 #[allow(dead_code)]
 mod voice_text;
 
+/// Collapsible multiline paste chips (09-G3): span binding,
+/// labels, rebasing, and folded display construction.
+mod paste;
+
 /// Stored as the first transcript line at startup. The renderer
 /// expands it into the width-tiered banner plus session panel, so
 /// the banner scrolls away naturally and `Ctrl+L` clear behaves
@@ -1244,8 +1248,8 @@ impl ToolProgress {
     }
 }
 
-/// Slash command names offered by the fuzzy palette (`/palette`,
-/// Ctrl+P). Static: the same surface `/help` lists.
+/// Slash command names offered by the fuzzy palette (`/palette`).
+/// Static: the same surface `/help` lists.
 pub(crate) const SLASH_COMMANDS: &[&str] = &[
     "help",
     "status",
@@ -1441,6 +1445,21 @@ pub struct App {
     /// Drafts submitted with Enter while a turn runs, drained one
     /// per turn completion by the runner (`/queue` lists them).
     queue: VecDeque<String>,
+    /// Paste-chip spans bound to byte ranges in the current
+    /// draft (folded ranges render as their label; the draft
+    /// bytes themselves are the exact model input).
+    draft_pastes: Vec<paste::PasteSpan>,
+    /// Paste spans staged for submissions whose turn has not
+    /// begun yet (queued drafts), keyed by exact submitted text
+    /// and taken by first occurrence at `begin_turn`.
+    staged_pastes: VecDeque<paste::StagedPastes>,
+    /// Paste spans transferred to sent user rows, keyed by
+    /// transcript index; ranges point into the stamped user
+    /// text of that row. Bounded with `staged_pastes`.
+    sent_pastes: std::collections::HashMap<usize, Vec<paste::PasteSpan>>,
+    /// Ctrl+P override for every sent section (`None` keeps each
+    /// span's own expansion).
+    paste_sections_open: Option<bool>,
     /// `/details`: live pending tool rows show their args tail.
     show_tool_args: bool,
     /// `/details tools <mode>` override; `None` follows the
@@ -2044,6 +2063,10 @@ impl App {
             attached_images: Vec::new(),
             show_timestamps: false,
             queue: VecDeque::new(),
+            draft_pastes: Vec::new(),
+            staged_pastes: VecDeque::new(),
+            sent_pastes: std::collections::HashMap::new(),
+            paste_sections_open: None,
             show_tool_args: true,
             details_tools: None,
             collapsed_reasoning_chars: 0,
@@ -2165,7 +2188,144 @@ impl App {
     /// for Ctrl-C / plain Esc. Ends any queue edit or armed
     /// rewind edit riding on that draft; the queue itself and
     /// the live turn are untouched.
+    /// Stage the current draft's paste spans under its exact
+    /// submitted `text` (no-op when the draft has none).
+    fn stage_draft_pastes(&mut self, text: &str) {
+        if self.draft_pastes.is_empty() {
+            return;
+        }
+        let spans = std::mem::take(&mut self.draft_pastes);
+        self.stage_paste_entry(text.to_owned(), spans);
+    }
+
+    /// Stage one entry keyed by exact model text, then enforce
+    /// the retained bound (16 entries / 8 MiB across staged and
+    /// sent entries; the newest entry always stays).
+    fn stage_paste_entry(&mut self, text: String, spans: Vec<paste::PasteSpan>) {
+        if spans.is_empty() {
+            return;
+        }
+        self.staged_pastes
+            .push_back(paste::StagedPastes { text, spans });
+        self.evict_paste_retained();
+    }
+
+    /// Take the first staged entry whose exact text matches
+    /// (occurrence order for duplicate submissions).
+    fn take_staged_pastes(&mut self, text: &str) -> Option<Vec<paste::PasteSpan>> {
+        let position = self.staged_pastes.iter().position(|e| e.text == text)?;
+        self.staged_pastes.remove(position).map(|entry| entry.spans)
+    }
+
+    fn paste_retained_bytes(&self) -> usize {
+        let staged: usize = self
+            .staged_pastes
+            .iter()
+            .map(|e| paste::entry_bytes(e.text.len(), &e.spans))
+            .sum();
+        let sent: usize = self
+            .sent_pastes
+            .iter()
+            .map(|(index, spans)| {
+                let len = self.transcript.get(*index).map_or(0, String::len);
+                paste::entry_bytes(len, spans)
+            })
+            .sum();
+        staged + sent
+    }
+
+    /// Evict oldest retained paste entries (staged first, then
+    /// the oldest sent row) until both bounds hold or only the
+    /// newest entry remains.
+    fn evict_paste_retained(&mut self) {
+        while self.staged_pastes.len() + self.sent_pastes.len() > 1
+            && (self.staged_pastes.len() + self.sent_pastes.len() > paste::MAX_RETAINED_ENTRIES
+                || self.paste_retained_bytes() > paste::MAX_RETAINED_BYTES)
+        {
+            if self.staged_pastes.len() > 1 || self.sent_pastes.is_empty() {
+                self.staged_pastes.pop_front();
+            } else if let Some(oldest) = self.sent_pastes.keys().min().copied() {
+                self.sent_pastes.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Transfer staged spans for `text` (ranges shifted by the
+    /// timestamp-stamp prefix) onto the just-pushed user row.
+    fn attach_sent_pastes(&mut self, text: &str, prefix_len: usize) {
+        let Some(mut spans) = self.take_staged_pastes(text) else {
+            return;
+        };
+        if prefix_len > 0 {
+            for span in &mut spans {
+                span.range.start += prefix_len;
+                span.range.end += prefix_len;
+            }
+        }
+        let index = self.transcript.len().saturating_sub(1);
+        self.sent_pastes.insert(index, spans);
+        self.evict_paste_retained();
+    }
+
+    /// Drop every sent row's spans (transcript cleared or the
+    /// session rotated); staged queue entries keep their text.
+    fn drop_sent_pastes(&mut self) {
+        self.sent_pastes.clear();
+        self.paste_sections_open = None;
+    }
+
+    /// Drop all paste state for a session switch.
+    fn clear_paste_session(&mut self) {
+        self.drop_sent_pastes();
+        self.staged_pastes.clear();
+        self.draft_pastes.clear();
+    }
+
+    /// After a transcript suffix trim at `pos`, spans keyed at
+    /// or past the cut no longer point at their rows.
+    fn retain_sent_before(&mut self, pos: usize) {
+        self.sent_pastes.retain(|index, _| *index < pos);
+    }
+
+    /// Ctrl+P: toggle the draft span at the caret, or (with no
+    /// chip under the caret) open/close every sent section.
+    fn toggle_paste_at_caret_or_sections(&mut self) {
+        let cursor = self.cursor;
+        // Rightmost match wins on a shared boundary between two
+        // adjacent occurrences.
+        let hit = self
+            .draft_pastes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.range.start <= cursor && cursor <= s.range.end)
+            .max_by_key(|(i, s)| (s.range.start, *i))
+            .map(|(i, _)| i);
+        if let Some(index) = hit {
+            self.draft_pastes[index].expanded = !self.draft_pastes[index].expanded;
+            return;
+        }
+        if self.sent_pastes.is_empty() {
+            return;
+        }
+        let all_open = self
+            .sent_pastes
+            .values()
+            .flatten()
+            .all(|span| self.paste_sections_open.unwrap_or(span.expanded));
+        self.paste_sections_open = Some(!all_open);
+    }
+
     fn discard_draft(&mut self) {
+        // A queue-edit draft belongs to the queue, not the
+        // discard: restage its spans under its current text.
+        if self.queue_edit.is_some() && !self.draft_pastes.is_empty() {
+            let text = self.input.clone();
+            self.stage_draft_pastes(&text);
+        } else {
+            self.draft_pastes.clear();
+        }
         self.input.clear();
         self.cursor = 0;
         self.attached_images.clear();
@@ -2486,6 +2646,7 @@ impl App {
         });
         if let Some(pos) = pos {
             self.transcript.truncate(pos);
+            self.retain_sent_before(pos);
             self.detail_overrides.clear();
             self.detail_focus = None;
         }
@@ -2502,7 +2663,9 @@ impl App {
         self.collapsed_tool_calls = 0;
         self.last_user_text = text.to_owned();
         let stamped = self.stamp(text);
+        let prefix_len = stamped.len() - text.len();
         self.transcript.push(format!("You: {stamped}"));
+        self.attach_sent_pastes(text, prefix_len);
         self.busy = true;
         self.busy_since = Some(Instant::now());
         self.scroll_offset = 0;
@@ -2544,7 +2707,9 @@ impl App {
             caption.to_owned()
         };
         let stamped = self.stamp(&display);
+        let prefix_len = stamped.len() - display.len();
         self.transcript.push(format!("You: {stamped}"));
+        self.attach_sent_pastes(caption, prefix_len);
         self.busy = true;
         self.busy_since = Some(Instant::now());
         self.scroll_offset = 0;
@@ -2748,6 +2913,7 @@ impl App {
         if self.queue_edit == Some(index) {
             self.input = text.to_owned();
             self.cursor = self.input.len();
+            self.draft_pastes.clear();
         }
         true
     }
@@ -2807,6 +2973,8 @@ impl App {
         self.queue_edit = Some(next);
         self.input = self.queue[next].clone();
         self.cursor = self.input.len();
+        let text = self.input.clone();
+        self.draft_pastes = self.take_staged_pastes(&text).unwrap_or_default();
         true
     }
 
@@ -2814,6 +2982,10 @@ impl App {
     /// the composer and the queue itself is untouched.
     pub fn cancel_queue_edit(&mut self) {
         self.queue_edit = None;
+        if !self.draft_pastes.is_empty() {
+            let text = self.input.clone();
+            self.stage_draft_pastes(&text);
+        }
         self.input.clear();
         self.cursor = 0;
     }
@@ -2826,6 +2998,7 @@ impl App {
         };
         let removed = self.queue_remove(index);
         self.queue_edit = None;
+        self.draft_pastes.clear();
         self.input.clear();
         self.cursor = 0;
         removed
@@ -2870,6 +3043,7 @@ impl App {
         let trimmed = n.min(you_rows.len());
         let pos = you_rows[you_rows.len() - trimmed];
         self.transcript.truncate(pos);
+        self.retain_sent_before(pos);
         self.detail_overrides.clear();
         self.detail_focus = None;
         self.live_rows.clear();
@@ -3798,7 +3972,22 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
-        self.handle_key_at(key, Instant::now())
+        // Rebase draft paste spans across whatever this key did
+        // to the input (insert/backspace/completion fill/...).
+        // Submit/discard paths consume or stage the spans
+        // inside, leaving nothing to rebase here.
+        let before = if self.draft_pastes.is_empty() {
+            None
+        } else {
+            Some(self.input.clone())
+        };
+        let action = self.handle_key_at(key, Instant::now());
+        if let Some(prev) = before
+            && !self.draft_pastes.is_empty()
+        {
+            paste::shift_spans(&prev, &self.input, &mut self.draft_pastes);
+        }
+        action
     }
 
     /// [`App::handle_key`] with an explicit clock, for
@@ -3969,6 +4158,9 @@ impl App {
                     }
                     self.queue_remove(index);
                     self.queue_edit = None;
+                    if !text.trim_start().starts_with('/') {
+                        self.stage_draft_pastes(&text);
+                    }
                     self.input.clear();
                     self.cursor = 0;
                     self.last_empty_enter = None;
@@ -4030,13 +4222,17 @@ impl App {
             }
             KeyCode::Char('l' | 'L') if ctrl => {
                 self.transcript.clear();
+                self.drop_sent_pastes();
                 self.detail_overrides.clear();
                 self.detail_focus = None;
                 self.scroll_offset = 0;
                 Action::None
             }
+            // Ctrl+P: expand/fold the paste span at the caret,
+            // otherwise open/close every sent paste section.
+            // The palette stays available as `/palette`.
             KeyCode::Char('p' | 'P') if ctrl => {
-                self.overlay = Some(palette_overlay(""));
+                self.toggle_paste_at_caret_or_sections();
                 Action::None
             }
             // Ctrl+O: the same chooser as bare `/model` (the
@@ -4111,6 +4307,9 @@ impl App {
                     let draft = self.input.clone();
                     let passthrough = draft.trim_start().starts_with('/')
                         && busy_passthrough_name(&slash_name_of(&draft));
+                    if !passthrough {
+                        self.stage_draft_pastes(&draft);
+                    }
                     self.input.clear();
                     self.cursor = 0;
                     if passthrough {
@@ -4150,6 +4349,7 @@ impl App {
                     // they never become model turns and never set busy.
                     return Action::Submit(text);
                 }
+                self.stage_draft_pastes(&text);
                 let images = self.attached_images.clone();
                 // An armed /rewind begins its turn in the runner
                 // (after the store cut), not here.
@@ -4174,11 +4374,13 @@ impl App {
                 Action::None
             }
             KeyCode::Left => {
-                self.cursor = self.prev_boundary();
+                let target = self.prev_boundary();
+                self.cursor = paste::jump_folded(&self.draft_pastes, target, false);
                 Action::None
             }
             KeyCode::Right => {
-                self.cursor = self.next_boundary();
+                let target = self.next_boundary();
+                self.cursor = paste::jump_folded(&self.draft_pastes, target, true);
                 Action::None
             }
             KeyCode::Home => {
@@ -5545,17 +5747,37 @@ fn transcript_lines_detailed(
                     Style::default().fg(palette.input_rule),
                 )));
             }
-            push_wrapped(
-                &mut lines,
-                "❯ ",
-                Style::default()
-                    .fg(palette.ui_label)
-                    .add_modifier(Modifier::BOLD),
-                "  ",
-                user_styled(text, palette),
-                width,
-                false,
-            );
+            // Sent paste spans fold to their chip in place;
+            // expanded sections (per-span or the Ctrl+P
+            // global) show the exact submitted lines.
+            if let Some(spans) = app.sent_pastes.get(&stored_index) {
+                let display = paste::sent_user_lines(text, spans, app.paste_sections_open);
+                for (line_index, line) in display.iter().enumerate() {
+                    push_wrapped(
+                        &mut lines,
+                        if line_index == 0 { "❯ " } else { "  " },
+                        Style::default()
+                            .fg(palette.ui_label)
+                            .add_modifier(Modifier::BOLD),
+                        "  ",
+                        user_styled(line, palette),
+                        width,
+                        false,
+                    );
+                }
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    "❯ ",
+                    Style::default()
+                        .fg(palette.ui_label)
+                        .add_modifier(Modifier::BOLD),
+                    "  ",
+                    user_styled(text, palette),
+                    width,
+                    false,
+                );
+            }
             continue;
         }
         if let Some(error) = stored.strip_prefix("Error: ") {
@@ -6595,8 +6817,17 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
             ));
         }
     } else {
-        let chars: Vec<char> = app.input().chars().collect();
-        let cursor = app.cursor_chars();
+        // Folded paste spans render as their chip label;
+        // expanded spans flatten to the one-row composer.
+        // Draft bytes and the byte cursor are untouched.
+        let (chars, cursor) = if app.draft_pastes.is_empty() {
+            (
+                app.input().chars().collect::<Vec<char>>(),
+                app.cursor_chars(),
+            )
+        } else {
+            paste::composer_display(app.input(), &app.draft_pastes, app.cursor)
+        };
         let start = if avail == 0 || cursor < avail {
             0
         } else {
@@ -7344,6 +7575,7 @@ fn apply_pending_rewind(
     let restore = |app: &mut App, line: String| {
         app.input = edited.to_owned();
         app.cursor = app.input.len();
+        app.draft_pastes.clear();
         app.push_system(&[line]);
         RewindOutcome::Handled
     };
@@ -7642,6 +7874,7 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     app.session_id = arg.to_owned();
     app.last_plain_esc = None;
     app.transcript.clear();
+    app.clear_paste_session();
     app.detail_overrides.clear();
     app.detail_focus = None;
     app.scroll_offset = 0;
@@ -16508,6 +16741,7 @@ fn handle_tui_command(
                                 if let Some(text) = prefill {
                                     app.input = text;
                                     app.cursor = app.input.len();
+                                    app.draft_pastes.clear();
                                 }
                                 if exchanges == 1 {
                                     app.push_system(&[format!(
@@ -18525,12 +18759,17 @@ fn dispatch_slash<W: Write>(
                 ComposeResult::Composed(text) => {
                     // The draft was consumed as the seed; clear
                     // it (only when it still holds the seed).
+                    // Paste spans rebase seed -> composed text
+                    // and stage under the composed exact text.
+                    let mut composed_spans = std::mem::take(&mut app.draft_pastes);
+                    paste::shift_spans(&seed, &text, &mut composed_spans);
                     if app.input == seed {
                         app.input.clear();
                         app.cursor = 0;
                     }
                     if app.is_busy() {
                         if app.queue_enqueue(&text) {
+                            app.stage_paste_entry(text.clone(), composed_spans);
                             app.push_system(&[
                                 "Prompt composed in editor (queued as the next turn).".to_owned(),
                             ]);
@@ -18542,6 +18781,7 @@ fn dispatch_slash<W: Write>(
                         }
                         SlashDispatch::Turnless
                     } else {
+                        app.stage_paste_entry(text.clone(), composed_spans);
                         let images = app.take_attached_images();
                         app.begin_turn_with_images(&text, &images);
                         let spawn_model = effective_spawn_model(&app.model_once, model_override);
@@ -18812,6 +19052,7 @@ fn apply_overlay_select(
         OverlayKind::Palette => {
             app.input = format!("/{value} ");
             app.cursor = app.input.len();
+            app.draft_pastes.clear();
         }
         OverlayKind::Rewind => {
             let effective = session_override
@@ -18905,6 +19146,7 @@ fn arm_rewind_edit(
 ) {
     app.input = target.text.clone();
     app.cursor = app.input.len();
+    app.draft_pastes.clear();
     app.pending_rewind = Some(PendingRewind {
         row_id: target.row_id,
         expected_text: target.text.clone(),
@@ -18925,6 +19167,7 @@ fn rotate_fresh_session(app: &mut App, session_override: &mut Option<String>) {
     app.session_id = id.clone();
     app.last_plain_esc = None;
     app.transcript.clear();
+    app.clear_paste_session();
     app.scroll_offset = 0;
     app.last_user_text.clear();
     app.pending_rewind = None;
@@ -18985,6 +19228,7 @@ fn fork_and_switch(
             app.session_id = child.clone();
             app.last_plain_esc = None;
             app.transcript.clear();
+            app.clear_paste_session();
             app.scroll_offset = 0;
             app.last_user_text.clear();
             app.pending_rewind = None;
@@ -21174,7 +21418,10 @@ async fn run_update_task(tx: mpsc::Sender<String>, profile: String) {
 /// here: terminals deliver them as files, and the clipboard
 /// image attach stays on `/paste`.
 fn handle_paste_text(app: &mut App, text: &str) {
-    if app.pending_approval.is_some() || app.setup.is_some() {
+    // Sensitive modals own their input: tool prompts (the
+    // approval card), clarify cards, and setup never receive
+    // composer paste (short or folded alike).
+    if app.pending_approval.is_some() || app.pending_clarify.is_some() || app.setup.is_some() {
         return;
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -21190,8 +21437,30 @@ fn handle_paste_text(app: &mut App, text: &str) {
         return;
     }
     let cursor = app.cursor.min(app.input.len());
+    let cursor = clamp_to_boundary(&app.input, cursor);
     app.input.insert_str(cursor, &normalized);
     app.cursor = cursor + normalized.len();
+    // Rebase existing spans across the insertion, then bind a
+    // folded span to this exact occurrence when it qualifies.
+    // Oversize pastes (> the retention budget) insert inline
+    // without compact metadata.
+    paste::shift_for_insert(&mut app.draft_pastes, cursor, normalized.len());
+    if paste::should_fold(&normalized) && normalized.len() <= paste::MAX_RETAINED_BYTES {
+        app.draft_pastes.push(paste::PasteSpan {
+            range: cursor..cursor + normalized.len(),
+            label: paste::paste_label(&normalized),
+            expanded: false,
+        });
+        app.draft_pastes.sort_by_key(|s| s.range.start);
+    }
+}
+
+fn clamp_to_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// Disarm the `/wake` listener (cancel flag first so the blocking
@@ -21805,7 +22074,13 @@ async fn run_loop<W: Write>(
                                 let seed = app.input.clone();
                                 match run_editor_compose(terminal, &app, &seed) {
                                     ComposeResult::Composed(text) => {
+                                        let prev = app.input.clone();
                                         app.input = text;
+                                        paste::shift_spans(
+                                            &prev,
+                                            &app.input,
+                                            &mut app.draft_pastes,
+                                        );
                                         app.cursor = app.input.len();
                                         app.sync_completion();
                                     }
@@ -31373,6 +31648,188 @@ mod tests {
         let before = app2.input.clone();
         handle_paste_text(&mut app2, "injected");
         assert_eq!(app2.input, before);
+    }
+
+    #[test]
+    fn paste_chip_exact_text_and_roundtrip() {
+        let paste = "αααα-head-token-01\nββββ-second-line-02\nγγγγ-middlesentinel-03\nδδδδ-fourth-line-04\nωωωω-tail-token-05";
+        let mut app = App::new("default");
+        handle_paste_text(&mut app, paste);
+        // Exact raw bytes stay in the draft; the span binds the
+        // occurrence by byte range and carries only the chip label.
+        assert_eq!(app.input(), paste);
+        assert_eq!(app.draft_pastes.len(), 1);
+        let span = &app.draft_pastes[0];
+        assert_eq!(span.range, 0..paste.len());
+        assert!(!span.expanded);
+        assert!(span.label.starts_with("[["), "{}", span.label);
+        assert!(span.label.ends_with("]]"), "{}", span.label);
+        assert!(span.label.contains("5 lines"), "{}", span.label);
+        assert!(span.label.contains("αααα-head-token"), "{}", span.label);
+        assert!(span.label.contains("ωωωω-tail-token-05"), "{}", span.label);
+        assert!(!span.label.contains("middlesentinel"), "{}", span.label);
+        let label = span.label.clone();
+        // A second identical paste is an independent occurrence.
+        handle_paste_text(&mut app, paste);
+        assert_eq!(app.input(), format!("{paste}{paste}"));
+        assert_eq!(app.draft_pastes.len(), 2);
+        assert_eq!(app.draft_pastes[0].range, 0..paste.len());
+        assert_eq!(app.draft_pastes[1].range, paste.len()..2 * paste.len());
+        assert_eq!(app.draft_pastes[1].label, label);
+        // Typing the label by hand never creates a span.
+        let mut app2 = App::new("default");
+        type_str(&mut app2, &label);
+        assert_eq!(app2.input(), label.as_str());
+        assert!(app2.draft_pastes.is_empty());
+        // Folded composer renders chips, not the full middle lines.
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(shown.contains("5 lines"), "{shown}");
+        assert!(!shown.contains("middlesentinel"), "{shown}");
+        // Submit carries the exact raw bytes to the turn.
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(action, Action::Submit(format!("{paste}{paste}")));
+        assert_eq!(app.last_user_text, format!("{paste}{paste}"));
+        assert!(app.draft_pastes.is_empty());
+        // Sent spans transferred to the user row (two occurrences).
+        assert_eq!(app.sent_pastes.len(), 1);
+        let sent: Vec<&Vec<paste::PasteSpan>> = app.sent_pastes.values().collect();
+        assert_eq!(sent[0].len(), 2);
+        assert_eq!(sent[0][0].range, 0..paste.len());
+        assert_eq!(sent[0][1].range, paste.len()..2 * paste.len());
+        // Folded history renders chips; the middle stays hidden.
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!shown.contains("middlesentinel"), "{shown}");
+        // Ctrl+P with no draft chip opens every sent section.
+        assert_eq!(app.handle_key(ctrl('p')), Action::None);
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(shown.contains("γγγγ-middlesentinel-03"), "{shown}");
+        assert!(shown.contains("ωωωω-tail-token-05"), "{shown}");
+        // Ctrl+P again closes them.
+        assert_eq!(app.handle_key(ctrl('p')), Action::None);
+        let shown = buffer_text(&render_terminal(&app, 80, 24));
+        assert!(!shown.contains("middlesentinel"), "{shown}");
+        // Retention is bounded to 16 sent entries; oldest evicted.
+        let mut app3 = App::new("default");
+        for i in 0..17 {
+            let text = format!("α{i:02}-a\nβ{i:02}-b\nγ{i:02}-c\nδ{i:02}-d\nω{i:02}-e");
+            handle_paste_text(&mut app3, &text);
+            assert!(matches!(
+                app3.handle_key(key(KeyCode::Enter)),
+                Action::Submit(_)
+            ));
+            app3.append_reply("ok");
+        }
+        assert_eq!(app3.sent_pastes.len(), 16);
+        let labels: Vec<&str> = app3
+            .sent_pastes
+            .values()
+            .flat_map(|spans| spans.iter().map(|s| s.label.as_str()))
+            .collect();
+        assert_eq!(labels.len(), 16);
+        assert!(labels.iter().all(|l| !l.contains("α00")), "{labels:?}");
+        // Oversize input renders inline without compact metadata.
+        let line = "y".repeat(2 * 1024 * 1024);
+        let big = format!("{line}\n{line}\n{line}\n{line}\n{line}");
+        let mut app4 = App::new("default");
+        handle_paste_text(&mut app4, &big);
+        assert_eq!(app4.input(), big.as_str());
+        assert!(app4.draft_pastes.is_empty());
+    }
+
+    #[test]
+    fn paste_chip_draft_toggle_caret_jump_and_busy_queue() {
+        let paste = "αααα-head-token-01\nββββ-second-line-02\nγγγγ-middlesentinel-03\nδδδδ-fourth-line-04\nωωωω-tail-token-05";
+        let mut app = App::new("default");
+        handle_paste_text(&mut app, paste);
+        assert!(!app.draft_pastes[0].expanded);
+        // Caret steps jump the folded span whole.
+        assert_eq!(app.handle_key(key(KeyCode::Left)), Action::None);
+        assert_eq!(app.cursor, 0);
+        assert_eq!(app.handle_key(key(KeyCode::Right)), Action::None);
+        assert_eq!(app.cursor, paste.len());
+        // Ctrl+P at the caret expands, then folds again.
+        assert_eq!(app.handle_key(ctrl('p')), Action::None);
+        assert!(app.draft_pastes[0].expanded);
+        let shown = buffer_text(&render_terminal(&app, 100, 24));
+        assert!(shown.contains("middlesentinel"), "{shown}");
+        assert_eq!(app.handle_key(ctrl('p')), Action::None);
+        assert!(!app.draft_pastes[0].expanded);
+        // Typing at the folded boundary stays outside the span.
+        type_str(&mut app, "x");
+        assert_eq!(app.draft_pastes[0].range, 0..paste.len());
+        assert!(!app.draft_pastes[0].expanded);
+        assert_eq!(app.handle_key(key(KeyCode::Backspace)), Action::None);
+        assert_eq!(app.draft_pastes[0].range, 0..paste.len());
+        // Editing inside the span opens it and shrinks the range.
+        assert_eq!(app.handle_key(key(KeyCode::Home)), Action::None);
+        assert_eq!(app.handle_key(key(KeyCode::Delete)), Action::None);
+        assert!(app.draft_pastes[0].expanded);
+        assert_eq!(app.draft_pastes[0].range, 0..paste.len() - 2);
+        // Busy-time drafts queue their spans by exact text and
+        // transfer on drain to the correct user row.
+        let mut app = App::new("default");
+        handle_paste_text(&mut app, paste);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::Submit(_)
+        ));
+        assert!(app.is_busy());
+        let second = "one\ntwo\nthree\nfour\nfive";
+        handle_paste_text(&mut app, second);
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert_eq!(app.queue_len(), 1);
+        app.append_reply("ok");
+        let queued = app.dequeue_queued().expect("queued draft");
+        assert_eq!(queued, second);
+        app.begin_turn_with_images(&queued, &[]);
+        assert_eq!(app.sent_pastes.len(), 2);
+        let mut rows: Vec<usize> = app.sent_pastes.keys().copied().collect();
+        rows.sort_unstable();
+        assert_eq!(app.sent_pastes[&rows[0]][0].range, 0..paste.len());
+        assert_eq!(app.sent_pastes[&rows[1]][0].range, 0..second.len());
+    }
+
+    #[test]
+    fn paste_chip_cannot_fill_sensitive_modal() {
+        let paste = "αααα-head-token-01\nββββ-second-line-02\nγγγγ-middlesentinel-03\nδδδδ-fourth-line-04\nωωωω-tail-token-05";
+        // Approval card: paste and Ctrl+P never reach the composer.
+        let (mut app, _rx) = app_with_card();
+        let before = app.input.clone();
+        handle_paste_text(&mut app, paste);
+        assert_eq!(app.input(), before.as_str());
+        assert!(app.draft_pastes.is_empty());
+        assert_eq!(app.handle_key(ctrl('p')), Action::None);
+        assert_eq!(app.input(), before.as_str());
+        assert!(app.draft_pastes.is_empty());
+        assert!(app.paste_sections_open.is_none());
+        // Setup wizard: same boundary.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wizard = build_setup_wizard(dir.path(), "anthropic/claude-x", None).expect("wizard");
+        let mut app2 = App::new("default");
+        app2.setup = Some(wizard);
+        handle_paste_text(&mut app2, paste);
+        assert_eq!(app2.input(), "");
+        assert!(app2.draft_pastes.is_empty());
+        // Picker overlay keeps its known ownership (flattened
+        // filter text) and gains no draft span.
+        let mut app3 = App::new("default");
+        app3.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "pick".to_owned(),
+            items: vec![("one".to_owned(), "One".to_owned())],
+            selected: 0,
+            filter: String::new(),
+        });
+        handle_paste_text(&mut app3, paste);
+        assert_eq!(app3.input(), "");
+        assert!(app3.draft_pastes.is_empty());
+        assert!(
+            app3.overlay
+                .as_ref()
+                .expect("overlay")
+                .filter
+                .starts_with("αααα-head-token-01 ββββ-second-line-02")
+        );
     }
 
     #[test]
