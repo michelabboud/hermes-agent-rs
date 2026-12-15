@@ -168,6 +168,102 @@ impl Event {
     }
 }
 
+/// Escape one opaque key component: percent first, then colon, so a
+/// literal `%` cannot be confused with an escaped colon and ids such
+/// as Matrix room ids keep their meaning without adding separators.
+fn escape_component(value: &str) -> String {
+    value.replace('%', "%25").replace(':', "%3A")
+}
+
+/// Lowercase wire name of a conversation [`Kind`].
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Dm => "dm",
+        Kind::Group => "group",
+        Kind::Channel => "channel",
+        Kind::Thread => "thread",
+    }
+}
+
+/// `agent:<namespace>` prefix for `profile`: empty and `default` map
+/// to `agent:main`, a literal `main` profile to `agent:main~`, and any
+/// other profile to `agent:<profile>`.
+fn session_key_namespace(profile: &str) -> String {
+    if profile.is_empty() || profile == "default" {
+        "agent:main".to_owned()
+    } else if profile == "main" {
+        "agent:main~".to_owned()
+    } else {
+        format!("agent:{}", escape_component(profile))
+    }
+}
+
+/// Deterministic chat key for `event` under `profile`.
+///
+/// Layout: namespace, platform, lowercase kind, Slack scope (only for
+/// the `slack` platform), chat, then participant and thread. DMs omit
+/// the participant unless the chat is empty, in which case the sender
+/// stands before the thread. Non-DM conversations append the sender
+/// only when `group_per_user` and (there is no thread or
+/// `thread_per_user` is set), after the thread. Every opaque
+/// component has `%` and `:` escaped.
+///
+/// The string alone can collide (user `7` in group `-8` versus topic
+/// `7` in the same group); durable storage therefore keeps kind,
+/// thread and scope as separate JSON values alongside this key.
+pub fn chat_key(
+    profile: &str,
+    event: &Event,
+    group_per_user: bool,
+    thread_per_user: bool,
+) -> String {
+    let platform = event.msg.platform.as_str();
+    let chat = event.route.chat.as_str();
+    let thread = event
+        .route
+        .thread
+        .as_deref()
+        .filter(|thread| !thread.is_empty());
+    let sender = (!event.msg.user_id.is_empty()).then_some(event.msg.user_id.as_str());
+
+    let mut parts = vec![
+        session_key_namespace(profile),
+        escape_component(platform),
+        kind_name(event.route.kind).to_owned(),
+    ];
+    if platform == "slack"
+        && let Some(scope) = event
+            .route
+            .scope
+            .as_deref()
+            .filter(|scope| !scope.is_empty())
+    {
+        parts.push(escape_component(scope));
+    }
+    if !chat.is_empty() {
+        parts.push(escape_component(chat));
+    }
+    if event.route.kind == Kind::Dm {
+        if chat.is_empty()
+            && let Some(sender) = sender
+        {
+            parts.push(escape_component(sender));
+        }
+        if let Some(thread) = thread {
+            parts.push(escape_component(thread));
+        }
+    } else {
+        if let Some(thread) = thread {
+            parts.push(escape_component(thread));
+        }
+        let isolate = group_per_user && !(thread.is_some() && !thread_per_user);
+        if isolate && let Some(sender) = sender {
+            parts.push(escape_component(sender));
+        }
+    }
+    parts.join(":")
+}
+
 /// SHA-256 fingerprint of the serialised legacy message, used only
 /// when the provider supplied no usable message id.
 fn fallback_event_id(msg: &InboundMessage) -> String {
@@ -207,5 +303,166 @@ impl fmt::Debug for Download {
             .field("mime", &self.mime)
             .field("byte_len", &self.bytes.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(
+        platform: &str,
+        chat: &str,
+        user: &str,
+        kind: Kind,
+        thread: Option<&str>,
+        scope: Option<&str>,
+    ) -> Event {
+        Event {
+            msg: InboundMessage {
+                platform: platform.to_owned(),
+                chat_id: chat.to_owned(),
+                user_id: user.to_owned(),
+                text: "hi".to_owned(),
+                message_id: Some("m1".to_owned()),
+                timestamp: 1.0,
+            },
+            route: Route {
+                chat: chat.to_owned(),
+                kind,
+                thread: thread.map(ToOwned::to_owned),
+                scope: scope.map(ToOwned::to_owned),
+            },
+            event_id: "e1".to_owned(),
+            files: Vec::new(),
+            addressed: true,
+            callback: None,
+            bot: false,
+        }
+    }
+
+    #[test]
+    fn chat_key_matrix() {
+        // Plan examples with the default profile.
+        let dm = event("telegram", "42", "42", Kind::Dm, None, None);
+        assert_eq!(chat_key("", &dm, true, false), "agent:main:telegram:dm:42");
+        assert_eq!(
+            chat_key("default", &dm, true, false),
+            "agent:main:telegram:dm:42"
+        );
+        // DM participant is omitted when the chat id is present.
+        let dm_other = event("telegram", "42", "7", Kind::Dm, None, None);
+        assert_eq!(
+            chat_key("", &dm_other, true, false),
+            "agent:main:telegram:dm:42"
+        );
+        // DM with an empty chat falls back to the sender, before any thread.
+        let dm_bare = event("telegram", "", "42", Kind::Dm, None, None);
+        assert_eq!(
+            chat_key("", &dm_bare, true, false),
+            "agent:main:telegram:dm:42"
+        );
+        let dm_bare_thread = event("telegram", "", "42", Kind::Dm, Some("7"), None);
+        assert_eq!(
+            chat_key("", &dm_bare_thread, true, false),
+            "agent:main:telegram:dm:42:7"
+        );
+
+        // Group without a thread appends the sender per-user.
+        let group = event("telegram", "-8", "42", Kind::Group, None, None);
+        assert_eq!(
+            chat_key("default", &group, true, false),
+            "agent:main:telegram:group:-8:42"
+        );
+        // A different participant gets a different key.
+        let group_other = event("telegram", "-8", "99", Kind::Group, None, None);
+        assert_eq!(
+            chat_key("default", &group_other, true, false),
+            "agent:main:telegram:group:-8:99"
+        );
+        // Shared group key omits the sender entirely.
+        assert_eq!(
+            chat_key("default", &group, false, false),
+            "agent:main:telegram:group:-8"
+        );
+
+        // Topic 7: the thread occupies the slot after the chat and the
+        // sender is omitted unless thread_per_user is set.
+        let topic = event("telegram", "-8", "42", Kind::Group, Some("7"), None);
+        assert_eq!(
+            chat_key("default", &topic, true, false),
+            "agent:main:telegram:group:-8:7"
+        );
+        assert_eq!(
+            chat_key("default", &topic, true, true),
+            "agent:main:telegram:group:-8:7:42"
+        );
+        // User 7 without a thread textually collides with topic 7 above;
+        // the JSON route key keeps kind/thread/scope separate.
+        let user7 = event("telegram", "-8", "7", Kind::Group, None, None);
+        assert_eq!(
+            chat_key("default", &user7, true, false),
+            "agent:main:telegram:group:-8:7"
+        );
+
+        // Profile namespaces.
+        assert_eq!(
+            chat_key("main", &dm, true, false),
+            "agent:main~:telegram:dm:42"
+        );
+        assert_eq!(
+            chat_key("work", &dm, true, false),
+            "agent:work:telegram:dm:42"
+        );
+
+        // Slack scope precedes the chat; other platforms omit scope.
+        let slack = event("slack", "C1", "U1", Kind::Group, None, Some("T123"));
+        assert_eq!(
+            chat_key("", &slack, true, false),
+            "agent:main:slack:group:T123:C1:U1"
+        );
+        let telegram_scoped = event("telegram", "42", "42", Kind::Dm, None, Some("T123"));
+        assert_eq!(
+            chat_key("", &telegram_scoped, true, false),
+            "agent:main:telegram:dm:42"
+        );
+
+        // Channel keys follow the non-DM participant rule.
+        let channel = event("telegram", "-100", "42", Kind::Channel, None, None);
+        assert_eq!(
+            chat_key("", &channel, true, false),
+            "agent:main:telegram:channel:-100:42"
+        );
+
+        // Matrix opaque ids keep their colons escaped, percent first.
+        let matrix_dm = event(
+            "matrix",
+            "!room:matrix.org",
+            "@alice:matrix.org",
+            Kind::Dm,
+            None,
+            None,
+        );
+        assert_eq!(
+            chat_key("", &matrix_dm, true, false),
+            "agent:main:matrix:dm:!room%3Amatrix.org"
+        );
+        let matrix_group = event(
+            "matrix",
+            "!room:matrix.org",
+            "@alice:matrix.org",
+            Kind::Group,
+            None,
+            None,
+        );
+        assert_eq!(
+            chat_key("", &matrix_group, true, false),
+            "agent:main:matrix:group:!room%3Amatrix.org:@alice%3Amatrix.org"
+        );
+        let percent = event("matrix", "a%b:c", "u%1", Kind::Dm, None, None);
+        assert_eq!(
+            chat_key("", &percent, true, false),
+            "agent:main:matrix:dm:a%25b%3Ac"
+        );
     }
 }
