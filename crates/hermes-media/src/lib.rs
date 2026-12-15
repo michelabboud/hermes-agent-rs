@@ -32,6 +32,7 @@
 
 pub mod audio;
 pub mod capture;
+pub mod elevenlabs_voices;
 pub mod error;
 pub mod ffmpeg;
 pub mod image_gen;
