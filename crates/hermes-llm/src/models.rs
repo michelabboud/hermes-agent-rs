@@ -321,6 +321,233 @@ fn entry_context_length(entry: &serde_json::Value) -> Option<usize> {
         })
 }
 
+/// Catalog `type`/tag tokens that name a non-chat surface: the
+/// upstream generation types plus explicit embedding, rerank,
+/// transcription and speech-synthesis types. Matched exactly
+/// after trimming and lowercasing; anything else fails open.
+const NON_CHAT_TYPE_TOKENS: &[&str] = &[
+    "image",
+    "image_generation",
+    "image-generation",
+    "image-gen",
+    "video",
+    "video_generation",
+    "video-generation",
+    "video-gen",
+    "embedding",
+    "embeddings",
+    "embed",
+    "rerank",
+    "reranking",
+    "transcription",
+    "transcribe",
+    "speech-to-text",
+    "speech_to_text",
+    "stt",
+    "speech_synthesis",
+    "speech-synthesis",
+    "text-to-speech",
+    "text_to_speech",
+    "tts",
+    "speech",
+];
+
+/// Separator bytes for the separator-qualified id rule (upstream
+/// `[/_.-]`).
+fn is_id_separator(byte: u8) -> bool {
+    matches!(byte, b'/' | b'_' | b'.' | b'-')
+}
+
+fn id_token_leading_ok(bytes: &[u8], start: usize) -> bool {
+    start == 0 || is_id_separator(bytes[start - 1])
+}
+
+fn id_token_trailing_ok(bytes: &[u8], end: usize) -> bool {
+    end == bytes.len() || is_id_separator(bytes[end])
+}
+
+fn id_starts_with(bytes: &[u8], start: usize, token: &str) -> bool {
+    bytes[start..].starts_with(token.as_bytes())
+}
+
+/// Whether the upstream generation-id alternatives match at
+/// `start` with a separator (or the end) right after the token.
+/// The optional `gen`/`eration` tail backtracks to the bare
+/// `image`/`video` head, so `image-genx` still matches.
+fn generation_id_matches_at(bytes: &[u8], start: usize) -> bool {
+    if id_starts_with(bytes, start, "stable-diffusion")
+        && id_token_trailing_ok(bytes, start + "stable-diffusion".len())
+    {
+        return true;
+    }
+    if id_starts_with(bytes, start, "text") {
+        let after_text = start + "text".len();
+        if after_text < bytes.len()
+            && is_id_separator(bytes[after_text])
+            && id_starts_with(bytes, after_text + 1, "to")
+        {
+            let after_to = after_text + 1 + "to".len();
+            if after_to < bytes.len() && is_id_separator(bytes[after_to]) {
+                let tail = after_to + 1;
+                for token in ["image", "video"] {
+                    if id_starts_with(bytes, tail, token)
+                        && id_token_trailing_ok(bytes, tail + token.len())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for head in ["image", "video"] {
+        if !id_starts_with(bytes, start, head) {
+            continue;
+        }
+        let after_head = start + head.len();
+        let mut ends = vec![after_head];
+        if after_head < bytes.len()
+            && is_id_separator(bytes[after_head])
+            && id_starts_with(bytes, after_head + 1, "gen")
+        {
+            let after_gen = after_head + 1 + "gen".len();
+            ends.push(after_gen);
+            if id_starts_with(bytes, after_gen, "eration") {
+                ends.push(after_gen + "eration".len());
+            }
+        }
+        if ends
+            .iter()
+            .rev()
+            .any(|end| id_token_trailing_ok(bytes, *end))
+        {
+            return true;
+        }
+    }
+    for token in ["sdxl", "flux"] {
+        if id_starts_with(bytes, start, token) && id_token_trailing_ok(bytes, start + token.len()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Separator-qualified OpenAI non-chat id tokens.
+const NON_CHAT_ID_TOKENS: &[&str] = &["embedding", "embeddings", "whisper", "tts", "moderation"];
+
+/// Whether a bare model id names a non-chat surface by its shape
+/// alone (case-insensitive, separator-qualified). Vision/VL ids
+/// carry no generation token and stay chat models.
+fn model_id_is_non_chat_id(model_id: &str) -> bool {
+    let lower = model_id.trim().to_lowercase();
+    let bytes = lower.as_bytes();
+    bytes.iter().enumerate().any(|(start, _)| {
+        id_token_leading_ok(bytes, start)
+            && (generation_id_matches_at(bytes, start)
+                || NON_CHAT_ID_TOKENS.iter().any(|token| {
+                    id_starts_with(bytes, start, token)
+                        && id_token_trailing_ok(bytes, start + token.len())
+                }))
+    })
+}
+
+fn type_token_is_non_chat(value: &str) -> bool {
+    let token = value.trim().to_lowercase();
+    NON_CHAT_TYPE_TOKENS.contains(&token.as_str())
+}
+
+fn tags_are_non_chat(value: Option<&serde_json::Value>) -> bool {
+    value
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter()
+                .any(|tag| tag.as_str().is_some_and(type_token_is_non_chat))
+        })
+}
+
+fn output_modalities_are_generation(value: Option<&serde_json::Value>) -> bool {
+    let Some(outputs) = value.and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if outputs.is_empty() {
+        return false;
+    }
+    let mut has_generation = false;
+    let mut has_chat = false;
+    for output in outputs {
+        let Some(text) = output.as_str() else {
+            continue;
+        };
+        let kind = text.trim().to_lowercase();
+        if kind == "image" || kind == "video" {
+            has_generation = true;
+        } else if kind == "text" || kind == "chat" {
+            has_chat = true;
+        }
+    }
+    has_generation && !has_chat
+}
+
+/// Whether one catalog row must leave the chat catalog (upstream
+/// `chat_catalog.py::catalog_item_is_generation`, extended with
+/// the explicit non-chat types and OpenAI id tokens above).
+/// Missing or malformed metadata fails open, so unknown custom
+/// ids are kept; capabilities are never inferred from model
+/// size or input modality.
+fn catalog_item_is_non_chat(item: &serde_json::Value) -> bool {
+    if !item.is_object() {
+        return false;
+    }
+    if let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+        && model_id_is_non_chat_id(id)
+    {
+        return true;
+    }
+    if let Some(capabilities) = item.get("capabilities")
+        && capabilities.is_object()
+    {
+        if capabilities
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(type_token_is_non_chat)
+        {
+            return true;
+        }
+        if tags_are_non_chat(capabilities.get("tags")) {
+            return true;
+        }
+    }
+    if item
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(type_token_is_non_chat)
+    {
+        return true;
+    }
+    if tags_are_non_chat(item.get("tags")) {
+        return true;
+    }
+    if let Some(architecture) = item.get("architecture")
+        && architecture.is_object()
+        && output_modalities_are_generation(architecture.get("output_modalities"))
+    {
+        return true;
+    }
+    if let Some(metadata) = item.get("metadata")
+        && metadata.is_object()
+        && tags_are_non_chat(metadata.get("tags"))
+    {
+        return true;
+    }
+    false
+}
+
+fn chat_only(models: Vec<ListedModel>) -> Vec<ListedModel> {
+    models
+        .into_iter()
+        .filter(|model| !model_id_is_non_chat_id(&model.id))
+        .collect()
+}
+
 /// Append one listed model, deduping by id in first-seen order.
 /// A duplicate fills the first row's window only when the first
 /// row lacked one; the first positive window otherwise wins.
@@ -349,15 +576,18 @@ fn parse_model_page(body: &str) -> Result<(Vec<ListedModel>, Option<String>), St
     for entry in entries {
         if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
             let id = id.trim();
-            if !id.is_empty() {
-                push_listed_model(
-                    &mut models,
-                    ListedModel {
-                        id: id.to_owned(),
-                        context_length: entry_context_length(entry),
-                    },
-                );
+            // Filter before deduplication: a non-chat row never
+            // claims the first-seen slot for its id (B2).
+            if id.is_empty() || catalog_item_is_non_chat(entry) {
+                continue;
             }
+            push_listed_model(
+                &mut models,
+                ListedModel {
+                    id: id.to_owned(),
+                    context_length: entry_context_length(entry),
+                },
+            );
         }
     }
     let cursor = if value.get("has_more").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -414,35 +644,41 @@ fn curated_listing(
     match provider_slug {
         "openai" | "openai-api" => (
             ModelSource::Curated,
-            OPENAI_CURATED_MODELS
-                .iter()
-                .map(|(id, window)| ListedModel {
-                    id: (*id).to_owned(),
-                    context_length: Some(*window),
-                })
-                .collect(),
+            chat_only(
+                OPENAI_CURATED_MODELS
+                    .iter()
+                    .map(|(id, window)| ListedModel {
+                        id: (*id).to_owned(),
+                        context_length: Some(*window),
+                    })
+                    .collect(),
+            ),
             None,
         ),
         "anthropic" | "claude" => (
             ModelSource::Curated,
-            ANTHROPIC_CURATED_MODELS
-                .iter()
-                .map(|id| ListedModel {
-                    id: (*id).to_owned(),
-                    context_length: None,
-                })
-                .collect(),
+            chat_only(
+                ANTHROPIC_CURATED_MODELS
+                    .iter()
+                    .map(|id| ListedModel {
+                        id: (*id).to_owned(),
+                        context_length: None,
+                    })
+                    .collect(),
+            ),
             None,
         ),
         "openai-codex" | "codex" => (
             ModelSource::BuiltIn,
-            CODEX_CURATED_MODELS
-                .iter()
-                .map(|id| ListedModel {
-                    id: (*id).to_owned(),
-                    context_length: None,
-                })
-                .collect(),
+            chat_only(
+                CODEX_CURATED_MODELS
+                    .iter()
+                    .map(|id| ListedModel {
+                        id: (*id).to_owned(),
+                        context_length: None,
+                    })
+                    .collect(),
+            ),
             Some(
                 "Built-in Codex models (no public model-list endpoint). \
                  Type /model <name> for any other Codex model."
@@ -451,24 +687,27 @@ fn curated_listing(
         ),
         other => {
             let current = current_model.trim();
-            let models = if current.is_empty() {
-                Vec::new()
-            } else {
+            let current_is_chat = !current.is_empty() && !model_id_is_non_chat_id(current);
+            let models = if current_is_chat {
                 vec![ListedModel {
                     id: current.to_owned(),
                     context_length: None,
                 }]
+            } else {
+                Vec::new()
             };
-            let notice = if current.is_empty() {
+            let notice = if current_is_chat {
+                format!(
+                    "No live model catalog for provider '{other}' in this build; \
+                     showing the current model only. Type /model <name> for any other."
+                )
+            } else if current.is_empty() {
                 format!(
                     "No live model catalog for provider '{other}' in this build, \
                      and no models are known for it. Type /model <name> to set one."
                 )
             } else {
-                format!(
-                    "No live model catalog for provider '{other}' in this build; \
-                     showing the current model only. Type /model <name> for any other."
-                )
+                "No chat models found for this provider.".to_owned()
             };
             (ModelSource::Curated, models, Some(notice))
         }
@@ -551,10 +790,104 @@ fn absorb_page(
 /// to an `api.openai.com` host, regional subdomains included).
 /// On any custom endpoint the window stays absent rather than
 /// guessed.
+/// Official OpenAI host scope for a catalog base url: the
+/// canonical host, or a dot-delimited regional subdomain of it.
+/// Lookalike hosts (a suffix without the dot boundary, or the
+/// official name as a path segment) and local endpoints are
+/// custom routes, never official.
+fn is_official_openai_base(base_url: &str) -> bool {
+    crate::model_route::is_openai_api_host(&crate::model_route::hostname_of(base_url))
+}
+
+fn is_astra_model_id(model_id: &str) -> bool {
+    let lower = model_id.trim().to_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or("");
+    matches!(bare, "gpt-6-astra" | "gpt-6-astra-900k")
+}
+
+/// Upstream `_openai_catalog` intersection for the official host:
+/// curated models the account actually serves, in curated
+/// order, plus live-only Astra rows. A live row's own reported
+/// window wins; otherwise the curated window fills it.
+fn official_openai_intersection(live: &[ListedModel]) -> Vec<ListedModel> {
+    let mut discovered: Vec<ListedModel> = Vec::new();
+    for (name, window) in OPENAI_CURATED_MODELS {
+        if let Some(row) = live.iter().find(|m| m.id.eq_ignore_ascii_case(name)) {
+            discovered.push(ListedModel {
+                id: (*name).to_owned(),
+                context_length: row.context_length.or(Some(*window)),
+            });
+        }
+    }
+    for model in live {
+        if is_astra_model_id(&model.id)
+            && !discovered
+                .iter()
+                .any(|seen| seen.id.eq_ignore_ascii_case(&model.id))
+        {
+            discovered.push(model.clone());
+        }
+    }
+    discovered
+}
+
+/// Shape a successful live fetch into its listing. Official
+/// OpenAI routes intersect with the curated catalog (falling
+/// back to the full curated list when the account serves none
+/// of it, as upstream does); every other route keeps its live
+/// rows, and a route whose rows all filtered out is a valid
+/// empty list with the no-chat-models notice, not an error.
+fn finish_live_listing(
+    provider_slug: &str,
+    wire: LiveWire,
+    base_url: &str,
+    mut models: Vec<ListedModel>,
+    notice: Option<String>,
+) -> ModelListing {
+    if wire == LiveWire::OpenAi && is_official_openai_base(base_url) {
+        let intersected = official_openai_intersection(&models);
+        if !intersected.is_empty() {
+            return ModelListing {
+                provider: provider_slug.to_owned(),
+                source: ModelSource::Live,
+                models: intersected,
+                notice,
+            };
+        }
+        return ModelListing {
+            provider: provider_slug.to_owned(),
+            source: ModelSource::Curated,
+            models: chat_only(
+                OPENAI_CURATED_MODELS
+                    .iter()
+                    .map(|(id, window)| ListedModel {
+                        id: (*id).to_owned(),
+                        context_length: Some(*window),
+                    })
+                    .collect(),
+            ),
+            notice,
+        };
+    }
+    if models.is_empty() {
+        return ModelListing {
+            provider: provider_slug.to_owned(),
+            source: ModelSource::Live,
+            models,
+            notice: Some("No chat models found for this provider.".to_owned()),
+        };
+    }
+    fill_curated_openai_context(&mut models, wire, base_url);
+    ModelListing {
+        provider: provider_slug.to_owned(),
+        source: ModelSource::Live,
+        models,
+        notice,
+    }
+}
+
 fn fill_curated_openai_context(models: &mut [ListedModel], wire: LiveWire, base_url: &str) {
-    if wire != LiveWire::OpenAi
-        || !crate::model_route::is_openai_api_host(&crate::model_route::hostname_of(base_url))
-    {
+    if wire != LiveWire::OpenAi || !is_official_openai_base(base_url) {
         return;
     }
     for model in models.iter_mut() {
@@ -674,7 +1007,10 @@ async fn fetch_live_models_async(
             break;
         }
     }
-    if models.is_empty() {
+    // A fetched page that filters to zero chat models is a
+    // valid empty list, not a fetch error (B2); only a fetch
+    // that never completed a page fails here.
+    if models.is_empty() && fetched_pages == 0 {
         return Err("provider returned no models".to_owned());
     }
     Ok((models, notice))
@@ -794,7 +1130,10 @@ fn fetch_live_models_blocking_on_thread(
             break;
         }
     }
-    if models.is_empty() {
+    // A fetched page that filters to zero chat models is a
+    // valid empty list, not a fetch error (B2); only a fetch
+    // that never completed a page fails here.
+    if models.is_empty() && fetched_pages == 0 {
         return Err("provider returned no models".to_owned());
     }
     Ok((models, notice))
@@ -831,15 +1170,7 @@ pub async fn list_provider_models(
         );
     };
     match fetch_live_models_async(wire, base_url, key).await {
-        Ok((mut models, notice)) => {
-            fill_curated_openai_context(&mut models, wire, base_url);
-            ModelListing {
-                provider: slug,
-                source: ModelSource::Live,
-                models,
-                notice,
-            }
-        }
+        Ok((models, notice)) => finish_live_listing(&slug, wire, base_url, models, notice),
         Err(reason) => fallback_listing(&slug, current_model, reason),
     }
 }
@@ -875,15 +1206,7 @@ pub fn list_provider_models_blocking(
         );
     };
     match fetch_live_models_blocking(wire, base_url, key) {
-        Ok((mut models, notice)) => {
-            fill_curated_openai_context(&mut models, wire, base_url);
-            ModelListing {
-                provider: slug,
-                source: ModelSource::Live,
-                models,
-                notice,
-            }
-        }
+        Ok((models, notice)) => finish_live_listing(&slug, wire, base_url, models, notice),
         Err(reason) => fallback_listing(&slug, current_model, reason),
     }
 }
@@ -1534,6 +1857,125 @@ mod tests {
         assert_eq!(parsed[3].context_length, Some(222));
         assert_eq!(parsed[4].context_length, Some(4096));
         assert_eq!(parsed[5].context_length, Some(65536));
+    }
+
+    #[test]
+    fn model_page_hides_non_chat_but_keeps_vision() {
+        // B2: generation ids, an explicit generation type, and an
+        // embedding id leave the chat catalog; a vision chat id
+        // with its reported window survives.
+        let (parsed, cursor) = parse_model_page(
+            r#"{"data":[{"id":"flux.1"},{"id":"opaque-model-1","capabilities":{"type":"image_generation"}},{"id":"text-embedding-3-small"},{"id":"vendor/vision-chat","context_length":65536}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(cursor, None);
+        assert_eq!(
+            parsed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["vendor/vision-chat"]
+        );
+        assert_eq!(parsed[0].context_length, Some(65536));
+    }
+
+    #[test]
+    fn model_catalog_host_scope() {
+        // B2: only the canonical official host and its regional
+        // subdomains count as official; local endpoints and
+        // lookalike suffix hosts do not.
+        for base in [
+            "https://api.openai.com/v1",
+            "https://us.api.openai.com/v1",
+            "https://eu.api.openai.com/v1",
+        ] {
+            assert!(is_official_openai_base(base), "{base}");
+        }
+        for base in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "https://api.openai.com.example.invalid/v1",
+            "https://example.com/api.openai.com/v1",
+            "https://fakeapi.openai.com/v1",
+        ] {
+            assert!(!is_official_openai_base(base), "{base}");
+        }
+    }
+
+    #[test]
+    fn model_page_hides_non_chat_types_and_openai_ids() {
+        // B2 branches beyond the named case: explicit types at
+        // every location, generation-only output modalities, and
+        // separator-qualified OpenAI ids leave; text+image output,
+        // image input, and unqualified substrings stay.
+        let (parsed, _) = parse_model_page(
+            r#"{"data":[{"id":"opaque-1","type":"embedding"},{"id":"opaque-2","tags":["rerank"]},{"id":"opaque-3","capabilities":{"tags":["transcription"]}},{"id":"opaque-4","metadata":{"tags":["speech_synthesis"]}},{"id":"opaque-5","architecture":{"output_modalities":["image"]}},{"id":"opaque-6","architecture":{"output_modalities":["text","image"]}},{"id":"opaque-7","architecture":{"input_modalities":["image"]}},{"id":"whisper-1"},{"id":"tts-1-hd"},{"id":"omni-moderation-latest"},{"id":"vendor/stable-diffusion-xl"},{"id":"vendor/text-to-video-2"},{"id":"vendor/imagegen-1"},{"id":"FLUX.1-Kontext"},{"id":"myflux-1"}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["opaque-6", "opaque-7", "vendor/imagegen-1", "myflux-1"]
+        );
+    }
+
+    #[test]
+    fn official_intersection_preserves_curated_order_and_astra() {
+        // B2: official routes keep curated order, a live window
+        // beats the curated one, and live-only Astra rows append.
+        let live = vec![
+            ListedModel {
+                id: "o3".to_owned(),
+                context_length: Some(111),
+            },
+            ListedModel {
+                id: "vendor/gpt-6-astra".to_owned(),
+                context_length: Some(999_999),
+            },
+            ListedModel {
+                id: "GPT-4O-MINI".to_owned(),
+                context_length: None,
+            },
+            ListedModel {
+                id: "gpt-4o".to_owned(),
+                context_length: Some(222),
+            },
+            ListedModel {
+                id: "unknown-live".to_owned(),
+                context_length: None,
+            },
+        ];
+        let discovered = official_openai_intersection(&live);
+        assert_eq!(
+            discovered.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-4o-mini", "gpt-4o", "o3", "vendor/gpt-6-astra"]
+        );
+        assert_eq!(discovered[0].context_length, Some(128_000));
+        assert_eq!(discovered[1].context_length, Some(222));
+        assert_eq!(discovered[2].context_length, Some(111));
+        assert_eq!(discovered[3].context_length, Some(999_999));
+    }
+
+    #[tokio::test]
+    async fn custom_listing_all_filtered_shows_no_choices() {
+        // B2: a custom endpoint whose rows all filter out is a
+        // valid empty list (never the curated fallback) in both
+        // clients, with the exact no-chat-models notice.
+        let body = r#"{"data":[{"id":"flux.1"},{"id":"text-embedding-3-small"}]}"#;
+        let (base, _rx) = fake_models_server("200 OK", body);
+        let listing =
+            list_provider_models_blocking("openai", &base, Some("test-key-value"), "flux.1");
+        assert_eq!(listing.source, ModelSource::Live, "{listing:?}");
+        assert!(listing.models.is_empty(), "{listing:?}");
+        assert_eq!(
+            listing.notice.as_deref(),
+            Some("No chat models found for this provider.")
+        );
+
+        let (base, _rx) = fake_models_server("200 OK", body);
+        let listing = list_provider_models("openai", &base, Some("test-key-value"), "flux.1").await;
+        assert_eq!(listing.source, ModelSource::Live, "{listing:?}");
+        assert!(listing.models.is_empty(), "{listing:?}");
+        assert_eq!(
+            listing.notice.as_deref(),
+            Some("No chat models found for this provider.")
+        );
     }
 
     #[tokio::test]
