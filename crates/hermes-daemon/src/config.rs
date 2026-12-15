@@ -6,9 +6,12 @@
 //! This module never contains a literal port number for either. When a
 //! variable is unset or blank, the troll lease is consulted once
 //! (`troll env hermes-agent-rs`) so bare terminal launches bind the
-//! permanent ports with no shell setup; without troll the listener
-//! falls back to `127.0.0.1:0` (loopback, ephemeral port), which is
-//! also what every test uses.
+//! permanent ports with no shell setup. An absent troll executable
+//! keeps the `127.0.0.1:0` (loopback, ephemeral port) fallback, which
+//! is also what every test uses. A present-but-broken registry is a
+//! typed [`DaemonError::PortRegistry`] error instead: silently
+//! falling back to ephemeral ports would leave installed clients
+//! pointing at stale URLs.
 //!
 //! Accepted value shapes (after trimming whitespace):
 //! - unset / empty: `127.0.0.1:0`
@@ -36,6 +39,17 @@ use crate::error::{DaemonError, DaemonResult};
 pub const PORT_GATEWAY_ENV: &str = "PORT_GATEWAY";
 /// Environment variable carrying the dashboard listener bind.
 pub const PORT_DASHBOARD_ENV: &str = "PORT_DASHBOARD";
+
+/// Where a resolved port value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortSource {
+    /// Explicit process environment value (always wins, port 0 included).
+    Environment,
+    /// Troll lease (`troll env hermes-agent-rs`).
+    Troll,
+    /// No environment value and no troll executable: ephemeral loopback.
+    Ephemeral,
+}
 
 /// Resolved bind addresses for both listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +80,16 @@ impl BindConfig {
 
     /// Read `PORT_GATEWAY` / `PORT_DASHBOARD` from the process
     /// environment, falling back to the troll lease for unset or blank
-    /// variables (see [`env_or_troll`]); still unset means `127.0.0.1:0`.
+    /// variables (see [`resolve_port`]); an absent troll executable
+    /// still means `127.0.0.1:0`, while a broken registry is a typed
+    /// [`DaemonError::PortRegistry`] error, never an ephemeral bind.
     pub fn from_env() -> DaemonResult<Self> {
-        Self::from_lookup(env_or_troll)
+        let (gateway_raw, _) = resolve_port(PORT_GATEWAY_ENV)?;
+        let (dashboard_raw, _) = resolve_port(PORT_DASHBOARD_ENV)?;
+        Ok(Self {
+            gateway: parse_bind(PORT_GATEWAY_ENV, gateway_raw)?,
+            dashboard: parse_bind(PORT_DASHBOARD_ENV, dashboard_raw)?,
+        })
     }
 
     /// Read both variables through an injected lookup so tests never
@@ -111,185 +132,306 @@ fn non_loopback_bind_error(var: &str, value: &str, addr: SocketAddr) -> DaemonEr
     }
 }
 
+/// Scrubbed reason used when troll output is not valid UTF-8.
+const REASON_INVALID_UTF8: &str = "invalid UTF-8 output";
+/// Scrubbed placeholder for a non-Unicode explicit value. The raw
+/// bytes are never named; only the key is.
+const NON_UNICODE_VALUE: &str = "<non-Unicode>";
+
+/// Explicit environment state for one port key, kept separate from
+/// the registry outcome so tests can inject both without mutating
+/// process environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplicitPort {
+    /// Variable unset (or blank, which counts as unset).
+    Unset,
+    /// Variable present with a Unicode value (blank counts as unset).
+    Value(String),
+    /// Variable present but not valid Unicode.
+    NonUnicode,
+}
+
+/// Resolve one port value: explicit environment wins (port `0`
+/// included, registry never consulted); otherwise the troll lease
+/// cached for this process decides. An absent troll executable
+/// yields `(None, PortSource::Ephemeral)`. A broken registry and a
+/// successful lease missing `key` are typed
+/// [`DaemonError::PortRegistry`] errors. Callers requiring a bind
+/// validate the returned value through [`parse_bind`]; callers for
+/// optional ports (only `PORT_A2A` may opt out of the required-key
+/// rule) use [`env_or_troll`] instead.
+pub fn resolve_port(key: &str) -> DaemonResult<(Option<String>, PortSource)> {
+    match explicit_port(key) {
+        // Explicit wins without touching the registry at all.
+        ExplicitPort::Value(value) => Ok((Some(value), PortSource::Environment)),
+        explicit => resolve_port_from(key, explicit, troll_outcome()),
+    }
+}
+
+/// Read the explicit environment state for `key` (blank counts unset).
+fn explicit_port(key: &str) -> ExplicitPort {
+    match std::env::var(key) {
+        Ok(value) if !value.trim().is_empty() => ExplicitPort::Value(value),
+        Ok(_) | Err(std::env::VarError::NotPresent) => ExplicitPort::Unset,
+        Err(std::env::VarError::NotUnicode(_)) => ExplicitPort::NonUnicode,
+    }
+}
+
+/// Pure core of [`resolve_port`] over an injected explicit value and
+/// registry outcome, so tests never mutate process environment or
+/// depend on a host troll install.
+fn resolve_port_from(
+    key: &str,
+    explicit: ExplicitPort,
+    registry: &TrollOutcome,
+) -> DaemonResult<(Option<String>, PortSource)> {
+    match explicit {
+        ExplicitPort::Value(value) if !value.trim().is_empty() => {
+            Ok((Some(value), PortSource::Environment))
+        }
+        ExplicitPort::NonUnicode => Err(non_unicode_bind_error(key)),
+        ExplicitPort::Value(_) | ExplicitPort::Unset => match registry {
+            TrollOutcome::Missing => Ok((None, PortSource::Ephemeral)),
+            TrollOutcome::Lease(map) => match map.get(key) {
+                Some(value) => Ok((Some(value.clone()), PortSource::Troll)),
+                None => Err(DaemonError::PortRegistry {
+                    key: key.to_owned(),
+                    reason: format!("missing {key}"),
+                }),
+            },
+            TrollOutcome::Failed(reason) => Err(DaemonError::PortRegistry {
+                key: key.to_owned(),
+                reason: reason.clone(),
+            }),
+        },
+    }
+}
+
+/// Typed refusal for a non-Unicode explicit value, naming the key only.
+fn non_unicode_bind_error(key: &str) -> DaemonError {
+    DaemonError::InvalidBind {
+        var: key.to_owned(),
+        value: NON_UNICODE_VALUE.to_owned(),
+        detail: "environment value is not valid Unicode".to_owned(),
+    }
+}
+
 /// Environment value for `key`, falling back to the troll lease
 /// (`troll env hermes-agent-rs`, consulted once per process) when the
-/// variable is unset or blank. This is the default-value layer that
-/// lets bare terminal launches bind the permanent troll ports with
-/// no shell setup; explicit environment always wins.
+/// variable is unset or blank. This is the optional-caller layer
+/// (e.g. `PORT_A2A`, the TUI upstream): a failed lookup logs the
+/// same scrubbed [`DaemonError::PortRegistry`] text once per key
+/// and yields `None` instead of failing the caller; explicit
+/// environment always wins.
 pub(crate) fn env_or_troll(key: &str) -> Option<String> {
-    if let Ok(value) = std::env::var(key)
-        && !value.trim().is_empty()
-    {
-        return Some(value);
+    match std::env::var(key) {
+        Ok(value) if !value.trim().is_empty() => return Some(value),
+        Ok(_) => {}
+        Err(std::env::VarError::NotUnicode(_)) => return None,
+        Err(std::env::VarError::NotPresent) => {}
     }
-    troll_env_map().and_then(|map| map.get(key)).cloned()
+    match troll_outcome() {
+        TrollOutcome::Lease(map) => map.get(key).cloned(),
+        TrollOutcome::Missing => None,
+        TrollOutcome::Failed(reason) => {
+            log_port_registry_failure_once(key, reason);
+            None
+        }
+    }
+}
+
+/// Log a scrubbed registry failure once per key per process, so
+/// per-connection optional lookups cannot spam stderr.
+fn log_port_registry_failure_once(key: &str, reason: &str) {
+    use std::sync::Mutex;
+    static LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let fresh = match logged.lock() {
+        Ok(mut set) => set.insert(key.to_owned()),
+        Err(poisoned) => poisoned.into_inner().insert(key.to_owned()),
+    };
+    if fresh {
+        let err = DaemonError::PortRegistry {
+            key: key.to_owned(),
+            reason: reason.to_owned(),
+        };
+        eprintln!("warning: {err}");
+    }
 }
 
 /// Troll app holding this daemon's permanent ports.
 const TROLL_APP: &str = "hermes-agent-rs";
 
-/// Registry and configuration failure kinds worth naming in the
-/// warning: each means the troll registry or its configuration is
-/// broken, so unset ports fall back to ephemeral binds until it is
-/// fixed. `AppNotFound` completes the allow-list: the app simply is
-/// not registered, which is the normal optional fallback and stays
-/// silent, as does a missing troll executable.
-const TROLL_REGISTRY_WARNING_KINDS: [&str; 5] = [
-    "RegistryParse",
-    "InvalidRegistry",
-    "RegistryIo",
-    "InvalidConfig",
-    "NewerSchema",
-];
+/// The only lease names this daemon consumes. Other lines in
+/// `troll env` output are ignored, so a shared troll registry can
+/// carry foreign apps' variables without effect here.
+const KNOWN_PORT_KEYS: [&str; 4] = ["PORT_GATEWAY", "PORT_DASHBOARD", "PORT_TUI_WS", "PORT_A2A"];
 
-/// Troll error kind for an app with no registration.
-const TROLL_APP_NOT_FOUND_KIND: &str = "AppNotFound";
-
-/// A failed run of a discovered troll executable: its exit code
-/// (`None` when terminated by a signal) and, when the `--json`
-/// retry produced one, the `error.kind` from its stdout. The raw
-/// stderr and error message are never carried here.
+/// Cached per-process outcome of the one troll lease lookup.
+/// `Failed` reasons are scrubbed: only a category, a known key,
+/// or an exit status — never raw stdout or stderr.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TrollFailure {
-    exit_code: Option<i32>,
-    error_kind: Option<String>,
+enum TrollOutcome {
+    /// No troll executable at either location.
+    Missing,
+    /// Successful lease with the known port values.
+    Lease(HashMap<String, String>),
+    /// Broken registry or command (scrubbed reason).
+    Failed(String),
 }
 
-/// Pure diagnostic for a failed troll lookup. `None` (no executable
-/// was found) and `AppNotFound` warn never: both are the normal
-/// optional fallback. Registry kinds are named; anything else
-/// names the exit status, or signal termination when there is no
-/// code. The warning always states the ephemeral loopback fallback
-/// so the bind that follows is never a surprise.
-fn troll_failure_warning(failure: Option<&TrollFailure>) -> Option<String> {
-    let failure = failure?;
-    let fallback = "unset ports use ephemeral loopback binds";
-    match failure.error_kind.as_deref() {
-        Some(kind) if kind == TROLL_APP_NOT_FOUND_KIND => None,
-        Some(kind) if TROLL_REGISTRY_WARNING_KINDS.contains(&kind) => Some(format!(
-            "warning: troll port lookup for {TROLL_APP} failed ({kind}); {fallback}"
-        )),
-        _ => {
-            let detail = match failure.exit_code {
-                Some(code) => format!("exit status {code}"),
-                None => "terminated by signal".to_owned(),
-            };
-            Some(format!(
-                "warning: troll port lookup for {TROLL_APP} failed ({detail}); {fallback}"
-            ))
-        }
+/// Map one completed troll run to a lease outcome. Nonzero exit,
+/// invalid UTF-8, and malformed or duplicate known keys are
+/// `Failed` with a scrubbed reason (exit status, category, or
+/// known key only); raw stdout and stderr never reach the reason.
+/// Injected in tests by exit code 17 and non-UTF-8 fixtures.
+fn troll_lease_outcome(success: bool, exit_code: Option<i32>, stdout: &[u8]) -> TrollOutcome {
+    if !success {
+        let reason = match exit_code {
+            Some(code) => format!("exit status {code}"),
+            None => "terminated by signal".to_owned(),
+        };
+        return TrollOutcome::Failed(reason);
     }
-}
-
-/// Extract `error.kind` from troll `--json` error output on stdout.
-/// The `message` field is deliberately not read: it can carry raw
-/// paths and diagnostics that must not reach this process's stderr.
-fn parse_troll_error_kind(stdout: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
-    value.get("error")?.get("kind")?.as_str().map(str::to_owned)
-}
-
-/// Validate the `variables` of a successful troll `--json env`
-/// lookup: each entry must be a `[name, port]` pair with a
-/// non-blank name and a port in `u16` range. Any other shape
-/// refuses the whole lookup rather than guessing at a bind.
-fn parse_troll_json_variables(stdout: &[u8]) -> Option<HashMap<String, String>> {
-    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
-    let variables = value.get("variables")?.as_array()?;
-    let mut map = HashMap::with_capacity(variables.len());
-    for entry in variables {
-        let pair = entry.as_array()?;
-        if pair.len() != 2 {
-            return None;
-        }
-        let name = pair[0].as_str()?.trim();
-        if name.is_empty() {
-            return None;
-        }
-        let port = u16::try_from(pair[1].as_u64()?).ok()?;
-        map.insert(name.to_owned(), port.to_string());
-    }
-    Some(map)
-}
-
-/// Run troll with `args`: via `PATH` first, then the standard
-/// Cargo install location, so a bare launch with a minimal `PATH`
-/// (no `~/.cargo/bin`) still finds the lease. Returns the
-/// executable that ran alongside its output; `None` means no
-/// executable could be spawned at either location. Output is
-/// captured, never inherited, so troll's raw stderr stays local.
-fn run_troll(args: &[&str]) -> Option<(std::path::PathBuf, std::process::Output)> {
-    if let Ok(output) = std::process::Command::new("troll").args(args).output() {
-        return Some((std::path::PathBuf::from("troll"), output));
-    }
-    let home = std::env::var_os("HOME")?;
-    let exe = std::path::Path::new(&home)
-        .join(".cargo")
-        .join("bin")
-        .join("troll");
-    let output = std::process::Command::new(&exe).args(args).output().ok()?;
-    Some((exe, output))
-}
-
-/// Re-run the exact executable that produced a failed lookup, so
-/// the `--json` diagnosis describes the same binary that failed.
-fn run_troll_at(exe: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
-    std::process::Command::new(exe).args(args).output().ok()
-}
-
-/// Consult the troll lease once. A successful plain
-/// `troll env hermes-agent-rs` keeps the original text path. On
-/// failure the same executable is retried once with
-/// `--json env hermes-agent-rs`: a successful retry contributes
-/// its validated variables, and a failed one contributes only the
-/// diagnostic from [`troll_failure_warning`] (printed once, here
-/// in the `OnceLock` initializer, never with raw stderr). A
-/// missing executable or an unregistered app stays silent.
-fn troll_env_map_once() -> Option<HashMap<String, String>> {
-    let (exe, first) = run_troll(&["env", TROLL_APP])?;
-    if first.status.success() {
-        let text = String::from_utf8_lossy(&first.stdout);
-        return Some(parse_troll_env_text(&text));
-    }
-    let failure = match run_troll_at(&exe, &["--json", "env", TROLL_APP]) {
-        Some(second) if second.status.success() => {
-            return parse_troll_json_variables(&second.stdout);
-        }
-        Some(second) => TrollFailure {
-            // The first run's status names the original failure;
-            // an older binary may reject `--json` itself, and that
-            // usage status must not mask the real lookup failure.
-            exit_code: first.status.code(),
-            error_kind: parse_troll_error_kind(&second.stdout),
-        },
-        None => TrollFailure {
-            exit_code: first.status.code(),
-            error_kind: None,
-        },
+    let text = match std::str::from_utf8(stdout) {
+        Ok(text) => text,
+        Err(_) => return TrollOutcome::Failed(REASON_INVALID_UTF8.to_owned()),
     };
-    if let Some(warning) = troll_failure_warning(Some(&failure)) {
-        eprintln!("{warning}");
+    match parse_troll_env_text(text) {
+        Ok(map) => TrollOutcome::Lease(map),
+        Err(reason) => TrollOutcome::Failed(reason),
     }
-    None
 }
 
-fn troll_env_map() -> Option<&'static HashMap<String, String>> {
-    static MAP: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
-    MAP.get_or_init(troll_env_map_once).as_ref()
+/// How spawning troll failed: absent at that location, or denied
+/// for a scrubbed category reason (the `ErrorKind` name only,
+/// never a path or OS message).
+enum TrollSpawnError {
+    NotFound,
+    Failed(String),
 }
 
-/// Parse `KEY=value` lines from `troll env` output.
-fn parse_troll_env_text(text: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        if let Some((key, value)) = line.trim().split_once('=') {
-            let key = key.trim();
-            if !key.is_empty() {
-                map.insert(key.to_owned(), value.trim().to_owned());
+/// Run `troll env hermes-agent-rs` at one program path. Output is
+/// captured, never inherited, so troll's raw stderr stays local.
+fn spawn_troll(program: &std::path::Path) -> Result<std::process::Output, TrollSpawnError> {
+    match std::process::Command::new(program)
+        .args(["env", TROLL_APP])
+        .output()
+    {
+        Ok(output) => Ok(output),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(TrollSpawnError::NotFound)
+        }
+        Err(source) => Err(TrollSpawnError::Failed(format!(
+            "spawn failed ({:?})",
+            source.kind()
+        ))),
+    }
+}
+
+/// Outcome of a completed troll run.
+fn troll_outcome_from_output(output: std::process::Output) -> TrollOutcome {
+    troll_lease_outcome(
+        output.status.success(),
+        output.status.code(),
+        &output.stdout,
+    )
+}
+
+/// Consult the troll lease once: `troll` via `PATH` first, then
+/// the standard Cargo install location `$HOME/.cargo/bin/troll`
+/// only when the `PATH` spawn reports NotFound, so a bare launch
+/// with a minimal `PATH` still finds the lease. Absent at both
+/// locations is `Missing`; any other spawn failure is `Failed`
+/// and does not fall through to the second location.
+fn run_troll_lease() -> TrollOutcome {
+    match spawn_troll(std::path::Path::new("troll")) {
+        Ok(output) => troll_outcome_from_output(output),
+        Err(TrollSpawnError::Failed(reason)) => TrollOutcome::Failed(reason),
+        Err(TrollSpawnError::NotFound) => {
+            let Some(home) = std::env::var_os("HOME") else {
+                return TrollOutcome::Missing;
+            };
+            let exe = std::path::Path::new(&home)
+                .join(".cargo")
+                .join("bin")
+                .join("troll");
+            match spawn_troll(&exe) {
+                Ok(output) => troll_outcome_from_output(output),
+                Err(TrollSpawnError::NotFound) => TrollOutcome::Missing,
+                Err(TrollSpawnError::Failed(reason)) => TrollOutcome::Failed(reason),
             }
         }
     }
-    map
+}
+
+/// The per-process cached troll lease outcome: the command runs
+/// at most once, and every caller shares the same result.
+fn troll_outcome() -> &'static TrollOutcome {
+    static OUTCOME: OnceLock<TrollOutcome> = OnceLock::new();
+    OUTCOME.get_or_init(run_troll_lease)
+}
+
+/// Parse `KEY=value` lines from `troll env` output. Blank lines
+/// and comments are skipped, an optional literal `export ` prefix
+/// is accepted, and matching outer single or double quotes are
+/// stripped. Only [`KNOWN_PORT_KEYS`] are kept; shell syntax is
+/// never executed (values are data, validated later by
+/// [`parse_bind`]). A malformed or duplicate known key is an
+/// `Err` carrying a scrubbed reason naming only that key.
+fn parse_troll_env_text(text: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((raw_key, raw_value)) = body.split_once('=') else {
+            // A line naming a known key without `=` is malformed;
+            // any other line is not ours to interpret.
+            let first = body.split_whitespace().next().unwrap_or("");
+            if KNOWN_PORT_KEYS.contains(&first) {
+                return Err(format!("malformed {first} entry"));
+            }
+            continue;
+        };
+        let key = raw_key.trim();
+        if !KNOWN_PORT_KEYS.contains(&key) {
+            continue;
+        }
+        let value = strip_matching_quotes(raw_value.trim())
+            .ok_or_else(|| format!("malformed {key} entry"))?;
+        if value.is_empty() {
+            return Err(format!("malformed {key} entry"));
+        }
+        if map.contains_key(key) {
+            return Err(format!("duplicate {key} entry"));
+        }
+        map.insert(key.to_owned(), value);
+    }
+    Ok(map)
+}
+
+/// Strip one pair of matching outer single or double quotes.
+/// `None` means a quote opened without its match (or closed
+/// without having opened), which the caller reports as malformed.
+fn strip_matching_quotes(value: &str) -> Option<String> {
+    let first = value.chars().next()?;
+    let last = value.chars().next_back()?;
+    let quoted = first == '\'' || first == '"';
+    if quoted && last == first && value.len() >= 2 {
+        // Quote characters are single-byte ASCII, so byte slicing
+        // at 1 and len-1 lands on char boundaries.
+        Some(value[1..value.len() - 1].trim().to_owned())
+    } else if quoted || last == '\'' || last == '"' {
+        None
+    } else {
+        Some(value.to_owned())
+    }
 }
 
 /// Parse one bind variable value. `None` and blank mean loopback:0.
@@ -342,10 +484,143 @@ mod tests {
     }
 
     #[test]
+    fn ports_explicit_skip_registry() {
+        // Explicit port 0 wins and the failed registry is never
+        // consulted for that key (preserved, not ephemeral fallback).
+        let failed = TrollOutcome::Failed("exit status 17".to_owned());
+        let (value, source) =
+            resolve_port_from("PORT_GATEWAY", ExplicitPort::Value("0".to_owned()), &failed)
+                .expect("explicit value skips registry");
+        assert_eq!(value.as_deref(), Some("0"));
+        assert_eq!(source, PortSource::Environment);
+        let addr = parse_bind("PORT_GATEWAY", value).expect("explicit 0 parses");
+        assert_eq!(addr.port(), 0);
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn ports_missing_registry_is_ephemeral() {
+        let (value, source) =
+            resolve_port_from("PORT_GATEWAY", ExplicitPort::Unset, &TrollOutcome::Missing)
+                .expect("absent troll is ephemeral");
+        assert_eq!(value, None);
+        assert_eq!(source, PortSource::Ephemeral);
+        let addr = parse_bind("PORT_GATEWAY", value).expect("ephemeral parses");
+        assert_eq!(addr.port(), 0);
+    }
+
+    #[test]
+    fn ports_failed_registry_is_error() {
+        // Injected exit-17 outcome: raw output must never leak.
+        let outcome = troll_lease_outcome(
+            false,
+            Some(17),
+            b"boom at /home/example/secret-registry.toml",
+        );
+        assert_eq!(outcome, TrollOutcome::Failed("exit status 17".to_owned()));
+        let err = resolve_port_from("PORT_GATEWAY", ExplicitPort::Unset, &outcome)
+            .expect_err("failed registry must error, never ephemeral");
+        match &err {
+            DaemonError::PortRegistry { key, reason } => {
+                assert_eq!(key, "PORT_GATEWAY");
+                assert_eq!(reason, "exit status 17");
+            }
+            other => panic!("expected PortRegistry, got {other:?}"),
+        }
+        let text = err.to_string();
+        assert_eq!(
+            text,
+            "PORT_GATEWAY: troll port lookup failed (exit status 17); \
+             run troll env hermes-agent-rs or set PORT_GATEWAY"
+        );
+        assert!(!text.contains("secret-registry"), "{text}");
+        assert!(!text.contains("/home/example"), "{text}");
+    }
+
+    #[test]
+    fn ports_partial_registry_names_missing_key() {
+        let mut map = HashMap::new();
+        map.insert("PORT_GATEWAY".to_owned(), "10001".to_owned());
+        let err = resolve_port_from(
+            "PORT_DASHBOARD",
+            ExplicitPort::Unset,
+            &TrollOutcome::Lease(map),
+        )
+        .expect_err("partial lease must name the missing key");
+        match &err {
+            DaemonError::PortRegistry { key, reason } => {
+                assert_eq!(key, "PORT_DASHBOARD");
+                assert!(reason.contains("PORT_DASHBOARD"), "{reason}");
+            }
+            other => panic!("expected PortRegistry, got {other:?}"),
+        }
+        assert!(err.to_string().contains("set PORT_DASHBOARD"), "{err}");
+    }
+
+    #[test]
+    fn ports_quoted_registry_values() {
+        let map = parse_troll_env_text(
+            "export PORT_GATEWAY='10001'\n\
+             PORT_DASHBOARD=\"10002\"\n\
+             # comment\n\n\
+             PORT_TUI_WS=10003\n\
+             UNKNOWN_X=9999\n\
+             export PORT_A2A='10004'\n",
+        )
+        .expect("quoted lease parses");
+        assert_eq!(map.get("PORT_GATEWAY").map(String::as_str), Some("10001"));
+        assert_eq!(map.get("PORT_DASHBOARD").map(String::as_str), Some("10002"));
+        assert_eq!(map.get("PORT_TUI_WS").map(String::as_str), Some("10003"));
+        assert_eq!(map.get("PORT_A2A").map(String::as_str), Some("10004"));
+        assert!(!map.contains_key("UNKNOWN_X"));
+
+        let (value, source) = resolve_port_from(
+            "PORT_GATEWAY",
+            ExplicitPort::Unset,
+            &TrollOutcome::Lease(map),
+        )
+        .expect("lease value resolves");
+        assert_eq!(value.as_deref(), Some("10001"));
+        assert_eq!(source, PortSource::Troll);
+
+        // Duplicate known keys and unmatched quotes are failed
+        // leases, not last-one-wins guesses.
+        let dup = parse_troll_env_text("PORT_GATEWAY=10001\nPORT_GATEWAY=10002\n")
+            .expect_err("duplicate known key fails");
+        assert!(dup.contains("PORT_GATEWAY"), "{dup}");
+        let bad = parse_troll_env_text("export PORT_GATEWAY='10001\"\n")
+            .expect_err("unmatched quote fails");
+        assert!(bad.contains("PORT_GATEWAY"), "{bad}");
+    }
+
+    #[test]
+    fn ports_non_unicode_explicit_rejected_by_key_only() {
+        let err = resolve_port_from(
+            "PORT_GATEWAY",
+            ExplicitPort::NonUnicode,
+            &TrollOutcome::Missing,
+        )
+        .expect_err("non-Unicode explicit value refuses");
+        let text = err.to_string();
+        assert!(text.contains("PORT_GATEWAY"), "{text}");
+        assert!(matches!(err, DaemonError::InvalidBind { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn ports_invalid_utf8_registry_is_failed() {
+        let outcome = troll_lease_outcome(true, Some(0), &[0xff, 0xfe]);
+        assert_eq!(
+            outcome,
+            TrollOutcome::Failed("invalid UTF-8 output".to_owned())
+        );
+    }
+
+    #[test]
     fn troll_env_text_parses_key_value_lines() {
         let map = parse_troll_env_text(
             "PORT_GATEWAY=10001\nPORT_DASHBOARD=10002\n\n# comment\nBADLINE\n PORT_TUI_WS = 10003 \n",
-        );
+        )
+        .expect("lease text parses");
         assert_eq!(map.get("PORT_GATEWAY").map(String::as_str), Some("10001"));
         assert_eq!(map.get("PORT_DASHBOARD").map(String::as_str), Some("10002"));
         assert_eq!(map.get("PORT_TUI_WS").map(String::as_str), Some("10003"));
@@ -485,133 +760,23 @@ mod tests {
     }
 
     #[test]
-    fn failed_troll_registry_lookup_explains_ephemeral_fallback() {
-        // Synthetic `--json` failure for a broken registry file. The
-        // raw message stays out of the warning; only its kind is named.
-        let stdout = br#"{"schema":1,"error":{"kind":"RegistryParse","message":"registry file is not valid at /home/example/registry.toml","exit_code":1}}"#;
-        let kind = parse_troll_error_kind(stdout).expect("error kind parses");
-        assert_eq!(kind, "RegistryParse");
-        let failure = TrollFailure {
-            exit_code: Some(1),
-            error_kind: Some(kind),
-        };
-        let warning =
-            troll_failure_warning(Some(&failure)).expect("registry failure must warn once");
+    fn troll_lease_outcome_scrubs_raw_output_and_names_status() {
+        // A failed run names only its exit status (or signal
+        // termination); raw stdout carrying paths never leaks.
+        let raw = b"registry file is not valid at /home/example/registry.toml";
         assert_eq!(
-            warning,
-            "warning: troll port lookup for hermes-agent-rs failed (RegistryParse); unset ports use ephemeral loopback binds"
-        );
-        assert!(!warning.contains("registry.toml"), "{warning}");
-
-        // A missing executable and an unregistered app are the normal
-        // optional fallback: silent, no warning.
-        assert_eq!(troll_failure_warning(None), None);
-        let unregistered = TrollFailure {
-            exit_code: Some(3),
-            error_kind: Some("AppNotFound".to_owned()),
-        };
-        assert_eq!(troll_failure_warning(Some(&unregistered)), None);
-    }
-
-    #[test]
-    fn troll_failure_warning_names_registry_kinds_and_falls_back_to_status() {
-        for kind in [
-            "RegistryParse",
-            "InvalidRegistry",
-            "RegistryIo",
-            "InvalidConfig",
-            "NewerSchema",
-        ] {
-            let failure = TrollFailure {
-                exit_code: Some(1),
-                error_kind: Some(kind.to_owned()),
-            };
-            assert_eq!(
-                troll_failure_warning(Some(&failure)).as_deref(),
-                Some(
-                    format!(
-                        "warning: troll port lookup for hermes-agent-rs failed ({kind}); unset ports use ephemeral loopback binds"
-                    )
-                    .as_str()
-                ),
-                "{kind}"
-            );
-        }
-        // No usable kind (older binary): name the exit status instead.
-        let failure = TrollFailure {
-            exit_code: Some(2),
-            error_kind: None,
-        };
-        assert_eq!(
-            troll_failure_warning(Some(&failure)).as_deref(),
-            Some(
-                "warning: troll port lookup for hermes-agent-rs failed (exit status 2); unset ports use ephemeral loopback binds"
-            )
-        );
-        // An unlisted kind also falls back to the exit status; its
-        // name is not echoed as a registry diagnosis.
-        let failure = TrollFailure {
-            exit_code: Some(4),
-            error_kind: Some("Locked".to_owned()),
-        };
-        assert_eq!(
-            troll_failure_warning(Some(&failure)).as_deref(),
-            Some(
-                "warning: troll port lookup for hermes-agent-rs failed (exit status 4); unset ports use ephemeral loopback binds"
-            )
-        );
-        // Terminated by a signal: there is no exit code to name.
-        let failure = TrollFailure {
-            exit_code: None,
-            error_kind: None,
-        };
-        assert_eq!(
-            troll_failure_warning(Some(&failure)).as_deref(),
-            Some(
-                "warning: troll port lookup for hermes-agent-rs failed (terminated by signal); unset ports use ephemeral loopback binds"
-            )
-        );
-    }
-
-    #[test]
-    fn troll_json_helpers_read_error_kind_and_validated_variables() {
-        assert_eq!(
-            parse_troll_error_kind(
-                br#"{"schema":1,"error":{"kind":"NewerSchema","message":"x","exit_code":1}}"#
-            )
-            .as_deref(),
-            Some("NewerSchema")
-        );
-        assert_eq!(parse_troll_error_kind(b"not json"), None);
-        assert_eq!(
-            parse_troll_error_kind(br#"{"schema":1,"variables":[["PORT_GATEWAY",10001]]}"#),
-            None
-        );
-
-        let map = parse_troll_json_variables(
-            br#"{"schema":1,"variables":[["PORT_GATEWAY",10001],["PORT_DASHBOARD",10002]]}"#,
-        )
-        .expect("valid variables parse");
-        assert_eq!(map.get("PORT_GATEWAY").map(String::as_str), Some("10001"));
-        assert_eq!(map.get("PORT_DASHBOARD").map(String::as_str), Some("10002"));
-        assert_eq!(
-            parse_troll_json_variables(br#"{"schema":1,"variables":[]}"#),
-            Some(HashMap::new())
-        );
-        // Out-of-range or wrongly typed ports refuse rather than guess.
-        assert_eq!(
-            parse_troll_json_variables(br#"{"schema":1,"variables":[["PORT_GATEWAY",70000]]}"#),
-            None
+            troll_lease_outcome(false, Some(1), raw),
+            TrollOutcome::Failed("exit status 1".to_owned())
         );
         assert_eq!(
-            parse_troll_json_variables(br#"{"schema":1,"variables":[["PORT_GATEWAY","10001"]]}"#),
-            None
+            troll_lease_outcome(false, None, raw),
+            TrollOutcome::Failed("terminated by signal".to_owned())
         );
+        // A successful run with no known keys is an empty lease;
+        // required-key callers then name the missing key.
         assert_eq!(
-            parse_troll_json_variables(
-                br#"{"schema":1,"error":{"kind":"RegistryParse","message":"x","exit_code":1}}"#
-            ),
-            None
+            troll_lease_outcome(true, Some(0), b"UNKNOWN_X=1\n"),
+            TrollOutcome::Lease(HashMap::new())
         );
     }
 

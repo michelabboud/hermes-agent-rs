@@ -5,8 +5,9 @@
 //! 1. Resolve the profile home (`HERMES_HOME` via `hermes-home`, or
 //!    the caller's override via [`run_gateway_with`]).
 //! 2. Resolve binds from `PORT_GATEWAY` / `PORT_DASHBOARD` env vars
-//!    (or the caller's override; unset falls back to `127.0.0.1:0`
-//!    ephemeral loopback) and
+//!    (or the caller's override; an absent troll executable falls
+//!    back to `127.0.0.1:0` ephemeral loopback, while a broken
+//!    troll registry refuses startup) and
 //!    refuse any non-loopback resolved address — before the PID
 //!    lock, so a refused config starts nothing at all.
 //! 3. Take the per-home PID lock — a second instance fails fast here,
@@ -62,7 +63,7 @@ pub fn exit_code_for(err: &DaemonError) -> ExitCode {
     match err {
         // Bad operator configuration: distinct, scriptable code
         // (mirrors the Python daemon's corrupt-config SystemExit(2)).
-        DaemonError::InvalidBind { .. } => ExitCode::from(2),
+        DaemonError::InvalidBind { .. } | DaemonError::PortRegistry { .. } => ExitCode::from(2),
         _ => ExitCode::from(1),
     }
 }
@@ -1294,6 +1295,15 @@ pub async fn serve_daemon_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_registry_failure_is_config_exit_code() {
+        let err = DaemonError::PortRegistry {
+            key: "PORT_GATEWAY".to_owned(),
+            reason: "exit status 17".to_owned(),
+        };
+        assert_eq!(exit_code_for(&err), ExitCode::from(2));
+    }
 
     #[test]
     fn tui_ws_warning_names_env_and_503_consequence() {

@@ -55,6 +55,21 @@ pub enum DaemonError {
         detail: String,
     },
 
+    /// The troll port registry lookup failed (nonzero exit, spawn
+    /// denial, invalid UTF-8, or a malformed/duplicate/partial
+    /// lease), so no value could be resolved for `key`. The reason
+    /// carries only a scrubbed category, a known key, or an exit
+    /// status — never raw troll stdout or stderr.
+    #[error(
+        "{key}: troll port lookup failed ({reason}); run troll env hermes-agent-rs or set {key}"
+    )]
+    PortRegistry {
+        /// Port environment variable that could not be resolved.
+        key: String,
+        /// Scrubbed failure category (known key and/or exit status).
+        reason: String,
+    },
+
     /// Binding a listener failed (address in use, permission, ...).
     #[error("failed to bind {addr} for {listener}: {source}")]
     Bind {
