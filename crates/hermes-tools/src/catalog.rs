@@ -1,10 +1,10 @@
 //! Deferred-tool catalog: BM25 retrieval over tool definitions plus
 //! the budgeted catalog listing, ported from Python
 //! `tools/tool_search_catalog.py`. This module exposes plain
-//! search/describe/listing *helpers* over a registry's definitions —
-//! the `tool_search` / `tool_describe` / `tool_call` bridge wire
-//! tools are deliberately not registered yet (they assemble with the
-//! agent loop's deferral wiring in a later wave).
+//! search/describe/listing *helpers* over a registry's definitions,
+//! plus the `tool_search` / `tool_describe` read bridge
+//! ([`bridge`]) over a caller-provided scoped catalog; `tool_call`
+//! assembly lands with the agent loop's deferral wiring (B3).
 //!
 //! BM25 is hand-rolled with Python's exact scoring and admission
 //! rules: results must carry the query's rarest (highest-IDF) token,
@@ -22,6 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde_json::Value;
 
 use crate::registry::HermesToolRegistry;
+
+/// Deferred-tool bridge wire results (`tool_search` / `tool_describe`
+/// dispatch over a scoped catalog; Python `tools/deferral.py`).
+pub mod bridge;
 
 /// Reserved bridge names (a tool may not take them once the bridge
 /// wires up; Python `BRIDGE_TOOL_NAMES`).

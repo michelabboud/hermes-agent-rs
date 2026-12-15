@@ -26,8 +26,8 @@
 //!   an injected prompt surface; headless registration answers
 //!   an honest `undelivered` error and never blocks.
 //! - Tool-search catalog (`catalog`): BM25 search/describe/listing
-//!   helpers over registered definitions; the bridge wire tools are
-//!   not registered yet.
+//!   helpers over registered definitions, plus the read-only
+//!   `tool_search` / `tool_describe` bridge over a scoped catalog.
 //! - Result budgets (`spill`): per-tool thresholds, head/tail
 //!   truncation, and spillover of oversized results into a
 //!   caller-provided directory with a `<persisted-output>` preview,
@@ -81,6 +81,7 @@ pub use browser_exec::{
     browser_dialog_handler, browser_dialog_spec, browser_exec_handler, browser_exec_spec,
     browser_vault_handler, browser_vault_spec,
 };
+pub use catalog::bridge::{read_tool_bridge, register_tool_search};
 pub use catalog::{
     BRIDGE_TOOL_NAMES, CATALOG_SUMMARY_MAX_CHARS, CHARS_PER_TOKEN as CATALOG_CHARS_PER_TOKEN,
     CatalogEntry, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, ToolSearchConfig,
