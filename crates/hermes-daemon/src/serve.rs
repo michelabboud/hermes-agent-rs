@@ -1074,7 +1074,7 @@ pub async fn serve_daemon_with(
             .unwrap_or_else(|_| binds.dashboard.to_string()),
     );
 
-    #[cfg(feature = "systemd")]
+    #[cfg(all(target_os = "linux", feature = "systemd"))]
     {
         let _ = crate::systemd::notify_ready();
     }
@@ -1097,7 +1097,7 @@ pub async fn serve_daemon_with(
             {
                 let _ = tokio::signal::ctrl_c().await;
             }
-            #[cfg(feature = "systemd")]
+            #[cfg(all(target_os = "linux", feature = "systemd"))]
             {
                 let _ = crate::systemd::notify_stopping();
             }

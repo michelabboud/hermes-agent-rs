@@ -57,7 +57,7 @@ pub mod serve;
 pub mod state;
 pub mod supervisor;
 
-#[cfg(feature = "systemd")]
+#[cfg(all(target_os = "linux", feature = "systemd"))]
 pub mod systemd;
 
 pub use config::{BindConfig, PORT_DASHBOARD_ENV, PORT_GATEWAY_ENV};

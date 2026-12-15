@@ -164,7 +164,7 @@ impl Supervisor {
                 break;
             }
             ticks += 1;
-            #[cfg(feature = "systemd")]
+            #[cfg(all(target_os = "linux", feature = "systemd"))]
             {
                 // Best-effort: a notify transport failure must never
                 // kill the supervision loop.
