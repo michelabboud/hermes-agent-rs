@@ -11,6 +11,8 @@
 //! (`status`/`doctor`/`permissions status`) share the dashboard
 //! snapshot (`hermes_daemon::dashboard_api_ext::computer_use_status_at`);
 //! install, permission grants, and the screen runtime refuse by name.
+//! `plugins` list/show/validate/capabilities run read-only over
+//! `crate::plugin_inventory`; its remaining verbs refuse by name.
 //! Integration wires the clap arms; the `run_*` signatures below
 //! are the contract (`run_<cmd>(profile, args)` resolving paths,
 //! `run_<cmd>_at_home(home, args)` doing the work in tests).
@@ -1056,6 +1058,9 @@ const PLUGINS_REASON: &str = "plugin catalog/registry management is not wired in
 const PLUGINS_TOGGLE_REASON: &str = "the interactive plugin toggle (bare `hermes plugins`) is not available in this build (interactive toggle unavailable; use a named verb such as `hermes plugins list`)";
 const PLUGINS_PACK_BARE_REASON: &str =
     "usage: `hermes plugins pack {install|export|show}` — a pack sub-verb is required";
+const PLUGINS_VALIDATE_DEPS_REASON: &str = "installing Python dependencies for validation is not wired in this build (manifest validation here is read-only and never executes plugin code)";
+const PLUGINS_VALIDATE_CATALOG_REASON: &str =
+    "catalog admission checks are not wired in this build (local manifest validation only)";
 
 fn refusal_reason(cmd: &str, verb: &str) -> &'static str {
     match (cmd, verb) {
@@ -2177,7 +2182,8 @@ pub(crate) enum PluginPackCommand {
     },
 }
 
-/// `hermes plugins` arguments (all refused; see module docs).
+/// `hermes plugins` arguments (inventory verbs run locally;
+/// the rest refuse by name; see module docs).
 #[derive(Args, Debug)]
 pub(crate) struct PluginsArgs {
     #[command(subcommand)]
@@ -2356,21 +2362,138 @@ pub(crate) enum PluginsCommand {
     },
 }
 
-/// `hermes plugins` — refused by name (no plugin registry here).
-/// Bare `hermes plugins` is the interactive toggle upstream, so
+/// `hermes plugins` — the local inventory verbs (`list`,
+/// `show`, `validate`, `capabilities`) run read-only over
+/// `crate::plugin_inventory`; every other verb refuses by name
+/// (no plugin registry/execution owner here). Bare
+/// `hermes plugins` is the interactive toggle upstream, so
 /// it refuses by name (interactive toggle unavailable). Bare
 /// `pack` is a usage refusal upstream, named here at exit 1.
-pub(crate) fn run_plugins(_profile: &str, args: PluginsArgs) -> ExitCode {
+pub(crate) fn run_plugins(profile: &str, args: PluginsArgs) -> ExitCode {
     match &args.command {
         None => return refuse("plugins", "toggle", PLUGINS_TOGGLE_REASON),
         Some(PluginsCommand::Pack(pack)) if pack.command.is_none() => {
             return refuse("plugins", "pack", PLUGINS_PACK_BARE_REASON);
+        }
+        Some(
+            PluginsCommand::List { .. }
+            | PluginsCommand::Show { .. }
+            | PluginsCommand::Validate { .. }
+            | PluginsCommand::Capabilities { .. },
+        ) => {
+            let paths = match cli_command_paths(profile) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return run_plugins_at_home(&paths.profile_home, args);
         }
         _ => {}
     }
     match plugins_verb(&args) {
         Some(verb) => refuse("plugins", verb, refusal_reason("plugins", verb)),
         None => refuse("plugins", "toggle", PLUGINS_TOGGLE_REASON),
+    }
+}
+
+/// Print inventory lines (or the one error line) for one verb.
+fn print_inventory_lines(result: Result<Vec<String>, String>, verb: &str) -> ExitCode {
+    match result {
+        Ok(lines) => {
+            for line in &lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("hermes plugins {verb}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `plugins` inventory verbs at one profile home; every other
+/// verb refuses by name exactly as [`run_plugins`] does.
+pub(crate) fn run_plugins_at_home(home: &Path, args: PluginsArgs) -> ExitCode {
+    use crate::plugin_inventory::{
+        PluginListFilters, plugin_capabilities_lines, plugin_list_json, plugin_list_lines,
+        plugin_show_lines, validate_plugin_dir, validation_json, validation_lines,
+    };
+    match &args.command {
+        Some(PluginsCommand::List {
+            enabled,
+            user,
+            no_bundled,
+            plain,
+            json,
+        }) => {
+            let filters = PluginListFilters {
+                enabled_only: *enabled,
+                user_only: *user,
+                no_bundled: *no_bundled,
+            };
+            if *json {
+                return match plugin_list_json(home, &filters) {
+                    Ok(payload) => {
+                        println!("{payload}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("hermes plugins list: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            let result = plugin_list_lines(home, &filters).map(|mut lines| {
+                // `--plain` drops the `Plugins (N):` header and
+                // prints the compact rows only.
+                if *plain && lines.first().is_some_and(|l| l.starts_with("Plugins (")) {
+                    lines.remove(0);
+                }
+                lines
+            });
+            print_inventory_lines(result, "list")
+        }
+        Some(PluginsCommand::Show { name }) => {
+            print_inventory_lines(plugin_show_lines(home, name), "show")
+        }
+        Some(PluginsCommand::Validate {
+            path,
+            install_deps,
+            catalog_entry,
+            json,
+        }) => {
+            if *install_deps {
+                return refuse("plugins", "validate", PLUGINS_VALIDATE_DEPS_REASON);
+            }
+            if catalog_entry.is_some() {
+                return refuse("plugins", "validate", PLUGINS_VALIDATE_CATALOG_REASON);
+            }
+            let target = Path::new(path);
+            let validation = validate_plugin_dir(target);
+            if *json {
+                println!("{}", validation_json(target, &validation));
+            } else {
+                for line in validation_lines(target, &validation) {
+                    println!("{line}");
+                }
+            }
+            if validation.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some(PluginsCommand::Capabilities { name }) => print_inventory_lines(
+            plugin_capabilities_lines(home, name.as_deref()),
+            "capabilities",
+        ),
+        _ => match plugins_verb(&args) {
+            Some(verb) => refuse("plugins", verb, refusal_reason("plugins", verb)),
+            None => refuse("plugins", "toggle", PLUGINS_TOGGLE_REASON),
+        },
     }
 }
 
@@ -2744,24 +2867,20 @@ mod tests {
             ("plugins", "install"),
             ("plugins", "search"),
             ("plugins", "browse"),
-            ("plugins", "validate"),
             ("plugins", "update"),
             ("plugins", "auto-update"),
             ("plugins", "adopt"),
             ("plugins", "trust-update-url"),
             ("plugins", "check-updates"),
             ("plugins", "remove"),
-            ("plugins", "list"),
             ("plugins", "enable"),
             ("plugins", "disable"),
-            ("plugins", "capabilities"),
             ("plugins", "idle-tasks"),
             ("plugins", "doctor"),
             ("plugins", "pack"),
             ("plugins", "pack install"),
             ("plugins", "pack export"),
             ("plugins", "pack show"),
-            ("plugins", "show"),
             ("plugins", "config"),
         ];
         for (cmd, verb) in refused {
@@ -2839,11 +2958,8 @@ mod tests {
             run_plugins(
                 "default",
                 PluginsArgs {
-                    command: Some(PluginsCommand::List {
-                        enabled: false,
-                        user: false,
-                        no_bundled: false,
-                        plain: false,
+                    command: Some(PluginsCommand::Search {
+                        term: None,
                         json: false,
                     })
                 }
