@@ -8,7 +8,10 @@
 //! `/images/generations` + multipart `/images/edits`), `meta-ai`
 //! (alias `meta`; OpenAI-compatible POST, text-to-image only, WebP
 //! results), `krea` (async submit -> poll -> result URL,
-//! text-to-image only in this build). Selection mirrors
+//! text-to-image only in this build), `openrouter` (POST
+//! `/chat/completions` with `modalities: ["image", "text"]`
+//! and up to three `image_url` reference parts; default model
+//! chain with classified fallback). Selection mirrors
 //! upstream `image_gen.provider`: the registering layer resolves it (and
 //! every key/base/model) into [`ImageGenToolConfig`] from profile secrets —
 //! this crate never reads env or config files, and keys are never logged.
@@ -57,15 +60,22 @@ use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, hand
 
 mod krea;
 mod meta;
+mod openrouter;
 
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
-pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 5] =
-    ["fal", "deepinfra", "openai", "meta-ai", "krea"];
+pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 6] = [
+    "fal",
+    "deepinfra",
+    "openai",
+    "meta-ai",
+    "krea",
+    "openrouter",
+];
 /// Upstream provider ids deliberately not implemented here (named in
 /// `unsupported_provider` errors, never silently rerouted).
-pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 4] = ["openrouter", "xai", "openai-codex", "nous"];
+pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 3] = ["xai", "openai-codex", "nous"];
 /// Delivery-image download timeout (upstream `save_url_image` timeout).
 pub const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Local source inlining cap (bytes read from a profile-local file).
@@ -282,6 +292,11 @@ fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabi
             max_reference_images: 16,
             supports_upscale: false,
         },
+        "openrouter" => ImageCapabilities {
+            modalities: vec!["text".into(), "image".into()],
+            max_reference_images: openrouter::MAX_REFERENCE_IMAGES,
+            supports_upscale: false,
+        },
         _ => {
             let model_pin = config
                 .providers
@@ -378,6 +393,7 @@ fn key_env_for(provider: &str) -> &'static str {
         "openai" => "OPENAI_API_KEY",
         "meta-ai" => "META_MODEL_API_KEY",
         "krea" => "KREA_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
         _ => "the provider API key",
     }
 }
@@ -388,6 +404,7 @@ fn default_base_for(provider: &str) -> &'static str {
         "openai" => OPENAI_DEFAULT_BASE_URL,
         "meta-ai" => meta::DEFAULT_BASE_URL,
         "krea" => krea::DEFAULT_BASE_URL,
+        "openrouter" => openrouter::DEFAULT_BASE_URL,
         _ => FAL_DEFAULT_BASE_URL,
     }
 }
@@ -1090,6 +1107,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         output_format: None,
     };
 
+    let mut openrouter_usage: Option<Value> = None;
     let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match provider {
         "deepinfra" => {
             let client = match DeepInfraImageClient::new(
@@ -1127,6 +1145,26 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         }
         "meta-ai" => meta::generate_meta(config, endpoint, &request).await,
         "krea" => krea::generate_krea(config, endpoint, &request).await,
+        "openrouter" => match openrouter::generate_openrouter(config, endpoint, &request).await {
+            Ok(outcome) => {
+                openrouter_usage = outcome.usage;
+                Ok(outcome.result)
+            }
+            Err(failure) => {
+                let mut envelope = image_error(
+                    &failure.message,
+                    failure.error_type,
+                    provider,
+                    &failure.model,
+                    &prompt,
+                    aspect,
+                );
+                if let Some(usage) = failure.usage {
+                    envelope["usage"] = usage;
+                }
+                return envelope;
+            }
+        },
         _ => {
             let client =
                 match FalImageClient::new(&base, key, configured_model, config.transport.clone()) {
@@ -1173,7 +1211,12 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             let ext = if provider == "meta-ai" {
                 meta::IMAGE_EXTENSION
             } else {
-                "png"
+                match sniff_image_mime(bytes) {
+                    Some("image/jpeg") => "jpg",
+                    Some("image/webp") => "webp",
+                    Some("image/gif") => "gif",
+                    _ => "png",
+                }
             };
             match save_bytes(&dir, &prefix, ext, bytes) {
                 Ok(path) => path.to_string_lossy().into_owned(),
@@ -1255,6 +1298,9 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     }
     if provider == "fal" || result.upscaled {
         payload["upscaled"] = json!(result.upscaled);
+    }
+    if let Some(usage) = openrouter_usage {
+        payload["usage"] = usage;
     }
     payload
 }
@@ -1531,7 +1577,7 @@ mod tests {
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("FAL_KEY"), "{err}");
         assert!(
-            err.contains("fal, deepinfra, openai, meta-ai, krea"),
+            err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter"),
             "{err}"
         );
         assert!(fake.captured().is_empty());
@@ -1548,7 +1594,7 @@ mod tests {
 
         // Known upstream but unimplemented, and fully unknown names.
         for (provider, expected_type) in [
-            ("openrouter", "unsupported_provider"),
+            ("xai", "unsupported_provider"),
             ("nous", "unsupported_provider"),
             ("bogus-xyz", "provider_not_registered"),
         ] {
@@ -1563,7 +1609,7 @@ mod tests {
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
             assert!(
-                err.contains("fal, deepinfra, openai, meta-ai, krea"),
+                err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter"),
                 "{err}"
             );
             assert!(err.contains(provider), "{err}");
@@ -1573,15 +1619,12 @@ mod tests {
         // Configured default naming an unimplemented provider.
         let fake = ScriptedTransport::new(vec![]);
         let mut cfg = config(fake, dir.path(), HashMap::new());
-        cfg.default_provider = Some("openrouter".into());
+        cfg.default_provider = Some("xai".into());
         let out = image_generate_handler(cfg)(json!({"prompt": "cat"}))
             .await
             .unwrap();
         assert_eq!(out["error_type"], "unsupported_provider", "{out}");
-        assert!(
-            out["error"].as_str().unwrap().contains("openrouter"),
-            "{out}"
-        );
+        assert!(out["error"].as_str().unwrap().contains("xai"), "{out}");
     }
 
     #[tokio::test]

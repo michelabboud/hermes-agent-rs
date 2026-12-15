@@ -4874,14 +4874,16 @@ fn media_roots(profile_home: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// `image_generate` config: implemented providers only (`fal`,
-/// `deepinfra`, `openai`, `meta-ai`, `krea` endpoints keyed from
-/// profile secrets; `meta-ai` keys in order `MODEL_API_KEY` >
-/// `META_API_KEY` > `META_MODEL_API_KEY`, with `META_BASE_URL` /
-/// `META_IMAGE_MODEL` env overrides; `krea` from `KREA_API_KEY`
-/// with the `KREA_IMAGE_MODEL` env override; `xai`/`openrouter`
-/// selections reach the handler's named `unsupported_provider`
-/// refusal). Unset selection keeps the fal fallback inside the
-/// handler.
+/// `deepinfra`, `openai`, `meta-ai`, `krea`, `openrouter`
+/// endpoints keyed from profile secrets; `meta-ai` keys in
+/// order `MODEL_API_KEY` > `META_API_KEY` > `META_MODEL_API_KEY`,
+/// with `META_BASE_URL` / `META_IMAGE_MODEL` env overrides;
+/// `krea` from `KREA_API_KEY` with the `KREA_IMAGE_MODEL` env
+/// override; `openrouter` keys from `OPENROUTER_API_KEY` with
+/// `OPENROUTER_IMAGE_MODEL` pinning the chat model over scoped
+/// config; `xai` selections reach the handler's named
+/// `unsupported_provider` refusal). Unset selection keeps the
+/// fal fallback inside the handler.
 fn image_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -4898,6 +4900,7 @@ fn image_gen_config(
             &["MODEL_API_KEY", "META_API_KEY", "META_MODEL_API_KEY"][..],
         ),
         ("krea", &["KREA_API_KEY"][..]),
+        ("openrouter", &["OPENROUTER_API_KEY"][..]),
     ] {
         if let Some(endpoint) = media_endpoint(config, "image_gen", provider, key_envs, secrets) {
             providers.insert(provider.to_owned(), endpoint);
@@ -4921,6 +4924,14 @@ fn image_gen_config(
     // default in the handler.
     if let Some(endpoint) = providers.get_mut("krea")
         && let Some(model) = secret_nonempty(secrets, "KREA_IMAGE_MODEL")
+    {
+        endpoint.model = Some(model);
+    }
+    // OpenRouter image model pin: `OPENROUTER_IMAGE_MODEL` env
+    // outranks scoped config (upstream precedence); a pin is a
+    // single-model chain, unset keeps the handler's default chain.
+    if let Some(endpoint) = providers.get_mut("openrouter")
+        && let Some(model) = secret_nonempty(secrets, "OPENROUTER_IMAGE_MODEL")
     {
         endpoint.model = Some(model);
     }
@@ -7554,7 +7565,7 @@ mod tests {
         std::fs::write(dir.path().join(".env"), "FAL_KEY=test-fal-secret\n").expect("seed .env");
         std::fs::write(
             dir.path().join("config.yaml"),
-            "image_gen:\n  provider: openrouter\nvideo_gen:\n  provider: xai\n",
+            "image_gen:\n  provider: xai\nvideo_gen:\n  provider: xai\n",
         )
         .expect("seed config");
         let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
@@ -11898,6 +11909,45 @@ fallback_providers:
         let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport);
         let endpoint = cfg.providers.get("meta-ai").expect("meta-ai endpoint");
         assert_eq!(endpoint.base_url, "https://cfg.example.test/v1");
+        assert_eq!(endpoint.model.as_deref(), Some("cfg-model"));
+    }
+
+    #[test]
+    fn openrouter_image_endpoint_key_and_model_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport: std::sync::Arc<dyn hermes_media::HttpTransport> =
+            std::sync::Arc::new(hermes_media::ReqwestTransport::new());
+
+        // OPENROUTER_API_KEY keys the endpoint; OPENROUTER_IMAGE_MODEL
+        // pins the model over scoped config.
+        let secrets = secrets_with(
+            &[
+                ("OPENROUTER_API_KEY", "or-key"),
+                ("OPENROUTER_IMAGE_MODEL", "openai/gpt-5.4-image-2"),
+            ],
+            dir.path(),
+        );
+        let config = serde_json::json!({
+            "image_gen": {
+                "openrouter": {"model": "cfg-model", "base_url": "https://cfg.example.test/v1"}
+            }
+        });
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport.clone());
+        let endpoint = cfg
+            .providers
+            .get("openrouter")
+            .expect("openrouter endpoint");
+        assert_eq!(endpoint.api_key.as_deref(), Some("or-key"));
+        assert_eq!(endpoint.base_url, "https://cfg.example.test/v1");
+        assert_eq!(endpoint.model.as_deref(), Some("openai/gpt-5.4-image-2"));
+
+        // Without the env pin, the scoped config model applies.
+        let secrets = secrets_with(&[("OPENROUTER_API_KEY", "or-key")], dir.path());
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport);
+        let endpoint = cfg
+            .providers
+            .get("openrouter")
+            .expect("openrouter endpoint");
         assert_eq!(endpoint.model.as_deref(), Some("cfg-model"));
     }
 
