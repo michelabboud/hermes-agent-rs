@@ -2,7 +2,8 @@
 //! readers, provider transport construction, the core tool
 //! registry builder, the unattended deny-prompt gate, cron prompt
 //! assembly, and real unattended turns (cron, plus any caller
-//! supplied session source via `run_unattended_turn`). The CLI calls these functions
+//! supplied session source via `run_unattended_turn`), and
+//! interactive chat turns via `run_chat_turn`). The CLI calls these functions
 //! directly (no forked copies); the daemon's cron ticker reaches
 //! them through the same path, so attended and unattended turns
 //! share one transport/registry construction.
@@ -4819,6 +4820,12 @@ pub struct DenyPromptRegistry {
     /// whose lease was lost or whose driver is shutting down
     /// stops promptly instead of executing tools nobody owns.
     cancel: Option<crate::CancellationToken>,
+    /// Interactive chat approval gate, installed only for chat
+    /// turns (see [`DenyPromptRegistry::with_chat_gate`]).
+    /// Unattended turns never carry one. Until the approval-gate
+    /// task teaches dispatch to consult it, Ask-class policy
+    /// decisions still deny exactly as unattended turns do.
+    chat_gate: Option<Arc<dyn ChatGate>>,
     /// Per-call evidence in dispatch order: every call that
     /// reached this gate, with `success` true only when the
     /// inner registry returned a non-error result. Gate-blocked
@@ -4837,6 +4844,7 @@ impl DenyPromptRegistry {
             blocked: std::sync::atomic::AtomicUsize::new(0),
             sudo_password_configured: None,
             cancel: None,
+            chat_gate: None,
             evidence: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -4868,6 +4876,7 @@ impl DenyPromptRegistry {
                     .unwrap_or(false),
             ),
             cancel: None,
+            chat_gate: None,
             evidence: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -4877,6 +4886,20 @@ impl DenyPromptRegistry {
     pub fn with_cancel_token(mut self, token: crate::CancellationToken) -> Self {
         self.cancel = Some(token);
         self
+    }
+
+    /// Install the interactive chat approval gate (builder,
+    /// before the gate is shared). Chat turns only: unattended
+    /// wrappers never call this, so cron and worker turns keep
+    /// the deny-by-default posture with no human to ask.
+    pub fn with_chat_gate(mut self, gate: Arc<dyn ChatGate>) -> Self {
+        self.chat_gate = Some(gate);
+        self
+    }
+
+    /// The installed chat gate, if this registry wraps a chat turn.
+    pub fn chat_gate(&self) -> Option<&Arc<dyn ChatGate>> {
+        self.chat_gate.as_ref()
     }
 
     /// Record one dispatch's evidence (see the `evidence` field).
@@ -5757,6 +5780,132 @@ impl UnattendedTurnOutcome {
     }
 }
 
+/// Interactive-turn approval gate: decides whether one
+/// tool call that policy classified as Ask may run, and
+/// optionally names the fixed local denial label shown when
+/// it refuses. Installed only for chat turns (see
+/// [`DenyPromptRegistry::with_chat_gate`]); unattended turns
+/// never carry one and keep denying Ask by default.
+#[async_trait::async_trait]
+pub trait ChatGate: Send + Sync {
+    /// Grant (`true`) or refuse (`false`) one Ask-class call.
+    /// `reason` is a safe, fixed label from the classifier,
+    /// never user or provider text.
+    async fn ask(&self, call: &ToolCall, reason: &str) -> bool;
+    /// Fixed local denial label for a refused call, when the
+    /// gate has one. Arbitrary chat text never belongs here.
+    fn denial_reason(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Inputs for one interactive chat turn through the shared
+/// runner: the profile's own home/secrets/skills, the durable
+/// session and its platform `source`, the prompt and attached
+/// images, an optional explicit model and shared store, the
+/// cancellation token, per-chat `preferences` (a JSON object,
+/// or null until a caller supplies overrides), and the live
+/// steer inbox, turn observer, and approval gate. All text
+/// stays inside the runner; failures surface fixed messages
+/// that never echo the prompt, preferences, or secrets.
+pub struct ChatTurn<'a> {
+    pub home: &'a Path,
+    pub profile: &'a str,
+    pub python_root: Option<&'a Path>,
+    pub secrets: &'a ProfileSecrets,
+    pub skills: &'a [PathBuf],
+    pub session: &'a str,
+    pub source: &'a str,
+    pub prompt: &'a str,
+    pub images: &'a [PathBuf],
+    pub model: Option<&'a str>,
+    pub cancel: crate::CancellationToken,
+    pub store: Option<Arc<hermes_store::StoreHolder>>,
+    pub preferences: &'a serde_json::Value,
+    pub steer: Arc<crate::SteerInbox>,
+    pub observer: Arc<dyn crate::TurnObserver>,
+    pub gate: Arc<dyn ChatGate>,
+}
+
+/// `reasoning_effort` override from chat `preferences`, using
+/// the same validation as the config reader (canonical words
+/// only; `false` disables). Invalid values abstain so the
+/// profile config value still applies.
+fn preference_reasoning_effort(preferences: &serde_json::Value) -> Option<String> {
+    match preferences.get("reasoning_effort")? {
+        serde_json::Value::Bool(false) => Some("none".to_owned()),
+        serde_json::Value::String(word) => {
+            let word = word.trim().to_lowercase();
+            VALID_REASONING_EFFORTS
+                .contains(&word.as_str())
+                .then_some(word)
+        }
+        _ => None,
+    }
+}
+
+/// `service_tier` override from chat `preferences` (the same
+/// two words the config reader accepts). Invalid values
+/// abstain so the profile config value still applies.
+fn preference_service_tier(preferences: &serde_json::Value) -> Option<String> {
+    let tier = preferences.get("service_tier")?.as_str()?.trim();
+    matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
+}
+
+/// Run one interactive chat turn through the same pipeline as
+/// the unattended wrappers, returning the same typed outcome.
+/// The explicit model (when given) is selected before any
+/// transport, registry, session seed, or agent config is
+/// built; otherwise [`resolve_chat_model`] decides. The
+/// optional shared store must already be open on this
+/// profile's `state.db` (validated before use); without one
+/// the runner opens the profile's own holder for the turn and
+/// releases it at return. Observer, steer inbox, images, and
+/// cancellation forward to the agent; the approval gate is
+/// installed on the deny-prompt registry for chat only.
+/// Validation and emergency-stop refusal happen before any
+/// database is touched, and interrupted, partial, or failed
+/// turns are never marked complete.
+pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
+    if turn.home.as_os_str().is_empty() {
+        return Err("chat turn home must not be empty".to_owned());
+    }
+    if turn.profile.trim().is_empty() {
+        return Err("chat turn profile must not be empty".to_owned());
+    }
+    let source = turn.source.trim();
+    if source.is_empty() || source.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("chat turn source must be a non-empty token".to_owned());
+    }
+    let session = turn.session.trim();
+    if session.is_empty() || session.chars().any(|c| c.is_control()) {
+        return Err("chat turn session must not be empty".to_owned());
+    }
+    if !turn.preferences.is_null() && !turn.preferences.is_object() {
+        return Err("chat turn preferences must be a JSON object".to_owned());
+    }
+    run_common_turn(CommonTurn {
+        profile_home: turn.home,
+        profile_name: turn.profile,
+        python_root: turn.python_root,
+        secrets: turn.secrets,
+        skills_roots: turn.skills,
+        session_id: session,
+        prompt: turn.prompt,
+        source,
+        shared_store: turn.store,
+        cancel: turn.cancel,
+        kanban_identity: None,
+        model_override: turn.model,
+        images: turn.images,
+        observer: Some(turn.observer),
+        steer: Some(turn.steer),
+        chat_gate: Some(turn.gate),
+        preferences: Some(turn.preferences),
+    })
+    .await
+}
+
 /// Run one real unattended cron turn and return the final text.
 ///
 /// Order matters for failure honesty: model resolution and
@@ -5965,6 +6114,74 @@ async fn run_unattended_turn_inner(
     cancel: crate::CancellationToken,
     kanban_identity: Option<KanbanWorkerIdentityResolver>,
 ) -> Result<UnattendedTurnOutcome, String> {
+    // Unattended wrappers forward no interactive options: no
+    // model override, image, observer, steer inbox, chat gate,
+    // or preferences reach the shared runner.
+    run_common_turn(CommonTurn {
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        shared_store,
+        cancel,
+        kanban_identity,
+        model_override: None,
+        images: &[],
+        observer: None,
+        steer: None,
+        chat_gate: None,
+        preferences: None,
+    })
+    .await
+}
+
+/// One turn through the shared runner: the unattended
+/// pipeline plus the interactive options only `run_chat_turn`
+/// supplies (`None`/`&[]` on every unattended path).
+struct CommonTurn<'a> {
+    profile_home: &'a Path,
+    profile_name: &'a str,
+    python_root: Option<&'a Path>,
+    secrets: &'a ProfileSecrets,
+    skills_roots: &'a [PathBuf],
+    session_id: &'a str,
+    prompt: &'a str,
+    source: &'a str,
+    shared_store: Option<Arc<hermes_store::StoreHolder>>,
+    cancel: crate::CancellationToken,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    model_override: Option<&'a str>,
+    images: &'a [PathBuf],
+    observer: Option<Arc<dyn crate::TurnObserver>>,
+    steer: Option<Arc<crate::SteerInbox>>,
+    chat_gate: Option<Arc<dyn ChatGate>>,
+    preferences: Option<&'a serde_json::Value>,
+}
+
+async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
+    let CommonTurn {
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        shared_store,
+        cancel,
+        kanban_identity,
+        model_override,
+        images,
+        observer,
+        steer,
+        chat_gate,
+        preferences,
+    } = req;
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
     // engaged ESTOP refuses the turn honestly and the caller
@@ -5972,13 +6189,29 @@ async fn run_unattended_turn_inner(
     if crate::policy::estop_is_engaged(profile_home) {
         return Err(crate::policy::estop_paused_notice(profile_home));
     }
-    let model = resolve_chat_model(profile_home, python_root, secrets);
+    // The explicit chat model is selected before transport,
+    // registry, session seed, and agent config are built, so
+    // every one of them sees the same model. A blank explicit
+    // value abstains, then resolution decides.
+    let model = match model_override.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => m.to_owned(),
+        None => resolve_chat_model(profile_home, python_root, secrets),
+    };
     let transport = make_transport(&model, profile_home, secrets)?;
     // Model/transport resolve before any database is touched
     // (missing-key refusal opens nothing); only then take the
     // shared holder or open the profile's own.
     let store = match shared_store {
-        Some(store) => store,
+        Some(store) => {
+            // Validate before any session work: a holder open on
+            // another database must never receive this profile's
+            // transcript. The holder stays caller-owned and is
+            // released when the caller drops it; a runner-opened
+            // holder below drops with this function, never an
+            // idle handle held across ticks.
+            ensure_shared_holder_matches(&store, profile_home)?;
+            store
+        }
         None => Arc::new(
             hermes_store::StoreHolder::open_own_db(&profile_home.join("state.db"))
                 .map_err(|e| e.to_string())?,
@@ -5996,15 +6229,20 @@ async fn run_unattended_turn_inner(
         Some(&model),
     )?;
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
-    let gate = Arc::new(
-        DenyPromptRegistry::new_with_secrets(
-            core.clone(),
-            profile_home.to_path_buf(),
-            core.base_dir().to_path_buf(),
-            secrets,
-        )
-        .with_cancel_token(cancel.clone()),
-    );
+    let gate_registry = DenyPromptRegistry::new_with_secrets(
+        core.clone(),
+        profile_home.to_path_buf(),
+        core.base_dir().to_path_buf(),
+        secrets,
+    )
+    .with_cancel_token(cancel.clone());
+    // The chat gate is installed only when the caller supplied
+    // one (chat turns); unattended turns keep `None`.
+    let gate_registry = match chat_gate {
+        Some(chat_gate) => gate_registry.with_chat_gate(chat_gate),
+        None => gate_registry,
+    };
+    let gate = Arc::new(gate_registry);
     let registry: Arc<dyn ToolRegistry> = gate.clone();
     seed_cron_system_once(
         &store,
@@ -6022,15 +6260,29 @@ async fn run_unattended_turn_inner(
     if let Some(max_turns) = config_max_turns_at(profile_home) {
         config.max_iterations = max_turns;
     }
-    config.reasoning_effort = config_reasoning_effort_at(profile_home);
-    config.service_tier = config_service_tier_at(profile_home);
-    let agent = crate::Agent::new(transport, store.clone(), registry, config)
+    // Chat preferences override the profile config values
+    // when they carry a valid effort/tier; unattended turns
+    // pass no preferences and keep the config values exactly.
+    config.reasoning_effort = preferences
+        .and_then(preference_reasoning_effort)
+        .or_else(|| config_reasoning_effort_at(profile_home));
+    config.service_tier = preferences
+        .and_then(preference_service_tier)
+        .or_else(|| config_service_tier_at(profile_home));
+    let mut agent = crate::Agent::new(transport, store.clone(), registry, config)
         .with_usage_store(store)
         .with_cancel_token(cancel);
+    if let Some(observer) = observer {
+        agent = agent.with_observer(observer);
+    }
+    if let Some(steer) = steer {
+        agent = agent.with_steer_inbox(steer);
+    }
     let result = agent
-        .run_conversation(
+        .run_conversation_with_images(
             &hermes_contracts::SessionId::new(session_id.to_owned()),
             prompt,
+            images,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -10642,6 +10894,337 @@ fallback_providers:
         assert!(
             error.contains("does not match") && error.contains("state.db"),
             "{error}"
+        );
+    }
+
+    /// Recording live-turn observer double for chat-turn tests.
+    struct RecordingTurnObserver {
+        texts: Arc<StdMutex<Vec<String>>>,
+        tool_names: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl crate::TurnObserver for RecordingTurnObserver {
+        fn on_text_delta(&self, fragment: &str) {
+            self.texts.lock().unwrap().push(fragment.to_owned());
+        }
+        fn on_tool_call_start(&self, name: &str) {
+            self.tool_names.lock().unwrap().push(name.to_owned());
+        }
+        fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+        fn on_tool_result(&self, name: &str, _is_error: bool, _preview: &str) {
+            self.tool_names
+                .lock()
+                .unwrap()
+                .push(format!("result:{name}"));
+        }
+    }
+
+    /// Recording chat-gate double: grant is recorded by tool name.
+    /// Task 14 only wires the gate into the registry; the policy
+    /// still denies Ask until the next task.
+    struct RecordingChatGate {
+        calls: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatGate for RecordingChatGate {
+        async fn ask(&self, call: &ToolCall, _reason: &str) -> bool {
+            self.calls.lock().unwrap().push(call.name.clone());
+            true
+        }
+        fn denial_reason(&self) -> Option<String> {
+            Some("denied by chat gate".to_owned())
+        }
+    }
+
+    fn recording_chat_gate() -> (Arc<dyn ChatGate>, Arc<StdMutex<Vec<String>>>) {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let concrete: Arc<dyn ChatGate> = Arc::new(RecordingChatGate {
+            calls: calls.clone(),
+        });
+        (concrete, calls)
+    }
+
+    #[tokio::test]
+    async fn chat_turn_estop_refuses_before_state_db() {
+        let home = tempfile::tempdir().expect("tempdir");
+        crate::policy::estop_engage(home.path(), "test halt").expect("engage estop");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+        let preferences = serde_json::json!({});
+        let (gate, _gate_calls) = recording_chat_gate();
+        let refused = run_chat_turn(ChatTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "chat-session-estop",
+            source: "telegram",
+            prompt: "hello",
+            images: &[],
+            model: Some("chat-model"),
+            cancel: crate::CancellationToken::new(),
+            store: None,
+            preferences: &preferences,
+            steer: Arc::new(crate::SteerInbox::new()),
+            observer: Arc::new(RecordingTurnObserver {
+                texts: Arc::new(StdMutex::new(Vec::new())),
+                tool_names: Arc::new(StdMutex::new(Vec::new())),
+            }),
+            gate,
+        })
+        .await;
+        let error = refused.expect_err("paused home must refuse the chat turn");
+        assert!(error.contains("Hermes is paused"), "{error}");
+        assert!(
+            !home.path().join("state.db").exists(),
+            "estop refusal must happen before state.db is created"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_turn_rejects_blank_session_before_db() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+        let preferences = serde_json::json!({});
+        let (gate, _gate_calls) = recording_chat_gate();
+        let refused = run_chat_turn(ChatTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "   ",
+            source: "telegram",
+            prompt: "private prompt text",
+            images: &[],
+            model: None,
+            cancel: crate::CancellationToken::new(),
+            store: None,
+            preferences: &preferences,
+            steer: Arc::new(crate::SteerInbox::new()),
+            observer: Arc::new(RecordingTurnObserver {
+                texts: Arc::new(StdMutex::new(Vec::new())),
+                tool_names: Arc::new(StdMutex::new(Vec::new())),
+            }),
+            gate,
+        })
+        .await;
+        let error = refused.expect_err("blank session must refuse");
+        assert!(error.contains("session"), "{error}");
+        assert!(
+            !error.contains("private prompt text"),
+            "validation errors must not echo request text: {error}"
+        );
+        assert!(!home.path().join("state.db").exists());
+    }
+
+    #[test]
+    fn chat_turn_gate_field_is_chat_only() {
+        let (gate, _seen, _home) = gated();
+        assert!(
+            gate.chat_gate().is_none(),
+            "unattended gate carries no chat gate"
+        );
+        let (chat_gate, _calls) = recording_chat_gate();
+        let inner: Arc<dyn ToolRegistry> = Arc::new(RecordingRegistry {
+            seen: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let chat_only = DenyPromptRegistry::new(
+            inner,
+            _home.path().to_path_buf(),
+            _home.path().to_path_buf(),
+        )
+        .with_chat_gate(chat_gate);
+        let installed = chat_only
+            .chat_gate()
+            .expect("chat gate must be installed for chat turns");
+        assert_eq!(
+            installed.denial_reason(),
+            Some("denied by chat gate".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_turn_context_uses_model_observer_steer_image_and_session_history() {
+        let (base, captured) = fake_openai_server("chat reply");
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join(".env"),
+            format!("OPENAI_API_KEY=chat-test-key\nHERMES_LLM_BASE_URL={base}\n"),
+        )
+        .expect("seed .env");
+        let image = home.path().join("pic.png");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\nfake-pixels").expect("seed image");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+        let preferences = serde_json::json!({});
+        let texts = Arc::new(StdMutex::new(Vec::new()));
+        let tool_names = Arc::new(StdMutex::new(Vec::new()));
+        let observer_concrete = Arc::new(RecordingTurnObserver {
+            texts: texts.clone(),
+            tool_names: tool_names.clone(),
+        });
+        let observer: Arc<dyn crate::TurnObserver> = observer_concrete.clone();
+        let (gate, _gate_calls) = recording_chat_gate();
+        let steer = Arc::new(crate::SteerInbox::new());
+        steer
+            .push("chat-session-a", "steer focus text")
+            .expect("queue steer");
+        let images = vec![image];
+
+        let first = run_chat_turn(ChatTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "chat-session-a",
+            source: "telegram",
+            prompt: "hello chat",
+            images: &images,
+            model: Some("chat-model-override"),
+            cancel: crate::CancellationToken::new(),
+            store: None,
+            preferences: &preferences,
+            steer: steer.clone(),
+            observer: observer.clone(),
+            gate: gate.clone(),
+        })
+        .await
+        .expect("first chat turn runs");
+        assert!(first.completed, "first turn must complete: {first:?}");
+        assert!(first.text.contains("chat reply"), "{}", first.text);
+
+        // One persisted user row for the prompt itself (image ref
+        // included), the steer delivered as its own user row, and
+        // the session stamped with the telegram source.
+        {
+            let store = hermes_store::ReadOnlyStore::open_read_only(&home.path().join("state.db"))
+                .expect("reopen state.db read-only");
+            let sid = hermes_contracts::SessionId::new("chat-session-a".to_owned());
+            let session = store
+                .load_session(&sid)
+                .expect("load session")
+                .expect("session row exists");
+            assert_eq!(session.source, "telegram");
+            let messages = store.load_messages(&sid).expect("load messages");
+            let prompt_rows: Vec<&str> = messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .filter_map(|m| m.content.as_deref())
+                .filter(|c| c.contains("hello chat"))
+                .collect();
+            assert_eq!(prompt_rows.len(), 1, "exactly one prompt user row");
+            assert!(
+                prompt_rows[0].contains("@image:"),
+                "persisted user row carries the image ref: {}",
+                prompt_rows[0]
+            );
+            assert!(
+                messages.iter().any(|m| {
+                    m.role == "user" && m.content.as_deref() == Some("steer focus text")
+                }),
+                "queued steer must persist as a user row"
+            );
+        }
+
+        let other = run_chat_turn(ChatTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "chat-session-b",
+            source: "telegram",
+            prompt: "other session prompt",
+            images: &[],
+            model: Some("chat-model-override"),
+            cancel: crate::CancellationToken::new(),
+            store: None,
+            preferences: &preferences,
+            steer: steer.clone(),
+            observer: observer.clone(),
+            gate: gate.clone(),
+        })
+        .await
+        .expect("other-session chat turn runs");
+        assert!(other.completed, "other turn must complete: {other:?}");
+
+        let second = run_chat_turn(ChatTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "chat-session-a",
+            source: "telegram",
+            prompt: "second question",
+            images: &[],
+            model: Some("chat-model-override"),
+            cancel: crate::CancellationToken::new(),
+            store: None,
+            preferences: &preferences,
+            steer: steer.clone(),
+            observer: observer.clone(),
+            gate: gate.clone(),
+        })
+        .await
+        .expect("second chat turn runs");
+        assert!(second.completed, "second turn must complete: {second:?}");
+
+        // The recording observer saw the streamed reply text.
+        let seen_text = texts.lock().unwrap().join("");
+        assert!(
+            seen_text.contains("chat reply"),
+            "observer must receive reply fragments: {seen_text:?}"
+        );
+
+        let reqs = captured.lock().unwrap().clone();
+        assert!(
+            reqs.len() >= 3,
+            "fake server must see one request per turn (got {})",
+            reqs.len()
+        );
+        assert!(
+            reqs[0].contains("chat-model-override"),
+            "explicit model must reach the wire before transport creation"
+        );
+        assert!(
+            reqs[0].contains("steer focus text"),
+            "queued steer must be forwarded into the first request"
+        );
+        assert!(
+            reqs[0].contains("data:image/png"),
+            "attached image must reach the wire as an image part"
+        );
+        assert!(
+            reqs[1].contains("other session prompt") && !reqs[1].contains("hello chat"),
+            "other session must not see session-a history"
+        );
+        let last = &reqs[reqs.len() - 1];
+        assert!(
+            last.contains("hello chat") && last.contains("chat reply"),
+            "turn two must carry only session-a history"
+        );
+        assert!(
+            last.contains("second question"),
+            "turn two must carry its own prompt"
+        );
+        assert!(
+            !last.contains("other session prompt"),
+            "turn two must not leak the other session's prompt"
         );
     }
 
