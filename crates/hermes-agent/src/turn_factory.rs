@@ -1093,11 +1093,19 @@ fn make_codex_transport(
     profile_home: &Path,
     profile_oauth: bool,
 ) -> Arc<dyn Transport> {
+    // openai-native pin (E2d): transport-scoped native web_search
+    // swap. The transport gates the swap on the official Codex
+    // backend, so the flag is inert on every other endpoint.
+    let native_web_search = config_web_search_backend_at(profile_home).is_some_and(|pin| {
+        let pin = pin.trim();
+        pin.eq_ignore_ascii_case("openai-native") || pin.eq_ignore_ascii_case("openai_native")
+    });
     let config = CodexConfig::new(
         base_url.clone(),
         Some(key.clone().into()),
         Some(model.to_owned()),
-    );
+    )
+    .with_native_web_search(native_web_search);
     if !profile_oauth {
         return Arc::new(CodexTransport::new(config));
     }
@@ -1109,6 +1117,7 @@ fn make_codex_transport(
             key,
             base_url,
             model.to_owned(),
+            native_web_search,
         ))
     } else {
         inner
@@ -1548,6 +1557,7 @@ impl CodexRefreshingTransport {
         access_token: String,
         base_url: String,
         model: String,
+        native_web_search: bool,
     ) -> Self {
         let refresh: CodexRefreshFn = Arc::new(move || {
             let home = profile_home.clone();
@@ -1559,12 +1569,15 @@ impl CodexRefreshingTransport {
             base_url,
             model,
             refresh,
-            rebuild: Arc::new(|base_url, key, model| {
-                Arc::new(CodexTransport::with_profile_oauth(CodexConfig::new(
-                    base_url.to_owned(),
-                    Some(key.to_owned().into()),
-                    Some(model.to_owned()),
-                ))) as Arc<dyn Transport>
+            rebuild: Arc::new(move |base_url, key, model| {
+                Arc::new(CodexTransport::with_profile_oauth(
+                    CodexConfig::new(
+                        base_url.to_owned(),
+                        Some(key.to_owned().into()),
+                        Some(model.to_owned()),
+                    )
+                    .with_native_web_search(native_web_search),
+                )) as Arc<dyn Transport>
             }),
             attempted: std::sync::atomic::AtomicBool::new(false),
         }
@@ -4577,7 +4590,9 @@ fn media_endpoint(
 /// override upstream), Firecrawl (`FIRECRAWL_API_URL` else the
 /// cloud default, optional `FIRECRAWL_API_KEY`), Perplexity
 /// (`PERPLEXITY_BASE_URL` else the provider default,
-/// `PERPLEXITY_API_KEY`), and the managed Nous gateway when
+/// `PERPLEXITY_API_KEY`), Parallel (`PARALLEL_BASE_URL` else the
+/// SDK default, `PARALLEL_API_KEY`, `PARALLEL_SEARCH_MODE`
+/// resolved by the client), and the managed Nous gateway when
 /// `TOOL_GATEWAY_USER_TOKEN` is present (origins derived via
 /// [`hermes_media::web_search::providers::build_vendor_gateway_url`]
 /// from per-vendor `*_GATEWAY_URL` overrides or
@@ -4674,6 +4689,24 @@ fn core_web_search_client(
             api_key: secret_nonempty(secrets, "PERPLEXITY_API_KEY"),
         },
     );
+    // Parallel (E2d): PARALLEL_BASE_URL else the SDK default,
+    // PARALLEL_API_KEY (keyed pin/autodetect; a keyless pin is the
+    // client's missing-key error), PARALLEL_SEARCH_MODE through
+    // the client resolver. Pre-validate the operator base.
+    let parallel_base = secret_nonempty(secrets, "PARALLEL_BASE_URL")
+        .unwrap_or_else(|| hermes_media::web_search::DEFAULT_PARALLEL_BASE_URL.to_owned());
+    hermes_media::transport::validate_base_url(&parallel_base)
+        .map_err(|e| format!("web search client build failed: {e}"))?;
+    client = client.with_provider_endpoint(
+        hermes_media::web_search::PARALLEL_BACKEND_NAME,
+        hermes_media::web_search::WebProviderEndpoint {
+            base_url: parallel_base,
+            api_key: secret_nonempty(secrets, "PARALLEL_API_KEY"),
+        },
+    );
+    if let Some(mode) = secret_nonempty(secrets, "PARALLEL_SEARCH_MODE") {
+        client = client.with_parallel_search_mode(&mode);
+    }
     // Managed Nous gateway (E2c): an explicit TOOL_GATEWAY_USER_TOKEN
     // in profile secrets is the grant signal available here (portal
     // entitlement resolution is C2/C3 work). Origins derive from
@@ -11224,6 +11257,47 @@ fallback_providers:
             match &captured[0].body {
                 hermes_media::transport::HttpBody::Json(payload) => {
                     assert_eq!(payload["search_type"], "fast");
+                }
+                other => panic!("expected JSON body, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn core_web_search_reads_profile_parallel() {
+        let empty_env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        // Parallel profile: PARALLEL_API_KEY autodetects on the SDK
+        // default base; PARALLEL_SEARCH_MODE rides the client
+        // resolver onto the wire.
+        let par_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            par_dir.path().join(".env"),
+            "PARALLEL_API_KEY=fake-parallel-a\nPARALLEL_SEARCH_MODE=fast\n",
+        )
+        .expect("write parallel profile env");
+        let par_secrets = ProfileSecrets::load(&empty_env, par_dir.path(), None);
+        let par_fake = RecordingWebTransport::new(vec![serde_json::json!({"results": [
+            {"url": "https://a.test/1", "title": "T1", "excerpts": ["S1", "S2"]}
+        ]})]);
+        let par_client = core_web_search_client(par_fake.clone(), Some(&par_secrets))
+            .expect("par client builds");
+        assert_eq!(par_client.default_backend(), "parallel");
+        let hits = par_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].description, "S1 S2");
+        {
+            let captured = par_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://api.parallel.ai/v1beta/search");
+            assert!(
+                captured[0].headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-api-key") && v == "fake-parallel-a"
+                })
+            );
+            match &captured[0].body {
+                hermes_media::transport::HttpBody::Json(payload) => {
+                    assert_eq!(payload["mode"], "fast");
+                    assert_eq!(payload["max_results"], 5);
                 }
                 other => panic!("expected JSON body, got {other:?}"),
             }

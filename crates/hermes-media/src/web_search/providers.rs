@@ -21,9 +21,9 @@
 use super::{
     BRAVE_BACKEND_NAME, DDG_BACKEND_NAME, DEFAULT_BRAVE_BASE_URL, DEFAULT_DDG_BASE_URL,
     DEFAULT_EXA_BASE_URL, DEFAULT_FIRECRAWL_BASE_URL, DEFAULT_KEENABLE_BASE_URL,
-    DEFAULT_PERPLEXITY_BASE_URL, DEFAULT_TAVILY_BASE_URL, EXA_BACKEND_NAME, FIRECRAWL_BACKEND_NAME,
-    KEENABLE_BACKEND_NAME, PERPLEXITY_BACKEND_NAME, SEARXNG_BACKEND_NAME, TAVILY_BACKEND_NAME,
-    WebSearchClient,
+    DEFAULT_PARALLEL_BASE_URL, DEFAULT_PERPLEXITY_BASE_URL, DEFAULT_TAVILY_BASE_URL,
+    EXA_BACKEND_NAME, FIRECRAWL_BACKEND_NAME, KEENABLE_BACKEND_NAME, PARALLEL_BACKEND_NAME,
+    PERPLEXITY_BACKEND_NAME, SEARXNG_BACKEND_NAME, TAVILY_BACKEND_NAME, WebSearchClient,
 };
 use crate::transport::validate_base_url;
 use std::collections::HashMap;
@@ -162,6 +162,7 @@ fn default_base_url(canonical: &str) -> &'static str {
         KEENABLE_BACKEND_NAME => DEFAULT_KEENABLE_BASE_URL,
         PERPLEXITY_BACKEND_NAME => DEFAULT_PERPLEXITY_BASE_URL,
         FIRECRAWL_BACKEND_NAME => DEFAULT_FIRECRAWL_BASE_URL,
+        PARALLEL_BACKEND_NAME => DEFAULT_PARALLEL_BASE_URL,
         // SearXNG has no default instance upstream: an empty slot
         // base stays empty (unconfigured) rather than falling back.
         _ => "",
@@ -188,9 +189,9 @@ fn normalized_endpoint(canonical: &str, endpoint: WebProviderEndpoint) -> WebPro
 impl WebSearchClient {
     /// Fill (or replace) the typed slot for provider `name` and, for
     /// providers whose wire is implemented in this build (Tavily,
-    /// Exa, Brave, DDGS, Keenable, SearXNG, Perplexity, Firecrawl),
-    /// apply its base URL and key to the live client. Slots for
-    /// not-yet-implemented providers (Parallel, xAI, openai-native)
+    /// Exa, Brave, DDGS, Keenable, SearXNG, Perplexity, Firecrawl,
+    /// Parallel), apply its base URL and key to the live client.
+    /// Slots for not-yet-implemented providers (xAI, openai-native)
     /// are retained for their landing tasks and never autodetected
     /// early. Unknown names are ignored. This builder is
     /// infallible by design: an empty/invalid base falls back to the provider
@@ -233,6 +234,10 @@ impl WebSearchClient {
             FIRECRAWL_BACKEND_NAME => {
                 self.firecrawl_base_url.clone_from(&endpoint.base_url);
                 self.firecrawl_api_key.clone_from(&endpoint.api_key);
+            }
+            PARALLEL_BACKEND_NAME => {
+                self.parallel_base_url.clone_from(&endpoint.base_url);
+                self.parallel_api_key.clone_from(&endpoint.api_key);
             }
             _ => {}
         }
@@ -281,12 +286,14 @@ impl WebSearchClient {
         keenable_base_url: &str,
         firecrawl_base_url: &str,
         perplexity_base_url: &str,
+        parallel_base_url: &str,
         brave_api_key: &Option<String>,
         tavily_api_key: &Option<String>,
         exa_api_key: &Option<String>,
         keenable_api_key: &Option<String>,
         firecrawl_api_key: &Option<String>,
         perplexity_api_key: &Option<String>,
+        parallel_api_key: &Option<String>,
     ) -> HashMap<&'static str, WebProviderEndpoint> {
         HashMap::from([
             (
@@ -343,6 +350,13 @@ impl WebSearchClient {
                 WebProviderEndpoint {
                     base_url: perplexity_base_url.to_string(),
                     api_key: perplexity_api_key.clone(),
+                },
+            ),
+            (
+                PARALLEL_BACKEND_NAME,
+                WebProviderEndpoint {
+                    base_url: parallel_base_url.to_string(),
+                    api_key: parallel_api_key.clone(),
                 },
             ),
         ])
@@ -452,16 +466,16 @@ mod tests {
                 endpoint("https://x.example.invalid", Some("k")),
             )
             .with_provider_endpoint(
-                "parallel",
-                endpoint("https://parallel.example.invalid", Some("par-fake")),
+                "xai",
+                endpoint("https://xai.example.invalid", Some("xai-fake")),
             );
         // Future slots are retained but never autodetected before their
-        // wire lands (E2d); selecting one stays an honest error.
+        // wire lands (E2e); selecting one stays an honest error.
         assert_eq!(client.default_backend(), "ddgs");
-        let err = client.search("q", 5, Some("parallel")).await.unwrap_err();
+        let err = client.search("q", 5, Some("xai")).await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("unsupported web search backend \"parallel\""),
+                .contains("unsupported web search backend \"xai\""),
             "{err}"
         );
         assert!(fake.captured().is_empty());

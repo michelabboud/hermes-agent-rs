@@ -16,11 +16,15 @@
 //! selected), and Perplexity REST (`PERPLEXITY_API_KEY`). The
 //! managed Nous route (`nous` pin: Perplexity `fast` on the derived
 //! vendor gateway with managed Firecrawl as per-call fallback) is
-//! configured via [`providers::NousWebGateway`]. Remaining paid
-//! backends (Parallel/xAI/OpenAI-native) are not implemented in
-//! this build; selecting one by name is an honest error, never a
-//! silent reroute (upstream `_get_search_backend` strict-pin
-//! semantics).
+//! configured via [`providers::NousWebGateway`], and Parallel
+//! REST (`PARALLEL_API_KEY`, the SDK `beta.search` wire) are
+//! implemented here. xAI is not implemented in this build;
+//! selecting it by name is an honest error, never a silent
+//! reroute (upstream `_get_search_backend` strict-pin semantics).
+//! The `openai-native` pin never executes client-side: it asks
+//! the Codex Responses transport to declare the server-executed
+//! `web_search` built-in instead (see
+//! [`OPENAI_NATIVE_UNSUPPORTED_MSG`]).
 //!
 //! Endpoint base URLs are operator-injected (validated like every media
 //! base URL: http(s), no userinfo, no cloud-metadata host; loopback
@@ -128,6 +132,44 @@ pub const PERPLEXITY_BACKEND_NAME: &str = "perplexity";
 /// `nous` pin serves search from the managed Tool Gateway
 /// (Perplexity fast, Firecrawl fallback), never a direct vendor.
 pub const NOUS_BACKEND_NAME: &str = "nous";
+/// Default Parallel API base (pinned `parallel-web` SDK 0.6.0
+/// default `https://api.parallel.ai`; `beta.search` posts to
+/// `{base}/v1beta/search`).
+pub const DEFAULT_PARALLEL_BASE_URL: &str = "https://api.parallel.ai";
+/// Per-request wall clock for a Parallel call. Upstream sets no
+/// timeout, so the SDK default (600 s) applies there; this port
+/// uses the same named 60 s search budget as its sibling vendors.
+pub const PARALLEL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Parallel `max_results` cap (upstream `SEARCH_LIMIT_CAP = 20`).
+pub const PARALLEL_MAX_RESULTS: usize = 20;
+/// Provider name reported in errors for the Parallel backend.
+pub const PARALLEL_PROVIDER_NAME: &str = "parallel";
+/// Backend name for the Parallel subset (upstream `NAME = "parallel"`).
+pub const PARALLEL_BACKEND_NAME: &str = "parallel";
+/// Backend name for OpenAI's server-side native search (upstream
+/// `NAME = "openai-native"`).
+pub const OPENAI_NATIVE_BACKEND_NAME: &str = "openai-native";
+/// Client-side `openai-native` failure (upstream
+/// `plugins/web/openai_native/provider.py:_UNSUPPORTED_MSG`):
+/// reached only when the active transport cannot host the
+/// server-executed built-in, so it fails loudly instead of
+/// returning an empty result set.
+pub const OPENAI_NATIVE_UNSUPPORTED_MSG: &str = "openai-native declares OpenAI's \
+server-side web_search tool; it cannot run as a client-side search and requires \
+the Codex Responses transport (provider openai-codex). For client-side search \
+use firecrawl (default) or another backend.";
+
+/// Upstream `_resolve_search_mode` (`plugins/web/parallel/
+/// provider.py`): the configured mode word (trimmed, lowercased)
+/// when it is `fast`, `one-shot`, or `agentic`; `agentic`
+/// otherwise.
+fn resolve_parallel_search_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" => "fast",
+        "one-shot" => "one-shot",
+        _ => "agentic",
+    }
+}
 
 /// One normalized search hit (upstream `title_hit` row shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +207,11 @@ pub struct WebSearchClient {
     keenable_api_key: Option<String>,
     firecrawl_api_key: Option<String>,
     perplexity_api_key: Option<String>,
+    parallel_base_url: String,
+    parallel_api_key: Option<String>,
+    /// Resolved Parallel search mode (`agentic` default; upstream
+    /// `PARALLEL_SEARCH_MODE` via `_resolve_search_mode`).
+    parallel_search_mode: &'static str,
     /// Managed Nous gateway (Perplexity fast + Firecrawl fallback)
     /// when configured; the bearer inside never derives `Debug`.
     managed_gateway: Option<providers::NousWebGateway>,
@@ -176,6 +223,7 @@ pub struct WebSearchClient {
     keenable_timeout: Duration,
     firecrawl_timeout: Duration,
     perplexity_timeout: Duration,
+    parallel_timeout: Duration,
     /// Typed provider slots by canonical backend name (see
     /// [`providers`]): implemented providers mirror the live fields
     /// above; later-landing providers retain their resolved endpoint
@@ -265,6 +313,8 @@ impl WebSearchClient {
         let perplexity_base_url = DEFAULT_PERPLEXITY_BASE_URL.to_owned();
         let firecrawl_api_key: Option<String> = None;
         let perplexity_api_key: Option<String> = None;
+        let parallel_base_url = DEFAULT_PARALLEL_BASE_URL.to_owned();
+        let parallel_api_key: Option<String> = None;
         let provider_endpoints = Self::seeded_provider_endpoints(
             &ddg_base_url,
             &brave_base_url,
@@ -274,12 +324,14 @@ impl WebSearchClient {
             &keenable_base_url,
             &firecrawl_base_url,
             &perplexity_base_url,
+            &parallel_base_url,
             &brave_api_key,
             &tavily_api_key,
             &exa_api_key,
             &keenable_api_key,
             &firecrawl_api_key,
             &perplexity_api_key,
+            &parallel_api_key,
         );
         Ok(Self {
             transport,
@@ -297,6 +349,9 @@ impl WebSearchClient {
             keenable_api_key,
             firecrawl_api_key,
             perplexity_api_key,
+            parallel_base_url,
+            parallel_api_key,
+            parallel_search_mode: "agentic",
             managed_gateway: None,
             ddg_timeout: DDG_TIMEOUT,
             brave_timeout: BRAVE_TIMEOUT,
@@ -306,6 +361,7 @@ impl WebSearchClient {
             keenable_timeout: KEENABLE_TIMEOUT,
             firecrawl_timeout: FIRECRAWL_TIMEOUT,
             perplexity_timeout: PERPLEXITY_TIMEOUT,
+            parallel_timeout: PARALLEL_TIMEOUT,
             provider_endpoints,
         })
     }
@@ -334,10 +390,20 @@ impl WebSearchClient {
         self
     }
 
+    /// Configure the Parallel search mode (upstream
+    /// `PARALLEL_SEARCH_MODE` through `_resolve_search_mode`):
+    /// `fast`/`one-shot`/`agentic` (trimmed, case-insensitive);
+    /// anything else resolves to `agentic`.
+    pub fn with_parallel_search_mode(mut self, mode: &str) -> Self {
+        self.parallel_search_mode = resolve_parallel_search_mode(mode);
+        self
+    }
+
     /// Backend that `search(..., None)` would dispatch to, following
     /// upstream's autodetect ladder over the implemented subset
     /// (`tavily` (keyed), then `perplexity` (direct key), `exa`
-    /// (keyed), `keenable` (keyed), `firecrawl` (direct key), the
+    /// (keyed), `parallel` (keyed), `keenable` (keyed), `firecrawl`
+    /// (direct key), the
     /// managed Nous route (reported as `perplexity`: upstream
     /// serves managed search from Perplexity fast), `searxng`
     /// (configured), `brave-free` (keyed), then keyless `ddgs`):
@@ -348,7 +414,9 @@ impl WebSearchClient {
     /// Keyless Tavily, keyless Keenable, and keyless Firecrawl are
     /// opt-in by explicit pin only and never autodetected (upstream
     /// autodetect requires their keys; the keyless Keenable MCP
-    /// failover ring is not ported).
+    /// failover ring is not ported). Keyless Parallel is the
+    /// missing-key error (its keyless tier is the same unported MCP
+    /// failover ring, as with Exa).
     pub fn default_backend(&self) -> &'static str {
         if self.tavily_api_key.is_some() {
             TAVILY_BACKEND_NAME
@@ -356,6 +424,8 @@ impl WebSearchClient {
             PERPLEXITY_BACKEND_NAME
         } else if self.exa_api_key.is_some() {
             EXA_BACKEND_NAME
+        } else if self.parallel_api_key.is_some() {
+            PARALLEL_BACKEND_NAME
         } else if self.keenable_api_key.is_some() {
             KEENABLE_BACKEND_NAME
         } else if self.firecrawl_api_key.is_some() {
@@ -379,7 +449,10 @@ impl WebSearchClient {
     /// forces the operator-hosted SearXNG instance, `"keenable"`
     /// forces Keenable, `"firecrawl"` forces direct Firecrawl
     /// (keyless when no key is configured), `"perplexity"` forces
-    /// direct Perplexity, and `"nous"` forces the managed Nous route
+    /// direct Perplexity, `"parallel"` forces Parallel,
+    /// `"openai-native"` is the server-executed Codex built-in
+    /// (client-side it is the loud unsupported error), and
+    /// `"nous"` forces the managed Nous route
     /// (Perplexity fast with managed Firecrawl fallback); any other
     /// name is an honest `InvalidArgument` — never a silent fallback
     /// to a different vendor.
@@ -401,6 +474,7 @@ impl WebSearchClient {
                     }
                 }
                 EXA_BACKEND_NAME => self.search_exa(query, limit).await,
+                PARALLEL_BACKEND_NAME => self.search_parallel(query, limit).await,
                 KEENABLE_BACKEND_NAME => self.search_keenable(query, limit).await,
                 FIRECRAWL_BACKEND_NAME => self.search_firecrawl(query, limit).await,
                 SEARXNG_BACKEND_NAME => self.search_searxng(query, limit).await,
@@ -437,6 +511,22 @@ impl WebSearchClient {
             Some(name) if name.eq_ignore_ascii_case(PERPLEXITY_BACKEND_NAME) => {
                 self.search_perplexity(query, limit).await
             }
+            Some(name) if name.eq_ignore_ascii_case(PARALLEL_BACKEND_NAME) => {
+                self.search_parallel(query, limit).await
+            }
+            Some(name)
+                if name.eq_ignore_ascii_case(OPENAI_NATIVE_BACKEND_NAME)
+                    || name.eq_ignore_ascii_case("openai_native") =>
+            {
+                // Never executed client-side: the Codex Responses
+                // transport swaps the tool for the server-executed
+                // built-in when this pin is active. Reaching this
+                // client-side search means that transport is not in
+                // play, so fail loudly (upstream `_UNSUPPORTED_MSG`).
+                Err(MediaError::InvalidArgument(
+                    OPENAI_NATIVE_UNSUPPORTED_MSG.into(),
+                ))
+            }
             Some(name) if name.eq_ignore_ascii_case(NOUS_BACKEND_NAME) => {
                 self.search_managed(query, limit).await
             }
@@ -448,10 +538,12 @@ impl WebSearchClient {
                  (EXA_API_KEY), '{SEARXNG_BACKEND_NAME}' (SEARXNG_URL), \
                  '{KEENABLE_BACKEND_NAME}' (KEENABLE_API_KEY, optional), \
                  '{FIRECRAWL_BACKEND_NAME}' (FIRECRAWL_API_KEY, optional), \
-                 '{PERPLEXITY_BACKEND_NAME}' (PERPLEXITY_API_KEY) and \
+                 '{PERPLEXITY_BACKEND_NAME}' (PERPLEXITY_API_KEY), \
+                 '{PARALLEL_BACKEND_NAME}' (PARALLEL_API_KEY) and \
                  '{NOUS_BACKEND_NAME}' (managed Nous gateway); \
-                 parallel, xai and openai-native are not \
-                 implemented in this build. Configure one of the implemented \
+                 xai is not implemented in this build, and \
+                 '{OPENAI_NATIVE_BACKEND_NAME}' runs only on the Codex \
+                 Responses transport. Configure one of the implemented \
                  names or unset web.search_backend/web.backend"
             ))),
         }
@@ -1144,6 +1236,110 @@ impl WebSearchClient {
             }
         }
     }
+    /// Parallel search (upstream
+    /// `plugins/web/parallel/provider.py` `search` through the
+    /// pinned `parallel-web` SDK `beta.search` wire):
+    /// `POST {base}/v1beta/search` with `{search_queries: [query],
+    /// objective: query, mode, max_results: min(limit, 20)}`, the
+    /// SDK `x-api-key` credential header and the
+    /// `parallel-beta: search-extract-2025-10-10` header the SDK
+    /// sends. Response rows are `{url, title, excerpts}`; the
+    /// description joins excerpts with one space. Requires the
+    /// configured key — a keyless pin is upstream's missing-key
+    /// error with zero HTTP, since the keyless MCP failover ring
+    /// is not ported here (as with Exa). A non-2xx reply surfaces
+    /// a status-only detail.
+    pub async fn search_parallel(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let Some(api_key) = self.parallel_api_key.as_deref() else {
+            return Err(MediaError::InvalidArgument(
+                "PARALLEL_API_KEY environment variable not set. Get your API key at \
+                 https://parallel.ai"
+                    .into(),
+            ));
+        };
+        let max_results = limit.clamp(1, PARALLEL_MAX_RESULTS);
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.parallel_base_url, "/v1beta/search"),
+            headers: vec![
+                ("x-api-key".into(), api_key.to_owned()),
+                ("parallel-beta".into(), "search-extract-2025-10-10".into()),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: HttpBody::Json(serde_json::json!({
+                "search_queries": [query],
+                "objective": query,
+                "mode": self.parallel_search_mode,
+                "max_results": max_results,
+            })),
+        };
+        let resp = tokio::time::timeout(self.parallel_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: PARALLEL_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.parallel_timeout.as_secs()),
+            })??;
+        check_size_cap(PARALLEL_PROVIDER_NAME, &resp.body)?;
+        if resp.status >= 400 {
+            return Err(MediaError::Transport {
+                provider: PARALLEL_PROVIDER_NAME.into(),
+                detail: format!("Parallel search failed: HTTP {}", resp.status),
+            });
+        }
+        resp.require_success(PARALLEL_PROVIDER_NAME)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(PARALLEL_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let Some(obj) = data.as_object() else {
+            return Err(MediaError::invalid_response(
+                PARALLEL_PROVIDER_NAME,
+                "response is not a JSON object",
+            ));
+        };
+        // Upstream reads `response.results or []`: a missing/null
+        // array is an empty success; a present non-array is
+        // malformed.
+        let raw: Vec<serde_json::Value> = match obj.get("results") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(rows)) => rows.clone(),
+            Some(_) => {
+                return Err(MediaError::invalid_response(
+                    PARALLEL_PROVIDER_NAME,
+                    "missing results array",
+                ));
+            }
+        };
+        let hits = raw
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("excerpts")
+                    .and_then(|v| v.as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
 }
 
 /// Extract Firecrawl web-search rows across the upstream wrapper
@@ -1499,8 +1695,9 @@ mod tests {
         assert_eq!(keyless.default_backend(), "ddgs");
 
         // Upstream autodetect order over the implemented subset:
-        // tavily (keyed) > exa (keyed) > keenable (keyed) > searxng
-        // (configured) > brave-free (keyed) > ddgs.
+        // tavily (keyed) > exa (keyed) > parallel (keyed) >
+        // keenable (keyed) > searxng (configured) > brave-free
+        // (keyed) > ddgs.
         let tavily_keyed =
             WebSearchClient::new(Arc::new(FakeTransport::new(vec![])), Some("brave-k".into()))
                 .unwrap()
@@ -1515,8 +1712,8 @@ mod tests {
 
         // Still-unimplemented vendor names stay an honest error that
         // names the implemented subset — never a silent reroute.
-        // (Firecrawl/Perplexity landed in E2c; Parallel remains.)
-        for name in ["parallel"] {
+        // (Firecrawl/Perplexity landed in E2c; Parallel in E2d.)
+        for name in ["xai"] {
             let err = keyless.search("q", 5, Some(name)).await.unwrap_err();
             let text = err.to_string();
             assert!(
@@ -1531,6 +1728,16 @@ mod tests {
             assert!(text.contains("keenable"), "{text}");
             assert!(text.contains("firecrawl"), "{text}");
             assert!(text.contains("perplexity"), "{text}");
+            assert!(text.contains("parallel"), "{text}");
+        }
+        // openai-native never runs client-side: the loud upstream
+        // message with zero HTTP, for either spelling.
+        for name in ["openai-native", "openai_native"] {
+            let err = keyless.search("q", 5, Some(name)).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("invalid argument: {OPENAI_NATIVE_UNSUPPORTED_MSG}")
+            );
         }
     }
 
@@ -2162,5 +2369,115 @@ mod tests {
             1,
             "no follow-up request carries the bearer to another host"
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_search_joins_excerpts() {
+        let body = serde_json::json!({"results": [
+            {"url": "https://a.test/1", "title": "T1", "excerpts": ["first snippet", "second snippet"]},
+            {"url": "https://a.test/2", "title": "T2", "excerpts": []}
+        ], "search_id": "search_1", "session_id": "sess_1"});
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200, body,
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "parallel",
+                WebProviderEndpoint {
+                    base_url: "https://parallel.example.invalid".into(),
+                    api_key: Some("par-fake".into()),
+                },
+            );
+        assert_eq!(
+            client.default_backend(),
+            "parallel",
+            "keyed Parallel autodetects in upstream ladder order"
+        );
+        let hits = client.search("cats", 5, Some("parallel")).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "T1");
+        assert_eq!(
+            hits[0].description, "first snippet second snippet",
+            "excerpts join with one space"
+        );
+        assert_eq!(hits[0].position, 1);
+        assert_eq!(hits[1].description, "");
+        assert_eq!(hits[1].position, 2);
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://parallel.example.invalid/v1beta/search"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| { k.eq_ignore_ascii_case("x-api-key") && v == "par-fake" })
+        );
+        assert!(captured[0].headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("parallel-beta") && v == "search-extract-2025-10-10"
+        }));
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["search_queries"], serde_json::json!(["cats"]));
+                assert_eq!(payload["objective"], "cats");
+                assert_eq!(payload["mode"], "agentic");
+                assert_eq!(payload["max_results"], 5);
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        // Missing key: explicit pin is upstream's missing-key error
+        // with zero HTTP (the keyless MCP ring is not ported here).
+        let (keyless, fake2) = client_with(vec![], None);
+        let err = keyless.search("q", 5, Some("parallel")).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: PARALLEL_API_KEY environment variable not set. \
+             Get your API key at https://parallel.ai"
+        );
+        assert!(fake2.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_search_mode_resolver_and_cap() {
+        // Upstream `_resolve_search_mode`: fast/one-shot/agentic
+        // survive (trimmed, lowercased); anything else is agentic.
+        assert_eq!(resolve_parallel_search_mode(" FAST "), "fast");
+        assert_eq!(resolve_parallel_search_mode("one-shot"), "one-shot");
+        assert_eq!(resolve_parallel_search_mode("agentic"), "agentic");
+        assert_eq!(resolve_parallel_search_mode("bogus"), "agentic");
+        assert_eq!(resolve_parallel_search_mode(""), "agentic");
+
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"results": []}),
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "parallel",
+                WebProviderEndpoint {
+                    base_url: "https://parallel.example.invalid".into(),
+                    api_key: Some("par-fake".into()),
+                },
+            )
+            .with_parallel_search_mode("fast");
+        let hits = client.search("cats", 99, Some("parallel")).await.unwrap();
+        assert!(hits.is_empty());
+        let captured = fake.captured();
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["mode"], "fast");
+                assert_eq!(
+                    payload["max_results"], 20,
+                    "SEARCH_LIMIT_CAP clamps the request"
+                );
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
     }
 }

@@ -25,8 +25,14 @@
 //!   (api.openai.com / chatgpt.com / xAI), and mapped back on the
 //!   response — aliases Python emits for exactly those hosts. The
 //!   per-request alias map is applied inside the same call, so no
-//!   shared transport state is needed. xAI's native-`web_search` swap
-//!   needs a live web-backend probe and is not ported.
+//!   shared transport state is needed. The `openai-native` web
+//!   pin swaps the client `web_search` function 1:1 for the
+//!   server-executed `{"type": "web_search"}` built-in, but only
+//!   on the official Codex backend and only when the transport
+//!   was built with [`CodexConfig::with_native_web_search`] (the
+//!   registering layer reads the pin from profile config). xAI's
+//!   native-`web_search` swap keys off the same pin differently
+//!   and lands with its own backend task.
 //! - Non-streaming answers fold `output[]` items: `message` text
 //!   (`output_text` and `refusal` parts) joins per Python's scan,
 //!   commentary/analysis phases route away from the answer text,
@@ -88,6 +94,13 @@ pub struct CodexConfig {
     /// `max_output_tokens` override. `None` omits the field (Python
     /// sends it only when a per-request cap is configured).
     pub max_output_tokens: Option<u64>,
+    /// Native `web_search` swap for the `openai-native` web pin:
+    /// on the official Codex backend, a client `web_search`
+    /// function is replaced 1:1 by the server-executed
+    /// `{"type": "web_search"}` built-in. Transport-scoped (the
+    /// registering layer sets it from profile config); default
+    /// off, leaving the client function untouched.
+    pub native_web_search: bool,
 }
 
 impl std::fmt::Debug for CodexConfig {
@@ -97,6 +110,7 @@ impl std::fmt::Debug for CodexConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("default_model", &self.default_model)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("native_web_search", &self.native_web_search)
             .finish()
     }
 }
@@ -113,12 +127,22 @@ impl CodexConfig {
             api_key,
             default_model,
             max_output_tokens: None,
+            native_web_search: false,
         }
     }
 
     /// Attach a `max_output_tokens` cap.
     pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
         self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    /// Enable the native `web_search` swap (see
+    /// [`Self::native_web_search`]). Only takes effect on the
+    /// official Codex backend; other endpoints keep the client
+    /// function untouched.
+    pub fn with_native_web_search(mut self, native_web_search: bool) -> Self {
+        self.native_web_search = native_web_search;
         self
     }
 
@@ -273,7 +297,22 @@ impl CodexTransport {
         };
         let issuer = responses_issuer(&host).map(|issuer| (issuer, model.as_ref()));
         let mut input = convert_messages(&normalize_tool_calls(payload), issuer)?;
-        let converted_tools = convert_tools(&req.tools);
+        let mut converted_tools = convert_tools(&req.tools);
+        // Native web search (upstream `_alias_wire_tools` Codex
+        // arm): with the `openai-native` pin on the official Codex
+        // backend, swap a client `web_search` function 1:1 for the
+        // server-executed built-in — appended once, never an
+        // additive grant when no client tool was present. There is
+        // no alias fallback here: unpinned, the client tool stays.
+        if self.config.native_web_search
+            && is_official_codex_base_url(&self.config.base_url)
+            && converted_tools
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("web_search"))
+        {
+            converted_tools.retain(|t| t.get("name").and_then(Value::as_str) != Some("web_search"));
+            converted_tools.push(json!({"type": "web_search"}));
+        }
         let (response_tools, aliases) = alias_wire_tools(converted_tools, &self.config.base_url);
         if !aliases.is_empty() {
             let wire_names: HashMap<&str, &str> = aliases
@@ -545,7 +584,8 @@ const PERPLEXITY_RESERVED: [&str; 5] = [
 const TOOL_SEARCH_RESERVED: [&str; 1] = ["tool_search"];
 
 /// Python `_alias_wire_tools` host arms (xAI native web-search swap
-/// excluded; see module docs). Returns `(tools, {alias: original})`.
+/// excluded; the openai-native swap lives in `build_wire`). Returns
+/// `(tools, {alias: original})`.
 fn alias_wire_tools(tools: Vec<Value>, base_url: &str) -> (Vec<Value>, HashMap<String, String>) {
     let host = hostname_of(base_url);
     let mut reserved: Vec<&str> = Vec::new();
@@ -2554,6 +2594,72 @@ mod tests {
         assert_eq!(rewritten[0]["name"], "web_search");
         assert_eq!(rewritten[1]["name"], "hermes_tool_search");
         assert!(aliases.contains_key("hermes_tool_search"));
+    }
+
+    #[test]
+    fn codex_native_web_search_only_replaces_the_client_function_when_pinned() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "web_search", "description": "Search", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "file_read", "description": "Read", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        let req = NormalizedRequest::new("gpt-5-codex", sample_messages()).with_tools(tools);
+        // Pinned on the official Codex backend: 1:1 swap, other tools
+        // preserved, exactly one native built-in appended.
+        let pinned = CodexTransport::new(
+            CodexConfig::new(
+                "https://chatgpt.com/backend-api/codex",
+                None,
+                Some("gpt-5-codex".into()),
+            )
+            .with_native_web_search(true),
+        );
+        let (body, aliases) = pinned.build_wire(&req, false).unwrap();
+        let wire_tools = body["tools"].as_array().unwrap();
+        assert_eq!(wire_tools.len(), 2, "{wire_tools:?}");
+        assert_eq!(wire_tools[0]["name"], "file_read");
+        assert_eq!(wire_tools[1], json!({"type": "web_search"}));
+        assert!(!aliases.contains_key("hermes_web_search"));
+        // Unpinned: the client function is untouched.
+        let plain = CodexTransport::new(CodexConfig::new(
+            "https://chatgpt.com/backend-api/codex",
+            None,
+            Some("gpt-5-codex".into()),
+        ));
+        let (body2, _) = plain.build_wire(&req, false).unwrap();
+        let wire2 = body2["tools"].as_array().unwrap();
+        assert_eq!(wire2.len(), 2);
+        assert!(
+            wire2
+                .iter()
+                .any(|t| t["name"] == "web_search" && t["type"] == "function")
+        );
+        // Pinned but not the Codex backend: no swap (upstream consults
+        // the native probe only for the Codex backend).
+        let other = CodexTransport::new(
+            CodexConfig::new(
+                "https://api.openai.com/v1",
+                None,
+                Some("gpt-5-codex".into()),
+            )
+            .with_native_web_search(true),
+        );
+        let (body3, _) = other.build_wire(&req, false).unwrap();
+        assert!(
+            body3["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "web_search" && t["type"] == "function")
+        );
+        // Native output items ride the existing normalized handling:
+        // answer text preserved, citations tolerated, no phantom call.
+        let native_body = json!({"status": "completed", "output": [
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "cats"}},
+            {"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Two cats.", "annotations": [{"type": "url_citation", "url": "https://a.test/1"}]}]}
+        ]});
+        let resp = parse_complete_body(&native_body, &HashMap::new()).unwrap();
+        assert_eq!(resp.text, "Two cats.");
+        assert!(resp.tool_calls.is_empty());
     }
 
     #[test]
