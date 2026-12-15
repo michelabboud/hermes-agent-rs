@@ -10,7 +10,7 @@
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::validate_argv_path;
 use crate::transport::{
-    HttpBody, HttpRequest, HttpTransport, auth_header, join_url, validate_base_url,
+    HttpBody, HttpRequest, HttpResponse, HttpTransport, auth_header, join_url, validate_base_url,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,6 +24,14 @@ pub const DEFAULT_FORMAT: &str = "mp3";
 pub const MIN_SPEED: f32 = 0.25;
 /// Speed clamp upper bound.
 pub const MAX_SPEED: f32 = 4.0;
+/// Per-response body cap for HTTP synthesis (16 MiB, plan Interfaces).
+pub const MAX_TTS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Per-request timeout for HTTP synthesis attempts (plan Interfaces).
+pub const TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Wire `response_format` for `ogg`/`opus` requests.
+pub const OPUS_WIRE_FORMAT: &str = "opus";
+/// Wire `response_format` for the single Opus-rejection retry.
+pub const OPUS_RETRY_FORMAT: &str = "mp3";
 
 /// Clamp a requested speed multiplier into 0.25..=4.0; NaN maps to 1.0.
 pub fn clamp_speed(speed: f32) -> f32 {
@@ -60,6 +68,9 @@ pub struct TtsRequest {
     pub speed: Option<f32>,
     /// Output format; default mp3.
     pub format: String,
+    /// Optional synthesis instructions (OpenAI-family only; HTTP client
+    /// sends it only when nonblank).
+    pub instructions: Option<String>,
 }
 
 impl TtsRequest {
@@ -71,6 +82,7 @@ impl TtsRequest {
             model: None,
             speed: None,
             format: DEFAULT_FORMAT.to_string(),
+            instructions: None,
         }
     }
 }
@@ -116,6 +128,8 @@ pub struct HttpTtsClient {
     default_model: String,
     default_voice: Option<String>,
     transport: std::sync::Arc<dyn HttpTransport>,
+    language: Option<String>,
+    consent_attestation: Option<String>,
 }
 
 impl HttpTtsClient {
@@ -137,13 +151,41 @@ impl HttpTtsClient {
             default_model: default_model.into(),
             default_voice,
             transport,
+            language: None,
+            consent_attestation: None,
         })
     }
 
-    /// Build the JSON body for one request (pure; tested directly).
-    pub fn build_body(&self, req: &TtsRequest) -> Result<(serde_json::Value, String, String)> {
+    /// Attach the optional OpenAI-compatible extra fields (Python
+    /// `_openai_extra_body`): `language` is sent as `lang_code` and
+    /// `consent_attestation` verbatim, each only when nonblank.
+    pub fn with_openai_options(
+        mut self,
+        language: Option<String>,
+        consent_attestation: Option<String>,
+    ) -> Self {
+        self.language = language;
+        self.consent_attestation = consent_attestation;
+        self
+    }
+
+    /// Wire `response_format` for a normalized requested format:
+    /// `ogg` and `opus` both go on the wire as `opus`.
+    fn wire_format(requested: &str) -> String {
+        match requested {
+            "ogg" | "opus" => OPUS_WIRE_FORMAT.to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Build the JSON body for one request at an explicit wire format
+    /// (pure; tested via [`Self::build_body`]).
+    fn build_body_for_wire(
+        &self,
+        req: &TtsRequest,
+        wire_format: &str,
+    ) -> Result<(serde_json::Value, String)> {
         check_text(&req.text)?;
-        let format = normalize_format(&req.format)?;
         let model = req
             .model
             .clone()
@@ -155,16 +197,99 @@ impl HttpTtsClient {
         let mut body = serde_json::json!({
             "model": model,
             "input": req.text,
-            "response_format": format,
+            "response_format": wire_format,
         });
         if let Some(v) = voice {
             body["voice"] = serde_json::Value::String(v);
         }
         if let Some(s) = req.speed {
-            body["speed"] = serde_json::json!(f64::from(clamp_speed(s)));
+            let clamped = clamp_speed(s);
+            if clamped != 1.0 {
+                body["speed"] = serde_json::json!(f64::from(clamped));
+            }
         }
-        Ok((body, model, format))
+        if let Some(instructions) = nonblank(&req.instructions) {
+            body["instructions"] = serde_json::Value::String(instructions.to_string());
+        }
+        if let Some(language) = nonblank(&self.language) {
+            body["lang_code"] = serde_json::Value::String(language.to_string());
+        }
+        if let Some(consent) = nonblank(&self.consent_attestation) {
+            body["consent_attestation"] = serde_json::Value::String(consent.to_string());
+        }
+        Ok((body, model))
     }
+
+    /// Build the JSON body for one request (pure; tested directly).
+    /// The returned format is the wire `response_format` (so an `ogg`
+    /// request reports `opus` here; [`TtsProvider::synthesize`] maps a
+    /// successful Opus response back to the requested format).
+    pub fn build_body(&self, req: &TtsRequest) -> Result<(serde_json::Value, String, String)> {
+        check_text(&req.text)?;
+        let requested = normalize_format(&req.format)?;
+        let wire = Self::wire_format(&requested);
+        let (body, model) = self.build_body_for_wire(req, &wire)?;
+        Ok((body, model, wire))
+    }
+
+    /// POST one speech body with Bearer auth and a fresh idempotency
+    /// key, under the response cap and per-request timeout.
+    async fn post_speech(&self, body: serde_json::Value) -> Result<HttpResponse> {
+        let mut headers = auth_header(&self.api_key);
+        headers.push((
+            "x-idempotency-key".to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        ));
+        let http_req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.base_url, "/audio/speech"),
+            headers,
+            body: HttpBody::Json(body),
+        };
+        tokio::time::timeout(
+            TTS_REQUEST_TIMEOUT,
+            self.transport
+                .execute_limited(&http_req, MAX_TTS_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|_| MediaError::Transport {
+            provider: self.name.clone(),
+            detail: format!("timed out after {}s", TTS_REQUEST_TIMEOUT.as_secs()),
+        })?
+    }
+
+    /// Turn a successful response into a result, rejecting empty audio.
+    fn audio_result(
+        &self,
+        resp: HttpResponse,
+        result_format: &str,
+        model: &str,
+    ) -> Result<TtsResult> {
+        resp.require_success(&self.name)?;
+        if resp.body.is_empty() {
+            return Err(MediaError::invalid_response(&self.name, "empty audio body"));
+        }
+        Ok(TtsResult {
+            audio: resp.body,
+            format: result_format.to_string(),
+            provider: self.name.clone(),
+            model: model.to_string(),
+        })
+    }
+}
+
+/// The value when present and nonblank after trimming (sent verbatim).
+fn nonblank(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| !v.trim().is_empty())
+}
+
+/// True only for a 400/422 Opus rejection that explicitly names
+/// `response_format` (Python `_is_response_format_rejection`). The
+/// vendor body is used only for this classification, never in errors.
+fn is_opus_response_format_rejection(resp: &HttpResponse, wire_format: &str) -> bool {
+    wire_format == OPUS_WIRE_FORMAT
+        && matches!(resp.status, 400 | 422)
+        && String::from_utf8_lossy(&resp.body).contains("response_format")
 }
 
 #[async_trait::async_trait]
@@ -176,24 +301,27 @@ impl TtsProvider for HttpTtsClient {
         self.default_voice.as_deref()
     }
     async fn synthesize(&self, req: &TtsRequest) -> Result<TtsResult> {
-        let (body, model, format) = self.build_body(req)?;
-        let http_req = HttpRequest {
-            method: "POST".into(),
-            url: join_url(&self.base_url, "/audio/speech"),
-            headers: auth_header(&self.api_key),
-            body: HttpBody::Json(body),
-        };
-        let resp = self.transport.execute(&http_req).await?;
-        resp.require_success(&self.name)?;
-        if resp.body.is_empty() {
-            return Err(MediaError::invalid_response(&self.name, "empty audio body"));
+        let (body, model, wire_format) = self.build_body(req)?;
+        let requested_format = normalize_format(&req.format)?;
+        let resp = self.post_speech(body.clone()).await?;
+        if is_opus_response_format_rejection(&resp, &wire_format) {
+            // Backend rejected Opus outright: retry exactly once as MP3
+            // (fresh idempotency key inside post_speech) and report the
+            // actual MP3 result format.
+            let mut retry_body = body;
+            retry_body["response_format"] =
+                serde_json::Value::String(OPUS_RETRY_FORMAT.to_string());
+            let retry_resp = self.post_speech(retry_body).await?;
+            return self.audio_result(retry_resp, OPUS_RETRY_FORMAT, &model);
         }
-        Ok(TtsResult {
-            audio: resp.body,
-            format,
-            provider: self.name.clone(),
-            model,
-        })
+        // Opus wire bytes map back to the requested container format
+        // (ogg stays ogg); every other wire format is the result format.
+        let result_format = if wire_format == OPUS_WIRE_FORMAT {
+            requested_format.as_str()
+        } else {
+            wire_format.as_str()
+        };
+        self.audio_result(resp, result_format, &model)
     }
 }
 
@@ -427,6 +555,154 @@ mod tests {
             client2.synthesize(&TtsRequest::new("hi")).await,
             Err(MediaError::InvalidResponse { .. })
         ));
+    }
+
+    fn header_value<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        req.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[tokio::test]
+    async fn openai_speech_omits_defaults_and_maps_ogg() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+            200,
+            b"OggSfake".to_vec(),
+        )]));
+        let client = HttpTtsClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("test-key".into()),
+            "gpt-4o-mini-tts",
+            Some("alloy".into()),
+            fake.clone(),
+        )
+        .unwrap();
+        let mut req = TtsRequest::new("hello world");
+        req.format = "ogg".into();
+        req.speed = Some(1.0);
+        req.instructions = Some("slowly".into());
+        let out = client.synthesize(&req).await.unwrap();
+        assert_eq!(out.audio, b"OggSfake");
+        assert_eq!(out.format, "ogg");
+        assert_eq!(out.provider, "openai");
+        assert_eq!(out.model, "gpt-4o-mini-tts");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].url, "https://api.openai.com/v1/audio/speech");
+        assert_eq!(
+            header_value(&captured[0], "authorization"),
+            Some("Bearer test-key")
+        );
+        let idem = header_value(&captured[0], "x-idempotency-key").expect("idempotency key");
+        assert!(!idem.trim().is_empty());
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["model"], "gpt-4o-mini-tts");
+                assert_eq!(v["input"], "hello world");
+                assert_eq!(v["voice"], "alloy");
+                assert_eq!(v["response_format"], "opus");
+                assert_eq!(v["instructions"], "slowly");
+                assert!(
+                    v.get("speed").is_none(),
+                    "default speed must be omitted: {v}"
+                );
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_speech_retries_only_explicit_opus_rejection() {
+        // 400 explicitly rejecting response_format for opus -> one mp3 retry.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(
+                400,
+                br#"{"error":{"message":"response_format opus is not supported"}}"#.to_vec(),
+            ),
+            FakeTransport::bytes_response(200, b"ID3fake".to_vec()),
+        ]));
+        let client = HttpTtsClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("test-key".into()),
+            "gpt-4o-mini-tts",
+            Some("alloy".into()),
+            fake.clone(),
+        )
+        .unwrap();
+        let mut req = TtsRequest::new("hello world");
+        req.format = "ogg".into();
+        let out = client.synthesize(&req).await.unwrap();
+        assert_eq!(out.audio, b"ID3fake");
+        assert_eq!(out.format, "mp3");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2);
+        let first_key = header_value(&captured[0], "x-idempotency-key").unwrap();
+        let second_key = header_value(&captured[1], "x-idempotency-key").unwrap();
+        assert!(!first_key.is_empty() && !second_key.is_empty());
+        assert_ne!(
+            first_key, second_key,
+            "retry must carry a fresh idempotency key"
+        );
+        match (&captured[0].body, &captured[1].body) {
+            (HttpBody::Json(a), HttpBody::Json(b)) => {
+                assert_eq!(a["response_format"], "opus");
+                assert_eq!(b["response_format"], "mp3");
+            }
+            other => panic!("expected JSON bodies, got {other:?}"),
+        }
+
+        // 401 mentioning response_format -> no retry, typed HttpStatus.
+        let fake401 = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(
+                401,
+                br#"{"error":{"message":"bad key for response_format"}}"#.to_vec(),
+            ),
+            FakeTransport::bytes_response(200, b"ID3fake".to_vec()),
+        ]));
+        let client401 = HttpTtsClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("test-key".into()),
+            "gpt-4o-mini-tts",
+            Some("alloy".into()),
+            fake401.clone(),
+        )
+        .unwrap();
+        let err = client401.synthesize(&req).await.unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 401, .. }),
+            "expected HttpStatus 401, got {err:?}"
+        );
+        assert_eq!(fake401.captured().len(), 1, "401 must not be retried");
+
+        // 400 without a response_format rejection -> no retry.
+        let fake400 = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(400, br#"{"error":{"message":"bad input"}}"#.to_vec()),
+            FakeTransport::bytes_response(200, b"ID3fake".to_vec()),
+        ]));
+        let client400 = HttpTtsClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("test-key".into()),
+            "gpt-4o-mini-tts",
+            Some("alloy".into()),
+            fake400.clone(),
+        )
+        .unwrap();
+        let err = client400.synthesize(&req).await.unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 400, .. }),
+            "expected HttpStatus 400, got {err:?}"
+        );
+        assert_eq!(
+            fake400.captured().len(),
+            1,
+            "unrelated 400 must not be retried"
+        );
     }
 
     #[test]
