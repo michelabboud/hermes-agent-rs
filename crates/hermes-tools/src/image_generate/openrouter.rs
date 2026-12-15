@@ -1,7 +1,9 @@
 //! OpenRouter (`openrouter`) image generation via chat completions:
 //! text prompt plus up to three `image_url` reference parts, output
 //! parsed from `choices[].message.images[].image_url.url` (upstream
-//! Python `plugins/image_gen/openrouter` `_generate_via_chat`).
+//! Python `plugins/image_gen/openrouter` `_generate_via_chat`), and
+//! via the Dedicated Images API (`POST /images/generations`, see
+//! [`image_api`]) for models routed there by surface selection.
 //!
 //! The tool layer inlines local source files to guarded data URLs
 //! under the profile home before dispatch, so references reaching
@@ -24,6 +26,8 @@ use hermes_media::transport::{HttpBody, HttpRequest, auth_header, join_url, vali
 use serde_json::{Value, json};
 
 use super::{ImageGenToolConfig, ProviderEndpoint};
+
+pub(super) mod image_api;
 
 /// Upstream provider id.
 pub(super) const PROVIDER_ID: &str = "openrouter";
@@ -62,6 +66,10 @@ const ATTRIBUTION_HEADERS: [(&str, &str); 2] = [
 pub(super) struct OpenRouterOutcome {
     pub(super) result: ImageGenResult,
     pub(super) usage: Option<Value>,
+    /// Images API success extras (`endpoint`, notes, additional
+    /// images, cost) merged into the envelope without overriding
+    /// standard keys; `None` on the chat surface.
+    pub(super) extra: Option<Value>,
 }
 
 /// Failed OpenRouter call, classified for the tool envelope.
@@ -219,6 +227,7 @@ pub(super) async fn generate_openrouter(
     config: &ImageGenToolConfig,
     endpoint: &ProviderEndpoint,
     request: &ImageGenRequest,
+    knobs: &image_api::ImageApiKnobs,
 ) -> Result<OpenRouterOutcome, OpenRouterFailure> {
     let chain = resolve_model_chain(request.model.as_deref(), endpoint.model.as_deref());
     let first_model = chain.first().map(String::as_str).unwrap_or(DEFAULT_MODEL);
@@ -266,7 +275,34 @@ pub(super) async fn generate_openrouter(
 
     let last_index = chain.len().saturating_sub(1);
     for (index, model_id) in chain.iter().enumerate() {
-        let attempt = attempt_chat_model(config, &base, &headers, model_id, aspect, &content).await;
+        // Image API and chat models are not interchangeable: this
+        // is routing, not preference (upstream `generate`).
+        let surface = image_api::select_surface(
+            config,
+            model_id,
+            &base,
+            endpoint.api_key.as_deref(),
+            knobs.surface.as_ref(),
+        )
+        .await;
+        let attempt = match surface {
+            image_api::Surface::Images => {
+                image_api::attempt_image_model(image_api::ImageAttempt {
+                    config,
+                    base: &base,
+                    headers: &headers,
+                    model_id,
+                    prompt,
+                    semantic_aspect: aspect,
+                    references: &references,
+                    knobs,
+                })
+                .await
+            }
+            image_api::Surface::Chat => {
+                attempt_chat_model(config, &base, &headers, model_id, aspect, &content).await
+            }
+        };
         match attempt {
             Ok(outcome) => return Ok(outcome),
             Err(failure) => {
@@ -418,6 +454,7 @@ async fn attempt_chat_model(
             quality: None,
         },
         usage,
+        extra: None,
     })
 }
 

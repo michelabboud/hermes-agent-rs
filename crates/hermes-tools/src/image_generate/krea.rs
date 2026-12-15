@@ -83,7 +83,7 @@ fn percent_encode_path_segment(value: &str) -> String {
 /// error payloads) before it reaches an error detail: control
 /// characters become spaces, whitespace collapses, and the
 /// result is capped at 300 characters.
-fn clean_error_text(text: &str) -> String {
+pub(super) fn clean_error_text(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()

@@ -9,10 +9,12 @@
 //! (alias `meta`; OpenAI-compatible POST, text-to-image only, WebP
 //! results), `krea` (async submit -> poll -> result URL, Krea 2
 //! style references, Krea 3 edits, optional Enhance upscale),
-//! `openrouter` (POST
-//! `/chat/completions` with `modalities: ["image", "text"]`
-//! and up to three `image_url` reference parts; default model
-//! chain with classified fallback). Selection mirrors
+//! `openrouter` (chat surface POST `/chat/completions` with
+//! `modalities: ["image", "text"]` and up to three `image_url`
+//! reference parts, plus the Dedicated Images API surface POST
+//! `/images/generations` for curated or catalog-listed models
+//! with per-model knob filtering; default model chain with
+//! classified fallback). Selection mirrors
 //! upstream `image_gen.provider`: the registering layer resolves it (and
 //! every key/base/model) into [`ImageGenToolConfig`] from profile secrets —
 //! this crate never reads env or config files, and keys are never logged.
@@ -1279,7 +1281,32 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         },
     };
 
+    // OpenRouter Images API knobs (explicit tool-arg tier; the
+    // env/scoped-config tier is resolved by the registering layer).
+    let image_knobs = openrouter::image_api::ImageApiKnobs {
+        surface: args.get("surface").cloned(),
+        aspect_ratio_exact: args.get("aspect_ratio_exact").cloned(),
+        resolution: args.get("resolution").cloned(),
+        quality: args.get("quality").cloned(),
+        background: args.get("background").cloned(),
+        output_format: args
+            .get("output_format")
+            .cloned()
+            .or_else(|| request.output_format.clone().map(Value::String)),
+        output_compression: args.get("output_compression").cloned(),
+        seed: args
+            .get("seed")
+            .cloned()
+            .or_else(|| request.seed.map(|s| json!(s))),
+        n: args
+            .get("n")
+            .cloned()
+            .or_else(|| args.get("num_images").cloned())
+            .or_else(|| request.num_images.map(|n| json!(n))),
+    };
+
     let mut openrouter_usage: Option<Value> = None;
+    let mut openrouter_extra: Option<Value> = None;
     let mut krea_extras: Option<Value> = None;
     let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match provider {
         "deepinfra" => {
@@ -1324,26 +1351,29 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             }
             Err(error) => Err(error),
         },
-        "openrouter" => match openrouter::generate_openrouter(config, endpoint, &request).await {
-            Ok(outcome) => {
-                openrouter_usage = outcome.usage;
-                Ok(outcome.result)
-            }
-            Err(failure) => {
-                let mut envelope = image_error(
-                    &failure.message,
-                    failure.error_type,
-                    provider,
-                    &failure.model,
-                    &prompt,
-                    aspect,
-                );
-                if let Some(usage) = failure.usage {
-                    envelope["usage"] = usage;
+        "openrouter" => {
+            match openrouter::generate_openrouter(config, endpoint, &request, &image_knobs).await {
+                Ok(outcome) => {
+                    openrouter_usage = outcome.usage;
+                    openrouter_extra = outcome.extra;
+                    Ok(outcome.result)
                 }
-                return envelope;
+                Err(failure) => {
+                    let mut envelope = image_error(
+                        &failure.message,
+                        failure.error_type,
+                        provider,
+                        &failure.model,
+                        &prompt,
+                        aspect,
+                    );
+                    if let Some(usage) = failure.usage {
+                        envelope["usage"] = usage;
+                    }
+                    return envelope;
+                }
             }
-        },
+        }
         _ => {
             let client =
                 match FalImageClient::new(&base, key, configured_model, config.transport.clone()) {
@@ -1477,6 +1507,17 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     }
     if provider == "fal" || result.upscaled {
         payload["upscaled"] = json!(result.upscaled);
+    }
+    if let Some(extra) = openrouter_extra
+        && let Some(extra_obj) = extra.as_object()
+    {
+        // Upstream `success_response` extra semantics: standard keys
+        // are never overridden.
+        for (key, value) in extra_obj {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
     }
     if let Some(usage) = openrouter_usage {
         payload["usage"] = usage;
