@@ -83,9 +83,9 @@ pub use browser_exec::{
 };
 pub use catalog::{
     BRIDGE_TOOL_NAMES, CATALOG_SUMMARY_MAX_CHARS, CHARS_PER_TOKEN as CATALOG_CHARS_PER_TOKEN,
-    CatalogEntry, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, build_catalog,
-    build_catalog_listing, describe_entry, required_term_coverage, search_catalog,
-    search_catalog_scored, short_desc, tokenize,
+    CatalogEntry, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, ToolSearchConfig,
+    assemble_deferred, build_catalog, build_catalog_listing, describe_entry,
+    required_term_coverage, search_catalog, search_catalog_scored, short_desc, tokenize,
 };
 pub use clarify::{
     CLARIFY_NAME, CLARIFY_TIMEOUT_SECS, ClarifyPrompt, ClarifyQuestion, ClarifyReply,

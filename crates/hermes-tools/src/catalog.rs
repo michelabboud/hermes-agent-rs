@@ -17,7 +17,7 @@
 //! is name-based (`mcp__` prefix → mcp, else other) and the
 //! hidden-declared-source summaries are omitted.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -542,6 +542,427 @@ pub fn build_catalog_listing(
     (None, "none".to_string())
 }
 
+/// Default `enabled` / `listing` mode (Python `ToolSearchConfig.from_raw`).
+const DEFAULT_TRI_STATE: &str = "auto";
+/// Default listing budget as a percentage of context length.
+const DEFAULT_THRESHOLD_PCT: f64 = 5.0;
+/// Default per-query search hits when the model omits `limit`.
+const DEFAULT_SEARCH_DEFAULT_LIMIT: usize = 5;
+/// Default hard upper bound for a requested search `limit`.
+const DEFAULT_MAX_SEARCH_LIMIT: usize = 25;
+/// Bounds for `max_search_limit` (Python `_clamped_int(..., 25, 1, 50)`).
+const MAX_SEARCH_LIMIT_MIN: usize = 1;
+const MAX_SEARCH_LIMIT_MAX: usize = 50;
+/// Default absolute cap on the embedded listing, in tokens.
+const DEFAULT_LISTING_MAX_TOKENS: usize = 4000;
+/// Bounds for `listing_max_tokens` (Python `_clamped_int(..., 4000, 200, 60000)`).
+const LISTING_MAX_TOKENS_MIN: usize = 200;
+const LISTING_MAX_TOKENS_MAX: usize = 60_000;
+/// Percentage leg used when the context length is unavailable: 5% of a
+/// typical 200K window, as a token count (Python `listing_token_budget`).
+const UNKNOWN_CONTEXT_PCT_LEG_TOKENS: usize = 10_000;
+/// Curated default deferral list (Python
+/// `hermes_cli.config_defaults.DEFAULT_CONFIG["tools"]["tool_search"]["defer"]`).
+/// An explicit `defer` array in configuration replaces this wholesale.
+const DEFAULT_DEFERRED_TOOL_NAMES: &[&str] = &[
+    "computer_use",
+    "session_search",
+    "image_generate",
+    "todo_list",
+    "process_manage",
+    "cronjob_manage",
+    "browser_vault",
+    "text_to_speech",
+    "manage_connections",
+    "drive_preview",
+    "gui_tour",
+    "desktop_preview",
+    "annotate_preview",
+    "manage_catalog",
+    "show_tip",
+    "desktop_project",
+    "close_terminal",
+    "set_theme",
+    "read_terminal",
+    "read_window_below",
+    "focus_pane",
+];
+
+fn default_defer_tools() -> BTreeSet<String> {
+    DEFAULT_DEFERRED_TOOL_NAMES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// Python `str(value)` for the scalar shapes a config value can take;
+/// `None` for shapes `_tri_state` / `_safe_float` would reject.
+fn python_scalar_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Bool(true) => Some("true".to_string()),
+        Value::Bool(false) => Some("false".to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Null => Some("none".to_string()),
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+/// Python `_tri_state`: normalize an `auto`/`on`/`off` setting, accepting
+/// the bool-ish aliases `true`/`1`/`yes` and `false`/`0`/`no`. Absent or
+/// unrecognized values fall back to `"auto"`.
+fn tri_state(value: Option<&Value>) -> String {
+    let Some(text) = value.and_then(python_scalar_string) else {
+        return DEFAULT_TRI_STATE.to_string();
+    };
+    let normalized = text.trim().to_lowercase();
+    match normalized.as_str() {
+        "true" | "1" | "yes" => "on".to_string(),
+        "false" | "0" | "no" => "off".to_string(),
+        "auto" | "on" | "off" => normalized,
+        _ => DEFAULT_TRI_STATE.to_string(),
+    }
+}
+
+/// Python `_safe_float`: `float(value)`, or `fallback` when unparseable.
+fn safe_float(value: Option<&Value>, fallback: f64) -> f64 {
+    let parsed = match value {
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+        Some(Value::Bool(true)) => Some(1.0),
+        Some(Value::Bool(false)) => Some(0.0),
+        _ => None,
+    };
+    parsed
+        .filter(|candidate| !candidate.is_nan())
+        .unwrap_or(fallback)
+}
+
+/// Python `_clamped_int`: `int(value)` (or `fallback` when unparseable)
+/// clamped to `[lo, hi]`.
+fn clamped_int(value: Option<&Value>, fallback: usize, lo: usize, hi: usize) -> usize {
+    let candidate: Option<f64> = match value {
+        Some(Value::Number(number)) => number.as_f64().map(|float| float.trunc()),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok().map(|int| int as f64),
+        Some(Value::Bool(true)) => Some(1.0),
+        Some(Value::Bool(false)) => Some(0.0),
+        _ => None,
+    };
+    let candidate = candidate.unwrap_or(fallback as f64);
+    candidate.clamp(lo as f64, hi as f64) as usize
+}
+
+/// Resolved `tools.tool_search` configuration for one assembly (Python
+/// `tools.deferral.ToolSearchConfig`). Every field is clamped at parse
+/// time and unknown values fall back to safe defaults, so a config typo
+/// cannot break the agent.
+#[derive(Debug, Clone)]
+pub struct ToolSearchConfig {
+    enabled: String,
+    threshold_pct: f64,
+    search_default_limit: usize,
+    max_search_limit: usize,
+    listing: String,
+    listing_max_tokens: usize,
+    defer_tools: BTreeSet<String>,
+}
+
+impl ToolSearchConfig {
+    /// Build from the raw `tools.tool_search` node: `None`, a legacy bool
+    /// (only literal `false` disables), or an object whose fields are
+    /// normalized and clamped exactly as Python `from_raw` does. Any
+    /// other shape yields the defaults with `enabled: "auto"`.
+    pub fn from_raw(raw: Option<&Value>) -> Self {
+        let (enabled, object): (String, Option<&serde_json::Map<String, Value>>) = match raw {
+            Some(Value::Object(map)) => (tri_state(map.get("enabled")), Some(map)),
+            Some(Value::Bool(false)) => ("off".to_string(), None),
+            _ => (DEFAULT_TRI_STATE.to_string(), None),
+        };
+        let field = |key: &str| object.and_then(|map| map.get(key));
+        let max_search_limit = clamped_int(
+            field("max_search_limit"),
+            DEFAULT_MAX_SEARCH_LIMIT,
+            MAX_SEARCH_LIMIT_MIN,
+            MAX_SEARCH_LIMIT_MAX,
+        );
+        Self {
+            enabled,
+            threshold_pct: safe_float(field("threshold_pct"), DEFAULT_THRESHOLD_PCT)
+                .clamp(0.0, 100.0),
+            search_default_limit: clamped_int(
+                field("search_default_limit"),
+                DEFAULT_SEARCH_DEFAULT_LIMIT,
+                1,
+                max_search_limit,
+            ),
+            max_search_limit,
+            listing: tri_state(field("listing")),
+            listing_max_tokens: clamped_int(
+                field("listing_max_tokens"),
+                DEFAULT_LISTING_MAX_TOKENS,
+                LISTING_MAX_TOKENS_MIN,
+                LISTING_MAX_TOKENS_MAX,
+            ),
+            defer_tools: parse_defer_tools(field("defer")),
+        }
+    }
+
+    /// Whether `name` is eligible for deferral behind the bridge
+    /// (Python `is_deferrable_tool_name`): explicitly listed, an `mcp__`
+    /// tool, or a reserved `connectors__` tool. Bridge names never defer
+    /// and unrelated built-ins stay eager. Eligibility ignores the
+    /// `enabled` mode; [`assemble_deferred`] handles `"off"`.
+    pub fn is_deferred(&self, name: &str) -> bool {
+        if BRIDGE_TOOL_NAMES.contains(&name) {
+            return false;
+        }
+        if name.starts_with("mcp__") || name.starts_with("connectors__") {
+            return true;
+        }
+        self.defer_tools.contains(name)
+    }
+
+    /// Per-query hits when the model omits `limit` (already clamped to
+    /// at most [`Self::max_search_limit`]).
+    pub fn search_default_limit(&self) -> usize {
+        self.search_default_limit
+    }
+
+    /// Hard upper bound the model may request via `limit` (per query).
+    pub fn max_search_limit(&self) -> usize {
+        self.max_search_limit
+    }
+}
+
+/// Python `from_raw`'s `defer` handling: an explicit array replaces the
+/// curated default wholesale (entries stringified, trimmed, blanks
+/// dropped; `[]` defers no explicitly listed tool). Absent, null, or a
+/// non-array value falls back to the curated default.
+fn parse_defer_tools(raw_defer: Option<&Value>) -> BTreeSet<String> {
+    match raw_defer {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                Value::Number(number) => Some(number.to_string()),
+                Value::Bool(true) => Some("True".to_string()),
+                Value::Bool(false) => Some("False".to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => default_defer_tools(),
+    }
+}
+
+/// `min(listing_max_tokens, floor(context * threshold_pct / 100))`; when
+/// the context length is unavailable (or zero) the percentage leg is a
+/// fixed 10,000 tokens (Python `listing_token_budget`).
+fn listing_token_budget(config: &ToolSearchConfig, context_length: Option<usize>) -> usize {
+    let pct_leg = match context_length {
+        Some(context) if context > 0 => {
+            (context as f64 * config.threshold_pct / 100.0).floor() as usize
+        }
+        _ => UNKNOWN_CONTEXT_PCT_LEG_TOKENS,
+    };
+    config.listing_max_tokens.min(pct_leg)
+}
+
+/// One OpenAI-style function schema (Python `_bridge_schema`).
+fn bridge_schema(name: &str, description: String, properties: Value, required: &[&str]) -> Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    })
+}
+
+/// `tool_search` bridge description with the listing embedded, framing
+/// per listing form (Python `_search_description`, without the hosted
+/// connectors hint: no connection scope exists at this layer yet).
+fn search_description(deferred_count: usize, listing: Option<&str>, listing_form: &str) -> String {
+    let mut description = if deferred_count > 0 {
+        format!("Search {deferred_count} additional tools that are loaded on demand. ")
+    } else {
+        "Search remote connector tools (email, calendars, issue trackers, and more). ".to_string()
+    };
+    description.push_str(
+        "Send one keyword query per capability you need; returns matching tool names \
+         and descriptions. Then `tool_describe` loads schemas and `tool_call` \
+         invokes. Tools already in your tool list need no search.",
+    );
+    let Some(listing) = listing.filter(|text| !text.is_empty()) else {
+        return description;
+    };
+    if listing_form == "groups" {
+        description.push_str(
+            "\n\nThe servers below are connected and their tools ARE available \
+             through this bridge. For any request in these domains, search \
+             here FIRST — do not claim the capability is unavailable and do \
+             not substitute a generic tool (terminal/browser) without \
+             searching.\n\n",
+        );
+        description.push_str(listing);
+        return description;
+    }
+    description.push_str(
+        "\n\nEvery tool listed below exists: never call it unavailable, and go straight to \
+         `tool_describe` when you see the exact name.",
+    );
+    if listing_form == "mixed" {
+        description.push_str(
+            " For servers marked 'names not listed', the tools exist \
+             too — find them with `tool_search` before \
+             concluding anything is missing.",
+        );
+    }
+    description.push('\n');
+    description.push('\n');
+    description.push_str(listing);
+    description
+}
+
+/// The three bridge tool schemas injected in place of deferred tools, in
+/// `tool_search`, `tool_describe`, `tool_call` order (Python
+/// `bridge_tool_schemas`). `listing` is embedded in the `tool_search`
+/// description; a `None` listing yields the bare bridge.
+fn bridge_tool_schemas(
+    deferred_count: usize,
+    listing: Option<&str>,
+    listing_form: &str,
+) -> Vec<Value> {
+    vec![
+        bridge_schema(
+            TOOL_SEARCH_NAME,
+            search_description(deferred_count, listing, listing_form),
+            serde_json::json!({
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "One query per capability: service + action + object keywords (e.g. ['gmail send email', 'github create issue']), never a question; every word must match tool text. Searched in parallel.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max matches per query (default 5).",
+                },
+            }),
+            &["queries"],
+        ),
+        bridge_schema(
+            TOOL_DESCRIBE_NAME,
+            format!(
+                "Load the full JSON schemas for tools returned by `{TOOL_SEARCH_NAME}`. \
+                 Required before `{TOOL_CALL_NAME}` if a tool's parameters are unknown. \
+                 Batch every schema you need into one call."
+            ),
+            serde_json::json!({
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact tool names (as returned by tool_search). A single string is accepted and treated as one name.",
+                },
+            }),
+            &["names"],
+        ),
+        bridge_schema(
+            TOOL_CALL_NAME,
+            format!(
+                "Invoke deferred tools: `calls` is an array of {{name, arguments}}, one entry per \
+                 invocation (batch independent calls; results come back in order). Arguments match \
+                 the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual."
+            ),
+            serde_json::json!({
+                "calls": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Exact tool name to invoke."},
+                            "arguments": {"type": "object", "description": "Arguments matching the tool schema."},
+                        },
+                        "required": ["name", "arguments"],
+                    },
+                    "description": "One or more independent deferred tool invocations.",
+                },
+            }),
+            &["calls"],
+        ),
+    ]
+}
+
+/// Replace the deferred tools in `original` (the caller's scoped tool
+/// definitions — the only source of callable tools) with the three
+/// bridge schemas, returning the model-visible definitions plus the
+/// deferred-tool catalog (Python `assemble_tool_defs`, local tools only).
+///
+/// Existing bridge definitions are stripped first, so assembly is
+/// idempotent. With `enabled: "off"` or an empty catalog the original
+/// non-bridge definitions pass through unchanged and the catalog is
+/// empty. Otherwise the budgeted catalog listing is embedded in
+/// `tool_search` (bare bridge when `listing: "off"` or the listing does
+/// not fit the budget).
+pub fn assemble_deferred(
+    original: &[Value],
+    config: &ToolSearchConfig,
+    context_length: Option<usize>,
+) -> (Vec<Value>, Vec<CatalogEntry>) {
+    if config.enabled == "off" {
+        // Passthrough: every non-bridge definition, in original order.
+        let passthrough = original
+            .iter()
+            .filter(|definition| {
+                let name = function_block(definition)
+                    .get("name")
+                    .and_then(Value::as_str);
+                !matches!(name, Some(name) if BRIDGE_TOOL_NAMES.contains(&name))
+            })
+            .cloned()
+            .collect();
+        return (passthrough, Vec::new());
+    }
+    let mut visible: Vec<Value> = Vec::new();
+    let mut deferred: Vec<Value> = Vec::new();
+    for definition in original {
+        let name = function_block(definition)
+            .get("name")
+            .and_then(Value::as_str);
+        if let Some(name) = name {
+            if BRIDGE_TOOL_NAMES.contains(&name) {
+                continue;
+            }
+            if config.is_deferred(name) {
+                deferred.push(definition.clone());
+                continue;
+            }
+        }
+        visible.push(definition.clone());
+    }
+    let catalog = build_catalog(&deferred);
+    if catalog.is_empty() {
+        return (visible, Vec::new());
+    }
+    let (listing, listing_form) = if config.listing == "off" {
+        (None, "none".to_string())
+    } else {
+        build_catalog_listing(&catalog, listing_token_budget(config, context_length))
+    };
+    visible.extend(bridge_tool_schemas(
+        catalog.len(),
+        listing.as_deref(),
+        &listing_form,
+    ));
+    (visible, catalog)
+}
+
 impl HermesToolRegistry {
     /// The live deferred-tool catalog over this registry's
     /// definitions (rebuilt statelessly per call, as in Python).
@@ -672,5 +1093,201 @@ mod tests {
         let (text, form) = build_catalog_listing(&catalog, 1);
         assert_eq!(form, "none");
         assert!(text.is_none());
+    }
+
+    fn definition_names(definitions: &[Value]) -> Vec<String> {
+        definitions
+            .iter()
+            .map(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn find_definition<'a>(definitions: &'a [Value], name: &str) -> &'a Value {
+        definitions
+            .iter()
+            .find(|definition| definition["function"]["name"] == json!(name))
+            .unwrap_or_else(|| panic!("definition {name} present"))
+    }
+
+    #[test]
+    fn deferral_auto_replaces_only_deferred_tools() {
+        let config = ToolSearchConfig::from_raw(None);
+        assert!(!config.is_deferred("read_file"));
+        assert!(!config.is_deferred("clarify"));
+        assert!(config.is_deferred("todo_list"));
+        assert!(config.is_deferred("mcp__time__now"));
+        assert!(config.is_deferred("connectors__gmail__send"));
+        assert!(!config.is_deferred("tool_search"));
+        assert!(!config.is_deferred("unrelated_builtin"));
+
+        let original = vec![
+            definition("read_file", "Read a text file."),
+            definition(TOOL_SEARCH_NAME, "Stale bridge definition."),
+            definition("clarify", "Ask the user a question."),
+            definition("todo_list", "Manage the todo list."),
+            definition("mcp__time__now", "Current time from the time server."),
+        ];
+        let (assembled, catalog) = assemble_deferred(&original, &config, Some(200_000));
+        assert_eq!(
+            definition_names(&assembled),
+            [
+                "read_file",
+                "clarify",
+                "tool_search",
+                "tool_describe",
+                "tool_call"
+            ]
+            .map(String::from)
+        );
+        let catalog_names: Vec<&str> = catalog.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(catalog_names, ["todo_list", "mcp__time__now"]);
+        // The stale bridge definition was stripped, not carried through.
+        let search = find_definition(&assembled, TOOL_SEARCH_NAME);
+        let description = search["function"]["description"]
+            .as_str()
+            .expect("described");
+        assert!(description.starts_with("Search 2 additional tools that are loaded on demand."));
+    }
+
+    #[test]
+    fn deferral_off_and_empty_override() {
+        let original = vec![
+            definition("read_file", "Read a text file."),
+            definition("todo_list", "Manage the todo list."),
+            definition("mcp__time__now", "Current time."),
+        ];
+
+        // Legacy `false` disables deferral entirely: passthrough, no bridge.
+        let off = ToolSearchConfig::from_raw(Some(&json!(false)));
+        assert_eq!(off.enabled, "off");
+        let (assembled, catalog) = assemble_deferred(&original, &off, Some(200_000));
+        assert_eq!(
+            definition_names(&assembled),
+            ["read_file", "todo_list", "mcp__time__now"].map(String::from)
+        );
+        assert!(catalog.is_empty());
+
+        // An explicit empty `defer` list replaces the curated default: no core
+        // tool defers, but MCP tools still do (Python `is_deferrable_tool_name`).
+        let empty = ToolSearchConfig::from_raw(Some(&json!({"defer": []})));
+        assert!(!empty.is_deferred("todo_list"));
+        assert!(empty.is_deferred("mcp__time__now"));
+        let core_only = vec![
+            definition("read_file", "Read a text file."),
+            definition("todo_list", "Manage the todo list."),
+        ];
+        let (assembled, catalog) = assemble_deferred(&core_only, &empty, Some(200_000));
+        assert_eq!(
+            definition_names(&assembled),
+            ["read_file", "todo_list"].map(String::from)
+        );
+        assert!(catalog.is_empty());
+        let (assembled, catalog) = assemble_deferred(&original, &empty, Some(200_000));
+        assert_eq!(
+            definition_names(&assembled),
+            [
+                "read_file",
+                "todo_list",
+                "tool_search",
+                "tool_describe",
+                "tool_call"
+            ]
+            .map(String::from)
+        );
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].name, "mcp__time__now");
+    }
+
+    #[test]
+    fn deferral_listing_budget() {
+        let original = vec![
+            definition("read_file", "Read a text file."),
+            definition("todo_list", "Manage the todo list. Extra detail."),
+            definition("mcp__time__now", "Current time from the time server."),
+        ];
+
+        // 0% of any window is a zero budget: bare bridge, no listing text.
+        let zero = ToolSearchConfig::from_raw(Some(&json!({"threshold_pct": 0})));
+        assert_eq!(listing_token_budget(&zero, Some(200_000)), 0);
+        let (assembled, _catalog) = assemble_deferred(&original, &zero, Some(200_000));
+        let search = find_definition(&assembled, TOOL_SEARCH_NAME);
+        let description = search["function"]["description"]
+            .as_str()
+            .expect("described");
+        assert!(description.starts_with("Search 2 additional tools that are loaded on demand."));
+        assert_eq!(
+            description,
+            "Search 2 additional tools that are loaded on demand. \
+             Send one keyword query per capability you need; returns matching tool names \
+             and descriptions. Then `tool_describe` loads schemas and `tool_call` \
+             invokes. Tools already in your tool list need no search."
+        );
+        assert!(!description.contains("Deferred tool catalog"));
+        assert!(!description.contains("todo_list"));
+
+        // A larger window admits the listing under the default 5% / 4000 cap.
+        let config = ToolSearchConfig::from_raw(None);
+        assert_eq!(listing_token_budget(&config, None), 4000);
+        assert_eq!(listing_token_budget(&config, Some(200_000)), 4000);
+        assert_eq!(listing_token_budget(&config, Some(10_000)), 500);
+        let (assembled, _catalog) = assemble_deferred(&original, &config, Some(1_000_000));
+        let search = find_definition(&assembled, TOOL_SEARCH_NAME);
+        let description = search["function"]["description"]
+            .as_str()
+            .expect("described");
+        assert!(description.contains("Every tool listed below exists"));
+        assert!(description.contains("Deferred tool catalog"));
+        assert!(description.contains("- todo_list: Manage the todo list."));
+    }
+
+    #[test]
+    fn deferral_config_clamps_and_aliases() {
+        let config = ToolSearchConfig::from_raw(Some(&json!({
+            "enabled": "yes",
+            "listing": "no",
+            "threshold_pct": 250,
+            "search_default_limit": 99,
+            "max_search_limit": 999,
+            "listing_max_tokens": 10,
+        })));
+        assert_eq!(config.enabled, "on");
+        assert_eq!(config.listing, "off");
+        assert_eq!(config.threshold_pct, 100.0);
+        assert_eq!(config.max_search_limit, 50);
+        assert_eq!(config.search_default_limit, 50);
+        assert_eq!(config.listing_max_tokens, 200);
+
+        let config = ToolSearchConfig::from_raw(Some(&json!({
+            "enabled": "bogus",
+            "threshold_pct": "not-a-number",
+            "max_search_limit": 0,
+            "listing_max_tokens": 999_999,
+        })));
+        assert_eq!(config.enabled, "auto");
+        assert_eq!(config.threshold_pct, 5.0);
+        assert_eq!(config.max_search_limit, 1);
+        assert_eq!(config.search_default_limit, 1);
+        assert_eq!(config.listing_max_tokens, 60_000);
+
+        // Legacy true stays "auto" (only literal false disables).
+        let config = ToolSearchConfig::from_raw(Some(&json!(true)));
+        assert_eq!(config.enabled, "auto");
+    }
+
+    #[test]
+    fn deferral_invalid_and_explicit_defer_lists() {
+        // A scalar `defer` is invalid and falls back to the curated default.
+        let config = ToolSearchConfig::from_raw(Some(&json!({"defer": "todo_list"})));
+        assert!(config.is_deferred("todo_list"));
+
+        // An explicit array replaces the curated default wholesale.
+        let config = ToolSearchConfig::from_raw(Some(&json!({"defer": [" clarify ", ""] })));
+        assert!(config.is_deferred("clarify"));
+        assert!(!config.is_deferred("todo_list"));
     }
 }
