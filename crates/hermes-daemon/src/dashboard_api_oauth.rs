@@ -91,7 +91,7 @@ use base64::Engine as _;
 use hermes_providers::oauth_pkce::{
     ExposeSecret as _, PkceAuthorization, PkceConfig, begin_pkce_manual, parse_pasted_code,
 };
-use hermes_providers::{AuthType, ProviderRegistry};
+use hermes_providers::{AuthType, ProviderProfile, ProviderRegistry};
 use hermes_store::auth_store::{
     codex_refresh_token, read_for_codex_refresh, read_for_codex_save, read_for_credential_save,
     read_for_update as load_auth_store,
@@ -217,18 +217,47 @@ fn curated_catalog() -> Vec<CatalogCard> {
 /// it exists so integrator-registered profiles appear here too.
 fn registry_catalog() -> Vec<CatalogCard> {
     let registry = ProviderRegistry::new();
-    let mut cards = Vec::new();
-    for profile in registry.listed() {
-        // A profile carrying PKCE config is a pkce card whatever
-        // its auth_type (Anthropic stays `api_key` upstream).
-        let flow = if profile.pkce_config().is_some() {
+    registry_catalog_from(&registry.listed())
+}
+
+/// Flow advertised for one registry profile, or `None` when the
+/// profile contributes no OAuth card.
+///
+/// A PKCE config alone is not a wired completion path: no bundled
+/// profile registers a loopback PKCE start/completion hook
+/// (Python `ProviderProfile.start_pkce_login` defaults to `None`),
+/// and this daemon starts no bundled loopback handler. The one
+/// wired path is Anthropic's manual paste (fixed vendor redirect,
+/// pasted `code#state`, saved by `save_anthropic_pkce_credentials`
+/// via the start/submit handlers), so only an Anthropic profile
+/// carrying that manual-paste config advertises `pkce`. Every
+/// other PKCE-carrying profile — loopback-shaped or manual-shaped
+/// — advertises `external` rather than a runnable start this
+/// daemon would refuse. The loopback engine stays available to a
+/// future provider that supplies a real start and completion hook.
+fn registry_flow(profile: &ProviderProfile) -> Option<&'static str> {
+    if let Some(config) = profile.pkce_config() {
+        let wired_manual_pkce = profile.name == "anthropic"
+            && config.is_manual_paste()
+            && !config.client_id.trim().is_empty();
+        return Some(if wired_manual_pkce {
             "pkce"
         } else {
-            match profile.auth_type {
-                AuthType::OauthDeviceCode => "device_code",
-                AuthType::OauthExternal | AuthType::ExternalProcess => "external",
-                _ => continue,
-            }
+            "external"
+        });
+    }
+    match profile.auth_type {
+        AuthType::OauthDeviceCode => Some("device_code"),
+        AuthType::OauthExternal | AuthType::ExternalProcess => Some("external"),
+        _ => None,
+    }
+}
+
+fn registry_catalog_from(profiles: &[ProviderProfile]) -> Vec<CatalogCard> {
+    let mut cards = Vec::new();
+    for profile in profiles {
+        let Some(flow) = registry_flow(profile) else {
+            continue;
         };
         let cli_command = if profile.auth_type == AuthType::ExternalProcess
             && !profile.process_command.is_empty()
@@ -3802,6 +3831,97 @@ mod tests {
         assert_eq!(
             find(&providers, "anthropic")["disconnect_hint"],
             Value::Null
+        );
+    }
+
+    #[test]
+    fn bundled_oauth_never_selects_loopback_pkce() {
+        use hermes_providers::{PkceProfileConfig, ProviderProfile};
+
+        fn pkce_profile(name: &str, manual_redirect_uri: Option<&str>) -> ProviderProfile {
+            let mut profile = ProviderProfile::new(name);
+            profile.pkce = Some(PkceProfileConfig {
+                client_id: "fixture-client".to_owned(),
+                auth_url: "https://auth.example.com/authorize".to_owned(),
+                token_url: "https://auth.example.com/token".to_owned(),
+                manual_redirect_uri: manual_redirect_uri.map(str::to_owned),
+                ..PkceProfileConfig::default()
+            });
+            profile
+        }
+
+        fn flow_of<'a>(cards: &'a [CatalogCard], id: &str) -> Option<&'a str> {
+            cards.iter().find(|c| c.id == id).map(|c| c.flow)
+        }
+
+        // Curated cards keep their wired flows: the four device-code
+        // starters, Qwen and Claude Code external, and Anthropic
+        // alone on its manual-paste PKCE path.
+        let curated = curated_catalog();
+        assert_eq!(flow_of(&curated, "nous"), Some("device_code"));
+        assert_eq!(flow_of(&curated, "openai-codex"), Some("device_code"));
+        assert_eq!(flow_of(&curated, "minimax-oauth"), Some("device_code"));
+        assert_eq!(flow_of(&curated, "xai-oauth"), Some("device_code"));
+        assert_eq!(flow_of(&curated, "qwen-oauth"), Some("external"));
+        assert_eq!(flow_of(&curated, "claude-code"), Some("external"));
+        assert_eq!(flow_of(&curated, "anthropic"), Some("pkce"));
+        assert_eq!(
+            curated.iter().filter(|c| c.flow == "pkce").count(),
+            1,
+            "Anthropic alone advertises pkce"
+        );
+
+        // The real bundled registry likewise advertises no loopback
+        // PKCE start: Anthropic is its only PKCE carrier.
+        let real = registry_catalog();
+        let pkce_ids: Vec<&str> = real
+            .iter()
+            .filter(|c| c.flow == "pkce")
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(pkce_ids, ["anthropic"], "registry pkce cards: {pkce_ids:?}");
+
+        // Fixture profiles: a PKCE config alone is not a wired
+        // completion path. Loopback-shaped and manual-paste-shaped
+        // configs without the Anthropic writer must advertise
+        // external, never a runnable generic pkce start.
+        let manual_uri = Some("https://console.example.com/oauth/code/callback");
+        fn card_flow(profile: &ProviderProfile) -> Option<&'static str> {
+            registry_catalog_from(std::slice::from_ref(profile))
+                .first()
+                .map(|c| c.flow)
+        }
+
+        assert_eq!(
+            card_flow(&pkce_profile("fixture-loopback", None)),
+            Some("external"),
+            "loopback PKCE config with no wired handler is external"
+        );
+        assert_eq!(
+            card_flow(&pkce_profile("fixture-manual", manual_uri)),
+            Some("external"),
+            "manual PKCE config without a writer is external"
+        );
+        assert_eq!(
+            card_flow(&pkce_profile("anthropic", manual_uri)),
+            Some("pkce"),
+            "Anthropic manual paste keeps its wired pkce flow"
+        );
+        assert_eq!(
+            card_flow(&pkce_profile("anthropic", None)),
+            Some("external"),
+            "a loopback-shaped Anthropic config is never advertised as pkce"
+        );
+        let mut device = ProviderProfile::new("fixture-device");
+        device.auth_type = AuthType::OauthDeviceCode;
+        assert_eq!(card_flow(&device), Some("device_code"));
+        let mut external = ProviderProfile::new("fixture-external");
+        external.auth_type = AuthType::OauthExternal;
+        assert_eq!(card_flow(&external), Some("external"));
+        assert_eq!(
+            card_flow(&ProviderProfile::new("fixture-plain")),
+            None,
+            "non-OAuth profile without PKCE config contributes no card"
         );
     }
 
