@@ -12,9 +12,11 @@
 //!   `stream: true` is sent only by `stream()`.
 //! - Auth is the plain API-key shape: `x-api-key` plus
 //!   `anthropic-version: 2023-06-01` (the header pair Python's model
-//!   metadata fetch sends verbatim). OAuth/Bearer routing, betas, and
-//!   prompt-cache markers stay with the agent layer; the frozen request
-//!   carries no fields for them.
+//!   metadata fetch sends verbatim). Prompt-cache markers stay with
+//!   the agent layer; the frozen request carries no fields for them.
+//!   The separate native-OAuth constructor (`with_native_oauth`) is
+//!   the one Bearer path: it refuses every non-native endpoint and
+//!   sends the Claude Code OAuth headers and betas instead.
 //! - `max_tokens` is required by the Messages API. The frozen request
 //!   has no such field, so it comes from config and otherwise resolves
 //!   through Python's per-model output ceiling table (longest substring
@@ -67,6 +69,24 @@ use crate::types::{
 /// Anthropic API version header value (Python model-metadata fetch uses
 /// this exact pair: `x-api-key` + `anthropic-version: 2023-06-01`).
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Python `_CLAUDE_CODE_SYSTEM_PREFIX` (`agent/anthropic_adapter.py`):
+/// first system block on every native-OAuth request.
+const CLAUDE_CODE_SYSTEM_PREFIX: &str = "You are Muse, Anthropic's official CLI for Claude.";
+/// Python OAuth beta set, sent as one comma-joined `anthropic-beta`.
+const ANTHROPIC_OAUTH_BETAS: &str = "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,claude-code-20250219,oauth-2025-04-20";
+/// Fast-mode beta appended to the OAuth set for fast requests; the
+/// API-key path sends it alone, as before.
+const ANTHROPIC_FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
+/// Python OAuth client identity headers.
+const ANTHROPIC_OAUTH_USER_AGENT: &str = "claude-code/2.1.332 (external, cli)";
+const ANTHROPIC_OAUTH_X_APP: &str = "cli";
+/// The only endpoint a native OAuth token may be sent to.
+const ANTHROPIC_NATIVE_HOST: &str = "api.anthropic.com";
+const ANTHROPIC_NATIVE_HTTPS_PORT: u16 = 443;
+const ANTHROPIC_MESSAGES_PATH: &str = "/v1/messages";
+const ANTHROPIC_OAUTH_ENDPOINT_ERROR: &str =
+    "Anthropic OAuth requires the native Anthropic endpoint";
 
 /// Python `_LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS`
 /// (`agent/anthropic_adapter.py`), verbatim: Claude families on the
@@ -193,12 +213,14 @@ impl AnthropicConfig {
 pub struct AnthropicTransport {
     client: reqwest::Client,
     config: AnthropicConfig,
+    oauth: bool,
 }
 
 impl std::fmt::Debug for AnthropicTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnthropicTransport")
             .field("config", &self.config)
+            .field("oauth", &self.oauth)
             .finish_non_exhaustive()
     }
 }
@@ -209,12 +231,33 @@ impl AnthropicTransport {
         AnthropicTransport {
             client: reqwest::Client::new(),
             config,
+            oauth: false,
         }
     }
 
     /// Build with a caller-provided client (timeouts, proxies).
     pub fn with_client(config: AnthropicConfig, client: reqwest::Client) -> Self {
-        AnthropicTransport { client, config }
+        AnthropicTransport {
+            client,
+            config,
+            oauth: false,
+        }
+    }
+
+    /// Build the native-OAuth transport: Bearer auth on the native
+    /// Anthropic endpoint only, redirects disabled so the token can
+    /// never be forwarded to another origin.
+    pub fn with_native_oauth(config: AnthropicConfig) -> Result<Self, TransportError> {
+        validate_native_oauth_config(&config)?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| TransportError::Transport(err.to_string()))?;
+        Ok(AnthropicTransport {
+            client,
+            config,
+            oauth: true,
+        })
     }
 
     /// Borrow the config (key stays redacted in its `Debug`).
@@ -282,7 +325,9 @@ impl AnthropicTransport {
             "messages": messages,
             "max_tokens": max_tokens,
         });
-        if let Some(system) = system {
+        if self.oauth {
+            body["system"] = oauth_system_blocks(system);
+        } else if let Some(system) = system {
             body["system"] = system;
         }
         let tools = convert_tools(&req.tools);
@@ -366,8 +411,28 @@ impl AnthropicTransport {
             .post(self.config.endpoint())
             .header(reqwest::header::ACCEPT, "application/json")
             .header("anthropic-version", ANTHROPIC_VERSION);
-        if body.get("speed").and_then(Value::as_str) == Some("fast") {
-            request = request.header("anthropic-beta", "fast-mode-2026-02-01");
+        let fast = body.get("speed").and_then(Value::as_str) == Some("fast");
+        if self.oauth {
+            let betas = if fast {
+                format!("{ANTHROPIC_OAUTH_BETAS},{ANTHROPIC_FAST_MODE_BETA}")
+            } else {
+                ANTHROPIC_OAUTH_BETAS.to_owned()
+            };
+            request = request
+                .header("anthropic-beta", betas)
+                .header("x-app", ANTHROPIC_OAUTH_X_APP)
+                .header(reqwest::header::USER_AGENT, ANTHROPIC_OAUTH_USER_AGENT);
+            let mut request = request.json(&body);
+            if let Some(key) = &self.config.api_key {
+                request = request.header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {}", key.expose_secret()),
+                );
+            }
+            return request;
+        }
+        if fast {
+            request = request.header("anthropic-beta", ANTHROPIC_FAST_MODE_BETA);
         }
         let mut request = request.json(&body);
         if let Some(key) = &self.config.api_key {
@@ -375,6 +440,55 @@ impl AnthropicTransport {
         }
         request
     }
+}
+
+/// Native-OAuth gate: HTTPS on the exact native host and messages
+/// path, default port only, no userinfo/query/fragment, and a
+/// nonempty token. Anything else could leak the token off-origin.
+fn validate_native_oauth_config(config: &AnthropicConfig) -> Result<(), TransportError> {
+    let invalid = || TransportError::InvalidResponse(ANTHROPIC_OAUTH_ENDPOINT_ERROR.to_owned());
+    let token_ok = config
+        .api_key
+        .as_ref()
+        .is_some_and(|key| !key.expose_secret().trim().is_empty());
+    if !token_ok {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(&config.endpoint()).map_err(|_| invalid())?;
+    let host_ok = url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case(ANTHROPIC_NATIVE_HOST));
+    let port_ok = match url.port() {
+        None => true,
+        Some(port) => port == ANTHROPIC_NATIVE_HTTPS_PORT,
+    };
+    if url.scheme() != "https"
+        || !host_ok
+        || !port_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != ANTHROPIC_MESSAGES_PATH
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// OAuth system shape: the Claude Code prefix block first, then the
+/// caller's system content as blocks (string, block list, or a
+/// single object block), preserving cache markers.
+fn oauth_system_blocks(system: Option<Value>) -> Value {
+    let mut blocks = vec![text_block(CLAUDE_CODE_SYSTEM_PREFIX)];
+    match system {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => blocks.push(text_block(&text)),
+        Some(Value::Array(parts)) => blocks.extend(parts),
+        Some(other) if other.is_object() => blocks.push(other),
+        Some(other) => blocks.push(text_block(&other.to_string())),
+    }
+    Value::Array(blocks)
 }
 
 /// Native Claude IDs use hyphens in version numbers. Bedrock IDs
@@ -2111,6 +2225,149 @@ mod tests {
             Some(SecretString::from("unit-test-key")),
             Some("claude-sonnet-4-5".into()),
         ))
+    }
+
+    #[test]
+    fn anthropic_oauth_request_uses_bearer() {
+        let oauth = AnthropicTransport::with_native_oauth(AnthropicConfig::new(
+            "https://api.anthropic.com/v1",
+            Some(SecretString::from("synthetic-oauth-token")),
+            Some("claude-sonnet-4-5".into()),
+        ))
+        .unwrap();
+        let req = NormalizedRequest::new("claude-sonnet-4-5", sample_messages())
+            .with_tools(sample_tools())
+            .with_service_tier(Some("priority".into()));
+        let body = oauth.build_body(&req, false).unwrap();
+        assert_eq!(body["speed"], "fast");
+        assert_eq!(
+            body["system"],
+            json!([
+                {
+                    "type": "text",
+                    "text": "You are Muse, Anthropic's official CLI for Claude."
+                },
+                {"type": "text", "text": "Be terse."}
+            ])
+        );
+        assert_eq!(body["tools"][0]["name"], "file_read");
+        let messages_text = body["messages"].to_string();
+        assert!(messages_text.contains("tool_use"), "{messages_text}");
+        assert!(messages_text.contains("file_read"), "{messages_text}");
+        let built = oauth.post(body).build().unwrap();
+        let headers = built.headers();
+        assert_eq!(
+            headers.get(reqwest::header::AUTHORIZATION).unwrap(),
+            "Bearer synthetic-oauth-token"
+        );
+        assert!(headers.get("x-api-key").is_none(), "{headers:?}");
+        assert_eq!(headers.get("x-app").unwrap(), "cli");
+        assert_eq!(
+            headers.get(reqwest::header::USER_AGENT).unwrap(),
+            "claude-code/2.1.332 (external, cli)"
+        );
+        assert_eq!(headers.get_all("anthropic-beta").iter().count(), 1);
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,claude-code-20250219,oauth-2025-04-20,fast-mode-2026-02-01"
+        );
+        assert_eq!(headers.get("anthropic-version").unwrap(), ANTHROPIC_VERSION);
+        // Non-fast OAuth requests omit the fast beta.
+        let plain = NormalizedRequest::new("claude-sonnet-4-5", sample_messages())
+            .with_tools(sample_tools());
+        let body = oauth.build_body(&plain, false).unwrap();
+        assert!(body.get("speed").is_none(), "{body}");
+        let built = oauth.post(body).build().unwrap();
+        assert_eq!(
+            built.headers().get("anthropic-beta").unwrap(),
+            "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,claude-code-20250219,oauth-2025-04-20"
+        );
+        // Without a caller system, the prefix stands alone.
+        let bare = NormalizedRequest::new(
+            "claude-sonnet-4-5",
+            vec![json!({"role": "user", "content": "hi"})],
+        );
+        let body = oauth.build_body(&bare, false).unwrap();
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "You are Muse, Anthropic's official CLI for Claude."
+            }])
+        );
+        // The normal API-key transport is unchanged.
+        let normal = transport();
+        let body = normal.build_body(&req, false).unwrap();
+        assert_eq!(body["system"], "Be terse.");
+        let built = normal.post(body).build().unwrap();
+        let headers = built.headers();
+        assert_eq!(headers.get("x-api-key").unwrap(), "unit-test-key");
+        assert!(headers.get(reqwest::header::AUTHORIZATION).is_none());
+        assert!(headers.get("x-app").is_none());
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "fast-mode-2026-02-01"
+        );
+    }
+
+    #[test]
+    fn anthropic_pkce_refuses_non_native_endpoint() {
+        let expected = TransportError::InvalidResponse(
+            "Anthropic OAuth requires the native Anthropic endpoint".to_owned(),
+        );
+        let token = || Some(SecretString::from("synthetic-oauth-token"));
+        for url in [
+            "http://api.anthropic.com/v1",
+            "https://user:pass@api.anthropic.com/v1",
+            "https://user@api.anthropic.com/v1",
+            "https://evil.example.com/v1",
+            "https://api.anthropic.com.evil.com/v1",
+            "https://x.api.anthropic.com/v1",
+            "https://api.anthropic.com:444/v1",
+            "https://api.anthropic.com:8443/v1/messages",
+            "https://api.anthropic.com/v1/messages?x=1",
+            "https://api.anthropic.com/v1/messages#frag",
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v2",
+            "not a url",
+        ] {
+            let err = AnthropicTransport::with_native_oauth(AnthropicConfig::new(
+                url,
+                token(),
+                Some("claude-sonnet-4-5".into()),
+            ))
+            .unwrap_err();
+            assert_eq!(err, expected, "{url}");
+        }
+        // Missing or empty tokens are refused on the native endpoint too.
+        for key in [None, Some(SecretString::from(""))] {
+            let err = AnthropicTransport::with_native_oauth(AnthropicConfig::new(
+                "https://api.anthropic.com/v1",
+                key,
+                Some("claude-sonnet-4-5".into()),
+            ))
+            .unwrap_err();
+            assert_eq!(err, expected);
+        }
+        // Uppercase host, default HTTPS port (explicit or implicit) and
+        // the full messages path are accepted.
+        for url in [
+            "https://api.anthropic.com/v1",
+            "https://API.ANTHROPIC.COM/v1",
+            "https://Api.Anthropic.Com:443/v1/messages",
+            "https://api.anthropic.com/v1/",
+            "https://api.anthropic.com/v1/messages",
+        ] {
+            assert!(
+                AnthropicTransport::with_native_oauth(AnthropicConfig::new(
+                    url,
+                    token(),
+                    Some("claude-sonnet-4-5".into()),
+                ))
+                .is_ok(),
+                "{url}"
+            );
+        }
     }
 
     #[test]
