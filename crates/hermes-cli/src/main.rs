@@ -31059,6 +31059,15 @@ mod tests {
         std::fs::write(repo.join("file.txt"), "hello\n").expect("seed file");
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "seed"]);
+        // The fixture must resolve to itself, never to an enclosing
+        // checkout when TMPDIR sits inside one.
+        let toplevel =
+            git_capture(&repo, &["rev-parse", "--show-toplevel"]).expect("toplevel resolves");
+        assert_eq!(
+            std::fs::canonicalize(&toplevel).expect("toplevel canonicalizes"),
+            std::fs::canonicalize(&repo).expect("repo canonicalizes"),
+            "fixture toplevel must be the fixture repo"
+        );
         let wt_path = create_chat_worktree_in(&repo).expect("worktree created");
         assert!(
             wt_path.starts_with(repo.join(".worktrees")),
@@ -31077,14 +31086,10 @@ mod tests {
         assert!(branches.contains("hermes/hermes-"), "{branches}");
         let gitignore = std::fs::read_to_string(repo.join(".gitignore")).expect("gitignore");
         assert!(gitignore.contains(".worktrees/"), "{gitignore}");
-        // Outside a repository: the named upstream refusal.
-        let plain = dir.path().join("plain");
-        std::fs::create_dir_all(&plain).expect("plain dir");
-        let err = create_chat_worktree_in(&plain).expect_err("outside repo refuses");
-        assert!(
-            err.contains("requires being inside a git repository"),
-            "{err}"
-        );
+        // The outside-repository refusal lives in the integration
+        // test `worktree_outside_fixture_repo_refuses_without_changing_outer_gitignore`:
+        // a plain subdirectory here would discover an enclosing
+        // checkout when TMPDIR is nested inside one and mutate it.
     }
 
     #[test]

@@ -2299,3 +2299,104 @@ fn backup_zip_e2e_under_temp_home() {
     // bytes only via the lock/report surface above; the unit
     // readback test covers member-level exclusion).
 }
+
+#[test]
+fn worktree_outside_fixture_repo_refuses_without_changing_outer_gitignore() {
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Hermes Test")
+            .env("GIT_AUTHOR_EMAIL", "test@localhost")
+            .env("GIT_COMMITTER_NAME", "Hermes Test")
+            .env("GIT_COMMITTER_EMAIL", "test@localhost")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let outer = root.path().join("outer");
+    let scratch = outer.join("scratch");
+    let plain = scratch.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    git(&outer, &["init", "-q"]);
+    let sentinel: &[u8] = b"sentinel-outer-gitignore\n";
+    std::fs::write(outer.join(".gitignore"), sentinel).unwrap();
+    std::fs::write(outer.join("file.txt"), "hello\n").unwrap();
+    git(&outer, &["add", "."]);
+    git(&outer, &["commit", "-q", "-m", "seed"]);
+
+    // Control: without a ceiling, plain discovers the fixture outer
+    // repo, so an unceilinged run would write the outer .gitignore.
+    let toplevel = git(&plain, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(
+        std::fs::canonicalize(&toplevel).unwrap(),
+        std::fs::canonicalize(&outer).unwrap(),
+        "fixture discovery must resolve to the outer repo"
+    );
+
+    let hermes_home = root.path().join("hermes-home");
+    std::fs::create_dir_all(&hermes_home).unwrap();
+    let ceiling = std::fs::canonicalize(&scratch).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hermes-agent"))
+        .args(["chat", "--worktree", "--oneshot", "hello"])
+        .current_dir(&plain)
+        .env("HOME", &hermes_home)
+        .env("HERMES_HOME", &hermes_home)
+        .env("PORT_GATEWAY", "0")
+        .env("PORT_DASHBOARD", "0")
+        .env("PORT_TUI_WS", "0")
+        .env("GIT_CEILING_DIRECTORIES", &ceiling)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("HERMES_LLM_API_KEY")
+        .env_remove("HERMES_LLM_BASE_URL")
+        .env_remove("HERMES_LLM_MODEL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run hermes binary");
+
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("requires being inside a git repository"),
+        "got: {}",
+        stderr(&out)
+    );
+    assert!(
+        !stdout(&out).contains("Worktree created"),
+        "got: {}",
+        stdout(&out)
+    );
+    assert_eq!(
+        std::fs::read(outer.join(".gitignore")).unwrap(),
+        sentinel,
+        "outer .gitignore must be byte-identical after the refusal"
+    );
+    assert!(
+        !outer.join(".worktrees").exists(),
+        "no worktree tree may be created under the outer repo"
+    );
+}
