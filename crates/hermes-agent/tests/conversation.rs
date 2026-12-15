@@ -874,7 +874,11 @@ mod provider_tool_wire {
 
     // https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
     fn validate_chat(body: &Value) -> Exchanges {
-        fields(body, &["model", "stream", "messages", "tools"], &[]);
+        fields(
+            body,
+            &["model", "stream", "messages", "tools"],
+            &["stream_options"],
+        );
         let definition = &body["tools"][0];
         fields(definition, &["type", "function"], &[]);
         assert_eq!(definition["type"], "function");
