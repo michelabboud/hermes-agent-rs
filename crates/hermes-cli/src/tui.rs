@@ -2065,14 +2065,17 @@ impl App {
                         CronWorkEvent::Started(Err(format!("Cron claim task failed: {error}")))
                     }
                     Err(error) => {
-                        CronWorkEvent::Notice(vec![format!("Cron mutation task failed: {error}")])
+                        CronWorkEvent::Notice(vec![format!("Cron work task failed: {error}")])
                     }
                 }
             })
             .id()
     }
 
-    fn run_cron_mutation(&mut self, work: impl FnOnce() -> Vec<String> + Send + 'static) {
+    /// Queue a notice-producing cron read or mutation so slash
+    /// output stays in submission order. Runs inline when no
+    /// worker set exists.
+    fn run_cron_notice_work(&mut self, work: impl FnOnce() -> Vec<String> + Send + 'static) {
         if self.cron_work.is_some() {
             self.queue_cron_work(false, move || CronWorkEvent::Notice(work()));
         } else {
@@ -9177,7 +9180,7 @@ fn cron_add(app: &mut App, ctx: &ChatContext, rest: &str) {
         }
     };
     let home = ctx.profile_home.clone();
-    app.run_cron_mutation(move || {
+    app.run_cron_notice_work(move || {
         match super::cron_add_job(
             &home,
             schedule,
@@ -9219,7 +9222,7 @@ fn cron_mutate(app: &mut App, ctx: &ChatContext, action: &str, rest: &str) {
     let home = ctx.profile_home.clone();
     let canonical = canonical.to_owned();
     let token = token.to_owned();
-    app.run_cron_mutation(move || {
+    app.run_cron_notice_work(move || {
         vec![match super::cron_mutate_job(&home, &canonical, &token) {
             Ok(line) | Err(line) => line,
         }]
@@ -9465,7 +9468,7 @@ fn cron_edit(app: &mut App, ctx: &ChatContext, rest: &str) {
         return;
     }
     let home = ctx.profile_home.clone();
-    app.run_cron_mutation(move || match super::cron_update_job(&home, &token, &spec) {
+    app.run_cron_notice_work(move || match super::cron_update_job(&home, &token, &spec) {
         Ok(line) if origin_mapped => vec![
             line,
             "note: deliver 'origin' mapped to local in this build; origin delivery is not wired"
@@ -9595,7 +9598,7 @@ fn suggestions_error_line(e: &hermes_cron::CronError) -> String {
 fn suggestions_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     let home = ctx.profile_home.clone();
     let arg = arg.to_owned();
-    app.run_cron_mutation(move || suggestions_lines(&home, &arg));
+    app.run_cron_notice_work(move || suggestions_lines(&home, &arg));
 }
 
 fn suggestions_lines(home: &Path, arg: &str) -> Vec<String> {
@@ -9808,7 +9811,7 @@ fn blueprint_command(app: &mut App, ctx: &ChatContext, arg: &str) {
         };
     let home = ctx.profile_home.clone();
     let title = bp.title;
-    app.run_cron_mutation(move || {
+    app.run_cron_notice_work(move || {
         let store = match hermes_cron::CronStore::open_interactive(&home.join("cron.db")) {
             Ok(store) => store,
             Err(e) => return vec![format!("Cannot open cron store: {e}. Nothing was changed.")],
@@ -16644,7 +16647,8 @@ fn handle_tui_command(
             let rest = parts.next().map(str::trim).unwrap_or("");
             match verb.as_str() {
                 "" | "list" | "ls" | "overview" => {
-                    app.push_system(&cron_lines(&ctx.profile_home));
+                    let home = ctx.profile_home.clone();
+                    app.run_cron_notice_work(move || cron_lines(&home));
                 }
                 "add" | "create" => cron_add(app, ctx, rest),
                 "pause" | "resume" | "delete" | "remove" | "rm" => {
@@ -26217,6 +26221,60 @@ mod tests {
             .unwrap();
         assert!(row.claim_token.is_none());
         assert_eq!(row.last_status.as_deref(), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn slash_cron_list_observes_queued_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(dir.path());
+        let db = dir.path().join("cron.db");
+        let job_id = {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test job",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+                .id
+        };
+        let mut app = App::new("default");
+        app.cron_work = Some(tokio::task::JoinSet::new());
+        let held = hermes_cron::try_acquire_writer_lock(&db).unwrap();
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, &format!("/cron pause {job_id}")),
+            SlashOutcome::Handled
+        ));
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/cron list"),
+            SlashOutcome::Handled
+        ));
+        assert!(
+            !joined(&app).contains("Cron jobs"),
+            "list must wait for the queued pause: {}",
+            joined(&app)
+        );
+        drop(held);
+        while let Some(event) = app.cron_work.as_mut().unwrap().join_next().await {
+            match event {
+                Ok(CronWorkEvent::Notice(lines)) => app.push_system(&lines),
+                Ok(CronWorkEvent::Started(_)) => panic!("unexpected cron claim event"),
+                Err(error) => panic!("cron work task failed: {error}"),
+            }
+        }
+        let text = joined(&app);
+        assert!(text.contains("Paused job"), "{text}");
+        assert!(text.contains(", paused,"), "{text}");
+        assert!(!text.contains(", scheduled,"), "{text}");
+        let row = hermes_cron::CronReader::open(&db)
+            .unwrap()
+            .get_job(&job_id)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(row.state, hermes_cron::JobState::Paused));
     }
 
     #[test]
