@@ -252,25 +252,35 @@ pub(super) fn recovery_pending(home: &Path) -> Result<bool, ConfigError> {
     Ok(false)
 }
 
-fn cleanup_aux_artifacts(home: &Path) -> std::io::Result<()> {
+fn cleanup_aux_artifacts(
+    home: &Path,
+    mut sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // In a no-manifest legacy generation, remove all staged files before
     // the backups so another crash cannot make a backup authoritative again.
     for name in AUX_PAIR_NAMES {
         remove_aux_artifact(&home.join(aux_staged_name(name)))?;
     }
-    sync_aux_dir(home)?;
+    sync_dir(home)?;
     for name in AUX_PAIR_NAMES {
         remove_aux_artifact(&home.join(aux_backup_name(name)))?;
         remove_aux_artifact(&home.join(aux_rollback_name(name)))?;
     }
     remove_aux_artifact(&home.join(AUX_MANIFEST_TEMP))?;
-    sync_aux_dir(home)?;
+    sync_dir(home)?;
     remove_aux_artifact(&home.join(AUX_MANIFEST_NAME))?;
-    sync_aux_dir(home)
+    sync_dir(home)
 }
 
 /// Recover an interrupted publish under the exclusive config flock.
 pub(super) fn recover_aux_pair_artifacts(home: &Path) -> Result<(), ConfigError> {
+    recover_aux_pair_artifacts_with_sync_dir(home, sync_aux_dir)
+}
+
+fn recover_aux_pair_artifacts_with_sync_dir(
+    home: &Path,
+    sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), ConfigError> {
     if !recovery_pending(home)? {
         return Ok(());
     }
@@ -301,7 +311,7 @@ pub(super) fn recover_aux_pair_artifacts(home: &Path) -> Result<(), ConfigError>
             }
         }
     }
-    cleanup_aux_artifacts(home)
+    cleanup_aux_artifacts(home, sync_dir)
         .map_err(|e| aux_recovery_err(home, format!("clean generation: {e}")))
 }
 
@@ -365,6 +375,24 @@ pub(super) fn publish_aux_pair(
     config_bytes: &[u8],
     modes: [Option<u32>; 2],
     fail_second_rename: bool,
+) -> Result<(), ConfigError> {
+    publish_aux_pair_with_sync_dir(
+        home,
+        env_bytes,
+        config_bytes,
+        modes,
+        fail_second_rename,
+        sync_aux_dir,
+    )
+}
+
+fn publish_aux_pair_with_sync_dir(
+    home: &Path,
+    env_bytes: &[u8],
+    config_bytes: &[u8],
+    modes: [Option<u32>; 2],
+    fail_second_rename: bool,
+    sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(), ConfigError> {
     let mut generation = AuxGeneration {
         generation: aux_generation_id(),
@@ -443,7 +471,7 @@ pub(super) fn publish_aux_pair(
             message,
         });
     }
-    if let Err(error) = cleanup_aux_artifacts(home) {
+    if let Err(error) = cleanup_aux_artifacts(home, sync_dir) {
         eprintln!(
             "warning: auxiliary configuration was published in {}, but generation cleanup failed: {error}. Cleanup will retry on the next config lock acquire.",
             home.display()
@@ -484,6 +512,60 @@ mod tests {
         assert_no_aux_artifacts(home);
         assert_eq!(std::fs::read(home.join(".env")).unwrap(), env);
         assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), config);
+    }
+
+    #[test]
+    fn committed_aux_publish_succeeds_when_cleanup_dir_sync_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let old_env: &[u8] = b"HERMES_AUX_VISION_API_KEY=old-test-key-value\n";
+        let old_config: &[u8] = b"auxiliary:\n  vision:\n    provider: anthropic\n";
+        std::fs::write(home.join(".env"), old_env).expect("seed env");
+        std::fs::write(home.join("config.yaml"), old_config).expect("seed config");
+        let lock = ConfigWriteLock::acquire(home).expect("lock profile");
+        let new_env: &[u8] = b"HERMES_AUX_VISION_API_KEY=new-test-key-value\n";
+        let new_config: &[u8] = b"auxiliary:\n  vision:\n    provider: google\n";
+        let cleanup_syncs = std::cell::Cell::new(0_usize);
+        publish_aux_pair_with_sync_dir(
+            home,
+            new_env,
+            new_config,
+            [None; 2],
+            false,
+            |path: &Path| {
+                let call = cleanup_syncs.get() + 1;
+                cleanup_syncs.set(call);
+                if call == 1 {
+                    Err(std::io::Error::other(
+                        "injected cleanup directory sync failure",
+                    ))
+                } else {
+                    sync_aux_dir(path)
+                }
+            },
+        )
+        .expect("committed publish");
+        assert_eq!(cleanup_syncs.get(), 1);
+        assert_eq!(std::fs::read(home.join(".env")).unwrap(), new_env);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), new_config);
+        assert!(
+            read_aux_manifest(home)
+                .unwrap()
+                .is_some_and(|generation| { generation.phase == AuxPhase::Committed })
+        );
+        assert!(
+            home.join(aux_backup_name(".env")).exists(),
+            "committed debris retained"
+        );
+        assert!(
+            home.join(aux_backup_name("config.yaml")).exists(),
+            "committed debris retained"
+        );
+        drop(lock);
+        let _recovered = ConfigWriteLock::acquire(home).expect("retry cleanup on fresh acquire");
+        assert_no_aux_artifacts(home);
+        assert_eq!(std::fs::read(home.join(".env")).unwrap(), new_env);
+        assert_eq!(std::fs::read(home.join("config.yaml")).unwrap(), new_config);
     }
 
     /// Pair publish (G): a failure between the two renames (fault
