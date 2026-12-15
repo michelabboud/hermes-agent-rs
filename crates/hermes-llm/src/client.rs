@@ -419,6 +419,9 @@ fn chat_messages(messages: &[Value], mistral_ids: bool) -> Vec<Value> {
             && let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut)
         {
             for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                // Responses replay positions are private bookkeeping and
+                // never belong on the Chat Completions wire.
+                call.remove("_codex_output_index");
                 let raw = call.get("id").unwrap_or(&Value::Null);
                 let id = if mistral_ids {
                     pairs.call_mistral(raw)

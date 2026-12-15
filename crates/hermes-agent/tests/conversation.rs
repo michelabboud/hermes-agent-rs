@@ -1574,7 +1574,7 @@ mod provider_tool_wire {
                 .unwrap()
                 .pop_front()
                 .expect("unexpected stream");
-            let (events, usage, error) = match self.provider {
+            let (events, usage, error, mut codex_decoder) = match self.provider {
                 Provider::Chat(_) => {
                     let mut decoder = hermes_llm::SseAccumulator::new();
                     let mut events = decoder.push_bytes(frames.as_bytes());
@@ -1583,6 +1583,7 @@ mod provider_tool_wire {
                         events,
                         decoder.usage().cloned(),
                         decoder.stream_error().map(str::to_owned),
+                        None,
                     )
                 }
                 Provider::Messages(_) => {
@@ -1593,17 +1594,17 @@ mod provider_tool_wire {
                         events,
                         decoder.usage().cloned(),
                         decoder.stream_error().map(str::to_owned),
+                        None,
                     )
                 }
                 Provider::Responses(_) => {
                     let mut decoder = hermes_llm::CodexStreamAccumulator::new(HashMap::new());
+                    decoder.enable_reasoning_capture();
                     let mut events = decoder.push_bytes(frames.as_bytes());
                     events.extend(decoder.finish());
-                    (
-                        events,
-                        decoder.usage().cloned(),
-                        decoder.stream_error().map(str::to_owned),
-                    )
+                    let usage = decoder.usage().cloned();
+                    let error = decoder.stream_error().map(str::to_owned);
+                    (events, usage, error, Some(decoder))
                 }
             };
             if let Some(observer) = observer {
@@ -1611,7 +1612,13 @@ mod provider_tool_wire {
                     observer.on_event(event);
                 }
                 if error.is_none() {
-                    observer.on_response_metadata(usage.as_ref(), &[]);
+                    match (&self.provider, codex_decoder.as_mut()) {
+                        (Provider::Responses(url), Some(decoder)) => {
+                            CodexTransport::new(CodexConfig::new(*url, None, None))
+                                .publish_accumulated_metadata(observer, &req.model, decoder);
+                        }
+                        _ => observer.on_response_metadata(usage.as_ref(), &[]),
+                    }
                 }
             }
             match error {
@@ -2268,6 +2275,264 @@ mod provider_tool_wire {
                         .contains("opaque-fixture")
                 );
             }
+        }
+    }
+
+    fn responses_replay_sequence(input: &[Value]) -> Vec<String> {
+        input
+            .iter()
+            .filter_map(|item| match item["type"].as_str() {
+                Some("reasoning") => Some(format!(
+                    "reasoning:{}",
+                    item["encrypted_content"].as_str().unwrap_or_default()
+                )),
+                Some("function_call") => Some(format!(
+                    "call:{}",
+                    item["call_id"].as_str().unwrap_or_default()
+                )),
+                Some("function_call_output") => Some(format!(
+                    "output:{}:{}",
+                    item["call_id"].as_str().unwrap_or_default(),
+                    item["output"].as_str().unwrap_or_default()
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn responses_replay_preserves_interleaved_reasoning_and_calls() {
+        let issuer = "https://api.openai.com/v1";
+        let other = "https://chatgpt.com/backend-api/codex";
+        let model = "gpt-6-luna";
+        let expected = vec![
+            "reasoning:blob-a".to_owned(),
+            "call:call_a".to_owned(),
+            "reasoning:blob-b".to_owned(),
+            "call:call_b".to_owned(),
+        ];
+
+        // Complete (non-streaming) Responses path.
+        {
+            let wire = ProviderFixture::new(
+                Provider::Responses(issuer),
+                [
+                    json!({"status": "completed", "output": [
+                        {"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": "blob-a"},
+                        {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "echo", "arguments": "{\"which\":\"a\"}", "status": "completed"},
+                        {"type": "reasoning", "id": "rs_b", "summary": [], "encrypted_content": "blob-b"},
+                        {"type": "function_call", "id": "fc_b", "call_id": "call_b", "name": "echo", "arguments": "{\"which\":\"b\"}", "status": "completed"},
+                    ]}),
+                    responses_reply("Done"),
+                ],
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let sid = SessionId::new("responses-interleaved-complete");
+            let agent = offline_agent(wire.clone(), session, model);
+            assert!(
+                agent
+                    .run_conversation(&sid, "Use two tools")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            {
+                let requests = wire.requests.lock().unwrap();
+                let input = requests[1]["input"].as_array().unwrap();
+                let sequence = responses_replay_sequence(input);
+                assert_eq!(&sequence[..4], expected.as_slice(), "{sequence:?}");
+                assert!(
+                    sequence[4].starts_with("output:call_a:")
+                        && sequence[4].contains("\"which\":\"a\""),
+                    "{sequence:?}"
+                );
+                assert!(
+                    sequence[5].starts_with("output:call_b:")
+                        && sequence[5].contains("\"which\":\"b\""),
+                    "{sequence:?}"
+                );
+                assert!(!requests[1].to_string().contains("_codex_output_index"));
+            }
+            drop(agent);
+
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let stored = session.load_messages_with_reasoning(&sid).await.unwrap();
+            let calls = stored[1]
+                .record
+                .tool_calls
+                .as_ref()
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert_eq!(calls[0]["_codex_output_index"], json!(1));
+            assert_eq!(calls[1]["_codex_output_index"], json!(3));
+
+            let resumed =
+                ProviderFixture::new(Provider::Responses(issuer), [responses_reply("Resumed")]);
+            let agent = offline_agent(resumed.clone(), session.clone(), model);
+            assert!(
+                agent
+                    .run_conversation(&sid, "Again")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            {
+                let requests = resumed.requests.lock().unwrap();
+                let sequence = responses_replay_sequence(requests[0]["input"].as_array().unwrap());
+                assert_eq!(&sequence[..4], expected.as_slice(), "{sequence:?}");
+                assert!(!requests[0].to_string().contains("_codex_output_index"));
+            }
+            drop(agent);
+
+            for (endpoint, switch_model) in [(other, model), (issuer, "gpt-5.4")] {
+                let switched = ProviderFixture::new(
+                    Provider::Responses(endpoint),
+                    [responses_reply("Switched")],
+                );
+                let agent = offline_agent(switched.clone(), session.clone(), switch_model);
+                assert!(
+                    agent
+                        .run_conversation(&sid, "Switch routes")
+                        .await
+                        .unwrap()
+                        .completed
+                );
+                let requests = switched.requests.lock().unwrap();
+                let body = requests[0].to_string();
+                assert!(
+                    !body.contains("blob-a") && !body.contains("blob-b"),
+                    "{body}"
+                );
+                assert!(!body.contains("_codex_output_index"), "{body}");
+            }
+
+            let chat = ProviderFixture::new(Provider::Chat(URL), [chat_reply("Switched")]);
+            let agent = offline_agent(chat.clone(), session.clone(), "gpt-4o");
+            assert!(
+                agent
+                    .run_conversation(&sid, "Switch to chat")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            assert!(
+                !chat.requests.lock().unwrap()[0]
+                    .to_string()
+                    .contains("_codex_output_index")
+            );
+
+            let messages =
+                ProviderFixture::new(Provider::Messages(URL), [messages_reply("Switched")]);
+            let agent = offline_agent(messages.clone(), session, "claude-sonnet-4-6");
+            assert!(
+                agent
+                    .run_conversation(&sid, "Switch to messages")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            assert!(
+                !messages.requests.lock().unwrap()[0]
+                    .to_string()
+                    .contains("_codex_output_index")
+            );
+        }
+
+        // Streaming Responses path.
+        {
+            let frames = [
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_a"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":"blob-a"}}),
+                json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"echo","arguments":"","status":"in_progress"}}),
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":1,"delta":"{\"which\":\"a\"}"}),
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_a","output_index":1,"arguments":"{\"which\":\"a\"}"}),
+                json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"echo","arguments":"{\"which\":\"a\"}","status":"completed"}}),
+                json!({"type":"response.output_item.added","output_index":2,"item":{"type":"reasoning","id":"rs_b"}}),
+                json!({"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","id":"rs_b","summary":[],"encrypted_content":"blob-b"}}),
+                json!({"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"echo","arguments":"","status":"in_progress"}}),
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":3,"delta":"{\"which\":\"b\"}"}),
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_b","output_index":3,"arguments":"{\"which\":\"b\"}"}),
+                json!({"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"echo","arguments":"{\"which\":\"b\"}","status":"completed"}}),
+                json!({"type":"response.completed","response":{"status":"completed","output":null,"usage":{"input_tokens":10,"output_tokens":5}}}),
+            ];
+            let wire = StreamFixture::new(
+                Provider::Responses(issuer),
+                [
+                    sse(frames),
+                    sse([
+                        responses_text_frame("Done"),
+                        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":2}}}),
+                    ]),
+                ],
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("state.db");
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let sid = SessionId::new("responses-interleaved-stream");
+            let agent = Agent::new(
+                wire.clone(),
+                session,
+                Arc::new(FakeRegistry::echo(None)),
+                AgentConfig::new(model),
+            );
+            assert!(
+                agent
+                    .run_conversation(&sid, "Use two tools")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            {
+                let requests = wire.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                let (body, _) = CodexTransport::new(CodexConfig::new(issuer, None, None))
+                    .build_wire(&requests[1], true)
+                    .unwrap();
+                let sequence = responses_replay_sequence(body["input"].as_array().unwrap());
+                assert_eq!(&sequence[..4], expected.as_slice(), "{sequence:?}");
+                assert!(
+                    sequence[4].starts_with("output:call_a:")
+                        && sequence[4].contains("\"which\":\"a\""),
+                    "{sequence:?}"
+                );
+                assert!(
+                    sequence[5].starts_with("output:call_b:")
+                        && sequence[5].contains("\"which\":\"b\""),
+                    "{sequence:?}"
+                );
+                assert!(!body.to_string().contains("_codex_output_index"));
+            }
+            drop(agent);
+
+            let session = Arc::new(hermes_store::StoreHolder::open_own_db(&db).unwrap());
+            let stored = session.load_messages_with_reasoning(&sid).await.unwrap();
+            let calls = stored[1]
+                .record
+                .tool_calls
+                .as_ref()
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert_eq!(calls[0]["_codex_output_index"], json!(1));
+            assert_eq!(calls[1]["_codex_output_index"], json!(3));
+
+            let resumed =
+                ProviderFixture::new(Provider::Responses(issuer), [responses_reply("Resumed")]);
+            let agent = offline_agent(resumed.clone(), session, model);
+            assert!(
+                agent
+                    .run_conversation(&sid, "Again")
+                    .await
+                    .unwrap()
+                    .completed
+            );
+            let requests = resumed.requests.lock().unwrap();
+            let sequence = responses_replay_sequence(requests[0]["input"].as_array().unwrap());
+            assert_eq!(&sequence[..4], expected.as_slice(), "{sequence:?}");
+            assert!(!requests[0].to_string().contains("_codex_output_index"));
         }
     }
 

@@ -222,9 +222,19 @@ impl ObserverAdapter {
         }
         let mut details = Vec::new();
         let mut encrypted = Vec::new();
+        let mut tool_call_positions: HashMap<String, i64> = HashMap::new();
         for item in metadata.replay_items {
             match item["type"].as_str() {
                 Some("reasoning") => encrypted.push(item),
+                Some("codex.tool_call_position") => {
+                    let call_id = item["call_id"].as_str().unwrap_or_default();
+                    if !call_id.trim().is_empty()
+                        && let Some(index) =
+                            item["_codex_output_index"].as_i64().filter(|i| *i >= 0)
+                    {
+                        tool_call_positions.insert(call_id.to_owned(), index);
+                    }
+                }
                 Some("anthropic.native_assistant") => details.push(item),
                 Some("chat_completions.native_assistant") => {
                     model.reasoning.reasoning_content = item["reasoning_content"]
@@ -252,6 +262,7 @@ impl ObserverAdapter {
         model.reasoning.reasoning_details = (!details.is_empty()).then_some(Value::Array(details));
         model.reasoning.codex_reasoning_items =
             (!encrypted.is_empty()).then_some(Value::Array(encrypted));
+        model.tool_call_positions = tool_call_positions;
         ModelOutcome::Ok {
             model: Box::new(model),
             was_stream,
@@ -850,6 +861,7 @@ impl Agent {
             let ModelResponse {
                 response,
                 mut reasoning,
+                tool_call_positions,
             } = *model;
             if let Some(raw_usage) = &response.usage {
                 let shape = hermes_providers::UsageShape::from_raw_usage(raw_usage);
@@ -1072,7 +1084,7 @@ impl Agent {
                 .append_model_message(
                     session_id,
                     &mut messages,
-                    assistant_tool_calls_record(&response),
+                    assistant_tool_calls_record(&response, &tool_call_positions),
                     reasoning,
                 )
                 .await
@@ -1241,6 +1253,7 @@ impl Agent {
                     ModelResponse {
                         response,
                         reasoning: MessageReasoning::default(),
+                        tool_call_positions: HashMap::new(),
                     },
                     false,
                 )
@@ -1370,6 +1383,9 @@ enum ModelOutcome {
 struct ModelResponse {
     response: NormalizedResponse,
     reasoning: MessageReasoning,
+    /// Responses output positions by normalized call id, for ordered
+    /// reasoning/tool replay. Empty when the transport supplied none.
+    tool_call_positions: HashMap<String, i64>,
 }
 
 /// Epoch-seconds timestamp for durable message rows (Python store uses REAL).
@@ -1548,23 +1564,36 @@ fn partial_json(text: &str) -> serde_json::Value {
     })
 }
 
-fn tool_calls_value(response: &NormalizedResponse) -> serde_json::Value {
+fn tool_calls_value(
+    response: &NormalizedResponse,
+    tool_call_positions: &HashMap<String, i64>,
+) -> serde_json::Value {
     serde_json::Value::Array(
         response
             .tool_calls
             .iter()
             .map(|call| {
-                serde_json::json!({
+                let mut value = serde_json::json!({
                     "id": call.id,
                     "name": call.name,
                     "arguments": call.arguments,
-                })
+                });
+                if let Some(index) = tool_call_positions
+                    .get(&call.id)
+                    .filter(|index| **index >= 0)
+                {
+                    value["_codex_output_index"] = serde_json::json!(index);
+                }
+                value
             })
             .collect(),
     )
 }
 
-fn assistant_tool_calls_record(response: &NormalizedResponse) -> MessageRecord {
+fn assistant_tool_calls_record(
+    response: &NormalizedResponse,
+    tool_call_positions: &HashMap<String, i64>,
+) -> MessageRecord {
     MessageRecord {
         role: "assistant".to_owned(),
         content: if response.text.is_empty() {
@@ -1573,7 +1602,7 @@ fn assistant_tool_calls_record(response: &NormalizedResponse) -> MessageRecord {
             Some(response.text.clone())
         },
         tool_name: None,
-        tool_calls: Some(tool_calls_value(response)),
+        tool_calls: Some(tool_calls_value(response, tool_call_positions)),
         tool_call_id: None,
         timestamp: now_epoch_secs(),
         message_uid: None,
@@ -1695,6 +1724,7 @@ fn accumulate_model_response(events: Vec<NormalizedEvent>) -> ModelResponse {
             reasoning: (!reasoning.is_empty()).then_some(reasoning),
             ..MessageReasoning::default()
         },
+        tool_call_positions: HashMap::new(),
     }
 }
 

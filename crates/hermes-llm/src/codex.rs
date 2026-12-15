@@ -358,9 +358,10 @@ impl CodexTransport {
         model: &str,
         usage: Option<&Value>,
         items: impl IntoIterator<Item = (usize, Value)>,
+        tool_positions: &[(String, i64)],
     ) {
         let host = hostname_of(&self.config.base_url);
-        let reasoning: Vec<_> = if let Some(issuer) = responses_issuer(&host) {
+        let mut metadata: Vec<Value> = if let Some(issuer) = responses_issuer(&host) {
             items
                 .into_iter()
                 .filter_map(|(index, item)| {
@@ -386,7 +387,31 @@ impl CodexTransport {
         } else {
             Vec::new()
         };
-        observer.on_response_metadata(usage, &reasoning);
+        for (call_id, index) in tool_positions {
+            if *index < 0 || call_id.trim().is_empty() {
+                continue;
+            }
+            metadata.push(json!({
+                "type": "codex.tool_call_position",
+                "call_id": call_id,
+                "_codex_output_index": index,
+            }));
+        }
+        observer.on_response_metadata(usage, &metadata);
+    }
+
+    /// Publish the metadata accumulated by a streaming response: the
+    /// reasoning items captured from `output_item.done` frames plus the
+    /// positions of its completed tool calls.
+    pub fn publish_accumulated_metadata(
+        &self,
+        observer: &dyn EventObserver,
+        model: &str,
+        acc: &mut CodexStreamAccumulator,
+    ) {
+        let positions = acc.completed_tool_call_positions();
+        let items = acc.reasoning_items.take().unwrap_or_default();
+        self.publish_metadata(observer, model, acc.usage(), items, &positions);
     }
 
     /// Decode a Responses body and deliver replay metadata for the issuing
@@ -400,13 +425,34 @@ impl CodexTransport {
     ) -> Result<NormalizedResponse, TransportError> {
         let response = parse_complete_body(body, aliases)?;
         if let Some(observer) = observer {
-            let items = body["output"]
+            let output: Vec<Value> = body["output"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .cloned()
-                .enumerate();
-            self.publish_metadata(observer, model, response.usage.as_ref(), items);
+                .collect();
+            // Join each decoded tool call to its output position in
+            // original order; `parse_complete_body` pushes calls in
+            // output order, one per function/custom item.
+            let mut tool_calls = response.tool_calls.iter();
+            let mut positions: Vec<(String, i64)> = Vec::new();
+            for (index, item) in output.iter().enumerate() {
+                if matches!(
+                    item["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                ) && let Some(call) = tool_calls.next()
+                    && let Ok(index) = i64::try_from(index)
+                {
+                    positions.push((call.id.clone(), index));
+                }
+            }
+            self.publish_metadata(
+                observer,
+                model,
+                response.usage.as_ref(),
+                output.into_iter().enumerate(),
+                &positions,
+            );
         }
         Ok(response)
     }
@@ -1456,7 +1502,7 @@ impl Transport for CodexTransport {
         }
         let mut acc = CodexStreamAccumulator::new(aliases);
         if capture_reasoning {
-            acc.reasoning_items = Some(Vec::new());
+            acc.enable_reasoning_capture();
         }
         let mut events = Vec::new();
         let mut byte_stream = resp.bytes_stream();
@@ -1485,8 +1531,7 @@ impl Transport for CodexTransport {
             for event in &tail {
                 observer.on_event(event);
             }
-            let items = acc.reasoning_items.take().unwrap_or_default();
-            self.publish_metadata(observer, model, acc.usage(), items);
+            self.publish_accumulated_metadata(observer, model, &mut acc);
         }
         events.extend(tail);
         Ok(events)
@@ -1569,6 +1614,27 @@ impl CodexStreamAccumulator {
             terminal_incomplete_reason: None,
             aliases,
         }
+    }
+
+    /// Retain completed reasoning items for later metadata publication.
+    pub fn enable_reasoning_capture(&mut self) {
+        self.reasoning_items = Some(Vec::new());
+    }
+
+    /// Completed calls and their validated output positions, keyed by
+    /// the normalized event id dispatch sees. Calls without a
+    /// non-negative position are omitted.
+    pub fn completed_tool_call_positions(&self) -> Vec<(String, i64)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| {
+                if !slot.completed || slot.event_id.trim().is_empty() {
+                    return None;
+                }
+                let index = slot.output_index?;
+                (index >= 0).then(|| (slot.event_id.clone(), index))
+            })
+            .collect()
     }
 
     /// Feed one arbitrary byte chunk; returns events completed by it.
@@ -2660,7 +2726,7 @@ mod tests {
         }
 
         let mut accumulator = CodexStreamAccumulator::new(HashMap::new());
-        accumulator.reasoning_items = Some(vec![]);
+        accumulator.enable_reasoning_capture();
         let fixture = concat!(
             r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]}}"#,
             "\n\n",
@@ -2675,8 +2741,7 @@ mod tests {
             })
         );
         let observer = Observer::default();
-        let items = accumulator.reasoning_items.take().unwrap();
-        transport().publish_metadata(&observer, "gpt-6-luna", accumulator.usage(), items);
+        transport().publish_accumulated_metadata(&observer, "gpt-6-luna", &mut accumulator);
         let (usage, reasoning) = observer.0.into_inner().unwrap();
         assert_eq!(usage, Some(json!({"input_tokens": 13, "output_tokens": 4})));
         assert_eq!(
@@ -2690,6 +2755,112 @@ mod tests {
                 "_issuer_model": "gpt-6-luna",
                 "_codex_output_index": 1,
             })]
+        );
+    }
+
+    #[test]
+    fn parse_response_publishes_tool_call_positions_in_output_order() {
+        #[derive(Default)]
+        struct Observer(std::sync::Mutex<(Option<Value>, Vec<Value>)>);
+        impl EventObserver for Observer {
+            fn on_event(&self, _: &NormalizedEvent) {}
+            fn on_response_metadata(&self, usage: Option<&Value>, items: &[Value]) {
+                *self.0.lock().unwrap() = (usage.cloned(), items.to_vec());
+            }
+        }
+
+        let body = json!({"status": "completed", "output": [
+            {"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": "blob-a"},
+            {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "echo", "arguments": "{}", "status": "completed"},
+            {"type": "reasoning", "id": "rs_b", "summary": [], "encrypted_content": "blob-b"},
+            {"type": "custom_tool_call", "id": "ct_b", "call_id": "call_b", "name": "echo", "input": "{}", "status": "completed"},
+        ]});
+        let observer = Observer::default();
+        let response = transport()
+            .parse_response("gpt-6-luna", &body, &HashMap::new(), Some(&observer))
+            .unwrap();
+        assert_eq!(response.tool_calls.len(), 2);
+        let (_, items) = observer.0.into_inner().unwrap();
+        assert!(
+            items.contains(
+                &json!({"type": "codex.tool_call_position", "call_id": "call_a", "_codex_output_index": 1})
+            ),
+            "{items:?}"
+        );
+        assert!(
+            items.contains(
+                &json!({"type": "codex.tool_call_position", "call_id": "call_b", "_codex_output_index": 3})
+            ),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn stream_publishes_completed_tool_call_positions() {
+        #[derive(Default)]
+        struct Observer(std::sync::Mutex<(Option<Value>, Vec<Value>)>);
+        impl EventObserver for Observer {
+            fn on_event(&self, _: &NormalizedEvent) {}
+            fn on_response_metadata(&self, usage: Option<&Value>, items: &[Value]) {
+                *self.0.lock().unwrap() = (usage.cloned(), items.to_vec());
+            }
+        }
+
+        let mut accumulator = CodexStreamAccumulator::new(HashMap::new());
+        accumulator.enable_reasoning_capture();
+        let fixture = concat!(
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_a","encrypted_content":"blob-a","summary":[]}}"#,
+            "\n\n",
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"echo","arguments":"","status":"in_progress"}}"#,
+            "\n\n",
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":1,"delta":"{}"}"#,
+            "\n\n",
+            r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"echo","arguments":"{}","status":"completed"}}"#,
+            "\n\n",
+            r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","id":"rs_b","encrypted_content":"blob-b","summary":[]}}"#,
+            "\n\n",
+            r#"data: {"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"echo","arguments":"","status":"in_progress"}}"#,
+            "\n\n",
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":3,"delta":"{}"}"#,
+            "\n\n",
+            r#"data: {"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"echo","arguments":"{}","status":"completed"}}"#,
+            "\n\n",
+            r#"data: {"type":"response.completed","response":{"output":null,"usage":{"input_tokens":13,"output_tokens":4}}}"#,
+            "\n\n",
+        );
+        let events = feed_all(&mut accumulator, fixture);
+        assert_eq!(
+            events.last(),
+            Some(&NormalizedEvent::Finish {
+                reason: Some("tool_calls".into())
+            })
+        );
+        assert_eq!(
+            accumulator.completed_tool_call_positions(),
+            vec![("call_a".to_owned(), 1), ("call_b".to_owned(), 3)]
+        );
+        let observer = Observer::default();
+        transport().publish_accumulated_metadata(&observer, "gpt-6-luna", &mut accumulator);
+        let (_, items) = observer.0.into_inner().unwrap();
+        assert!(
+            items.contains(
+                &json!({"type": "codex.tool_call_position", "call_id": "call_a", "_codex_output_index": 1})
+            ),
+            "{items:?}"
+        );
+        assert!(
+            items.contains(
+                &json!({"type": "codex.tool_call_position", "call_id": "call_b", "_codex_output_index": 3})
+            ),
+            "{items:?}"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["type"] == "reasoning")
+                .count(),
+            2,
+            "{items:?}"
         );
     }
 
