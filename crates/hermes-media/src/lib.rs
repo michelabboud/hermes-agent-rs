@@ -36,6 +36,7 @@ pub mod error;
 pub mod ffmpeg;
 pub mod image_gen;
 pub mod media_files;
+pub mod speech_config;
 pub mod stt;
 pub mod transport;
 pub mod tts;
