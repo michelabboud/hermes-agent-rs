@@ -271,7 +271,7 @@ fn load_curator_state(home: &Path) -> Result<serde_json::Value, String> {
 /// Merge a writer's fields into the latest curator state under the
 /// pause lock. A busy lock fails immediately, and a merge returning
 /// false leaves the file untouched.
-pub(crate) fn update_curator_state(
+pub fn update_curator_state(
     home: &Path,
     defaults: impl FnOnce() -> serde_json::Value,
     merge: impl FnOnce(&mut serde_json::Value) -> bool,

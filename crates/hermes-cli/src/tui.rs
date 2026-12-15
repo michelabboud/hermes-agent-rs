@@ -12767,11 +12767,7 @@ pub(crate) fn curator_load_state(home: &std::path::Path) -> (serde_json::Value, 
     // Upstream key names (agent/curator.py load_state defaults).
     // Legacy Rust keys (`runs`/`summary`) are still read tolerantly
     // at the status/run sites and migrated on the next run save.
-    let default = serde_json::json!({
-        "last_run_at": null, "last_run_duration_seconds": null,
-        "last_run_summary": null, "last_run_summary_shown_at": null,
-        "last_report_path": null, "paused": false, "run_count": 0,
-    });
+    let default = curator_state_defaults();
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(value @ serde_json::Value::Object(_)) => (value, false),
@@ -12950,25 +12946,59 @@ fn curator_status_lines(ctx: &ChatContext, usage_only: bool) -> Vec<String> {
     lines
 }
 
-/// Save `<profile>/skills/.curator_state` atomically (mode `0644`,
-/// matching the pause/resume arm).
-pub(crate) fn curator_save_state(
-    home: &std::path::Path,
-    state: &serde_json::Value,
+/// Default `.curator_state` object (upstream `load_state` base;
+/// the same shape the daemon seeds when the file is absent).
+pub(crate) fn curator_state_defaults() -> serde_json::Value {
+    serde_json::json!({
+        "last_run_at": null, "last_run_duration_seconds": null,
+        "last_run_summary": null, "last_run_summary_shown_at": null,
+        "last_report_path": null, "paused": false, "run_count": 0,
+    })
+}
+
+/// Merge only the `paused` field into the latest curator state
+/// under the daemon's nonblocking pause lock. Unrelated fields
+/// written concurrently survive, and a contended lock or an
+/// unreadable state file fails without touching the file.
+pub(crate) fn curator_set_paused(home: &Path, paused: bool) -> Result<(), String> {
+    hermes_daemon::curator_driver::update_curator_state(home, curator_state_defaults, |state| {
+        state["paused"] = serde_json::json!(paused);
+        true
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Record one completed curator run by merging into the latest
+/// state under the pause lock: legacy `runs`/`summary` keys are
+/// removed, the latest `run_count` is incremented, the last-run
+/// fields are set, and `last_report_path` is set only when a
+/// report path is supplied.
+pub(crate) fn curator_record_run(
+    home: &Path,
+    at: &str,
+    summary: &str,
+    seconds: f64,
+    report: Option<&Path>,
 ) -> Result<(), String> {
-    let path = home.join("skills").join(".curator_state");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    atomic_write_file(
-        &path,
-        &format!(
-            "{}\n",
-            serde_json::to_string_pretty(state).unwrap_or_default()
-        ),
-        0o644,
-    )
+    hermes_daemon::curator_driver::update_curator_state(home, curator_state_defaults, |state| {
+        if let Some(object) = state.as_object_mut() {
+            object.remove("runs");
+            object.remove("summary");
+        }
+        let prev_runs = state
+            .get("run_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        state["run_count"] = serde_json::json!(prev_runs.saturating_add(1));
+        state["last_run_at"] = serde_json::json!(at);
+        state["last_run_summary"] = serde_json::json!(summary);
+        state["last_run_duration_seconds"] = serde_json::json!(seconds);
+        if let Some(report) = report {
+            state["last_report_path"] = serde_json::json!(report.display().to_string());
+        }
+        true
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Skill names referenced by any cron job — its structured
@@ -13224,7 +13254,7 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         ]);
         return;
     }
-    let (mut state, unreadable) = curator_load_state(home);
+    let (state, unreadable) = curator_load_state(home);
     if unreadable {
         app.push_system(&["Curator state file is unreadable; nothing was changed.".to_owned()]);
         return;
@@ -13425,15 +13455,8 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
         )?;
         atomic_write_file(&report_dir.join("REPORT.md"), &report_md, 0o644)
     })();
-    // Migrate legacy keys, bump run state.
-    if let Some(obj) = state.as_object_mut() {
-        obj.remove("runs");
-        obj.remove("summary");
-    }
-    let prev_runs = state
-        .get("run_count")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    // Merge the run record into the latest state under the
+    // pause lock (concurrent pause/run_count writes survive).
     let mut summary = format!(
         "auto: {} marked stale, {} archived, {} reactivated",
         counts.marked_stale, counts.archived, counts.reactivated
@@ -13454,14 +13477,18 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
             }
         }
     }
-    state["run_count"] = serde_json::json!(prev_runs + 1);
-    state["last_run_at"] = serde_json::json!(zoned_now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
-    state["last_run_summary"] = serde_json::json!(summary);
-    state["last_run_duration_seconds"] = serde_json::json!(duration);
-    if report_write.is_ok() {
-        state["last_report_path"] = serde_json::json!(report_dir.display().to_string());
-    }
-    let state_save = curator_save_state(home, &state);
+    let report_path = if report_write.is_ok() {
+        Some(report_dir.as_path())
+    } else {
+        None
+    };
+    let state_save = curator_record_run(
+        home,
+        &zoned_now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        &summary,
+        duration,
+        report_path,
+    );
     let mut lines = vec![match &report_write {
         Ok(()) => format!(
             "curator: prune pass complete (report: {}).",
@@ -13655,26 +13682,14 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
         }
         "pause" | "resume" => {
             let paused = verb == "pause";
-            let (mut state, unreadable) = curator_load_state(home);
+            let (_state, unreadable) = curator_load_state(home);
             if unreadable {
                 app.push_system(&[
                     "Curator state file is unreadable; nothing was changed.".to_owned()
                 ]);
                 return;
             }
-            state["paused"] = serde_json::json!(paused);
-            let path = home.join("skills").join(".curator_state");
-            match std::fs::create_dir_all(path.parent().expect("skills dir")).and_then(|()| {
-                atomic_write_file(
-                    &path,
-                    &format!(
-                        "{}\n",
-                        serde_json::to_string_pretty(&state).unwrap_or_default()
-                    ),
-                    0o644,
-                )
-                .map_err(std::io::Error::other)
-            }) {
+            match curator_set_paused(home, paused) {
                 Ok(()) => app.push_system(&[format!(
                     "Curator {}.",
                     if paused { "paused" } else { "resumed" }

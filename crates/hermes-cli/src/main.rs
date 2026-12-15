@@ -20362,13 +20362,12 @@ fn run_curator_at_home(home: &Path, root_paths: &[PathBuf], args: CuratorArgs) -
         }
         Some(CuratorCommand::Pause) | Some(CuratorCommand::Resume) => {
             let paused = matches!(args.command, Some(CuratorCommand::Pause));
-            let (mut state, unreadable) = tui::curator_load_state(home);
+            let (_state, unreadable) = tui::curator_load_state(home);
             if unreadable {
                 eprintln!("Curator state file is unreadable; nothing was changed.");
                 return ExitCode::FAILURE;
             }
-            state["paused"] = serde_json::json!(paused);
-            match tui::curator_save_state(home, &state) {
+            match tui::curator_set_paused(home, paused) {
                 Ok(()) => {
                     println!("Curator {}.", if paused { "paused" } else { "resumed" });
                     ExitCode::SUCCESS
@@ -20473,7 +20472,7 @@ fn run_curator_run(home: &Path, root_paths: &[PathBuf], run: CuratorRunArgs) -> 
         eprintln!("curator: disabled via config; enable with `curator.enabled: true`");
         return ExitCode::FAILURE;
     }
-    let (mut state, unreadable) = tui::curator_load_state(home);
+    let (state, unreadable) = tui::curator_load_state(home);
     if unreadable {
         eprintln!("Curator state file is unreadable; nothing was changed.");
         return ExitCode::FAILURE;
@@ -20574,27 +20573,22 @@ fn run_curator_run(home: &Path, root_paths: &[PathBuf], run: CuratorRunArgs) -> 
         return ExitCode::SUCCESS;
     }
     let duration = started.elapsed().as_secs_f64();
-    if let Some(obj) = state.as_object_mut() {
-        obj.remove("runs");
-        obj.remove("summary");
-    }
-    let prev_runs = state
-        .get("run_count")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
     let summary = format!(
         "auto: {} marked stale, {} archived, {} reactivated",
         counts.marked_stale, counts.archived, counts.reactivated
     );
-    state["run_count"] = serde_json::json!(prev_runs + 1);
-    state["last_run_at"] = serde_json::json!(
-        jiff::ZonedDateTime::now()
+    // Merge into the latest state under the pause lock so a
+    // concurrent pause/run_count write survives this run record.
+    // This CLI writes no report files, so no report path is set.
+    let state_save = tui::curator_record_run(
+        home,
+        &jiff::ZonedDateTime::now()
             .strftime("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
+            .to_string(),
+        &summary,
+        duration,
+        None,
     );
-    state["last_run_summary"] = serde_json::json!(summary);
-    state["last_run_duration_seconds"] = serde_json::json!(duration);
-    let state_save = tui::curator_save_state(home, &state);
     println!("curator: prune pass complete.");
     println!(
         "auto: checked={} marked stale={} archived={} reactivated={} seeded={}",
@@ -33429,6 +33423,137 @@ mod tests {
         .expect("state json");
         assert_eq!(state["run_count"], serde_json::json!(1));
         assert_eq!(state["paused"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn cli_curator_pause_refuses_contended_state_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        let state_path = skills.join(".curator_state");
+        longtail_write(&state_path, "{\"paused\":false,\"run_count\":2}\n");
+        let roots = vec![skills.clone()];
+        // Hold the daemon pause lock (`skills/.curator_state.lock`)
+        // on a separate open file description: flock state is
+        // per-description, so the CLI merge must refuse nonblocking.
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(skills.join(".curator_state.lock"))
+            .expect("lock file");
+        lock_file.try_lock().expect("hold state lock");
+        let before = std::fs::read(&state_path).expect("state before");
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Pause)
+                }
+            ),
+            ExitCode::FAILURE,
+            "pause under a contended state lock must refuse"
+        );
+        assert_eq!(
+            std::fs::read(&state_path).expect("state after"),
+            before,
+            "refused pause must leave state byte-identical"
+        );
+        drop(lock_file);
+        assert_eq!(
+            run_curator_at_home(
+                home,
+                &roots,
+                CuratorArgs {
+                    command: Some(CuratorCommand::Pause)
+                }
+            ),
+            ExitCode::SUCCESS,
+            "pause succeeds once the lock is released"
+        );
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+                .expect("state json");
+        assert_eq!(state["paused"], serde_json::json!(true));
+        assert_eq!(state["run_count"], serde_json::json!(2));
+    }
+
+    #[test]
+    fn cli_curator_run_merge_preserves_new_pause() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        let state_path = skills.join(".curator_state");
+        // A concurrent writer has just paused the curator and run
+        // 41 passes after this process loaded its snapshot; legacy
+        // keys and an unrelated field ride along. Recording a run
+        // must merge into that latest state, not overwrite it.
+        longtail_write(
+            &state_path,
+            "{\"paused\":true,\"run_count\":41,\"runs\":9,\"summary\":\"legacy\",\"custom\":\"kept\"}\n",
+        );
+        let report = home.join("logs").join("curator").join("run-1");
+        crate::tui::curator_record_run(
+            home,
+            "2026-01-01T00:00:00Z",
+            "auto: 1 marked stale, 0 archived, 0 reactivated",
+            1.5,
+            Some(&report),
+        )
+        .expect("record run");
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+                .expect("state json");
+        assert_eq!(
+            state["paused"],
+            serde_json::json!(true),
+            "new pause survives"
+        );
+        assert_eq!(
+            state["run_count"],
+            serde_json::json!(42),
+            "latest count incremented, not the stale snapshot"
+        );
+        assert_eq!(state["custom"], serde_json::json!("kept"));
+        assert!(state.get("runs").is_none(), "legacy runs removed: {state}");
+        assert!(
+            state.get("summary").is_none(),
+            "legacy summary removed: {state}"
+        );
+        assert_eq!(
+            state["last_run_at"],
+            serde_json::json!("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            state["last_run_summary"],
+            serde_json::json!("auto: 1 marked stale, 0 archived, 0 reactivated")
+        );
+        assert_eq!(state["last_run_duration_seconds"], serde_json::json!(1.5));
+        assert_eq!(
+            state["last_report_path"],
+            serde_json::json!(report.display().to_string())
+        );
+        // A later run without a report leaves the report path alone.
+        crate::tui::curator_record_run(
+            home,
+            "2026-01-01T01:00:00Z",
+            "auto: 0 marked stale, 0 archived, 0 reactivated",
+            0.25,
+            None,
+        )
+        .expect("record run without report");
+        let state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state"))
+                .expect("state json");
+        assert_eq!(state["paused"], serde_json::json!(true));
+        assert_eq!(state["run_count"], serde_json::json!(43));
+        assert_eq!(
+            state["last_report_path"],
+            serde_json::json!(report.display().to_string()),
+            "unsupplied report path is preserved"
+        );
     }
 
     #[test]
