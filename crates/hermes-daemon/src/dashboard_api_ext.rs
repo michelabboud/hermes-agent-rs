@@ -58,6 +58,22 @@ fn server_err(detail: impl Into<String>) -> Response {
     err(StatusCode::INTERNAL_SERVER_ERROR, detail)
 }
 
+/// Flatten build-error text for server-side logs only: control
+/// characters become spaces, whitespace collapses, capped at 300
+/// characters. Raw errors never reach a client `detail` (they can
+/// embed secret-derived base URLs and absolute profile paths).
+fn flatten_detail(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect()
+}
+
 /// Structured refusal for capabilities this daemon does not run (live MCP
 /// probes/OAuth, Python plugin loading). Never a
 /// fake success: the body says why and what backs the route instead.
@@ -941,16 +957,22 @@ pub async fn install_mcp_catalog() -> Response {
 // ---- Tools / toolsets -------------------------------------------------------
 //
 // The toolset catalog mirrors Python `tools/toolsets.CONFIGURABLE_TOOLSETS`
-// (name/label/description); per-toolset tool names come from the real
-// `hermes-tools` registry specs this daemon can dispatch (file + terminal
-// tools). Wave B6-1: catalog rows are filtered to toolsets with at
-// least one dispatchable registered tool — the config-only `stt`
-// toolset (Python `_CONFIG_ONLY_TOOLSETS`, no tools by design) stays
-// listed because its toggle has a real effect. A row must never
-// advertise tools dispatch cannot run. Enabled state
+// (name/label/description); per-toolset tool names come from the
+// normal profile builder's registry
+// (`turn_factory::build_core_tool_registry` — the same builder
+// normal turns use), read as actual specs before any B1 deferral
+// filtering (C7). Wave B6-1: catalog rows are filtered to toolsets
+// with at least one dispatchable registered tool — the config-only
+// `stt` toolset (Python `_CONFIG_ONLY_TOOLSETS`, no tools by
+// design) stays listed because its toggle has a real effect. A row
+// must never advertise tools dispatch cannot run. Enabled state
 // is read from `platform_toolsets.<platform>` in the profile's own
 // `config.yaml` (Python `_get_platform_tools`/`_save_platform_tools`), with
 // `stt` toggling its own `stt.enabled` section (Python `_CONFIG_ONLY_TOOLSETS`).
+// Inventory building registers MCP servers lazily (their connect
+// is deferred to first call), so listing a catalogue spawns no MCP
+// process; it does open the profile kanban store the builder
+// registers against, exactly as a normal turn build would.
 
 /// (name, raw label, description) — Python `CONFIGURABLE_TOOLSETS`.
 const TOOLSET_DEFS: &[(&str, &str, &str)] = &[
@@ -1043,20 +1065,40 @@ const DEFAULT_OFF_TOOLSETS: &[&str] = &[
     "kanban",
 ];
 
-/// Tool names the Rust `hermes-tools` registry actually provides, by toolset.
-fn registry_tool_names() -> BTreeSet<String> {
-    use hermes_contracts::ToolRegistry as _;
-    let registry = hermes_tools::HermesToolRegistry::new();
-    for spec in [
-        hermes_tools::read_file_spec(),
-        hermes_tools::file_write_spec(),
-        hermes_tools::file_patch_spec(),
-        hermes_tools::search_files_spec(),
-        hermes_tools::terminal_spec(),
-    ] {
-        let _ = registry.register(spec);
+/// Skills roots for one profile in preload order (profile,
+/// daemon root, Python root when diverted), deduplicated —
+/// mirroring `ProfileInfo::skills_roots` for the cron ticker.
+fn profile_skills_roots(state: &DashboardState, home: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home.join("skills"), root_of(state).join("skills")];
+    if let Some(python_root) = state.python_root() {
+        roots.push(python_root.join("skills"));
     }
-    registry.list().into_iter().map(|s| s.name).collect()
+    roots.dedup();
+    roots
+}
+
+/// Tool names the normal profile builder actually registers for
+/// `home` (actual specs, before any B1 deferral filtering):
+/// `build_core_tool_registry` over secrets loaded with
+/// `ProfileSecrets::load` for the resolved profile. The same
+/// inventory backs listing and enable admission, so a toggle can
+/// only enable what a normal turn could dispatch.
+fn registry_tool_names_at(
+    home: &Path,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+    skills_roots: &[PathBuf],
+) -> Result<BTreeSet<String>, String> {
+    use hermes_contracts::ToolRegistry as _;
+    let registry =
+        hermes_agent::turn_factory::build_core_tool_registry(skills_roots, home, Some(secrets))
+            .map_err(|e| {
+                eprintln!(
+                    "core tool registry build failed: {}",
+                    flatten_detail(&e.to_string())
+                );
+                "tool registry unavailable".to_owned()
+            })?;
+    Ok(registry.list().into_iter().map(|s| s.name).collect())
 }
 
 /// Whether the catalog may list `name` at all (wave B6-1): it must
@@ -1067,9 +1109,55 @@ fn toolset_dispatchable(name: &str, registry_names: &BTreeSet<String>) -> bool {
 }
 
 fn toolset_tools(name: &str, registry_names: &BTreeSet<String>) -> Vec<String> {
+    // Upstream `TOOLSETS` entries (`tools/toolsets.py`) for the
+    // groups this build registers, intersected with the profile
+    // builder's actual specs below: a mapped name the registry
+    // does not provide never reaches a row, so groups the core
+    // builder does not register (x_search, tts, memory, ...) stay
+    // unlisted and un-enableable until a builder provides them.
     let wanted: &[&str] = match name {
+        "web" => &["web_search", "web_extract"],
+        "browser" => &[
+            "browser_exec",
+            "browser_cdp",
+            "browser_dialog",
+            "browser_vault",
+        ],
+        "terminal" => &["terminal", "process_manage"],
         "file" => &["read_file", "write_file", "patch", "search_files"],
-        "terminal" => &["terminal"],
+        "code_execution" => &["execute_code"],
+        "vision" => &["vision_analyze"],
+        "video" => &["video_analyze"],
+        "image_gen" => &["image_generate"],
+        "video_gen" => &["video_generate"],
+        "x_search" => &["x_search"],
+        "tts" => &["text_to_speech"],
+        "skills" => &["skills_list", "skill_view", "skill_manage"],
+        "todo" => &["todo_list"],
+        "kanban" => &[
+            "kanban_show",
+            "kanban_list",
+            "kanban_complete",
+            "kanban_block",
+            "kanban_schedule",
+            "kanban_request_review",
+            "kanban_request_changes",
+            "kanban_heartbeat",
+            "kanban_comment",
+            "kanban_attach",
+            "kanban_attach_url",
+            "kanban_attachments",
+            "kanban_create",
+            "kanban_unblock",
+            "kanban_link",
+        ],
+        "memory" => &["memory"],
+        "session_search" => &["session_search"],
+        "connections" => &["manage_connections", "manage_catalog"],
+        "clarify" => &["clarify"],
+        "delegation" => &["delegate_task"],
+        "cronjob" => &["cronjob_manage"],
+        "computer_use" => &["computer_use"],
         _ => &[],
     };
     wanted
@@ -1196,7 +1284,16 @@ pub async fn list_toolsets(State(state): State<DashboardState>, uri: axum::http:
         Ok(c) => c,
         Err(e) => return e,
     };
-    let registry_names = registry_tool_names();
+    let secrets = hermes_agent::turn_factory::ProfileSecrets::load(
+        &state.env_snapshot(),
+        &home,
+        state.python_root().as_deref(),
+    );
+    let registry_names =
+        match registry_tool_names_at(&home, &secrets, &profile_skills_roots(&state, &home)) {
+            Ok(names) => names,
+            Err(e) => return server_err(e),
+        };
     let rows: Vec<Value> = TOOLSET_DEFS
         .iter()
         .filter(|(name, _, _)| toolset_dispatchable(name, &registry_names))
@@ -1235,11 +1332,23 @@ pub struct ToolsetRow {
 }
 
 /// List toolset rows for `home`, optionally filtered to one
-/// platform. Reads only the profile's own `config.yaml`; spawns
-/// nothing.
-pub fn list_toolsets_at(home: &Path, platform: Option<&str>) -> Result<Vec<ToolsetRow>, String> {
+/// platform. Reads the profile's own `config.yaml` and builds
+/// the normal profile registry for inventory. Secrets, python
+/// root and skills roots are explicit inputs mirroring the HTTP
+/// handler (`ProfileSecrets::load` over the caller's env
+/// snapshot, `profile_skills_roots` roots), so the twin never
+/// silently captures the process env or narrows the roots; MCP
+/// registration is lazy, so no MCP process is spawned.
+pub fn list_toolsets_at(
+    home: &Path,
+    platform: Option<&str>,
+    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
+    python_root: Option<&Path>,
+    skills_roots: &[PathBuf],
+) -> Result<Vec<ToolsetRow>, String> {
     let config = read_config_map(home)?;
-    let registry_names = registry_tool_names();
+    let secrets = hermes_agent::turn_factory::ProfileSecrets::load(env, home, python_root);
+    let registry_names = registry_tool_names_at(home, &secrets, skills_roots)?;
     Ok(TOOLSET_DEFS
         .iter()
         .filter(|(name, _, _)| toolset_dispatchable(name, &registry_names))
@@ -1270,15 +1379,30 @@ pub async fn toggle_toolset(
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return bad("missing enabled boolean");
     };
-    // Wave B6-1: enabling a toolset with no dispatchable registered
+    // Wave B6-1/C7: enabling a toolset with no dispatchable registered
     // tool would persist an "enabled" claim dispatch cannot honor.
-    // Refuse by name and change nothing; disabling one stays allowed
-    // so a stale config entry can always be cleaned up. The
-    // config-only `stt` toolset is exempt (real effect, no tools).
-    if enabled && !toolset_dispatchable(&name, &registry_tool_names()) {
-        return unavailable(format!(
-            "toolset '{name}' has no tools this build can dispatch; nothing was changed"
-        ));
+    // Admission reads the same normal-builder inventory as the
+    // catalogue listing above. Refuse by name and change nothing;
+    // disabling one stays allowed so a stale config entry can
+    // always be cleaned up. The config-only `stt` toolset is
+    // exempt (real effect, no tools), so it never triggers a
+    // registry build here.
+    if enabled && name != "stt" {
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(
+            &state.env_snapshot(),
+            &home,
+            state.python_root().as_deref(),
+        );
+        let registry_names =
+            match registry_tool_names_at(&home, &secrets, &profile_skills_roots(&state, &home)) {
+                Ok(names) => names,
+                Err(e) => return server_err(e),
+            };
+        if !toolset_dispatchable(&name, &registry_names) {
+            return unavailable(format!(
+                "toolset '{name}' has no tools this build can dispatch; nothing was changed"
+            ));
+        }
     }
     let platform = toolset_platform(&name);
     if name != "stt" {
@@ -7062,7 +7186,14 @@ mod tests {
             .as_str()
             .expect("redacted env value");
         assert!(!shown.contains("supersecretvalue"), "env redacted: {shown}");
-        let cli_rows = list_toolsets_at(home, Some("cli")).expect("toolsets cli");
+        let cli_rows = list_toolsets_at(
+            home,
+            Some("cli"),
+            &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+            None,
+            &[home.join("skills")],
+        )
+        .expect("toolsets cli");
         let file = cli_rows
             .iter()
             .find(|r| r.name == "file")
@@ -7079,9 +7210,15 @@ mod tests {
             .expect("terminal row");
         assert!(!terminal.enabled, "terminal not in configured cli set");
         assert!(
-            list_toolsets_at(home, Some("bogus-platform"))
-                .expect("toolsets bogus")
-                .is_empty(),
+            list_toolsets_at(
+                home,
+                Some("bogus-platform"),
+                &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+                None,
+                &[home.join("skills")],
+            )
+            .expect("toolsets bogus")
+            .is_empty(),
             "unknown platform filters to no rows"
         );
         // Missing config reads as empty, never an error.
@@ -7092,9 +7229,15 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !list_toolsets_at(empty.path(), None)
-                .expect("empty toolsets")
-                .is_empty()
+            !list_toolsets_at(
+                empty.path(),
+                None,
+                &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+                None,
+                &[empty.path().join("skills")],
+            )
+            .expect("empty toolsets")
+            .is_empty()
         );
     }
 
@@ -7360,11 +7503,14 @@ mod tests {
         assert!(cu.get("can_grant").is_some());
     }
 
-    /// Wave B6-1: the toolset catalog lists only toolsets whose
-    /// tools this build can actually dispatch (file, terminal)
-    /// plus the config-only `stt`; enabling any other toolset is a
-    /// named refusal that changes nothing, while disabling one
-    /// stays allowed as config cleanup.
+    /// Wave B6-1/C7: the toolset catalog lists only toolsets whose
+    /// tools the normal profile builder can actually dispatch
+    /// (web, browser, terminal, file, code execution, image/video
+    /// generation, skills, kanban) plus the config-only `stt`;
+    /// enabling a still-absent toolset (`x_search`, which the core
+    /// builder never registers) is a named refusal that changes
+    /// nothing, while disabling one stays allowed as config
+    /// cleanup.
     #[tokio::test]
     async fn toolset_catalog_only_dispatchable_and_enable_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7373,7 +7519,25 @@ mod tests {
             body_json(list_toolsets(State(state.clone()), uri("/api/tools/toolsets")).await).await;
         let rows = rows.as_array().expect("toolsets array").clone();
         let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
-        assert_eq!(names, ["terminal", "file", "stt"], "filtered catalog");
+        let mut sorted_names = names.clone();
+        sorted_names.sort_unstable();
+        assert_eq!(
+            sorted_names,
+            [
+                "browser",
+                "code_execution",
+                "file",
+                "image_gen",
+                "kanban",
+                "skills",
+                "stt",
+                "terminal",
+                "video_gen",
+                "web",
+            ],
+            "exact dispatchable catalog (x_search and other groups this \
+             build cannot register stay unlisted): {names:?}"
+        );
         for row in &rows {
             let tools = row["tools"].as_array().expect("tools array");
             assert!(
@@ -7381,17 +7545,24 @@ mod tests {
                 "row advertises no dispatchable tool: {row}"
             );
         }
-        let at_rows = list_toolsets_at(dir.path(), None).expect("toolsets at");
-        assert_eq!(
-            at_rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-            ["terminal", "file", "stt"],
-            "in-process twin filters identically"
+        let at_rows = list_toolsets_at(
+            dir.path(),
+            None,
+            &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+            None,
+            &[dir.path().join("skills")],
+        )
+        .expect("toolsets at");
+        let at_names: Vec<&str> = at_rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            at_names.contains(&"web") && !at_names.contains(&"x_search"),
+            "in-process twin filters identically: {at_names:?}"
         );
 
         let refused = toggle_toolset(
             State(state.clone()),
-            uri("/api/tools/toolsets/web"),
-            AxPath("web".into()),
+            uri("/api/tools/toolsets/x_search"),
+            AxPath("x_search".into()),
             Json(json!({ "enabled": true })),
         )
         .await;
@@ -7413,8 +7584,8 @@ mod tests {
         let disabled = body_json(
             toggle_toolset(
                 State(state.clone()),
-                uri("/api/tools/toolsets/web"),
-                AxPath("web".into()),
+                uri("/api/tools/toolsets/x_search"),
+                AxPath("x_search".into()),
                 Json(json!({ "enabled": false })),
             )
             .await,
@@ -7422,6 +7593,86 @@ mod tests {
         .await;
         assert_eq!(disabled["ok"], true, "disable cleanup: {disabled}");
         assert_eq!(disabled["enabled"], false);
+    }
+
+    /// C7: the catalogue reflects the normal profile builder's
+    /// registry — `web` lists the real `web_search`/`web_extract`
+    /// specs and toggles successfully, through the same locked
+    /// config path as every other toolset.
+    #[tokio::test]
+    async fn toolset_catalog_lists_core_web_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let rows =
+            body_json(list_toolsets(State(state.clone()), uri("/api/tools/toolsets")).await).await;
+        let rows = rows.as_array().expect("toolsets array").clone();
+        let web = rows
+            .iter()
+            .find(|r| r["name"] == "web")
+            .expect("web toolset from the profile builder");
+        assert_eq!(web["platform"], "cli");
+        assert_eq!(web["platform_label"], "CLI");
+        assert_eq!(web["enabled"], true);
+        assert_eq!(web["available"], true);
+        let tools: Vec<&str> = web["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            tools,
+            ["web_search", "web_extract"],
+            "web row lists exactly the core web tools: {tools:?}"
+        );
+
+        // The in-process twin agrees.
+        let at_rows = list_toolsets_at(
+            dir.path(),
+            Some("cli"),
+            &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+            None,
+            &[dir.path().join("skills")],
+        )
+        .expect("toolsets at");
+        let at_web = at_rows
+            .iter()
+            .find(|r| r.name == "web")
+            .expect("web twin row");
+        assert!(at_web.enabled);
+        assert_eq!(
+            at_web.tools,
+            ["web_search".to_owned(), "web_extract".to_owned()],
+            "twin web row lists exactly the core web tools: {:?}",
+            at_web.tools
+        );
+
+        // Successful web toggles carry the Python payload shape and
+        // persist through the locked profile config path.
+        for enabled in [false, true] {
+            let toggled = toggle_toolset(
+                State(state.clone()),
+                uri("/api/tools/toolsets/web"),
+                AxPath("web".into()),
+                Json(json!({ "enabled": enabled })),
+            )
+            .await;
+            assert_eq!(toggled.status(), StatusCode::OK);
+            let body = body_json(toggled).await;
+            assert_eq!(body["ok"], true, "{body}");
+            assert_eq!(body["name"], "web", "{body}");
+            assert_eq!(body["platform"], "cli", "{body}");
+            assert_eq!(body["enabled"], enabled, "{body}");
+            assert_eq!(body["post_setup_started"], Value::Null, "{body}");
+        }
+        let config = read_config(dir.path()).expect("config readable");
+        let cli = config["platform_toolsets"]["cli"]
+            .as_array()
+            .expect("cli toolsets persisted");
+        assert!(
+            cli.iter().any(|v| v == "web"),
+            "web persisted enabled: {config:?}"
+        );
     }
 
     /// Toolset config computes the upstream provider matrix: TTS

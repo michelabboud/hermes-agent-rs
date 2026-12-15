@@ -20794,13 +20794,39 @@ fn run_tools(profile: &str, args: ToolsArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    run_tools_at_home(&paths.profile_home, args)
+    run_tools_at_home(&paths, args)
 }
 
-fn tools_list_lines(home: &Path, platform: &str) -> Result<Vec<String>, String> {
-    let rows = hermes_daemon::dashboard_api_ext::list_toolsets_at(home, Some(platform))?;
+/// Skills roots for the toolset twin, mirroring the dashboard
+/// handler's `profile_skills_roots`: profile home, hermes root
+/// and python root `skills` directories, deduplicated.
+fn toolset_skills_roots(paths: &EffectivePaths) -> Vec<PathBuf> {
+    let mut roots = vec![paths.profile_home.join("skills"), paths.root.join("skills")];
+    if let Some(python_root) = &paths.python_root {
+        roots.push(python_root.join("skills"));
+    }
+    roots.dedup();
+    roots
+}
+
+fn tools_list_lines(paths: &EffectivePaths, platform: &str) -> Result<Vec<String>, String> {
+    let env = hermes_agent::turn_factory::ProcessEnvSnapshot::capture();
+    let roots = toolset_skills_roots(paths);
+    let rows = hermes_daemon::dashboard_api_ext::list_toolsets_at(
+        &paths.profile_home,
+        Some(platform),
+        &env,
+        paths.python_root.as_deref(),
+        &roots,
+    )?;
     if rows.is_empty() {
-        let all = hermes_daemon::dashboard_api_ext::list_toolsets_at(home, None)?;
+        let all = hermes_daemon::dashboard_api_ext::list_toolsets_at(
+            &paths.profile_home,
+            None,
+            &env,
+            paths.python_root.as_deref(),
+            &roots,
+        )?;
         let mut platforms: Vec<&str> = all.iter().map(|r| r.platform.as_str()).collect();
         platforms.sort();
         platforms.dedup();
@@ -20828,8 +20854,16 @@ fn tools_list_lines(home: &Path, platform: &str) -> Result<Vec<String>, String> 
         .collect())
 }
 
-fn tools_summary_lines(home: &Path) -> Result<Vec<String>, String> {
-    let rows = hermes_daemon::dashboard_api_ext::list_toolsets_at(home, None)?;
+fn tools_summary_lines(paths: &EffectivePaths) -> Result<Vec<String>, String> {
+    let env = hermes_agent::turn_factory::ProcessEnvSnapshot::capture();
+    let roots = toolset_skills_roots(paths);
+    let rows = hermes_daemon::dashboard_api_ext::list_toolsets_at(
+        &paths.profile_home,
+        None,
+        &env,
+        paths.python_root.as_deref(),
+        &roots,
+    )?;
     let mut by_platform: std::collections::BTreeMap<&str, (usize, usize)> =
         std::collections::BTreeMap::new();
     for row in &rows {
@@ -20847,7 +20881,7 @@ fn tools_summary_lines(home: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn run_tools_at_home(home: &Path, args: ToolsArgs) -> ExitCode {
+fn run_tools_at_home(paths: &EffectivePaths, args: ToolsArgs) -> ExitCode {
     let refused = |verb: &str, reason: &str| -> ExitCode {
         eprintln!("{}", longtail_unavailable("tools", verb, reason));
         ExitCode::FAILURE
@@ -20857,7 +20891,7 @@ fn run_tools_at_home(home: &Path, args: ToolsArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if args.summary {
-        return match tools_summary_lines(home) {
+        return match tools_summary_lines(paths) {
             Ok(lines) => {
                 for line in &lines {
                     println!("{line}");
@@ -20871,7 +20905,7 @@ fn run_tools_at_home(home: &Path, args: ToolsArgs) -> ExitCode {
         };
     }
     match args.command {
-        None => match tools_list_lines(home, "cli") {
+        None => match tools_list_lines(paths, "cli") {
             Ok(lines) => {
                 for line in &lines {
                     println!("{line}");
@@ -20883,7 +20917,7 @@ fn run_tools_at_home(home: &Path, args: ToolsArgs) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(ToolsCommand::List(list)) => match tools_list_lines(home, &list.platform) {
+        Some(ToolsCommand::List(list)) => match tools_list_lines(paths, &list.platform) {
             Ok(lines) => {
                 for line in &lines {
                     println!("{line}");
@@ -33999,7 +34033,14 @@ mod tests {
             &home.join("config.yaml"),
             "platform_toolsets:\n  cli: [\"file\"]\n",
         );
-        let lines = tools_list_lines(home, "cli").expect("list cli");
+        let paths = EffectivePaths {
+            root: home.to_path_buf(),
+            profile_home: home.to_path_buf(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            python_root: None,
+        };
+        let lines = tools_list_lines(&paths, "cli").expect("list cli");
         let file = lines
             .iter()
             .find(|l| l.starts_with("file "))
@@ -34011,8 +34052,8 @@ mod tests {
             .find(|l| l.starts_with("terminal "))
             .expect("terminal row");
         assert!(terminal.contains("disabled"), "{terminal}");
-        assert!(tools_list_lines(home, "bogus-platform").is_err());
-        let summary = tools_summary_lines(home).expect("summary");
+        assert!(tools_list_lines(&paths, "bogus-platform").is_err());
+        let summary = tools_summary_lines(&paths).expect("summary");
         // Configured set is just `file`; `stt` reads its own
         // `stt.enabled` section (default on), so cli shows 2 enabled.
         assert!(
@@ -34033,7 +34074,7 @@ mod tests {
             }),
         ] {
             let code = run_tools_at_home(
-                home,
+                &paths,
                 ToolsArgs {
                     summary: false,
                     command: Some(command),

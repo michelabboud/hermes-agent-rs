@@ -522,6 +522,19 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
             "missing or invalid dashboard token for model options",
         );
     }
+    // The toolset catalogue builds the full profile registry
+    // (secret-shaped rows, kanban store open), so it is tokened
+    // on GET for the same reason; the PUT beside it already is
+    // a mutating API.
+    if path == "/api/tools/toolsets"
+        && matches!(method, Method::GET | Method::HEAD)
+        && !request_token_matches(&state, &headers)
+    {
+        return guard_refusal(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid dashboard token for toolset catalogue",
+        );
+    }
     next.run(request).await
 }
 
