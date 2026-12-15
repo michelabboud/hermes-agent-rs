@@ -2,9 +2,11 @@
 //! provider, ported from Python `tools/video_generation_tool.py` +
 //! `agent/video_gen_provider.py` response contracts.
 //!
-//! Implemented providers (this build): `fal` only (queue submit -> poll ->
-//! result URL, optional SeedVR upscale). DeepInfra/XAI/OpenRouter video,
-//! video edit/extend operations, and the Nous managed gateway (`nous`,
+//! Implemented providers (this build): `fal` (queue submit -> poll ->
+//! result URL, optional SeedVR upscale) and `deepinfra`
+//! (OpenAI-compatible create -> poll -> delivery URL or authenticated
+//! content download; see `deepinfra`). XAI/OpenRouter video, video
+//! edit/extend operations, and the Nous managed gateway (`nous`,
 //! which upstream forbids silently falling back from) are named
 //! `unsupported_provider` / rejection errors at call time — never fake
 //! success. Selection mirrors upstream `video_gen.provider`: the
@@ -31,7 +33,9 @@ use std::time::Duration;
 
 use hermes_contracts::ToolSpec;
 use hermes_media::MediaError;
-use hermes_media::image_gen::{FAL_DEFAULT_BASE_URL, FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS};
+use hermes_media::image_gen::{
+    DEEPINFRA_DEFAULT_BASE_URL, FAL_DEFAULT_BASE_URL, FAL_POLL_INTERVAL, FAL_VIDEO_MAX_POLLS,
+};
 use hermes_media::media_files::{GENERATED_VIDEO_KIND, save_bytes};
 use hermes_media::transport::HttpTransport;
 use hermes_media::video::{VideoGenProvider, VideoGenRequest};
@@ -46,17 +50,24 @@ use crate::image_generate::{
 };
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
+mod deepinfra;
+
+use deepinfra::{
+    DEEPINFRA_MAX_POLLS, DEEPINFRA_POLL_INTERVAL, DeepInfraOutput, DeepInfraVideoClient,
+    DeepInfraVideoRequest,
+};
+
 /// Canonical (upstream) tool name.
 pub const VIDEO_GENERATE_NAME: &str = "video_generate";
 /// Providers this build actually implements for video.
-pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 1] = ["fal"];
+pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 2] = ["fal", "deepinfra"];
 /// Upstream video providers deliberately not ported here.
-pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 4] = ["deepinfra", "xai", "openrouter", "nous"];
+pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 3] = ["xai", "openrouter", "nous"];
 /// Delivery-video download timeout (upstream `save_url_video` timeout).
 pub const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Resolved video tool configuration (see module docs). `providers` maps
-/// names to endpoints; only `fal` is honoured by this build.
+/// names to endpoints; `fal` and `deepinfra` are honoured by this build.
 #[derive(Clone)]
 pub struct VideoGenToolConfig {
     /// Provider name -> resolved endpoint.
@@ -73,6 +84,10 @@ pub struct VideoGenToolConfig {
     pub poll_interval: Duration,
     /// FAL queue poll budget (tests shrink).
     pub max_polls: usize,
+    /// DeepInfra poll cadence (tests shrink to zero).
+    pub deepinfra_poll_interval: Duration,
+    /// DeepInfra poll budget (tests shrink).
+    pub deepinfra_max_polls: usize,
     /// DNS resolver for provider-returned result URLs; `None` uses the
     /// system resolver ([`crate::url_guard::validate_public_https_url`]).
     pub dns_resolver: Option<Arc<crate::url_guard::DnsResolver>>,
@@ -94,6 +109,8 @@ impl VideoGenToolConfig {
             profile_home,
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_VIDEO_MAX_POLLS,
+            deepinfra_poll_interval: DEEPINFRA_POLL_INTERVAL,
+            deepinfra_max_polls: DEEPINFRA_MAX_POLLS,
             dns_resolver: None,
         }
     }
@@ -219,11 +236,16 @@ impl HermesToolRegistry {
             .filter(|p| !p.is_empty())
             .unwrap_or("fal")
             .to_ascii_lowercase();
-        let model_pin = config
-            .providers
-            .get(&provider)
-            .and_then(|e| e.model.as_deref());
-        let (_, family) = resolve_fal_video_family(None, model_pin);
+        let family = if provider == "deepinfra" {
+            deepinfra::deepinfra_family()
+        } else {
+            let model_pin = config
+                .providers
+                .get(&provider)
+                .and_then(|e| e.model.as_deref());
+            let (_, family) = resolve_fal_video_family(None, model_pin);
+            family
+        };
         self.register_with_handler_opts(
             video_generate_spec_for(&family),
             video_generate_handler(config),
@@ -404,7 +426,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     }
 
     // Provider selection: compat `provider` arg -> configured default ->
-    // fal fallback. Anything but fal is a named refusal (module docs).
+    // fal fallback. Unimplemented providers are named refusals.
     let wanted = arg_string(args, "provider")
         .map(|p| p.trim().to_ascii_lowercase())
         .filter(|p| !p.is_empty())
@@ -419,7 +441,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     if wanted == "nous" {
         return video_error(
             &format!(
-                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal. Configured providers: {}.",
+                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal, deepinfra. Configured providers: {}.",
                 configured_list(config)
             ),
             "unsupported_provider",
@@ -429,11 +451,11 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
             &aspect_raw,
         );
     }
-    if wanted != "fal" {
+    if wanted != "fal" && wanted != "deepinfra" {
         let known = UNSUPPORTED_VIDEO_PROVIDERS.contains(&wanted.as_str());
         return video_error(
             &format!(
-                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal. Configured providers: {}. Upstream providers not ported: deepinfra (video), xai, openrouter. Video edit/extend operations are likewise not part of this tool.",
+                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal, deepinfra. Configured providers: {}. Upstream providers not ported: xai, openrouter. Video edit/extend operations are likewise not part of this tool.",
                 configured_list(config)
             ),
             if known {
@@ -447,9 +469,22 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
             &aspect_raw,
         );
     }
+    if wanted == "deepinfra" {
+        return deepinfra_video_payload(
+            config,
+            &prompt,
+            &aspect_raw,
+            &resolution_raw,
+            duration,
+            seed,
+            negative_prompt,
+            image_source,
+        )
+        .await;
+    }
     let Some(endpoint) = config.providers.get("fal") else {
         return video_error(
-            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
+            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal, deepinfra. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
             "auth_required",
             "fal",
             "",
@@ -464,7 +499,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     if !key_ready {
         return video_error(
             &format!(
-                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal, deepinfra. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
                 configured_list(config)
             ),
             "auth_required",
@@ -524,46 +559,18 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     // Cache the delivery video best-effort; bare URL on fetch
     // failure only. A guard refusal fails closed (named refusal,
     // never the unvalidated URL).
-    let video_ref: String = match download_best_effort(
-        config.transport.as_ref(),
+    let video_ref: String = match materialise_url_video(
+        config,
+        "fal",
+        &result.model,
+        &prompt,
+        &aspect_raw,
         &result.video,
-        VIDEO_DOWNLOAD_MAX_BYTES,
-        VIDEO_DOWNLOAD_TIMEOUT,
-        "video",
-        config.dns_resolver.as_deref(),
     )
     .await
     {
-        DownloadOutcome::Delivered(bytes, ext) => {
-            let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
-            // Cache-write failures are fetch-class: the URL passed
-            // the guard, so the bare-URL fallback stands.
-            if ensure_dir_confined(&config.profile_home, &dir)
-                .await
-                .is_err()
-            {
-                result.video.clone()
-            } else {
-                let prefix = safe_prefix("fal", &result.model, "video");
-                match save_bytes(&dir, &prefix, &ext, &bytes) {
-                    Ok(path) => path.to_string_lossy().into_owned(),
-                    Err(_) => result.video.clone(),
-                }
-            }
-        }
-        DownloadOutcome::FetchFailed(_) => result.video.clone(),
-        DownloadOutcome::GuardRefused(reason) => {
-            return video_error(
-                &format!(
-                    "generated video delivery URL refused by SSRF guard ({reason}); refusing to return the unvalidated URL"
-                ),
-                "guard_refused",
-                "fal",
-                &result.model,
-                &prompt,
-                &aspect_raw,
-            );
-        }
+        Ok(video_ref) => video_ref,
+        Err(envelope) => return envelope,
     };
 
     let mut payload = json!({
@@ -582,6 +589,205 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
         payload["upscale_factor"] = json!(2);
     }
     payload
+}
+
+/// Cache a provider delivery URL best-effort through the guarded
+/// downloader (no bearer ever rides it): bare URL on post-validation
+/// fetch failure only; a guard refusal fails closed with its named
+/// envelope, never the unvalidated URL.
+async fn materialise_url_video(
+    config: &VideoGenToolConfig,
+    provider: &str,
+    model: &str,
+    prompt: &str,
+    aspect_raw: &str,
+    url: &str,
+) -> Result<String, Value> {
+    match download_best_effort(
+        config.transport.as_ref(),
+        url,
+        VIDEO_DOWNLOAD_MAX_BYTES,
+        VIDEO_DOWNLOAD_TIMEOUT,
+        "video",
+        config.dns_resolver.as_deref(),
+    )
+    .await
+    {
+        DownloadOutcome::Delivered(bytes, ext) => {
+            let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
+            // Cache-write failures are fetch-class: the URL passed
+            // the guard, so the bare-URL fallback stands.
+            if ensure_dir_confined(&config.profile_home, &dir)
+                .await
+                .is_err()
+            {
+                Ok(url.to_string())
+            } else {
+                let prefix = safe_prefix(provider, model, "video");
+                match save_bytes(&dir, &prefix, &ext, &bytes) {
+                    Ok(path) => Ok(path.to_string_lossy().into_owned()),
+                    Err(_) => Ok(url.to_string()),
+                }
+            }
+        }
+        DownloadOutcome::FetchFailed(_) => Ok(url.to_string()),
+        DownloadOutcome::GuardRefused(reason) => Err(video_error(
+            &format!(
+                "generated video delivery URL refused by SSRF guard ({reason}); refusing to return the unvalidated URL"
+            ),
+            "guard_refused",
+            provider,
+            model,
+            prompt,
+            aspect_raw,
+        )),
+    }
+}
+
+/// DeepInfra dispatch (upstream `DeepInfraVideoGenProvider`): resolve
+/// the model (configured pin, else first live-catalogue `video-gen`
+/// id; neither -> `no_model` before any generation request), create +
+/// poll, then materialise through the media cache — `data[].url` via
+/// the guarded downloader without bearer, authenticated content
+/// bytes saved directly.
+#[allow(clippy::too_many_arguments)]
+async fn deepinfra_video_payload(
+    config: &VideoGenToolConfig,
+    prompt: &str,
+    aspect_raw: &str,
+    resolution_raw: &str,
+    duration: Option<i64>,
+    seed: Option<i64>,
+    negative_prompt: Option<String>,
+    image_source: Option<String>,
+) -> Value {
+    let Some(endpoint) = config.providers.get("deepinfra") else {
+        return video_error(
+            "DEEPINFRA_API_KEY is not configured for provider 'deepinfra'. Implemented providers: fal, deepinfra. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> DeepInfra or `hermes setup`.",
+            "auth_required",
+            "deepinfra",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    };
+    let key_ready = endpoint
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if !key_ready {
+        return video_error(
+            &format!(
+                "DEEPINFRA_API_KEY is not set for provider 'deepinfra'. Implemented providers: fal, deepinfra. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                configured_list(config)
+            ),
+            "auth_required",
+            "deepinfra",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    }
+    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir).await {
+        return video_error(&message, "io_error", "deepinfra", "", prompt, aspect_raw);
+    }
+    let base = if endpoint.base_url.trim().is_empty() {
+        DEEPINFRA_DEFAULT_BASE_URL.to_string()
+    } else {
+        endpoint.base_url.trim().to_string()
+    };
+    let client = match DeepInfraVideoClient::new(
+        &base,
+        endpoint.api_key.clone(),
+        endpoint.model.clone(),
+        config.transport.clone(),
+    ) {
+        Ok(c) => c.with_poll(config.deepinfra_poll_interval, config.deepinfra_max_polls),
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "deepinfra", "", prompt, aspect_raw);
+        }
+    };
+    let Some(model) = client.resolve_model().await else {
+        return video_error(
+            "no deepinfra video model available (live catalog empty?)",
+            "no_model",
+            "deepinfra",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    };
+    let request = DeepInfraVideoRequest {
+        prompt: prompt.to_string(),
+        image_url: image_source,
+        duration,
+        aspect_ratio: aspect_raw.to_string(),
+        resolution: resolution_raw.to_string(),
+        negative_prompt,
+        seed,
+    };
+    let result = match client.generate(&model, &request).await {
+        Ok(r) => r,
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "deepinfra", &model, prompt, aspect_raw);
+        }
+    };
+
+    let video_ref = match result.output {
+        DeepInfraOutput::Url(url) => {
+            match materialise_url_video(
+                config,
+                "deepinfra",
+                &result.model,
+                prompt,
+                aspect_raw,
+                &url,
+            )
+            .await
+            {
+                Ok(video_ref) => video_ref,
+                Err(envelope) => return envelope,
+            }
+        }
+        DeepInfraOutput::Bytes(bytes, ext) => {
+            let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
+            let save_err = |detail: String| {
+                video_error(
+                    &format!(
+                        "deepinfra video job succeeded but no output could be retrieved: {detail}"
+                    ),
+                    "empty_response",
+                    "deepinfra",
+                    &result.model,
+                    prompt,
+                    aspect_raw,
+                )
+            };
+            if let Err(message) = ensure_dir_confined(&config.profile_home, &dir).await {
+                return save_err(message);
+            }
+            let prefix = safe_prefix("deepinfra", &result.model, "video");
+            match save_bytes(&dir, &prefix, &ext, &bytes) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(e) => return save_err(e.to_string()),
+            }
+        }
+    };
+
+    json!({
+        "success": true,
+        "video": video_ref,
+        "model": result.model,
+        "prompt": prompt,
+        "modality": result.modality,
+        "aspect_ratio": result.aspect_ratio,
+        "duration": result.duration,
+        "provider": "deepinfra",
+        "endpoint": "",
+        "upscaled": false,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -683,6 +889,8 @@ mod tests {
             profile_home: profile.to_path_buf(),
             poll_interval: Duration::ZERO,
             max_polls: 5,
+            deepinfra_poll_interval: Duration::ZERO,
+            deepinfra_max_polls: 5,
             dns_resolver: Some(Arc::new(|_host: String| {
                 Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
             })),
@@ -958,9 +1166,26 @@ mod tests {
         assert!(out["error"].as_str().unwrap().contains("FAL_KEY"), "{out}");
         assert!(fake.captured().is_empty());
 
+        // DeepInfra without a configured key is auth_required, not
+        // unsupported (it is implemented).
+        {
+            let fake = ScriptedTransport::new(vec![]);
+            let out = video_generate_handler(config(fake.clone(), dir.path(), HashMap::new()))(
+                json!({"prompt": "waves", "provider": "deepinfra"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["error_type"], "auth_required", "{out}");
+            assert_eq!(out["provider"], "deepinfra", "{out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("DEEPINFRA_API_KEY"),
+                "{out}"
+            );
+            assert!(fake.captured().is_empty());
+        }
+
         // Known upstream video providers not ported here.
         for (provider, expected) in [
-            ("deepinfra", "unsupported_provider"),
             ("xai", "unsupported_provider"),
             ("nous", "unsupported_provider"),
             ("bogus-xyz", "provider_not_registered"),
@@ -975,7 +1200,10 @@ mod tests {
             assert_eq!(out["error_type"], expected, "{out}");
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
-            assert!(err.contains("Implemented providers: fal"), "{err}");
+            assert!(
+                err.contains("Implemented providers: fal, deepinfra"),
+                "{err}"
+            );
             assert!(fake.captured().is_empty());
         }
 
@@ -1026,5 +1254,252 @@ mod tests {
         assert!(props.get("seed").is_some(), "{def}");
         assert!(props.get("negative_prompt").is_some(), "{def}");
         assert_eq!(props["duration"]["maximum"], 15, "{def}");
+    }
+
+    fn deepinfra_endpoint(key: &str, model: Option<&str>) -> ProviderEndpoint {
+        ProviderEndpoint {
+            api_key: Some(key.into()),
+            base_url: "https://api.deepinfra.test/v1/openai".into(),
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn auth_of(req: &HttpRequest) -> Option<String> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
+    }
+
+    #[tokio::test]
+    async fn deepinfra_video_create_poll_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_url = format!("data:image/png;base64,{}", encode_base64(b"SRC"));
+        let fake = ScriptedTransport::new(vec![
+            json_resp(200, json!({"id": "vid-1", "status": "processing"})),
+            json_resp(
+                200,
+                json!({"id": "vid-1", "status": "succeeded", "data": []}),
+            ),
+            bytes_resp(200, "video/mp4", b"VIDBYTES".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "deepinfra".to_string(),
+            deepinfra_endpoint("di-secret-for-test", Some("wan/example-video")),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.default_provider = Some("deepinfra".into());
+        let out = video_generate_handler(cfg)(json!({
+            "prompt": "waves",
+            "duration": 7,
+            "aspect_ratio": "9:16",
+            "resolution": "1080p",
+            "negative_prompt": "blurry",
+            "seed": 42,
+            "image_url": data_url,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "deepinfra");
+        assert_eq!(out["model"], "wan/example-video");
+        assert_eq!(out["modality"], "image");
+        assert_eq!(out["aspect_ratio"], "9:16");
+        assert_eq!(out["duration"], 7);
+        let p = Path::new(out["video"].as_str().expect("video path"));
+        assert!(p.starts_with(dir.path().join("cache")), "{p:?}");
+        assert_eq!(p.extension().unwrap_or_default(), "mp4", "{p:?}");
+        assert_eq!(std::fs::read(p).unwrap(), b"VIDBYTES".to_vec());
+        assert!(
+            !out.to_string().contains("di-secret-for-test"),
+            "key must never surface: {out}"
+        );
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 3, "{captured:?}");
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://api.deepinfra.test/v1/openai/videos"
+        );
+        assert_eq!(
+            auth_of(&captured[0]).as_deref(),
+            Some("Bearer di-secret-for-test")
+        );
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["model"], "wan/example-video", "{v}");
+                assert_eq!(v["prompt"], "waves", "{v}");
+                assert_eq!(v["seconds"], "7", "{v}");
+                assert_eq!(v["size"], "1080p", "{v}");
+                assert_eq!(v["aspect_ratio"], "9:16", "{v}");
+                assert!(
+                    v["image_url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("data:image/png"),
+                    "{v}"
+                );
+                assert_eq!(v["negative_prompt"], "blurry", "{v}");
+                assert_eq!(v["seed"], 42, "{v}");
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+        assert_eq!(captured[1].method, "GET");
+        assert_eq!(
+            captured[1].url,
+            "https://api.deepinfra.test/v1/openai/videos/vid-1"
+        );
+        assert_eq!(
+            auth_of(&captured[1]).as_deref(),
+            Some("Bearer di-secret-for-test")
+        );
+        assert_eq!(captured[2].method, "GET");
+        assert_eq!(
+            captured[2].url,
+            "https://api.deepinfra.test/v1/openai/videos/vid-1/content"
+        );
+        assert_eq!(
+            auth_of(&captured[2]).as_deref(),
+            Some("Bearer di-secret-for-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn deepinfra_video_missing_model_refuses_before_network() {
+        // No configured model and an empty live catalogue: refuse with
+        // `no_model` before any generation request is sent (the only
+        // request allowed is the catalogue lookup itself).
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![json_resp(200, json!({"data": []}))]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "deepinfra".to_string(),
+            deepinfra_endpoint("di-secret-for-test", None),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.default_provider = Some("deepinfra".into());
+        let out = video_generate_handler(cfg)(json!({"prompt": "waves"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "no_model", "{out}");
+        assert_eq!(
+            out["error"].as_str().unwrap(),
+            "no deepinfra video model available (live catalog empty?)",
+            "{out}"
+        );
+        assert_eq!(out["provider"], "deepinfra");
+        assert_eq!(out["video"], Value::Null, "{out}");
+        let captured = fake.captured();
+        assert!(
+            captured.iter().all(|r| r.method == "GET"),
+            "no generation request may be sent: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|r| r.url.ends_with("/openai/videos")),
+            "no POST /videos may be sent: {captured:?}"
+        );
+        assert!(
+            !out.to_string().contains("di-secret-for-test"),
+            "key must never surface: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepinfra_video_catalog_first_id_and_data_url() {
+        // Configured model absent: the first `video-gen`-tagged id from
+        // the live catalogue wins; a `data[].url` delivery is downloaded
+        // through the guarded downloader without the bearer token.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            json_resp(
+                200,
+                json!({"data": [
+                    {"id": "acme/chat-1", "metadata": {"tags": ["chat"]}},
+                    {"id": "acme/wan-video", "metadata": {"tags": ["video-gen"]}},
+                    {"id": "acme/second-video", "metadata": {"tags": ["video-gen"]}},
+                ]}),
+            ),
+            json_resp(200, json!({"id": "vid-2", "status": "queued"})),
+            json_resp(
+                200,
+                json!({"status": "completed", "data": [{"url": "https://cdn.example.test/di.mp4"}]}),
+            ),
+            bytes_resp(200, "video/mp4", b"URLVID".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "deepinfra".to_string(),
+            deepinfra_endpoint("di-secret-for-test", None),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.default_provider = Some("deepinfra".into());
+        let out = video_generate_handler(cfg)(json!({"prompt": "waves"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "deepinfra");
+        assert_eq!(out["model"], "acme/wan-video", "{out}");
+        let p = Path::new(out["video"].as_str().expect("video path"));
+        assert_eq!(std::fs::read(p).unwrap(), b"URLVID".to_vec());
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 4, "{captured:?}");
+        assert_eq!(captured[1].method, "POST");
+        match &captured[1].body {
+            HttpBody::Json(v) => assert_eq!(v["model"], "acme/wan-video", "{v}"),
+            other => panic!("expected JSON, got {other:?}"),
+        }
+        assert_eq!(
+            captured[3].url, "https://cdn.example.test/di.mp4",
+            "{captured:?}"
+        );
+        assert_eq!(
+            auth_of(&captured[3]),
+            None,
+            "delivery download must not carry the bearer: {:?}",
+            captured[3].headers
+        );
+        assert!(
+            !out.to_string().contains("di-secret-for-test"),
+            "key must never surface: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepinfra_video_spec_advertises_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "deepinfra".to_string(),
+            deepinfra_endpoint("k", Some("wan/example-video")),
+        );
+        let mut cfg = config(fake, dir.path(), providers);
+        cfg.default_provider = Some("deepinfra".into());
+        let registry = HermesToolRegistry::new();
+        registry.register_video_generate(cfg).unwrap();
+        let defs = registry.definitions();
+        let def = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "video_generate")
+            .expect("video_generate definition");
+        let props = &def["function"]["parameters"]["properties"];
+        assert!(props.get("image_url").is_some(), "{def}");
+        assert!(props.get("seed").is_some(), "{def}");
+        assert!(props.get("negative_prompt").is_some(), "{def}");
+        assert!(props.get("audio").is_none(), "{def}");
+        assert_eq!(props["duration"]["minimum"], 1, "{def}");
+        assert_eq!(props["duration"]["maximum"], 10, "{def}");
+        assert_eq!(
+            props["aspect_ratio"]["enum"],
+            json!(["16:9", "9:16", "1:1"]),
+            "{def}"
+        );
+        assert_eq!(
+            props["resolution"]["enum"],
+            json!(["480p", "720p", "1080p"]),
+            "{def}"
+        );
     }
 }

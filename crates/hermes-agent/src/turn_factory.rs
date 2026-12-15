@@ -4573,10 +4573,13 @@ fn image_gen_config(
     tool_config
 }
 
-/// `video_generate` config: `fal` is the only implemented video
-/// provider in this build; other `video_gen.provider` selections
-/// (`deepinfra`, `xai`, `openrouter`, `nous`) reach the handler's
-/// named `unsupported_provider` refusal.
+/// `video_generate` config: implemented providers are `fal` and
+/// `deepinfra` (keyed from profile secrets; the DeepInfra model pin
+/// comes from `video_gen.deepinfra.model` or the shared
+/// `video_gen.model`, else the handler fetches the first live
+/// catalogue `video-gen` id); other `video_gen.provider` selections
+/// (`xai`, `openrouter`, `nous`) reach the handler's named
+/// `unsupported_provider` refusal.
 fn video_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -4586,6 +4589,15 @@ fn video_gen_config(
     let mut providers = std::collections::HashMap::new();
     if let Some(endpoint) = media_endpoint(config, "video_gen", "fal", &["FAL_KEY"], secrets) {
         providers.insert("fal".to_owned(), endpoint);
+    }
+    if let Some(endpoint) = media_endpoint(
+        config,
+        "video_gen",
+        "deepinfra",
+        &["DEEPINFRA_API_KEY"],
+        secrets,
+    ) {
+        providers.insert("deepinfra".to_owned(), endpoint);
     }
     let (cache_dir, home) = media_roots(profile_home);
     let mut tool_config =
