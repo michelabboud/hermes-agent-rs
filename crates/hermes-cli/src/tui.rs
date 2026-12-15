@@ -95,6 +95,11 @@ mod theme {
 
 use theme::*;
 
+/// Voice transcript policy (stop phrases, hallucination filter,
+/// draft/direct submission); consumed by the terminal voice controls.
+#[allow(dead_code)]
+mod voice_text;
+
 /// Stored as the first transcript line at startup. The renderer
 /// expands it into the width-tiered banner plus session panel, so
 /// the banner scrolls away naturally and `Ctrl+L` clear behaves

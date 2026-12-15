@@ -34,6 +34,7 @@ pub mod error;
 pub mod live;
 pub mod pipeline;
 pub mod playback;
+pub mod recording;
 pub mod source;
 pub mod stats;
 pub mod vad;
