@@ -124,8 +124,9 @@ impl ModelSource {
 }
 
 /// One listed model: its wire id plus a context window when the
-/// listing source knows one (curated OpenAI entries only; live
-/// lists carry no window data here).
+/// listing source knows one (endpoint-reported on live lists, or
+/// a curated OpenAI entry on the official OpenAI route only;
+/// otherwise absent — never fabricated).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedModel {
     pub id: String,
@@ -293,22 +294,69 @@ fn page_cap_error() -> String {
     format!("response body exceeds {MODEL_CATALOG_MAX_PAGE_BYTES} byte cap")
 }
 
-/// One page of a model list: its deduped ids plus the Anthropic
+/// A positive integer JSON number as a context window. Zero,
+/// negatives, fractional numbers, non-numbers and values that
+/// overflow `usize` are all rejected (`as_u64` is `None` for
+/// negatives, floats and magnitudes above `u64::MAX`).
+fn positive_context_length(value: Option<&serde_json::Value>) -> Option<usize> {
+    let units = value?.as_u64()?;
+    usize::try_from(units).ok().filter(|n| *n > 0)
+}
+
+/// The endpoint-reported context window for one catalog row: the
+/// first positive integer among `context_length`,
+/// `context_window`, `max_input_tokens`, then nested
+/// `top_provider.context_length`. An output cap is never read as
+/// a context window.
+fn entry_context_length(entry: &serde_json::Value) -> Option<usize> {
+    positive_context_length(entry.get("context_length"))
+        .or_else(|| positive_context_length(entry.get("context_window")))
+        .or_else(|| positive_context_length(entry.get("max_input_tokens")))
+        .or_else(|| {
+            positive_context_length(
+                entry
+                    .get("top_provider")
+                    .and_then(|provider| provider.get("context_length")),
+            )
+        })
+}
+
+/// Append one listed model, deduping by id in first-seen order.
+/// A duplicate fills the first row's window only when the first
+/// row lacked one; the first positive window otherwise wins.
+fn push_listed_model(models: &mut Vec<ListedModel>, model: ListedModel) {
+    if let Some(existing) = models.iter_mut().find(|seen| seen.id == model.id) {
+        if existing.context_length.is_none() {
+            existing.context_length = model.context_length;
+        }
+        return;
+    }
+    models.push(model);
+}
+
+/// One page of a model list: its deduped rows (id plus any
+/// endpoint-reported context window) plus the Anthropic
 /// pagination cursor (`last_id`) when the page reports more
 /// results (`has_more`). OpenAI pages never carry a cursor.
-fn parse_model_page(body: &str) -> Result<(Vec<String>, Option<String>), String> {
+fn parse_model_page(body: &str) -> Result<(Vec<ListedModel>, Option<String>), String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "response was not JSON".to_owned())?;
     let entries = value
         .get("data")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "response had no model list".to_owned())?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut models: Vec<ListedModel> = Vec::new();
     for entry in entries {
         if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
             let id = id.trim();
-            if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
-                ids.push(id.to_owned());
+            if !id.is_empty() {
+                push_listed_model(
+                    &mut models,
+                    ListedModel {
+                        id: id.to_owned(),
+                        context_length: entry_context_length(entry),
+                    },
+                );
             }
         }
     }
@@ -322,7 +370,7 @@ fn parse_model_page(body: &str) -> Result<(Vec<String>, Option<String>), String>
     } else {
         None
     };
-    Ok((ids, cursor))
+    Ok((models, cursor))
 }
 
 /// Anthropic models-endpoint URL for one page: the maximum page
@@ -449,8 +497,8 @@ fn page_url(wire: LiveWire, base_url: &str, after_id: Option<&str>) -> String {
     }
 }
 
-/// Fold one fetched page into the accumulated ids (deduped, in
-/// returned order) and decide the next cursor: Anthropic only,
+/// Fold one fetched page into the accumulated models (deduped
+/// across pages, in returned order) and decide the next cursor: Anthropic only,
 /// at most [`ANTHROPIC_MODELS_MAX_PAGES`] pages, stopping on a
 /// repeated cursor (upstream `_anthropic_next_cursor`).
 ///
@@ -460,16 +508,14 @@ fn page_url(wire: LiveWire, base_url: &str, after_id: Option<&str>) -> String {
 /// a truncated listing must never silently pose as complete.
 fn absorb_page(
     wire: LiveWire,
-    page: (Vec<String>, Option<String>),
-    ids: &mut Vec<String>,
+    page: (Vec<ListedModel>, Option<String>),
+    models: &mut Vec<ListedModel>,
     seen_cursors: &mut Vec<String>,
     fetched_pages: usize,
 ) -> (Option<String>, Option<String>) {
-    let (page_ids, cursor) = page;
-    for id in page_ids {
-        if !ids.iter().any(|seen| seen == &id) {
-            ids.push(id);
-        }
+    let (page_models, cursor) = page;
+    for model in page_models {
+        push_listed_model(models, model);
     }
     if wire != LiveWire::Anthropic {
         return (None, None);
@@ -500,6 +546,27 @@ fn absorb_page(
     (Some(cursor), None)
 }
 
+/// Fill a missing context window from [`OPENAI_CURATED_MODELS`],
+/// but only on the official OpenAI route (the OpenAI wire talking
+/// to an `api.openai.com` host, regional subdomains included).
+/// On any custom endpoint the window stays absent rather than
+/// guessed.
+fn fill_curated_openai_context(models: &mut [ListedModel], wire: LiveWire, base_url: &str) {
+    if wire != LiveWire::OpenAi
+        || !crate::model_route::is_openai_api_host(&crate::model_route::hostname_of(base_url))
+    {
+        return;
+    }
+    for model in models.iter_mut() {
+        if model.context_length.is_none() {
+            model.context_length = OPENAI_CURATED_MODELS
+                .iter()
+                .find(|(name, _)| *name == model.id)
+                .map(|(_, window)| *window);
+        }
+    }
+}
+
 fn deadline_truncation_notice() -> String {
     format!(
         "Live list incomplete: catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) reached; \
@@ -507,12 +574,12 @@ fn deadline_truncation_notice() -> String {
     )
 }
 
-/// Live fetch outcome: the ids, plus an incompleteness notice when
-/// pagination stopped before the provider's catalog ended (page
-/// cap, repeated cursor, or the total deadline).
-type FetchedCatalog = (Vec<String>, Option<String>);
+/// Live fetch outcome: the listed models, plus an incompleteness
+/// notice when pagination stopped before the provider's catalog
+/// ended (page cap, repeated cursor, or the total deadline).
+type FetchedCatalog = (Vec<ListedModel>, Option<String>);
 
-async fn fetch_live_ids_async(
+async fn fetch_live_models_async(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
@@ -527,14 +594,14 @@ async fn fetch_live_ids_async(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "client build failed".to_string())?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut models: Vec<ListedModel> = Vec::new();
     let mut seen_cursors: Vec<String> = Vec::new();
     let mut after_id: Option<String> = None;
     let mut fetched_pages = 0usize;
     let mut notice: Option<String> = None;
     loop {
         let Some(page_timeout) = page_request_timeout(deadline) else {
-            if ids.is_empty() {
+            if models.is_empty() {
                 return Err(format!(
                     "catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) exceeded"
                 ));
@@ -568,7 +635,7 @@ async fn fetch_live_ids_async(
         let mut body_bytes: Vec<u8> = Vec::new();
         loop {
             if remaining_before(deadline).is_none() {
-                if ids.is_empty() && fetched_pages == 0 {
+                if models.is_empty() && fetched_pages == 0 {
                     return Err(format!(
                         "catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) exceeded"
                     ));
@@ -595,7 +662,7 @@ async fn fetch_live_ids_async(
         let (next, truncated) = absorb_page(
             wire,
             parse_model_page(&body)?,
-            &mut ids,
+            &mut models,
             &mut seen_cursors,
             fetched_pages,
         );
@@ -607,10 +674,10 @@ async fn fetch_live_ids_async(
             break;
         }
     }
-    if ids.is_empty() {
+    if models.is_empty() {
         return Err("provider returned no models".to_owned());
     }
-    Ok((ids, notice))
+    Ok((models, notice))
 }
 
 /// Runs the blocking fetch on a dedicated thread. A
@@ -621,7 +688,7 @@ async fn fetch_live_ids_async(
 /// allowed`). The dedicated thread makes this safe to call from
 /// sync and async contexts alike; it blocks the caller for the
 /// fetch duration (bounded by the fetch timeout).
-fn fetch_live_ids_blocking(
+fn fetch_live_models_blocking(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
@@ -632,7 +699,7 @@ fn fetch_live_ids_blocking(
     // as a panicked fetch thread.
     std::thread::scope(|scope| {
         match std::thread::Builder::new().spawn_scoped(scope, || {
-            fetch_live_ids_blocking_on_thread(wire, base_url, api_key)
+            fetch_live_models_blocking_on_thread(wire, base_url, api_key)
         }) {
             Ok(handle) => match handle.join() {
                 Ok(result) => result,
@@ -643,7 +710,7 @@ fn fetch_live_ids_blocking(
     })
 }
 
-fn fetch_live_ids_blocking_on_thread(
+fn fetch_live_models_blocking_on_thread(
     wire: LiveWire,
     base_url: &str,
     api_key: &str,
@@ -655,14 +722,14 @@ fn fetch_live_ids_blocking_on_thread(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "client build failed".to_string())?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut models: Vec<ListedModel> = Vec::new();
     let mut seen_cursors: Vec<String> = Vec::new();
     let mut after_id: Option<String> = None;
     let mut fetched_pages = 0usize;
     let mut notice: Option<String> = None;
     loop {
         let Some(page_timeout) = page_request_timeout(deadline) else {
-            if ids.is_empty() {
+            if models.is_empty() {
                 return Err(format!(
                     "catalog deadline ({MODEL_CATALOG_DEADLINE_SECS}s) exceeded"
                 ));
@@ -715,7 +782,7 @@ fn fetch_live_ids_blocking_on_thread(
         let (next, truncated) = absorb_page(
             wire,
             parse_model_page(&body)?,
-            &mut ids,
+            &mut models,
             &mut seen_cursors,
             fetched_pages,
         );
@@ -727,10 +794,10 @@ fn fetch_live_ids_blocking_on_thread(
             break;
         }
     }
-    if ids.is_empty() {
+    if models.is_empty() {
         return Err("provider returned no models".to_owned());
     }
-    Ok((ids, notice))
+    Ok((models, notice))
 }
 
 /// List models for one provider slug. `base_url`/`api_key` are the
@@ -763,22 +830,16 @@ pub async fn list_provider_models(
             format!("no API key configured for {slug}"),
         );
     };
-    match fetch_live_ids_async(wire, base_url, key).await {
-        Ok((ids, notice)) => ModelListing {
-            provider: slug,
-            source: ModelSource::Live,
-            models: ids
-                .into_iter()
-                .map(|id| ListedModel {
-                    context_length: OPENAI_CURATED_MODELS
-                        .iter()
-                        .find(|(name, _)| *name == id)
-                        .map(|(_, window)| *window),
-                    id,
-                })
-                .collect(),
-            notice,
-        },
+    match fetch_live_models_async(wire, base_url, key).await {
+        Ok((mut models, notice)) => {
+            fill_curated_openai_context(&mut models, wire, base_url);
+            ModelListing {
+                provider: slug,
+                source: ModelSource::Live,
+                models,
+                notice,
+            }
+        }
         Err(reason) => fallback_listing(&slug, current_model, reason),
     }
 }
@@ -813,22 +874,16 @@ pub fn list_provider_models_blocking(
             format!("no API key configured for {slug}"),
         );
     };
-    match fetch_live_ids_blocking(wire, base_url, key) {
-        Ok((ids, notice)) => ModelListing {
-            provider: slug,
-            source: ModelSource::Live,
-            models: ids
-                .into_iter()
-                .map(|id| ListedModel {
-                    context_length: OPENAI_CURATED_MODELS
-                        .iter()
-                        .find(|(name, _)| *name == id)
-                        .map(|(_, window)| *window),
-                    id,
-                })
-                .collect(),
-            notice,
-        },
+    match fetch_live_models_blocking(wire, base_url, key) {
+        Ok((mut models, notice)) => {
+            fill_curated_openai_context(&mut models, wire, base_url);
+            ModelListing {
+                provider: slug,
+                source: ModelSource::Live,
+                models,
+                notice,
+            }
+        }
         Err(reason) => fallback_listing(&slug, current_model, reason),
     }
 }
@@ -1005,8 +1060,10 @@ mod tests {
                 .contains("authorization: bearer test-key-value"),
             "{request}"
         );
-        // A live id that is also curated keeps its known window.
-        assert_eq!(listing.models[2].context_length, Some(128_000));
+        // The fake loopback base is a custom endpoint, not the
+        // official OpenAI route, so no curated window is
+        // fabricated for a live id that lacks one (B1).
+        assert_eq!(listing.models[2].context_length, None);
         assert_eq!(listing.models[0].context_length, None);
     }
 
@@ -1415,13 +1472,68 @@ mod tests {
             "{\"data\":[{\"id\":\"a\"},{\"id\":\"a\"},{\"id\":\"\"},{},{\"id\":\"b\"}]}",
         )
         .expect("parse");
-        assert_eq!(parsed, ["a", "b"]);
+        assert_eq!(
+            parsed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert!(parsed.iter().all(|m| m.context_length.is_none()));
         assert_eq!(cursor, None);
         let (_, cursor) =
             parse_model_page("{\"data\":[],\"has_more\":true,\"last_id\":\"b\"}").expect("parse");
         assert_eq!(cursor.as_deref(), Some("b"));
         assert!(parse_model_page("not json").is_err());
         assert!(parse_model_page("{\"nope\":[]}").is_err());
+    }
+
+    #[tokio::test]
+    async fn live_catalog_preserves_context_in_both_clients() {
+        // B1: endpoint-reported context windows survive both the
+        // blocking and async catalog clients. A duplicate keeps
+        // the first positive window, an all-invalid size stays
+        // unknown, and an output cap is never read as context.
+        let body = r#"{"object":"list","data":[{"id":"local-a","context_length":32768,"max_output_tokens":4096},{"id":"local-a","context_length":16384},{"id":"local-b","context_length":0,"context_window":-3,"max_input_tokens":12345.5},{"id":"local-c","max_output_tokens":8192}]}"#;
+        let (base, _rx) = fake_models_server("200 OK", body);
+        let listing =
+            list_provider_models_blocking("openai", &base, Some("test-key-value"), "local-a");
+        assert_eq!(listing.source, ModelSource::Live);
+        assert_eq!(ids(&listing), ["local-a", "local-b", "local-c"]);
+        assert_eq!(listing.models[0].context_length, Some(32768));
+        assert_eq!(listing.models[1].context_length, None);
+        assert_eq!(listing.models[2].context_length, None);
+
+        let (base, _rx) = fake_models_server("200 OK", body);
+        let listing =
+            list_provider_models("openai", &base, Some("test-key-value"), "local-a").await;
+        assert_eq!(listing.source, ModelSource::Live);
+        assert_eq!(ids(&listing), ["local-a", "local-b", "local-c"]);
+        assert_eq!(listing.models[0].context_length, Some(32768));
+        assert_eq!(listing.models[1].context_length, None);
+        assert_eq!(listing.models[2].context_length, None);
+    }
+
+    #[test]
+    fn model_page_duplicate_fills_missing_window() {
+        // B1: a later duplicate fills a missing window without
+        // moving the row; the first positive window otherwise
+        // wins. Field priority is context_length, then
+        // context_window, then max_input_tokens, then
+        // top_provider.context_length; an overflowing value is
+        // rejected and the next field is taken.
+        let (parsed, cursor) = parse_model_page(
+            r#"{"data":[{"id":"first"},{"id":"dup"},{"id":"other","context_length":2048},{"id":"dup","context_length":8192},{"id":"other","context_length":9999},{"id":"prio","max_input_tokens":111,"context_length":222,"context_window":333,"top_provider":{"context_length":444}},{"id":"overflow","context_length":99999999999999999999999999,"context_window":4096},{"id":"nested","top_provider":{"context_length":65536}}]}"#,
+        )
+        .expect("parse");
+        assert_eq!(cursor, None);
+        assert_eq!(
+            parsed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["first", "dup", "other", "prio", "overflow", "nested"]
+        );
+        assert_eq!(parsed[0].context_length, None);
+        assert_eq!(parsed[1].context_length, Some(8192));
+        assert_eq!(parsed[2].context_length, Some(2048));
+        assert_eq!(parsed[3].context_length, Some(222));
+        assert_eq!(parsed[4].context_length, Some(4096));
+        assert_eq!(parsed[5].context_length, Some(65536));
     }
 
     #[tokio::test]
