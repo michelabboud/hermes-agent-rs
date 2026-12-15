@@ -16,11 +16,13 @@
 //! selected), and Perplexity REST (`PERPLEXITY_API_KEY`). The
 //! managed Nous route (`nous` pin: Perplexity `fast` on the derived
 //! vendor gateway with managed Firecrawl as per-call fallback) is
-//! configured via [`providers::NousWebGateway`], and Parallel
-//! REST (`PARALLEL_API_KEY`, the SDK `beta.search` wire) are
-//! implemented here. xAI is not implemented in this build;
-//! selecting it by name is an honest error, never a silent
-//! reroute (upstream `_get_search_backend` strict-pin semantics).
+//! configured via [`providers::NousWebGateway`], Parallel
+//! REST (`PARALLEL_API_KEY`, the SDK `beta.search` wire), and xAI
+//! Grok Responses search (`XAI_API_KEY` or xAI OAuth, the
+//! server-side `web_search` tool) are implemented here. xAI is
+//! pin-only, never autodetected; selecting any backend by name is
+//! a strict pin, never a silent reroute (upstream
+//! `_get_search_backend` semantics).
 //! The `openai-native` pin never executes client-side: it asks
 //! the Codex Responses transport to declare the server-executed
 //! `web_search` built-in instead (see
@@ -39,8 +41,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod providers;
+pub mod xai;
 
 pub use providers::{NousWebGateway, WebProviderEndpoint, build_vendor_gateway_url};
+pub use xai::{
+    DEFAULT_XAI_BASE_URL, DEFAULT_XAI_MODEL, XAI_BACKEND_NAME, XAI_CONFLICTING_FILTERS_MSG,
+    XAI_MAX_RESULTS, XAI_MISSING_CREDENTIALS_MSG, XAI_PROVIDER_NAME, XAI_TIMEOUT,
+    XaiOAuthRefresher, XaiSearchConfig,
+};
 
 /// Default DuckDuckGo lite endpoint (HTML scrape, no key; upstream
 /// `ddgs` package scrapes the same lite surface).
@@ -171,6 +179,27 @@ fn resolve_parallel_search_mode(raw: &str) -> &'static str {
     }
 }
 
+/// Honest unknown/slot-only backend error (strict-pin semantics):
+/// names the implemented subset, never a silent reroute.
+fn unsupported_web_search_backend_message(name: &str) -> String {
+    format!(
+        "unsupported web search backend {name:?}: this build implements \
+         '{DDG_BACKEND_NAME}' (keyless DuckDuckGo), '{BRAVE_BACKEND_NAME}' \
+         (BRAVE_SEARCH_API_KEY), '{TAVILY_BACKEND_NAME}' (TAVILY_API_KEY \
+         or keyless when explicitly selected), '{EXA_BACKEND_NAME}' \
+         (EXA_API_KEY), '{SEARXNG_BACKEND_NAME}' (SEARXNG_URL), \
+         '{KEENABLE_BACKEND_NAME}' (KEENABLE_API_KEY, optional), \
+         '{FIRECRAWL_BACKEND_NAME}' (FIRECRAWL_API_KEY, optional), \
+         '{PERPLEXITY_BACKEND_NAME}' (PERPLEXITY_API_KEY), \
+         '{PARALLEL_BACKEND_NAME}' (PARALLEL_API_KEY), \
+         '{XAI_BACKEND_NAME}' (XAI_API_KEY or xAI OAuth) and \
+         '{NOUS_BACKEND_NAME}' (managed Nous gateway); \
+         '{OPENAI_NATIVE_BACKEND_NAME}' runs only on the Codex \
+         Responses transport. Configure one of the implemented \
+         names or unset web.search_backend/web.backend"
+    )
+}
+
 /// One normalized search hit (upstream `title_hit` row shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebHit {
@@ -212,6 +241,19 @@ pub struct WebSearchClient {
     /// Resolved Parallel search mode (`agentic` default; upstream
     /// `PARALLEL_SEARCH_MODE` via `_resolve_search_mode`).
     parallel_search_mode: &'static str,
+    /// xAI Responses backend (E2e, see [`xai`]): dedicated fields
+    /// enabled by `with_xai_config`; `xai_configured` distinguishes a
+    /// configured client (missing-creds error when unkeyed) from a
+    /// slot-only client (unsupported-backend error on an xai pin).
+    xai_base_url: String,
+    xai_api_key: Option<String>,
+    xai_is_oauth: bool,
+    xai_model: String,
+    xai_timeout: Duration,
+    xai_allowed_domains: Vec<String>,
+    xai_excluded_domains: Vec<String>,
+    xai_refresher: Option<xai::XaiOAuthRefresher>,
+    xai_configured: bool,
     /// Managed Nous gateway (Perplexity fast + Firecrawl fallback)
     /// when configured; the bearer inside never derives `Debug`.
     managed_gateway: Option<providers::NousWebGateway>,
@@ -352,6 +394,15 @@ impl WebSearchClient {
             parallel_base_url,
             parallel_api_key,
             parallel_search_mode: "agentic",
+            xai_base_url: xai::DEFAULT_XAI_BASE_URL.to_owned(),
+            xai_api_key: None,
+            xai_is_oauth: false,
+            xai_model: xai::DEFAULT_XAI_MODEL.to_owned(),
+            xai_timeout: xai::XAI_TIMEOUT,
+            xai_allowed_domains: Vec::new(),
+            xai_excluded_domains: Vec::new(),
+            xai_refresher: None,
+            xai_configured: false,
             managed_gateway: None,
             ddg_timeout: DDG_TIMEOUT,
             brave_timeout: BRAVE_TIMEOUT,
@@ -449,7 +500,9 @@ impl WebSearchClient {
     /// forces the operator-hosted SearXNG instance, `"keenable"`
     /// forces Keenable, `"firecrawl"` forces direct Firecrawl
     /// (keyless when no key is configured), `"perplexity"` forces
-    /// direct Perplexity, `"parallel"` forces Parallel,
+    /// direct Perplexity, `"parallel"` forces Parallel, `"xai"`
+    /// forces xAI on a client configured via `with_xai_config`
+    /// (pin-only, never autodetected),
     /// `"openai-native"` is the server-executed Codex built-in
     /// (client-side it is the loud unsupported error), and
     /// `"nous"` forces the managed Nous route
@@ -530,22 +583,19 @@ impl WebSearchClient {
             Some(name) if name.eq_ignore_ascii_case(NOUS_BACKEND_NAME) => {
                 self.search_managed(query, limit).await
             }
-            Some(name) => Err(MediaError::InvalidArgument(format!(
-                "unsupported web search backend {name:?}: this build implements \
-                 '{DDG_BACKEND_NAME}' (keyless DuckDuckGo), '{BRAVE_BACKEND_NAME}' \
-                 (BRAVE_SEARCH_API_KEY), '{TAVILY_BACKEND_NAME}' (TAVILY_API_KEY \
-                 or keyless when explicitly selected), '{EXA_BACKEND_NAME}' \
-                 (EXA_API_KEY), '{SEARXNG_BACKEND_NAME}' (SEARXNG_URL), \
-                 '{KEENABLE_BACKEND_NAME}' (KEENABLE_API_KEY, optional), \
-                 '{FIRECRAWL_BACKEND_NAME}' (FIRECRAWL_API_KEY, optional), \
-                 '{PERPLEXITY_BACKEND_NAME}' (PERPLEXITY_API_KEY), \
-                 '{PARALLEL_BACKEND_NAME}' (PARALLEL_API_KEY) and \
-                 '{NOUS_BACKEND_NAME}' (managed Nous gateway); \
-                 xai is not implemented in this build, and \
-                 '{OPENAI_NATIVE_BACKEND_NAME}' runs only on the Codex \
-                 Responses transport. Configure one of the implemented \
-                 names or unset web.search_backend/web.backend"
-            ))),
+            Some(name) if name.eq_ignore_ascii_case(XAI_BACKEND_NAME) && self.xai_configured => {
+                self.search_xai(query, limit).await
+            }
+            Some(name) if name.eq_ignore_ascii_case(XAI_BACKEND_NAME) => {
+                // Slot-only configuration never enables the xAI wire;
+                // `with_xai_config` is the enabling seam (see xai.rs).
+                Err(MediaError::InvalidArgument(
+                    unsupported_web_search_backend_message(name),
+                ))
+            }
+            Some(name) => Err(MediaError::InvalidArgument(
+                unsupported_web_search_backend_message(name),
+            )),
         }
     }
 
@@ -1710,9 +1760,11 @@ mod tests {
                 .with_exa_api_key(Some("exa-k".into()));
         assert_eq!(exa_keyed.default_backend(), "exa");
 
-        // Still-unimplemented vendor names stay an honest error that
+        // Unconfigured vendor names stay an honest error that
         // names the implemented subset — never a silent reroute.
-        // (Firecrawl/Perplexity landed in E2c; Parallel in E2d.)
+        // (Firecrawl/Perplexity landed in E2c; Parallel in E2d;
+        // xAI in E2e is wire-implemented but this client never
+        // called `with_xai_config`, so its pin stays unsupported.)
         for name in ["xai"] {
             let err = keyless.search("q", 5, Some(name)).await.unwrap_err();
             let text = err.to_string();

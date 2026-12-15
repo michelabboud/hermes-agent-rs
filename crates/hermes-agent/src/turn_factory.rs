@@ -4581,6 +4581,87 @@ fn media_endpoint(
     })
 }
 
+/// xAI OAuth bearer from one profile's `auth.json`: the first
+/// healthy `credential_pool.xai-oauth` entry (priority order), else
+/// the `providers.xai-oauth` singleton token. Secret values never
+/// surface in labels or errors.
+fn xai_oauth_token_at(profile_home: &Path) -> Option<String> {
+    for credential in pool_credentials_at(profile_home, "xai-oauth") {
+        if matches!(credential.status, CredentialStatus::Ok) {
+            let secret = credential.secret.trim();
+            if !secret.is_empty() {
+                return Some(secret.to_owned());
+            }
+        }
+    }
+    let value = read_codex_store(profile_home)?;
+    let state = value.get("providers")?.get("xai-oauth")?;
+    codex_access_token(state).map(str::to_owned)
+}
+
+/// xAI search credential for one profile: OAuth bearer first
+/// (upstream `resolve_xai_http_credentials` order), else the
+/// profile's `XAI_API_KEY` secret. Returns `(bearer, is_oauth)`.
+fn resolve_xai_search_credentials(
+    profile_home: Option<&Path>,
+    secrets: Option<&ProfileSecrets>,
+) -> (Option<String>, bool) {
+    if let Some(home) = profile_home
+        && let Some(token) = xai_oauth_token_at(home)
+    {
+        return (Some(token), true);
+    }
+    (secret_nonempty(secrets, "XAI_API_KEY"), false)
+}
+
+/// `web.xai` settings (model, timeout, domain filters) for one
+/// profile from the merged config; absent or malformed fields keep
+/// the client defaults (upstream `_load_xai_web_config` /
+/// `_coerce` semantics). Domain lists keep string entries only;
+/// the client trims and caps them at five.
+fn xai_search_config_at(profile_home: Option<&Path>) -> hermes_media::web_search::XaiSearchConfig {
+    let mut config = hermes_media::web_search::XaiSearchConfig::new();
+    let Some(home) = profile_home else {
+        return config;
+    };
+    let Some(web_xai) = profile_config_values_at(home).and_then(|values| {
+        values
+            .merged
+            .get("web")
+            .and_then(|web| web.get("xai"))
+            .cloned()
+    }) else {
+        return config;
+    };
+    if let Some(model) = web_xai.get("model").and_then(|v| v.as_str()) {
+        config = config.with_model(model);
+    }
+    let timeout_secs = web_xai.get("timeout").and_then(|value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    });
+    if let Some(secs) = timeout_secs.filter(|s| s.is_finite() && *s > 0.0) {
+        config = config.with_timeout(std::time::Duration::from_secs_f64(secs));
+    }
+    let domains = |key: &str| {
+        web_xai
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    config = config
+        .with_allowed_domains(domains("allowed_domains"))
+        .with_excluded_domains(domains("excluded_domains"));
+    config
+}
+
 /// Core `web_search` client from one profile's secret snapshot:
 /// Brave key via the constructor, Tavily/Exa keys and their
 /// `TAVILY_BASE_URL`/`EXA_BASE_URL` overrides (else the provider
@@ -4603,10 +4684,25 @@ fn media_endpoint(
 /// scope is authoritative, and no HTTP probe runs at config load.
 /// An invalid operator base URL fails the build visibly with the
 /// same message shape as the constructor. No keys at all keeps the
-/// keyless DDGS default inside the client.
+/// keyless DDGS default inside the client. xAI (E2e) additionally
+/// reads the profile's `auth.json` xAI OAuth bearer (pool
+/// `xai-oauth` first, then the `providers.xai-oauth` singleton)
+/// before `XAI_API_KEY`, its base from `HERMES_XAI_BASE_URL` /
+/// `XAI_BASE_URL` profile secrets else `https://api.x.ai/v1`, and
+/// `web.xai` settings (model, timeout, domain filters) from the
+/// merged profile config; xAI stays pin-only, never autodetected.
+#[cfg(test)]
 fn core_web_search_client(
     transport: Arc<dyn hermes_media::HttpTransport>,
     secrets: Option<&ProfileSecrets>,
+) -> Result<hermes_media::WebSearchClient, String> {
+    core_web_search_client_at(transport, secrets, None)
+}
+
+fn core_web_search_client_at(
+    transport: Arc<dyn hermes_media::HttpTransport>,
+    secrets: Option<&ProfileSecrets>,
+    profile_home: Option<&Path>,
 ) -> Result<hermes_media::WebSearchClient, String> {
     let brave_key = secret_nonempty(secrets, "BRAVE_SEARCH_API_KEY");
     let mut client = hermes_media::WebSearchClient::new(transport, brave_key)
@@ -4741,6 +4837,29 @@ fn core_web_search_client(
             bearer,
         });
     }
+    // xAI (E2e): OAuth-first profile credentials, operator base
+    // override else the api.x.ai default (pre-validated so an
+    // invalid base fails the build here), and `web.xai` settings.
+    // The OAuth refresher re-resolves the profile bearer from
+    // `auth.json`; the client retries only on a different token,
+    // so an unchanged bearer never burns the retry.
+    let xai_base = secret_nonempty(secrets, "HERMES_XAI_BASE_URL")
+        .or_else(|| secret_nonempty(secrets, "XAI_BASE_URL"))
+        .unwrap_or_else(|| hermes_media::web_search::DEFAULT_XAI_BASE_URL.to_owned());
+    hermes_media::transport::validate_base_url(&xai_base)
+        .map_err(|e| format!("web search client build failed: {e}"))?;
+    let (xai_key, xai_is_oauth) = resolve_xai_search_credentials(profile_home, secrets);
+    let mut xai_config = xai_search_config_at(profile_home);
+    if xai_is_oauth {
+        xai_config = xai_config.with_oauth(true);
+        if let Some(home) = profile_home {
+            let home = home.to_path_buf();
+            xai_config = xai_config.with_refresher(Arc::new(move |hint: &str| {
+                xai_oauth_token_at(&home).filter(|token| token != hint)
+            }));
+        }
+    }
+    client = client.with_xai_config(&xai_base, xai_key, xai_config);
     Ok(client)
 }
 
@@ -5158,7 +5277,8 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
     // notice, mirroring the terminal-backend omission above.
     let http_transport: Arc<dyn hermes_media::HttpTransport> =
         Arc::new(hermes_media::ReqwestTransport::new());
-    let web_client = core_web_search_client(http_transport.clone(), secrets)?;
+    let web_client =
+        core_web_search_client_at(http_transport.clone(), secrets, Some(profile_home))?;
     registry
         .register_web_search(
             Arc::new(web_client),
@@ -11302,6 +11422,119 @@ fallback_providers:
                 other => panic!("expected JSON body, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn core_web_search_reads_profile_xai() {
+        let empty_env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        // API-key profile: XAI_API_KEY + operator base + `web.xai`
+        // model/domains ride the Responses wire on an xai pin, while
+        // autodetect never selects xAI (pin-only upstream).
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "XAI_API_KEY=fake-xai-a\nHERMES_XAI_BASE_URL=https://xai-a.example.invalid\n",
+        )
+        .expect("write xai profile env");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "web:\n  xai:\n    model: grok-test-1\n    timeout: 30\n    allowed_domains: [\"x.ai\", \"docs.x.ai\"]\n",
+        )
+        .expect("write xai profile config");
+        let secrets = ProfileSecrets::load(&empty_env, dir.path(), None);
+        let grok_json = serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "description": "D1"}
+        ]})
+        .to_string();
+        let fake = RecordingWebTransport::new(vec![serde_json::json!({
+            "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": grok_json}
+            ]}]
+        })]);
+        let client = core_web_search_client_at(fake.clone(), Some(&secrets), Some(dir.path()))
+            .expect("xai profile client builds");
+        assert_eq!(client.default_backend(), "ddgs", "xAI never autodetects");
+        let hits = client.search("cats", 5, Some("xai")).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "T1");
+        {
+            let captured = fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://xai-a.example.invalid/responses");
+            let expected_auth = format!("Bearer {}", "fake-xai-a");
+            assert!(
+                captured[0]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &expected_auth)
+            );
+            match &captured[0].body {
+                hermes_media::transport::HttpBody::Json(payload) => {
+                    assert_eq!(payload["model"], "grok-test-1");
+                    assert_eq!(
+                        payload["tools"],
+                        serde_json::json!([{
+                            "type": "web_search",
+                            "filters": {"allowed_domains": ["x.ai", "docs.x.ai"]}
+                        }])
+                    );
+                }
+                other => panic!("expected JSON body, got {other:?}"),
+            }
+        }
+        // OAuth profile: the auth.json bearer wins over XAI_API_KEY
+        // and the default base applies when no override is set.
+        let oauth_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(oauth_dir.path().join(".env"), "XAI_API_KEY=fake-xai-b\n")
+            .expect("write oauth profile env");
+        std::fs::write(
+            oauth_dir.path().join("auth.json"),
+            "{\"providers\":{\"xai-oauth\":{\"tokens\":{\"access_token\":\"oauth-token-a\"}}},\"credential_pool\":{}}",
+        )
+        .expect("write oauth profile auth");
+        let oauth_secrets = ProfileSecrets::load(&empty_env, oauth_dir.path(), None);
+        let oauth_fake = RecordingWebTransport::new(vec![serde_json::json!({
+            "output": [{"type": "message", "content": [
+                {"type": "output_text", "text": "{\"results\": []}"}
+            ]}]
+        })]);
+        let oauth_client = core_web_search_client_at(
+            oauth_fake.clone(),
+            Some(&oauth_secrets),
+            Some(oauth_dir.path()),
+        )
+        .expect("oauth xai client builds");
+        let hits = oauth_client.search("cats", 5, Some("xai")).await.unwrap();
+        assert!(hits.is_empty());
+        {
+            let captured = oauth_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://api.x.ai/v1/responses");
+            let expected_auth = format!("Bearer {}", "oauth-token-a");
+            assert!(
+                captured[0]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &expected_auth),
+                "profile OAuth bearer wins over XAI_API_KEY"
+            );
+        }
+        // Invalid operator base fails the build visibly.
+        let bad_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            bad_dir.path().join(".env"),
+            "XAI_API_KEY=fake-xai-a\nHERMES_XAI_BASE_URL=ftp://not-https.example\n",
+        )
+        .expect("write bad xai env");
+        let bad_secrets = ProfileSecrets::load(&empty_env, bad_dir.path(), None);
+        let err = core_web_search_client_at(
+            RecordingWebTransport::new(vec![]),
+            Some(&bad_secrets),
+            Some(bad_dir.path()),
+        )
+        .err()
+        .expect("invalid xai base refuses the build");
+        assert!(err.contains("web search client build failed"), "{err}");
     }
 
     #[tokio::test]
