@@ -230,7 +230,7 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// two gating keys is what lets a snapshot-backed caller resolve
 /// them per profile (`.env` layer included) instead of reading
 /// live process env at dispatch time.
-pub const CAPTURED_ENV_KEYS: [&str; 20] = [
+pub const CAPTURED_ENV_KEYS: [&str; 22] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -245,6 +245,8 @@ pub const CAPTURED_ENV_KEYS: [&str; 20] = [
     "EXA_API_KEY",
     "TAVILY_BASE_URL",
     "EXA_BASE_URL",
+    "SEARXNG_URL",
+    "KEENABLE_API_KEY",
     "AUXILIARY_VISION_MODEL",
     "FAL_KEY",
     "DEEPINFRA_API_KEY",
@@ -4461,7 +4463,10 @@ fn media_endpoint(
 /// Core `web_search` client from one profile's secret snapshot:
 /// Brave key via the constructor, Tavily/Exa keys and their
 /// `TAVILY_BASE_URL`/`EXA_BASE_URL` overrides (else the provider
-/// defaults) via typed provider slots
+/// defaults), the operator-hosted SearXNG instance from
+/// `SEARXNG_URL` (no default; absent leaves it unconfigured), and
+/// the optional Keenable key (`KEENABLE_API_KEY`; base has no
+/// operator override upstream) via typed provider slots
 /// ([`hermes_media::web_search::WebProviderEndpoint`]). Reads only
 /// `secrets` (profile `.env` over the captured process snapshot);
 /// ambient process env is never borrowed when a profile scope is
@@ -4504,6 +4509,29 @@ fn core_web_search_client(
             },
         );
     }
+    // SearXNG (E2b): operator-hosted instance from SEARXNG_URL (no
+    // default); absent leaves the slot unconfigured so a searxng pin
+    // fails missing-URL instead of rerouting to another vendor.
+    if let Some(base_url) = secret_nonempty(secrets, "SEARXNG_URL") {
+        hermes_media::transport::validate_base_url(&base_url)
+            .map_err(|e| format!("web search client build failed: {e}"))?;
+        client = client.with_provider_endpoint(
+            hermes_media::web_search::SEARXNG_BACKEND_NAME,
+            hermes_media::web_search::WebProviderEndpoint {
+                base_url,
+                api_key: None,
+            },
+        );
+    }
+    // Keenable (E2b): optional key; the base has no operator env
+    // override upstream, so the provider default always applies.
+    client = client.with_provider_endpoint(
+        hermes_media::web_search::KEENABLE_BACKEND_NAME,
+        hermes_media::web_search::WebProviderEndpoint {
+            base_url: hermes_media::web_search::DEFAULT_KEENABLE_BASE_URL.to_owned(),
+            api_key: secret_nonempty(secrets, "KEENABLE_API_KEY"),
+        },
+    );
     Ok(client)
 }
 
@@ -10833,6 +10861,109 @@ fallback_providers:
     }
 
     #[tokio::test]
+    async fn core_web_search_reads_profile_searxng_and_keenable() {
+        // SearXNG profile: SEARXNG_URL autodetects and serves the
+        // search; the profile has no Keenable key, so a keenable pin
+        // goes keyless on the default base (no borrowed credential).
+        let searxng_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            searxng_dir.path().join(".env"),
+            "SEARXNG_URL=https://searxng-a.example.invalid\n",
+        )
+        .expect("write searxng profile env");
+        let empty_env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let searxng_secrets = ProfileSecrets::load(&empty_env, searxng_dir.path(), None);
+        let searxng_fake = RecordingWebTransport::new(vec![
+            serde_json::json!({"results": [
+                {"title": "Low", "url": "https://low.test/", "content": "low body", "score": 0.1},
+                {"title": "High", "url": "https://a.test/1", "content": "C1", "score": 0.9}
+            ]}),
+            serde_json::json!({"results": []}),
+        ]);
+        let searxng_client = core_web_search_client(searxng_fake.clone(), Some(&searxng_secrets))
+            .expect("searxng profile client builds");
+        assert_eq!(searxng_client.default_backend(), "searxng");
+        let hits = searxng_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "High", "descending score order");
+        assert_eq!(hits[0].description, "C1");
+        {
+            let captured = searxng_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0].url,
+                "https://searxng-a.example.invalid/search?q=cats&format=json&pageno=1"
+            );
+        }
+        let _ = searxng_client
+            .search("q", 5, Some("keenable"))
+            .await
+            .unwrap();
+        {
+            let captured = searxng_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert_eq!(captured[1].url, "https://api.keenable.ai/v1/search");
+            assert!(
+                !captured[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+                "no foreign keenable credential on the searxng profile"
+            );
+        }
+
+        // Keenable profile: KEENABLE_API_KEY autodetects (keyed rung
+        // above searxng/brave) on the default base with bearer; no
+        // SEARXNG_URL means a searxng pin fails missing-URL with no
+        // transport call (no fallback, no borrowing).
+        let keenable_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            keenable_dir.path().join(".env"),
+            "KEENABLE_API_KEY=fake-keenable-b\n",
+        )
+        .expect("write keenable profile env");
+        let keenable_secrets = ProfileSecrets::load(&empty_env, keenable_dir.path(), None);
+        let keenable_fake = RecordingWebTransport::new(vec![serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "snippet": "S1"}
+        ]})]);
+        let keenable_client =
+            core_web_search_client(keenable_fake.clone(), Some(&keenable_secrets))
+                .expect("keenable profile client builds");
+        assert_eq!(keenable_client.default_backend(), "keenable");
+        let hits = keenable_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].description, "S1");
+        {
+            let captured = keenable_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://api.keenable.ai/v1/search");
+            assert!(captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-keenable-title") && v == "hermes-agent"
+            }));
+            assert!(captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == "Bearer fake-keenable-b"
+            }));
+            match &captured[0].body {
+                hermes_media::transport::HttpBody::Json(payload) => {
+                    assert_eq!(payload["query"], "cats");
+                    assert_eq!(payload["max_results"], 5);
+                }
+                other => panic!("expected JSON body, got {other:?}"),
+            }
+        }
+        let err = keenable_client
+            .search("q", 5, Some("searxng"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SEARXNG_URL is not set"), "{err}");
+        assert_eq!(
+            keenable_fake.captured.lock().unwrap().len(),
+            1,
+            "missing-URL pin never falls back to another vendor"
+        );
+    }
+
+    #[tokio::test]
     async fn web_search_backend_explicit_pin_beats_legacy_and_missing_key_does_not_fallback() {
         // Config: explicit search_backend beats legacy web.backend;
         // extract pin is carried separately, falling back to
@@ -12598,11 +12729,13 @@ fallback_providers:
         assert!(CAPTURED_ENV_KEYS.contains(&"EXA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"TAVILY_BASE_URL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"EXA_BASE_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"SEARXNG_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"KEENABLE_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"AUXILIARY_VISION_MODEL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"FAL_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"DEEPINFRA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KREA_API_KEY"));
-        assert_eq!(CAPTURED_ENV_KEYS.len(), 20);
+        assert_eq!(CAPTURED_ENV_KEYS.len(), 22);
     }
 
     #[test]

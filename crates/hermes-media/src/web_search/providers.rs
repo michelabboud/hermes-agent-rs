@@ -13,12 +13,12 @@
 //! same backend name), SearXNG, Brave, then keyless DDGS last. Each
 //! backend joins [`WebSearchClient::default_backend`] as its wire
 //! lands, in this order; until then the landed subset keeps its
-//! relative order (Tavily > Exa > Brave > DDGS).
+//! relative order (Tavily > Exa > Keenable > SearXNG > Brave > DDGS).
 
 use super::{
     BRAVE_BACKEND_NAME, DDG_BACKEND_NAME, DEFAULT_BRAVE_BASE_URL, DEFAULT_DDG_BASE_URL,
-    DEFAULT_EXA_BASE_URL, DEFAULT_TAVILY_BASE_URL, EXA_BACKEND_NAME, TAVILY_BACKEND_NAME,
-    WebSearchClient,
+    DEFAULT_EXA_BASE_URL, DEFAULT_KEENABLE_BASE_URL, DEFAULT_TAVILY_BASE_URL, EXA_BACKEND_NAME,
+    KEENABLE_BACKEND_NAME, SEARXNG_BACKEND_NAME, TAVILY_BACKEND_NAME, WebSearchClient,
 };
 use crate::transport::validate_base_url;
 use std::collections::HashMap;
@@ -84,6 +84,9 @@ fn default_base_url(canonical: &str) -> &'static str {
         EXA_BACKEND_NAME => DEFAULT_EXA_BASE_URL,
         BRAVE_BACKEND_NAME => DEFAULT_BRAVE_BASE_URL,
         DDG_BACKEND_NAME => DEFAULT_DDG_BASE_URL,
+        KEENABLE_BACKEND_NAME => DEFAULT_KEENABLE_BASE_URL,
+        // SearXNG has no default instance upstream: an empty slot
+        // base stays empty (unconfigured) rather than falling back.
         _ => "",
     }
 }
@@ -108,12 +111,12 @@ fn normalized_endpoint(canonical: &str, endpoint: WebProviderEndpoint) -> WebPro
 impl WebSearchClient {
     /// Fill (or replace) the typed slot for provider `name` and, for
     /// providers whose wire is implemented in this build (Tavily,
-    /// Exa, Brave, DDGS), apply its base URL and key to the live
-    /// client. Slots for not-yet-implemented providers (Perplexity,
-    /// Parallel, Keenable, Firecrawl, SearXNG, xAI, openai-native)
-    /// are retained for their landing tasks and never autodetected
-    /// early. Unknown names are ignored. This builder is infallible
-    /// by design: an empty/invalid base falls back to the provider
+    /// Exa, Brave, DDGS, Keenable, SearXNG), apply its base URL and
+    /// key to the live client. Slots for not-yet-implemented
+    /// providers (Perplexity, Parallel, Firecrawl, xAI,
+    /// openai-native) are retained for their landing tasks and never
+    /// autodetected early. Unknown names are ignored. This builder is
+    /// infallible by design: an empty/invalid base falls back to the provider
     /// default and a blank key means unkeyed (see
     /// [`normalized_endpoint`]); registering layers that resolve
     /// operator-supplied bases must validate first if an invalid
@@ -139,6 +142,13 @@ impl WebSearchClient {
             DDG_BACKEND_NAME => {
                 self.ddg_base_url.clone_from(&endpoint.base_url);
             }
+            KEENABLE_BACKEND_NAME => {
+                self.keenable_base_url.clone_from(&endpoint.base_url);
+                self.keenable_api_key.clone_from(&endpoint.api_key);
+            }
+            SEARXNG_BACKEND_NAME => {
+                self.searxng_base_url.clone_from(&endpoint.base_url);
+            }
             _ => {}
         }
         self.provider_endpoints.insert(canonical, endpoint);
@@ -147,14 +157,18 @@ impl WebSearchClient {
 
     /// Seed slots from the constructor's effective endpoints so the
     /// slot map always reflects the live client configuration.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seeded_provider_endpoints(
         ddg_base_url: &str,
         brave_base_url: &str,
         tavily_base_url: &str,
         exa_base_url: &str,
+        searxng_base_url: &str,
+        keenable_base_url: &str,
         brave_api_key: &Option<String>,
         tavily_api_key: &Option<String>,
         exa_api_key: &Option<String>,
+        keenable_api_key: &Option<String>,
     ) -> HashMap<&'static str, WebProviderEndpoint> {
         HashMap::from([
             (
@@ -183,6 +197,20 @@ impl WebSearchClient {
                 WebProviderEndpoint {
                     base_url: exa_base_url.to_string(),
                     api_key: exa_api_key.clone(),
+                },
+            ),
+            (
+                SEARXNG_BACKEND_NAME,
+                WebProviderEndpoint {
+                    base_url: searxng_base_url.to_string(),
+                    api_key: None,
+                },
+            ),
+            (
+                KEENABLE_BACKEND_NAME,
+                WebProviderEndpoint {
+                    base_url: keenable_base_url.to_string(),
+                    api_key: keenable_api_key.clone(),
                 },
             ),
         ])

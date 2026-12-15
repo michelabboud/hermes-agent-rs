@@ -1,14 +1,17 @@
 //! Web search providers over the injected HTTP transport.
 //!
 //! Ports the upstream keyless/keyed subset (`plugins/web/ddgs`,
-//! `plugins/web/brave_free`, `plugins/web/tavily`, `plugins/web/exa`
-//! in Python `tools/web_tools.py`'s backend ladder): DuckDuckGo lite
+//! `plugins/web/brave_free`, `plugins/web/tavily`, `plugins/web/exa`,
+//! `plugins/web/searxng`, `plugins/web/keenable` in Python
+//! `tools/web_tools.py`'s backend ladder): DuckDuckGo lite
 //! HTML (no API key, the default keyless rung), Brave Search free tier
 //! (`BRAVE_SEARCH_API_KEY`), Tavily REST (`TAVILY_API_KEY`, or the
-//! opt-in keyless mode when Tavily is explicitly selected), and Exa
+//! opt-in keyless mode when Tavily is explicitly selected), Exa
 //! REST (`EXA_API_KEY`; upstream calls the same fields through the
-//! `exa-py` SDK). Remaining paid backends
-//! (Firecrawl/Parallel/Perplexity/SearXNG/Keenable/xAI/OpenAI-native)
+//! `exa-py` SDK), SearXNG (`SEARXNG_URL`, an operator-hosted instance,
+//! no default), and Keenable REST (optional `KEENABLE_API_KEY`;
+//! keyless direct wire when explicitly selected). Remaining paid
+//! backends (Firecrawl/Parallel/Perplexity/xAI/OpenAI-native)
 //! are not implemented in this build; selecting one by name is an
 //! honest error, never a silent reroute (upstream
 //! `_get_search_backend` strict-pin semantics).
@@ -75,6 +78,24 @@ pub const EXA_PROVIDER_NAME: &str = "exa";
 pub const TAVILY_BACKEND_NAME: &str = "tavily";
 /// Backend name for the Exa subset (upstream `NAME = "exa"`).
 pub const EXA_BACKEND_NAME: &str = "exa";
+/// Default Keenable API base (upstream `_KEENABLE_API_URL`; search
+/// posts to `{base}/v1/search`).
+pub const DEFAULT_KEENABLE_BASE_URL: &str = "https://api.keenable.ai";
+/// Per-request wall clock for a SearXNG call (upstream `timeout=15`).
+pub const SEARXNG_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-request wall clock for a Keenable call (upstream `timeout=30`).
+pub const KEENABLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Keenable `max_results` cap (upstream `SEARCH_LIMIT_CAP = 20`, the
+/// server-side ceiling every vendor here shares).
+pub const KEENABLE_MAX_RESULTS: usize = 20;
+/// Provider name reported in errors for the SearXNG backend.
+pub const SEARXNG_PROVIDER_NAME: &str = "searxng";
+/// Provider name reported in errors for the Keenable backend.
+pub const KEENABLE_PROVIDER_NAME: &str = "keenable";
+/// Backend name for the SearXNG subset (upstream `NAME = "searxng"`).
+pub const SEARXNG_BACKEND_NAME: &str = "searxng";
+/// Backend name for the Keenable subset (upstream `NAME = "keenable"`).
+pub const KEENABLE_BACKEND_NAME: &str = "keenable";
 
 /// One normalized search hit (upstream `title_hit` row shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,13 +121,20 @@ pub struct WebSearchClient {
     brave_base_url: String,
     tavily_base_url: String,
     exa_base_url: String,
+    /// SearXNG instance base (`SEARXNG_URL`); empty means
+    /// unconfigured (no default — upstream has none either).
+    searxng_base_url: String,
+    keenable_base_url: String,
     brave_api_key: Option<String>,
     tavily_api_key: Option<String>,
     exa_api_key: Option<String>,
+    keenable_api_key: Option<String>,
     ddg_timeout: Duration,
     brave_timeout: Duration,
     tavily_timeout: Duration,
     exa_timeout: Duration,
+    searxng_timeout: Duration,
+    keenable_timeout: Duration,
     /// Typed provider slots by canonical backend name (see
     /// [`providers`]): implemented providers mirror the live fields
     /// above; later-landing providers retain their resolved endpoint
@@ -189,14 +217,20 @@ impl WebSearchClient {
         let brave_api_key = brave_api_key.filter(|k| !k.trim().is_empty());
         let tavily_api_key = tavily_api_key.filter(|k| !k.trim().is_empty());
         let exa_api_key = exa_api_key.filter(|k| !k.trim().is_empty());
+        let searxng_base_url = String::new();
+        let keenable_base_url = DEFAULT_KEENABLE_BASE_URL.to_owned();
+        let keenable_api_key: Option<String> = None;
         let provider_endpoints = Self::seeded_provider_endpoints(
             &ddg_base_url,
             &brave_base_url,
             &tavily_base_url,
             &exa_base_url,
+            &searxng_base_url,
+            &keenable_base_url,
             &brave_api_key,
             &tavily_api_key,
             &exa_api_key,
+            &keenable_api_key,
         );
         Ok(Self {
             transport,
@@ -204,13 +238,18 @@ impl WebSearchClient {
             brave_base_url,
             tavily_base_url,
             exa_base_url,
+            searxng_base_url,
+            keenable_base_url,
             brave_api_key,
             tavily_api_key,
             exa_api_key,
+            keenable_api_key,
             ddg_timeout: DDG_TIMEOUT,
             brave_timeout: BRAVE_TIMEOUT,
             tavily_timeout: TAVILY_TIMEOUT,
             exa_timeout: EXA_TIMEOUT,
+            searxng_timeout: SEARXNG_TIMEOUT,
+            keenable_timeout: KEENABLE_TIMEOUT,
             provider_endpoints,
         })
     }
@@ -241,17 +280,24 @@ impl WebSearchClient {
 
     /// Backend that `search(..., None)` would dispatch to, following
     /// upstream's autodetect ladder over the implemented subset
-    /// (`tavily` > `exa` > `brave-free` > keyless `ddgs`): the first
-    /// keyed backend wins, else keyless DuckDuckGo. This is the
+    /// (`tavily` > `exa` > `keenable` (keyed) > `searxng`
+    /// (configured) > `brave-free` > keyless `ddgs`): the first
+    /// configured backend wins, else keyless DuckDuckGo. This is the
     /// landed subset of [`providers::KEYED_SEARCH_PRECEDENCE`] in
     /// upstream relative order; each later rung joins as its wire
-    /// lands. Keyless Tavily is opt-in by explicit pin only and
-    /// never autodetected.
+    /// lands. Keyless Tavily and keyless Keenable are opt-in by
+    /// explicit pin only and never autodetected (upstream autodetect
+    /// requires their keys; the keyless Keenable MCP failover ring
+    /// is not ported).
     pub fn default_backend(&self) -> &'static str {
         if self.tavily_api_key.is_some() {
             TAVILY_BACKEND_NAME
         } else if self.exa_api_key.is_some() {
             EXA_BACKEND_NAME
+        } else if self.keenable_api_key.is_some() {
+            KEENABLE_BACKEND_NAME
+        } else if !self.searxng_base_url.trim().is_empty() {
+            SEARXNG_BACKEND_NAME
         } else if self.brave_api_key.is_some() {
             BRAVE_BACKEND_NAME
         } else {
@@ -263,9 +309,11 @@ impl WebSearchClient {
     /// `web.search_backend`/`web.backend` name (strict pin, upstream
     /// semantics): `None` autodetects the implemented subset, `"ddgs"`
     /// forces keyless DuckDuckGo, `"brave-free"`/`"brave"` force Brave,
-    /// `"tavily"` forces Tavily, `"exa"` forces Exa, and any other name
-    /// is an honest `InvalidArgument` — never a silent fallback to a
-    /// different vendor.
+    /// `"tavily"` forces Tavily, `"exa"` forces Exa, `"searxng"`
+    /// forces the operator-hosted SearXNG instance and `"keenable"`
+    /// forces Keenable, and any other name is an honest
+    /// `InvalidArgument` — never a silent fallback to a different
+    /// vendor.
     pub async fn search(
         &self,
         query: &str,
@@ -277,6 +325,8 @@ impl WebSearchClient {
             None => match self.default_backend() {
                 TAVILY_BACKEND_NAME => self.search_tavily(query, limit).await,
                 EXA_BACKEND_NAME => self.search_exa(query, limit).await,
+                KEENABLE_BACKEND_NAME => self.search_keenable(query, limit).await,
+                SEARXNG_BACKEND_NAME => self.search_searxng(query, limit).await,
                 BRAVE_BACKEND_NAME => self.search_brave(query, limit).await,
                 _ => self.search_ddg(query, limit).await,
             },
@@ -298,15 +348,22 @@ impl WebSearchClient {
             Some(name) if name.eq_ignore_ascii_case(EXA_BACKEND_NAME) => {
                 self.search_exa(query, limit).await
             }
+            Some(name) if name.eq_ignore_ascii_case(SEARXNG_BACKEND_NAME) => {
+                self.search_searxng(query, limit).await
+            }
+            Some(name) if name.eq_ignore_ascii_case(KEENABLE_BACKEND_NAME) => {
+                self.search_keenable(query, limit).await
+            }
             Some(name) => Err(MediaError::InvalidArgument(format!(
                 "unsupported web search backend {name:?}: this build implements \
                  '{DDG_BACKEND_NAME}' (keyless DuckDuckGo), '{BRAVE_BACKEND_NAME}' \
                  (BRAVE_SEARCH_API_KEY), '{TAVILY_BACKEND_NAME}' (TAVILY_API_KEY \
-                 or keyless when explicitly selected) and '{EXA_BACKEND_NAME}' \
-                 (EXA_API_KEY); firecrawl, parallel, perplexity, searxng, \
-                 keenable, xai and openai-native are not implemented in this \
-                 build. Configure one of the implemented names or unset \
-                 web.search_backend/web.backend"
+                 or keyless when explicitly selected), '{EXA_BACKEND_NAME}' \
+                 (EXA_API_KEY), '{SEARXNG_BACKEND_NAME}' (SEARXNG_URL) and \
+                 '{KEENABLE_BACKEND_NAME}' (KEENABLE_API_KEY, optional); \
+                 firecrawl, parallel, perplexity, xai and openai-native are not \
+                 implemented in this build. Configure one of the implemented \
+                 names or unset web.search_backend/web.backend"
             ))),
         }
     }
@@ -563,6 +620,178 @@ impl WebSearchClient {
                             .join(" ")
                     })
                     .unwrap_or_default(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
+
+    /// SearXNG search (upstream `plugins/web/searxng/provider.py`
+    /// `search`): `GET {SEARXNG_URL}/search?q=...&format=json&pageno=1`
+    /// with `Accept: application/json`. Response rows are
+    /// `{title, url, content, score}`; rows sort by descending score
+    /// (stable, so ties keep server order) and `content` becomes the
+    /// description (upstream `titled_rows`). There is no default
+    /// instance: an unconfigured base is upstream's missing-URL
+    /// error, and an instance that refuses JSON (non-2xx) reports
+    /// its status plus the missing JSON-format support — never a
+    /// fallback request to another vendor. Loopback HTTP instances
+    /// are operator-configured endpoints like every other base here.
+    pub async fn search_searxng(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let base_url = self.searxng_base_url.trim().trim_end_matches('/');
+        if base_url.is_empty() {
+            return Err(MediaError::InvalidArgument("SEARXNG_URL is not set".into()));
+        }
+        let url = format!(
+            "{}?q={}&format=json&pageno=1",
+            join_url(base_url, "/search"),
+            percent_encode(query)
+        );
+        let req = HttpRequest {
+            method: "GET".into(),
+            url,
+            headers: vec![("accept".into(), "application/json".into())],
+            body: HttpBody::Empty,
+        };
+        let resp = tokio::time::timeout(self.searxng_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: SEARXNG_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.searxng_timeout.as_secs()),
+            })??;
+        check_size_cap(SEARXNG_PROVIDER_NAME, &resp.body)?;
+        if resp.status >= 400 {
+            return Err(MediaError::Transport {
+                provider: SEARXNG_PROVIDER_NAME.into(),
+                detail: format!(
+                    "SearXNG returned HTTP {}; the instance may not have JSON \
+                     format enabled (settings.search.formats includes \"json\")",
+                    resp.status
+                ),
+            });
+        }
+        resp.require_success(SEARXNG_PROVIDER_NAME)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(SEARXNG_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let Some(raw_array) = data.get("results").and_then(|r| r.as_array()) else {
+            return Err(MediaError::invalid_response(
+                SEARXNG_PROVIDER_NAME,
+                "missing results array",
+            ));
+        };
+        let mut raw = raw_array.clone();
+        // Stable descending score sort (upstream Python `sorted` is
+        // stable); a missing/non-numeric score counts as 0 upstream
+        // via `r.get("score", 0)`.
+        raw.sort_by(|a, b| {
+            let score =
+                |r: &serde_json::Value| r.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+            score(b)
+                .partial_cmp(&score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let hits = raw
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
+
+    /// Keenable search (upstream `plugins/web/keenable/provider.py`
+    /// `search` direct wire): `POST {base}/v1/search` with
+    /// `{query, max_results: min(max(1, limit), SEARCH_LIMIT_CAP)}`,
+    /// `X-Keenable-Title: hermes-agent`, and `Authorization: Bearer`
+    /// only when a key is configured (`_keenable_headers`). Keyless
+    /// is therefore the same direct wire without the bearer,
+    /// reachable only through an explicit `keenable` pin — autodetect
+    /// is keyed-only upstream, and the keyless MCP failover ring is
+    /// not ported. Response rows are `{title, url, snippet,
+    /// description}`; the description is `snippet or description`
+    /// (upstream `or` semantics: an empty snippet falls through),
+    /// in server order with 1-based positions. A non-2xx reply
+    /// surfaces a sanitized `Keenable search failed: HTTP <code>`
+    /// detail — status only, never the vendor body or the key.
+    pub async fn search_keenable(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let max_results = limit.clamp(1, KEENABLE_MAX_RESULTS);
+        let mut headers = vec![("x-keenable-title".into(), "hermes-agent".into())];
+        if let Some(api_key) = self.keenable_api_key.as_deref() {
+            headers.push(("authorization".into(), format!("Bearer {api_key}")));
+        }
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.keenable_base_url, "/v1/search"),
+            headers,
+            body: HttpBody::Json(serde_json::json!({
+                "query": query,
+                "max_results": max_results,
+            })),
+        };
+        let resp = tokio::time::timeout(self.keenable_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: KEENABLE_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.keenable_timeout.as_secs()),
+            })??;
+        check_size_cap(KEENABLE_PROVIDER_NAME, &resp.body)?;
+        if resp.status >= 400 {
+            return Err(MediaError::Transport {
+                provider: KEENABLE_PROVIDER_NAME.into(),
+                detail: format!("Keenable search failed: HTTP {}", resp.status),
+            });
+        }
+        resp.require_success(KEENABLE_PROVIDER_NAME)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(KEENABLE_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let Some(raw_array) = data.get("results").and_then(|r| r.as_array()) else {
+            return Err(MediaError::invalid_response(
+                KEENABLE_PROVIDER_NAME,
+                "missing results array",
+            ));
+        };
+        let raw = raw_array.clone();
+        let hits = raw
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("snippet")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r.get("description").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string(),
                 position: (i + 1) as u32,
             })
             .collect();
@@ -888,7 +1117,8 @@ mod tests {
         assert_eq!(keyless.default_backend(), "ddgs");
 
         // Upstream autodetect order over the implemented subset:
-        // tavily (keyed) > exa (keyed) > brave-free (keyed) > ddgs.
+        // tavily (keyed) > exa (keyed) > keenable (keyed) > searxng
+        // (configured) > brave-free (keyed) > ddgs.
         let tavily_keyed =
             WebSearchClient::new(Arc::new(FakeTransport::new(vec![])), Some("brave-k".into()))
                 .unwrap()
@@ -903,7 +1133,7 @@ mod tests {
 
         // Still-unimplemented vendor names stay an honest error that
         // names the implemented subset — never a silent reroute.
-        for name in ["firecrawl", "parallel", "perplexity", "searxng"] {
+        for name in ["firecrawl", "parallel", "perplexity"] {
             let err = keyless.search("q", 5, Some(name)).await.unwrap_err();
             let text = err.to_string();
             assert!(
@@ -914,6 +1144,8 @@ mod tests {
             assert!(text.contains("brave-free"), "{text}");
             assert!(text.contains("tavily"), "{text}");
             assert!(text.contains("exa"), "{text}");
+            assert!(text.contains("searxng"), "{text}");
+            assert!(text.contains("keenable"), "{text}");
         }
     }
 
@@ -1079,5 +1311,235 @@ mod tests {
         let err = client.search_brave("q", 5).await.unwrap_err();
         assert!(matches!(err, MediaError::InvalidResponse { .. }), "{err:?}");
         assert!(err.to_string().contains(BRAVE_PROVIDER_NAME), "{err}");
+    }
+
+    #[tokio::test]
+    async fn searxng_sorts_score_and_encodes_query() {
+        let body = serde_json::json!({"results": [
+            {"title": "Low", "url": "https://low.test/", "content": "low body", "score": 0.25},
+            {"title": "High A", "url": "https://a.test/", "content": "a body", "score": 0.9},
+            {"title": "High B", "url": "https://b.test/", "content": "b body", "score": 0.9},
+            {"title": "Mid", "url": "https://mid.test/", "content": "mid body", "score": 0.5}
+        ]});
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200, body,
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "searxng",
+                WebProviderEndpoint {
+                    base_url: "https://searxng.example.invalid".into(),
+                    api_key: None,
+                },
+            );
+        // A configured SEARXNG_URL joins autodetect above Brave/DDGS.
+        assert_eq!(client.default_backend(), "searxng");
+        let hits = client
+            .search("cats & dogs", 3, Some("searxng"))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].title, "High A");
+        assert_eq!(hits[0].description, "a body");
+        assert_eq!(hits[0].position, 1);
+        // Equal scores keep server order (stable descending sort).
+        assert_eq!(hits[1].title, "High B");
+        assert_eq!(hits[1].position, 2);
+        assert_eq!(hits[2].title, "Mid");
+        assert_eq!(hits[2].position, 3);
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "GET");
+        assert_eq!(
+            captured[0].url,
+            "https://searxng.example.invalid/search?q=cats%20%26%20dogs&format=json&pageno=1"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| { k.eq_ignore_ascii_case("accept") && v == "application/json" })
+        );
+
+        // Unconfigured: the strict pin is the honest missing-URL
+        // error and never touches the transport.
+        let (client2, fake2) = client_with(vec![], None);
+        assert_eq!(client2.default_backend(), "ddgs");
+        let err = client2.search("q", 5, Some("searxng")).await.unwrap_err();
+        assert!(err.to_string().contains("SEARXNG_URL is not set"), "{err}");
+        assert!(fake2.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn searxng_refuses_json_reports_status() {
+        let fake = Arc::new(FakeTransport::new(vec![HttpResponse {
+            status: 403,
+            headers: vec![],
+            body: b"forbidden".to_vec(),
+        }]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "searxng",
+                WebProviderEndpoint {
+                    base_url: "https://searxng.example.invalid".into(),
+                    api_key: None,
+                },
+            );
+        let err = client.search("q", 5, Some("searxng")).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("JSON"), "{text}");
+        assert_eq!(fake.captured().len(), 1, "zero fallback requests");
+    }
+
+    #[tokio::test]
+    async fn keenable_search_keyed_and_keyless_wire() {
+        let body = serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "snippet": "S1", "description": "ignored"},
+            {"title": "T2", "url": "https://a.test/2", "description": "D2"}
+        ]});
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200, body,
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "keenable",
+                WebProviderEndpoint {
+                    base_url: "https://keenable.example.invalid".into(),
+                    api_key: Some("alpha12345".into()),
+                },
+            );
+        // Keyed Keenable autodetects above Brave/DDGS (upstream ladder).
+        assert_eq!(client.default_backend(), "keenable");
+        let hits = client.search("cats", 99, Some("keenable")).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].description, "S1", "snippet wins over description");
+        assert_eq!(hits[1].description, "D2", "description is the fallback");
+        assert_eq!(hits[1].position, 2, "server order preserved");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://keenable.example.invalid/v1/search"
+        );
+        assert!(
+            captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-keenable-title") && v == "hermes-agent"
+            })
+        );
+        assert!(
+            captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == "Bearer alpha12345"
+            })
+        );
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["query"], "cats");
+                // Upstream SEARCH_LIMIT_CAP clamps max_results at 20.
+                assert_eq!(payload["max_results"], 20);
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        // Keyless explicit pin: no bearer, still the direct wire, and
+        // never autodetected (autodetect is keyed-only upstream).
+        let fake2 = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"results": []}),
+        )]));
+        let client2 = WebSearchClient::new(fake2.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "keenable",
+                WebProviderEndpoint {
+                    base_url: "https://keenable.example.invalid".into(),
+                    api_key: None,
+                },
+            );
+        assert_eq!(client2.default_backend(), "ddgs");
+        let hits2 = client2.search("q", 5, Some("keenable")).await.unwrap();
+        assert!(hits2.is_empty());
+        let captured2 = fake2.captured();
+        assert!(
+            captured2[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-keenable-title") && v == "hermes-agent"
+            })
+        );
+        assert!(
+            !captured2[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "keyless wire sends no bearer"
+        );
+    }
+
+    #[tokio::test]
+    async fn keenable_http_error_is_status_only() {
+        let fake = Arc::new(FakeTransport::new(vec![HttpResponse {
+            status: 500,
+            headers: vec![],
+            body: b"vendor-secret-detail".to_vec(),
+        }]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "keenable",
+                WebProviderEndpoint {
+                    base_url: "https://keenable.example.invalid".into(),
+                    api_key: Some("alpha12345".into()),
+                },
+            );
+        let err = client.search("q", 5, Some("keenable")).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("Keenable search failed: HTTP 500"), "{text}");
+        assert!(!text.contains("vendor-secret-detail"), "{text}");
+        assert!(!text.contains("alpha12345"), "{text}");
+        assert_eq!(fake.captured().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_results_are_refused_not_empty() {
+        let searxng_fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"nope": []}),
+        )]));
+        let searxng_client = WebSearchClient::new(searxng_fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "searxng",
+                WebProviderEndpoint {
+                    base_url: "https://searxng.example.invalid".into(),
+                    api_key: None,
+                },
+            );
+        let err = searxng_client
+            .search("q", 5, Some("searxng"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing results array"), "{err}");
+
+        let keenable_fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"results": {}}),
+        )]));
+        let keenable_client = WebSearchClient::new(keenable_fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "keenable",
+                WebProviderEndpoint {
+                    base_url: "https://keenable.example.invalid".into(),
+                    api_key: None,
+                },
+            );
+        let err = keenable_client
+            .search("q", 5, Some("keenable"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing results array"), "{err}");
     }
 }
