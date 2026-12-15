@@ -9,12 +9,18 @@
 //! opt-in keyless mode when Tavily is explicitly selected), Exa
 //! REST (`EXA_API_KEY`; upstream calls the same fields through the
 //! `exa-py` SDK), SearXNG (`SEARXNG_URL`, an operator-hosted instance,
-//! no default), and Keenable REST (optional `KEENABLE_API_KEY`;
-//! keyless direct wire when explicitly selected). Remaining paid
-//! backends (Firecrawl/Parallel/Perplexity/xAI/OpenAI-native)
-//! are not implemented in this build; selecting one by name is an
-//! honest error, never a silent reroute (upstream
-//! `_get_search_backend` strict-pin semantics).
+//! no default), Keenable REST (optional `KEENABLE_API_KEY`;
+//! keyless direct wire when explicitly selected), Firecrawl REST
+//! (`FIRECRAWL_API_URL` or the cloud default, optional
+//! `FIRECRAWL_API_KEY`; keyless direct wire when explicitly
+//! selected), and Perplexity REST (`PERPLEXITY_API_KEY`). The
+//! managed Nous route (`nous` pin: Perplexity `fast` on the derived
+//! vendor gateway with managed Firecrawl as per-call fallback) is
+//! configured via [`providers::NousWebGateway`]. Remaining paid
+//! backends (Parallel/xAI/OpenAI-native) are not implemented in
+//! this build; selecting one by name is an honest error, never a
+//! silent reroute (upstream `_get_search_backend` strict-pin
+//! semantics).
 //!
 //! Endpoint base URLs are operator-injected (validated like every media
 //! base URL: http(s), no userinfo, no cloud-metadata host; loopback
@@ -30,7 +36,7 @@ use std::time::Duration;
 
 pub mod providers;
 
-pub use providers::WebProviderEndpoint;
+pub use providers::{NousWebGateway, WebProviderEndpoint, build_vendor_gateway_url};
 
 /// Default DuckDuckGo lite endpoint (HTML scrape, no key; upstream
 /// `ddgs` package scrapes the same lite surface).
@@ -96,6 +102,32 @@ pub const KEENABLE_PROVIDER_NAME: &str = "keenable";
 pub const SEARXNG_BACKEND_NAME: &str = "searxng";
 /// Backend name for the Keenable subset (upstream `NAME = "keenable"`).
 pub const KEENABLE_BACKEND_NAME: &str = "keenable";
+/// Default Firecrawl API base (upstream `_FIRECRAWL_CLOUD_API_URL`;
+/// search posts to `{base}/v2/search`).
+pub const DEFAULT_FIRECRAWL_BASE_URL: &str = "https://api.firecrawl.dev";
+/// Default Perplexity API base (upstream `_DEFAULT_BASE_URL`;
+/// search posts to `{base}/search`).
+pub const DEFAULT_PERPLEXITY_BASE_URL: &str = "https://api.perplexity.ai";
+/// Per-request wall clock for a Firecrawl call (upstream keyless
+/// REST client `timeout=60`).
+pub const FIRECRAWL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-request wall clock for a Perplexity call (upstream
+/// `_perplexity_request` httpx `timeout=60`).
+pub const PERPLEXITY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Perplexity `max_results` cap (upstream `_MAX_SEARCH_RESULTS`).
+pub const PERPLEXITY_MAX_RESULTS: usize = 20;
+/// Provider name reported in errors for the Firecrawl backend.
+pub const FIRECRAWL_PROVIDER_NAME: &str = "firecrawl";
+/// Provider name reported in errors for the Perplexity backend.
+pub const PERPLEXITY_PROVIDER_NAME: &str = "perplexity";
+/// Backend name for the Firecrawl subset (upstream `NAME = "firecrawl"`).
+pub const FIRECRAWL_BACKEND_NAME: &str = "firecrawl";
+/// Backend name for the Perplexity subset (upstream `NAME = "perplexity"`).
+pub const PERPLEXITY_BACKEND_NAME: &str = "perplexity";
+/// Managed selection name (upstream `NOUS_MANAGED_PROVIDER`): the
+/// `nous` pin serves search from the managed Tool Gateway
+/// (Perplexity fast, Firecrawl fallback), never a direct vendor.
+pub const NOUS_BACKEND_NAME: &str = "nous";
 
 /// One normalized search hit (upstream `title_hit` row shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,16 +157,25 @@ pub struct WebSearchClient {
     /// unconfigured (no default — upstream has none either).
     searxng_base_url: String,
     keenable_base_url: String,
+    firecrawl_base_url: String,
+    perplexity_base_url: String,
     brave_api_key: Option<String>,
     tavily_api_key: Option<String>,
     exa_api_key: Option<String>,
     keenable_api_key: Option<String>,
+    firecrawl_api_key: Option<String>,
+    perplexity_api_key: Option<String>,
+    /// Managed Nous gateway (Perplexity fast + Firecrawl fallback)
+    /// when configured; the bearer inside never derives `Debug`.
+    managed_gateway: Option<providers::NousWebGateway>,
     ddg_timeout: Duration,
     brave_timeout: Duration,
     tavily_timeout: Duration,
     exa_timeout: Duration,
     searxng_timeout: Duration,
     keenable_timeout: Duration,
+    firecrawl_timeout: Duration,
+    perplexity_timeout: Duration,
     /// Typed provider slots by canonical backend name (see
     /// [`providers`]): implemented providers mirror the live fields
     /// above; later-landing providers retain their resolved endpoint
@@ -220,6 +261,10 @@ impl WebSearchClient {
         let searxng_base_url = String::new();
         let keenable_base_url = DEFAULT_KEENABLE_BASE_URL.to_owned();
         let keenable_api_key: Option<String> = None;
+        let firecrawl_base_url = DEFAULT_FIRECRAWL_BASE_URL.to_owned();
+        let perplexity_base_url = DEFAULT_PERPLEXITY_BASE_URL.to_owned();
+        let firecrawl_api_key: Option<String> = None;
+        let perplexity_api_key: Option<String> = None;
         let provider_endpoints = Self::seeded_provider_endpoints(
             &ddg_base_url,
             &brave_base_url,
@@ -227,10 +272,14 @@ impl WebSearchClient {
             &exa_base_url,
             &searxng_base_url,
             &keenable_base_url,
+            &firecrawl_base_url,
+            &perplexity_base_url,
             &brave_api_key,
             &tavily_api_key,
             &exa_api_key,
             &keenable_api_key,
+            &firecrawl_api_key,
+            &perplexity_api_key,
         );
         Ok(Self {
             transport,
@@ -240,16 +289,23 @@ impl WebSearchClient {
             exa_base_url,
             searxng_base_url,
             keenable_base_url,
+            firecrawl_base_url,
+            perplexity_base_url,
             brave_api_key,
             tavily_api_key,
             exa_api_key,
             keenable_api_key,
+            firecrawl_api_key,
+            perplexity_api_key,
+            managed_gateway: None,
             ddg_timeout: DDG_TIMEOUT,
             brave_timeout: BRAVE_TIMEOUT,
             tavily_timeout: TAVILY_TIMEOUT,
             exa_timeout: EXA_TIMEOUT,
             searxng_timeout: SEARXNG_TIMEOUT,
             keenable_timeout: KEENABLE_TIMEOUT,
+            firecrawl_timeout: FIRECRAWL_TIMEOUT,
+            perplexity_timeout: PERPLEXITY_TIMEOUT,
             provider_endpoints,
         })
     }
@@ -280,22 +336,32 @@ impl WebSearchClient {
 
     /// Backend that `search(..., None)` would dispatch to, following
     /// upstream's autodetect ladder over the implemented subset
-    /// (`tavily` > `exa` > `keenable` (keyed) > `searxng`
-    /// (configured) > `brave-free` > keyless `ddgs`): the first
-    /// configured backend wins, else keyless DuckDuckGo. This is the
-    /// landed subset of [`providers::KEYED_SEARCH_PRECEDENCE`] in
-    /// upstream relative order; each later rung joins as its wire
-    /// lands. Keyless Tavily and keyless Keenable are opt-in by
-    /// explicit pin only and never autodetected (upstream autodetect
-    /// requires their keys; the keyless Keenable MCP failover ring
-    /// is not ported).
+    /// (`tavily` (keyed), then `perplexity` (direct key), `exa`
+    /// (keyed), `keenable` (keyed), `firecrawl` (direct key), the
+    /// managed Nous route (reported as `perplexity`: upstream
+    /// serves managed search from Perplexity fast), `searxng`
+    /// (configured), `brave-free` (keyed), then keyless `ddgs`):
+    /// the first configured
+    /// backend wins, else keyless DuckDuckGo. This is the landed
+    /// subset of [`providers::KEYED_SEARCH_PRECEDENCE`] in upstream
+    /// relative order; each later rung joins as its wire lands.
+    /// Keyless Tavily, keyless Keenable, and keyless Firecrawl are
+    /// opt-in by explicit pin only and never autodetected (upstream
+    /// autodetect requires their keys; the keyless Keenable MCP
+    /// failover ring is not ported).
     pub fn default_backend(&self) -> &'static str {
         if self.tavily_api_key.is_some() {
             TAVILY_BACKEND_NAME
+        } else if self.perplexity_api_key.is_some() {
+            PERPLEXITY_BACKEND_NAME
         } else if self.exa_api_key.is_some() {
             EXA_BACKEND_NAME
         } else if self.keenable_api_key.is_some() {
             KEENABLE_BACKEND_NAME
+        } else if self.firecrawl_api_key.is_some() {
+            FIRECRAWL_BACKEND_NAME
+        } else if self.managed_gateway.is_some() {
+            PERPLEXITY_BACKEND_NAME
         } else if !self.searxng_base_url.trim().is_empty() {
             SEARXNG_BACKEND_NAME
         } else if self.brave_api_key.is_some() {
@@ -310,10 +376,13 @@ impl WebSearchClient {
     /// semantics): `None` autodetects the implemented subset, `"ddgs"`
     /// forces keyless DuckDuckGo, `"brave-free"`/`"brave"` force Brave,
     /// `"tavily"` forces Tavily, `"exa"` forces Exa, `"searxng"`
-    /// forces the operator-hosted SearXNG instance and `"keenable"`
-    /// forces Keenable, and any other name is an honest
-    /// `InvalidArgument` — never a silent fallback to a different
-    /// vendor.
+    /// forces the operator-hosted SearXNG instance, `"keenable"`
+    /// forces Keenable, `"firecrawl"` forces direct Firecrawl
+    /// (keyless when no key is configured), `"perplexity"` forces
+    /// direct Perplexity, and `"nous"` forces the managed Nous route
+    /// (Perplexity fast with managed Firecrawl fallback); any other
+    /// name is an honest `InvalidArgument` — never a silent fallback
+    /// to a different vendor.
     pub async fn search(
         &self,
         query: &str,
@@ -324,8 +393,16 @@ impl WebSearchClient {
         match backend.map(str::trim).filter(|b| !b.is_empty()) {
             None => match self.default_backend() {
                 TAVILY_BACKEND_NAME => self.search_tavily(query, limit).await,
+                PERPLEXITY_BACKEND_NAME => {
+                    if self.perplexity_api_key.is_some() {
+                        self.search_perplexity(query, limit).await
+                    } else {
+                        self.search_managed(query, limit).await
+                    }
+                }
                 EXA_BACKEND_NAME => self.search_exa(query, limit).await,
                 KEENABLE_BACKEND_NAME => self.search_keenable(query, limit).await,
+                FIRECRAWL_BACKEND_NAME => self.search_firecrawl(query, limit).await,
                 SEARXNG_BACKEND_NAME => self.search_searxng(query, limit).await,
                 BRAVE_BACKEND_NAME => self.search_brave(query, limit).await,
                 _ => self.search_ddg(query, limit).await,
@@ -354,14 +431,26 @@ impl WebSearchClient {
             Some(name) if name.eq_ignore_ascii_case(KEENABLE_BACKEND_NAME) => {
                 self.search_keenable(query, limit).await
             }
+            Some(name) if name.eq_ignore_ascii_case(FIRECRAWL_BACKEND_NAME) => {
+                self.search_firecrawl(query, limit).await
+            }
+            Some(name) if name.eq_ignore_ascii_case(PERPLEXITY_BACKEND_NAME) => {
+                self.search_perplexity(query, limit).await
+            }
+            Some(name) if name.eq_ignore_ascii_case(NOUS_BACKEND_NAME) => {
+                self.search_managed(query, limit).await
+            }
             Some(name) => Err(MediaError::InvalidArgument(format!(
                 "unsupported web search backend {name:?}: this build implements \
                  '{DDG_BACKEND_NAME}' (keyless DuckDuckGo), '{BRAVE_BACKEND_NAME}' \
                  (BRAVE_SEARCH_API_KEY), '{TAVILY_BACKEND_NAME}' (TAVILY_API_KEY \
                  or keyless when explicitly selected), '{EXA_BACKEND_NAME}' \
-                 (EXA_API_KEY), '{SEARXNG_BACKEND_NAME}' (SEARXNG_URL) and \
-                 '{KEENABLE_BACKEND_NAME}' (KEENABLE_API_KEY, optional); \
-                 firecrawl, parallel, perplexity, xai and openai-native are not \
+                 (EXA_API_KEY), '{SEARXNG_BACKEND_NAME}' (SEARXNG_URL), \
+                 '{KEENABLE_BACKEND_NAME}' (KEENABLE_API_KEY, optional), \
+                 '{FIRECRAWL_BACKEND_NAME}' (FIRECRAWL_API_KEY, optional), \
+                 '{PERPLEXITY_BACKEND_NAME}' (PERPLEXITY_API_KEY) and \
+                 '{NOUS_BACKEND_NAME}' (managed Nous gateway); \
+                 parallel, xai and openai-native are not \
                  implemented in this build. Configure one of the implemented \
                  names or unset web.search_backend/web.backend"
             ))),
@@ -797,6 +886,299 @@ impl WebSearchClient {
             .collect();
         Ok(hits)
     }
+
+    /// Direct Firecrawl search (upstream
+    /// `plugins/web/firecrawl/provider.py` search + the keyless REST
+    /// client): `POST {base}/v2/search` with `{query, limit}` and a
+    /// 60-second timeout. `Authorization: Bearer` rides only when a
+    /// key is configured — the keyless wire never sends one
+    /// (`_KeylessFirecrawlClient`). Response rows are extracted
+    /// across the upstream wrapper shapes by
+    /// [`extract_firecrawl_web_rows`]; a successful reply with no
+    /// web rows stays an empty success. A non-2xx reply surfaces a
+    /// status-only detail — never the vendor body or the key.
+    pub async fn search_firecrawl(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        self.search_firecrawl_wire(
+            &self.firecrawl_base_url,
+            self.firecrawl_api_key.as_deref(),
+            query,
+            limit,
+        )
+        .await
+    }
+
+    async fn search_firecrawl_wire(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WebHit>> {
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        if let Some(api_key) = api_key {
+            headers.push(("authorization".into(), format!("Bearer {api_key}")));
+        }
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(base_url, "/v2/search"),
+            headers,
+            body: HttpBody::Json(serde_json::json!({
+                "query": query,
+                "limit": limit.max(1),
+            })),
+        };
+        let resp = tokio::time::timeout(self.firecrawl_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: FIRECRAWL_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.firecrawl_timeout.as_secs()),
+            })??;
+        check_size_cap(FIRECRAWL_PROVIDER_NAME, &resp.body)?;
+        if resp.status >= 400 {
+            return Err(MediaError::Transport {
+                provider: FIRECRAWL_PROVIDER_NAME.into(),
+                detail: format!("Firecrawl search failed: HTTP {}", resp.status),
+            });
+        }
+        resp.require_success(FIRECRAWL_PROVIDER_NAME)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(FIRECRAWL_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let Some(rows) = extract_firecrawl_web_rows(&data) else {
+            return Err(MediaError::invalid_response(
+                FIRECRAWL_PROVIDER_NAME,
+                "response is not a JSON object",
+            ));
+        };
+        let hits = rows
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
+
+    /// Direct Perplexity search (upstream
+    /// `plugins/web/perplexity/provider.py` `search` +
+    /// `_perplexity_request`): `POST {base}/search` with
+    /// `{query, max_results: min(max(1, limit), 20),
+    /// search_context_size: "low"}`, `Authorization: Bearer` with
+    /// `PERPLEXITY_API_KEY`, and the upstream integration headers.
+    /// Response rows are `{title, url, snippet}`; `snippet` becomes
+    /// the description. Requires the configured key — a keyless
+    /// direct pin is upstream's missing-key error, never a managed
+    /// fallback. A non-2xx reply surfaces a status-only detail.
+    pub async fn search_perplexity(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let Some(api_key) = self.perplexity_api_key.as_deref() else {
+            return Err(MediaError::InvalidArgument(
+                "PERPLEXITY_API_KEY is not set. Get a key at \
+                 https://www.perplexity.ai/account/api"
+                    .into(),
+            ));
+        };
+        self.search_perplexity_wire(&self.perplexity_base_url, api_key, false, query, limit)
+            .await
+    }
+
+    async fn search_perplexity_wire(
+        &self,
+        base_url: &str,
+        bearer: &str,
+        managed: bool,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WebHit>> {
+        let max_results = limit.clamp(1, PERPLEXITY_MAX_RESULTS);
+        let mut payload = serde_json::json!({
+            "query": query,
+            "max_results": max_results,
+            "search_context_size": "low",
+        });
+        if managed {
+            // Upstream managed route only: `search_type: "fast"` is
+            // served by the Nous gateway, never by the direct API.
+            payload["search_type"] = serde_json::json!("fast");
+        }
+        let mut headers = vec![
+            ("authorization".into(), format!("Bearer {bearer}")),
+            ("content-type".into(), "application/json".into()),
+        ];
+        if !managed {
+            // Upstream `_headers()` identity headers ride the direct
+            // wire only; the managed route sends the harness
+            // identity without per-user integration headers.
+            headers.push((
+                "http-referer".into(),
+                "https://hermes-agent.nousresearch.com".into(),
+            ));
+            headers.push(("x-title".into(), "Hermes Agent".into()));
+            headers.push(("x-pplx-integration".into(), "hermes-agent".into()));
+        }
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(base_url, "/search"),
+            headers,
+            body: HttpBody::Json(payload),
+        };
+        let resp = tokio::time::timeout(self.perplexity_timeout, self.transport.execute(&req))
+            .await
+            .map_err(|_| MediaError::Transport {
+                provider: PERPLEXITY_PROVIDER_NAME.into(),
+                detail: format!("timed out after {}", self.perplexity_timeout.as_secs()),
+            })??;
+        check_size_cap(PERPLEXITY_PROVIDER_NAME, &resp.body)?;
+        if resp.status >= 400 {
+            return Err(MediaError::Transport {
+                provider: PERPLEXITY_PROVIDER_NAME.into(),
+                detail: format!("Perplexity search failed: HTTP {}", resp.status),
+            });
+        }
+        resp.require_success(PERPLEXITY_PROVIDER_NAME)?;
+        let data: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| {
+            MediaError::invalid_response(PERPLEXITY_PROVIDER_NAME, format!("not JSON: {e}"))
+        })?;
+        let Some(obj) = data.as_object() else {
+            return Err(MediaError::invalid_response(
+                PERPLEXITY_PROVIDER_NAME,
+                "response is not a JSON object",
+            ));
+        };
+        // Upstream `_normalize_search_results` reads `results` with
+        // an `or []` default: a missing/null array is an empty
+        // success; a present non-array is malformed.
+        let raw: Vec<serde_json::Value> = match obj.get("results") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(rows)) => rows.clone(),
+            Some(_) => {
+                return Err(MediaError::invalid_response(
+                    PERPLEXITY_PROVIDER_NAME,
+                    "missing results array",
+                ));
+            }
+        };
+        let hits = raw
+            .iter()
+            .take(limit.max(1))
+            .enumerate()
+            .map(|(i, r)| WebHit {
+                title: r
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                url: r
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                description: r
+                    .get("snippet")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                position: (i + 1) as u32,
+            })
+            .collect();
+        Ok(hits)
+    }
+
+    /// Managed Nous search (upstream `_get_search_backend` +
+    /// `_memoized_search` fallback): managed Perplexity fast on the
+    /// derived gateway origin with the Nous bearer; when that call
+    /// fails, this call only is served by managed Firecrawl. An
+    /// empty successful fast reply stands (no fallback). Without a
+    /// configured gateway this is the honest not-configured error
+    /// with zero transport calls — explicit direct pins never reach
+    /// here, so they never fall back.
+    pub async fn search_managed(&self, query: &str, limit: usize) -> Result<Vec<WebHit>> {
+        let Some(gateway) = self.managed_gateway.as_ref() else {
+            return Err(MediaError::InvalidArgument(
+                "unsupported web search backend \"nous\": the managed Nous \
+                 gateway is not configured (no TOOL_GATEWAY_USER_TOKEN in \
+                 profile secrets)"
+                    .into(),
+            ));
+        };
+        match self
+            .search_perplexity_wire(
+                &gateway.perplexity_origin,
+                &gateway.bearer,
+                true,
+                query,
+                limit,
+            )
+            .await
+        {
+            Ok(hits) => Ok(hits),
+            Err(primary) => {
+                match self
+                    .search_firecrawl_wire(
+                        &gateway.firecrawl_origin,
+                        Some(&gateway.bearer),
+                        query,
+                        limit,
+                    )
+                    .await
+                {
+                    Ok(hits) => Ok(hits),
+                    Err(_) => Err(primary),
+                }
+            }
+        }
+    }
+}
+
+/// Extract Firecrawl web-search rows across the upstream wrapper
+/// shapes (`_extract_web_search_results`): a top-level `data` list
+/// wins verbatim; otherwise the first non-empty list among
+/// `data.web`, `data.results`, `web`, `results`. Non-object rows
+/// are dropped (upstream `_normalize_result_list`). Returns `None`
+/// when the payload is not a JSON object at all; an object with no
+/// recognized web list extracts to an empty success.
+fn extract_firecrawl_web_rows(data: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let obj = data.as_object()?;
+    fn normalized(value: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
+        match value {
+            Some(serde_json::Value::Array(rows)) => {
+                rows.iter().filter(|r| r.is_object()).cloned().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+    if let Some(serde_json::Value::Array(_)) = obj.get("data") {
+        return Some(normalized(obj.get("data")));
+    }
+    let data_obj = obj.get("data").and_then(|d| d.as_object());
+    for candidate in [
+        data_obj.and_then(|d| d.get("web")),
+        data_obj.and_then(|d| d.get("results")),
+        obj.get("web"),
+        obj.get("results"),
+    ] {
+        let rows = normalized(candidate);
+        if !rows.is_empty() {
+            return Some(rows);
+        }
+    }
+    Some(Vec::new())
 }
 
 fn check_size_cap(provider: &str, body: &[u8]) -> Result<()> {
@@ -1133,7 +1515,8 @@ mod tests {
 
         // Still-unimplemented vendor names stay an honest error that
         // names the implemented subset — never a silent reroute.
-        for name in ["firecrawl", "parallel", "perplexity"] {
+        // (Firecrawl/Perplexity landed in E2c; Parallel remains.)
+        for name in ["parallel"] {
             let err = keyless.search("q", 5, Some(name)).await.unwrap_err();
             let text = err.to_string();
             assert!(
@@ -1146,6 +1529,8 @@ mod tests {
             assert!(text.contains("exa"), "{text}");
             assert!(text.contains("searxng"), "{text}");
             assert!(text.contains("keenable"), "{text}");
+            assert!(text.contains("firecrawl"), "{text}");
+            assert!(text.contains("perplexity"), "{text}");
         }
     }
 
@@ -1541,5 +1926,241 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("missing results array"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn firecrawl_v2_accepts_nested_web_rows() {
+        let body = serde_json::json!({"success": true, "data": {"web": [
+            {"url": "https://a.test/1", "title": "T1", "description": "D1"},
+            {"url": "https://a.test/2", "title": "T2", "description": "D2"}
+        ]}});
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200, body,
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "firecrawl",
+                WebProviderEndpoint {
+                    base_url: "https://firecrawl.example.invalid".into(),
+                    api_key: Some("fc-fake".into()),
+                },
+            );
+        // Keyed Firecrawl autodetects above searxng/brave (upstream ladder).
+        assert_eq!(client.default_backend(), "firecrawl");
+        let hits = client.search("cats", 5, Some("firecrawl")).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "T1");
+        assert_eq!(hits[0].description, "D1");
+        assert_eq!(hits[0].position, 1, "nested data/web rows are one-based");
+        assert_eq!(hits[1].position, 2);
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://firecrawl.example.invalid/v2/search"
+        );
+        assert!(captured[0].headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {}", "fc-fake")
+        }));
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["query"], "cats");
+                assert_eq!(payload["limit"], 5);
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        // Keyless explicit pin: no Authorization header (upstream
+        // `_KeylessFirecrawlClient` never sends one), and a keyed-shape
+        // empty web array is an empty success, never an unavailable
+        // backend reinterpretation.
+        let fake2 = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"success": true, "data": {"web": []}}),
+        )]));
+        let client2 = WebSearchClient::new(fake2.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "firecrawl",
+                WebProviderEndpoint {
+                    base_url: "https://firecrawl.example.invalid".into(),
+                    api_key: None,
+                },
+            );
+        assert_eq!(
+            client2.default_backend(),
+            "ddgs",
+            "keyless never autodetects"
+        );
+        let hits2 = client2.search("q", 5, Some("firecrawl")).await.unwrap();
+        assert!(hits2.is_empty(), "no web hits stays an empty success");
+        let captured2 = fake2.captured();
+        assert_eq!(captured2.len(), 1);
+        assert!(
+            !captured2[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "keyless wire sends no bearer"
+        );
+    }
+
+    #[tokio::test]
+    async fn perplexity_direct_and_managed_search_payloads() {
+        let body = serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "snippet": "S1"},
+            {"title": "T2", "url": "https://a.test/2", "snippet": "S2"}
+        ]});
+        // Direct: PERPLEXITY_API_KEY bearer, max_results clamped to
+        // 20, search_context_size low, and no search_type (the fast
+        // type is managed-only upstream).
+        let fake = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            body.clone(),
+        )]));
+        let client = WebSearchClient::new(fake.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "perplexity",
+                WebProviderEndpoint {
+                    base_url: "https://perplexity.example.invalid".into(),
+                    api_key: Some("pplx-fake".into()),
+                },
+            );
+        assert_eq!(client.default_backend(), "perplexity");
+        let hits = client.search("cats", 99, Some("perplexity")).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].description, "S1", "snippet maps to description");
+        assert_eq!(hits[1].position, 2);
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].url, "https://perplexity.example.invalid/search");
+        assert!(captured[0].headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {}", "pplx-fake")
+        }));
+        match &captured[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["query"], "cats");
+                assert_eq!(payload["max_results"], 20, "clamped to the 20 cap");
+                assert_eq!(payload["search_context_size"], "low");
+                assert!(
+                    payload.get("search_type").is_none(),
+                    "direct payloads carry no search_type: {payload}"
+                );
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        // Direct pin without a key: honest missing-key error, zero
+        // transport calls, even when a managed gateway is configured
+        // (explicit direct selection never falls back).
+        let (client2, fake2) = client_with(vec![], None);
+        let err = client2
+            .search("q", 5, Some("perplexity"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("PERPLEXITY_API_KEY is not set"),
+            "{err}"
+        );
+        assert!(fake2.captured().is_empty());
+
+        // Managed `nous` pin: Perplexity fast on the derived gateway
+        // origin with the Nous bearer and search_type "fast".
+        let fake3 = Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            body.clone(),
+        )]));
+        let client3 = WebSearchClient::new(fake3.clone(), None)
+            .unwrap()
+            .with_nous_web_gateway(providers::NousWebGateway {
+                perplexity_origin: "https://perplexity-gateway.example.invalid".into(),
+                firecrawl_origin: "https://firecrawl-gateway.example.invalid".into(),
+                bearer: "nous-fake".into(),
+            });
+        let hits3 = client3.search("cats", 5, Some("nous")).await.unwrap();
+        assert_eq!(hits3.len(), 2);
+        let captured3 = fake3.captured();
+        assert_eq!(captured3.len(), 1);
+        assert_eq!(
+            captured3[0].url,
+            "https://perplexity-gateway.example.invalid/search"
+        );
+        assert!(captured3[0].headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {}", "nous-fake")
+        }));
+        match &captured3[0].body {
+            HttpBody::Json(payload) => {
+                assert_eq!(payload["search_type"], "fast", "managed sends fast");
+                assert_eq!(payload["max_results"], 5);
+                assert_eq!(payload["search_context_size"], "low");
+            }
+            other => panic!("expected JSON body, got {other:?}"),
+        }
+
+        // Managed fallback: a failed fast call is served this call by
+        // managed Firecrawl (upstream `_memoized_search` fallback).
+        let fake4 = Arc::new(FakeTransport::new(vec![
+            HttpResponse {
+                status: 500,
+                headers: vec![],
+                body: b"gateway-secret-detail".to_vec(),
+            },
+            FakeTransport::json_response(
+                200,
+                serde_json::json!({"data": {"web": [
+                    {"url": "https://a.test/9", "title": "T9", "description": "D9"}
+                ]}}),
+            ),
+        ]));
+        let client4 = WebSearchClient::new(fake4.clone(), None)
+            .unwrap()
+            .with_nous_web_gateway(providers::NousWebGateway {
+                perplexity_origin: "https://perplexity-gateway.example.invalid".into(),
+                firecrawl_origin: "https://firecrawl-gateway.example.invalid".into(),
+                bearer: "nous-fake".into(),
+            });
+        let hits4 = client4.search("cats", 5, Some("nous")).await.unwrap();
+        assert_eq!(hits4.len(), 1);
+        assert_eq!(hits4[0].title, "T9");
+        let captured4 = fake4.captured();
+        assert_eq!(captured4.len(), 2);
+        assert_eq!(
+            captured4[1].url,
+            "https://firecrawl-gateway.example.invalid/v2/search"
+        );
+        assert!(captured4[1].headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {}", "nous-fake")
+        }));
+
+        // Redirects: a 307 surfaces as an error with exactly one
+        // request — the bearer is never followed to the redirect host.
+        let fake5 = Arc::new(FakeTransport::new(vec![HttpResponse {
+            status: 307,
+            headers: vec![("location".into(), "https://evil.test/".into())],
+            body: vec![],
+        }]));
+        let client5 = WebSearchClient::new(fake5.clone(), None)
+            .unwrap()
+            .with_provider_endpoint(
+                "perplexity",
+                WebProviderEndpoint {
+                    base_url: "https://perplexity.example.invalid".into(),
+                    api_key: Some("pplx-fake".into()),
+                },
+            );
+        let err5 = client5
+            .search("q", 5, Some("perplexity"))
+            .await
+            .unwrap_err();
+        assert!(err5.to_string().contains("307"), "{err5}");
+        assert_eq!(
+            fake5.captured().len(),
+            1,
+            "no follow-up request carries the bearer to another host"
+        );
     }
 }

@@ -230,7 +230,7 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// two gating keys is what lets a snapshot-backed caller resolve
 /// them per profile (`.env` layer included) instead of reading
 /// live process env at dispatch time.
-pub const CAPTURED_ENV_KEYS: [&str; 22] = [
+pub const CAPTURED_ENV_KEYS: [&str; 31] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -247,6 +247,15 @@ pub const CAPTURED_ENV_KEYS: [&str; 22] = [
     "EXA_BASE_URL",
     "SEARXNG_URL",
     "KEENABLE_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "FIRECRAWL_API_URL",
+    "PERPLEXITY_API_KEY",
+    "PERPLEXITY_BASE_URL",
+    "FIRECRAWL_GATEWAY_URL",
+    "PERPLEXITY_GATEWAY_URL",
+    "TOOL_GATEWAY_DOMAIN",
+    "TOOL_GATEWAY_SCHEME",
+    "TOOL_GATEWAY_USER_TOKEN",
     "AUXILIARY_VISION_MODEL",
     "FAL_KEY",
     "DEEPINFRA_API_KEY",
@@ -4563,15 +4572,22 @@ fn media_endpoint(
 /// Brave key via the constructor, Tavily/Exa keys and their
 /// `TAVILY_BASE_URL`/`EXA_BASE_URL` overrides (else the provider
 /// defaults), the operator-hosted SearXNG instance from
-/// `SEARXNG_URL` (no default; absent leaves it unconfigured), and
-/// the optional Keenable key (`KEENABLE_API_KEY`; base has no
-/// operator override upstream) via typed provider slots
-/// ([`hermes_media::web_search::WebProviderEndpoint`]). Reads only
-/// `secrets` (profile `.env` over the captured process snapshot);
-/// ambient process env is never borrowed when a profile scope is
-/// authoritative, and no HTTP probe runs at config load. An
-/// invalid operator base URL fails the build visibly with the same
-/// message shape as the constructor. No keys at all keeps the
+/// `SEARXNG_URL` (no default; absent leaves it unconfigured), the
+/// optional Keenable key (`KEENABLE_API_KEY`; base has no operator
+/// override upstream), Firecrawl (`FIRECRAWL_API_URL` else the
+/// cloud default, optional `FIRECRAWL_API_KEY`), Perplexity
+/// (`PERPLEXITY_BASE_URL` else the provider default,
+/// `PERPLEXITY_API_KEY`), and the managed Nous gateway when
+/// `TOOL_GATEWAY_USER_TOKEN` is present (origins derived via
+/// [`hermes_media::web_search::providers::build_vendor_gateway_url`]
+/// from per-vendor `*_GATEWAY_URL` overrides or
+/// `TOOL_GATEWAY_DOMAIN`/`TOOL_GATEWAY_SCHEME`), all via typed
+/// provider slots ([`hermes_media::web_search::WebProviderEndpoint`]).
+/// Reads only `secrets` (profile `.env` over the captured process
+/// snapshot); ambient process env is never borrowed when a profile
+/// scope is authoritative, and no HTTP probe runs at config load.
+/// An invalid operator base URL fails the build visibly with the
+/// same message shape as the constructor. No keys at all keeps the
 /// keyless DDGS default inside the client.
 fn core_web_search_client(
     transport: Arc<dyn hermes_media::HttpTransport>,
@@ -4631,6 +4647,67 @@ fn core_web_search_client(
             api_key: secret_nonempty(secrets, "KEENABLE_API_KEY"),
         },
     );
+    // Firecrawl (E2c): FIRECRAWL_API_URL else the cloud default,
+    // optional FIRECRAWL_API_KEY (keyless direct wire on a pin).
+    // Pre-validate so an operator base fails the build here.
+    let firecrawl_base = secret_nonempty(secrets, "FIRECRAWL_API_URL")
+        .unwrap_or_else(|| hermes_media::web_search::DEFAULT_FIRECRAWL_BASE_URL.to_owned());
+    hermes_media::transport::validate_base_url(&firecrawl_base)
+        .map_err(|e| format!("web search client build failed: {e}"))?;
+    client = client.with_provider_endpoint(
+        hermes_media::web_search::FIRECRAWL_BACKEND_NAME,
+        hermes_media::web_search::WebProviderEndpoint {
+            base_url: firecrawl_base,
+            api_key: secret_nonempty(secrets, "FIRECRAWL_API_KEY"),
+        },
+    );
+    // Perplexity (E2c): PERPLEXITY_BASE_URL else the provider
+    // default, PERPLEXITY_API_KEY (direct pin requires it).
+    let perplexity_base = secret_nonempty(secrets, "PERPLEXITY_BASE_URL")
+        .unwrap_or_else(|| hermes_media::web_search::DEFAULT_PERPLEXITY_BASE_URL.to_owned());
+    hermes_media::transport::validate_base_url(&perplexity_base)
+        .map_err(|e| format!("web search client build failed: {e}"))?;
+    client = client.with_provider_endpoint(
+        hermes_media::web_search::PERPLEXITY_BACKEND_NAME,
+        hermes_media::web_search::WebProviderEndpoint {
+            base_url: perplexity_base,
+            api_key: secret_nonempty(secrets, "PERPLEXITY_API_KEY"),
+        },
+    );
+    // Managed Nous gateway (E2c): an explicit TOOL_GATEWAY_USER_TOKEN
+    // in profile secrets is the grant signal available here (portal
+    // entitlement resolution is C2/C3 work). Origins derive from
+    // per-vendor *_GATEWAY_URL overrides or TOOL_GATEWAY_DOMAIN /
+    // TOOL_GATEWAY_SCHEME via the upstream builder; an invalid
+    // derivation fails the build visibly instead of silently
+    // dropping the managed route.
+    if let Some(bearer) = secret_nonempty(secrets, "TOOL_GATEWAY_USER_TOKEN") {
+        let domain = secret_nonempty(secrets, "TOOL_GATEWAY_DOMAIN");
+        let scheme = secret_nonempty(secrets, "TOOL_GATEWAY_SCHEME");
+        let perplexity_origin = hermes_media::web_search::providers::build_vendor_gateway_url(
+            hermes_media::web_search::PERPLEXITY_BACKEND_NAME,
+            secret_nonempty(secrets, "PERPLEXITY_GATEWAY_URL").as_deref(),
+            domain.as_deref(),
+            scheme.as_deref(),
+        )
+        .ok_or_else(|| {
+            "web search client build failed: invalid managed Perplexity gateway origin".to_string()
+        })?;
+        let firecrawl_origin = hermes_media::web_search::providers::build_vendor_gateway_url(
+            hermes_media::web_search::FIRECRAWL_BACKEND_NAME,
+            secret_nonempty(secrets, "FIRECRAWL_GATEWAY_URL").as_deref(),
+            domain.as_deref(),
+            scheme.as_deref(),
+        )
+        .ok_or_else(|| {
+            "web search client build failed: invalid managed Firecrawl gateway origin".to_string()
+        })?;
+        client = client.with_nous_web_gateway(hermes_media::web_search::NousWebGateway {
+            perplexity_origin,
+            firecrawl_origin,
+            bearer,
+        });
+    }
     Ok(client)
 }
 
@@ -11063,6 +11140,97 @@ fallback_providers:
     }
 
     #[tokio::test]
+    async fn core_web_search_reads_profile_firecrawl_and_perplexity() {
+        let empty_env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        // Firecrawl profile: FIRECRAWL_API_KEY autodetects on the
+        // default cloud base with bearer (keyless only on a pin).
+        let fc_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            fc_dir.path().join(".env"),
+            "FIRECRAWL_API_KEY=fake-firecrawl-a\n",
+        )
+        .expect("write firecrawl profile env");
+        let fc_secrets = ProfileSecrets::load(&empty_env, fc_dir.path(), None);
+        let fc_fake = RecordingWebTransport::new(vec![serde_json::json!({"data": {"web": [
+            {"url": "https://a.test/1", "title": "T1", "description": "D1"}
+        ]}})]);
+        let fc_client =
+            core_web_search_client(fc_fake.clone(), Some(&fc_secrets)).expect("fc client builds");
+        assert_eq!(fc_client.default_backend(), "firecrawl");
+        let hits = fc_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].description, "D1");
+        {
+            let captured = fc_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://api.firecrawl.dev/v2/search");
+            assert!(captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization")
+                    && v == &format!("Bearer {}", "fake-firecrawl-a")
+            }));
+        }
+        // Perplexity profile: PERPLEXITY_BASE_URL override is honored
+        // and no foreign firecrawl credential is borrowed.
+        let pplx_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            pplx_dir.path().join(".env"),
+            "PERPLEXITY_API_KEY=fake-pplx-b\nPERPLEXITY_BASE_URL=https://pplx-a.example.invalid\n",
+        )
+        .expect("write perplexity profile env");
+        let pplx_secrets = ProfileSecrets::load(&empty_env, pplx_dir.path(), None);
+        let pplx_fake = RecordingWebTransport::new(vec![serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "snippet": "S1"}
+        ]})]);
+        let pplx_client = core_web_search_client(pplx_fake.clone(), Some(&pplx_secrets))
+            .expect("pplx client builds");
+        assert_eq!(pplx_client.default_backend(), "perplexity");
+        let hits = pplx_client.search("cats", 5, None).await.unwrap();
+        assert_eq!(hits[0].description, "S1");
+        {
+            let captured = pplx_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].url, "https://pplx-a.example.invalid/search");
+            assert!(captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {}", "fake-pplx-b")
+            }));
+        }
+        // Nous profile: TOOL_GATEWAY_USER_TOKEN + domain derive the
+        // managed origins; a `nous` pin serves managed Perplexity fast.
+        let nous_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            nous_dir.path().join(".env"),
+            "TOOL_GATEWAY_USER_TOKEN=fake-nous-c\nTOOL_GATEWAY_DOMAIN=example.invalid\n",
+        )
+        .expect("write nous profile env");
+        let nous_secrets = ProfileSecrets::load(&empty_env, nous_dir.path(), None);
+        let nous_fake = RecordingWebTransport::new(vec![serde_json::json!({"results": [
+            {"title": "T1", "url": "https://a.test/1", "snippet": "S1"}
+        ]})]);
+        let nous_client = core_web_search_client(nous_fake.clone(), Some(&nous_secrets))
+            .expect("nous client builds");
+        assert_eq!(nous_client.default_backend(), "perplexity");
+        let hits = nous_client.search("cats", 5, Some("nous")).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        {
+            let captured = nous_fake.captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0].url,
+                "https://perplexity-gateway.example.invalid/search"
+            );
+            assert!(captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == &format!("Bearer {}", "fake-nous-c")
+            }));
+            match &captured[0].body {
+                hermes_media::transport::HttpBody::Json(payload) => {
+                    assert_eq!(payload["search_type"], "fast");
+                }
+                other => panic!("expected JSON body, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn web_search_backend_explicit_pin_beats_legacy_and_missing_key_does_not_fallback() {
         // Config: explicit search_backend beats legacy web.backend;
         // extract pin is carried separately, falling back to
@@ -12830,11 +12998,20 @@ fallback_providers:
         assert!(CAPTURED_ENV_KEYS.contains(&"EXA_BASE_URL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"SEARXNG_URL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KEENABLE_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"FIRECRAWL_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"FIRECRAWL_API_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"PERPLEXITY_API_KEY"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"PERPLEXITY_BASE_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"FIRECRAWL_GATEWAY_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"PERPLEXITY_GATEWAY_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"TOOL_GATEWAY_DOMAIN"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"TOOL_GATEWAY_SCHEME"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"TOOL_GATEWAY_USER_TOKEN"));
         assert!(CAPTURED_ENV_KEYS.contains(&"AUXILIARY_VISION_MODEL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"FAL_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"DEEPINFRA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KREA_API_KEY"));
-        assert_eq!(CAPTURED_ENV_KEYS.len(), 22);
+        assert_eq!(CAPTURED_ENV_KEYS.len(), 31);
     }
 
     #[test]
