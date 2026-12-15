@@ -1882,7 +1882,46 @@ fn setup_model_listing_at(
     secrets: &hermes_agent::turn_factory::ProfileSecrets,
     effective_model: &str,
 ) -> SetupModelListing {
-    let listing = hermes_agent::turn_factory::model_listing_at(home, secrets, effective_model);
+    let got = setup_model_listing_for_provider(home, secrets, "", effective_model);
+    let mut values = got.values;
+    let mut labels = got.labels;
+    values.push(SETUP_MODEL_CUSTOM.to_owned());
+    labels.push(String::new());
+    values.push(SETUP_MODEL_KEEP.to_owned());
+    labels.push(String::new());
+    SetupModelListing {
+        values,
+        labels,
+        notice: got.notice,
+    }
+}
+
+/// Read-only `(values, labels)` listing for one provider slug,
+/// without the setup wizard's sentinel rows: the picker seam
+/// behind the numbered CLI fallbacks. An empty slug lists the
+/// effective provider. Blocking (sync HTTP with a timeout when a
+/// key is configured): call only from a blocking context, never
+/// on the TUI thread. Reads config and credentials; writes
+/// neither.
+pub(crate) struct ProviderModelListing {
+    pub provider: String,
+    pub values: Vec<String>,
+    pub labels: Vec<String>,
+    pub notice: Option<String>,
+}
+
+pub(crate) fn setup_model_listing_for_provider(
+    home: &std::path::Path,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+    provider_slug: &str,
+    effective_model: &str,
+) -> ProviderModelListing {
+    let listing = hermes_agent::turn_factory::model_listing_for_provider_at(
+        home,
+        secrets,
+        provider_slug,
+        effective_model,
+    );
     let notice = listing.notice.as_ref().map(|text| {
         format!(
             "Model list for {} ({}): {text}",
@@ -1891,12 +1930,9 @@ fn setup_model_listing_at(
         )
     });
     let pairs = setup_model_labels(&listing);
-    let (mut values, mut labels): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
-    values.push(SETUP_MODEL_CUSTOM.to_owned());
-    labels.push(String::new());
-    values.push(SETUP_MODEL_KEEP.to_owned());
-    labels.push(String::new());
-    SetupModelListing {
+    let (values, labels): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
+    ProviderModelListing {
+        provider: listing.provider,
         values,
         labels,
         notice,
