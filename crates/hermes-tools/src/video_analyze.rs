@@ -297,6 +297,9 @@ async fn video_analyze_payload(config: &VideoToolConfig, args: &Value) -> Value 
             Ok(response) => response,
             Err(error) => return classified_failure(&error.to_string()),
         };
+        if !response.has_complete_text_finish() {
+            return failure("Provider returned an incomplete video analysis");
+        }
         let analysis = response.text.trim().to_string();
         if !analysis.is_empty() {
             return json!({"success": true, "analysis": analysis});
@@ -1292,5 +1295,42 @@ mod tests {
             "{analysis}"
         );
         assert!(analysis.contains("google/gemini-2.5-flash"), "{analysis}");
+    }
+
+    #[tokio::test]
+    async fn video_analysis_refuses_incomplete_nonempty_text() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let video = tmp.path().join("demo.mp4");
+        std::fs::write(&video, vec![0u8, 1, 2, 3, 250]).unwrap();
+        let http = FakeHttp::new(vec![]);
+        for finish_reason in ["length", "incomplete"] {
+            let llm = FakeTransport::new();
+            llm.push_response(NormalizedResponse {
+                text: "partial image description".to_string(),
+                tool_calls: Vec::new(),
+                finish_reason: Some(finish_reason.to_string()),
+                usage: None,
+            });
+            let config = config_for(&llm, vec![tmp.path().to_path_buf()], &http);
+            let result =
+                video_analyze_payload(&config, &args(video.to_str().unwrap(), "What is this?"))
+                    .await;
+            assert_eq!(result["success"], false, "{finish_reason}: {result}");
+            assert_eq!(
+                result["error"],
+                "Error analyzing video: Provider returned an incomplete video analysis",
+                "{finish_reason}: {result}"
+            );
+            let serialized = serde_json::to_string(&result).unwrap();
+            assert!(
+                !serialized.contains("partial image description"),
+                "{finish_reason}: partial text must not leak: {result}"
+            );
+            assert_eq!(
+                llm.request_count(),
+                1,
+                "{finish_reason}: incomplete text must not retry"
+            );
+        }
     }
 }
