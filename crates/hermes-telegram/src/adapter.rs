@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, MediaSource,
-    OutboundMessage, PlatformAdapter, ReceiptId,
+    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, Limits, MediaMessage, MediaSource,
+    OutboundMessage, PlatformAdapter, ReceiptId, Route,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -22,9 +22,17 @@ use crate::webhook::handle_webhook_payload;
 const INBOX_CAPACITY: usize = 256;
 /// Upper bound of the poll-error backoff ladder.
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
-/// Telegram `sendMessage` text limit (UTF-16 code units in the Bot API;
-/// approximated with chars here — see crate unresolved notes).
-const MAX_TEXT_CHARS: usize = 4096;
+/// Telegram `sendMessage`/`editMessageText` text limit, counted in
+/// UTF-16 code units as the Bot API counts them.
+const MAX_TEXT_UTF16: usize = 4096;
+/// Telegram media caption limit, counted in UTF-16 code units.
+const MAX_CAPTION_UTF16: usize = 1024;
+/// Maximum message parts reported to the gateway chunker.
+const MAX_PARTS: usize = 8;
+/// Forum General topic id. `sendMessage` rejects
+/// `message_thread_id=1`, so sends omit it, while `sendChatAction`
+/// needs it to place typing in General (upstream asymmetry).
+const GENERAL_TOPIC_ID: i64 = 1;
 
 /// Decide the 429 wait for one retry.
 ///
@@ -119,10 +127,76 @@ fn route_media(voice: bool, ext: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Telegram media captions are capped at 1024 chars (upstream
-/// `_caption_1024` clamps the same way).
+/// Clamp a caption to [`MAX_CAPTION_UTF16`] UTF-16 units, stopping
+/// before a scalar that would overflow so a surrogate pair is never
+/// split.
 fn caption_clamped(caption: Option<&str>) -> Option<String> {
-    caption.map(|c| c.chars().take(1024).collect())
+    caption.map(|c| {
+        let mut out = String::new();
+        let mut used: usize = 0;
+        for ch in c.chars() {
+            let units = ch.len_utf16();
+            if used.saturating_add(units) > MAX_CAPTION_UTF16 {
+                break;
+            }
+            out.push(ch);
+            used += units;
+        }
+        out
+    })
+}
+
+/// Whether `text` exceeds `max` UTF-16 code units, stopping as
+/// soon as the limit is passed.
+fn exceeds_utf16(text: &str, max: usize) -> bool {
+    let mut units: usize = 0;
+    for _ in text.encode_utf16() {
+        units += 1;
+        if units > max {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse an opaque route thread into a Bot API topic id. Absent or
+/// empty means no topic; anything else must be a positive integer,
+/// refused by name instead of falling back to the parent chat.
+fn parse_thread_id(thread: Option<&str>) -> Result<Option<i64>, AdapterError> {
+    match thread {
+        None | Some("") => Ok(None),
+        Some(value) => match value.parse::<i64>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "message_thread_id is not a positive integer".to_owned(),
+            }),
+        },
+    }
+}
+
+/// Topic for `sendMessage`/media sends: General (`1`) is omitted
+/// because the Bot API rejects it on sends.
+fn thread_for_send(thread: Option<&str>) -> Result<Option<i64>, AdapterError> {
+    Ok(parse_thread_id(thread)?.filter(|n| *n != GENERAL_TOPIC_ID))
+}
+
+/// Topic for `sendChatAction`: General (`1`) is retained so the
+/// typing indicator lands in the General topic.
+fn thread_for_typing(thread: Option<&str>) -> Result<Option<i64>, AdapterError> {
+    parse_thread_id(thread)
+}
+
+/// Refuse a route whose chat disagrees with the message chat (or is
+/// empty) before any request is made.
+fn ensure_route_chat(route_chat: &str, chat_id: &str) -> Result<(), AdapterError> {
+    if route_chat.is_empty() || route_chat != chat_id {
+        return Err(AdapterError::Malformed {
+            platform: PLATFORM.to_owned(),
+            detail: "route chat does not match message chat".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Percent-decode `%HH` escapes lossily, so a bot token hidden
@@ -590,6 +664,7 @@ impl TelegramAdapter {
         bytes: &[u8],
         caption: Option<&str>,
         reply_to: Option<&str>,
+        thread_id: Option<i64>,
     ) -> Result<Value, AdapterError> {
         let ext = ext_lower(file_name);
         let mut waited = Duration::ZERO;
@@ -611,6 +686,9 @@ impl TelegramAdapter {
                 && let Ok(n) = reply_to.parse::<i64>()
             {
                 form = form.text("reply_to_message_id", n.to_string());
+            }
+            if let Some(thread_id) = thread_id {
+                form = form.text("message_thread_id", thread_id.to_string());
             }
             let envelope = self.post_multipart_once(method, form).await?;
             match envelope.result {
@@ -675,6 +753,7 @@ impl TelegramAdapter {
         &self,
         msg: &MediaMessage,
         voice: bool,
+        thread_id: Option<i64>,
     ) -> Result<ReceiptId, AdapterError> {
         let caption = caption_clamped(msg.caption.as_deref());
         if let MediaSource::Url(url) = &msg.source {
@@ -701,6 +780,9 @@ impl TelegramAdapter {
             {
                 payload["reply_to_message_id"] = json!(n);
             }
+            if let Some(thread_id) = thread_id {
+                payload["message_thread_id"] = json!(thread_id);
+            }
             let result = self.call_with_flood(method, payload).await?;
             return receipt_from_send_result(&result);
         }
@@ -715,6 +797,7 @@ impl TelegramAdapter {
                 &bytes,
                 caption.as_deref(),
                 msg.reply_to.as_deref(),
+                thread_id,
             )
             .await?;
         receipt_from_send_result(&result)
@@ -730,18 +813,22 @@ impl TelegramAdapter {
             })
     }
 
-    async fn send_inner(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+    async fn send_inner(
+        &self,
+        msg: &OutboundMessage,
+        thread_id: Option<i64>,
+    ) -> Result<ReceiptId, AdapterError> {
         if msg.text.is_empty() {
             return Err(AdapterError::Platform {
                 platform: PLATFORM.to_owned(),
                 message: "cannot send empty text".to_owned(),
             });
         }
-        if msg.text.chars().count() > MAX_TEXT_CHARS {
+        if exceeds_utf16(&msg.text, MAX_TEXT_UTF16) {
             return Err(AdapterError::Platform {
                 platform: PLATFORM.to_owned(),
                 message: format!(
-                    "text exceeds {MAX_TEXT_CHARS} characters; chunking is not implemented in this adapter"
+                    "text exceeds {MAX_TEXT_UTF16} UTF-16 units; chunking is not implemented in this adapter"
                 ),
             });
         }
@@ -757,6 +844,9 @@ impl TelegramAdapter {
             && let Ok(n) = reply_to.parse::<i64>()
         {
             payload["reply_to_message_id"] = json!(n);
+        }
+        if let Some(thread_id) = thread_id {
+            payload["message_thread_id"] = json!(thread_id);
         }
 
         let mut waited = Duration::ZERO;
@@ -787,6 +877,25 @@ impl TelegramAdapter {
             }
         }
     }
+
+    /// One `sendChatAction` typing poke, optionally in a topic.
+    /// Callers hold the per-chat lock when the routed verb requires
+    /// it; the legacy [`PlatformAdapter::send_typing`] does not lock.
+    async fn send_typing_inner(
+        &self,
+        chat_id: &str,
+        thread_id: Option<i64>,
+    ) -> Result<(), AdapterError> {
+        let mut payload = json!({
+            "chat_id": chat_id_json(chat_id),
+            "action": "typing",
+        });
+        if let Some(thread_id) = thread_id {
+            payload["message_thread_id"] = json!(thread_id);
+        }
+        self.call_with_flood("sendChatAction", payload).await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -806,7 +915,7 @@ impl PlatformAdapter for TelegramAdapter {
         // order while different chats proceed in parallel.
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
-        self.send_inner(msg).await
+        self.send_inner(msg, None).await
     }
 
     async fn next_inbound(&self) -> Option<InboundMessage> {
@@ -843,14 +952,84 @@ impl PlatformAdapter for TelegramAdapter {
         self.ensure_open()?;
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
-        self.send_media_inner(msg, false).await
+        self.send_media_inner(msg, false, None).await
     }
 
     async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
         self.ensure_open()?;
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
-        self.send_media_inner(msg, true).await
+        self.send_media_inner(msg, true, None).await
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            text: MAX_TEXT_UTF16,
+            caption: MAX_CAPTION_UTF16,
+            utf16: true,
+            max_parts: Some(MAX_PARTS),
+        }
+    }
+
+    /// Send text to `route`, carrying its topic when present. The
+    /// per-chat lock is taken exactly once here and the inner send
+    /// runs under it; a mismatched chat or a non-positive topic is
+    /// refused before any request, never retried in the parent chat.
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        ensure_route_chat(&route.chat, &msg.chat_id)?;
+        let thread_id = thread_for_send(route.thread.as_deref())?;
+        let lock = self.chat_lock(&route.chat).await;
+        let _guard = lock.lock().await;
+        self.send_inner(msg, thread_id).await
+    }
+
+    /// Send media or voice to `route` with its topic, under exactly
+    /// one per-chat lock.
+    async fn media_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        ensure_route_chat(&route.chat, &msg.chat_id)?;
+        let thread_id = thread_for_send(route.thread.as_deref())?;
+        let lock = self.chat_lock(&route.chat).await;
+        let _guard = lock.lock().await;
+        self.send_media_inner(msg, voice, thread_id).await
+    }
+
+    /// Typing in `route`, retaining General topic `1` (unlike sends).
+    async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        ensure_route_chat(&route.chat, &route.chat)?;
+        let thread_id = thread_for_typing(route.thread.as_deref())?;
+        let lock = self.chat_lock(&route.chat).await;
+        let _guard = lock.lock().await;
+        self.send_typing_inner(&route.chat, thread_id).await
+    }
+
+    /// Answer a callback query via `answerCallbackQuery`, honouring
+    /// the shared flood budget through `call_with_flood`.
+    async fn answer_callback(&self, id: &str, text: &str) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        if id.is_empty() {
+            return Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "callback_query_id must not be empty".to_owned(),
+            });
+        }
+        let payload = json!({
+            "callback_query_id": id,
+            "text": text,
+        });
+        self.call_with_flood("answerCallbackQuery", payload).await?;
+        Ok(())
     }
 
     /// Edit via `editMessageText` (plain text, no parse mode — this
@@ -865,11 +1044,11 @@ impl PlatformAdapter for TelegramAdapter {
         content: &str,
     ) -> Result<ReceiptId, AdapterError> {
         self.ensure_open()?;
-        if content.chars().count() > MAX_TEXT_CHARS {
+        if exceeds_utf16(content, MAX_TEXT_UTF16) {
             return Err(AdapterError::Platform {
                 platform: PLATFORM.to_owned(),
                 message: format!(
-                    "text exceeds {MAX_TEXT_CHARS} characters; chunk it before editing"
+                    "text exceeds {MAX_TEXT_UTF16} UTF-16 units; chunk it before editing"
                 ),
             });
         }
@@ -907,12 +1086,7 @@ impl PlatformAdapter for TelegramAdapter {
     /// forget version, failures surface as typed errors here.
     async fn send_typing(&self, chat_id: &str) -> Result<(), AdapterError> {
         self.ensure_open()?;
-        let payload = json!({
-            "chat_id": chat_id_json(chat_id),
-            "action": "typing",
-        });
-        self.call_with_flood("sendChatAction", payload).await?;
-        Ok(())
+        self.send_typing_inner(chat_id, None).await
     }
 
     async fn add_reaction(
