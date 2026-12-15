@@ -7,7 +7,8 @@
 //! OpenAI-shaped POST, text-to-image), `openai` (POST
 //! `/images/generations` + multipart `/images/edits`), `meta-ai`
 //! (alias `meta`; OpenAI-compatible POST, text-to-image only, WebP
-//! results). Selection mirrors
+//! results), `krea` (async submit -> poll -> result URL,
+//! text-to-image only in this build). Selection mirrors
 //! upstream `image_gen.provider`: the registering layer resolves it (and
 //! every key/base/model) into [`ImageGenToolConfig`] from profile secrets —
 //! this crate never reads env or config files, and keys are never logged.
@@ -54,16 +55,17 @@ use serde_json::{Value, json};
 
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
+mod krea;
 mod meta;
 
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
-pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 4] = ["fal", "deepinfra", "openai", "meta-ai"];
+pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 5] =
+    ["fal", "deepinfra", "openai", "meta-ai", "krea"];
 /// Upstream provider ids deliberately not implemented here (named in
 /// `unsupported_provider` errors, never silently rerouted).
-pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 5] =
-    ["krea", "openrouter", "xai", "openai-codex", "nous"];
+pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 4] = ["openrouter", "xai", "openai-codex", "nous"];
 /// Delivery-image download timeout (upstream `save_url_image` timeout).
 pub const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Local source inlining cap (bytes read from a profile-local file).
@@ -270,7 +272,7 @@ fn canonical_image_provider(provider: &str) -> String {
 
 fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabilities {
     match canonical_image_provider(provider).as_str() {
-        "meta-ai" | "deepinfra" => ImageCapabilities {
+        "meta-ai" | "deepinfra" | "krea" => ImageCapabilities {
             modalities: vec!["text".into()],
             max_reference_images: 0,
             supports_upscale: false,
@@ -375,6 +377,7 @@ fn key_env_for(provider: &str) -> &'static str {
         "deepinfra" => "DEEPINFRA_API_KEY",
         "openai" => "OPENAI_API_KEY",
         "meta-ai" => "META_MODEL_API_KEY",
+        "krea" => "KREA_API_KEY",
         _ => "the provider API key",
     }
 }
@@ -384,6 +387,7 @@ fn default_base_for(provider: &str) -> &'static str {
         "deepinfra" => DEEPINFRA_DEFAULT_BASE_URL,
         "openai" => OPENAI_DEFAULT_BASE_URL,
         "meta-ai" => meta::DEFAULT_BASE_URL,
+        "krea" => krea::DEFAULT_BASE_URL,
         _ => FAL_DEFAULT_BASE_URL,
     }
 }
@@ -495,9 +499,22 @@ fn map_media_error(error: &MediaError) -> (&'static str, String) {
         MediaError::Unsupported(_) => ("modality_unsupported", message),
         MediaError::HttpStatus { .. } | MediaError::Transport { .. } => ("api_error", message),
         MediaError::InvalidResponse { detail, .. } => {
-            if detail.contains("did not finish within") {
+            if detail.contains("did not finish within")
+                || detail.contains("did not complete within")
+                || detail.contains("timed out")
+            {
                 ("timeout", message)
-            } else if detail.contains("no images returned") || detail.contains("no image data") {
+            } else if detail.contains("was cancelled") {
+                ("cancelled", message)
+            } else if detail.starts_with("Krea poll failed")
+                || (detail.starts_with("Krea job ") && detail.contains(" failed:"))
+            {
+                ("api_error", message)
+            } else if detail.contains("no images returned")
+                || detail.contains("no image data")
+                || detail.contains("no image URL")
+                || detail.contains("result was missing")
+            {
                 ("empty_response", message)
             } else {
                 ("invalid_response", message)
@@ -1024,6 +1041,16 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             &prompt,
             aspect,
         );
+    } else if provider == "krea" && raw_sources.iter().any(|s| !s.trim().is_empty()) {
+        // Text-only in this task; style refs and edits arrive in F1c.
+        return image_error(
+            "Krea image generation is text-to-image only in this backend; image_url and reference_image_urls are unsupported.",
+            "modality_unsupported",
+            provider,
+            "",
+            &prompt,
+            aspect,
+        );
     } else {
         match inline_local_sources(&config.profile_home, &raw_sources).await {
             Ok(s) => s,
@@ -1099,6 +1126,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             client.generate(&request).await
         }
         "meta-ai" => meta::generate_meta(config, endpoint, &request).await,
+        "krea" => krea::generate_krea(config, endpoint, &request).await,
         _ => {
             let client =
                 match FalImageClient::new(&base, key, configured_model, config.transport.clone()) {
@@ -1502,7 +1530,10 @@ mod tests {
         assert_eq!(out["error_type"], "auth_required");
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("FAL_KEY"), "{err}");
-        assert!(err.contains("fal, deepinfra, openai, meta-ai"), "{err}");
+        assert!(
+            err.contains("fal, deepinfra, openai, meta-ai, krea"),
+            "{err}"
+        );
         assert!(fake.captured().is_empty());
 
         // No endpoint configured at all (default falls back to fal).
@@ -1517,7 +1548,7 @@ mod tests {
 
         // Known upstream but unimplemented, and fully unknown names.
         for (provider, expected_type) in [
-            ("krea", "unsupported_provider"),
+            ("openrouter", "unsupported_provider"),
             ("nous", "unsupported_provider"),
             ("bogus-xyz", "provider_not_registered"),
         ] {
@@ -1531,7 +1562,10 @@ mod tests {
             assert_eq!(out["error_type"], expected_type, "{out}");
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
-            assert!(err.contains("fal, deepinfra, openai, meta-ai"), "{err}");
+            assert!(
+                err.contains("fal, deepinfra, openai, meta-ai, krea"),
+                "{err}"
+            );
             assert!(err.contains(provider), "{err}");
             assert!(fake.captured().is_empty());
         }

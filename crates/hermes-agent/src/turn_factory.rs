@@ -4874,10 +4874,11 @@ fn media_roots(profile_home: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// `image_generate` config: implemented providers only (`fal`,
-/// `deepinfra`, `openai`, `meta-ai` endpoints keyed from profile
-/// secrets; `meta-ai` keys in order `MODEL_API_KEY` >
+/// `deepinfra`, `openai`, `meta-ai`, `krea` endpoints keyed from
+/// profile secrets; `meta-ai` keys in order `MODEL_API_KEY` >
 /// `META_API_KEY` > `META_MODEL_API_KEY`, with `META_BASE_URL` /
-/// `META_IMAGE_MODEL` env overrides; `xai`/`openrouter`/`krea`
+/// `META_IMAGE_MODEL` env overrides; `krea` from `KREA_API_KEY`
+/// with the `KREA_IMAGE_MODEL` env override; `xai`/`openrouter`
 /// selections reach the handler's named `unsupported_provider`
 /// refusal). Unset selection keeps the fal fallback inside the
 /// handler.
@@ -4896,6 +4897,7 @@ fn image_gen_config(
             "meta-ai",
             &["MODEL_API_KEY", "META_API_KEY", "META_MODEL_API_KEY"][..],
         ),
+        ("krea", &["KREA_API_KEY"][..]),
     ] {
         if let Some(endpoint) = media_endpoint(config, "image_gen", provider, key_envs, secrets) {
             providers.insert(provider.to_owned(), endpoint);
@@ -4912,6 +4914,15 @@ fn image_gen_config(
         if let Some(model) = secret_nonempty(secrets, "META_IMAGE_MODEL") {
             endpoint.model = Some(model);
         }
+    }
+    // Krea model env override outranks scoped config (upstream
+    // precedence `KREA_IMAGE_MODEL` > `image_gen.krea.model` >
+    // `image_gen.model`); unknown ids fall back to the catalog
+    // default in the handler.
+    if let Some(endpoint) = providers.get_mut("krea")
+        && let Some(model) = secret_nonempty(secrets, "KREA_IMAGE_MODEL")
+    {
+        endpoint.model = Some(model);
     }
     // OpenAI image endpoint base: `image_gen.openai.base_url`
     // (via media_endpoint) else the chat `model.base_url` the
@@ -7543,7 +7554,7 @@ mod tests {
         std::fs::write(dir.path().join(".env"), "FAL_KEY=test-fal-secret\n").expect("seed .env");
         std::fs::write(
             dir.path().join("config.yaml"),
-            "image_gen:\n  provider: krea\nvideo_gen:\n  provider: xai\n",
+            "image_gen:\n  provider: openrouter\nvideo_gen:\n  provider: xai\n",
         )
         .expect("seed config");
         let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
@@ -7558,6 +7569,23 @@ mod tests {
             .await
             .expect("dispatch resolves");
         assert_eq!(image["error_type"], "unsupported_provider", "{image}");
+        // Krea is implemented but unkeyed here: named auth_required
+        // naming the env var, never a silent fallback.
+        let krea = registry
+            .dispatch(call(
+                "image_generate",
+                serde_json::json!({"prompt": "a cat", "provider": "krea"}),
+            ))
+            .await
+            .expect("dispatch resolves");
+        assert_eq!(krea["error_type"], "auth_required", "{krea}");
+        assert!(
+            krea["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("KREA_API_KEY"),
+            "{krea}"
+        );
         assert!(
             !image.to_string().contains("test-fal-secret"),
             "secret leaked into envelope: {image}"
