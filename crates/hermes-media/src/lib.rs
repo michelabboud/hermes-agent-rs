@@ -40,6 +40,7 @@ pub mod speech_config;
 pub mod stt;
 pub mod transport;
 pub mod tts;
+pub mod tts_elevenlabs;
 pub mod video;
 pub mod video_gen;
 pub mod vision;
