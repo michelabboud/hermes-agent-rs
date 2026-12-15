@@ -201,6 +201,10 @@ const DEFAULT_MODEL: &str = "gpt-4o-mini";
 /// Lines scrolled per PageUp/PageDown press.
 const SCROLL_PAGE: usize = 10;
 
+/// Lines scrolled per Shift+Up/Down press behind an open
+/// prompt card (fine step, unlike the PageUp/PageDown page).
+const SHIFT_SCROLL_LINES: usize = 1;
+
 /// Transcript lines scrolled per mouse-wheel notch.
 const WHEEL_LINES: usize = 3;
 
@@ -3971,6 +3975,45 @@ impl App {
         }
     }
 
+    /// Explicit transcript-scroll keys behind an open prompt
+    /// card (approval or clarify): PageUp/PageDown page,
+    /// Shift+Up/Down step [`SHIFT_SCROLL_LINES`] line. Returns
+    /// `true` when the key was consumed as scrolling, so plain
+    /// arrows, Enter, Esc/Ctrl-C, and every other answering key
+    /// stay with the card handler and the card keeps focus.
+    /// Ctrl/Alt chords are never consumed here (Alt+Up/Down
+    /// remain the detail-focus path elsewhere).
+    fn scroll_prompt_context(&mut self, key: KeyEvent) -> bool {
+        if self.pending_approval.is_none() && self.pending_clarify.is_none() {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            || key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return false;
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::PageUp => {
+                self.scroll_up();
+                true
+            }
+            KeyCode::PageDown => {
+                self.scroll_down();
+                true
+            }
+            KeyCode::Up if shift => {
+                self.scroll_up_by(SHIFT_SCROLL_LINES);
+                true
+            }
+            KeyCode::Down if shift => {
+                self.scroll_down_by(SHIFT_SCROLL_LINES);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         // Rebase draft paste spans across whatever this key did
         // to the input (insert/backspace/completion fill/...).
@@ -4018,6 +4061,12 @@ impl App {
                 || (!self.is_busy() && self.detail_focus.is_some()));
         if !plain_esc || esc_owned_early {
             self.last_plain_esc = None;
+        }
+        // Explicit scroll keys fall through to the transcript
+        // while a prompt card is open; every answering key stays
+        // with the card handlers below.
+        if self.scroll_prompt_context(key) {
+            return Action::None;
         }
         // The approval card outranks setup/overlay/composer: its
         // keys answer the waiting turn and never leak into editing.
@@ -6628,6 +6677,28 @@ fn completion_lines(app: &App) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Scrollbar thumb geometry `(start_row_from_top, thumb_len)`
+/// for a transcript of `content` wrapped rows shown in a
+/// `visible`-row window at bottom-relative `offset`. `None`
+/// when there is no overflow to scroll. Offset zero (pinned to
+/// the tail) puts the thumb at the bottom of the track; the
+/// maximum offset (`content - 1`, the renderer's windowing
+/// clamp) puts it at the top. Thumb length stays proportional
+/// to the visible fraction, at least one row.
+fn transcript_scrollbar(content: usize, visible: usize, offset: usize) -> Option<(usize, usize)> {
+    if visible == 0 || content <= visible {
+        return None;
+    }
+    let thumb_len = ((visible as u64 * visible as u64 / content as u64) as usize).clamp(1, visible);
+    let max_offset = content - 1;
+    let offset = offset.min(max_offset);
+    let travel = visible - thumb_len;
+    // Rounded interpolation so both ends land exactly: offset 0
+    // -> `travel` (bottom), `max_offset` -> 0 (top).
+    let start = (travel * (max_offset - offset) + max_offset / 2) / max_offset;
+    Some((start, thumb_len))
+}
+
 fn render(app: &App, frame: &mut ratatui::Frame) {
     // Zone order: [status rule+bar (top mode)], transcript
     // (flex), [queue preview], rule, [image badge], composer,
@@ -6705,6 +6776,32 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
             )
         };
     frame.render_widget(Paragraph::new(visible), inner);
+    // Native scrollbar in the transcript's last column when the
+    // wrapped rows overflow the window: track `│`, thumb `█`.
+    // Offset zero pins the thumb to the bottom, the maximum
+    // offset to the top. A one-column area keeps its only column
+    // for text. Drawn before the prompt cards so an open card
+    // (drawn last) covers the bar locally and keeps focus.
+    if inner.width > 1
+        && inner.height > 0
+        && let Some((start, thumb_len)) =
+            transcript_scrollbar(all_lines.len(), inner.height as usize, app.scroll_offset())
+    {
+        let x = inner.x + inner.width - 1;
+        let track_style = Style::default().fg(app.skin.input_rule);
+        let thumb_style = Style::default().fg(app.skin.ui_accent);
+        let buffer = frame.buffer_mut();
+        for row in 0..inner.height as usize {
+            let (symbol, style) = if row >= start && row < start + thumb_len {
+                ("█", thumb_style)
+            } else {
+                ("│", track_style)
+            };
+            let cell = &mut buffer[(x, inner.y + row as u16)];
+            cell.set_symbol(symbol);
+            cell.set_style(style);
+        }
+    }
     // Record drawn detail-row geometry for mouse hit-testing
     // (same RefCell contract as `overlay_hits`): each visible
     // detail line maps to its frame row across the transcript area.
@@ -23386,6 +23483,191 @@ mod tests {
         app.handle_key(key(KeyCode::PageDown));
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn prompt_scroll_does_not_answer_card() {
+        // Approval card: PageUp/PageDown, Shift+Up/Down (one line
+        // per press), and the wheel scroll the transcript behind
+        // the card without answering it or leaking into the
+        // composer; a real answering key still answers afterwards.
+        let (mut app, mut rx) = app_with_card();
+        for i in 0..25 {
+            app.append_line(format!("line {i}"));
+        }
+        assert!(app.pending_approval.is_some());
+        assert_eq!(app.scroll_offset(), 0);
+        assert_eq!(app.handle_key(key(KeyCode::PageUp)), Action::None);
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE);
+        assert!(
+            app.pending_approval.is_some(),
+            "paging must not answer the card"
+        );
+        assert!(rx.try_recv().is_err(), "no approval sent while scrolling");
+        assert_eq!(app.input(), "draft text", "scroll keys leaked to composer");
+        // Card focus stays visible above the scrolled transcript.
+        let text = buffer_text(&render_terminal(&app, 100, 24));
+        assert!(text.contains("Approval needed"), "{text}");
+
+        let shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
+        let shift_down = KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(app.handle_key(shift_up), Action::None);
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE + 1);
+        assert!(app.pending_approval.is_some());
+        assert_eq!(app.handle_key(shift_down), Action::None);
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE);
+
+        assert_eq!(
+            app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 5)),
+            Action::None
+        );
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE + WHEEL_LINES);
+        assert!(
+            app.pending_approval.is_some(),
+            "wheel must not answer the card"
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            app.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 5)),
+            Action::None
+        );
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE);
+
+        assert_eq!(app.handle_key(key(KeyCode::PageDown)), Action::None);
+        assert_eq!(app.scroll_offset(), 0);
+        assert!(
+            app.pending_approval.is_some(),
+            "card survives paging to the tail"
+        );
+
+        // An answering key still answers after all that scrolling.
+        assert_eq!(app.handle_key(key(KeyCode::Char('o'))), Action::None);
+        assert!(app.pending_approval.is_none());
+        assert_eq!(
+            rx.blocking_recv().expect("reply sent"),
+            ApprovalChoice::Once
+        );
+        assert_eq!(app.input(), "draft text");
+
+        // Clarify card: explicit scroll keys scroll without moving
+        // the selection or answering; plain arrows keep moving the
+        // selection, and Enter still answers the selected row.
+        let (mut app, rx) = app_with_clarify(clarify(serde_json::json!([
+            {"question": "Ship it?", "choices": ["Yes", "No"]}
+        ])));
+        for i in 0..25 {
+            app.append_line(format!("line {i}"));
+        }
+        let selected = |app: &App| app.pending_clarify.as_ref().expect("card open").selected;
+        assert_eq!(selected(&app), 0);
+        assert_eq!(app.handle_key(key(KeyCode::PageUp)), Action::None);
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE);
+        assert_eq!(selected(&app), 0, "paging must not move the selection");
+        // Plain Down still moves the card selection.
+        assert_eq!(app.handle_key(key(KeyCode::Down)), Action::None);
+        assert_eq!(selected(&app), 1);
+        assert_eq!(app.handle_key(shift_up), Action::None);
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE + 1);
+        assert_eq!(
+            selected(&app),
+            1,
+            "Shift+Up scrolls, never moves the selection"
+        );
+        assert_eq!(
+            app.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 5)),
+            Action::None
+        );
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE + 1 + WHEEL_LINES);
+        assert_eq!(selected(&app), 1, "wheel must not move the selection");
+        assert!(app.pending_clarify.is_some());
+        let text = buffer_text(&render_terminal(&app, 100, 24));
+        assert!(text.contains("Ship it?"), "{text}");
+
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.pending_clarify.is_none());
+        let reply = rx.blocking_recv().expect("reply sent");
+        assert_eq!(reply.outcome, "submitted");
+        assert_eq!(reply.answers["q0"], serde_json::json!("No"));
+        assert_eq!(app.input(), "draft text", "keys leaked to composer");
+    }
+
+    #[test]
+    fn transcript_scrollbar_tracks_overflow() {
+        // Rightmost transcript column: thumb `█`, track `│`.
+        // Status bar off so the transcript fills all but the rule
+        // and composer rows (height 8 at 40x10).
+        fn column(
+            terminal: &Terminal<ratatui::backend::TestBackend>,
+            x: u16,
+            rows: usize,
+        ) -> String {
+            let buffer = terminal.backend().buffer();
+            (0..rows)
+                .map(|y| buffer[(x, y as u16)].symbol().to_owned())
+                .collect()
+        }
+
+        // Short buffer: no overflow, no scrollbar.
+        let mut app = app_with_lines(3);
+        app.statusbar_mode = StatusBarMode::Off;
+        let terminal = render_terminal(&app, 40, 10);
+        let col = column(&terminal, 39, 8);
+        assert!(!col.contains('█'), "short buffer draws no thumb: {col:?}");
+        assert!(!col.contains('│'), "short buffer draws no track: {col:?}");
+
+        // Overflowing buffer at the tail (offset 0): thumb sits at
+        // the bottom of the track, track above it.
+        let mut app = app_with_lines(30);
+        app.statusbar_mode = StatusBarMode::Off;
+        let terminal = render_terminal(&app, 40, 10);
+        let col = column(&terminal, 39, 8);
+        assert_eq!(col.chars().count(), 8, "{col:?}");
+        assert!(
+            col.starts_with('│'),
+            "track at top when pinned to tail: {col:?}"
+        );
+        assert!(
+            col.ends_with('█'),
+            "thumb at bottom when pinned to tail: {col:?}"
+        );
+
+        // One page up: thumb leaves both ends.
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE);
+        let terminal = render_terminal(&app, 40, 10);
+        let col = column(&terminal, 39, 8);
+        assert!(col.starts_with('│'), "{col:?}");
+        assert!(col.ends_with('│'), "{col:?}");
+        assert!(
+            col.contains('█'),
+            "thumb mid-track after paging up: {col:?}"
+        );
+
+        // Position survives live appends while away from the tail.
+        app.append_line("line 30");
+        app.append_line("line 31");
+        assert_eq!(app.scroll_offset(), SCROLL_PAGE);
+
+        // Max offset: thumb at the top of the track.
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::PageUp));
+        }
+        let terminal = render_terminal(&app, 40, 10);
+        let col = column(&terminal, 39, 8);
+        assert!(col.starts_with('█'), "thumb at top at max offset: {col:?}");
+        assert!(col.ends_with('│'), "{col:?}");
+
+        // A one-column area never loses its only column to the bar.
+        let terminal = render_terminal(&app, 1, 10);
+        let col = column(&terminal, 0, 8);
+        assert!(
+            !col.contains('█'),
+            "one-column area draws no thumb: {col:?}"
+        );
+        assert!(
+            !col.contains('│'),
+            "one-column area draws no track: {col:?}"
+        );
     }
 
     #[test]
