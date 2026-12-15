@@ -25,7 +25,7 @@
 #![allow(dead_code)] // entrypoints are wired by the integration stage
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -53,7 +53,7 @@ pub async fn run_tails_a_verb(
 ) -> Option<ExitCode> {
     match head.to_ascii_lowercase().as_str() {
         "send" => Some(run_send(args, home, secrets).await),
-        "fallback" => Some(run_fallback(args, home)),
+        "fallback" => Some(run_fallback(args, home, secrets)),
         "worktree" => Some(run_worktree(args, home)),
         "migrate" => Some(run_bare_migrate(args, home)),
         "lsp" => Some(run_lsp(args, home)),
@@ -165,10 +165,11 @@ fn platform_enabled(doc: &Value, platform: &str) -> bool {
 // `fallback_model` entries not duplicating an earlier route;
 // entries are `{provider, model, base_url?, api_mode?}` maps.
 // Writing the chain sets `fallback_providers` and drops the legacy
-// key, so there is one source of truth. Upstream `add`/`remove`
-// are TTY pickers; this build takes the selection as argv
-// (`add <provider> <model>`, `remove <index|provider>`) and refuses
-// picker-less forms by name instead of inventing a prompt.
+// key, so there is one source of truth. Bare `add`/`remove` and a
+// `clear` without `--yes` prompt on a terminal through the shared
+// numbered picker; unattended runs keep the argv forms
+// (`add <provider> <model>`, `remove <index|provider>`) and the
+// explicit `--yes`.
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,10 +194,11 @@ impl FallbackEntry {
         )
     }
     fn describe(&self) -> String {
-        match &self.base_url {
+        let text = match &self.base_url {
             Some(base) => format!("{}  (via {})  [{base}]", self.model, self.provider),
             None => format!("{}  (via {})", self.model, self.provider),
-        }
+        };
+        clean_picker_text(&text)
     }
     fn to_json(&self) -> Value {
         let mut map = serde_json::Map::new();
@@ -312,6 +314,111 @@ fn primary_entry(doc: &Value) -> Option<FallbackEntry> {
     }
 }
 
+const FALLBACK_PICKER_TTY_REASON: &str = "the interactive provider/model picker needs a terminal; pass the selection as argv: `hermes fallback add <provider> <model>`";
+
+/// Flatten picker display text: control characters (ANSI
+/// escapes, newlines) from vendor-listed model ids or config
+/// values become spaces, so a compromised endpoint cannot
+/// forge terminal lines through picker rows (house pattern,
+/// cf. `crate::pets`). Ordinary spacing is preserved.
+fn clean_picker_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Numbered one-shot picker shared by the fallback verbs (and the
+/// MoA configure flow): print `title`, the labels one-based, and a
+/// `0. Cancel` row, then read one line. Blank, `Cancel`, `0`, an
+/// out-of-range number, and EOF all cancel (`Ok(None)`); a valid
+/// row returns its zero-based index.
+pub(crate) fn choose_numbered<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+    title: &str,
+    labels: &[String],
+) -> std::io::Result<Option<usize>> {
+    writeln!(out, "{}", clean_picker_text(title))?;
+    for (i, label) in labels.iter().enumerate() {
+        writeln!(out, "  {}. {}", i + 1, clean_picker_text(label))?;
+    }
+    writeln!(out, "  0. Cancel")?;
+    write!(out, "Enter number: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let choice = line.trim();
+    if choice.is_empty() || choice.eq_ignore_ascii_case("cancel") || choice == "0" {
+        return Ok(None);
+    }
+    Ok(match choice.parse::<usize>() {
+        Ok(n) if (1..=labels.len()).contains(&n) => Some(n - 1),
+        _ => None,
+    })
+}
+
+/// Slugify a `custom_providers` entry name the way provider slugs
+/// are derived from it (mirrors turn_factory's listing slug).
+fn slugify_provider_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Providers offered by the interactive add picker, in order: the
+/// configured primary, `custom_providers` entries, then providers
+/// already in the chain (deduplicated). Falls back to the
+/// effective listing provider so the picker is never empty when a
+/// listing exists.
+fn fallback_provider_candidates(home: &Path, doc: &Value, secrets: &ProfileSecrets) -> Vec<String> {
+    fn push(out: &mut Vec<String>, candidate: String) {
+        let candidate = candidate.trim().to_owned();
+        if !candidate.is_empty()
+            && !candidate.eq_ignore_ascii_case("auto")
+            && !out.iter().any(|seen| seen.eq_ignore_ascii_case(&candidate))
+        {
+            out.push(candidate);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(primary) = primary_entry(doc)
+        && !primary.provider.trim().is_empty()
+    {
+        push(&mut out, primary.provider.clone());
+    }
+    if let Some(entries) = doc.get("custom_providers").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                push(&mut out, slugify_provider_name(name));
+            }
+        }
+    }
+    for entry in &read_fallback_chain(doc).0 {
+        push(&mut out, entry.provider.clone());
+    }
+    if out.is_empty() {
+        let effective = primary_entry(doc)
+            .map(|primary| primary.model)
+            .unwrap_or_default();
+        let listing = crate::tui::setup_model_listing_for_provider(home, secrets, "", &effective);
+        push(&mut out, listing.provider.clone());
+    }
+    out
+}
+
 fn fb_unavailable(verb: &str, reason: &str) -> ExitCode {
     eprintln!(
         "hermes fallback {verb}: not available in this build: {reason}. Nothing was changed."
@@ -319,14 +426,14 @@ fn fb_unavailable(verb: &str, reason: &str) -> ExitCode {
     fail()
 }
 
-fn run_fallback(args: &[String], home: &Path) -> ExitCode {
+fn run_fallback(args: &[String], home: &Path, secrets: &ProfileSecrets) -> ExitCode {
     let (sub, rest): (String, &[String]) = match args.first() {
         None => ("list".to_owned(), &[]),
         Some(s) => (s.to_ascii_lowercase(), &args[1..]),
     };
     match sub.as_str() {
         "" | "list" | "ls" | "show" => fallback_list(home),
-        "add" => fallback_add(home, rest),
+        "add" => fallback_add(home, secrets, rest),
         "remove" | "rm" => fallback_remove(home, rest),
         "clear" => fallback_clear(home, rest),
         "check" => fallback_check(home, rest),
@@ -410,10 +517,10 @@ fn fallback_list(home: &Path) -> ExitCode {
     ok()
 }
 
-fn fallback_add(home: &Path, rest: &[String]) -> ExitCode {
+fn fallback_add(home: &Path, secrets: &ProfileSecrets, rest: &[String]) -> ExitCode {
     // Parse `add <provider> <model>` (or one `provider/model` token)
-    // plus `--base-url`/`--api-mode`. Upstream's picker form needs a
-    // TTY; without argv selection we refuse by name.
+    // plus `--base-url`/`--api-mode`. With no selector, a terminal
+    // gets the provider/model picker; unattended runs refuse by name.
     let mut positional: Vec<String> = Vec::new();
     let mut base_url: Option<String> = None;
     let mut api_mode: Option<String> = None;
@@ -450,25 +557,23 @@ fn fallback_add(home: &Path, rest: &[String]) -> ExitCode {
             }
         }
     }
+    if positional.is_empty() {
+        if !std::io::stdin().is_terminal() {
+            return fb_unavailable("add", FALLBACK_PICKER_TTY_REASON);
+        }
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+        return fallback_add_pick(home, secrets, base_url, api_mode, &mut input, &mut output);
+    }
     let (provider, model) = match positional.as_slice() {
         [p, m] => (p.clone(), m.clone()),
         [single] => match single.split_once('/') {
             Some((p, m)) if !p.is_empty() && !m.is_empty() => (p.to_owned(), m.to_owned()),
-            _ => {
-                return fb_unavailable(
-                    "add",
-                    "the interactive provider/model picker is not available in this build; \
-                     pass the selection as argv: `hermes fallback add <provider> <model>`",
-                );
-            }
+            _ => return fb_unavailable("add", FALLBACK_PICKER_TTY_REASON),
         },
-        _ => {
-            return fb_unavailable(
-                "add",
-                "the interactive provider/model picker is not available in this build; \
-                 pass the selection as argv: `hermes fallback add <provider> <model>`",
-            );
-        }
+        _ => return fb_unavailable("add", FALLBACK_PICKER_TTY_REASON),
     };
     if provider.trim().is_empty() || model.trim().is_empty() {
         eprintln!(
@@ -476,18 +581,27 @@ fn fallback_add(home: &Path, rest: &[String]) -> ExitCode {
         );
         return fail();
     }
-    let new_entry = FallbackEntry {
-        provider: provider.trim().to_owned(),
-        model: model.trim().to_owned(),
-        base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
-        api_mode,
-    };
+    add_fallback_entry(
+        home,
+        &FallbackEntry {
+            provider: provider.trim().to_owned(),
+            model: model.trim().to_owned(),
+            base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
+            api_mode,
+        },
+    )
+}
+
+/// Append one entry through the shared locked writer: the primary
+/// itself and duplicates are named no-change successes. Only the
+/// fallback chain changes; the primary model and `auth.json` are
+/// never touched here.
+fn add_fallback_entry(home: &Path, new_entry: &FallbackEntry) -> ExitCode {
     enum AddOutcome {
         MatchesPrimary,
         Duplicate,
         Added(usize),
     }
-
     match try_update_profile_config(home, |root| {
         if let Some(primary) = primary_entry(root)
             && !primary.provider.is_empty()
@@ -530,12 +644,113 @@ fn fallback_add(home: &Path, rest: &[String]) -> ExitCode {
     }
 }
 
+/// Interactive `fallback add` over injected streams: pick a
+/// provider, then one of its listed models, then commit through
+/// [`add_fallback_entry`]. The listing reads only — the primary
+/// model and auth profile stay untouched through the picker.
+fn fallback_add_pick<R: BufRead, W: Write>(
+    home: &Path,
+    secrets: &ProfileSecrets,
+    base_url: Option<String>,
+    api_mode: Option<String>,
+    input: &mut R,
+    out: &mut W,
+) -> ExitCode {
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    let providers = fallback_provider_candidates(home, &doc, secrets);
+    if providers.is_empty() {
+        eprintln!("hermes fallback add: no providers are configured. Nothing was changed.");
+        return fail();
+    }
+    let provider_idx = match choose_numbered(input, out, "Select a provider:", &providers) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => {
+            let _ = writeln!(out, "Cancelled — no change.");
+            return ok();
+        }
+        Err(e) => {
+            eprintln!("hermes fallback add: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    let slug = &providers[provider_idx];
+    let effective_model = primary_entry(&doc)
+        .map(|primary| primary.model)
+        .unwrap_or_default();
+    let listing =
+        crate::tui::setup_model_listing_for_provider(home, secrets, slug, &effective_model);
+    if let Some(notice) = &listing.notice {
+        let _ = writeln!(out, "{notice}");
+    }
+    if listing.labels.is_empty() {
+        let _ = writeln!(out, "No chat models found for this provider.");
+        return ok();
+    }
+    let model_idx = match choose_numbered(input, out, "Select a model:", &listing.labels) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => {
+            let _ = writeln!(out, "Cancelled — no change.");
+            return ok();
+        }
+        Err(e) => {
+            eprintln!("hermes fallback add: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    let value = &listing.values[model_idx];
+    let model = if listing.provider == "openai" {
+        value.clone()
+    } else {
+        value
+            .strip_prefix(&format!("{}/", listing.provider))
+            .unwrap_or(value)
+            .to_owned()
+    };
+    let model = hermes_llm::normalize_model_for_provider(&model, &listing.provider).into_owned();
+    if model.trim().is_empty() {
+        eprintln!(
+            "hermes fallback add: provider and model must be non-empty. Nothing was changed."
+        );
+        return fail();
+    }
+    add_fallback_entry(
+        home,
+        &FallbackEntry {
+            provider: listing.provider.clone(),
+            model: model.trim().to_owned(),
+            base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
+            api_mode,
+        },
+    )
+}
+
 fn fallback_remove(home: &Path, rest: &[String]) -> ExitCode {
     if rest.len() > 2 || rest.iter().any(|a| a.starts_with("--")) {
         eprintln!(
             "Usage: hermes fallback remove [<index> | <provider> [model]]. Nothing was changed."
         );
         return fail();
+    }
+    if rest.is_empty() {
+        if !std::io::stdin().is_terminal() {
+            eprintln!(
+                "hermes fallback remove: the interactive entry picker needs a terminal; \
+                 pass a 1-based index or provider: hermes fallback remove <index|provider>. \
+                 Nothing was changed."
+            );
+            return fail();
+        }
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+        return fallback_remove_pick(home, &mut input, &mut output);
     }
     enum RemoveOutcome {
         Empty(Vec<String>),
@@ -548,13 +763,6 @@ fn fallback_remove(home: &Path, rest: &[String]) -> ExitCode {
             return Ok(ConfigEdit::Unchanged(RemoveOutcome::Empty(dropped)));
         }
         let idx = match rest {
-            [] => {
-                return Err(
-                    "the interactive entry picker is not available in this build; \
-                 pass a 1-based index or provider: hermes fallback remove <index|provider>"
-                        .to_owned(),
-                );
-            }
             [one] => match one.parse::<usize>() {
                 Ok(n) if (1..=chain.len()).contains(&n) => n - 1,
                 Ok(n) => {
@@ -607,22 +815,111 @@ fn fallback_remove(home: &Path, rest: &[String]) -> ExitCode {
     }
 }
 
+/// Bare `fallback remove` over injected streams: show the chain,
+/// pick a row, then commit by identity under the write lock. The
+/// chain is read unlocked only to display it; the commit re-reads
+/// it under the lock.
+fn fallback_remove_pick<R: BufRead, W: Write>(home: &Path, input: &mut R, out: &mut W) -> ExitCode {
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    let (chain, dropped) = read_fallback_chain(&doc);
+    if chain.is_empty() {
+        for line in &dropped {
+            let _ = writeln!(out, "  ! {line}");
+        }
+        let _ = writeln!(
+            out,
+            "  No fallback providers configured — nothing to remove."
+        );
+        return ok();
+    }
+    let labels: Vec<String> = chain.iter().map(FallbackEntry::describe).collect();
+    let picked = match choose_numbered(input, out, "Select a fallback to remove:", &labels) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => {
+            let _ = writeln!(out, "Cancelled — no change.");
+            return ok();
+        }
+        Err(e) => {
+            eprintln!("hermes fallback remove: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    fallback_remove_picked(home, &chain[picked].identity(), out)
+}
+
+/// Commit a picked removal by entry identity against the fresh
+/// chain under the write lock. A target that changed or vanished
+/// since the pick is a clean cancel with no write.
+fn fallback_remove_picked<W: Write>(
+    home: &Path,
+    picked_identity: &(String, String, String),
+    out: &mut W,
+) -> ExitCode {
+    enum PickedRemove {
+        Stale,
+        Removed(FallbackEntry, usize),
+    }
+    match try_update_profile_config(home, |root| {
+        let (mut chain, _) = read_fallback_chain(root);
+        let Some(idx) = chain.iter().position(|e| e.identity() == *picked_identity) else {
+            return Ok(ConfigEdit::Unchanged(PickedRemove::Stale));
+        };
+        let removed = chain.remove(idx);
+        set_fallback_chain(root, &chain);
+        Ok(ConfigEdit::Write(PickedRemove::Removed(
+            removed,
+            chain.len(),
+        )))
+    }) {
+        Ok(PickedRemove::Stale) => {
+            let _ = writeln!(out, "Cancelled — no change.");
+            ok()
+        }
+        Ok(PickedRemove::Removed(removed, remaining)) => {
+            let _ = writeln!(out, "\n  Removed fallback: {}", removed.describe());
+            if remaining > 0 {
+                let _ = writeln!(out, "  Chain is now {remaining} entries long.\n");
+            } else {
+                let _ = writeln!(out, "  Fallback chain is now empty.\n");
+            }
+            ok()
+        }
+        Err(e) => {
+            eprintln!("hermes fallback remove: {e}. Nothing was changed.");
+            fail()
+        }
+    }
+}
+
 fn fallback_clear(home: &Path, rest: &[String]) -> ExitCode {
     const EMPTY: &str = "  No fallback providers configured — nothing to clear.";
     if !rest.iter().any(|a| a == "--yes" || a == "-y") {
-        let (_doc, chain, _d) = match load_chain_or_report(home, EMPTY) {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        if chain.is_empty() {
-            return ok();
+        if !std::io::stdin().is_terminal() {
+            let (_doc, chain, _d) = match load_chain_or_report(home, EMPTY) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if chain.is_empty() {
+                return ok();
+            }
+            eprintln!(
+                "hermes fallback clear: refusing without --yes (the confirmation prompt \
+                 needs a terminal). Chain has {} entries. Nothing was changed.",
+                chain.len()
+            );
+            return fail();
         }
-        eprintln!(
-            "hermes fallback clear: refusing without --yes (upstream prompts [y/N]; \
-             this non-interactive build never prompts). Chain has {} entries. Nothing was changed.",
-            chain.len()
-        );
-        return fail();
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut output = stdout.lock();
+        return fallback_clear_prompt(home, &mut input, &mut output);
     }
     match try_update_profile_config(home, |root| {
         let (chain, dropped) = read_fallback_chain(root);
@@ -638,6 +935,80 @@ fn fallback_clear(home: &Path, rest: &[String]) -> ExitCode {
         }
         Ok(None) => {
             println!("\n  Fallback chain cleared.\n");
+            ok()
+        }
+        Err(e) => {
+            eprintln!("Cannot update configuration: {e}. Nothing was changed.");
+            fail()
+        }
+    }
+}
+
+/// `fallback clear` without `--yes` over injected streams: show
+/// the chain and prompt; only `y`/`yes` (any case) clears. EOF
+/// and any other answer are clean cancels.
+fn fallback_clear_prompt<R: BufRead, W: Write>(
+    home: &Path,
+    input: &mut R,
+    out: &mut W,
+) -> ExitCode {
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+            return fail();
+        }
+    };
+    let (chain, dropped) = read_fallback_chain(&doc);
+    if chain.is_empty() {
+        for line in &dropped {
+            let _ = writeln!(out, "  ! {line}");
+        }
+        let _ = writeln!(
+            out,
+            "  No fallback providers configured — nothing to clear."
+        );
+        return ok();
+    }
+    let noun = if chain.len() == 1 { "entry" } else { "entries" };
+    let _ = writeln!(out, "Current fallback chain ({} {}):", chain.len(), noun);
+    for (i, entry) in chain.iter().enumerate() {
+        let _ = writeln!(out, "  {}. {}", i + 1, entry.describe());
+    }
+    let _ = write!(out, "Clear all entries? [y/N]: ");
+    let _ = out.flush();
+    let mut answer = String::new();
+    match input.read_line(&mut answer) {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("hermes fallback clear: {e}. Nothing was changed.");
+            return fail();
+        }
+    }
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        let _ = writeln!(out, "Cancelled — no change.");
+        return ok();
+    }
+    match try_update_profile_config(home, |root| {
+        let (chain, dropped) = read_fallback_chain(root);
+        if chain.is_empty() {
+            return Ok(ConfigEdit::Unchanged(Some(dropped)));
+        }
+        set_fallback_chain(root, &[]);
+        Ok(ConfigEdit::Write(None))
+    }) {
+        Ok(Some(dropped)) => {
+            for line in &dropped {
+                let _ = writeln!(out, "  ! {line}");
+            }
+            let _ = writeln!(
+                out,
+                "  No fallback providers configured — nothing to clear."
+            );
+            ok()
+        }
+        Ok(None) => {
+            let _ = writeln!(out, "\n  Fallback chain cleared.\n");
             ok()
         }
         Err(e) => {
@@ -2963,7 +3334,11 @@ mod tests {
         assert!(dropped.is_empty());
 
         assert_eq!(
-            run_fallback(&words(&["add", "google", "gemini-2.5"]), home.path()),
+            run_fallback(
+                &words(&["add", "google", "gemini-2.5"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after add");
@@ -2977,7 +3352,11 @@ mod tests {
 
         // Duplicate add is a named skip, still success, no growth.
         assert_eq!(
-            run_fallback(&words(&["add", "google", "gemini-2.5"]), home.path()),
+            run_fallback(
+                &words(&["add", "google", "gemini-2.5"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after dup");
@@ -2985,14 +3364,22 @@ mod tests {
 
         // Primary itself cannot be added as its own fallback.
         assert_eq!(
-            run_fallback(&words(&["add", "openai", "gpt-main"]), home.path()),
+            run_fallback(
+                &words(&["add", "openai", "gpt-main"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after primary");
         assert_eq!(read_fallback_chain(&doc).0.len(), 2);
 
         assert_eq!(
-            run_fallback(&words(&["remove", "1"]), home.path()),
+            run_fallback(
+                &words(&["remove", "1"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after remove");
@@ -3000,21 +3387,34 @@ mod tests {
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0].provider, "google");
 
-        // Clear without --yes refuses and changes nothing.
+        // Clear without --yes prompts; declining changes nothing.
+        // (The unattended refusal needs a non-terminal stdin, which
+        // a test process cannot assume, so the prompt seam carries
+        // this case.)
+        let mut clear_input = std::io::Cursor::new(b"n\n".to_vec());
+        let mut clear_out: Vec<u8> = Vec::new();
         assert_eq!(
-            run_fallback(&words(&["clear"]), home.path()),
-            ExitCode::FAILURE
+            fallback_clear_prompt(home.path(), &mut clear_input, &mut clear_out),
+            ExitCode::SUCCESS
         );
-        let doc = read_config(home.path()).expect("read after refused clear");
+        let doc = read_config(home.path()).expect("read after declined clear");
         assert_eq!(read_fallback_chain(&doc).0.len(), 1);
         assert_eq!(
-            run_fallback(&words(&["clear", "--yes"]), home.path()),
+            run_fallback(
+                &words(&["clear", "--yes"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after clear");
         assert!(read_fallback_chain(&doc).0.is_empty());
         assert_eq!(
-            run_fallback(&words(&["list"]), home.path()),
+            run_fallback(
+                &words(&["list"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::SUCCESS
         );
     }
@@ -3028,13 +3428,182 @@ mod tests {
         )
         .expect("seed");
         assert_eq!(
-            run_fallback(&words(&["check"]), home.path()),
+            run_fallback(
+                &words(&["check"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::FAILURE
         );
         assert_eq!(
-            run_fallback(&words(&["check", "--live"]), home.path()),
+            run_fallback(
+                &words(&["check", "--live"]),
+                home.path(),
+                &secrets_for(home.path(), &[])
+            ),
             ExitCode::FAILURE
         );
+    }
+
+    #[test]
+    fn fallback_picker_strips_control_characters_from_labels() {
+        let mut input: &[u8] = b"\n";
+        let mut out: Vec<u8> = Vec::new();
+        let picked = choose_numbered(
+            &mut input,
+            &mut out,
+            "Pick\u{1b}[31mTitle",
+            &["model\u{1b}[31m\nForged row".to_owned()],
+        )
+        .expect("picker");
+        assert_eq!(picked, None);
+        let text = String::from_utf8(out).expect("utf8 picker output");
+        assert!(
+            text.chars().all(|c| !c.is_control() || c == '\n'),
+            "no control characters survive: {text:?}"
+        );
+        assert!(text.contains("Pick [31mTitle"), "{text}");
+        assert!(text.contains("1. model [31m Forged row"), "{text}");
+    }
+
+    #[test]
+    fn fallback_picker_cancel_and_commit() {
+        use std::io::Cursor;
+        let home = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-main\nfallback_providers:\n  - provider: anthropic\n    model: claude-legacy\n",
+        )
+        .expect("seed config");
+        std::fs::write(home.path().join("auth.json"), "{\"providers\":{}}\n").expect("seed auth");
+        let secrets = secrets_for(home.path(), &[]);
+        let config_before = std::fs::read(home.path().join("config.yaml")).expect("read config");
+        let auth_before = std::fs::read(home.path().join("auth.json")).expect("read auth");
+        let doc_before = read_config(home.path()).expect("read doc");
+
+        // Blank at the provider row cancels; every byte preserved.
+        let mut input = Cursor::new(b"\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let code = fallback_add_pick(home.path(), &secrets, None, None, &mut input, &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Cancelled — no change."), "{text}");
+        assert_eq!(
+            std::fs::read(home.path().join("config.yaml")).expect("reread config"),
+            config_before
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("auth.json")).expect("reread auth"),
+            auth_before
+        );
+
+        // Stale picked identity: the entry vanished before commit.
+        let stale = read_fallback_chain(&doc_before).0[0].identity();
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-main\nfallback_providers: []\n",
+        )
+        .expect("rewrite config");
+        let stale_bytes = std::fs::read(home.path().join("config.yaml")).expect("read stale");
+        let mut out: Vec<u8> = Vec::new();
+        let code = fallback_remove_picked(home.path(), &stale, &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Cancelled — no change."), "{text}");
+        assert_eq!(
+            std::fs::read(home.path().join("config.yaml")).expect("reread stale"),
+            stale_bytes
+        );
+        std::fs::write(home.path().join("config.yaml"), &config_before).expect("restore config");
+
+        // Valid provider + model rows commit through the explicit-add
+        // path; the primary model and auth profile stay untouched.
+        let mut input = Cursor::new(b"1\n1\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let code = fallback_add_pick(home.path(), &secrets, None, None, &mut input, &mut out);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc = read_config(home.path()).expect("read after pick add");
+        assert_eq!(doc.get("model"), doc_before.get("model"));
+        assert_eq!(
+            std::fs::read(home.path().join("auth.json")).expect("auth after add"),
+            auth_before
+        );
+        let (chain, _) = read_fallback_chain(&doc);
+        assert_eq!(chain.len(), 2);
+        assert!(
+            chain
+                .iter()
+                .any(|e| e.provider == "openai" && e.model == "gpt-4o-mini"),
+            "{chain:?}"
+        );
+
+        // EOF at the remove picker is a clean cancel.
+        let before_remove = std::fs::read(home.path().join("config.yaml")).expect("read before");
+        let mut input = Cursor::new(Vec::<u8>::new());
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            fallback_remove_pick(home.path(), &mut input, &mut out),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Cancelled — no change."), "{text}");
+        assert_eq!(
+            std::fs::read(home.path().join("config.yaml")).expect("reread before"),
+            before_remove
+        );
+
+        // A valid remove row commits; title and cancel row are shown.
+        let mut input = Cursor::new(b"2\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            fallback_remove_pick(home.path(), &mut input, &mut out),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Select a fallback to remove:"), "{text}");
+        assert!(text.contains("0. Cancel"), "{text}");
+        assert!(text.contains("Removed fallback"), "{text}");
+        let doc = read_config(home.path()).expect("read after pick remove");
+        assert_eq!(doc.get("model"), doc_before.get("model"));
+        assert_eq!(
+            std::fs::read(home.path().join("auth.json")).expect("auth after remove"),
+            auth_before
+        );
+        let (chain, _) = read_fallback_chain(&doc);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].provider, "anthropic");
+    }
+
+    #[test]
+    fn fallback_clear_prompt_accepts_only_yes() {
+        use std::io::Cursor;
+        fn clear_case(input: &[u8]) -> (ExitCode, String, usize) {
+            let home = tempfile::TempDir::new().expect("tempdir");
+            std::fs::write(
+                home.path().join("config.yaml"),
+                "model:\n  provider: openai\n  default: gpt-main\nfallback_providers:\n  - provider: anthropic\n    model: claude-legacy\n",
+            )
+            .expect("seed config");
+            let mut reader = Cursor::new(input.to_vec());
+            let mut out: Vec<u8> = Vec::new();
+            let code = fallback_clear_prompt(home.path(), &mut reader, &mut out);
+            let text = String::from_utf8(out).expect("utf8");
+            let doc = read_config(home.path()).expect("read after clear prompt");
+            (code, text, read_fallback_chain(&doc).0.len())
+        }
+        for accept in [&b"y\n"[..], &b"yes\n"[..], &b"YES\n"[..]] {
+            let (code, text, remaining) = clear_case(accept);
+            assert_eq!(code, ExitCode::SUCCESS, "{text}");
+            assert_eq!(remaining, 0, "{text}");
+            assert!(text.contains("Current fallback chain"), "{text}");
+            assert!(text.contains("Clear all entries? [y/N]: "), "{text}");
+        }
+        for decline in [&b"n\n"[..], &b"\n"[..], &b""[..], &b"yeah\n"[..]] {
+            let (code, text, remaining) = clear_case(decline);
+            assert_eq!(code, ExitCode::SUCCESS, "{text}");
+            assert_eq!(remaining, 1, "{text}");
+            assert!(text.contains("Cancelled — no change."), "{text}");
+        }
     }
 
     fn git_ok(dir: &Path, argv: &[&str]) {
