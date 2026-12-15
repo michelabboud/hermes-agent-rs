@@ -955,6 +955,22 @@ pub fn make_judge_transport(
     }
 }
 
+/// Native-OAuth Anthropic transport for a dashboard-login (`hermes_pkce`)
+/// credential: Bearer auth on the native endpoint only. Construction
+/// performs no HTTP call; a nonnative endpoint is refused here so the
+/// caller excludes the rung instead of leaking the token off-origin.
+fn make_anthropic_pkce_transport(
+    base_url: String,
+    secret: String,
+    model: &str,
+) -> Result<AnthropicTransport, TransportError> {
+    AnthropicTransport::with_native_oauth(AnthropicConfig::new(
+        base_url,
+        Some(secret.into()),
+        Some(model.to_owned()),
+    ))
+}
+
 fn make_codex_transport(
     base_url: String,
     key: String,
@@ -2159,9 +2175,11 @@ fn env_seeded_credentials(
 
 /// All pool candidates for a turn on `wire`: disk rows (with
 /// `env:` reference rows hydrated from the secrets snapshot,
-/// Python-style re-hydration on load) plus env-seeded entries,
-/// ordered per [`sort_pool_credentials`]. Secret-less rows that
-/// could not hydrate drop out (they cannot rung or mark).
+/// Python-style re-hydration on load, and `hermes_pkce` mirror
+/// rows replaced by the current profile singleton candidate) plus
+/// env-seeded entries, ordered per [`sort_pool_credentials`].
+/// Secret-less rows that could not hydrate drop out (they cannot
+/// rung or mark).
 fn pool_candidates_at(
     profile_home: &Path,
     provider_slug: &str,
@@ -2175,12 +2193,103 @@ fn pool_candidates_at(
     candidates
 }
 
+/// Pool source tag for the dashboard Anthropic PKCE login
+/// (`dashboard_api_oauth::save_anthropic_pkce_credentials`).
+const ANTHROPIC_PKCE_SOURCE: &str = "hermes_pkce";
+/// Profile-local Anthropic singleton filename (never the root
+/// profile's file and never a Claude Code credentials file).
+const ANTHROPIC_PKCE_SINGLETON_FILE: &str = ".anthropic_oauth.json";
+/// Bounded-read cap for the singleton: oversize files are refused,
+/// never truncated-and-parsed.
+const ANTHROPIC_PKCE_SINGLETON_MAX_BYTES: usize = 64 * 1024;
+
+fn is_anthropic_pkce_source(source: &str) -> bool {
+    source.trim() == ANTHROPIC_PKCE_SOURCE
+}
+
+fn secret_present(secrets: &ProfileSecrets, name: &str) -> bool {
+    secrets.get(name).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// The current dashboard-login candidate from this profile's own
+/// `.anthropic_oauth.json` singleton (Python
+/// `read_hermes_oauth_credentials` shape): a nonblank string
+/// `accessToken` with a positive numeric `expiresAt` (epoch ms)
+/// strictly after `now_ms`. `refreshToken` may be null and is not
+/// consulted. Missing, oversize, malformed, or expired files yield
+/// no candidate — re-login is required rather than a refresh dance.
+/// The candidate is ephemeral (no disk row, no persisted baseline),
+/// so serving it never mirrors the secret into `auth.json`.
+fn anthropic_pkce_candidate(home: &Path, now_ms: u64) -> Option<PoolCredential> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(home.join(ANTHROPIC_PKCE_SINGLETON_FILE)).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(
+            u64::try_from(ANTHROPIC_PKCE_SINGLETON_MAX_BYTES)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > ANTHROPIC_PKCE_SINGLETON_MAX_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let access = value.get("accessToken")?.as_str()?.trim();
+    if access.is_empty() {
+        return None;
+    }
+    let expires_at = value.get("expiresAt")?.as_f64()?;
+    if !expires_at.is_finite() || expires_at <= 0.0 || expires_at <= now_ms as f64 {
+        return None;
+    }
+    Some(PoolCredential {
+        label: ANTHROPIC_PKCE_SOURCE.to_owned(),
+        secret: access.to_owned(),
+        base_url: None,
+        id: ANTHROPIC_PKCE_SOURCE.to_owned(),
+        source: ANTHROPIC_PKCE_SOURCE.to_owned(),
+        priority: 0,
+        request_count: 0,
+        status: CredentialStatus::Ok,
+        last_status_at: None,
+        last_error_code: None,
+        last_error_reason: None,
+        last_error_message: None,
+        last_error_reset_at: None,
+        failure_reason: None,
+        cooldown_kind: None,
+        transient_strikes: None,
+        transient_at: None,
+        model_cooldowns: BTreeMap::new(),
+        model_cooldown_kinds: BTreeMap::new(),
+        row_index: None,
+        row_id: None,
+        priority_persisted: false,
+        persist_baseline: None,
+        disk_secret_fingerprint: None,
+    })
+}
+
+fn now_unix_ms() -> u64 {
+    u64::try_from(now_unix_secs())
+        .unwrap_or(0)
+        .saturating_mul(1000)
+}
+
 fn hydrated_pool_credentials_at(
     profile_home: &Path,
     provider_slug: &str,
     secrets: &ProfileSecrets,
 ) -> Vec<PoolCredential> {
     let mut disk = pool_credentials_at(profile_home, provider_slug);
+    // Disk rows sourced `hermes_pkce` are stale mirrors of the
+    // singleton (Python-written pool rows survive disconnect):
+    // the profile singleton file below is authoritative, so every
+    // mirrored row is discarded before the current candidate is
+    // appended.
+    disk.retain(|credential| !is_anthropic_pkce_source(&credential.source));
     for credential in &mut disk {
         if credential.secret.is_empty()
             && let Some(var) = credential.source.strip_prefix("env:")
@@ -2193,6 +2302,20 @@ fn hydrated_pool_credentials_at(
         }
     }
     disk.retain(|credential| !credential.secret.is_empty());
+    // Append the dashboard-login singleton for anthropic, unless an
+    // API key is configured with both OAuth env values blank
+    // (an API-key-only profile never adopts the login). OAuth env
+    // entries still outrank it via `anthropic_source_rank`.
+    if provider_slug == "anthropic" {
+        let api_key_only = secret_present(secrets, "ANTHROPIC_API_KEY")
+            && !secret_present(secrets, "ANTHROPIC_TOKEN")
+            && !secret_present(secrets, "CLAUDE_CODE_OAUTH_TOKEN");
+        if !api_key_only
+            && let Some(candidate) = anthropic_pkce_candidate(profile_home, now_unix_ms())
+        {
+            disk.push(candidate);
+        }
+    }
     disk
 }
 
@@ -3249,6 +3372,9 @@ struct FallbackCandidate {
     base: String,
     pooled_id: Option<String>,
     codex_oauth: bool,
+    /// Dashboard-login singleton credential: rides the native
+    /// Anthropic OAuth transport instead of the API-key one.
+    anthropic_pkce: bool,
 }
 
 /// Append one rung per usable fallback-chain entry (plus that
@@ -3391,15 +3517,18 @@ fn append_fallback_rungs(
                         base,
                         pooled_id: pooled.map(|row| row.id.clone()),
                         codex_oauth,
+                        anthropic_pkce: wire == JudgeWire::Anthropic
+                            && pooled.is_some_and(|row| is_anthropic_pkce_source(&row.source)),
                     }),
                     None => no_endpoint(&mut skipped),
                 }
             }
         }
-        for credential in pool_rows
-            .iter()
-            .filter(|row| row.row_index.is_some() && available(row))
-        {
+        for credential in pool_rows.iter().filter(|row| {
+            // Disk rows rung by row; the ephemeral dashboard-login
+            // singleton (no disk row) rungs by its source tag.
+            (row.row_index.is_some() || is_anthropic_pkce_source(&row.source)) && available(row)
+        }) {
             if candidates
                 .iter()
                 .any(|candidate| candidate.secret == credential.secret)
@@ -3416,6 +3545,8 @@ fn append_fallback_rungs(
                 secret: credential.secret.clone(),
                 base,
                 codex_oauth: false,
+                anthropic_pkce: wire == JudgeWire::Anthropic
+                    && is_anthropic_pkce_source(&credential.source),
             });
         }
         drop(pool_states);
@@ -3434,32 +3565,50 @@ fn append_fallback_rungs(
         }
         let mut rung_map = Vec::new();
         for candidate in candidates {
-            if !seen.insert((
+            let dedup_key = (
                 slug.to_owned(),
                 entry.model.clone(),
                 candidate.secret.clone(),
                 candidate.base.clone(),
-            )) {
+            );
+            if seen.contains(&dedup_key) {
                 continue;
             }
-            let ladder_index = entries.len();
             let transport = if wire == JudgeWire::Codex {
                 make_codex_transport(
-                    candidate.base,
+                    candidate.base.clone(),
                     candidate.secret.clone(),
                     &entry.model,
                     profile_home,
                     candidate.codex_oauth,
                 )
+            } else if candidate.anthropic_pkce {
+                match make_anthropic_pkce_transport(
+                    candidate.base.clone(),
+                    candidate.secret.clone(),
+                    &entry.model,
+                ) {
+                    Ok(transport) => Arc::new(transport) as Arc<dyn Transport>,
+                    Err(_) => {
+                        skipped.push(format!(
+                            "{}/{}: Anthropic OAuth credential requires the \
+                             native Anthropic endpoint",
+                            entry.provider, entry.model
+                        ));
+                        continue;
+                    }
+                }
             } else {
                 make_judge_transport(
                     wire,
-                    candidate.base,
+                    candidate.base.clone(),
                     candidate.secret.clone(),
                     &entry.model,
                     profile_home,
                 )
             };
+            seen.insert(dedup_key);
+            let ladder_index = entries.len();
             let mut pool_entry =
                 hermes_providers::PoolEntry::new(slug, transport).with_model(entry.model.clone());
             if let Some(label) = &candidate.label {
@@ -3643,10 +3792,36 @@ pub fn effective_primary_endpoint_digest(
     let candidates = pool_candidates_at(profile_home, slug, wire, secrets);
     let prepared = prepare_pool(candidates, strategy, Some(model), now_unix_secs() as f64);
     let rung_indices = rung_indices_in_order(&prepared);
-    let first = rung_indices.first()?;
-    let credential = &prepared.credentials[*first];
-    let effective = credential.base_url.clone().unwrap_or(base_url);
-    Some(hermes_cron::delegate::sha256_hex(effective.as_bytes()))
+    for &index in &rung_indices {
+        let credential = &prepared.credentials[index];
+        let effective = credential
+            .base_url
+            .clone()
+            .unwrap_or_else(|| base_url.clone());
+        // A dashboard-login rung whose endpoint the native-OAuth
+        // constructor refuses never serves, so the digest follows
+        // the same exclusion as rung assembly.
+        if wire == JudgeWire::Anthropic
+            && is_anthropic_pkce_source(&credential.source)
+            && make_anthropic_pkce_transport(effective.clone(), credential.secret.clone(), model)
+                .is_err()
+        {
+            continue;
+        }
+        return Some(hermes_cron::delegate::sha256_hex(effective.as_bytes()));
+    }
+    None
+}
+
+/// One primary ladder rung under assembly: its credential label,
+/// secret, effective base, and already-built transport. Dashboard-
+/// login (`hermes_pkce`) rungs carry the native-OAuth transport;
+/// refused endpoints never become rungs at all.
+struct PrimaryRung {
+    label: Option<String>,
+    secret: String,
+    base: String,
+    transport: Arc<dyn Transport>,
 }
 
 /// [`make_transport`] with an explicit provider override: the
@@ -3762,24 +3937,46 @@ pub fn make_transport_with_provider(
         let prepared = prepare_pool(candidates, strategy, Some(model), now_unix_secs() as f64);
         let pool = PoolServingState::from_prepared(profile_home, slug, strategy, &prepared);
         let rung_indices = rung_indices_in_order(&prepared);
-        let mut rungs: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut rungs: Vec<PrimaryRung> = Vec::new();
         // Primary rungs ladder first (appended at index 0): the
         // rung's position in rung order is its ladder index.
-        let rung_map: Vec<(usize, String)> = rung_indices
-            .iter()
-            .enumerate()
-            .map(|(ladder_index, &index)| (ladder_index, prepared.credentials[index].id.clone()))
-            .collect();
+        // Dashboard-login (`hermes_pkce`) rungs ride the native
+        // OAuth transport; a rung whose endpoint that constructor
+        // refuses is excluded here and never reaches the ladder.
+        let mut rung_map: Vec<(usize, String)> = Vec::new();
         for &index in &rung_indices {
             let credential = &prepared.credentials[index];
-            rungs.push((
-                Some(credential.label.clone()),
-                credential.secret.clone(),
-                credential
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| base_url.clone()),
-            ));
+            let rung_base = credential
+                .base_url
+                .clone()
+                .unwrap_or_else(|| base_url.clone());
+            let transport: Arc<dyn Transport> =
+                if wire == JudgeWire::Anthropic && is_anthropic_pkce_source(&credential.source) {
+                    match make_anthropic_pkce_transport(
+                        rung_base.clone(),
+                        credential.secret.clone(),
+                        model,
+                    ) {
+                        Ok(transport) => Arc::new(transport),
+                        Err(_) => continue,
+                    }
+                } else {
+                    make_judge_transport(
+                        wire,
+                        rung_base.clone(),
+                        credential.secret.clone(),
+                        model,
+                        profile_home,
+                    )
+                };
+            let ladder_index = rungs.len();
+            rung_map.push((ladder_index, credential.id.clone()));
+            rungs.push(PrimaryRung {
+                label: Some(credential.label.clone()),
+                secret: credential.secret.clone(),
+                base: rung_base,
+                transport,
+            });
         }
         primary_missing = if rungs.is_empty() {
             missing_key()
@@ -3794,16 +3991,15 @@ pub fn make_transport_with_provider(
             });
             primary_pool_rows = prepared.credentials;
         }
-        for (label, secret, rung_base) in rungs {
+        for rung in rungs {
             seen.insert((
                 slug.to_owned(),
                 model.to_owned(),
-                secret.clone(),
-                rung_base.clone(),
+                rung.secret.clone(),
+                rung.base.clone(),
             ));
-            let transport = make_judge_transport(wire, rung_base, secret, model, profile_home);
-            let mut entry = hermes_providers::PoolEntry::new(slug, transport);
-            if let Some(label) = label {
+            let mut entry = hermes_providers::PoolEntry::new(slug, rung.transport);
+            if let Some(label) = rung.label {
                 entry = entry.with_credential_label(label);
             }
             entries.push(entry);
@@ -7522,6 +7718,319 @@ mod tests {
             pool_candidates_at(bare.path(), "anthropic", JudgeWire::Anthropic, &secrets);
         let sources: Vec<&str> = candidates.iter().map(|c| c.source.as_str()).collect();
         assert_eq!(sources, ["env:ANTHROPIC_TOKEN", "env:ANTHROPIC_API_KEY"]);
+    }
+
+    fn future_anthropic_pkce_expiry_ms() -> i64 {
+        now_unix_secs()
+            .saturating_mul(1000)
+            .saturating_add(3_600_000)
+    }
+
+    fn write_anthropic_pkce_singleton(home: &Path, access_token: &str) {
+        let creds = serde_json::json!({
+            "accessToken": access_token,
+            "refreshToken": serde_json::Value::Null,
+            "expiresAt": future_anthropic_pkce_expiry_ms(),
+        });
+        std::fs::write(
+            home.join(".anthropic_oauth.json"),
+            serde_json::to_string_pretty(&creds).expect("serialize singleton fixture"),
+        )
+        .expect("write singleton fixture");
+    }
+
+    fn pkce_candidate_secrets(candidates: &[PoolCredential]) -> Vec<String> {
+        candidates
+            .iter()
+            .filter(|c| c.source == "hermes_pkce")
+            .map(|c| c.secret.clone())
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_pkce_profile_pool_uses_current_singleton() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(dir.path(), "singleton-secret-one");
+        let secrets = secrets_with(&[], dir.path());
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        assert_eq!(
+            pkce_candidate_secrets(&candidates),
+            ["singleton-secret-one"]
+        );
+        let candidate = candidates
+            .iter()
+            .find(|c| c.source == "hermes_pkce")
+            .expect("singleton candidate present");
+        assert_eq!(candidate.id, "hermes_pkce");
+        assert_eq!(candidate.label, "hermes_pkce");
+        assert_eq!(candidate.row_index, None);
+        assert!(candidate.persist_baseline.is_none());
+        assert!(candidate.disk_secret_fingerprint.is_none());
+        // Explicit Anthropic route and a bare Claude model both serve.
+        assert!(
+            make_transport_with_provider(
+                "claude-sonnet-4-5",
+                dir.path(),
+                &secrets,
+                Some("anthropic"),
+            )
+            .is_ok()
+        );
+        assert!(
+            make_transport_with_provider("claude-sonnet-4-5", dir.path(), &secrets, None).is_ok()
+        );
+
+        // A stale Python-written pool mirror never outranks or replaces
+        // the profile singleton file.
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "old", "source": "hermes_pkce", "priority": 0, "access_token": "stale-mirror-secret"},
+            ]),
+        );
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        assert_eq!(
+            pkce_candidate_secrets(&candidates),
+            ["singleton-secret-one"]
+        );
+
+        // Changing the singleton file replaces the candidate.
+        write_anthropic_pkce_singleton(dir.path(), "singleton-secret-two");
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        assert_eq!(
+            pkce_candidate_secrets(&candidates),
+            ["singleton-secret-two"]
+        );
+
+        // Removing it ends the login, mirror row notwithstanding.
+        std::fs::remove_file(dir.path().join(".anthropic_oauth.json")).expect("remove singleton");
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        assert!(pkce_candidate_secrets(&candidates).is_empty());
+        assert!(
+            make_transport_with_provider(
+                "claude-sonnet-4-5",
+                dir.path(),
+                &secrets,
+                Some("anthropic")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn anthropic_pkce_keeps_api_key_and_profile_boundaries() {
+        // The singleton is profile-local: another profile sees none of it.
+        let dir_a = tempfile::tempdir().expect("tempdir");
+        let dir_b = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(dir_a.path(), "profile-a-secret");
+        let secrets_b = secrets_with(&[], dir_b.path());
+        let candidates_b =
+            pool_candidates_at(dir_b.path(), "anthropic", JudgeWire::Anthropic, &secrets_b);
+        assert!(pkce_candidate_secrets(&candidates_b).is_empty());
+
+        // Expired, malformed, blank-token, and non-numeric-expiry files
+        // each yield no singleton candidate.
+        let malformed: Vec<serde_json::Value> = vec![
+            serde_json::json!({"accessToken": "expired-secret", "refreshToken": null,
+                "expiresAt": now_unix_secs().saturating_mul(1000).saturating_sub(60_000)}),
+            serde_json::json!({"accessToken": "   ", "refreshToken": null,
+                "expiresAt": future_anthropic_pkce_expiry_ms()}),
+            serde_json::json!({"accessToken": "no-expiry-secret", "refreshToken": null}),
+            serde_json::json!({"accessToken": "string-expiry-secret", "refreshToken": null,
+                "expiresAt": "9999999999999"}),
+        ];
+        for body in &malformed {
+            std::fs::write(
+                dir_b.path().join(".anthropic_oauth.json"),
+                serde_json::to_string(body).expect("serialize malformed fixture"),
+            )
+            .expect("write malformed fixture");
+            let candidates =
+                pool_candidates_at(dir_b.path(), "anthropic", JudgeWire::Anthropic, &secrets_b);
+            assert!(pkce_candidate_secrets(&candidates).is_empty());
+        }
+        std::fs::write(dir_b.path().join(".anthropic_oauth.json"), "not json")
+            .expect("write malformed fixture");
+        let candidates =
+            pool_candidates_at(dir_b.path(), "anthropic", JudgeWire::Anthropic, &secrets_b);
+        assert!(pkce_candidate_secrets(&candidates).is_empty());
+
+        // An oversize singleton is refused by the bounded read, even
+        // when its prefix would parse.
+        let mut oversize = serde_json::to_string(&serde_json::json!({
+            "accessToken": "oversize-secret",
+            "refreshToken": null,
+            "expiresAt": future_anthropic_pkce_expiry_ms(),
+        }))
+        .expect("serialize oversize fixture");
+        while oversize.len() <= 64 * 1024 {
+            oversize.push(' ');
+        }
+        std::fs::write(dir_b.path().join(".anthropic_oauth.json"), oversize)
+            .expect("write oversize fixture");
+        let candidates =
+            pool_candidates_at(dir_b.path(), "anthropic", JudgeWire::Anthropic, &secrets_b);
+        assert!(pkce_candidate_secrets(&candidates).is_empty());
+
+        // API-key-only secrets suppress the singleton entirely.
+        let secrets = secrets_with(&[("ANTHROPIC_API_KEY", "api-key-only")], dir_a.path());
+        let candidates =
+            pool_candidates_at(dir_a.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        assert!(pkce_candidate_secrets(&candidates).is_empty());
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.source == "env:ANTHROPIC_API_KEY")
+        );
+
+        // Manual rows first, OAuth env ahead of the singleton, then the
+        // API-key env entry, under the default anthropic ranking.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(dir.path(), "singleton-secret");
+        write_pool_auth(
+            dir.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "m1", "source": "manual:api_key", "priority": 7, "access_token": "manual-secret"},
+            ]),
+        );
+        let secrets = secrets_with(
+            &[
+                ("ANTHROPIC_TOKEN", "oauth-env-secret"),
+                ("ANTHROPIC_API_KEY", "api-env-secret"),
+            ],
+            dir.path(),
+        );
+        let candidates =
+            pool_candidates_at(dir.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        let ordered_sources: Vec<&str> = prepared
+            .ordered
+            .iter()
+            .map(|&i| prepared.credentials[i].source.as_str())
+            .collect();
+        assert_eq!(
+            ordered_sources,
+            [
+                "manual:api_key",
+                "env:ANTHROPIC_TOKEN",
+                "hermes_pkce",
+                "env:ANTHROPIC_API_KEY"
+            ]
+        );
+
+        // A manual row sharing the singleton's token bytes keeps its
+        // own source validity and priority: rung dedup keeps the
+        // manual rung, never the singleton twin.
+        let shared = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(shared.path(), "shared-secret");
+        write_pool_auth(
+            shared.path(),
+            "anthropic",
+            serde_json::json!([
+                {"id": "m1", "source": "manual:api_key", "priority": 0, "access_token": "shared-secret"},
+            ]),
+        );
+        let secrets = secrets_with(&[], shared.path());
+        let candidates =
+            pool_candidates_at(shared.path(), "anthropic", JudgeWire::Anthropic, &secrets);
+        assert_eq!(pkce_candidate_secrets(&candidates), ["shared-secret"]);
+        let prepared = prepare_pool(
+            candidates,
+            PoolStrategy::FillFirst,
+            Some("claude-x"),
+            1000.0,
+        );
+        let rungs = rung_indices_in_order(&prepared);
+        assert_eq!(rungs.len(), 1);
+        assert_eq!(prepared.credentials[rungs[0]].id, "m1");
+        assert_eq!(prepared.credentials[rungs[0]].source, "manual:api_key");
+
+        // A nonnative base can never make the singleton serve.
+        let relay = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(relay.path(), "singleton-secret");
+        std::fs::write(
+            relay.path().join("config.yaml"),
+            "model:\n  provider: anthropic\n  base_url: \"https://relay.example.com/v1\"\n",
+        )
+        .expect("write relay config");
+        let secrets = secrets_with(&[], relay.path());
+        assert!(
+            make_transport_with_provider(
+                "claude-sonnet-4-5",
+                relay.path(),
+                &secrets,
+                Some("anthropic"),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            effective_primary_endpoint_digest(
+                "claude-sonnet-4-5",
+                relay.path(),
+                &secrets,
+                Some("anthropic"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn anthropic_pkce_fallback_rung_uses_native_oauth_and_refuses_relay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(dir.path(), "singleton-secret");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: anthropic\n    model: claude-fallback\n",
+        )
+        .expect("write fallback config");
+        let secrets = secrets_with(&[], dir.path());
+        let mut entries = Vec::new();
+        let fallbacks = append_fallback_rungs(
+            &mut entries,
+            &mut HashSet::new(),
+            dir.path(),
+            &secrets,
+            JudgeWire::OpenAi,
+            "https://api.openai.com/v1",
+            None,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model.as_deref(), Some("claude-fallback"));
+        assert_eq!(entries[0].credential_label.as_deref(), Some("hermes_pkce"));
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0].rung_map, [(0, "hermes_pkce".to_owned())]);
+
+        // The same singleton behind a relay endpoint is refused.
+        let relay = tempfile::tempdir().expect("tempdir");
+        write_anthropic_pkce_singleton(relay.path(), "singleton-secret");
+        std::fs::write(
+            relay.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: anthropic\n    model: claude-fallback\n    base_url: \"https://relay.example.com/v1\"\n",
+        )
+        .expect("write fallback relay config");
+        let secrets = secrets_with(&[], relay.path());
+        let mut entries = Vec::new();
+        let _fallbacks = append_fallback_rungs(
+            &mut entries,
+            &mut HashSet::new(),
+            relay.path(),
+            &secrets,
+            JudgeWire::OpenAi,
+            "https://api.openai.com/v1",
+            None,
+        );
+        assert!(entries.is_empty());
     }
 
     #[tokio::test]
