@@ -193,8 +193,32 @@ impl ConfigWriteLock {
 
     /// Publish a recoverable pair with explicit Unix modes for the new files,
     /// including replacements. Rollback uses the previous files' modes.
+    /// Consuming the guard ends the transaction even when publication
+    /// fails, so a subsequent write must acquire and recover again.
     pub fn publish_aux_pair_with_modes(
         self,
+        env: &[u8],
+        config: &[u8],
+        env_mode: u32,
+        config_mode: u32,
+    ) -> Result<(), ConfigError> {
+        self.publish_aux_pair_while_locked(env, config, env_mode, config_mode)
+    }
+
+    /// Publish a recoverable pair with explicit Unix modes for the new files,
+    /// including replacements, while retaining this guard. Rollback uses
+    /// the previous files' modes. Unlike the consuming variants, the
+    /// guard stays alive after publication so the caller can run further
+    /// work (for example a multi-profile forced import) under the same
+    /// lock and drop it only when the whole transaction is done.
+    ///
+    /// On failure, recovery can still be pending: publication attempts
+    /// recovery internally, but if that fails the journal artifacts are
+    /// retained. A caller must diagnose recovery (for example via
+    /// [`Self::recover_aux_pair_while_locked`]) before another publication
+    /// of this pair.
+    pub fn publish_aux_pair_while_locked(
+        &self,
         env: &[u8],
         config: &[u8],
         env_mode: u32,
@@ -208,6 +232,17 @@ impl ConfigWriteLock {
             [Some(env_mode), Some(config_mode)],
             false,
         )
+    }
+
+    /// Recover any interrupted auxiliary publish for this profile while
+    /// retaining this guard, without consuming it.
+    ///
+    /// On failure, recovery can still be pending and the journal
+    /// artifacts are retained. A caller must diagnose recovery before
+    /// another publication of this pair.
+    pub fn recover_aux_pair_while_locked(&self) -> Result<(), ConfigError> {
+        let home = self.path.parent().expect("config lock has a parent");
+        super::aux_pair::recover_aux_pair_artifacts(home)
     }
 
     /// The lock file path this guard owns.
@@ -420,5 +455,41 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn borrowed_pair_publish_keeps_config_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let lock = ConfigWriteLock::acquire(home).expect("lock profile");
+        let env: &[u8] = b"BORROWED_PAIR_VALUE=new\n";
+        let config: &[u8] = b"model: borrowed\n";
+        lock.publish_aux_pair_while_locked(env, config, 0o600, 0o644)
+            .expect("publish while locked");
+        assert_eq!(std::fs::read(home.join(".env")).expect("read env"), env);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("read config"),
+            config
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode_of =
+                |p: &Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode_of(&home.join(".env")), 0o600);
+            assert_eq!(mode_of(&home.join("config.yaml")), 0o644);
+        }
+        // Recovery under the same guard must not release it either.
+        lock.recover_aux_pair_while_locked()
+            .expect("recover while locked");
+        // Borrowed publication retains the guard (unlike the consuming
+        // methods): a zero-patience acquire must fail until it drops.
+        assert!(
+            ConfigWriteLock::acquire_with_timeout(home, Duration::ZERO).is_err(),
+            "borrowed publish must retain the config lock"
+        );
+        drop(lock);
+        let _again = ConfigWriteLock::acquire_with_timeout(home, Duration::ZERO)
+            .expect("acquire after guard drops");
     }
 }
