@@ -226,6 +226,8 @@ pub fn maybe_gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
 /// descended. Symlinks are skipped (documented divergence: a
 /// snapshot must never smuggle link targets out of the tree).
 pub fn archive_tree(root: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<Vec<u8>, String> {
+    // `path` is only consulted on Unix (mode/mtime lookup).
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn meta_mode_mtime(path: &Path) -> (u32, i64) {
         #[cfg(unix)]
         {

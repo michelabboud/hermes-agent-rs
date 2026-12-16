@@ -1717,6 +1717,9 @@ fn pinned_atomic_write_inner(
 }
 
 #[cfg(unix)]
+// st_mode is u32 on Linux and u16 on macOS, so the widening
+// cast in the body is load-bearing there and identity here.
+#[allow(clippy::unnecessary_cast)]
 fn existing_upload_mode(dir: &UploadsDirHandle, name: &OsStr) -> std::io::Result<Option<u32>> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::AsRawFd as _;
@@ -1738,7 +1741,7 @@ fn existing_upload_mode(dir: &UploadsDirHandle, name: &OsStr) -> std::io::Result
                 "write target is no longer a regular file",
             ));
         }
-        return Ok(Some(u32::from((stat.st_mode & 0o777) as u16)));
+        return Ok(Some((stat.st_mode as u32) & 0o777));
     }
     let e = std::io::Error::last_os_error();
     if e.kind() == std::io::ErrorKind::NotFound {

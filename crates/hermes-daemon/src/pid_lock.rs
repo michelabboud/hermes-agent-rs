@@ -97,6 +97,8 @@ pub fn pid_is_live(pid: u32) -> bool {
 
 /// True when a `/proc/<pid>/stat` line's state field (first token
 /// after the parenthesised comm) is Zombie or Dead.
+/// Only called from the Linux `/proc` paths; unused elsewhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn proc_state_is_dead(stat: &str) -> bool {
     let Some(close) = stat.rfind(')') else {
         return false;
