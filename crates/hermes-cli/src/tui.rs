@@ -21151,6 +21151,7 @@ fn create_import_staging_dir(backups_dir: &std::path::Path) -> Result<PathBuf, S
             BACKUP_IMPORT_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed),
         );
         let path = backups_dir.join(name);
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -21544,6 +21545,7 @@ fn backup_profile_sync(ctx: &ChatContext) -> Result<(PathBuf, usize), String> {
         dest = backups_dir.join(format!("{base}-{suffix}"));
         suffix += 1;
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut dir = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

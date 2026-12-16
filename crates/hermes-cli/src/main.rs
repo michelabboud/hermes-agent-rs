@@ -15319,6 +15319,7 @@ fn prepare_import_db(
         return Err("this database has a WAL and no supported live replacement lock".to_owned());
     }
     let work = backup_zip::partial_sibling_path(&staging.join("database"));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut dir = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

@@ -3408,6 +3408,7 @@ mod tests {
         assert!(joined.contains("backend bad name"), "{lines:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn cua_cli_reports_existing_dashboard_probe() {
         use std::os::unix::fs::PermissionsExt as _;

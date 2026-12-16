@@ -571,6 +571,7 @@ mod tests {
         assert!(matches!(missing_entry, Err(ExtensionError::InvalidSpec(_))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn manifest_rejects_symlink_escape() {
         let root = tempfile::tempdir().expect("root");

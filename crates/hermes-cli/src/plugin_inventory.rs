@@ -1001,6 +1001,7 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn plugin_inventory_reports_version_and_scope() {
         let dir = tempfile::TempDir::new().unwrap();
