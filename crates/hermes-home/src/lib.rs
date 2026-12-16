@@ -451,6 +451,11 @@ mod tests {
             r.hermes_home().unwrap(),
             PathBuf::from("/home/tester/.hermes")
         );
+        #[cfg(windows)]
+        assert_eq!(
+            r.hermes_home().unwrap(),
+            PathBuf::from("/home/tester/AppData/Local/hermes")
+        );
     }
 
     #[test]

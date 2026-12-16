@@ -528,6 +528,7 @@ pub fn serve<R: Read, W: Write>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::time::Duration;
 
     fn canned_handler(req: &CuaRequest) -> Result<Value, CuaErrorBody> {

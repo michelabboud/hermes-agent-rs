@@ -856,6 +856,7 @@ pub fn record_declined(home: &Path, extras: &[String], reason: &str) -> PmResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn platform(sys: &str, machine: &str, python: &str) -> Platform {
@@ -873,6 +874,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_fake_uv(dir: &Path, exit_code: i32) -> PathBuf {
         let script = dir.join("uv");
         let body = format!(
@@ -1044,6 +1046,7 @@ mod tests {
         assert!(matches!(err, PmError::InvalidExtra { .. }), "{err:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_success_runs_all_steps_and_records_fact() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1085,6 +1088,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_gate_failure_skips_mutating_steps() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1115,6 +1119,7 @@ mod tests {
         assert!(read.records.is_empty(), "nothing recorded on gate failure");
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_uv_failure_skips_facts_step() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1153,6 +1158,7 @@ mod tests {
         assert!(read.records.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_lock_contention_fails_acquire_step() {
         let dir = tempfile::tempdir().expect("tempdir");

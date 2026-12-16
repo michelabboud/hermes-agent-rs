@@ -573,6 +573,7 @@ pub fn uv_version(config: &UvConfig, cwd: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn test_config(dir: &Path) -> UvConfig {
@@ -581,6 +582,7 @@ mod tests {
 
     /// Write an executable fake-uv script recording argv (one per
     /// line) to `argv_file`. `tail` runs after the recording.
+    #[cfg(unix)]
     fn write_fake_uv(dir: &Path, tail: &str) -> (PathBuf, PathBuf) {
         let argv_file = dir.join("fake-uv-argv.txt");
         let script = dir.join("uv");
@@ -595,6 +597,7 @@ mod tests {
         (script, argv_file)
     }
 
+    #[cfg(unix)]
     fn read_lines(path: &Path) -> Vec<String> {
         std::fs::read_to_string(path)
             .expect("read argv file")
@@ -794,6 +797,7 @@ mod tests {
         assert_eq!(validate_extra("matrix-e2ee").expect("ok"), "matrix-e2ee");
     }
 
+    #[cfg(unix)]
     #[test]
     fn fake_uv_records_exact_argv_and_forced_env() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -832,6 +836,7 @@ mod tests {
         assert_eq!(version, "0.9.42");
     }
 
+    #[cfg(unix)]
     #[test]
     fn fake_uv_failure_is_typed_with_argv_and_tail() {
         let dir = tempfile::tempdir().expect("tempdir");

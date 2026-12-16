@@ -194,6 +194,7 @@ impl Drop for Janitor {
 mod tests {
     use super::*;
     use crate::supervisor::test_support::*;
+    #[cfg(unix)]
     use crate::supervisor::{LaunchSpec, Launcher, StdLauncher};
     use std::sync::Arc;
 
