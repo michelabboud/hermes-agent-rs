@@ -5,7 +5,9 @@
 //! the verifier footer are dropped, markdown is flattened to its
 //! visible labels, MEDIA tokens and bare URLs are removed, symbols
 //! and units are expanded to words, emoji and dense identifier runs
-//! are removed, and line breaks become spoken pauses.
+//! are removed, and line breaks become spoken pauses. S10b adds the
+//! per-provider text caps (`tts_text_limit`) and the Unicode-safe
+//! chunking (`split_tts_text`) that packs a script under a cap.
 
 use std::sync::OnceLock;
 
@@ -98,6 +100,283 @@ pub fn prepare_spoken_text(text: &str) -> String {
     let joined = parts.join(" ");
     let joined = collapsed_spaces(&joined);
     close_final_pause(&joined)
+}
+
+/// Input-character cap used when nothing recognises the provider
+/// (Python `FALLBACK_MAX_TEXT_LENGTH`).
+const FALLBACK_TTS_MAX_TEXT_LENGTH: usize = 4000;
+/// Default cap for a configured command TTS provider
+/// (Python `DEFAULT_COMMAND_TTS_MAX_TEXT_LENGTH`).
+const DEFAULT_COMMAND_TTS_MAX_TEXT_LENGTH: usize = 5000;
+/// ElevenLabs model id used when none is configured
+/// (Python `DEFAULT_ELEVENLABS_MODEL_ID`).
+const DEFAULT_ELEVENLABS_MODEL_ID: &str = "eleven_multilingual_v2";
+
+type JsonMap<'a> = &'a serde_json::Map<String, serde_json::Value>;
+
+/// Resolve the input-character cap for `provider` from the `tts`
+/// config section (for example
+/// `{"elevenlabs": {"model_id": "eleven_flash_v2_5"}}`).
+///
+/// Order (Python `_resolve_max_text_length`): a positive
+/// `tts.<provider>.max_text_length`, the ElevenLabs model table,
+/// the built-in provider table, a configured command provider's
+/// own `max_text_length` or its 5000 default, else 4000.
+/// Booleans, floats, strings, zero and negatives never override.
+pub fn tts_text_limit(provider: &str, tts: &serde_json::Value) -> usize {
+    let key = provider.trim().to_lowercase();
+    if key.is_empty() {
+        return FALLBACK_TTS_MAX_TEXT_LENGTH;
+    }
+    let empty = serde_json::Map::new();
+    let tts_map = tts.as_object().unwrap_or(&empty);
+    let provider_section = tts_object(tts_map.get(&key));
+    if let Some(override_) =
+        provider_section.and_then(|section| positive_tts_int(section.get("max_text_length")))
+    {
+        return override_;
+    }
+    if key == "elevenlabs" {
+        let model_id = match provider_section.and_then(|section| section.get("model_id")) {
+            Some(serde_json::Value::String(model)) if !model.is_empty() => model.trim(),
+            _ => DEFAULT_ELEVENLABS_MODEL_ID,
+        };
+        if let Some(limit) = elevenlabs_model_text_limit(model_id) {
+            return limit;
+        }
+    }
+    if let Some(limit) = builtin_tts_text_limit(&key) {
+        return limit;
+    }
+    if !is_builtin_tts_provider(&key)
+        && let Some(named) = named_tts_provider_config(tts_map, &key)
+        && is_command_tts_config(named)
+    {
+        return positive_tts_int(named.get("max_text_length"))
+            .unwrap_or(DEFAULT_COMMAND_TTS_MAX_TEXT_LENGTH);
+    }
+    FALLBACK_TTS_MAX_TEXT_LENGTH
+}
+
+/// Split `text` into ordered chunks of at most `max_chars` Unicode
+/// scalars (Python `_split_text_for_tts`): whitespace is normalized
+/// to single spaces, text is split after sentence punctuation
+/// (`. ! ? ; : ,`) followed by a space, oversized sentences are
+/// split on spaces, and oversized words on scalar boundaries.
+/// Pieces pack greedily in order; no non-whitespace character is
+/// dropped and no chunk is empty. A zero `max_chars` maps to 4000.
+pub fn split_tts_text(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = if max_chars == 0 {
+        FALLBACK_TTS_MAX_TEXT_LENGTH
+    } else {
+        max_chars
+    };
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    if normalized.chars().count() <= max_chars {
+        return vec![normalized];
+    }
+    let mut expanded: Vec<String> = Vec::new();
+    for sentence in split_tts_sentences(&normalized) {
+        if sentence.chars().count() <= max_chars {
+            expanded.push(sentence);
+        } else {
+            expanded.extend(split_oversized_sentence(&sentence, max_chars));
+        }
+    }
+    pack_tts_pieces(&expanded, max_chars, false)
+}
+
+/// Built-in per-provider input-character caps (Python
+/// `PROVIDER_MAX_TEXT_LENGTH`).
+fn builtin_tts_text_limit(provider: &str) -> Option<usize> {
+    match provider {
+        "edge" => Some(5000),
+        "openai" => Some(4096),
+        "xai" => Some(15000),
+        "minimax" => Some(10000),
+        "mistral" => Some(4000),
+        "gemini" => Some(32000),
+        "elevenlabs" => Some(10000),
+        "neutts" => Some(2000),
+        "kittentts" => Some(2000),
+        "piper" => Some(5000),
+        _ => None,
+    }
+}
+
+/// ElevenLabs per-model caps (Python
+/// `ELEVENLABS_MODEL_MAX_TEXT_LENGTH`).
+fn elevenlabs_model_text_limit(model_id: &str) -> Option<usize> {
+    match model_id {
+        "eleven_v3" | "eleven_ttv_v3" => Some(5000),
+        "eleven_multilingual_v1"
+        | "eleven_multilingual_v2"
+        | "eleven_english_sts_v1"
+        | "eleven_english_sts_v2" => Some(10000),
+        "eleven_flash_v2" => Some(30000),
+        "eleven_flash_v2_5" => Some(40000),
+        _ => None,
+    }
+}
+
+/// Whether `provider` is a built-in name, which a command block
+/// can never shadow (Python `BUILTIN_TTS_PROVIDERS`).
+fn is_builtin_tts_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "edge"
+            | "elevenlabs"
+            | "openai"
+            | "minimax"
+            | "xai"
+            | "mistral"
+            | "gemini"
+            | "neutts"
+            | "kittentts"
+            | "piper"
+            | "deepinfra"
+    )
+}
+
+/// `value` when it is a positive integer, else `None`
+/// (Python `_positive_int`).
+fn positive_tts_int(value: Option<&serde_json::Value>) -> Option<usize> {
+    let number = value?.as_number()?;
+    if number.is_f64() {
+        return None;
+    }
+    number
+        .as_u64()
+        .filter(|limit| *limit > 0)
+        .and_then(|limit| usize::try_from(limit).ok())
+}
+
+/// The object stored at an optional JSON value, when it is one.
+fn tts_object(value: Option<&serde_json::Value>) -> Option<JsonMap<'_>> {
+    value.and_then(serde_json::Value::as_object)
+}
+
+/// The named-provider config for `provider` (Python
+/// `_named_provider_config`): `tts.providers.<provider>` when it is
+/// an object, else `tts.<provider>` for non-built-in names only.
+fn named_tts_provider_config<'a>(tts: JsonMap<'a>, provider: &str) -> Option<JsonMap<'a>> {
+    if let Some(named) =
+        tts_object(tts.get("providers")).and_then(|providers| tts_object(providers.get(provider)))
+    {
+        return Some(named);
+    }
+    if is_builtin_tts_provider(provider) {
+        None
+    } else {
+        tts_object(tts.get(provider))
+    }
+}
+
+/// Whether `section` declares a command-type provider (Python
+/// `_is_command_provider_config`): its `type` is absent, blank or
+/// `command`, and its `command` is a nonblank string.
+fn is_command_tts_config(section: JsonMap<'_>) -> bool {
+    let type_ok = match section.get("type") {
+        Some(value) if json_truthy(value) => match value {
+            serde_json::Value::String(declared) => {
+                let declared = declared.trim().to_lowercase();
+                declared.is_empty() || declared == "command"
+            }
+            _ => false,
+        },
+        _ => true,
+    };
+    let command_ok = section
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|command| !command.trim().is_empty());
+    type_ok && command_ok
+}
+
+/// Python truthiness for a JSON value.
+fn json_truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(boolean) => *boolean,
+        serde_json::Value::Number(number) => number.as_f64().is_some_and(|float| float != 0.0),
+        serde_json::Value::String(string) => !string.is_empty(),
+        serde_json::Value::Array(array) => !array.is_empty(),
+        serde_json::Value::Object(object) => !object.is_empty(),
+    }
+}
+
+/// Split after sentence punctuation followed by a space (Python
+/// `re.split(r"(?<=[.!?;:,])\s+", ...)` on normalized text, where
+/// whitespace is a single space).
+fn split_tts_sentences(normalized: &str) -> Vec<String> {
+    let mut sentences: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for c in normalized.chars() {
+        if c == ' ' && current.ends_with(['.', '!', '?', ';', ':', ',']) {
+            sentences.push(std::mem::take(&mut current));
+            continue;
+        }
+        current.push(c);
+    }
+    if !current.is_empty() {
+        sentences.push(current);
+    }
+    sentences
+}
+
+/// Split one over-limit sentence on word boundaries, then hard
+/// scalar boundaries (Python `_split_oversized_sentence`).
+fn split_oversized_sentence(sentence: &str, max_chars: usize) -> Vec<String> {
+    let words: Vec<String> = sentence.split_whitespace().map(str::to_string).collect();
+    pack_tts_pieces(&words, max_chars, true)
+}
+
+/// Greedily join pieces with single spaces, starting a new chunk
+/// past `max_chars` (Python `_pack_under_cap`). With
+/// `slice_oversized`, an over-long piece flushes the running chunk
+/// and its hard slices are emitted as their own chunks; the tail
+/// slice is not merged with following pieces.
+fn pack_tts_pieces(pieces: &[String], max_chars: usize, slice_oversized: bool) -> Vec<String> {
+    let max_chars = if max_chars == 0 {
+        FALLBACK_TTS_MAX_TEXT_LENGTH
+    } else {
+        max_chars
+    };
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for piece in pieces {
+        if piece.is_empty() {
+            continue;
+        }
+        if slice_oversized && piece.chars().count() > max_chars {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            let scalars: Vec<char> = piece.chars().collect();
+            for slice in scalars.chunks(max_chars) {
+                chunks.push(slice.iter().collect());
+            }
+            continue;
+        }
+        let candidate = if current.is_empty() {
+            piece.clone()
+        } else {
+            format!("{current} {piece}")
+        };
+        if !current.is_empty() && candidate.chars().count() > max_chars {
+            chunks.push(std::mem::take(&mut current));
+            current = piece.clone();
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 fn remove_think_blocks(text: &str) -> String {
@@ -700,7 +979,9 @@ fn is_uuid(core: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_spoken_text;
+    use serde_json::json;
+
+    use super::{prepare_spoken_text, split_tts_text, tts_text_limit};
 
     #[test]
     fn speech_text_excludes_thinking_links_and_verifier() {
@@ -741,5 +1022,182 @@ mod tests {
     fn speech_text_closes_paragraph_pauses() {
         let out = prepare_spoken_text("# Weather\n\nSunny\nRain later:");
         assert_eq!(out, "Weather, Sunny. Rain later.");
+    }
+
+    #[test]
+    fn tts_caps_follow_provider_model_and_override() {
+        // Flash 2.5 model cap, with no override present.
+        let flash = json!({"elevenlabs": {"model_id": "eleven_flash_v2_5"}});
+        assert_eq!(tts_text_limit("elevenlabs", &flash), 40000);
+        // A zero override is bad and falls through to the model cap.
+        let zero_override = json!({
+            "elevenlabs": {"model_id": "eleven_flash_v2_5", "max_text_length": 0}
+        });
+        assert_eq!(tts_text_limit("elevenlabs", &zero_override), 40000);
+        // A boolean override never applies.
+        let bool_override = json!({
+            "elevenlabs": {"model_id": "eleven_flash_v2_5", "max_text_length": true}
+        });
+        assert_eq!(tts_text_limit("elevenlabs", &bool_override), 40000);
+        // A positive override wins over the model cap.
+        let override_100 = json!({
+            "elevenlabs": {"model_id": "eleven_flash_v2_5", "max_text_length": 100}
+        });
+        assert_eq!(tts_text_limit("elevenlabs", &override_100), 100);
+        assert_eq!(
+            tts_text_limit("openai", &json!({"openai": {"max_text_length": 100}})),
+            100
+        );
+        // OpenAI built-in cap, also with a missing or non-object section.
+        assert_eq!(tts_text_limit("openai", &json!({})), 4096);
+        assert_eq!(tts_text_limit("openai", &json!({"openai": {}})), 4096);
+        assert_eq!(tts_text_limit("openai", &json!(null)), 4096);
+        assert_eq!(
+            tts_text_limit("elevenlabs", &json!({"elevenlabs": "nope"})),
+            10000
+        );
+        // Unknown providers fall back to 4000.
+        assert_eq!(tts_text_limit("does-not-exist", &json!({})), 4000);
+        assert_eq!(tts_text_limit("", &json!({})), 4000);
+        // A built-in name with no cap row (deepinfra) also falls back, and
+        // a command block cannot shadow a built-in name.
+        assert_eq!(
+            tts_text_limit(
+                "deepinfra",
+                &json!({"providers": {"deepinfra": {"command": "say x"}}})
+            ),
+            4000
+        );
+        // Provider names are trimmed and lowercased.
+        assert_eq!(tts_text_limit(" OpenAI ", &json!({})), 4096);
+        // The full built-in cap table.
+        for (provider, cap) in [
+            ("edge", 5000),
+            ("xai", 15000),
+            ("minimax", 10000),
+            ("mistral", 4000),
+            ("gemini", 32000),
+            ("elevenlabs", 10000),
+            ("neutts", 2000),
+            ("kittentts", 2000),
+            ("piper", 5000),
+        ] {
+            assert_eq!(tts_text_limit(provider, &json!({})), cap, "{provider}");
+        }
+        // The ElevenLabs model table; an unknown model uses the built-in cap.
+        for (model, cap) in [
+            ("eleven_v3", 5000),
+            ("eleven_ttv_v3", 5000),
+            ("eleven_multilingual_v1", 10000),
+            ("eleven_multilingual_v2", 10000),
+            ("eleven_english_sts_v1", 10000),
+            ("eleven_english_sts_v2", 10000),
+            ("eleven_flash_v2", 30000),
+            ("eleven_flash_v2_5", 40000),
+            ("eleven_unknown_model", 10000),
+        ] {
+            let tts = json!({"elevenlabs": {"model_id": model}});
+            assert_eq!(tts_text_limit("elevenlabs", &tts), cap, "{model}");
+        }
+        // Command providers: their own positive override, else the 5000
+        // default. A named config without a command is not a command
+        // provider and falls back to 4000.
+        assert_eq!(
+            tts_text_limit(
+                "myvoice",
+                &json!({"providers": {"myvoice": {"command": "say {text}", "max_text_length": 123}}})
+            ),
+            123
+        );
+        assert_eq!(
+            tts_text_limit(
+                "myvoice",
+                &json!({"providers": {"myvoice": {"type": "command", "command": "say {text}"}}})
+            ),
+            5000
+        );
+        assert_eq!(
+            tts_text_limit(
+                "myvoice",
+                &json!({"providers": {"myvoice": {"command": "say {text}", "max_text_length": 0}}})
+            ),
+            5000
+        );
+        assert_eq!(
+            tts_text_limit(
+                "myvoice",
+                &json!({"providers": {"myvoice": {"command": "say {text}", "type": "plugin"}}})
+            ),
+            4000
+        );
+        assert_eq!(
+            tts_text_limit(
+                "myvoice",
+                &json!({"providers": {"myvoice": {"max_text_length": 123}}})
+            ),
+            4000
+        );
+        // A direct `tts.<name>` command block also counts for non-built-ins.
+        assert_eq!(
+            tts_text_limit("myvoice", &json!({"myvoice": {"command": "say {text}"}})),
+            5000
+        );
+    }
+
+    #[test]
+    fn tts_chunks_unicode_without_dropped_characters() {
+        let input = "Hi. 🐱🐱🐱猫猫 End.";
+        let chunks = split_tts_text(input, 4);
+        assert_eq!(chunks, vec!["Hi.", "🐱🐱🐱猫", "猫", "End."]);
+        for chunk in &chunks {
+            assert!(!chunk.is_empty(), "empty chunk in {chunks:?}");
+            assert!(
+                chunk.chars().count() <= 4,
+                "chunk over cap in Unicode scalars: {chunk:?}"
+            );
+            assert_eq!(
+                chunk.trim(),
+                chunk,
+                "chunk has surrounding whitespace: {chunk:?}"
+            );
+        }
+        let joined: String = chunks.concat();
+        let joined_non_ws: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
+        let input_non_ws: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(joined_non_ws, input_non_ws);
+
+        // A zero cap maps to the 4000 fallback.
+        assert_eq!(split_tts_text("Hello world.", 0), vec!["Hello world."]);
+        // Empty and whitespace-only text produce no chunks (never an
+        // empty chunk).
+        assert!(split_tts_text("", 4).is_empty());
+        assert!(split_tts_text("   ", 4).is_empty());
+        // Whitespace before an oversized word (after sentence
+        // punctuation) keeps the surrounding text and drops nothing.
+        let padded = split_tts_text("  Hi.   abcdefgh  ", 3);
+        assert_eq!(padded, vec!["Hi.", "abc", "def", "gh"]);
+        assert!(
+            padded
+                .iter()
+                .all(|chunk| !chunk.is_empty() && chunk.chars().count() <= 3),
+            "{padded:?}"
+        );
+        // One oversized word is hard-sliced on scalar boundaries.
+        let word = "A".repeat(100);
+        let word_chunks = split_tts_text(&word, 30);
+        assert_eq!(
+            word_chunks
+                .iter()
+                .map(|c| c.chars().count())
+                .collect::<Vec<_>>(),
+            vec![30, 30, 30, 10]
+        );
+        assert_eq!(word_chunks.concat(), word);
+        // Sentences pack greedily in order without exceeding the cap.
+        let sentences = split_tts_text("First sentence. Second sentence. Third sentence.", 30);
+        assert_eq!(
+            sentences,
+            vec!["First sentence.", "Second sentence.", "Third sentence."]
+        );
     }
 }
