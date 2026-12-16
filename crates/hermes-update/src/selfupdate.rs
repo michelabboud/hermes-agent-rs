@@ -815,13 +815,19 @@ f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6\trefs/tags/checkpoint/not-a-version\n\
             latest.rollback.expect("rollback").target_ref.as_deref(),
             Some("checkpoint/0.16.1")
         );
-        // Lock released with the run.
-        assert!(
-            !crate::UpdateDir::new(&update_dir)
-                .expect("dir")
-                .probe_lock()
-                .active
-        );
+        // Lock released with the run. Poll briefly: a child forked
+        // by a parallel test can transiently inherit the lock fd
+        // (see the lock.rs release test), so instant release is not
+        // guaranteed under parallel test load.
+        let probe_dir = crate::UpdateDir::new(&update_dir).expect("dir");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe_dir.probe_lock().active {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lock still active 2s after apply returned"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -861,13 +867,26 @@ f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6\trefs/tags/checkpoint/not-a-version\n\
         let target = dir.path().join("hermes-agent");
         std::fs::write(&target, b"old-binary").expect("seed target");
         let update_dir = dir.path().join("update");
+        // A transient Locked{pid: None} is a fork-inherited lock fd
+        // from a parallel test (see the lock.rs release test; our
+        // own prior iteration released and removed its pid record),
+        // so retry briefly instead of asserting instant reacquire.
+        let apply_with_retry = |plan: &ApplyPlan| -> Result<ApplyOutcome, UpdateError> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match apply_update(plan, &FakeGit::default(), &FakeCmd::new(false)) {
+                    Err(UpdateError::Locked { pid: None, .. })
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    other => return other,
+                }
+            }
+        };
         for tag in ["checkpoint/0.15.0", "checkpoint/0.16.1"] {
-            let err = apply_update(
-                &plan(&target, &update_dir, "0.16.1", tag),
-                &FakeGit::default(),
-                &FakeCmd::new(false),
-            )
-            .expect_err("downgrade/equal must refuse");
+            let err = apply_with_retry(&plan(&target, &update_dir, "0.16.1", tag))
+                .expect_err("downgrade/equal must refuse");
             assert!(
                 matches!(err, UpdateError::DowngradeRefused { .. }),
                 "{tag}: {err:?}"
@@ -877,8 +896,7 @@ f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6\trefs/tags/checkpoint/not-a-version\n\
         // Force permits the equal-version reinstall.
         let mut forced = plan(&target, &update_dir, "0.16.1", "0.16.1");
         forced.force = true;
-        apply_update(&forced, &FakeGit::default(), &FakeCmd::new(false))
-            .expect("forced equal reinstall succeeds");
+        apply_with_retry(&forced).expect("forced equal reinstall succeeds");
     }
 
     #[test]
