@@ -506,6 +506,8 @@ unsafe extern "C" {
 /// SIGKILL the worker's whole process group (the worker is its
 /// leader via `process_group(0)`), so grandchildren spawned by
 /// user code cannot linger holding the pipes past a timeout.
+/// Unix-only mechanism; elsewhere the caller kills the worker.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn kill_process_group(child: &Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
