@@ -1005,6 +1005,9 @@ pub(crate) enum OverlayKind {
     Fork,
     /// Destructive-action confirmation (`/clear` rotate).
     Confirm,
+    /// Bare `/skills` catalog picker (values are resolver keys:
+    /// the entry's root-relative dir path, never a typed path).
+    Skills,
 }
 
 /// `/details` visibility mode (upstream `details.ts` MODES).
@@ -14540,6 +14543,144 @@ fn curator_find_entry(
         .cloned()
 }
 
+/// Display category for a catalog entry (`general` when the skill
+/// sits directly under its root), shared by the picker sort, its
+/// labels, and the preview.
+fn skill_category_label(entry: &hermes_skills::SkillEntry) -> &str {
+    if entry.category.is_empty() {
+        "general"
+    } else {
+        entry.category.as_str()
+    }
+}
+
+/// Exact resolver identity for a catalog entry: its dir relative
+/// to the root it was found under (`coding/reviewer`), falling
+/// back to the frontmatter name. Picker values carry only this
+/// Flatten frontmatter text for picker/preview display: every
+/// control character becomes a space, so a hostile SKILL.md
+/// from a bundled/external root cannot inject terminal escape
+/// sequences or spoof preview lines.
+fn skill_display_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+/// key; resolving a pick compares keys against freshly scanned
+/// entries and never treats the value as a filesystem path.
+fn skill_resolver_key(entry: &hermes_skills::SkillEntry) -> String {
+    match entry.dir.strip_prefix(&entry.root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => entry.name.clone(),
+    }
+}
+
+/// Find the entry a picker value identifies. Exact resolver-key
+/// matches only (earliest root, then path — the resolver's own
+/// priority): a fuzzy slug/name/dir fallback could preview a
+/// different entry than the one picked. The value is only ever
+/// compared as data, never opened as a path.
+fn skills_find_by_key(
+    entries: &[hermes_skills::SkillEntry],
+    key: &str,
+) -> Option<hermes_skills::SkillEntry> {
+    entries
+        .iter()
+        .filter(|entry| skill_resolver_key(entry) == key)
+        .min_by(|a, b| {
+            a.root_index
+                .cmp(&b.root_index)
+                .then_with(|| a.path.cmp(&b.path))
+        })
+        .cloned()
+}
+
+/// Human origin label for a catalog entry's tier.
+fn skill_origin_label(tier: hermes_skills::RootTier) -> &'static str {
+    match tier {
+        hermes_skills::RootTier::Profile => "profile",
+        hermes_skills::RootTier::Bundled => "bundled",
+        hermes_skills::RootTier::External => "external",
+    }
+}
+
+/// Transcript preview lines for one resolved skill: its name,
+/// description, category, and origin. Opening a preview never
+/// executes the skill, starts a turn, or writes the store.
+fn skill_preview_lines(entry: &hermes_skills::SkillEntry) -> Vec<String> {
+    let description = skill_display_text(entry.description.trim());
+    vec![
+        format!("Skill: {}", skill_display_text(&entry.name)),
+        format!(
+            "Description: {}",
+            if description.trim().is_empty() {
+                "(no description)".to_owned()
+            } else {
+                description
+            }
+        ),
+        format!(
+            "Category: {}",
+            skill_display_text(skill_category_label(entry))
+        ),
+        format!("Origin: {}", skill_origin_label(entry.tier)),
+        "Preview only — this does not run the skill or start a turn.".to_owned(),
+    ]
+}
+
+/// Bare `/skills`: open the filterable catalog over the resolved
+/// local entries. The overlay keeps the exact resolver key as the
+/// row value and a name/category/description label for display,
+/// so the shared case-insensitive filter matches on all three.
+/// An empty catalog or a scan failure stays an honest transcript
+/// notice instead of an empty picker.
+fn open_skills_picker(app: &mut App, ctx: &ChatContext) {
+    match curator_entries(ctx) {
+        Ok(entries) if entries.is_empty() => {
+            app.push_system(&["No skills installed.".to_owned()]);
+        }
+        Ok(mut entries) => {
+            entries.sort_by(|a, b| {
+                skill_category_label(a)
+                    .cmp(skill_category_label(b))
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.root_index.cmp(&b.root_index))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let items: Vec<(String, String)> = entries
+                .iter()
+                .map(|entry| {
+                    let name = skill_display_text(&entry.name);
+                    let category = skill_display_text(skill_category_label(entry));
+                    let description =
+                        clip_chars(&skill_display_text(entry.description.trim()), 120);
+                    let label = if description.is_empty() {
+                        format!("{name} ({category})")
+                    } else {
+                        format!("{name} ({category}): {description}")
+                    };
+                    (skill_resolver_key(entry), label)
+                })
+                .collect();
+            app.overlay = Some(Overlay {
+                kind: OverlayKind::Skills,
+                title: format!("Installed skills (local catalog, {})", items.len()),
+                items,
+                selected: 0,
+                filter: String::new(),
+            });
+        }
+        Err(e) => app.push_system(&[format!(
+            "Cannot scan installed skills: {e}. Nothing was changed."
+        )]),
+    }
+}
+
 fn curator_audit_append(
     home: &std::path::Path,
     actor: &str,
@@ -18817,18 +18958,20 @@ const SKILLS_REVIEW_VERBS: [&str; 9] = [
     "pending", "approve", "apply", "reject", "deny", "drop", "diff", "approval", "mode",
 ];
 
-/// `/skills` command body: bare/list shows installed skills by
-/// category (the scan panel); browse/search/inspect run for real
-/// over the same local discovery scan the skills index uses
-/// ([`curator_entries`] over `ctx.skills_roots`). Hub-registry and
-/// mutating verbs refuse honestly — search/browse here cover the
-/// local catalog only and say so.
+/// `/skills` command body: bare opens the filterable catalog
+/// picker ([`open_skills_picker`]); explicit `list` shows installed
+/// skills by category (the scan panel); browse/search/inspect run
+/// for real over the same local discovery scan the skills index
+/// uses ([`curator_entries`] over `ctx.skills_roots`). Hub-registry
+/// and mutating verbs refuse honestly — search/browse here cover
+/// the local catalog only and say so.
 fn skills_command(app: &mut App, ctx: &ChatContext, arg: &str) {
     let mut words = arg.split_whitespace();
     let verb = words.next().unwrap_or("").to_lowercase();
     let rest: Vec<String> = words.map(str::to_owned).collect();
     match verb.as_str() {
-        "" | "list" => {
+        "" => open_skills_picker(app, ctx),
+        "list" => {
             let skills = scan_skills(&ctx.skills_roots);
             if skills.is_empty() {
                 app.push_system(&["No skills installed.".to_owned()]);
@@ -19470,6 +19613,27 @@ fn apply_overlay_select(
                     Err(e) => app.push_system(&[format!("Cannot fork: {e}")]),
                 },
                 Err(_) => app.push_system(&["Invalid fork point.".to_owned()]),
+            }
+        }
+        OverlayKind::Skills => {
+            // Preview only: re-resolve the picked key against a
+            // fresh local scan and show the entry in the
+            // transcript. The skill is not executed, no turn
+            // starts, and nothing writes the store; the composer
+            // draft is left exactly as it was.
+            match curator_entries(ctx) {
+                Ok(entries) => match skills_find_by_key(&entries, &value) {
+                    Some(entry) => {
+                        let lines = skill_preview_lines(&entry);
+                        app.push_system(&lines);
+                    }
+                    None => app.push_system(&[format!(
+                        "Skill {value:?} is no longer in the local catalog. Nothing was changed."
+                    )]),
+                },
+                Err(e) => app.push_system(&[format!(
+                    "Cannot scan installed skills: {e}. Nothing was changed."
+                )]),
             }
         }
         OverlayKind::Confirm => {
@@ -27368,6 +27532,142 @@ mod tests {
             );
             assert!(text.contains("Nothing was changed."), "{cmd}: {text}");
         }
+    }
+
+    #[test]
+    fn skills_picker_filters_and_previews_without_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let seed = |category: &str, name: &str, description: &str| {
+            let skill_dir = home.join("skills").join(category).join(name);
+            std::fs::create_dir_all(&skill_dir).expect("skill dir");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n# {name}\nbody\n"),
+            )
+            .expect("skill file");
+        };
+        seed("coding", "reviewer", "Reviews code changes carefully");
+        seed("writing", "drafter", "Drafts prose and documentation");
+        let reviewer_md =
+            std::fs::read(home.join("skills/coding/reviewer/SKILL.md")).expect("seeded");
+        let drafter_md =
+            std::fs::read(home.join("skills/writing/drafter/SKILL.md")).expect("seeded");
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![home.join("skills")];
+        let mut app = App::new("default");
+        type_str(&mut app, "keep this draft");
+        run_cmd(&mut app, &ctx, "/skills");
+        let overlay = app.overlay.as_ref().expect("bare /skills opens the picker");
+        assert_eq!(overlay.kind, OverlayKind::Skills);
+        let values: Vec<&str> = overlay
+            .items
+            .iter()
+            .map(|(value, _)| value.as_str())
+            .collect();
+        assert_eq!(
+            values,
+            ["coding/reviewer", "writing/drafter"],
+            "sorted by category then name"
+        );
+        let labels: Vec<&str> = overlay
+            .items
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect();
+        assert!(
+            labels[0].contains("reviewer") && labels[0].contains("Reviews code changes carefully"),
+            "{labels:?}"
+        );
+        assert!(
+            labels[1].contains("drafter") && labels[1].contains("Drafts prose and documentation"),
+            "{labels:?}"
+        );
+        // Filter by category (case-insensitive).
+        if let Some(overlay) = &mut app.overlay {
+            overlay.filter = "CODING".to_owned();
+        }
+        let filtered: Vec<&str> = app
+            .overlay
+            .as_ref()
+            .expect("picker")
+            .filtered()
+            .iter()
+            .map(|(value, _)| value.as_str())
+            .collect();
+        assert_eq!(filtered, ["coding/reviewer"]);
+        // Filter by description through real key handling, then
+        // Enter selects the exact resolver identity.
+        if let Some(overlay) = &mut app.overlay {
+            overlay.filter.clear();
+        }
+        for ch in "PROSE".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Action::OverlaySelect(OverlayKind::Skills, "writing/drafter".to_owned())
+        );
+        assert!(app.overlay.is_none());
+        let mut session_override = None;
+        let mut model_override = None;
+        let (tx, _rx) = mpsc::channel(1);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Skills,
+            "writing/drafter".to_owned(),
+        );
+        let text = joined(&app);
+        assert!(text.contains("Skill: drafter"), "{text}");
+        assert!(
+            text.contains("Description: Drafts prose and documentation"),
+            "{text}"
+        );
+        assert!(text.contains("Origin: profile"), "{text}");
+        assert!(
+            !text.contains("Reviews code changes carefully"),
+            "preview shows only the picked skill: {text}"
+        );
+        // The preview ran no turn and wrote nothing.
+        assert!(!app.is_busy());
+        assert_eq!(app.prompt_count, 0);
+        assert_eq!(app.input(), "keep this draft");
+        assert_eq!(
+            std::fs::read(home.join("skills/coding/reviewer/SKILL.md")).expect("read back"),
+            reviewer_md
+        );
+        assert_eq!(
+            std::fs::read(home.join("skills/writing/drafter/SKILL.md")).expect("read back"),
+            drafter_md
+        );
+        let store =
+            hermes_store::ReadOnlyStore::open_read_only(&home.join("state.db")).expect("store");
+        let sessions = store.list_sessions().expect("list sessions");
+        assert!(
+            sessions.iter().all(|s| s.messages == 0),
+            "preview must not write the store"
+        );
+        // Esc dismisses the picker and restores the draft untouched.
+        run_cmd(&mut app, &ctx, "/skills");
+        assert!(app.overlay.is_some());
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::None);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.input(), "keep this draft");
+        // Explicit verbs keep their grammar: `list` stays a static
+        // list and mutating verbs still refuse under their checks.
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/skills list");
+        assert!(app.overlay.is_none());
+        assert!(joined(&app).contains("Skills (2):"), "{}", joined(&app));
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/skills install reviewer");
+        let text = joined(&app);
+        assert!(text.contains("is not available in this build"), "{text}");
+        assert!(text.contains("Nothing was changed."), "{text}");
     }
 
     #[test]
