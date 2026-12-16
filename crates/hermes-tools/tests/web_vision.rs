@@ -178,16 +178,18 @@ async fn web_search_empty_query_and_unknown_backend_are_honest_errors() {
         "missing-key backend must not fetch"
     );
 
-    // Still-unimplemented vendor names name the implemented subset.
-    let firecrawl_registry = search_registry(
+    // Unknown backend names name the implemented subset. (The
+    // pin was "firecrawl" until firecrawl landed in E2d; an
+    // implemented backend fetches instead of refusing.)
+    let unknown_registry = search_registry(
         Arc::new(WebSearchClient::new(fake.clone(), None).unwrap()),
-        Some("firecrawl"),
+        Some("bogus-backend"),
     );
-    let out = dispatch(&firecrawl_registry, "web_search", json!({"query": "cats"})).await;
+    let out = dispatch(&unknown_registry, "web_search", json!({"query": "cats"})).await;
     assert_eq!(out["success"], json!(false), "{out}");
     let error = out["error"].as_str().unwrap();
     assert!(
-        error.contains("unsupported web search backend \"firecrawl\""),
+        error.contains("unsupported web search backend \"bogus-backend\""),
         "{error}"
     );
     assert!(error.contains("ddgs"), "{error}");
