@@ -606,6 +606,9 @@ struct SavedCandidate {
 /// return its path or bare URL (upstream `_save_image_api_entry`:
 /// b64 always cached; URL best-effort). Guard-refused URLs fail
 /// closed exactly like the primary delivery path.
+// Consumed immediately by the attempt caller (see the allow
+// on generate_openrouter in openrouter.rs).
+#[allow(clippy::result_large_err)]
 async fn save_extra(
     config: &ImageGenToolConfig,
     model_id: &str,
@@ -748,6 +751,9 @@ pub(super) struct ImageAttempt<'a> {
 /// One `POST /images/generations` attempt (upstream
 /// `_generate_via_image_api`); retryable classifications mirror
 /// `_IMAGE_API_FALLBACK_STATUSES` plus timeout and empty-data.
+// Consumed immediately by generate_openrouter (see its allow
+// in openrouter.rs).
+#[allow(clippy::result_large_err)]
 pub(super) async fn attempt_image_model(
     attempt: ImageAttempt<'_>,
 ) -> Result<OpenRouterOutcome, OpenRouterFailure> {

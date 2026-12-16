@@ -223,6 +223,10 @@ fn billed_usage(payload: &Value) -> Option<Value> {
 /// Walks the resolved model chain, continuing only on the upstream
 /// retryable classifications (access-gated model, timeout, billed
 /// 200 with no image) and only while a next model remains.
+// The rich OpenRouterFailure crosses this boundary once per
+// generation and is consumed immediately by the payload layer;
+// boxing it would churn every caller for no runtime gain.
+#[allow(clippy::result_large_err)]
 pub(super) async fn generate_openrouter(
     config: &ImageGenToolConfig,
     endpoint: &ProviderEndpoint,
@@ -324,6 +328,8 @@ pub(super) async fn generate_openrouter(
 }
 
 /// One `/chat/completions` attempt for one chain model.
+// Consumed immediately by generate_openrouter (see its allow).
+#[allow(clippy::result_large_err)]
 async fn attempt_chat_model(
     config: &ImageGenToolConfig,
     base: &str,

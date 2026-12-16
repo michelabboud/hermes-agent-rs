@@ -5166,7 +5166,7 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
         {
             eprintln!(
                 "notice: mcp server '{name}' skipped: unknown transport '{}' in profile config.",
-                mcp_notice_text(&transport)
+                mcp_notice_text(transport)
             );
             continue;
         }
@@ -5329,7 +5329,7 @@ fn mcp_server_configs(config: Option<&serde_json::Value>) -> Vec<hermes_tools::M
             );
             continue;
         }
-        if mcp_config_has_unresolved_ref(&command) {
+        if mcp_config_has_unresolved_ref(command) {
             eprintln!(
                 "notice: mcp server '{name}' skipped: 'command' carries an environment reference the profile secret view did not resolve."
             );
