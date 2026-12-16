@@ -8908,6 +8908,10 @@ async fn run_btw_task(ctx: ChatContext, question: String, tx: mpsc::Sender<Strin
     let _ = tx.send(line).await;
 }
 
+// The /paste cluster below is only driven from the Linux
+// clipboard task; off Linux these items are compiled but
+// uncalled.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum PasteOutcome {
     Attached,
@@ -8917,6 +8921,7 @@ enum PasteOutcome {
 }
 
 /// Preferred Wayland clipboard image mimes, upstream order.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const WAYLAND_IMAGE_MIME_PREFERENCE: &[&str] = &[
     "image/png",
     "image/jpeg",
@@ -8925,6 +8930,7 @@ const WAYLAND_IMAGE_MIME_PREFERENCE: &[&str] = &[
     "image/webp",
 ];
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pick_wayland_mime(types: &[String]) -> Option<&'static str> {
     WAYLAND_IMAGE_MIME_PREFERENCE
         .iter()
@@ -8940,6 +8946,7 @@ fn find_on_path(program: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 async fn run_clip_command(
     program: &std::path::Path,
     args: &[&str],
@@ -8958,6 +8965,7 @@ async fn run_clip_command(
 /// Save the clipboard image to `dest` with explicit tool paths
 /// (testable without PATH mutation). Linux backends only.
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 async fn save_clipboard_image_with(
     dest: &std::path::Path,
     wl_paste: Option<&std::path::Path>,
@@ -9020,6 +9028,7 @@ async fn save_clipboard_image_with(
     PasteOutcome::NoTool
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn trimmed_owned(text: &str) -> String {
     text.trim().to_owned()
 }

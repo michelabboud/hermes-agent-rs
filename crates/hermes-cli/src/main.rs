@@ -22041,6 +22041,8 @@ fn port_env_snapshot() -> Vec<(String, String)> {
 }
 
 /// `/proc/<pid>/cmdline` with NULs flattened; `None` when unreadable.
+/// Only called from the Linux `/proc` scan below.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn read_cmdline_flat(pid: u32) -> Option<String> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(String::from_utf8_lossy(&bytes).replace('\0', " "))
@@ -22052,7 +22054,9 @@ fn read_cmdline_flat(pid: u32) -> Option<String> {
 /// argv proves nothing. Signal paths use
 /// [`hermes_daemon::pid_lock::argv_is_service`] on the
 /// unflattened argv; this flattened form serves the `/proc`
-/// scan discovery below.
+/// scan discovery below. Only called from the Linux `/proc`
+/// scan; unused elsewhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn cmdline_is_tui_gateway(cmdline: &str) -> bool {
     let mut tokens = cmdline.split_whitespace();
     let arg0_ok = tokens.next().is_some_and(|arg0| {

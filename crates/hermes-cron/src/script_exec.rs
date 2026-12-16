@@ -49,6 +49,8 @@ pub const SCRIPT_TIMEOUT_ENV: &str = "HERMES_CRON_SCRIPT_TIMEOUT";
 /// the truncation so a runaway script cannot exhaust memory.
 pub const MAX_SCRIPT_OUTPUT_BYTES: usize = 1_048_576;
 /// Grace between SIGTERM and SIGKILL when terminating a script tree.
+/// Only the Unix terminate path consumes it.
+#[cfg_attr(not(unix), allow(dead_code))]
 const TERMINATE_GRACE: Duration = Duration::from_millis(500);
 /// Poll cadence while waiting on the child / cancellation / deadline.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
