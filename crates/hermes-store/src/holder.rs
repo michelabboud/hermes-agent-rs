@@ -116,6 +116,10 @@ pub struct StoreHolder {
 /// unlocks and closes exactly one fd, acquired once for the
 /// whole patience loop in [`acquire_writer_lock`].
 struct OwnedWriterLock {
+    /// Held for the lock lifetime (RAII); the handle is read
+    /// only on Unix (flock / LOCK_UN in Drop), so non-Unix
+    /// builds would otherwise flag it dead.
+    #[cfg_attr(not(unix), allow(dead_code))]
     file: File,
 }
 

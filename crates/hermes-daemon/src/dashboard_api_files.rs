@@ -1343,7 +1343,9 @@ fn create_staged_upload_file(
             dir_handle.as_raw_fd(),
             c_name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            mode as libc::mode_t,
+            // Variadic mode argument must be c_uint (macOS
+            // mode_t is u16 and cannot pass through `...`).
+            mode as libc::c_uint,
         )
     };
     if fd < 0 {

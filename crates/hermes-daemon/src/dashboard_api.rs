@@ -4958,6 +4958,10 @@ pub async fn get_system_stats(State(state): State<DashboardState>) -> Response {
         .find_map(|l| l.strip_prefix("Threads:")?.trim().parse().ok())
         .unwrap_or(0);
     #[cfg(unix)]
+    // macOS statvfs blocks/free counts are u32 (Linux: u64), so
+    // the widening casts below are load-bearing there and
+    // identity here.
+    #[allow(clippy::unnecessary_cast)]
     let (disk_total, disk_free) = {
         use std::os::unix::ffi::OsStrExt as _;
         let root = root_of(&state);
@@ -4966,7 +4970,10 @@ pub async fn get_system_stats(State(state): State<DashboardState>) -> Response {
         let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
         if rc == 0 {
             let stat = unsafe { stat.assume_init() };
-            (stat.f_blocks * stat.f_frsize, stat.f_bfree * stat.f_frsize)
+            (
+                stat.f_blocks as u64 * stat.f_frsize as u64,
+                stat.f_bfree as u64 * stat.f_frsize as u64,
+            )
         } else {
             (0, 0)
         }
