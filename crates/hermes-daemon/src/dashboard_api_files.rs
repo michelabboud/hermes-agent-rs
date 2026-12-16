@@ -1285,6 +1285,25 @@ fn open_pinned_upload_parent(
     })
 }
 
+#[cfg(windows)]
+#[allow(dead_code)] // Windows production paths use the pinned-parent opener; tests call this directly.
+fn open_uploads_dir_handle(uploads: &Path) -> std::io::Result<UploadsDirHandle> {
+    if !uploads.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload directory path must be absolute",
+        ));
+    }
+    open_pinned_upload_parent(uploads, uploads, None, |_| {}).map_err(|response| {
+        let kind = match response.status() {
+            StatusCode::FORBIDDEN => std::io::ErrorKind::PermissionDenied,
+            StatusCode::NOT_FOUND => std::io::ErrorKind::NotFound,
+            _ => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(kind, "could not open upload directory")
+    })
+}
+
 #[cfg(not(any(unix, windows)))]
 fn open_pinned_upload_parent(
     root: &Path,

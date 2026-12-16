@@ -1086,6 +1086,8 @@ fn gateway_spawn_plan(exe: &Path, home: &Path, env: Vec<(String, String)>) -> Sp
 /// Dashboard-restart helper plan: detached `sh` waits for `target_pid`
 /// (this daemon) to exit, then execs the same binary with the same env.
 /// The PID lock is free by then, so the new instance takes it cleanly.
+/// Off Unix there is no wait-for-exit helper, so `target_pid` is unused.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn dashboard_restart_plan(
     exe: &Path,
     home: &Path,

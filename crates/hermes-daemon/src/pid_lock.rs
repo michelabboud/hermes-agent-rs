@@ -72,27 +72,70 @@ pub fn current_pid_record(home: &Path) -> PidRecord {
 /// True when `pid` names a live process. Uses `kill(pid, 0)`:
 /// success or `EPERM` (exists, owned by someone else) means alive;
 /// `ESRCH` means dead. PID 0 and negative-as-u32 wraparounds are dead.
+/// Windows probes with `OpenProcess`, the native existence check.
 pub fn pid_is_live(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // SAFETY: kill(2) with signal 0 is a pure existence probe; it
-    // sends nothing. pid fits in libc::pid_t for any realistic pid.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if !exists {
-        return false;
-    }
-    // A zombie child still answers kill(pid, 0) but is finished:
-    // dashboard-spawned actions would otherwise poll as running
-    // forever. Linux: state Z/X in /proc/<pid>/stat means dead.
-    #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        && proc_state_is_dead(&stat)
+    #[cfg(unix)]
     {
-        return false;
+        // SAFETY: kill(2) with signal 0 is a pure existence probe; it
+        // sends nothing. pid fits in libc::pid_t for any realistic pid.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !exists {
+            return false;
+        }
+        // A zombie child still answers kill(pid, 0) but is finished:
+        // dashboard-spawned actions would otherwise poll as running
+        // forever. Linux: state Z/X in /proc/<pid>/stat means dead.
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && proc_state_is_dead(&stat)
+        {
+            return false;
+        }
+        true
     }
-    true
+    #[cfg(windows)]
+    {
+        windows_pid_is_live(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Windows existence probe: `OpenProcess` succeeds for a live
+/// process; `ERROR_ACCESS_DENIED` also means the process exists
+/// (protected or another user's), mirroring the Unix `EPERM` case.
+#[cfg(windows)]
+fn windows_pid_is_live(pid: u32) -> bool {
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    // SAFETY: plain probe with no access beyond query-limited; the
+    // returned handle is closed immediately on success.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: GetLastError has no preconditions.
+        let error = unsafe { GetLastError() };
+        error == ERROR_ACCESS_DENIED
+    } else {
+        // SAFETY: handle came from OpenProcess just above.
+        unsafe { CloseHandle(handle) };
+        true
+    }
 }
 
 /// True when a `/proc/<pid>/stat` line's state field (first token
@@ -284,6 +327,8 @@ pub enum SignalDelivery {
 /// when pidfd is unavailable (old kernel, non-Linux) it falls
 /// back to `kill(2)` immediately after verification (see
 /// [`SignalDelivery::KillFallback`] for the residual).
+/// Windows has no SIGTERM/SIGKILL equivalent, so both terminate
+/// the verified process unconditionally via `TerminateProcess`.
 /// Returns `None` — signalling nothing — when the tuple does
 /// not re-verify or delivery fails.
 pub fn signal_verified(identity: &ProcIdentity, signal: i32) -> Option<SignalDelivery> {
@@ -294,10 +339,50 @@ pub fn signal_verified(identity: &ProcIdentity, signal: i32) -> Option<SignalDel
     if ProcIdentity::capture_settled(identity.pid).as_ref() != Some(identity) {
         return None;
     }
-    // SAFETY: pid is the re-verified identity's pid; `signal`
-    // is the caller's SIGTERM/SIGKILL-class signal number.
-    let rc = unsafe { libc::kill(identity.pid as libc::pid_t, signal) };
-    (rc == 0).then_some(SignalDelivery::KillFallback)
+    #[cfg(unix)]
+    {
+        // SAFETY: pid is the re-verified identity's pid; `signal`
+        // is the caller's SIGTERM/SIGKILL-class signal number.
+        let rc = unsafe { libc::kill(identity.pid as libc::pid_t, signal) };
+        (rc == 0).then_some(SignalDelivery::KillFallback)
+    }
+    #[cfg(windows)]
+    {
+        windows_terminate(identity.pid, signal).then_some(SignalDelivery::KillFallback)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = signal;
+        None
+    }
+}
+
+/// Windows delivery for [`signal_verified`]: terminate the
+/// re-verified process. `signal` becomes the exit code; Windows
+/// has no graceful/forced signal distinction to preserve.
+#[cfg(windows)]
+fn windows_terminate(pid: u32, signal: i32) -> bool {
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn TerminateProcess(h_process: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    // SAFETY: pid is the caller-re-verified identity's pid; the
+    // handle is closed on every path after a successful open.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: handle came from OpenProcess just above.
+    let terminated = unsafe { TerminateProcess(handle, signal as u32) } != 0;
+    // SAFETY: handle came from OpenProcess just above.
+    unsafe { CloseHandle(handle) };
+    terminated
 }
 
 /// Linux pidfd delivery: `Some(Some(Pidfd))` on delivery,
