@@ -4252,7 +4252,11 @@ fn parse_trigger_body(body: &axum::body::Bytes) -> Result<Option<String>, Respon
 /// platform check -> preflight (missing key refuses 409 before
 /// any claim) -> skill assembly + tiered prompt scan
 /// (400 when blocked, nothing claimed) -> CAS claim -> turn ->
-/// settle. Refusal semantics mirror the CLI's manual run:
+/// settle. The runner carries only the job's own profile delivery
+/// registry (never the root/default one); with none stored for
+/// that home a non-local job stays unwired. While the gateway is
+/// draining, new runs refuse before any claim. Refusal semantics
+/// mirror the CLI's manual run:
 /// non-local delivery is 501 naming the platform, paused or
 /// already-running is 409; every refusal carries
 /// `executed: false`. A wrong-type `prompt`/`payload` field is
@@ -4284,6 +4288,16 @@ pub async fn trigger_cron_job(
         Ok(found) => found,
         Err(e) => return trigger_envelope(e).await,
     };
+    // Draining rejects new runs before any claim: no attempt is
+    // booked and nothing is delivered (the estop-shaped 409 in
+    // this handler's refusal envelope).
+    if state.gateway_state() == crate::state::STATE_DRAINING {
+        return trigger_refusal(
+            StatusCode::CONFLICT,
+            "cron_draining",
+            "gateway is draining; cron run not started, nothing claimed".to_owned(),
+        );
+    }
     let port = state.cron_turn_port().unwrap_or_else(|| {
         crate::cron_ticker::production_port(
             &root_of(&state),
@@ -4292,6 +4306,14 @@ pub async fn trigger_cron_job(
         )
     });
     let runner = hermes_cron::AgentCronRunner::new(port, "hermes-daemon-dashboard");
+    // Attach only the job's own profile registry. No exact home
+    // match leaves the runner unconfigured (non-local jobs then
+    // refuse 501 in `run_manual`); the root/default registry is
+    // never borrowed for another profile.
+    let runner = match state.deliveries(&home) {
+        Some(registry) => runner.with_delivery_registry(registry),
+        None => runner,
+    };
     match runner
         .run_manual(&home, &job, extra.as_deref(), &jiff::ZonedDateTime::now())
         .await
@@ -5191,6 +5213,62 @@ mod tests {
         }
     }
 
+    /// Recording cron delivery adapter for dashboard trigger tests:
+    /// every receipt is appended verbatim so a test can prove which
+    /// profile registry (and only that one) delivered the output.
+    struct RecordingDelivery {
+        platform: String,
+        receipts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_cron::CronDelivery for RecordingDelivery {
+        fn platform(&self) -> &str {
+            &self.platform
+        }
+        async fn deliver(
+            &self,
+            job: &hermes_cron::Job,
+            text: &str,
+            attempt_id: &str,
+        ) -> Result<String, String> {
+            let receipt = format!("{}:{}:{}:{}", self.platform, job.id, attempt_id, text);
+            self.receipts
+                .lock()
+                .expect("receipts lock")
+                .push(receipt.clone());
+            Ok(receipt)
+        }
+    }
+
+    fn recording_registry(
+        platform: &str,
+        receipts: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Arc<hermes_cron::CronDeliveryRegistry> {
+        let mut registry = hermes_cron::CronDeliveryRegistry::new();
+        registry.register(Arc::new(RecordingDelivery {
+            platform: platform.to_owned(),
+            receipts,
+        }));
+        Arc::new(registry)
+    }
+
+    /// Create one telegram job in the `work` profile home and return
+    /// (work_home, job_id).
+    fn create_work_chat_job(dir: &Path) -> (PathBuf, String) {
+        let work_home = dir.join("profiles").join("work");
+        std::fs::create_dir_all(&work_home).expect("mkdir work profile");
+        let store = hermes_cron::CronStore::open(&work_home.join("cron.db")).expect("work store");
+        let mut input =
+            hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(30).unwrap(), "ping");
+        input.platform = "telegram".into();
+        input.target = "chat-9".into();
+        let created = store
+            .create_job(&input, &jiff::ZonedDateTime::now())
+            .expect("work job");
+        (work_home, created.id)
+    }
+
     async fn body_json(resp: Response) -> Value {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -5910,6 +5988,126 @@ mod tests {
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
         let _ = body_json(resp).await;
+    }
+
+    #[tokio::test]
+    async fn dashboard_chat_trigger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort::ok()));
+        let (work_home, id) = create_work_chat_job(dir.path());
+        let work_receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let default_receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The default/root registry must never be borrowed for the
+        // work profile: wire both, then prove only work delivered.
+        state.set_deliveries(
+            dir.path(),
+            recording_registry("telegram", default_receipts.clone()),
+        );
+        state.set_deliveries(
+            &work_home,
+            recording_registry("telegram", work_receipts.clone()),
+        );
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger?profile=work")),
+            AxPath(id.clone()),
+            trigger_bytes(json!({})),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["executed"], true, "trigger body: {body}");
+        assert_eq!(body["success"], true, "trigger body: {body}");
+        let work = work_receipts.lock().expect("work receipts");
+        assert_eq!(work.len(), 1, "exactly one work receipt: {work:?}");
+        assert!(
+            work[0].contains(&id) && work[0].contains("manual ran"),
+            "work receipt names job and output: {}",
+            work[0]
+        );
+        drop(work);
+        assert!(
+            default_receipts
+                .lock()
+                .expect("default receipts")
+                .is_empty(),
+            "default/root registry must not be borrowed for work"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_chat_unwired() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort::ok()));
+        let (work_home, id) = create_work_chat_job(dir.path());
+        // Only the default/root registry is wired; the work profile
+        // has no registry stored, so the runner stays unconfigured
+        // and must never borrow the root registry.
+        let default_receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        state.set_deliveries(
+            dir.path(),
+            recording_registry("telegram", default_receipts.clone()),
+        );
+        assert!(state.deliveries(&work_home).is_none());
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger?profile=work")),
+            AxPath(id.clone()),
+            trigger_bytes(json!({})),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"], "cron_delivery_not_wired", "{body}");
+        assert_eq!(body["executed"], false, "{body}");
+        assert!(
+            default_receipts
+                .lock()
+                .expect("default receipts")
+                .is_empty(),
+            "root registry must not be borrowed for work"
+        );
+        let store = hermes_cron::CronStore::open(&work_home.join("cron.db")).expect("work store");
+        assert!(
+            store.list_attempts(&id).expect("attempts").is_empty(),
+            "unwired trigger must not claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_chat_draining() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        state.set_cron_turn_port(Arc::new(FakeTriggerPort::ok()));
+        let (work_home, id) = create_work_chat_job(dir.path());
+        let work_receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        state.set_deliveries(
+            &work_home,
+            recording_registry("telegram", work_receipts.clone()),
+        );
+        state.set_gateway_state(crate::state::STATE_DRAINING);
+        let resp = trigger_cron_job(
+            State(state.clone()),
+            uri(&format!("/api/cron/jobs/{id}/trigger?profile=work")),
+            AxPath(id.clone()),
+            trigger_bytes(json!({})),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"], "cron_draining", "{body}");
+        assert_eq!(body["executed"], false, "{body}");
+        assert!(
+            work_receipts.lock().expect("work receipts").is_empty(),
+            "draining trigger must not deliver"
+        );
+        let store = hermes_cron::CronStore::open(&work_home.join("cron.db")).expect("work store");
+        assert!(
+            store.list_attempts(&id).expect("attempts").is_empty(),
+            "draining trigger must not claim"
+        );
     }
 
     #[tokio::test]

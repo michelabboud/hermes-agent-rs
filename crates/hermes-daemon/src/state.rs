@@ -81,6 +81,12 @@ pub struct RuntimeState {
     /// trigger and ticker paths (production builds the real
     /// agent-turn port; tests substitute a fake).
     cron_turn_port: Mutex<Option<std::sync::Arc<dyn hermes_cron::CronTurnPort>>>,
+    /// Per-profile cron delivery registries, keyed like
+    /// `platforms_by_home` (canonical home). The dashboard trigger
+    /// attaches only the registry stored for the job's own home;
+    /// a profile with none stored stays unconfigured and never
+    /// borrows another profile's registry.
+    cron_deliveries: Mutex<BTreeMap<String, std::sync::Arc<hermes_cron::CronDeliveryRegistry>>>,
     /// Process env captured once at daemon startup (transport
     /// keys only). `serve_daemon` replaces the default capture
     /// with the one Arc shared by every driver; the dashboard
@@ -117,6 +123,7 @@ impl RuntimeState {
             scheduler_active: AtomicBool::new(false),
             python_root: Mutex::new(None),
             cron_turn_port: Mutex::new(None),
+            cron_deliveries: Mutex::new(BTreeMap::new()),
             env_snapshot: Mutex::new(std::sync::Arc::new(
                 hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
             )),
@@ -338,6 +345,34 @@ impl RuntimeState {
             .cron_turn_port
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(port);
+    }
+
+    /// Store the cron delivery registry for the profile owning
+    /// `home`, under its canonical home key. Boot supplies the
+    /// same Arc the ticker uses for that profile.
+    pub fn set_deliveries(
+        &self,
+        home: &std::path::Path,
+        registry: std::sync::Arc<hermes_cron::CronDeliveryRegistry>,
+    ) {
+        self.cron_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(inflight_home_key(home), registry);
+    }
+
+    /// The cron delivery registry stored for the profile owning
+    /// `home`, when one was set. A profile with no stored
+    /// registry reads `None`; it never borrows another profile's.
+    pub fn deliveries(
+        &self,
+        home: &std::path::Path,
+    ) -> Option<std::sync::Arc<hermes_cron::CronDeliveryRegistry>> {
+        self.cron_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&inflight_home_key(home))
+            .cloned()
     }
 
     /// Snapshot of the platform state map.
