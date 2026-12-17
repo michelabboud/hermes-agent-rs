@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::types::{Task, TaskEvent, TaskRun, TaskStatus};
 
+pub mod issues;
+
 /// One active distress signal on a task (Python `Diagnostic`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Diagnostic {
@@ -37,9 +39,23 @@ pub struct DiagnosticAction {
 /// `DEFAULT_CONFIG` plus the triage aux status booleans).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiagConfig {
-    pub failure_threshold: i64,
+    /// Primary failure threshold; `None` means unset (Python
+    /// `_failure_threshold` is presence-based: a present primary, even
+    /// `0`, wins over the legacy alias).
+    pub failure_threshold: Option<i64>,
+    /// Legacy alias for `failure_threshold` (Python
+    /// `spawn_failure_threshold`); used only when the primary is unset.
+    pub spawn_failure_threshold: Option<i64>,
+    /// Dispatcher consecutive-failure budget; `0` means unset, in which
+    /// case it falls back to the effective threshold. When neither
+    /// threshold field is set, the threshold derives from this value
+    /// (Python `compute_task_diagnostics`), defaulting to the
+    /// `DEFAULT_CONFIG` threshold of 2 when unset here too.
+    pub failure_limit: i64,
     pub crash_threshold: i64,
     pub blocked_stale_hours: i64,
+    pub block_cycle_threshold: i64,
+    pub block_cycle_window_seconds: i64,
     pub stranded_threshold_seconds: i64,
     pub stale_running_grace_seconds: i64,
     pub auto_decompose: bool,
@@ -52,9 +68,13 @@ pub struct DiagConfig {
 impl Default for DiagConfig {
     fn default() -> Self {
         Self {
-            failure_threshold: 2,
+            failure_threshold: None,
+            spawn_failure_threshold: None,
+            failure_limit: 0,
             crash_threshold: 2,
             blocked_stale_hours: 24,
+            block_cycle_threshold: 3,
+            block_cycle_window_seconds: 86_400,
             stranded_threshold_seconds: 1800,
             stale_running_grace_seconds: 3600,
             auto_decompose: true,
@@ -491,6 +511,54 @@ pub fn graph_and_liveness(input: &DiagInput<'_>) -> Vec<Diagnostic> {
             out.push(d);
         }
     }
+    out
+}
+
+/// Python `_RULES` order: the final tie-breaker after severity and
+/// `last_seen_at` (Python's sort is stable over this order).
+const RULE_KIND_ORDER: [&str; 11] = [
+    "hallucinated_cards",
+    "triage_aux_unavailable",
+    "prose_phantom_refs",
+    "repeated_failures",
+    "repeated_crashes",
+    "review_dependency_deadlock",
+    "running_with_open_parents",
+    "stuck_in_blocked",
+    "block_unblock_cycling",
+    "stranded_in_ready",
+    "stale_running",
+];
+
+fn severity_rank(severity: &str) -> i64 {
+    match severity {
+        "critical" => 2,
+        "error" => 1,
+        "warning" => 0,
+        _ => -1,
+    }
+}
+
+fn rule_index(kind: &str) -> usize {
+    RULE_KIND_ORDER
+        .iter()
+        .position(|k| *k == kind)
+        .unwrap_or(RULE_KIND_ORDER.len())
+}
+
+/// Run every rule for one task (Python `compute_task_diagnostics`):
+/// critical first, then error, warning; ties broken by most-recent
+/// `last_seen_at`, then exact `_RULES` order. Pure over recorded facts.
+pub fn compute_task_diagnostics(input: &DiagInput<'_>) -> Vec<Diagnostic> {
+    let mut out = issues::event_issues(input);
+    out.extend(issues::failure_issues(input));
+    out.extend(graph_and_liveness(input));
+    out.sort_by(|a, b| {
+        severity_rank(&b.severity)
+            .cmp(&severity_rank(&a.severity))
+            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            .then_with(|| rule_index(&a.kind).cmp(&rule_index(&b.kind)))
+    });
     out
 }
 
