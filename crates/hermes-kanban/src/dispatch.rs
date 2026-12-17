@@ -51,7 +51,7 @@
 use crate::db::KanbanDb;
 use crate::error::KanbanResult;
 use crate::kernel::{DEFAULT_CLAIM_TTL_SECONDS, DEFAULT_FAILURE_LIMIT};
-use crate::types::{BlockKind, CompleteOpts, FailureDisposition, RecordFailure, TaskStatus};
+use crate::types::{BlockKind, CompleteOpts, FailureDisposition, RecordFailure, Task, TaskStatus};
 
 /// Exit codes with special booking (Python `KANBAN_*_EXIT_CODE`).
 pub const RATE_LIMIT_EXIT_CODE: i32 = 75;
@@ -254,6 +254,25 @@ pub struct TickCaps {
     pub max_in_progress_per_profile: Option<usize>,
 }
 
+/// Whether a `ready` task may be claimed by this tick, judged by
+/// the caller before any cap accounting or claim (the kernel owns
+/// no roster or profile knowledge). [`DispatchEligibility::Unassigned`]
+/// and [`DispatchEligibility::Nonspawnable`] rows are reported in
+/// [`TickResult::skipped_unassigned`] /
+/// [`TickResult::skipped_nonspawnable`] and never claimed, never
+/// consume spawn budget, and never enter per-profile cap bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DispatchEligibility {
+    /// Caller resolved the assignee; the card may claim normally.
+    Eligible,
+    /// No assignee yet. A daemon may apply its configured default
+    /// (see `KanbanDb::assign_ready_default`) before a real tick;
+    /// a dry preview only reports the candidate.
+    Unassigned,
+    /// Assignee names no spawnable profile (unknown/external).
+    Nonspawnable,
+}
+
 /// Dispatcher configuration for one board database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dispatcher {
@@ -291,6 +310,7 @@ impl Dispatcher {
     /// never invoked: the result previews would-promote,
     /// would-reclaim, and would-spawn under the same budgets
     /// (see module docs for the preview semantics).
+    /// Every card is eligible, preserving the pre-policy behavior.
     pub fn tick_with_caps(
         &self,
         db: &KanbanDb,
@@ -299,8 +319,32 @@ impl Dispatcher {
         caps: &TickCaps,
         dry_run: bool,
     ) -> KanbanResult<TickResult> {
+        self.tick_with_policy(db, worker, now, caps, dry_run, &|_| {
+            DispatchEligibility::Eligible
+        })
+    }
+
+    /// One tick with host/per-profile caps, optional dry-run, and a
+    /// caller eligibility predicate. The predicate runs before cap
+    /// accounting and before any claim in both the real loop and
+    /// the dry-run preview loop: `Unassigned` / `Nonspawnable`
+    /// cards land in the result's skipped vectors, consume no
+    /// budget, and are never claimed. Cap bookkeeping therefore
+    /// tracks eligible actual assignees only. With
+    /// `dry_run = true` nothing is written (skipped cards are the
+    /// read-only candidates a daemon may resolve a default
+    /// assignee for) and `worker` is never invoked.
+    pub fn tick_with_policy(
+        &self,
+        db: &KanbanDb,
+        worker: &dyn WorkerFn,
+        now: i64,
+        caps: &TickCaps,
+        dry_run: bool,
+        eligibility: &dyn Fn(&Task) -> DispatchEligibility,
+    ) -> KanbanResult<TickResult> {
         if dry_run {
-            return self.dry_tick(db, now, caps);
+            return self.dry_tick(db, now, caps, eligibility);
         }
         let mut result = TickResult::default();
         result.promoted += db.recompute_ready(self.failure_limit, now)?;
@@ -315,14 +359,23 @@ impl Dispatcher {
             let remaining = (host_cap as i64).saturating_sub(accounted);
             budget = budget.min(remaining);
         }
-        if budget <= 0 {
-            result.running_after = running;
-            return Ok(result);
-        }
         let mut per_profile_running = running_by_assignee(db)?;
         let ready = db.list_tasks(Some(TaskStatus::Ready), None)?;
         let mut spawned: i64 = 0;
         for task in ready {
+            // Eligibility first: skipped cards are reported and
+            // consume neither spawn budget nor per-profile cap.
+            match eligibility(&task) {
+                DispatchEligibility::Eligible => {}
+                DispatchEligibility::Unassigned => {
+                    result.skipped_unassigned.push(task.id.clone());
+                    continue;
+                }
+                DispatchEligibility::Nonspawnable => {
+                    result.skipped_nonspawnable.push(task.id.clone());
+                    continue;
+                }
+            }
             if spawned >= budget {
                 break;
             }
@@ -379,6 +432,21 @@ impl Dispatcher {
             };
             let outcome = worker.run(&ctx);
             self.book(db, &claim.task_id, claim.run_id, &outcome, now, &mut result)?;
+            // Receipt from the owned run state after booking: the
+            // stored outcome of this claim's run, when booking
+            // closed it. Bounded newest-row lookup (never a full
+            // history scan); a receipt-read failure skips only
+            // this receipt and never aborts the tick after a
+            // successful booking.
+            let booked_outcome = match db.latest_run(&claim.task_id) {
+                Ok(Some(run)) if run.id == claim.run_id => run.outcome,
+                _ => None,
+            };
+            if let Some(outcome) = booked_outcome {
+                result
+                    .receipts
+                    .push((claim.task_id.clone(), claim.run_id, outcome));
+            }
         }
         result.running_after = db.count_status(TaskStatus::Running)?;
         Ok(result)
@@ -550,7 +618,13 @@ impl Dispatcher {
     /// claim, in dispatch order. Tasks a real tick would first
     /// promote are not previewed as spawns — the preview is a
     /// snapshot of the board as read, with zero writes.
-    fn dry_tick(&self, db: &KanbanDb, now: i64, caps: &TickCaps) -> KanbanResult<TickResult> {
+    fn dry_tick(
+        &self,
+        db: &KanbanDb,
+        now: i64,
+        caps: &TickCaps,
+        eligibility: &dyn Fn(&Task) -> DispatchEligibility,
+    ) -> KanbanResult<TickResult> {
         let mut result = TickResult {
             dry_run: true,
             ..TickResult::default()
@@ -610,10 +684,23 @@ impl Dispatcher {
             let accounted = running + caps.host_running_other_boards.max(0);
             budget = budget.min((host_cap as i64).saturating_sub(accounted));
         }
-        if budget > 0 {
+        {
             let mut per_profile_running = running_by_assignee(db)?;
             let ready = db.list_tasks(Some(TaskStatus::Ready), None)?;
             for task in &ready {
+                // Same eligibility-first filtering as the real loop;
+                // skipped cards consume no preview budget.
+                match eligibility(task) {
+                    DispatchEligibility::Eligible => {}
+                    DispatchEligibility::Unassigned => {
+                        result.skipped_unassigned.push(task.id.clone());
+                        continue;
+                    }
+                    DispatchEligibility::Nonspawnable => {
+                        result.skipped_nonspawnable.push(task.id.clone());
+                        continue;
+                    }
+                }
                 if budget <= 0 {
                     break;
                 }
@@ -710,4 +797,69 @@ pub struct TickResult {
     /// Rows deferred by `kanban.max_in_progress_per_profile`:
     /// `(task_id, assignee, current_running_for_assignee)`.
     pub skipped_per_profile_capped: Vec<(String, String, i64)>,
+    /// `ready` task ids the eligibility predicate returned
+    /// [`DispatchEligibility::Unassigned`] for, in dispatch order.
+    /// In a dry preview these are the read-only candidates for a
+    /// resolved default assignee.
+    pub skipped_unassigned: Vec<String>,
+    /// `ready` task ids the eligibility predicate returned
+    /// [`DispatchEligibility::Nonspawnable`] for, in dispatch order.
+    pub skipped_nonspawnable: Vec<String>,
+    /// Per-tick receipts `(task_id, run_id, outcome)` populated
+    /// from the owned run state after booking each claimed run.
+    /// Empty for dry previews and for runs booking left open.
+    pub receipts: Vec<(String, i64, String)>,
+}
+
+/// Default-assignment CAS used by daemon drivers before a real
+/// tick (see [`Dispatcher::tick_with_policy`]): apply the
+/// configured default profile to one still-unassigned `ready`
+/// card. The daemon decides which eligible cards have no assignee;
+/// this kernel operation only wins the race against a still-
+/// unassigned `ready` row, so a manually assigned (or already
+/// default-assigned, or no-longer-ready) card is never overwritten.
+impl KanbanDb {
+    /// Set `profile` as the assignee of `task_id` iff the row is
+    /// still `ready` with no assignee, recording the `assigned`
+    /// event in the same transaction (mirroring
+    /// `KanbanDb::assign_task`'s changed-assignee bookkeeping:
+    /// failure streak reset). Returns `Ok(false)` when the CAS
+    /// loses — already assigned, not `ready`, or missing.
+    pub fn assign_ready_default(
+        &self,
+        task_id: &str,
+        profile: &str,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let profile = profile.trim().to_lowercase();
+        if profile.is_empty() {
+            return Err(crate::error::KanbanError::InvalidInput(
+                "default assignee must not be empty".into(),
+            ));
+        }
+        self.write_txn(|tx| {
+            let n = tx.execute(
+                "UPDATE tasks SET assignee = ?1, consecutive_failures = 0, \
+                    last_failure_error = NULL \
+                 WHERE id = ?2 AND status = 'ready' AND assignee IS NULL",
+                rusqlite::params![profile, task_id],
+            )?;
+            if n == 1 {
+                crate::db::append_event(
+                    tx,
+                    task_id,
+                    "assigned",
+                    Some(serde_json::json!({
+                        "assignee": profile,
+                        "from": Option::<String>::None,
+                    })),
+                    None,
+                    now,
+                )?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
 }

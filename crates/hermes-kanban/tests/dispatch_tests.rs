@@ -623,3 +623,229 @@ fn dry_run_tick_previews_without_writing_or_running() {
         .sum();
     assert_eq!(events_after, events_before);
 }
+
+#[test]
+fn dashboard_tick_filters_before_claim_and_preview() {
+    use hermes_kanban::dispatch::DispatchEligibility;
+
+    let (_dir, db, _path) = open_temp();
+    let mk = |title: &str, assignee: Option<&str>, now: i64| {
+        db.create_task(
+            &CreateTask {
+                title: title.to_string(),
+                assignee: assignee.map(str::to_string),
+                ..Default::default()
+            },
+            now,
+        )
+        .expect("create")
+    };
+    // Dispatch order is created_at ASC: skipped rows come first, so a
+    // budget of 1 only reaches the eligible card if the skipped rows
+    // consumed no budget and were never claimed.
+    let unassigned = mk("needs assignee", None, T0);
+    let ghost = mk("unknown profile", Some("ghost"), T0 + 1);
+    let eligible = mk("alice job", Some("alice"), T0 + 2);
+
+    let ran: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ran2 = ran.clone();
+    let worker = move |ctx: &WorkerContext| {
+        ran2.lock().expect("lock").push(ctx.task_id.clone());
+        done_outcome()
+    };
+    let roster = ["alice"];
+    let eligibility = |task: &hermes_kanban::Task| match task.assignee.as_deref() {
+        None => DispatchEligibility::Unassigned,
+        Some(a) if roster.contains(&a) => DispatchEligibility::Eligible,
+        Some(_) => DispatchEligibility::Nonspawnable,
+    };
+    let dispatcher = Dispatcher {
+        max_concurrency: 1,
+        failure_limit: 2,
+        claim_ttl_seconds: 600,
+    };
+
+    // Dry preview: same filtering, no writes, worker never invoked.
+    let events_before: i64 = [&unassigned, &ghost, &eligible]
+        .iter()
+        .map(|t| db.list_events(&t.id).expect("events").len() as i64)
+        .sum();
+    let preview = dispatcher
+        .tick_with_policy(
+            &db,
+            &worker,
+            T0 + 10,
+            &TickCaps::default(),
+            true,
+            &eligibility,
+        )
+        .expect("dry tick_with_policy");
+    assert!(preview.dry_run, "{preview:?}");
+    assert_eq!(preview.skipped_unassigned, vec![unassigned.id.clone()]);
+    assert_eq!(preview.skipped_nonspawnable, vec![ghost.id.clone()]);
+    assert_eq!(
+        preview.would_spawn,
+        vec![(eligible.id.clone(), "alice".to_string())],
+        "{preview:?}"
+    );
+    assert_eq!(preview.receipts, Vec::<(String, i64, String)>::new());
+    assert_eq!(*ran.lock().expect("lock"), Vec::<String>::new());
+    for t in [&unassigned, &ghost, &eligible] {
+        assert_eq!(
+            db.get_task(&t.id).expect("get").expect("p").status,
+            TaskStatus::Ready,
+            "preview wrote {}",
+            t.title
+        );
+        assert!(
+            db.list_runs(&t.id).expect("runs").is_empty(),
+            "preview claimed {}",
+            t.title
+        );
+    }
+    let events_after: i64 = [&unassigned, &ghost, &eligible]
+        .iter()
+        .map(|id| db.list_events(&id.id).expect("events").len() as i64)
+        .sum();
+    assert_eq!(events_after, events_before, "preview wrote events");
+
+    // Real tick: only the eligible card is claimed and runs.
+    let r = dispatcher
+        .tick_with_policy(
+            &db,
+            &worker,
+            T0 + 11,
+            &TickCaps::default(),
+            false,
+            &eligibility,
+        )
+        .expect("tick_with_policy");
+    assert_eq!(r.spawned, 1, "{r:?}");
+    assert_eq!(r.done, 1, "{r:?}");
+    assert_eq!(r.skipped_unassigned, vec![unassigned.id.clone()]);
+    assert_eq!(r.skipped_nonspawnable, vec![ghost.id.clone()]);
+    assert_eq!(
+        *ran.lock().expect("lock"),
+        vec![eligible.id.clone()],
+        "worker invoked for a skipped card"
+    );
+    assert_eq!(
+        db.get_task(&unassigned.id).expect("get").expect("p").status,
+        TaskStatus::Ready
+    );
+    assert_eq!(
+        db.get_task(&ghost.id).expect("get").expect("p").status,
+        TaskStatus::Ready
+    );
+    assert_eq!(
+        db.get_task(&eligible.id).expect("get").expect("p").status,
+        TaskStatus::Done
+    );
+    // Receipt tuple carries the booked run outcome after booking.
+    let runs = db.list_runs(&eligible.id).expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        r.receipts,
+        vec![(eligible.id.clone(), runs[0].id, "completed".to_string())],
+        "{r:?}"
+    );
+}
+
+#[test]
+fn default_assignment_does_not_overwrite_race() {
+    let (_dir, db, _path) = open_temp();
+    let unassigned = create(&db, "default me");
+    let manual = db
+        .create_task(
+            &CreateTask {
+                title: "already bob".into(),
+                assignee: Some("bob".into()),
+                ..Default::default()
+            },
+            T0,
+        )
+        .expect("manual sibling");
+    // A todo child is not ready, so the default CAS must refuse it.
+    let blocked_child = db
+        .create_task(
+            &CreateTask {
+                title: "waiting child".into(),
+                parents: vec![unassigned.id.clone()],
+                ..Default::default()
+            },
+            T0,
+        )
+        .expect("child");
+
+    assert!(
+        db.assign_ready_default(&unassigned.id, "alice", T0 + 1)
+            .expect("assign default"),
+        "still-unassigned ready card takes the default"
+    );
+    let after = db.get_task(&unassigned.id).expect("get").expect("p");
+    assert_eq!(after.assignee.as_deref(), Some("alice"));
+    let assigned_events: Vec<_> = db
+        .list_events(&unassigned.id)
+        .expect("events")
+        .into_iter()
+        .filter(|e| e.kind == "assigned")
+        .collect();
+    assert_eq!(assigned_events.len(), 1, "{assigned_events:?}");
+    assert!(
+        assigned_events[0]
+            .payload
+            .as_deref()
+            .unwrap_or_default()
+            .contains("\"alice\""),
+        "assigned event payload: {:?}",
+        assigned_events[0].payload
+    );
+
+    // Race lost: a second default never overwrites the first winner.
+    assert!(
+        !db.assign_ready_default(&unassigned.id, "carol", T0 + 2)
+            .expect("second default"),
+        "already-assigned card refuses a second default"
+    );
+    assert_eq!(
+        db.get_task(&unassigned.id)
+            .expect("get")
+            .expect("p")
+            .assignee
+            .as_deref(),
+        Some("alice")
+    );
+
+    // Manually assigned sibling is untouched.
+    assert!(
+        !db.assign_ready_default(&manual.id, "alice", T0 + 3)
+            .expect("manual default"),
+        "manually assigned sibling refuses the default"
+    );
+    assert_eq!(
+        db.get_task(&manual.id)
+            .expect("get")
+            .expect("p")
+            .assignee
+            .as_deref(),
+        Some("bob")
+    );
+
+    // Non-ready and missing cards refuse without writing an assignee.
+    assert!(
+        !db.assign_ready_default(&blocked_child.id, "alice", T0 + 4)
+            .expect("child default"),
+        "todo card is not a ready default candidate"
+    );
+    assert_eq!(
+        db.get_task(&blocked_child.id)
+            .expect("get")
+            .expect("p")
+            .assignee,
+        None
+    );
+    assert!(
+        !db.assign_ready_default("t_missing0", "alice", T0 + 5)
+            .expect("missing default")
+    );
+}
