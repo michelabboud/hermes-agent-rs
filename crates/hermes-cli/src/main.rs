@@ -6078,6 +6078,307 @@ fn note_python_live_fallback(paths: &EffectivePaths) {
     );
 }
 
+/// Shared live-work state for the TUI dock and `/agents` roster:
+/// one [`hermes_tools::ProcessRegistry`] for the whole chat
+/// invocation plus the owning chat session of each process it
+/// started. Every turn's tool registry routes its
+/// `terminal(background=true)` starts and `process_manage` calls
+/// through this registry (see [`LiveWorkRegistry`]), so a process
+/// stays owned — and visible — across turns instead of dying
+/// with the per-turn registry that started it. Ownership is
+/// recorded at start time; rows without an owner are never shown
+/// as live (fail closed).
+pub(crate) struct LiveWorkShared {
+    registry: Arc<hermes_tools::ProcessRegistry>,
+    owners: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl LiveWorkShared {
+    pub(crate) fn new() -> Self {
+        Self {
+            registry: Arc::new(hermes_tools::ProcessRegistry::new()),
+            owners: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(crate) fn registry(&self) -> &Arc<hermes_tools::ProcessRegistry> {
+        &self.registry
+    }
+
+    /// Record which chat session owns `proc_id`.
+    pub(crate) fn claim(&self, proc_id: &str, session_id: &str) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        owners.insert(proc_id.to_owned(), session_id.to_owned());
+    }
+
+    /// Owning chat session of `proc_id`, when recorded.
+    pub(crate) fn owner_of(&self, proc_id: &str) -> Option<String> {
+        self.owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(proc_id)
+            .cloned()
+    }
+
+    /// Forget one process owner (it finished or was reaped).
+    pub(crate) fn release(&self, proc_id: &str) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        owners.remove(proc_id);
+    }
+
+    /// Drop owners whose process is no longer in the registry.
+    pub(crate) fn retain_live(&self, live_ids: &std::collections::HashSet<String>) {
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        owners.retain(|proc_id, _| live_ids.contains(proc_id));
+    }
+
+    /// Every process id owned by `session_id`, in id order.
+    pub(crate) fn owned_by(&self, session_id: &str) -> Vec<String> {
+        let owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut ids: Vec<String> = owners
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// Tool-registry decorator routing background-process tools
+/// through the invocation-shared [`LiveWorkShared`] registry.
+///
+/// The core builder registers `terminal`/`process_manage` over a
+/// fresh per-turn registry that dies (killing its children) when
+/// the turn ends, which no UI surface can observe. This decorator
+/// sits directly under the approval gate: foreground `terminal`
+/// and every other tool delegate untouched, while
+/// `terminal(background=true)` starts and all `process_manage`
+/// actions run against the shared registry, scoped to this
+/// turn's session — a session can poll, log, wait on, write to,
+/// or kill only processes it started; other sessions' ids answer
+/// the registry's `not_found` shape and `list` shows only its
+/// own rows. Malformed calls (non-object args, missing command
+/// or action) delegate to the inner registry so its refusals
+/// stay byte-identical.
+struct LiveWorkRegistry {
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    shared: Arc<LiveWorkShared>,
+    session_id: String,
+    base_dir: PathBuf,
+}
+
+fn live_work_registry(
+    ctx: &ChatContext,
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    base_dir: PathBuf,
+) -> Arc<dyn hermes_contracts::ToolRegistry> {
+    Arc::new(LiveWorkRegistry {
+        inner,
+        shared: ctx.live_work.clone(),
+        session_id: ctx.session_id.clone(),
+        base_dir,
+    })
+}
+
+/// `terminal`'s `truthy` background test (same shapes the
+/// handler itself accepts): bool true, non-empty string, or
+/// non-empty array.
+fn terminal_background_wanted(args: &serde_json::Value) -> bool {
+    match args.get("background") {
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        _ => false,
+    }
+}
+
+/// The `{content, is_error}` envelope `hermes-tools`' registry
+/// dispatch applies to handler outcomes (private there;
+/// replicated here because intercepted calls never pass through
+/// it): an object payload is hoisted beside `is_error`, an
+/// `error` key marks failure and doubles as `content`, a
+/// handler-reported failure payload is always an error.
+fn live_work_envelope(outcome: Result<serde_json::Value, serde_json::Value>) -> serde_json::Value {
+    let (payload, handler_failed) = match outcome {
+        Ok(payload) => (payload, false),
+        Err(payload) => (payload, true),
+    };
+    let is_error = handler_failed
+        || payload
+            .get("error")
+            .is_some_and(|error| !error.is_null() && error != &serde_json::Value::Bool(false));
+    let serde_json::Value::Object(mut map) = payload else {
+        return serde_json::json!({"content": payload, "is_error": is_error});
+    };
+    if is_error {
+        if !map.contains_key("content") {
+            let content = map.get("error").cloned().unwrap_or(serde_json::Value::Null);
+            map.insert("content".to_string(), content);
+        }
+        map.insert("is_error".to_string(), serde_json::Value::Bool(true));
+        return serde_json::Value::Object(map);
+    }
+    if map.contains_key("content") {
+        map.insert("is_error".to_string(), serde_json::Value::Bool(false));
+        serde_json::Value::Object(map)
+    } else {
+        serde_json::json!({"content": serde_json::Value::Object(map), "is_error": false})
+    }
+}
+
+#[async_trait::async_trait]
+impl hermes_contracts::ToolRegistry for LiveWorkRegistry {
+    fn register(&self, spec: hermes_contracts::ToolSpec) -> hermes_contracts::ContractsResult<()> {
+        self.inner.register(spec)
+    }
+
+    fn list(&self) -> Vec<hermes_contracts::ToolSpec> {
+        self.inner.list()
+    }
+
+    fn describe(&self, name: &str) -> Option<hermes_contracts::ToolSpec> {
+        self.inner.describe(name)
+    }
+
+    async fn dispatch(
+        &self,
+        call: hermes_contracts::ToolCall,
+    ) -> hermes_contracts::ContractsResult<serde_json::Value> {
+        let args = &call.arguments;
+        let object_args = args.is_object();
+        if object_args && call.name == "terminal" && terminal_background_wanted(args) {
+            let has_command = args
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|command| !command.is_empty());
+            if has_command {
+                let handler = hermes_tools::terminal_handler_with_processes(
+                    self.base_dir.clone(),
+                    self.shared.registry().clone(),
+                );
+                let outcome = match tokio::spawn(handler(args.clone())).await {
+                    Ok(result) => result,
+                    Err(join_error) => Err(serde_json::json!({
+                        "error": format!("Tool execution failed: {join_error}")
+                    })),
+                };
+                if let Ok(payload) = &outcome
+                    && let Some(proc_id) = payload
+                        .get("session_id")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    self.shared.claim(proc_id, &self.session_id);
+                }
+                return Ok(live_work_envelope(outcome));
+            }
+        }
+        if object_args && call.name == "process_manage" {
+            let action = args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(action) = action {
+                let registry = self.shared.registry().clone();
+                if action == "list" {
+                    let mut value = registry.list();
+                    if let Some(processes) =
+                        value.get("processes").and_then(serde_json::Value::as_array)
+                    {
+                        let live_ids: std::collections::HashSet<String> = processes
+                            .iter()
+                            .filter_map(|process| {
+                                process
+                                    .get("session_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .collect();
+                        self.shared.retain_live(&live_ids);
+                    }
+                    if let Some(processes) = value
+                        .get_mut("processes")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        let session_id = self.session_id.as_str();
+                        let shared = &self.shared;
+                        processes.retain(|process| {
+                            process
+                                .get("session_id")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|proc_id| {
+                                    shared.owner_of(proc_id).as_deref() == Some(session_id)
+                                })
+                        });
+                    }
+                    return Ok(live_work_envelope(Ok(value)));
+                }
+                let wanted = args
+                    .get("session_id")
+                    .map(|value| match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        serde_json::Value::Null => String::new(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                if wanted.is_empty() {
+                    // The payload answers the required-id error.
+                    let value = hermes_tools::process_manage_payload(&registry, args).await;
+                    return Ok(live_work_envelope(Ok(value)));
+                }
+                let bare = wanted.strip_prefix("proc_").unwrap_or(&wanted);
+                let matches: Vec<String> = self
+                    .shared
+                    .owned_by(&self.session_id)
+                    .into_iter()
+                    .filter(|proc_id| {
+                        proc_id == &wanted
+                            || proc_id.starts_with(&wanted)
+                            || proc_id
+                                .strip_prefix("proc_")
+                                .is_some_and(|rest| rest.starts_with(bare))
+                    })
+                    .collect();
+                let value = if matches.len() == 1 {
+                    let mut scoped = args.clone();
+                    if let Some(object) = scoped.as_object_mut() {
+                        object.insert(
+                            "session_id".to_owned(),
+                            serde_json::Value::String(matches[0].clone()),
+                        );
+                    }
+                    let payload = hermes_tools::process_manage_payload(&registry, &scoped).await;
+                    if payload.get("status").and_then(serde_json::Value::as_str)
+                        == Some("not_found")
+                    {
+                        self.shared.release(&matches[0]);
+                    }
+                    payload
+                } else {
+                    serde_json::json!({
+                        "status": "not_found",
+                        "error": format!("No process with ID {wanted}")
+                    })
+                };
+                return Ok(live_work_envelope(Ok(value)));
+            }
+        }
+        self.inner.dispatch(call).await
+    }
+}
+
 /// Everything one chat turn needs, resolved once per invocation.
 struct ChatContext {
     profile_name: String,
@@ -6167,6 +6468,10 @@ struct ChatContext {
     /// cloned contexts share the same `Arc` so one failed attempt
     /// cools down every later turn in this process.
     proactive_cooldown: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// Shared live-work registry + process ownership for the TUI
+    /// dock/roster; cloned contexts share the same `Arc` so
+    /// background processes stay owned across turns.
+    live_work: Arc<LiveWorkShared>,
 }
 
 fn build_chat_context(
@@ -6338,6 +6643,7 @@ fn build_prepared_chat_context(
         gate_workspace,
         workspace_selected: false,
         proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
+        live_work: Arc::new(LiveWorkShared::new()),
     })
 }
 
@@ -11767,6 +12073,16 @@ fn gated_registry(
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
     let base_dir = inner.base_dir().to_path_buf();
+    gated_registry_dyn(ctx, inner, base_dir, prompt, cancel)
+}
+
+fn gated_registry_dyn(
+    ctx: &ChatContext,
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    base_dir: PathBuf,
+    prompt: Arc<dyn hermes_security::ApprovalPrompt>,
+    cancel: Option<hermes_agent::CancellationToken>,
+) -> Arc<dyn hermes_contracts::ToolRegistry> {
     let mut registry = approval::GatedRegistry::new(
         inner,
         prompt,
@@ -11911,16 +12227,16 @@ async fn preloaded_prefix(ctx: &ChatContext, overrides: &ChatOverrides) -> Strin
 /// judge can never authorize a child turn no human is watching.
 /// Interactive parents keep the ordinary gate over cloned
 /// approval state with a `DenyPrompt` prompt surface.
-fn child_turn_registry(
+fn child_turn_registry_dyn(
     ctx: &ChatContext,
-    concrete: Arc<HermesToolRegistry>,
+    inner: Arc<dyn hermes_contracts::ToolRegistry>,
+    base_dir: PathBuf,
     unattended: bool,
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
     if unattended {
-        let base_dir = concrete.base_dir().to_path_buf();
         let mut gate = hermes_agent::turn_factory::DenyPromptRegistry::new_with_secrets(
-            concrete,
+            inner,
             ctx.profile_home.clone(),
             base_dir,
             &ctx.secrets,
@@ -11932,7 +12248,13 @@ fn child_turn_registry(
         }
         Arc::new(gate)
     } else {
-        gated_registry(ctx, concrete, Arc::new(hermes_security::DenyPrompt), cancel)
+        gated_registry_dyn(
+            ctx,
+            inner,
+            base_dir,
+            Arc::new(hermes_security::DenyPrompt),
+            cancel,
+        )
     }
 }
 
@@ -11940,7 +12262,7 @@ fn child_turn_registry(
 /// child turns withhold `DELEGATE_BLOCKED_TOOLS`; every other
 /// caller passes an empty slice) and the parent gate posture
 /// (`unattended=true` inherits the deny-prompt gate; see
-/// [`child_turn_registry`]). The deny decorator wraps the
+/// [`child_turn_registry_dyn`]). The deny decorator wraps the
 /// gated/filtered registry so denied tools are invisible to the
 /// child model and undispatched if called anyway.
 #[allow(clippy::too_many_arguments)]
@@ -12009,23 +12331,26 @@ async fn run_one_turn_inner_ex_result(
     // The child's own nested runners inherit THIS turn's posture
     // (`unattended`), so gate inheritance holds at every depth,
     // not just the first hop.
-    let gated = child_turn_registry(
+    let concrete = cli_tool_registry_with_runner_and_base_dir(
+        &ctx.skills_roots,
+        &ctx.profile_home,
+        ctx.store.clone(),
+        &ctx.session_id,
+        cron_turn_runner_for(ctx, depth, overrides, unattended),
+        delegate_turn_fn_for(ctx, depth, overrides, unattended),
+        Some(&ctx.secrets),
+        // Phase-2 cwd channel: a continued delegate child's
+        // context carries the stamped spawn cwd as its gate
+        // workspace (delegate_replay_turn); ordinary turns
+        // carry the canonical launch workspace, which is the
+        // process cwd the registry would use anyway.
+        ctx.gate_workspace.as_deref(),
+    )?;
+    let base_dir = concrete.base_dir().to_path_buf();
+    let gated = child_turn_registry_dyn(
         ctx,
-        cli_tool_registry_with_runner_and_base_dir(
-            &ctx.skills_roots,
-            &ctx.profile_home,
-            ctx.store.clone(),
-            &ctx.session_id,
-            cron_turn_runner_for(ctx, depth, overrides, unattended),
-            delegate_turn_fn_for(ctx, depth, overrides, unattended),
-            Some(&ctx.secrets),
-            // Phase-2 cwd channel: a continued delegate child's
-            // context carries the stamped spawn cwd as its gate
-            // workspace (delegate_replay_turn); ordinary turns
-            // carry the canonical launch workspace, which is the
-            // process cwd the registry would use anyway.
-            ctx.gate_workspace.as_deref(),
-        )?,
+        live_work_registry(ctx, concrete, base_dir.clone()),
+        base_dir,
         unattended,
         None,
     );
@@ -12393,11 +12718,12 @@ async fn run_one_turn_with_usage_depth(
             clarify_prompt
         },
     )?;
+    let base_dir = concrete.base_dir().to_path_buf();
+    let concrete = live_work_registry(ctx, concrete, base_dir.clone());
     let (registry, gate): (
         Arc<dyn hermes_contracts::ToolRegistry>,
         Option<Arc<hermes_agent::turn_factory::DenyPromptRegistry>>,
     ) = if unattended_gate {
-        let base_dir = concrete.base_dir().to_path_buf();
         let mut gate = hermes_agent::turn_factory::DenyPromptRegistry::new_with_secrets(
             concrete,
             ctx.profile_home.clone(),
@@ -12412,7 +12738,7 @@ async fn run_one_turn_with_usage_depth(
         (registry, Some(gate))
     } else {
         let registry = match approval_prompt {
-            Some(prompt) => gated_registry(ctx, concrete, prompt, cancel.clone()),
+            Some(prompt) => gated_registry_dyn(ctx, concrete, base_dir, prompt, cancel.clone()),
             None => concrete,
         };
         (registry, None)
@@ -25093,7 +25419,8 @@ mod tests {
             Some(&ctx.secrets),
         )
         .expect("concrete registry");
-        let registry = child_turn_registry(&ctx, concrete, true, None);
+        let base_dir = concrete.base_dir().to_path_buf();
+        let registry = child_turn_registry_dyn(&ctx, concrete, base_dir, true, None);
         let call = |name: &str, arguments: serde_json::Value| hermes_contracts::ToolCall {
             name: name.to_owned(),
             arguments,
@@ -25154,6 +25481,7 @@ mod tests {
             gate_workspace: None,
             workspace_selected: false,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
+            live_work: Arc::new(LiveWorkShared::new()),
         }
     }
 

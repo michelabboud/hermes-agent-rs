@@ -326,6 +326,11 @@ pub enum Action {
     /// external editor. The runner seeds the editor with the
     /// draft and replaces it only on a successful edit.
     ComposeDraft,
+    /// Ctrl+T: open the `/agents` roster (live work plus
+    /// history) without submitting or clearing the draft. The
+    /// runner runs the `/agents` body, which opens the roster
+    /// overlay (or reports an empty roster as a system line).
+    OpenAgentsRoster,
 }
 
 /// Runtime TUI palette a `/skin` repaints across surfaces
@@ -1008,6 +1013,10 @@ pub(crate) enum OverlayKind {
     /// Bare `/skills` catalog picker (values are resolver keys:
     /// the entry's root-relative dir path, never a typed path).
     Skills,
+    /// `/agents` roster (values are live process ids or
+    /// historical child-session ids). Enter shows read-only
+    /// detail in the transcript.
+    Agents,
 }
 
 /// `/details` visibility mode (upstream `details.ts` MODES).
@@ -1594,6 +1603,20 @@ pub struct App {
     /// Cached to-do snapshot for the active session, keyed by
     /// session id and monotonic revision.
     live_todo: Option<LiveTodoView>,
+    /// Shared live-work registry (runner boot; unit tests seed
+    /// it directly). Dock snapshots refresh from it on state
+    /// events (attach, resume, tool settle, turn finish, tick);
+    /// rendering never polls the registry.
+    live_work_shared: Option<Arc<crate::LiveWorkShared>>,
+    /// Cached live-work snapshot for one session: the processes
+    /// that session owns in the shared registry.
+    live_work: Option<LiveWorkView>,
+    /// Ctrl+R/F7 dock collapse: expanded shows one row per live
+    /// process; collapsed shows the running/total status line.
+    live_dock_collapsed: bool,
+    /// Roster rows behind the open `/agents` overlay, kept so
+    /// Enter can show detail without re-reading the store.
+    agents_roster: Vec<RosterRow>,
 }
 
 /// Cached live to-do snapshot (`load_session_todos` result for
@@ -1603,6 +1626,57 @@ struct LiveTodoView {
     session_id: String,
     revision: u64,
     items: Vec<crate::TodoItem>,
+}
+
+/// One owned background process in a live-work snapshot: the
+/// registry id, owning chat session, redacted one-line command
+/// label, live status, and elapsed seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveProcessRow {
+    pub(crate) proc_id: String,
+    pub(crate) session_id: String,
+    pub(crate) label: String,
+    pub(crate) status: String,
+    pub(crate) elapsed_secs: u64,
+}
+
+/// One historical delegated child session from the store (the
+/// pre-G8 `/agents` query row). History carries no live-runner
+/// evidence, so it never renders as live work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentHistoryRow {
+    pub(crate) id: String,
+    pub(crate) parent: String,
+    pub(crate) source: String,
+    pub(crate) messages: i64,
+    pub(crate) model: String,
+    pub(crate) title: String,
+}
+
+/// One `/agents` roster row: a live owned process or a
+/// historical delegated session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RosterRow {
+    Live(LiveProcessRow),
+    History(AgentHistoryRow),
+}
+
+/// Bounded roster snapshot for one active session: live rows
+/// owned by that session first, then historical child rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentsSnapshot {
+    pub(crate) rows: Vec<RosterRow>,
+    /// Live rows kept (owned by the active session).
+    pub(crate) live: usize,
+    /// Live rows still running.
+    pub(crate) running: usize,
+}
+
+/// Cached live-work snapshot for the active session (dock).
+#[derive(Debug, Clone)]
+struct LiveWorkView {
+    session_id: String,
+    rows: Vec<LiveProcessRow>,
 }
 
 /// Events from the `/wake` listener task into the run loop.
@@ -2137,6 +2211,10 @@ impl App {
             logo_cache: RefCell::new(None),
             todo_store: None,
             live_todo: None,
+            live_work_shared: None,
+            live_work: None,
+            live_dock_collapsed: false,
+            agents_roster: Vec::new(),
         }
     }
 
@@ -2159,6 +2237,7 @@ impl App {
     /// of busy time in the live loop via `TICK_MS`).
     pub fn tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
+        self.refresh_live_work_from_registry();
     }
 
     pub fn tick_count(&self) -> u64 {
@@ -2561,6 +2640,7 @@ impl App {
         // Turn finish refreshes the to-do card even when the
         // live event channel dropped the todo-tool update.
         self.refresh_live_todo_from_store();
+        self.refresh_live_work_from_registry();
     }
 
     /// Install the store backing the live to-do card (runner
@@ -2612,6 +2692,34 @@ impl App {
         }
     }
 
+    /// Install the shared live-work registry (runner boot;
+    /// unit tests seed it directly). No snapshot loads here:
+    /// callers refresh on attach/resume state events.
+    fn set_live_work(&mut self, shared: Arc<crate::LiveWorkShared>) {
+        self.live_work_shared = Some(shared);
+    }
+
+    /// Cache one session's live-work snapshot.
+    fn set_live_work_view(&mut self, session_id: &str, rows: Vec<LiveProcessRow>) {
+        self.live_work = Some(LiveWorkView {
+            session_id: session_id.to_owned(),
+            rows,
+        });
+    }
+
+    /// Refresh the dock snapshot for the active session from
+    /// the shared registry, when one is installed. Rows are
+    /// owned-only (fail closed); rendering never reads the
+    /// registry itself.
+    fn refresh_live_work_from_registry(&mut self) {
+        let Some(shared) = self.live_work_shared.clone() else {
+            return;
+        };
+        let session_id = self.session_id.clone();
+        let rows = live_process_rows(&shared, &session_id);
+        self.set_live_work_view(&session_id, rows);
+    }
+
     /// Fold one live streaming update into the in-flight rows:
     /// text fragments merge into the trailing text row, argument
     /// fragments append to the matching pending tool row.
@@ -2621,6 +2729,12 @@ impl App {
         // the cached card (even when tool rows are gated off).
         if matches!(&event, LiveEvent::ToolResult { name, .. } if name == "todo_list") {
             self.refresh_live_todo_from_store();
+        }
+        // Background starts and process polls land here: refresh
+        // the dock snapshot so new/exited work shows at once.
+        if matches!(&event, LiveEvent::ToolResult { name, .. } if name == "terminal" || name == "process_manage")
+        {
+            self.refresh_live_work_from_registry();
         }
         // tool_progress gating: Off drops tool rows entirely; New
         // keeps start/result but never accumulates argument tails.
@@ -4375,6 +4489,17 @@ impl App {
             KeyCode::Char('g' | 'G') if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
                 Action::ComposeDraft
             }
+            // Ctrl+R: collapse/expand the live-work dock. Focus
+            // (draft, cursor, detail row) is untouched; modal
+            // owners above (cards, setup, overlay, queue edit)
+            // keep first claim on their keys.
+            KeyCode::Char('r' | 'R') if ctrl => {
+                self.live_dock_collapsed = !self.live_dock_collapsed;
+                Action::None
+            }
+            // Ctrl+T: the runner opens the `/agents` roster; the
+            // draft is neither submitted nor cleared.
+            KeyCode::Char('t' | 'T') if ctrl => Action::OpenAgentsRoster,
             KeyCode::Char(_) if ctrl || key.modifiers.contains(KeyModifiers::ALT) => Action::None,
             KeyCode::Esc if plain_esc => {
                 if self.cron_starting.is_some() {
@@ -4526,6 +4651,11 @@ impl App {
             }
             KeyCode::PageDown => {
                 self.scroll_down();
+                Action::None
+            }
+            // F7: same dock toggle as Ctrl+R (upstream Ink).
+            KeyCode::F(7) => {
+                self.live_dock_collapsed = !self.live_dock_collapsed;
                 Action::None
             }
             KeyCode::Up if self.input.is_empty() && !self.queue.is_empty() => {
@@ -4764,6 +4894,7 @@ pub(crate) fn clone_context(ctx: &ChatContext) -> ChatContext {
         gate_workspace: ctx.gate_workspace.clone(),
         workspace_selected: ctx.workspace_selected,
         proactive_cooldown: ctx.proactive_cooldown.clone(),
+        live_work: ctx.live_work.clone(),
     }
 }
 
@@ -6863,6 +6994,468 @@ fn todo_item_depth(
     depth
 }
 
+/// Whether a `key=value` key names a credential the live-work
+/// dock must never display (token/secret/password-shaped keys,
+/// plus bare `key`/`auth` segments).
+fn work_key_is_secret(key: &str) -> bool {
+    let lowered = key
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '-'))
+        .to_lowercase();
+    const NEEDLES: [&str; 7] = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "api_key",
+        "apikey",
+    ];
+    if NEEDLES.iter().any(|needle| lowered.contains(needle)) {
+        return true;
+    }
+    lowered
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .any(|segment| segment == "key" || segment == "auth")
+}
+
+/// Redact credential-shaped text for live-work display: control
+/// characters flatten to spaces (one display line), the token
+/// after `Bearer`/`Authorization:` is masked, `key=value`
+/// secrets are masked, and URL userinfo passwords are masked.
+/// Process output and command text are untrusted display input;
+/// the raw values never reach a dock row, roster label, or
+/// detail tail.
+fn redact_work_text(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut mask_next = false;
+    for token in flat.split_whitespace() {
+        let lowered = token.to_lowercase();
+        let bare = lowered.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ',' | ';'));
+        if mask_next && bare != "bearer" {
+            out.push("[redacted]".to_owned());
+            mask_next = false;
+            continue;
+        }
+        if bare == "bearer"
+            || bare == "authorization:"
+            || bare == "authorization"
+            || bare == "authorization:bearer"
+        {
+            mask_next = true;
+            out.push(token.to_owned());
+            continue;
+        }
+        // Glued form: Authorization:Bearer<secret> with no space.
+        if token.is_ascii() && lowered.starts_with("authorization:bearer") && token.len() > 20 {
+            out.push(format!("{}[redacted]", &token[..20]));
+            continue;
+        }
+        // Secret-shaped key token (`--token`, `api_key`, `password:`):
+        // the value is the NEXT token.
+        let key_candidate = bare
+            .trim_start_matches('-')
+            .trim_end_matches([':', ',', ';']);
+        if !key_candidate.is_empty()
+            && !key_candidate.contains('=')
+            && work_key_is_secret(key_candidate)
+        {
+            mask_next = true;
+            out.push(token.to_owned());
+            continue;
+        }
+        if let Some(eq) = token.find('=') {
+            let (key, _) = token.split_at(eq);
+            if work_key_is_secret(key) {
+                out.push(format!("{}=[redacted]", &token[..eq]));
+                continue;
+            }
+        }
+        if let Some(scheme_end) = token.find("://") {
+            let rest = &token[scheme_end + 3..];
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            if let Some(at) = rest[..authority_end].find('@')
+                && at > 0
+            {
+                out.push(format!(
+                    "{}://[redacted]@{}",
+                    &token[..scheme_end],
+                    &rest[at + 1..]
+                ));
+                continue;
+            }
+        }
+        out.push(token.to_owned());
+    }
+    out.join(" ")
+}
+
+/// One-line dock/roster label for a process command: first
+/// line only, credential-redacted, never empty.
+fn live_process_label(command: &str) -> String {
+    let first = command.lines().next().unwrap_or("");
+    let redacted = redact_work_text(first);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        "(unnamed process)".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Owned live rows for `session_id` from the shared registry:
+/// `list()` reaps every child first (an exited process never
+/// reads as running), rows without a recorded owner — or owned
+/// by another session — are excluded (fail closed).
+fn live_process_rows(shared: &crate::LiveWorkShared, session_id: &str) -> Vec<LiveProcessRow> {
+    let listed = shared.registry().list();
+    let Some(processes) = listed
+        .get("processes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let live_ids: std::collections::HashSet<String> = processes
+        .iter()
+        .filter_map(|process| {
+            process
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    shared.retain_live(&live_ids);
+    let mut rows = Vec::new();
+    for process in processes {
+        let Some(proc_id) = process
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if shared.owner_of(proc_id).as_deref() != Some(session_id) {
+            continue;
+        }
+        rows.push(LiveProcessRow {
+            proc_id: proc_id.to_owned(),
+            session_id: session_id.to_owned(),
+            label: live_process_label(
+                process
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+            ),
+            status: process
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            elapsed_secs: process
+                .get("uptime_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        });
+    }
+    rows
+}
+
+/// Merge live rows and history into one bounded roster
+/// snapshot for `active_session`: only the active session's
+/// live processes survive (other sessions' rows are dropped,
+/// never relabeled), running counts come from live evidence
+/// alone, and history rows sort after live rows.
+fn build_agents_snapshot(
+    active_session: &str,
+    live: Vec<LiveProcessRow>,
+    history: Vec<AgentHistoryRow>,
+) -> AgentsSnapshot {
+    let mut rows = Vec::new();
+    let mut running = 0usize;
+    for row in live {
+        if row.session_id != active_session {
+            continue;
+        }
+        if row.status == "running" {
+            running += 1;
+        }
+        rows.push(RosterRow::Live(row));
+    }
+    let live_count = rows.len();
+    rows.extend(history.into_iter().map(RosterRow::History));
+    AgentsSnapshot {
+        rows,
+        live: live_count,
+        running,
+    }
+}
+
+/// Picker/detail identity of a roster row: the process id for
+/// live rows, the child-session id for history rows.
+fn roster_row_value(row: &RosterRow) -> String {
+    match row {
+        RosterRow::Live(found) => found.proc_id.clone(),
+        RosterRow::History(found) => found.id.clone(),
+    }
+}
+
+/// One roster label line (also the history detail header).
+/// Live rows are clipped at render time by the overlay/dock;
+/// the text itself is already redacted at snapshot build.
+fn roster_row_label(row: &RosterRow, active_session: &str) -> String {
+    match row {
+        RosterRow::Live(found) => {
+            let symbol = if found.status == "running" {
+                "●"
+            } else {
+                "○"
+            };
+            format!(
+                "{symbol} {} — {} · {} [live]",
+                found.label,
+                found.status,
+                fmt_duration(Duration::from_secs(found.elapsed_secs))
+            )
+        }
+        RosterRow::History(found) => {
+            let current = if found.id == active_session {
+                " <- current"
+            } else {
+                ""
+            };
+            format!(
+                "{} — parent {} [{}] {} msgs model={} title={} [history]{}",
+                found.id,
+                found.parent,
+                found.source,
+                found.messages,
+                found.model,
+                found.title,
+                current
+            )
+        }
+    }
+}
+
+/// Live-work dock rows for the cached snapshot: expanded
+/// shows one row per owned process (header plus each process,
+/// clipped to the frame width); collapsed shows only the
+/// running/total status line. Empty when there is no snapshot,
+/// the snapshot belongs to another session, or no process is
+/// owned. Rendering reads the cache only.
+fn live_work_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let Some(view) = &app.live_work else {
+        return Vec::new();
+    };
+    if width == 0 || view.session_id != app.session_id || view.rows.is_empty() {
+        return Vec::new();
+    }
+    let running = view
+        .rows
+        .iter()
+        .filter(|row| row.status == "running")
+        .count();
+    let dim = Style::default().fg(app.skin.banner_dim);
+    if app.live_dock_collapsed {
+        let text = clip_chars(
+            &format!(
+                "Work: {running} running · {} total — Ctrl+R/F7 expand",
+                view.rows.len()
+            ),
+            width,
+        );
+        return vec![Line::from(Span::styled(text, dim))];
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Work — {running} running"),
+        dim.add_modifier(Modifier::BOLD),
+    ))];
+    for row in &view.rows {
+        let symbol = if row.status == "running" {
+            "●"
+        } else {
+            "○"
+        };
+        let label: String = row
+            .label
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let text = clip_chars(
+            &format!(
+                "{symbol} {label} · {} · {}",
+                row.status,
+                fmt_duration(Duration::from_secs(row.elapsed_secs))
+            ),
+            width,
+        );
+        let style = if row.status == "running" {
+            Style::default().fg(app.skin.banner_text)
+        } else {
+            dim
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines
+}
+
+/// Historical delegated child sessions for the roster (the
+/// pre-G8 `/agents` read, bounded at 10 rows). Read-only
+/// store door; errors carry the full user-facing line.
+fn load_agent_history(ctx: &ChatContext) -> Result<Vec<AgentHistoryRow>, String> {
+    let store = hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db"))
+        .map_err(|e| format!("Cannot open session store: {e}"))?;
+    let queried = store.with_connection(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(parent_session_id, ''), \
+             COALESCE(source, ''), COALESCE(message_count, 0), \
+             COALESCE(model, ''), COALESCE(title, '') \
+             FROM sessions \
+             WHERE parent_session_id IS NOT NULL \
+             AND parent_session_id <> '' \
+             ORDER BY started_at DESC LIMIT 10",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AgentHistoryRow {
+                id: row.get(0)?,
+                parent: row.get(1)?,
+                source: row.get(2)?,
+                messages: row.get(3)?,
+                model: row.get(4)?,
+                title: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    });
+    queried.map_err(|e| format!("Cannot list agents: {e}"))
+}
+
+/// Open the `/agents` roster overlay from a fresh snapshot:
+/// live processes owned by the active session merged over
+/// historical child rows. An empty roster is the legacy
+/// `No delegated agents.` system line instead of an empty
+/// picker. The composer draft is never touched.
+fn open_agents_roster(app: &mut App, ctx: &ChatContext, session_override: &Option<String>) {
+    let effective = session_override
+        .clone()
+        .unwrap_or_else(|| ctx.session_id.clone());
+    let live = match &app.live_work_shared {
+        Some(shared) => live_process_rows(shared, &effective),
+        None => app
+            .live_work
+            .as_ref()
+            .filter(|view| view.session_id == effective)
+            .map(|view| view.rows.clone())
+            .unwrap_or_default(),
+    };
+    app.set_live_work_view(&effective, live.clone());
+    let history = match load_agent_history(ctx) {
+        Ok(history) => history,
+        Err(line) => {
+            app.push_system(&[line]);
+            Vec::new()
+        }
+    };
+    let snapshot = build_agents_snapshot(&effective, live, history);
+    if snapshot.rows.is_empty() {
+        app.agents_roster.clear();
+        app.push_system(&["No delegated agents.".to_owned()]);
+        return;
+    }
+    app.overlay = Some(Overlay {
+        kind: OverlayKind::Agents,
+        title: "Agents — live work and history".to_owned(),
+        items: snapshot
+            .rows
+            .iter()
+            .map(|row| (roster_row_value(row), roster_row_label(row, &effective)))
+            .collect(),
+        selected: 0,
+        filter: String::new(),
+    });
+    app.agents_roster = snapshot.rows;
+}
+
+/// Read-only detail lines for one roster row. Live rows poll
+/// the shared registry for fresh status and a bounded,
+/// redacted output tail (last 20 lines); history rows show
+/// their stored record only — no live runner is claimed.
+fn agents_detail_lines(app: &App, value: &str) -> Vec<String> {
+    let Some(row) = app
+        .agents_roster
+        .iter()
+        .find(|row| roster_row_value(row) == value)
+    else {
+        return vec![format!("Unknown agent {value}.")];
+    };
+    match row {
+        RosterRow::Live(found) => {
+            let polled = app
+                .live_work_shared
+                .as_ref()
+                .map(|shared| shared.registry().poll(&found.proc_id));
+            let (status, elapsed_secs) = match &polled {
+                Some(poll)
+                    if poll.get("status").and_then(serde_json::Value::as_str)
+                        != Some("not_found") =>
+                {
+                    (
+                        poll.get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&found.status)
+                            .to_owned(),
+                        poll.get("uptime_seconds")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(found.elapsed_secs),
+                    )
+                }
+                _ => (found.status.clone(), found.elapsed_secs),
+            };
+            let mut lines = vec![
+                format!("Process {}", found.proc_id),
+                format!("Command: {}", found.label),
+                format!(
+                    "Status: {status} · elapsed {}",
+                    fmt_duration(Duration::from_secs(elapsed_secs))
+                ),
+                "Tail:".to_owned(),
+            ];
+            match &polled {
+                Some(poll)
+                    if poll.get("status").and_then(serde_json::Value::as_str)
+                        != Some("not_found") =>
+                {
+                    let preview = poll
+                        .get("output_preview")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let raw_lines: Vec<&str> = preview.lines().collect();
+                    if raw_lines.is_empty() {
+                        lines.push("(no output yet)".to_owned());
+                    } else {
+                        let start = raw_lines.len().saturating_sub(20);
+                        for line in &raw_lines[start..] {
+                            lines.push(clip_chars(&redact_work_text(line), 200));
+                        }
+                    }
+                }
+                _ => lines.push("(output unavailable)".to_owned()),
+            }
+            lines
+        }
+        RosterRow::History(_found) => vec![
+            roster_row_label(row, &app.session_id),
+            "History — delegated session record; no live runner owns this session.".to_owned(),
+        ],
+    }
+}
+
 /// Live to-do card rows for the cached snapshot: header plus
 /// one row per task (status symbol, parent-depth indent,
 /// single-line content clipped to the frame width). Empty
@@ -6928,6 +7521,7 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         Transcript,
         Queue,
         Todo,
+        Work,
         Rule,
         Badge,
         Completion,
@@ -6938,13 +7532,15 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     let queue_lines = queue_preview_lines(app, frame_width);
     let completion_lines = completion_lines(app);
     let todo_lines = live_todo_lines(app, frame_width);
+    let work_lines = live_work_lines(app, frame_width);
     // Wrapped transcript rows up front (the flex transcript is
     // always full-width): the sticky tracker decides from the
     // nominal window height before its own row is reserved, so
     // reserving the row (which only moves the start down) can
     // never flip the decision.
     let (all_lines, all_hits, user_first_lines) = transcript_lines_detailed(app, frame_width);
-    let mut fixed_height = queue_lines.len() + completion_lines.len() + todo_lines.len() + 2;
+    let mut fixed_height =
+        queue_lines.len() + completion_lines.len() + todo_lines.len() + work_lines.len() + 2;
     if app.statusbar_mode == StatusBarMode::Top {
         fixed_height += 2;
     }
@@ -6978,6 +7574,9 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     }
     if !todo_lines.is_empty() {
         zones.push((Zone::Todo, Constraint::Length(todo_lines.len() as u16)));
+    }
+    if !work_lines.is_empty() {
+        zones.push((Zone::Work, Constraint::Length(work_lines.len() as u16)));
     }
     zones.push((Zone::Rule, Constraint::Length(1)));
     if has_badge {
@@ -7100,6 +7699,9 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     }
     if !todo_lines.is_empty() {
         frame.render_widget(Paragraph::new(todo_lines), rect_of(Zone::Todo));
+    }
+    if !work_lines.is_empty() {
+        frame.render_widget(Paragraph::new(work_lines), rect_of(Zone::Work));
     }
     if !completion_lines.is_empty() {
         frame.render_widget(Paragraph::new(completion_lines), rect_of(Zone::Completion));
@@ -8237,6 +8839,8 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     *session_override = Some(arg.to_owned());
     app.session_id = arg.to_owned();
     app.live_todo = None;
+    app.live_work = None;
+    app.agents_roster.clear();
     app.last_plain_esc = None;
     app.transcript.clear();
     app.clear_paste_session();
@@ -8264,6 +8868,7 @@ fn resume_session(
                     if let Err(e) = app.refresh_live_todos(&ctx.store, arg) {
                         app.push_system(&[format!("Cannot load to-dos: {e}")]);
                     }
+                    app.refresh_live_work_from_registry();
                 }
                 None => {
                     app.push_system(&[format!("No such session: {arg} (try /list).")]);
@@ -16593,60 +17198,7 @@ fn handle_tui_command(
             }
         }
         "agents" => {
-            match hermes_store::ReadOnlyStore::open_read_only(&ctx.profile_home.join("state.db")) {
-                Ok(store) => {
-                    let queried = store.with_connection(|conn| {
-                        let mut stmt = conn.prepare(
-                            "SELECT id, COALESCE(parent_session_id, ''), \
-                             COALESCE(source, ''), COALESCE(message_count, 0), \
-                             COALESCE(model, ''), COALESCE(title, ''), \
-                             COALESCE(started_at, 0) \
-                             FROM sessions \
-                             WHERE parent_session_id IS NOT NULL \
-                             AND parent_session_id <> '' \
-                             ORDER BY started_at DESC LIMIT 10",
-                        )?;
-                        let rows = stmt.query_map([], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, String>(5)?,
-                                row.get::<_, i64>(6)?,
-                            ))
-                        })?;
-                        let mut out = Vec::new();
-                        for row in rows {
-                            out.push(row?);
-                        }
-                        Ok(out)
-                    });
-                    match queried {
-                        Ok(agents) if agents.is_empty() => {
-                            app.push_system(&["No delegated agents.".to_owned()]);
-                        }
-                        Ok(agents) => {
-                            let mut lines = vec!["Delegated agents:".to_owned()];
-                            for (id, parent, source, messages, model, title, _started) in agents {
-                                let current = if id == effective_session {
-                                    " <- current"
-                                } else {
-                                    ""
-                                };
-                                lines.push(format!(
-                                    "{id} — parent {parent} [{source}] {messages} msgs \
-                                     model={model} title={title}{current}"
-                                ));
-                            }
-                            app.push_system(&lines);
-                        }
-                        Err(e) => app.push_system(&[format!("Cannot list agents: {e}")]),
-                    }
-                }
-                Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
-            }
+            open_agents_roster(app, ctx, session_override);
         }
         "busy" => {
             if app.is_busy() {
@@ -19645,6 +20197,13 @@ fn apply_overlay_select(
                 )]),
             }
         }
+        OverlayKind::Agents => {
+            // Read-only detail: fresh registry poll + redacted
+            // tail for live rows, stored record for history.
+            // The composer draft is left exactly as it was.
+            let lines = agents_detail_lines(app, &value);
+            app.push_system(&lines);
+        }
         OverlayKind::Confirm => {
             if let Some(pending) = app.pending_confirm_model.take() {
                 if value == "confirm" {
@@ -19704,6 +20263,8 @@ fn rotate_fresh_session(app: &mut App, session_override: &mut Option<String>) {
     *session_override = Some(id.clone());
     app.session_id = id.clone();
     app.live_todo = None;
+    app.live_work = None;
+    app.agents_roster.clear();
     app.last_plain_esc = None;
     app.transcript.clear();
     app.clear_paste_session();
@@ -19766,6 +20327,8 @@ fn fork_and_switch(
             *session_override = Some(child.clone());
             app.session_id = child.clone();
             app.live_todo = None;
+            app.live_work = None;
+            app.agents_roster.clear();
             app.last_plain_esc = None;
             app.transcript.clear();
             app.clear_paste_session();
@@ -19779,6 +20342,7 @@ fn fork_and_switch(
             if let Err(e) = app.refresh_live_todos(&ctx.store, &child) {
                 app.push_system(&[format!("Cannot load to-dos: {e}")]);
             }
+            app.refresh_live_work_from_registry();
             true
         }
         Err(e) => {
@@ -22347,6 +22911,8 @@ async fn run_loop<W: Write>(
     // itself never polls the store).
     app.set_todo_store(ctx.store.clone());
     app.refresh_live_todo_from_store();
+    app.set_live_work(ctx.live_work.clone());
+    app.refresh_live_work_from_registry();
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let (key_tx, mut key_rx) = mpsc::channel::<InputEvent>(32);
@@ -22612,6 +23178,19 @@ async fn run_loop<W: Write>(
                                     &mut app,
                                     ctx,
                                     "/model",
+                                    &mut session_override,
+                                    &mut model_override,
+                                );
+                            }
+                            Action::OpenAgentsRoster => {
+                                // Ctrl+T: the exact `/agents`
+                                // body (roster overlay or the
+                                // empty-roster line). The draft
+                                // was not touched by handle_key.
+                                let _ = handle_tui_command(
+                                    &mut app,
+                                    ctx,
+                                    "/agents",
                                     &mut session_override,
                                     &mut model_override,
                                 );
@@ -24239,6 +24818,270 @@ mod tests {
         assert!(!text.contains("done task"), "{text}");
     }
 
+    fn live_row(
+        proc_id: &str,
+        session_id: &str,
+        label: &str,
+        status: &str,
+        elapsed_secs: u64,
+    ) -> LiveProcessRow {
+        LiveProcessRow {
+            proc_id: proc_id.to_owned(),
+            session_id: session_id.to_owned(),
+            label: label.to_owned(),
+            status: status.to_owned(),
+            elapsed_secs,
+        }
+    }
+
+    #[test]
+    fn redact_work_text_masks_secret_shapes() {
+        for (input, sentinel) in [
+            ("run --token SENTINEL_D done", "SENTINEL_D"),
+            ("run --password SENTINEL_E done", "SENTINEL_E"),
+            ("api_key SENTINEL_I now", "SENTINEL_I"),
+            ("password: SENTINEL_F now", "SENTINEL_F"),
+            ("Authorization:BearerSENTINEL_J", "SENTINEL_J"),
+            ("Authorization:Bearer ZQXKEY99", "ZQXKEY99"),
+            ("X-Api-Key: SENTINEL_L", "SENTINEL_L"),
+            ("curl https://SENTINEL_M@host/path", "SENTINEL_M"),
+            ("curl https://user:SENTINEL_N@host/path", "SENTINEL_N"),
+        ] {
+            let out = redact_work_text(input);
+            assert!(!out.contains(sentinel), "{input:?} leaked as {out:?}");
+            assert!(out.contains("[redacted]"), "{input:?} -> {out:?}");
+        }
+        assert_eq!(redact_work_text("make test"), "make test");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agents_detail_tail_shows_last_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = Arc::new(crate::LiveWorkShared::new());
+        let script = "i=1; while [ $i -le 24 ]; do printf 'line%02d\\n' $i; i=$((i+1)); done; printf 'line25-marker\\n'";
+        let proc = shared
+            .registry()
+            .start(script, dir.path(), "/bin/sh", "-c")
+            .await
+            .expect("start tail proc");
+        shared.claim(&proc.id, "sess-a");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if shared.registry().poll(&proc.id)["status"] == "exited" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut app = App::new("default");
+        app.session_id = "sess-a".to_owned();
+        app.set_live_work(shared.clone());
+        let rows = live_process_rows(&shared, "sess-a");
+        app.agents_roster = rows
+            .iter()
+            .filter(|row| row.proc_id == proc.id)
+            .cloned()
+            .map(RosterRow::Live)
+            .collect();
+        let detail = agents_detail_lines(&app, &proc.id).join("\n");
+        assert!(detail.contains("line25-marker"), "{detail}");
+        assert!(detail.contains("line06"), "{detail}");
+        assert!(
+            !detail.contains("line01"),
+            "head leaked into tail: {detail}"
+        );
+        let _ = shared.registry().kill(&proc.id).await;
+    }
+
+    #[test]
+    fn live_dock_collapses_without_focus_change() {
+        let mut app = App::new("default");
+        app.session_id = "sess-a".to_owned();
+        app.set_live_work_view(
+            "sess-a",
+            vec![
+                live_row("proc_a1", "sess-a", "sleep 30", "running", 5),
+                live_row("proc_a2", "sess-a", "make test", "exited", 65),
+            ],
+        );
+        for ch in "keep me".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.detail_focus = Some(DetailRowId::Live(0));
+        let expanded = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(expanded.contains("Work"), "{expanded}");
+        assert!(expanded.contains("sleep 30"), "{expanded}");
+        assert!(expanded.contains("make test"), "{expanded}");
+
+        // Ctrl+R collapses the dock to its status line; the draft,
+        // cursor, and detail focus are untouched.
+        assert_eq!(app.handle_key(ctrl('r')), Action::None);
+        assert!(app.live_dock_collapsed);
+        assert_eq!(app.input(), "keep me");
+        assert_eq!(app.cursor_chars(), "keep me".chars().count());
+        assert_eq!(app.detail_focus, Some(DetailRowId::Live(0)));
+        let collapsed = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(collapsed.contains("Work"), "{collapsed}");
+        assert!(collapsed.contains("1 running"), "{collapsed}");
+        assert!(!collapsed.contains("sleep 30"), "{collapsed}");
+        assert!(!collapsed.contains("make test"), "{collapsed}");
+        assert_eq!(app.input(), "keep me");
+
+        // F7 expands it again, still without touching the draft.
+        assert_eq!(app.handle_key(key(KeyCode::F(7))), Action::None);
+        assert!(!app.live_dock_collapsed);
+        assert_eq!(app.input(), "keep me");
+        assert_eq!(app.detail_focus, Some(DetailRowId::Live(0)));
+        let expanded_again = buffer_text(&render_terminal(&app, 60, 16));
+        assert!(expanded_again.contains("sleep 30"), "{expanded_again}");
+
+        // Ctrl+T asks the runner for the /agents roster; the draft
+        // is not submitted or cleared.
+        assert_eq!(app.handle_key(ctrl('t')), Action::OpenAgentsRoster);
+        assert_eq!(app.input(), "keep me");
+    }
+
+    #[test]
+    fn agents_roster_excludes_other_session_processes() {
+        let history = vec![AgentHistoryRow {
+            id: "child-old".to_owned(),
+            parent: "sess-a".to_owned(),
+            source: "delegate".to_owned(),
+            messages: 4,
+            model: "gpt-4o-mini".to_owned(),
+            title: "old child".to_owned(),
+        }];
+        let rows = vec![
+            live_row("proc_a1", "sess-a", "sleep 30", "running", 5),
+            live_row("proc_b1", "sess-b", "sleep 60", "running", 9),
+            live_row("proc_a2", "sess-a", "make test", "exited", 65),
+        ];
+        let snapshot = build_agents_snapshot("sess-a", rows, history);
+        assert_eq!(snapshot.live, 2, "only sess-a processes are live");
+        assert_eq!(snapshot.running, 1);
+        assert_eq!(snapshot.rows.len(), 3, "2 live + 1 history");
+        assert!(
+            !snapshot.rows.iter().any(|row| matches!(
+                row,
+                RosterRow::Live(found) if found.proc_id == "proc_b1"
+            )),
+            "other-session process must be excluded"
+        );
+        assert!(
+            matches!(&snapshot.rows[2], RosterRow::History(found) if found.id == "child-old"),
+            "history row sorts after live rows"
+        );
+        let live_label = roster_row_label(&snapshot.rows[0], "sess-a");
+        assert!(live_label.contains("[live]"), "{live_label}");
+        let history_label = roster_row_label(&snapshot.rows[2], "sess-a");
+        assert!(history_label.contains("[history]"), "{history_label}");
+        assert!(history_label.contains("child-old"), "{history_label}");
+
+        // Credential-shaped command text never reaches a row.
+        let redacted = redact_work_text(
+            "curl -H Authorization: Bearer SECRET_SENTINEL --token=SECRET2 \
+             https://user:pw123@example.invalid/x",
+        );
+        assert!(!redacted.contains("SECRET_SENTINEL"), "{redacted}");
+        assert!(!redacted.contains("SECRET2"), "{redacted}");
+        assert!(!redacted.contains("pw123"), "{redacted}");
+        assert!(redacted.contains("[redacted]"), "{redacted}");
+
+        // Unknown-owner processes fail closed out of the live rows.
+        let shared = Arc::new(crate::LiveWorkShared::new());
+        shared.claim("proc_a1", "sess-a");
+        assert_eq!(shared.owner_of("proc_a1").as_deref(), Some("sess-a"));
+        assert!(shared.owner_of("proc_b1").is_none());
+        assert!(live_process_rows(&shared, "sess-a").is_empty());
+
+        // `/agents` opens the roster overlay and keeps the draft.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = test_ctx(dir.path());
+        ctx.session_id = "sess-a".to_owned();
+        let mut app = App::new("default");
+        app.session_id = "sess-a".to_owned();
+        app.set_live_work_view(
+            "sess-a",
+            vec![live_row("proc_a1", "sess-a", "sleep 30", "running", 5)],
+        );
+        for ch in "draft".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        run_cmd(&mut app, &ctx, "/agents");
+        let overlay = app.overlay.as_ref().expect("roster overlay opens");
+        assert_eq!(overlay.kind, OverlayKind::Agents);
+        assert!(
+            overlay
+                .items
+                .iter()
+                .any(|(_, label)| label.contains("sleep 30")),
+            "{:?}",
+            overlay.items
+        );
+        assert_eq!(app.input(), "draft");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agents_roster_live_registry_scope_and_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = Arc::new(crate::LiveWorkShared::new());
+        let sleeper_a = shared
+            .registry()
+            .start("sleep 30", dir.path(), "/bin/sh", "-c")
+            .await
+            .expect("start sleeper a");
+        shared.claim(&sleeper_a.id, "sess-a");
+        let sleeper_b = shared
+            .registry()
+            .start("sleep 30", dir.path(), "/bin/sh", "-c")
+            .await
+            .expect("start sleeper b");
+        shared.claim(&sleeper_b.id, "sess-b");
+        let tail_proc = shared
+            .registry()
+            .start(
+                "printf 'Bearer TAIL_SENTINEL\\n'",
+                dir.path(),
+                "/bin/sh",
+                "-c",
+            )
+            .await
+            .expect("start tail proc");
+        shared.claim(&tail_proc.id, "sess-a");
+
+        let rows = live_process_rows(&shared, "sess-a");
+        let ids: Vec<&str> = rows.iter().map(|row| row.proc_id.as_str()).collect();
+        assert!(ids.contains(&sleeper_a.id.as_str()), "{ids:?}");
+        assert!(!ids.contains(&sleeper_b.id.as_str()), "{ids:?}");
+
+        // Bounded wait for the short-lived tail process to exit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let polled = shared.registry().poll(&tail_proc.id);
+            if polled["status"] == "exited" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut app = App::new("default");
+        app.session_id = "sess-a".to_owned();
+        app.set_live_work(shared.clone());
+        app.agents_roster = rows
+            .iter()
+            .filter(|row| row.proc_id == tail_proc.id)
+            .cloned()
+            .map(RosterRow::Live)
+            .collect();
+        let detail = agents_detail_lines(&app, &tail_proc.id).join("\n");
+        assert!(detail.contains("exited"), "{detail}");
+        assert!(!detail.contains("TAIL_SENTINEL"), "{detail}");
+        assert!(detail.contains("[redacted]"), "{detail}");
+
+        let _ = shared.registry().kill(&sleeper_a.id).await;
+        let _ = shared.registry().kill(&sleeper_b.id).await;
+    }
+
     #[test]
     fn sticky_question_only_for_hidden_user_row() {
         const MARKER: &str = "sticky-question-marker";
@@ -24994,6 +25837,7 @@ mod tests {
             gate_workspace: None,
             workspace_selected: false,
             proactive_cooldown: Arc::new(std::sync::Mutex::new(None)),
+            live_work: Arc::new(crate::LiveWorkShared::new()),
         }
     }
 
