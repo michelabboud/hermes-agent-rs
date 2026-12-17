@@ -78,6 +78,7 @@
 //!   worker-identity tool wiring uses when a grant is present.
 
 pub mod db;
+pub mod diagnostics;
 pub mod dispatch;
 pub mod error;
 pub mod kernel;
@@ -85,6 +86,7 @@ pub mod schema;
 pub mod types;
 
 pub use db::{KanbanDb, now_unix};
+pub use diagnostics::{DiagConfig, DiagInput, Diagnostic, DiagnosticAction, graph_and_liveness};
 pub use dispatch::{
     DONE_GATE_REFUSAL, Dispatcher, ExitClassification, RATE_LIMIT_EXIT_CODE, RawExit,
     TERMINAL_PROVIDER_EXIT_CODE, TickCaps, TickResult, WorkerContext, WorkerFn, WorkerOutcome,
