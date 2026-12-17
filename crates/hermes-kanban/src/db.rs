@@ -14,7 +14,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 
 use crate::error::{KanbanError, KanbanResult};
 use crate::types::{BlockKind, Task, TaskEvent, TaskRun, TaskStatus};
@@ -77,6 +79,21 @@ impl KanbanDb {
         Ok(db)
     }
 
+    /// Open an existing database read-only, for board-wide reads over
+    /// a snapshot another process owns. Refuses foreign database
+    /// names before touching the filesystem, creates no directories
+    /// or file, changes no journal mode, and runs no migrations: a
+    /// missing path is an error and the existing schema is used as-is.
+    pub fn open_existing_read_only(path: &Path) -> KanbanResult<Self> {
+        refuse_foreign(path)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn: Mutex::new(conn),
+        })
+    }
+
     /// The owned database path this holder opened.
     pub fn path(&self) -> &Path {
         &self.path
@@ -102,6 +119,37 @@ impl KanbanDb {
                 )
                 .optional()?;
             Ok(v.and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+        })
+    }
+
+    /// Highest board-wide event id, or 0 when the board has no
+    /// events. The cursor unit is this integer id alone: task
+    /// timestamps may tie or regress, so ordering never keys on them.
+    pub fn latest_event_id(&self) -> KanbanResult<i64> {
+        self.with_connection(|conn| {
+            Ok(
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM task_events", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+    }
+
+    /// One ascending page of board-wide events after cursor `id`
+    /// (at most 200). An empty page is just empty: no artificial
+    /// cursor update is invented for the caller to apply.
+    pub fn events_after(&self, id: i64) -> KanbanResult<Vec<TaskEvent>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, run_id, kind, payload, created_at FROM task_events \
+                 WHERE id > ?1 ORDER BY id ASC LIMIT 200",
+            )?;
+            let mut rows = stmt.query([id])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(event_from_row(row)?);
+            }
+            Ok(out)
         })
     }
 
@@ -945,5 +993,92 @@ mod review_write_tests {
             db.get_task(&task.id).unwrap().unwrap().status,
             TaskStatus::Review
         );
+    }
+}
+
+#[cfg(test)]
+mod board_event_cursor_tests {
+    use super::*;
+
+    /// Fresh DB with `count` events alternating between two cards.
+    /// `created_at` regresses as `id` grows, proving the board-wide
+    /// cursor is the integer event id, not a timestamp.
+    fn db_with_events(count: i64) -> (tempfile::TempDir, PathBuf, KanbanDb) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("kanban.db");
+        let db = KanbanDb::open(&path).expect("open");
+        db.with_connection(|conn| {
+            for i in 1..=count {
+                let task_id = if i % 2 == 0 { "card-b" } else { "card-a" };
+                conn.execute(
+                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) \
+                     VALUES (?1, NULL, 'note', ?2, ?3)",
+                    rusqlite::params![task_id, format!("{{\"i\":{i}}}"), 1_000 - i],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("insert events");
+        (dir, path, db)
+    }
+
+    #[test]
+    fn board_event_cursor_pages_without_duplicates() {
+        let (_dir, _path, db) = db_with_events(201);
+
+        assert_eq!(db.latest_event_id().expect("latest"), 201);
+
+        let first = db.events_after(0).expect("first page");
+        assert_eq!(first.len(), 200);
+        let ids: Vec<i64> = first.iter().map(|e| e.id).collect();
+        assert_eq!(ids, (1..=200).collect::<Vec<i64>>());
+        assert!(first.iter().any(|e| e.task_id == "card-a"));
+        assert!(first.iter().any(|e| e.task_id == "card-b"));
+        assert_eq!(first[0].payload.as_deref(), Some("{\"i\":1}"));
+
+        let second = db
+            .events_after(first[first.len() - 1].id)
+            .expect("second page");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, 201);
+        assert_eq!(second[0].task_id, "card-a");
+
+        let third = db.events_after(second[0].id).expect("empty page");
+        assert!(third.is_empty(), "empty result invents no cursor update");
+        assert_eq!(db.latest_event_id().expect("latest again"), 201);
+    }
+
+    #[test]
+    fn open_existing_read_only_refuses_missing_and_foreign() {
+        let (dir, path, db) = db_with_events(3);
+        drop(db);
+
+        let ro = KanbanDb::open_existing_read_only(&path).expect("read-only open");
+        assert_eq!(ro.latest_event_id().expect("latest via read-only"), 3);
+        let write = ro.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO task_events (task_id, kind, created_at) VALUES ('x', 'note', 1)",
+                [],
+            )?;
+            Ok(())
+        });
+        assert!(write.is_err(), "read-only handle must refuse writes");
+
+        let missing = dir.path().join("missing.db");
+        assert!(
+            KanbanDb::open_existing_read_only(&missing).is_err(),
+            "missing file must error"
+        );
+        assert!(!missing.exists(), "read-only open creates nothing");
+
+        let foreign = dir.path().join("state.db");
+        let err = KanbanDb::open_existing_read_only(&foreign)
+            .map(|_| ())
+            .expect_err("foreign refused");
+        assert!(
+            matches!(err, KanbanError::ForeignDatabase { .. }),
+            "{err:?}"
+        );
+        assert!(!foreign.exists(), "foreign refusal creates nothing");
     }
 }
