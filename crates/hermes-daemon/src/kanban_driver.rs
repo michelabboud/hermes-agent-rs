@@ -65,6 +65,7 @@ use hermes_kanban::{
 
 use crate::ShutdownReceiver;
 use crate::cron_ticker::{ProfileInfo, enumerate_profiles};
+use crate::pid_lock::process_start_time;
 
 /// Dispatch tick interval in seconds (upstream gateway embedded
 /// dispatcher default, `kanban.dispatch_interval_seconds`).
@@ -636,6 +637,53 @@ impl WorkerFn for ProductionKanbanWorker {
                     "kanban driver shutdown latched before worker start; not starting a new turn"
                         .to_owned(),
             };
+        }
+        // Record this process's start-time fingerprint on the
+        // claim at entry, fenced to this run, lock and the PID the
+        // dispatcher already recorded for it: later inspection can
+        // then tell this worker from a recycled PID. Only our own
+        // PID is ever sampled. A platform without a fingerprint
+        // skips recording entirely (never invent one; the worker
+        // stays uninspectable by fingerprint). A refused stamp
+        // means the claim was already released or reclaimed, so no
+        // provider turn starts under a lease we no longer own.
+        let own_pid = std::process::id();
+        if let Some(started) = process_start_time(own_pid)
+            && let Some(started) = i64::try_from(started).ok()
+        {
+            let recorded = match KanbanDb::open(&self.db_path) {
+                Ok(db) => db.record_worker_fingerprint(
+                    &ctx.task_id,
+                    ctx.run_id,
+                    &ctx.claim_lock,
+                    i64::from(own_pid),
+                    started,
+                ),
+                Err(error) => Err(error),
+            };
+            match recorded {
+                Ok(true) => {}
+                Ok(false) => {
+                    return WorkerOutcome::Cancelled {
+                        reason: format!(
+                            "kanban worker claim for task {} run {} was already released or reclaimed before worker start; not starting a new turn",
+                            ctx.task_id, ctx.run_id
+                        ),
+                    };
+                }
+                Err(error) => {
+                    eprintln!(
+                        "hermes-agent gateway: kanban: cannot record worker fingerprint for task {} run {}: {error}; not starting a new turn",
+                        ctx.task_id, ctx.run_id
+                    );
+                    return WorkerOutcome::Cancelled {
+                        reason: format!(
+                            "cannot record worker fingerprint for task {} run {}: {error}; not starting a new turn",
+                            ctx.task_id, ctx.run_id
+                        ),
+                    };
+                }
+            }
         }
         // Register the in-flight run before the turn starts so
         // the driver can cancel it (shutdown) and settle it

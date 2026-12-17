@@ -1835,6 +1835,75 @@ impl crate::db::KanbanDb {
             Ok(true)
         })
     }
+
+    /// Stamp the restart-stable start fingerprint (`worker_started_at`)
+    /// of the worker PID already recorded on a live claimed run.
+    /// Publish-only CAS in one write transaction: the task must still
+    /// be `running` under this run and lock with this recorded PID
+    /// and no fingerprint yet, and the run row must still be open
+    /// (`running`) under the same lock and PID. Returns `false` —
+    /// changing nothing — when the current claim, run, lock or
+    /// recorded PID differs, so a reclaimed run can never stamp its
+    /// successor and another process's PID is never substituted for
+    /// the recorded one.
+    pub fn record_worker_fingerprint(
+        &self,
+        task_id: &str,
+        run_id: i64,
+        claim_lock: &str,
+        pid: i64,
+        started: i64,
+    ) -> KanbanResult<bool> {
+        self.write_txn(|tx| {
+            // Pre-check both rows under the write lock before any
+            // write: a mismatch leaves the board untouched, and the
+            // immediate transaction keeps the checks and the two
+            // updates atomic against every other writer.
+            let task_n = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id = ?1 AND status = 'running' \
+                   AND current_run_id IS ?2 AND claim_lock = ?3 AND worker_pid = ?4 \
+                   AND worker_started_at IS NULL",
+                rusqlite::params![task_id, run_id, claim_lock, pid],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if task_n != 1 {
+                return Ok(false);
+            }
+            let run_n = tx.query_row(
+                "SELECT COUNT(*) FROM task_runs WHERE id = ?1 AND task_id = ?2 \
+                   AND status = 'running' AND claim_lock = ?3 AND worker_pid = ?4 \
+                   AND worker_started_at IS NULL",
+                rusqlite::params![run_id, task_id, claim_lock, pid],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if run_n != 1 {
+                return Ok(false);
+            }
+            let n = tx.execute(
+                "UPDATE tasks SET worker_started_at = ?1 WHERE id = ?2 AND status = 'running' \
+                   AND current_run_id IS ?3 AND claim_lock = ?4 AND worker_pid = ?5 \
+                   AND worker_started_at IS NULL",
+                rusqlite::params![started, task_id, run_id, claim_lock, pid],
+            )?;
+            if n != 1 {
+                return Err(KanbanError::InvalidInput(
+                    "worker fingerprint task row changed under the write lock".to_owned(),
+                ));
+            }
+            let n = tx.execute(
+                "UPDATE task_runs SET worker_started_at = ?1 WHERE id = ?2 AND task_id = ?3 \
+                   AND status = 'running' AND claim_lock = ?4 AND worker_pid = ?5 \
+                   AND worker_started_at IS NULL",
+                rusqlite::params![started, run_id, task_id, claim_lock, pid],
+            )?;
+            if n != 1 {
+                return Err(KanbanError::InvalidInput(
+                    "worker fingerprint run row changed under the write lock".to_owned(),
+                ));
+            }
+            Ok(true)
+        })
+    }
 }
 
 impl crate::db::KanbanDb {
@@ -4941,5 +5010,124 @@ mod review_cycle_tests {
             db.complete_task(&task.id, &CompleteOpts::default(), T0 + 9)
                 .unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_fingerprint_tests {
+    use super::*;
+
+    const T0: i64 = 1_700_000_000;
+
+    fn spec(title: &str) -> CreateTask {
+        CreateTask {
+            title: title.to_string(),
+            assignee: Some("impl".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// `record_worker_fingerprint` is fenced to the matching run,
+    /// lock and recorded PID: the current run updates both rows, a
+    /// mismatched PID or lock changes nothing, an already-recorded
+    /// fingerprint is never overwritten, and the old run id after a
+    /// lease reclaim cannot stamp the new run.
+    #[test]
+    fn worker_fingerprint_fenced_to_matching_run_and_pid() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = crate::KanbanDb::open(&dir.path().join("kanban.db")).expect("open");
+        let task = db
+            .create_task(&spec("fingerprint fence"), T0)
+            .expect("create");
+        let claim = db
+            .claim_task(&task.id, Some("lock-a"), 600, None, T0)
+            .expect("claim")
+            .expect("won");
+        let pid: i64 = 4242;
+        assert!(
+            db.record_worker_pid(&task.id, Some(claim.run_id), Some("lock-a"), pid)
+                .expect("record pid")
+        );
+
+        // Mismatched PID: refused, nothing changes (never substitute
+        // another PID for the recorded one).
+        assert!(
+            !db.record_worker_fingerprint(&task.id, claim.run_id, "lock-a", pid + 1, 999)
+                .expect("mismatched pid")
+        );
+        // Mismatched lock: refused, nothing changes.
+        assert!(
+            !db.record_worker_fingerprint(&task.id, claim.run_id, "lock-b", pid, 999)
+                .expect("mismatched lock")
+        );
+        let current = db.get_task(&task.id).expect("get").expect("present");
+        assert_eq!(current.worker_started_at, None);
+        let run = db.latest_run(&task.id).expect("run").expect("present");
+        assert_eq!(run.worker_started_at, None);
+
+        // Matching run, lock and PID: both rows stamped.
+        assert!(
+            db.record_worker_fingerprint(&task.id, claim.run_id, "lock-a", pid, 12345)
+                .expect("matching fingerprint")
+        );
+        let current = db.get_task(&task.id).expect("get").expect("present");
+        assert_eq!(current.worker_started_at, Some(12345));
+        let run = db.latest_run(&task.id).expect("run").expect("present");
+        assert_eq!(run.id, claim.run_id);
+        assert_eq!(run.worker_started_at, Some(12345));
+
+        // Already recorded: a second stamp never overwrites.
+        assert!(
+            !db.record_worker_fingerprint(&task.id, claim.run_id, "lock-a", pid, 777)
+                .expect("second fingerprint")
+        );
+        let current = db.get_task(&task.id).expect("get").expect("present");
+        assert_eq!(current.worker_started_at, Some(12345));
+
+        // Lease expires and is reclaimed; a fresh claim opens a new
+        // run under a new lock with its own recorded PID.
+        let reclaimed = db
+            .release_expired_leases(10, T0 + 601)
+            .expect("release expired");
+        assert_eq!(reclaimed, vec![task.id.clone()]);
+        db.recompute_ready(10, T0 + 601).expect("recompute");
+        let claim2 = db
+            .claim_task(&task.id, Some("lock-c"), 600, None, T0 + 602)
+            .expect("reclaim")
+            .expect("won again");
+        assert_ne!(claim2.run_id, claim.run_id);
+        assert!(
+            db.record_worker_pid(&task.id, Some(claim2.run_id), Some("lock-c"), pid)
+                .expect("record pid 2")
+        );
+
+        // The old run id and lock cannot stamp the new run.
+        assert!(
+            !db.record_worker_fingerprint(&task.id, claim.run_id, "lock-a", pid, 555)
+                .expect("stale run fingerprint")
+        );
+        let current = db.get_task(&task.id).expect("get").expect("present");
+        assert_eq!(current.current_run_id, Some(claim2.run_id));
+        assert_eq!(current.worker_started_at, None);
+        let runs = db.list_runs(&task.id).expect("runs");
+        let new_run = runs
+            .iter()
+            .find(|r| r.id == claim2.run_id)
+            .expect("new run row");
+        assert_eq!(new_run.worker_started_at, None);
+        // The closed old run keeps its own fingerprint untouched.
+        let old_run = runs
+            .iter()
+            .find(|r| r.id == claim.run_id)
+            .expect("old run row");
+        assert_eq!(old_run.worker_started_at, Some(12345));
+
+        // The new run stamps normally under its own identity.
+        assert!(
+            db.record_worker_fingerprint(&task.id, claim2.run_id, "lock-c", pid, 6789)
+                .expect("new run fingerprint")
+        );
+        let current = db.get_task(&task.id).expect("get").expect("present");
+        assert_eq!(current.worker_started_at, Some(6789));
     }
 }
