@@ -22,10 +22,12 @@
 //! `hermes_cli/{vault,connectors_cmd,moa_cmd,moa_config,portal_cli,
 //! pets,proxy_cli}.py`, `hermes_cli/proxy/cli.py`, `agent/estop.py`.
 
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
+use hermes_agent::turn_factory::ProfileSecrets;
 use serde_json::Value;
 
 use crate::{cli_command_paths, longtail_unavailable};
@@ -342,9 +344,9 @@ fn onoff(v: bool) -> &'static str {
 
 // ---------------------------------------------------------------------------
 // moa — Mixture of Agents presets (upstream `hermes_cli/moa_cmd.py`
-// + `moa_config.normalize_moa_config`). `list`/`delete` are real
-// over the `moa.*` config section; `configure` is the interactive
-// curses picker and refuses by name.
+// + `moa_config.normalize_moa_config`). `list`/`delete`/`configure`
+// are real over the `moa.*` config section; `configure` runs the
+// numbered slot picker over the shared model listing.
 // ---------------------------------------------------------------------------
 
 /// `hermes moa` arguments.
@@ -400,11 +402,7 @@ pub(crate) fn run_moa_at_home(home: &Path, args: MoaArgs) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some(MoaCommand::Configure { .. }) => refuse(
-            "moa",
-            "configure",
-            "interactive MoA preset picking (the curses model picker) is not available in this build (edit `moa.presets.*` with `hermes config set` or the dashboard model settings)",
-        ),
+        Some(MoaCommand::Configure { name }) => moa_configure_at_home(home, name.as_deref()),
         Some(MoaCommand::Delete { name }) => match moa_delete_preset(home, &name) {
             Ok(()) => {
                 println!("Deleted MoA preset: {}", name.trim());
@@ -423,6 +421,7 @@ struct MoaSlot {
     provider: String,
     model: String,
     reasoning_effort: Option<String>,
+    enabled: bool,
 }
 
 impl MoaSlot {
@@ -453,11 +452,13 @@ fn moa_default_refs() -> Vec<MoaSlot> {
             provider: "openai-codex".into(),
             model: "gpt-6.1-sol".into(),
             reasoning_effort: None,
+            enabled: true,
         },
         MoaSlot {
             provider: "openrouter".into(),
             model: "deepseek/deepseek-v4-pro".into(),
             reasoning_effort: None,
+            enabled: true,
         },
     ]
 }
@@ -467,6 +468,65 @@ fn moa_default_aggregator() -> MoaSlot {
         provider: "openrouter".into(),
         model: "anthropic/claude-opus-4.8".into(),
         reasoning_effort: None,
+        enabled: true,
+    }
+}
+
+/// Canonical per-slot reasoning effort (upstream
+/// `_clean_reasoning_effort`): a `false` effort reads as the
+/// canonical `none`; a word survives only when it is in the
+/// shared effort vocabulary, lowercased.
+fn moa_clean_effort(raw: Option<&Value>) -> Option<String> {
+    // Mirrors upstream `_clean_reasoning_effort` over
+    // `parse_reasoning_effort`: None/true mean unset; the dict
+    // form passes its level through verbatim (bespoke provider
+    // tiers) unless explicitly disabled; bare words stay strict
+    // except none/false/disabled, which canonicalize to "none".
+    match raw {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => None,
+        Some(Value::Bool(false)) => Some("none".to_owned()),
+        Some(Value::Object(obj)) => {
+            if matches!(obj.get("enabled"), Some(Value::Bool(false))) {
+                return Some("none".to_owned());
+            }
+            let level = match obj.get("effort") {
+                Some(Value::String(s)) => s.trim().to_owned(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            (!level.is_empty()).then_some(level)
+        }
+        Some(Value::String(s)) => {
+            let word = s.trim().to_ascii_lowercase();
+            if matches!(word.as_str(), "none" | "false" | "disabled") {
+                Some("none".to_owned())
+            } else {
+                hermes_agent::turn_factory::VALID_REASONING_EFFORTS
+                    .contains(&word.as_str())
+                    .then_some(word)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reference-slot `enabled` coercion (upstream `_coerce_bool`
+/// with default true): booleans pass through, the usual string
+/// spellings parse, anything else reads as enabled.
+fn moa_coerce_enabled(raw: Option<&Value>) -> bool {
+    match raw {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        // Upstream `_coerce_bool` falls back to Python bool(value)
+        // for non-bool/non-string shapes: 0, 0.0, [] and {} are
+        // disabled; anything else (incl. absent) is enabled.
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        _ => true,
     }
 }
 
@@ -490,16 +550,11 @@ fn moa_clean_slot(raw: Option<&Value>) -> Option<MoaSlot> {
     if provider.is_empty() || model.is_empty() || provider.eq_ignore_ascii_case("moa") {
         return None;
     }
-    let reasoning_effort = obj
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     Some(MoaSlot {
         provider,
         model,
-        reasoning_effort,
+        reasoning_effort: moa_clean_effort(obj.get("reasoning_effort")),
+        enabled: moa_coerce_enabled(obj.get("enabled")),
     })
 }
 
@@ -693,6 +748,517 @@ pub(crate) fn moa_delete_preset(home: &Path, name: &str) -> Result<(), String> {
         Some(e) => Err(e),
         None => result,
     }
+}
+
+/// Validate one picked slot the way upstream `_slot_problem` +
+/// `_clean_slot` do: provider and model are both required, the
+/// virtual `moa` provider is refused inside a preset, and a
+/// reasoning effort survives only as a canonical vocabulary
+/// word. `enabled` is the flag the caller assigns (references
+/// keep the seeded slot's flag; the aggregator stores none).
+fn moa_validated_slot(slot: &MoaSlot, enabled: bool) -> Result<MoaSlot, String> {
+    let provider = slot.provider.trim().to_owned();
+    let model = slot.model.trim().to_owned();
+    if provider.is_empty() && model.is_empty() {
+        return Err("provider and model are required".to_owned());
+    }
+    if provider.is_empty() {
+        return Err("provider is required".to_owned());
+    }
+    if model.is_empty() {
+        return Err(format!(
+            "model is required (provider '{provider}' has no model selected)"
+        ));
+    }
+    if provider.eq_ignore_ascii_case("moa") {
+        return Err(
+            "the Mixture of Agents provider cannot be used inside a preset (recursive MoA)"
+                .to_owned(),
+        );
+    }
+    let reasoning_effort = slot.reasoning_effort.as_deref().and_then(|effort| {
+        let word = effort.trim().to_ascii_lowercase();
+        hermes_agent::turn_factory::VALID_REASONING_EFFORTS
+            .contains(&word.as_str())
+            .then_some(word)
+    });
+    Ok(MoaSlot {
+        provider,
+        model,
+        reasoning_effort,
+        enabled,
+    })
+}
+
+/// The stored JSON shape of one slot: `provider`, `model`, the
+/// optional canonical `reasoning_effort`, and (references only)
+/// `enabled`.
+fn moa_slot_json(slot: &MoaSlot, include_enabled: bool) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("provider".to_owned(), Value::String(slot.provider.clone()));
+    map.insert("model".to_owned(), Value::String(slot.model.clone()));
+    if let Some(effort) = &slot.reasoning_effort {
+        map.insert("reasoning_effort".to_owned(), Value::String(effort.clone()));
+    }
+    if include_enabled {
+        map.insert("enabled".to_owned(), Value::Bool(slot.enabled));
+    }
+    Value::Object(map)
+}
+
+/// Upstream `_provider_mismatch_notice`: when the configured
+/// main provider differs from the aggregator's, the whole tool
+/// loop is billed to the aggregator's provider.
+fn moa_provider_mismatch_notice(doc: &Value, aggregator: &MoaSlot) -> Option<String> {
+    let main_provider = cfg_get(doc, &["model", "provider"])
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let agg_provider = aggregator.provider.trim().to_ascii_lowercase();
+    if main_provider.is_empty()
+        || agg_provider.is_empty()
+        || main_provider == "moa"
+        || main_provider == "auto"
+        || main_provider == agg_provider
+    {
+        return None;
+    }
+    Some(format!(
+        "Aggregator is on {agg_provider}; the whole tool loop will be billed there, not to {main_provider}."
+    ))
+}
+
+/// One injected slot-picker step: `Ok(Some(slot))` picked,
+/// `Ok(None)` cancelled/EOF, `Err` an operational failure.
+type MoaSlotPicker<'a, R, W> = dyn FnMut(&mut R, &mut W) -> Result<Option<MoaSlot>, String> + 'a;
+
+fn moa_configure_cancelled<W: Write>(out: &mut W) -> ExitCode {
+    let _ = writeln!(out, "Cancelled — no change.");
+    ExitCode::SUCCESS
+}
+
+/// `hermes moa configure [NAME]` over injected streams and an
+/// injected slot picker (upstream `_cmd_configure`): resolve the
+/// preset name (explicit, then the saved default, then the
+/// seeded default), seed from the named preset or the current
+/// default, and collect at least one reference plus the
+/// aggregator BEFORE any config lock is taken. A cancel or EOF
+/// at any prompt aborts with no file change; the finished
+/// preset is published in one locked write that preserves the
+/// current default, untouched preset keys, and unrelated
+/// config.
+fn moa_configure_with_picker<R: BufRead, W: Write>(
+    home: &Path,
+    explicit_name: Option<&str>,
+    input: &mut R,
+    out: &mut W,
+    pick_slot: &mut MoaSlotPicker<'_, R, W>,
+) -> ExitCode {
+    let doc = match crate::tui::read_profile_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("hermes moa configure: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = moa_normalize(&doc);
+    let name = explicit_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| cfg.default_preset.clone());
+    let fallback_seed = cfg
+        .presets
+        .iter()
+        .find(|(n, _)| *n == cfg.default_preset)
+        .map(|(_, preset)| preset.clone())
+        .unwrap_or_else(|| cfg.presets[0].1.clone());
+    let seed = cfg
+        .presets
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, preset)| preset.clone())
+        .unwrap_or(fallback_seed);
+
+    let _ = writeln!(out, "Configure MoA preset: {name}");
+    let _ = writeln!(
+        out,
+        "Pick at least one reference model; choose Done when finished."
+    );
+    let mut refs: Vec<MoaSlot> = Vec::new();
+    loop {
+        let picked = match pick_slot(input, out) {
+            Ok(Some(slot)) => slot,
+            Ok(None) => return moa_configure_cancelled(out),
+            Err(e) => {
+                eprintln!("hermes moa configure: {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        };
+        let enabled = seed
+            .reference_models
+            .get(refs.len())
+            .map(|base| base.enabled)
+            .unwrap_or(true);
+        match moa_validated_slot(&picked, enabled) {
+            Ok(slot) => refs.push(slot),
+            Err(e) => {
+                eprintln!("hermes moa configure: {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        }
+        let choice = match crate::cli_tails_a::choose_numbered(
+            input,
+            out,
+            "Add another reference model?",
+            &["Add another".to_owned(), "Done".to_owned()],
+        ) {
+            Ok(choice) => choice,
+            Err(e) => {
+                eprintln!("hermes moa configure: {e}. Nothing was changed.");
+                return ExitCode::FAILURE;
+            }
+        };
+        match choice {
+            Some(0) => continue,
+            Some(_) => break,
+            None => return moa_configure_cancelled(out),
+        }
+    }
+
+    let _ = writeln!(out, "Configure aggregator model.");
+    let _ = writeln!(
+        out,
+        "The aggregator is the acting model: it runs every tool-loop step, and almost all of the run's cost lands on its provider."
+    );
+    let picked_agg = match pick_slot(input, out) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return moa_configure_cancelled(out),
+        Err(e) => {
+            eprintln!("hermes moa configure: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let aggregator = match moa_validated_slot(&picked_agg, true) {
+        Ok(slot) => slot,
+        Err(e) => {
+            eprintln!("hermes moa configure: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(notice) = moa_provider_mismatch_notice(&doc, &aggregator) {
+        let _ = writeln!(out, "{notice}");
+    }
+
+    let refs_json: Vec<Value> = refs.iter().map(|s| moa_slot_json(s, true)).collect();
+    let agg_json = moa_slot_json(&aggregator, false);
+    let publish_name = name.clone();
+    let publish = crate::tui::try_update_profile_config(home, |root| {
+        let not_mapping = || "profile config is not a mapping".to_owned();
+        let Some(root_obj) = root.as_object_mut() else {
+            return Err(not_mapping());
+        };
+        let moa_value = root_obj
+            .entry("moa".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !moa_value.is_object() {
+            *moa_value = Value::Object(serde_json::Map::new());
+        }
+        let Some(moa_obj) = moa_value.as_object_mut() else {
+            return Err(not_mapping());
+        };
+        // Materialize `default_preset` from the pre-publish
+        // effective default (upstream normalize/_save): without
+        // this, publishing a preset that sorts first silently
+        // changes the effective default on the next read. An
+        // existing valid value is never overwritten.
+        let saved_default = moa_obj
+            .get("default_preset")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let preset_names: Vec<String> = moa_obj
+            .get("presets")
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.keys()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let effective_default = if preset_names.contains(&saved_default) {
+            saved_default.clone()
+        } else {
+            preset_names
+                .iter()
+                .min()
+                .cloned()
+                .unwrap_or_else(|| "default".to_owned())
+        };
+        if saved_default != effective_default {
+            moa_obj.insert(
+                "default_preset".to_owned(),
+                Value::String(effective_default.clone()),
+            );
+        }
+        let presets_value = moa_obj
+            .entry("presets".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !presets_value.is_object() {
+            *presets_value = Value::Object(serde_json::Map::new());
+        }
+        let Some(presets) = presets_value.as_object_mut() else {
+            return Err(not_mapping());
+        };
+        let existing_key = presets
+            .keys()
+            .find(|k| k.trim() == publish_name.as_str())
+            .cloned();
+        let mut preset_obj = match existing_key.as_deref().and_then(|key| presets.get(key)) {
+            Some(Value::Object(map)) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        preset_obj.insert("reference_models".to_owned(), Value::Array(refs_json));
+        preset_obj.insert("aggregator".to_owned(), agg_json);
+        let key = existing_key.unwrap_or_else(|| publish_name.clone());
+        presets.insert(key, Value::Object(preset_obj));
+        // Seed the default preset object when the section had no
+        // presets at all, so the materialized default_preset
+        // never dangles (upstream seeds the legacy default).
+        if !presets
+            .keys()
+            .any(|k| k.trim() == effective_default.as_str())
+        {
+            presets.insert(effective_default, Value::Object(serde_json::Map::new()));
+        }
+        Ok(crate::tui::ConfigEdit::Write(()))
+    });
+    match publish {
+        Ok(()) => {
+            let _ = writeln!(out, "Saved MoA preset: {name}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("hermes moa configure: {e}. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Slugify a `custom_providers` entry name the way provider
+/// slugs are derived from it (mirrors the fallback picker's
+/// slug derivation in `cli_tails_a`).
+fn moa_slugify_provider_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// The configured primary model id (`model.default`, then
+/// `model.model`, then a bare string `model`), for resolving
+/// the effective listing provider.
+fn moa_effective_model(doc: &Value) -> String {
+    match doc.get("model") {
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(_) => cfg_get(doc, &["model", "default"])
+            .or_else(|| cfg_get(doc, &["model", "model"]))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Providers offered by the interactive MoA slot picker, in
+/// order: the configured primary, `custom_providers` entries,
+/// the fallback chain, then providers already used by MoA
+/// presets (deduplicated). The virtual `moa` provider (and the
+/// `auto` pseudo-provider) is never offered: a preset slot
+/// naming `moa` would recurse. Falls back to the effective
+/// listing provider so the picker is never empty when a
+/// listing exists.
+fn moa_provider_candidates(
+    home: &Path,
+    doc: &Value,
+    cfg: &MoaConfig,
+    secrets: &ProfileSecrets,
+) -> Vec<String> {
+    fn push(out: &mut Vec<String>, candidate: String) {
+        let candidate = candidate.trim().to_owned();
+        if !candidate.is_empty()
+            && !candidate.eq_ignore_ascii_case("auto")
+            && !candidate.eq_ignore_ascii_case("moa")
+            && !out.iter().any(|seen| seen.eq_ignore_ascii_case(&candidate))
+        {
+            out.push(candidate);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(primary) = cfg_get(doc, &["model", "provider"]).and_then(Value::as_str) {
+        push(&mut out, primary.to_owned());
+    }
+    if let Some(entries) = doc.get("custom_providers").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                push(&mut out, moa_slugify_provider_name(name));
+            }
+        }
+    }
+    for key in ["fallback_providers", "fallback_model"] {
+        if let Some(entries) = doc.get(key).and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(provider) = entry.get("provider").and_then(Value::as_str) {
+                    push(&mut out, provider.to_owned());
+                }
+            }
+        }
+    }
+    for (_, preset) in &cfg.presets {
+        for slot in preset
+            .reference_models
+            .iter()
+            .chain(std::iter::once(&preset.aggregator))
+        {
+            push(&mut out, slot.provider.clone());
+        }
+    }
+    if out.is_empty() {
+        let effective = moa_effective_model(doc);
+        let listing = crate::tui::setup_model_listing_for_provider(home, secrets, "", &effective);
+        push(&mut out, listing.provider.clone());
+    }
+    out
+}
+
+/// Read one explicit model identifier line (the no-discoverable
+/// -list path): EOF or a blank line cancels (`Ok(None)`); the
+/// trimmed identifier is returned for the caller's normal
+/// slot validation.
+fn moa_read_explicit_model<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+) -> Result<Option<String>, String> {
+    write!(out, "Model: ").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        return Ok(None);
+    }
+    let model = line.trim().to_owned();
+    if model.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(model))
+}
+
+/// The live slot picker (upstream `_pick_slot` over the Rust
+/// catalog): numbered provider choice, then numbered model
+/// choice from that provider's shared listing. A provider
+/// whose listing has no discoverable models falls back to an
+/// explicit model identifier through the same validation the
+/// caller applies to every picked slot. Cancel/EOF at any
+/// prompt returns `Ok(None)`.
+fn moa_pick_slot_live<R: BufRead, W: Write>(
+    home: &Path,
+    secrets: &ProfileSecrets,
+    candidates: &[String],
+    effective_model: &str,
+    input: &mut R,
+    out: &mut W,
+) -> Result<Option<MoaSlot>, String> {
+    if candidates.is_empty() {
+        return Err("No configured model providers found. Run `hermes model` first.".to_owned());
+    }
+    let provider_idx =
+        match crate::cli_tails_a::choose_numbered(input, out, "Select provider", candidates) {
+            Ok(Some(idx)) => idx,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+    let Some(slug) = candidates.get(provider_idx) else {
+        return Ok(None);
+    };
+    let listing =
+        crate::tui::setup_model_listing_for_provider(home, secrets, slug, effective_model);
+    if let Some(notice) = &listing.notice {
+        let _ = writeln!(out, "{notice}");
+    }
+    let picked_model: Option<String> = if listing.labels.is_empty() {
+        let _ = writeln!(
+            out,
+            "No discoverable models for {}; enter a model identifier:",
+            listing.provider
+        );
+        moa_read_explicit_model(input, out)?
+    } else {
+        let title = format!("Select model for {slug}");
+        match crate::cli_tails_a::choose_numbered(input, out, &title, &listing.labels) {
+            Ok(Some(model_idx)) => listing.values.get(model_idx).cloned(),
+            Ok(None) => None,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let Some(value) = picked_model else {
+        return Ok(None);
+    };
+    let model = if listing.provider == "openai" {
+        value.clone()
+    } else {
+        value
+            .strip_prefix(&format!("{}/", listing.provider))
+            .unwrap_or(&value)
+            .to_owned()
+    };
+    let model = hermes_llm::normalize_model_for_provider(&model, &listing.provider).into_owned();
+    if model.trim().is_empty() {
+        return Err("provider and model must be non-empty".to_owned());
+    }
+    Ok(Some(MoaSlot {
+        provider: listing.provider.clone(),
+        model: model.trim().to_owned(),
+        reasoning_effort: None,
+        enabled: true,
+    }))
+}
+
+/// `hermes moa configure [NAME]` at the selected profile home:
+/// the numbered picker over stdin/stdout. All selection happens
+/// before the single locked publish inside
+/// [`moa_configure_with_picker`]; EOF on a closed stdin cancels
+/// with no file change.
+fn moa_configure_at_home(home: &Path, explicit_name: Option<&str>) -> ExitCode {
+    let secrets = ProfileSecrets::load_from_process_env(home, None);
+    let doc = match crate::tui::read_profile_config(home) {
+        Ok(doc) => doc,
+        Err(e) => {
+            eprintln!("hermes moa configure: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = moa_normalize(&doc);
+    let candidates = moa_provider_candidates(home, &doc, &cfg, &secrets);
+    let effective_model = moa_effective_model(&doc);
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    let mut picker = |inp: &mut _, outp: &mut _| {
+        moa_pick_slot_live(home, &secrets, &candidates, &effective_model, inp, outp)
+    };
+    moa_configure_with_picker(home, explicit_name, &mut input, &mut output, &mut picker)
 }
 
 // ---------------------------------------------------------------------------
@@ -2736,6 +3302,122 @@ mod tests {
         );
     }
 
+    fn picked_slot(provider: &str, model: &str, effort: Option<&str>) -> MoaSlot {
+        MoaSlot {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            reasoning_effort: effort.map(str::to_owned),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn moa_configure_preserves_default_and_enabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_config(
+            home,
+            "model:\n  provider: openai\n  default: gpt-main\nmoa:\n  default_preset: default\n  active_preset: \"\"\n  presets:\n    default:\n      reference_models:\n        - provider: openrouter\n          model: deepseek/deepseek-v4-pro\n      aggregator:\n        provider: openrouter\n        model: anthropic/claude-opus-4.8\n    review:\n      fanout: per_iteration\n      reference_models:\n        - provider: openai\n          model: gpt-old\n          reasoning_effort: high\n          enabled: false\n        - provider: anthropic\n          model: claude-old\n          enabled: true\n      aggregator:\n        provider: anthropic\n        model: claude-agg-old\n",
+        );
+        // Injected selection: two references, then the aggregator.
+        // The second line answers Add another (1), the third Done (2).
+        let mut queue: std::collections::VecDeque<Option<MoaSlot>> = [
+            Some(picked_slot("openai", "gpt-new", Some("high"))),
+            Some(picked_slot("google", "gemini-new", None)),
+            Some(picked_slot("anthropic", "claude-new", Some("bogus"))),
+        ]
+        .into();
+        let mut picker = |_input: &mut std::io::Cursor<Vec<u8>>,
+                          _out: &mut Vec<u8>|
+         -> Result<Option<MoaSlot>, String> {
+            Ok(queue.pop_front().unwrap_or(None))
+        };
+        let mut input = std::io::Cursor::new(b"1\n2\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let code =
+            moa_configure_with_picker(home, Some("review"), &mut input, &mut out, &mut picker);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8 configure output");
+        assert!(text.contains("Configure MoA preset: review"), "{text}");
+        assert!(text.contains("runs every tool-loop step"), "{text}");
+        assert!(text.contains("Saved MoA preset: review"), "{text}");
+
+        let doc = crate::tui::read_profile_config(home).expect("read back");
+        // The current default and the untouched preset stay untouched.
+        assert_eq!(
+            doc["moa"]["default_preset"].as_str(),
+            Some("default"),
+            "{doc}"
+        );
+        assert_eq!(doc["moa"]["active_preset"].as_str(), Some(""), "{doc}");
+        let default_refs = doc["moa"]["presets"]["default"]["reference_models"]
+            .as_array()
+            .expect("default refs");
+        assert_eq!(default_refs.len(), 1, "{doc}");
+        assert_eq!(
+            default_refs[0]["model"].as_str(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+        // Untouched preset keys survive the publish.
+        assert_eq!(
+            doc["moa"]["presets"]["review"]["fanout"].as_str(),
+            Some("per_iteration"),
+            "{doc}"
+        );
+        let refs = doc["moa"]["presets"]["review"]["reference_models"]
+            .as_array()
+            .expect("review refs");
+        assert_eq!(refs.len(), 2, "{doc}");
+        assert_eq!(refs[0]["provider"].as_str(), Some("openai"), "{doc}");
+        assert_eq!(refs[0]["model"].as_str(), Some("gpt-new"), "{doc}");
+        assert_eq!(refs[0]["reasoning_effort"].as_str(), Some("high"), "{doc}");
+        // The previous slot's enabled flag carries over by position.
+        assert_eq!(refs[0]["enabled"].as_bool(), Some(false), "{doc}");
+        assert_eq!(refs[1]["provider"].as_str(), Some("google"), "{doc}");
+        assert_eq!(refs[1]["model"].as_str(), Some("gemini-new"), "{doc}");
+        assert_eq!(refs[1]["enabled"].as_bool(), Some(true), "{doc}");
+        assert!(refs[1].get("reasoning_effort").is_none(), "{doc}");
+        let agg = &doc["moa"]["presets"]["review"]["aggregator"];
+        assert_eq!(agg["provider"].as_str(), Some("anthropic"), "{doc}");
+        assert_eq!(agg["model"].as_str(), Some("claude-new"), "{doc}");
+        // An effort outside the vocabulary is dropped, never stored.
+        assert!(agg.get("reasoning_effort").is_none(), "{doc}");
+        assert!(agg.get("enabled").is_none(), "{doc}");
+    }
+
+    #[test]
+    fn moa_configure_cancel_keeps_document() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_config(
+            home,
+            "model:\n  provider: openai\nmoa:\n  default_preset: review\n  presets:\n    review:\n      reference_models:\n        - provider: openai\n          model: gpt-old\n      aggregator:\n        provider: anthropic\n        model: claude-old\n",
+        );
+        let before = std::fs::read_to_string(home.join("config.yaml")).unwrap();
+        // One reference is picked and Done chosen; the aggregator
+        // pick then cancels.
+        let mut queue: std::collections::VecDeque<Option<MoaSlot>> =
+            [Some(picked_slot("openai", "gpt-new", None)), None].into();
+        let mut picker = |_input: &mut std::io::Cursor<Vec<u8>>,
+                          _out: &mut Vec<u8>|
+         -> Result<Option<MoaSlot>, String> {
+            Ok(queue.pop_front().unwrap_or(None))
+        };
+        let mut input = std::io::Cursor::new(b"2\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let code =
+            moa_configure_with_picker(home, Some("review"), &mut input, &mut out, &mut picker);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8 configure output");
+        assert!(text.contains("Configure MoA preset: review"), "{text}");
+        assert!(text.contains("Cancelled — no change."), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).unwrap(),
+            before,
+            "cancelled configure rewrote the document"
+        );
+    }
+
     #[test]
     fn portal_info_presence_without_token_leak() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2991,10 +3673,108 @@ mod tests {
     }
 
     #[test]
+    fn moa_slot_coercion_matches_python() {
+        use serde_json::json;
+        // _coerce_bool: the non-bool/non-string fallback is Python
+        // bool(value), not unconditional true.
+        assert!(!moa_coerce_enabled(Some(&json!(0))));
+        assert!(!moa_coerce_enabled(Some(&json!(0.0))));
+        assert!(!moa_coerce_enabled(Some(&json!([]))));
+        assert!(!moa_coerce_enabled(Some(&json!({}))));
+        assert!(moa_coerce_enabled(Some(&json!(1))));
+        assert!(moa_coerce_enabled(Some(&json!([1]))));
+        assert!(moa_coerce_enabled(None));
+        assert!(!moa_coerce_enabled(Some(&json!("off"))));
+        // _clean_reasoning_effort over parse_reasoning_effort:
+        // quoted false/disabled canonicalize to none; the dict
+        // form passes its level through verbatim.
+        assert_eq!(
+            moa_clean_effort(Some(&json!("false"))).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            moa_clean_effort(Some(&json!("disabled"))).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            moa_clean_effort(Some(&json!("none"))).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            moa_clean_effort(Some(&json!(false))).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            moa_clean_effort(Some(&json!({"enabled": true, "effort": "fast"}))).as_deref(),
+            Some("fast")
+        );
+        assert_eq!(
+            moa_clean_effort(Some(&json!({"enabled": false, "effort": "fast"}))).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            moa_clean_effort(Some(&json!("high"))).as_deref(),
+            Some("high")
+        );
+        assert_eq!(moa_clean_effort(Some(&json!("bogus"))), None);
+        assert_eq!(moa_clean_effort(Some(&json!(true))), None);
+        // Through the slot cleaner used at seed/read time.
+        let slot = moa_clean_slot(Some(&json!({
+            "provider": "openai",
+            "model": "gpt-old",
+            "enabled": 0,
+            "reasoning_effort": {"enabled": true, "effort": "fast"}
+        })))
+        .expect("slot");
+        assert!(!slot.enabled);
+        assert_eq!(slot.reasoning_effort.as_deref(), Some("fast"));
+    }
+
+    #[test]
+    fn moa_configure_materializes_default_and_preserves_zero_enabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        // No default_preset key: the effective default is the only
+        // preset (review). Configuring aaa must not silently make
+        // aaa the default, and the seed's numeric enabled: 0 must
+        // publish as enabled: false.
+        write_config(
+            home,
+            "model:\n  provider: openai\nmoa:\n  presets:\n    review:\n      reference_models:\n        - provider: openai\n          model: gpt-old\n          enabled: 0\n      aggregator:\n        provider: anthropic\n        model: claude-old\n",
+        );
+        let mut queue: std::collections::VecDeque<Option<MoaSlot>> = [
+            Some(picked_slot("openai", "gpt-new", None)),
+            Some(picked_slot("anthropic", "claude-new", None)),
+        ]
+        .into();
+        let mut picker = |_input: &mut std::io::Cursor<Vec<u8>>,
+                          _out: &mut Vec<u8>|
+         -> Result<Option<MoaSlot>, String> {
+            Ok(queue.pop_front().unwrap_or(None))
+        };
+        let mut input = std::io::Cursor::new(b"2\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let code = moa_configure_with_picker(home, Some("aaa"), &mut input, &mut out, &mut picker);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let doc = crate::tui::read_profile_config(home).expect("read back");
+        assert_eq!(
+            doc["moa"]["default_preset"].as_str(),
+            Some("review"),
+            "{doc}"
+        );
+        assert_eq!(moa_normalize(&doc).default_preset, "review");
+        let refs = doc["moa"]["presets"]["aaa"]["reference_models"]
+            .as_array()
+            .expect("aaa refs");
+        assert_eq!(refs[0]["enabled"].as_bool(), Some(false), "{doc}");
+    }
+
+    #[test]
     fn inline_refusals_exit_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
-        // portal login/tools and proxy start, moa configure refuse.
+        // portal login/tools and proxy start refuse (moa configure
+        // is real now; see the moa_configure_* tests).
         assert_eq!(
             run_portal_at_home(home, PortalArgs { command: None }),
             ExitCode::FAILURE
@@ -3017,15 +3797,6 @@ mod tests {
                         host: None,
                         port: None
                     })
-                }
-            ),
-            ExitCode::FAILURE
-        );
-        assert_eq!(
-            run_moa_at_home(
-                home,
-                MoaArgs {
-                    command: Some(MoaCommand::Configure { name: None })
                 }
             ),
             ExitCode::FAILURE
