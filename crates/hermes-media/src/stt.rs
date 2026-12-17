@@ -12,6 +12,8 @@
 //! behind the `local-stt` feature (native build risk isolated there) and
 //! always resamples input to 16 kHz mono f32 first.
 
+use std::time::Duration;
+
 use crate::audio::{STT_SAMPLE_RATE, downmix_to_mono, i16_to_f32, resample_linear_f32};
 use crate::error::{MediaError, Result};
 use crate::transport::{
@@ -122,6 +124,59 @@ pub fn pcm16_to_whisper_f32(
     resample_linear_f32(&f32_mono, sample_rate, STT_SAMPLE_RATE)
 }
 
+/// OpenAI model catalog (Python `STT_MODEL_CATALOG["openai"]`).
+const OPENAI_STT_MODELS: [&str; 4] = [
+    "whisper-1",
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-transcribe",
+    "gpt-transcribe",
+];
+/// Groq model catalog (Python `STT_MODEL_CATALOG["groq"]`).
+const GROQ_STT_MODELS: [&str; 2] = ["whisper-large-v3-turbo", "whisper-large-v3"];
+/// Groq model shut down upstream (Python `RETIRED_GROQ_MODELS`); remapped on both dialects.
+const RETIRED_GROQ_STT_MODELS: [&str; 1] = ["distil-whisper-large-v3-en"];
+/// Native OpenAI default model (Python `DEFAULT_STT_MODEL`).
+const OPENAI_DEFAULT_STT_MODEL: &str = "whisper-1";
+/// Groq default model (Python `DEFAULT_GROQ_STT_MODEL`).
+const GROQ_DEFAULT_STT_MODEL: &str = "whisper-large-v3-turbo";
+/// Whisper-family prompt cap upstream: 224 tokens at ~4 chars/token, keeping the tail
+/// (Python `command.py::_enforce_prompt_length_limit`).
+const WHISPER_PROMPT_MAX_CHARS: usize = 896;
+/// Largest dialect response body accepted (1 MiB), enforced during the read.
+const MAX_OPENAI_STT_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// OpenAI-compatible transcription dialect for [`HttpSttClient`].
+///
+/// Select with [`HttpSttClient::with_openai_dialect`]; plain
+/// [`HttpSttClient::new`] clients keep the generic wire contract. The
+/// model always comes from the client configuration (per-request
+/// `model` option, else the constructor default): OpenAI and Groq
+/// fall back to their catalog defaults when it is blank, while
+/// DeepInfra passes the resolver-supplied catalog id through
+/// unchanged (it has no static default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiSttDialect {
+    /// Native OpenAI `/audio/transcriptions`.
+    OpenAi,
+    /// Groq's OpenAI-compatible Whisper endpoint.
+    Groq,
+    /// DeepInfra's OpenAI-compatible endpoint (model passes through).
+    DeepInfra,
+}
+
+/// Keep the last [`WHISPER_PROMPT_MAX_CHARS`] Unicode characters of `prompt`.
+fn capped_prompt_tail(prompt: &str) -> String {
+    let count = prompt.chars().count();
+    if count <= WHISPER_PROMPT_MAX_CHARS {
+        prompt.to_string()
+    } else {
+        prompt
+            .chars()
+            .skip(count - WHISPER_PROMPT_MAX_CHARS)
+            .collect()
+    }
+}
+
 /// HTTP STT client (multipart `/audio/transcriptions`).
 pub struct HttpSttClient {
     name: String,
@@ -129,6 +184,8 @@ pub struct HttpSttClient {
     api_key: Option<String>,
     default_model: String,
     transport: std::sync::Arc<dyn HttpTransport>,
+    openai_dialect: Option<OpenAiSttDialect>,
+    openai_timeout: Option<Duration>,
 }
 
 impl HttpSttClient {
@@ -148,11 +205,121 @@ impl HttpSttClient {
             api_key,
             default_model: default_model.into(),
             transport,
+            openai_dialect: None,
+            openai_timeout: None,
         })
+    }
+
+    /// Speak the OpenAI-compatible dialect for `dialect` (OpenAI, Groq,
+    /// or DeepInfra) with a per-request `timeout`. Changes the wire
+    /// shape: `response_format` is sent (always `text` for Groq and
+    /// `whisper-1`, else `json`), `gpt-transcribe` takes `languages[]`
+    /// instead of `language`, nonblank prompts are capped to their
+    /// last 896 Unicode characters, foreign-catalog and retired model
+    /// ids are remapped to the dialect default, and responses are
+    /// read under a 1 MiB cap within `timeout`. Clients that never
+    /// call this keep the generic wire contract exactly.
+    pub fn with_openai_dialect(mut self, dialect: OpenAiSttDialect, timeout: Duration) -> Self {
+        self.openai_dialect = Some(dialect);
+        self.openai_timeout = Some(timeout);
+        self
+    }
+
+    /// Resolved model id for the dialect, or `None` on a generic client.
+    /// Blank configured models fall back to the dialect default
+    /// (DeepInfra has none and resolves to empty, which
+    /// [`SttProvider::transcribe`] refuses).
+    fn openai_model(&self, opts: &SttOptions) -> Option<String> {
+        let dialect = self.openai_dialect?;
+        let raw = opts
+            .model
+            .clone()
+            .unwrap_or_else(|| self.default_model.clone());
+        let trimmed = raw.trim();
+        let candidate = if trimmed.is_empty() {
+            match dialect {
+                OpenAiSttDialect::OpenAi => OPENAI_DEFAULT_STT_MODEL,
+                OpenAiSttDialect::Groq => GROQ_DEFAULT_STT_MODEL,
+                OpenAiSttDialect::DeepInfra => "",
+            }
+        } else {
+            trimmed
+        };
+        let resolved = match dialect {
+            // Groq cannot serve OpenAI-catalog or retired models.
+            OpenAiSttDialect::Groq
+                if OPENAI_STT_MODELS.contains(&candidate)
+                    || RETIRED_GROQ_STT_MODELS.contains(&candidate) =>
+            {
+                GROQ_DEFAULT_STT_MODEL
+            }
+            // Native OpenAI cannot serve Groq-catalog or retired models.
+            OpenAiSttDialect::OpenAi
+                if GROQ_STT_MODELS.contains(&candidate)
+                    || RETIRED_GROQ_STT_MODELS.contains(&candidate) =>
+            {
+                OPENAI_DEFAULT_STT_MODEL
+            }
+            _ => candidate,
+        };
+        Some(resolved.to_string())
+    }
+
+    /// Whether this dialect request asks for `response_format=text`:
+    /// always for Groq, and for `whisper-1` on the other dialects.
+    fn openai_text_format(&self, resolved_model: &str) -> bool {
+        matches!(self.openai_dialect, Some(OpenAiSttDialect::Groq))
+            || resolved_model == OPENAI_DEFAULT_STT_MODEL
+    }
+
+    fn transcript(&self, text: String, language: Option<String>, model: &str) -> Transcript {
+        Transcript {
+            text,
+            language,
+            provider: self.name.clone(),
+            model: model.to_string(),
+        }
     }
 
     /// Multipart parts for one transcription (pure).
     pub fn build_parts(&self, audio: &AudioUpload, opts: &SttOptions) -> Vec<MultipartPart> {
+        if self.openai_dialect.is_some() {
+            let model = self.openai_model(opts).unwrap_or_default();
+            let mut parts = vec![
+                MultipartPart::file(
+                    "file",
+                    audio.filename.clone(),
+                    audio.content_type.clone(),
+                    audio.data.clone(),
+                ),
+                MultipartPart::field("model", model.clone()),
+                MultipartPart::field(
+                    "response_format",
+                    if self.openai_text_format(&model) {
+                        "text"
+                    } else {
+                        "json"
+                    },
+                ),
+            ];
+            if let Some(lang) = &opts.language
+                && !lang.trim().is_empty()
+            {
+                // gpt-transcribe rejects the legacy singular field; it
+                // takes a `languages` list (brackets array format).
+                if model == "gpt-transcribe" {
+                    parts.push(MultipartPart::field("languages[]", lang.clone()));
+                } else {
+                    parts.push(MultipartPart::field("language", lang.clone()));
+                }
+            }
+            if let Some(prompt) = &opts.prompt
+                && !prompt.trim().is_empty()
+            {
+                parts.push(MultipartPart::field("prompt", capped_prompt_tail(prompt)));
+            }
+            return parts;
+        }
         let model = opts
             .model
             .clone()
@@ -208,6 +375,53 @@ impl HttpSttClient {
             model: model.to_string(),
         })
     }
+
+    /// Parse a dialect response under the caller's 1 MiB cap. JSON
+    /// objects carry `text` plus optional `language`; a bare JSON
+    /// string is itself the transcript. Plain UTF-8 is accepted only
+    /// when the request asked for `response_format=text`, and a
+    /// JSON-shaped error is rejected even then — provider error
+    /// detail never reaches the returned text or the error detail.
+    fn parse_openai_response(
+        &self,
+        body: &[u8],
+        model: &str,
+        text_format: bool,
+    ) -> Result<Transcript> {
+        let rejected = |detail: &str| MediaError::invalid_response(&self.name, detail.to_string());
+        match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(serde_json::Value::String(text)) => {
+                return Ok(self.transcript(text.trim().to_string(), None, model));
+            }
+            Ok(serde_json::Value::Object(object)) => {
+                if let Some(text) = object.get("text").and_then(serde_json::Value::as_str) {
+                    let language = object
+                        .get("language")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    return Ok(self.transcript(text.trim().to_string(), language, model));
+                }
+                if object.get("error").is_some_and(|error| !error.is_null()) {
+                    return Err(rejected("provider error envelope"));
+                }
+                return Err(rejected("missing text"));
+            }
+            Ok(_) => {
+                if !text_format {
+                    return Err(rejected("response is not a JSON object"));
+                }
+                // Other JSON scalars fall through to the plain-text read.
+            }
+            Err(_) => {
+                if !text_format {
+                    return Err(rejected("not JSON"));
+                }
+            }
+        }
+        let text =
+            std::str::from_utf8(body).map_err(|_| rejected("response is not valid UTF-8"))?;
+        Ok(self.transcript(text.trim().to_string(), None, model))
+    }
 }
 
 #[async_trait::async_trait]
@@ -219,6 +433,39 @@ impl SttProvider for HttpSttClient {
     async fn transcribe(&self, audio: &AudioUpload, opts: &SttOptions) -> Result<Transcript> {
         if audio.data.is_empty() {
             return Err(MediaError::InvalidArgument("audio upload is empty".into()));
+        }
+        if self.openai_dialect.is_some() {
+            let model = self.openai_model(opts).unwrap_or_default();
+            if model.is_empty() {
+                return Err(MediaError::InvalidArgument(
+                    "no STT model configured for OpenAI-compatible dialect".into(),
+                ));
+            }
+            let text_format = self.openai_text_format(&model);
+            let http_req = HttpRequest {
+                method: "POST".into(),
+                url: join_url(&self.base_url, "/audio/transcriptions"),
+                headers: auth_header(&self.api_key),
+                body: HttpBody::Multipart(self.build_parts(audio, opts)),
+            };
+            let timeout = self.openai_timeout.unwrap_or(Duration::from_secs(60));
+            let resp = match tokio::time::timeout(
+                timeout,
+                self.transport
+                    .execute_limited(&http_req, MAX_OPENAI_STT_RESPONSE_BYTES),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(MediaError::Transport {
+                        provider: self.name.clone(),
+                        detail: format!("request timed out after {timeout:?}"),
+                    });
+                }
+            };
+            resp.require_success(&self.name)?;
+            return self.parse_openai_response(&resp.body, &model, text_format);
         }
         let model = opts
             .model
@@ -417,6 +664,328 @@ mod tests {
             let r = client.transcribe(&upload(), &SttOptions::default()).await;
             assert!(r.is_err(), "status={status} got {r:?}");
         }
+    }
+
+    fn field_value(parts: &[MultipartPart], name: &str) -> Option<String> {
+        parts
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| String::from_utf8_lossy(&p.data).into_owned())
+    }
+
+    #[tokio::test]
+    async fn groq_text_response_and_model_remap() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+            200,
+            b"  hello  ".to_vec(),
+        )]));
+        let client = HttpSttClient::new(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            Some("groq-key".into()),
+            "whisper-large-v3-turbo",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::Groq, std::time::Duration::from_secs(30));
+        // 1000 Unicode chars: 200 ASCII + 800 multi-byte; cap keeps last 896 chars.
+        let prompt = format!("{}{}", "x".repeat(200), "é".repeat(800));
+        let opts = SttOptions {
+            model: Some("whisper-1".into()),
+            language: Some("en".into()),
+            prompt: Some(prompt),
+        };
+        let out = client.transcribe(&upload(), &opts).await.unwrap();
+        assert_eq!(out.text, "hello");
+        assert_eq!(out.model, "whisper-large-v3-turbo");
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer groq-key"),
+            "headers: {:?}",
+            captured[0].headers
+        );
+        match &captured[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(parts[0].name, "file");
+                assert_eq!(
+                    field_value(parts, "model").as_deref(),
+                    Some("whisper-large-v3-turbo")
+                );
+                assert_eq!(
+                    field_value(parts, "response_format").as_deref(),
+                    Some("text")
+                );
+                assert_eq!(field_value(parts, "language").as_deref(), Some("en"));
+                assert_eq!(field_value(parts, "languages[]"), None);
+                let sent_prompt = field_value(parts, "prompt").unwrap();
+                assert_eq!(
+                    sent_prompt,
+                    format!("{}{}", "x".repeat(96), "é".repeat(800))
+                );
+                assert_eq!(sent_prompt.chars().count(), 896);
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_gpt_transcribe_uses_languages() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"text":"  hi  ","language":"en"}),
+        )]));
+        let client = HttpSttClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("openai-key".into()),
+            "whisper-1",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::OpenAi, std::time::Duration::from_secs(30));
+        let opts = SttOptions {
+            model: Some("gpt-transcribe".into()),
+            language: Some("en".into()),
+            prompt: None,
+        };
+        let out = client.transcribe(&upload(), &opts).await.unwrap();
+        assert_eq!(out.text, "hi");
+        assert_eq!(out.language.as_deref(), Some("en"));
+        assert_eq!(out.model, "gpt-transcribe");
+        let captured = fake.captured();
+        match &captured[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(parts.iter().filter(|p| p.name == "languages[]").count(), 1);
+                assert_eq!(field_value(parts, "languages[]").as_deref(), Some("en"));
+                assert_eq!(field_value(parts, "language"), None);
+                assert_eq!(
+                    field_value(parts, "response_format").as_deref(),
+                    Some("json")
+                );
+                assert_eq!(
+                    field_value(parts, "model").as_deref(),
+                    Some("gpt-transcribe")
+                );
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_json_error_is_never_text() {
+        let mut resp = FakeTransport::bytes_response(
+            200,
+            br#"{"error":{"message":"secret provider detail"}}"#.to_vec(),
+        );
+        resp.headers = vec![("content-type".into(), "text/plain".into())];
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![resp]));
+        let client = HttpSttClient::new(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            Some("groq-key".into()),
+            "whisper-large-v3-turbo",
+            fake,
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::Groq, std::time::Duration::from_secs(30));
+        let r = client.transcribe(&upload(), &SttOptions::default()).await;
+        let err = r.unwrap_err();
+        assert!(
+            !err.to_string().contains("secret provider detail"),
+            "provider detail leaked into error text: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_dialect_remaps_groq_catalog_and_retired() {
+        for requested in ["whisper-large-v3", "distil-whisper-large-v3-en"] {
+            let fake =
+                std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+                    200,
+                    b"  hello  ".to_vec(),
+                )]));
+            let client = HttpSttClient::new(
+                "openai",
+                "https://api.openai.com/v1",
+                None,
+                "whisper-1",
+                fake.clone(),
+            )
+            .unwrap()
+            .with_openai_dialect(OpenAiSttDialect::OpenAi, std::time::Duration::from_secs(30));
+            let opts = SttOptions {
+                model: Some(requested.into()),
+                ..Default::default()
+            };
+            let out = client.transcribe(&upload(), &opts).await.unwrap();
+            assert_eq!(out.text, "hello", "requested={requested}");
+            assert_eq!(out.model, "whisper-1", "requested={requested}");
+            match &fake.captured()[0].body {
+                HttpBody::Multipart(parts) => {
+                    assert_eq!(field_value(parts, "model").as_deref(), Some("whisper-1"));
+                    // Resolved whisper-1 is a text-format request upstream.
+                    assert_eq!(
+                        field_value(parts, "response_format").as_deref(),
+                        Some("text")
+                    );
+                }
+                other => panic!("expected multipart, got {other:?}"),
+            }
+        }
+        // Groq likewise remaps the retired distil model to its default.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+            200,
+            b"hello".to_vec(),
+        )]));
+        let client = HttpSttClient::new(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            None,
+            "whisper-large-v3-turbo",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::Groq, std::time::Duration::from_secs(30));
+        let opts = SttOptions {
+            model: Some("distil-whisper-large-v3-en".into()),
+            ..Default::default()
+        };
+        client.transcribe(&upload(), &opts).await.unwrap();
+        match &fake.captured()[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(
+                    field_value(parts, "model").as_deref(),
+                    Some("whisper-large-v3-turbo")
+                );
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn deepinfra_passes_model_through_and_reads_json_string() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+            200,
+            br#""  padded  ""#.to_vec(),
+        )]));
+        let client = HttpSttClient::new(
+            "deepinfra",
+            "https://api.deepinfra.com/v1/openai",
+            Some("di-key".into()),
+            "openai/whisper-large-v3-turbo",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_openai_dialect(
+            OpenAiSttDialect::DeepInfra,
+            std::time::Duration::from_secs(30),
+        );
+        let out = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "padded");
+        assert_eq!(out.model, "openai/whisper-large-v3-turbo");
+        match &fake.captured()[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(
+                    field_value(parts, "model").as_deref(),
+                    Some("openai/whisper-large-v3-turbo")
+                );
+                assert_eq!(
+                    field_value(parts, "response_format").as_deref(),
+                    Some("json")
+                );
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dialect_plain_text_rejected_on_json_format_and_over_cap_refused() {
+        // Plain UTF-8 is accepted only on text-format requests.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+            200,
+            b"hello".to_vec(),
+        )]));
+        let client = HttpSttClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            None,
+            "gpt-4o-transcribe",
+            fake,
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::OpenAi, std::time::Duration::from_secs(30));
+        assert!(
+            client
+                .transcribe(&upload(), &SttOptions::default())
+                .await
+                .is_err()
+        );
+
+        // Bodies over the 1 MiB cap are refused, never parsed as transcripts.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::bytes_response(
+            200,
+            vec![b'a'; 1024 * 1024 + 1],
+        )]));
+        let client = HttpSttClient::new(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            None,
+            "whisper-large-v3-turbo",
+            fake,
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::Groq, std::time::Duration::from_secs(30));
+        assert!(
+            client
+                .transcribe(&upload(), &SttOptions::default())
+                .await
+                .is_err()
+        );
+    }
+
+    struct SlowTransport;
+
+    #[async_trait::async_trait]
+    impl HttpTransport for SlowTransport {
+        async fn execute(
+            &self,
+            _req: &HttpRequest,
+        ) -> crate::error::Result<crate::transport::HttpResponse> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(crate::transport::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"text":"late"}"#.to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dialect_request_times_out() {
+        let client = HttpSttClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            None,
+            "whisper-1",
+            std::sync::Arc::new(SlowTransport),
+        )
+        .unwrap()
+        .with_openai_dialect(
+            OpenAiSttDialect::OpenAi,
+            std::time::Duration::from_millis(20),
+        );
+        let r = client.transcribe(&upload(), &SttOptions::default()).await;
+        assert!(matches!(r, Err(MediaError::Transport { .. })), "got {r:?}");
     }
 
     #[cfg(feature = "local-stt")]
