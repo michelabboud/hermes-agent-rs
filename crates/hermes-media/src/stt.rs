@@ -144,6 +144,16 @@ const GROQ_DEFAULT_STT_MODEL: &str = "whisper-large-v3-turbo";
 const WHISPER_PROMPT_MAX_CHARS: usize = 896;
 /// Largest dialect response body accepted (1 MiB), enforced during the read.
 const MAX_OPENAI_STT_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Mistral default model (Python `DEFAULT_MISTRAL_STT_MODEL`).
+const MISTRAL_DEFAULT_STT_MODEL: &str = "voxtral-mini-latest";
+/// xAI current model (Python settings normalize the legacy id to this).
+const XAI_DEFAULT_STT_MODEL: &str = "grok-voice-transcribe-2.0";
+/// Legacy xAI model id remapped to [`XAI_DEFAULT_STT_MODEL`].
+const XAI_LEGACY_STT_MODEL: &str = "grok-stt";
+/// ElevenLabs default model id.
+const ELEVENLABS_DEFAULT_STT_MODEL: &str = "scribe_v2";
+/// Fallback request timeout for REST dialects without an explicit one.
+const REST_STT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// OpenAI-compatible transcription dialect for [`HttpSttClient`].
 ///
@@ -162,6 +172,48 @@ pub enum OpenAiSttDialect {
     Groq,
     /// DeepInfra's OpenAI-compatible endpoint (model passes through).
     DeepInfra,
+}
+
+/// Non-OpenAI REST transcription dialect for [`HttpSttClient`].
+///
+/// Select with [`HttpSttClient::with_rest_dialect`]; the client keeps
+/// its configured base URL (operator configuration or the vendor
+/// default the caller supplies) and only the path, headers, and
+/// multipart fields change. Responses reuse the OpenAI-dialect safe
+/// JSON parse: a `text` field plus optional `language`, with
+/// error-shaped payloads rejected without leaking provider detail.
+/// Vendor extras such as word arrays or timestamps are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestSttDialect {
+    /// Mistral Voxtral: Bearer auth, `/audio/transcriptions`,
+    /// `file`/`model`/`language`/`prompt` fields.
+    Mistral,
+    /// xAI: Bearer auth, POST `/stt`, `file`/`model` plus optional
+    /// `language`, `format`, and `diarize`. Prompt is ignored.
+    Xai {
+        /// Send `format:"true"` (only together with a language).
+        format: bool,
+        /// Send `diarize:"true"` when set.
+        diarize: bool,
+    },
+    /// ElevenLabs Scribe: `xi-api-key` header (never Bearer), POST
+    /// `/speech-to-text`, `file`/`model_id` plus optional
+    /// `language_code` and explicit lower-case `diarize` /
+    /// `tag_audio_events` booleans. Prompt is ignored.
+    ElevenLabs {
+        /// Sent explicitly as `"true"`/`"false"`.
+        diarize: bool,
+        /// Sent explicitly as `"true"`/`"false"`.
+        tag_audio_events: bool,
+    },
+}
+
+/// ElevenLabs `xi-api-key` header when a key is configured.
+fn elevenlabs_header(api_key: &Option<String>) -> Vec<(String, String)> {
+    match api_key {
+        Some(key) if !key.trim().is_empty() => vec![("xi-api-key".into(), key.clone())],
+        _ => Vec::new(),
+    }
 }
 
 /// Keep the last [`WHISPER_PROMPT_MAX_CHARS`] Unicode characters of `prompt`.
@@ -186,6 +238,8 @@ pub struct HttpSttClient {
     transport: std::sync::Arc<dyn HttpTransport>,
     openai_dialect: Option<OpenAiSttDialect>,
     openai_timeout: Option<Duration>,
+    rest_dialect: Option<RestSttDialect>,
+    rest_timeout: Option<Duration>,
 }
 
 impl HttpSttClient {
@@ -207,6 +261,8 @@ impl HttpSttClient {
             transport,
             openai_dialect: None,
             openai_timeout: None,
+            rest_dialect: None,
+            rest_timeout: None,
         })
     }
 
@@ -222,7 +278,54 @@ impl HttpSttClient {
     pub fn with_openai_dialect(mut self, dialect: OpenAiSttDialect, timeout: Duration) -> Self {
         self.openai_dialect = Some(dialect);
         self.openai_timeout = Some(timeout);
+        self.rest_dialect = None;
         self
+    }
+
+    /// Speak the REST dialect for `dialect` (Mistral, xAI, or
+    /// ElevenLabs) on this client's configured base URL. Changes the
+    /// wire shape per dialect: path, auth header (Bearer, or
+    /// `xi-api-key` for ElevenLabs), and multipart fields (see
+    /// [`RestSttDialect`]). Requests run under a timeout (60 s unless
+    /// [`Self::with_rest_timeout`] or an earlier
+    /// [`Self::with_openai_dialect`] set one) and the same 1 MiB
+    /// response cap as the OpenAI dialects. The last dialect builder
+    /// called wins.
+    pub fn with_rest_dialect(mut self, dialect: RestSttDialect) -> Self {
+        self.rest_dialect = Some(dialect);
+        self.openai_dialect = None;
+        self
+    }
+
+    /// Set the per-request timeout for the REST dialect path.
+    pub fn with_rest_timeout(mut self, timeout: Duration) -> Self {
+        self.rest_timeout = Some(timeout);
+        self
+    }
+
+    /// Resolved model id for the REST dialect, or `None` on a client
+    /// without one. Blank configured models fall back to the dialect
+    /// default (`voxtral-mini-latest`, `grok-voice-transcribe-2.0`,
+    /// or `scribe_v2`); the legacy xAI id `grok-stt` also resolves to
+    /// the current xAI model. Other explicit names pass through.
+    fn rest_model(&self, opts: &SttOptions) -> Option<String> {
+        let dialect = self.rest_dialect?;
+        let raw = opts
+            .model
+            .clone()
+            .unwrap_or_else(|| self.default_model.clone());
+        let trimmed = raw.trim();
+        let resolved = match dialect {
+            RestSttDialect::Mistral if trimmed.is_empty() => MISTRAL_DEFAULT_STT_MODEL,
+            RestSttDialect::Mistral => trimmed,
+            RestSttDialect::Xai { .. } if trimmed.is_empty() || trimmed == XAI_LEGACY_STT_MODEL => {
+                XAI_DEFAULT_STT_MODEL
+            }
+            RestSttDialect::Xai { .. } => trimmed,
+            RestSttDialect::ElevenLabs { .. } if trimmed.is_empty() => ELEVENLABS_DEFAULT_STT_MODEL,
+            RestSttDialect::ElevenLabs { .. } => trimmed,
+        };
+        Some(resolved.to_string())
     }
 
     /// Resolved model id for the dialect, or `None` on a generic client.
@@ -283,6 +386,61 @@ impl HttpSttClient {
 
     /// Multipart parts for one transcription (pure).
     pub fn build_parts(&self, audio: &AudioUpload, opts: &SttOptions) -> Vec<MultipartPart> {
+        if let Some(dialect) = self.rest_dialect {
+            let model = self.rest_model(opts).unwrap_or_default();
+            let mut parts = vec![MultipartPart::file(
+                "file",
+                audio.filename.clone(),
+                audio.content_type.clone(),
+                audio.data.clone(),
+            )];
+            let language = opts
+                .language
+                .as_deref()
+                .filter(|lang| !lang.trim().is_empty());
+            match dialect {
+                RestSttDialect::Mistral => {
+                    parts.push(MultipartPart::field("model", model));
+                    if let Some(lang) = language {
+                        parts.push(MultipartPart::field("language", lang.to_string()));
+                    }
+                    if let Some(prompt) = &opts.prompt
+                        && !prompt.trim().is_empty()
+                    {
+                        parts.push(MultipartPart::field("prompt", prompt.clone()));
+                    }
+                }
+                RestSttDialect::Xai { format, diarize } => {
+                    parts.push(MultipartPart::field("model", model));
+                    if let Some(lang) = language {
+                        parts.push(MultipartPart::field("language", lang.to_string()));
+                        // Auto-language requests omit format entirely: the
+                        // flag is only meaningful with an explicit language.
+                        if format {
+                            parts.push(MultipartPart::field("format", "true"));
+                        }
+                    }
+                    if diarize {
+                        parts.push(MultipartPart::field("diarize", "true"));
+                    }
+                }
+                RestSttDialect::ElevenLabs {
+                    diarize,
+                    tag_audio_events,
+                } => {
+                    parts.push(MultipartPart::field("model_id", model));
+                    if let Some(lang) = language {
+                        parts.push(MultipartPart::field("language_code", lang.to_string()));
+                    }
+                    parts.push(MultipartPart::field("diarize", diarize.to_string()));
+                    parts.push(MultipartPart::field(
+                        "tag_audio_events",
+                        tag_audio_events.to_string(),
+                    ));
+                }
+            }
+            return parts;
+        }
         if self.openai_dialect.is_some() {
             let model = self.openai_model(opts).unwrap_or_default();
             let mut parts = vec![
@@ -433,6 +591,43 @@ impl SttProvider for HttpSttClient {
     async fn transcribe(&self, audio: &AudioUpload, opts: &SttOptions) -> Result<Transcript> {
         if audio.data.is_empty() {
             return Err(MediaError::InvalidArgument("audio upload is empty".into()));
+        }
+        if let Some(dialect) = self.rest_dialect {
+            let model = self.rest_model(opts).unwrap_or_default();
+            let (path, headers) = match dialect {
+                RestSttDialect::Mistral => ("/audio/transcriptions", auth_header(&self.api_key)),
+                RestSttDialect::Xai { .. } => ("/stt", auth_header(&self.api_key)),
+                RestSttDialect::ElevenLabs { .. } => {
+                    ("/speech-to-text", elevenlabs_header(&self.api_key))
+                }
+            };
+            let http_req = HttpRequest {
+                method: "POST".into(),
+                url: join_url(&self.base_url, path),
+                headers,
+                body: HttpBody::Multipart(self.build_parts(audio, opts)),
+            };
+            let timeout = self
+                .rest_timeout
+                .or(self.openai_timeout)
+                .unwrap_or(REST_STT_DEFAULT_TIMEOUT);
+            let resp = match tokio::time::timeout(
+                timeout,
+                self.transport
+                    .execute_limited(&http_req, MAX_OPENAI_STT_RESPONSE_BYTES),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(MediaError::Transport {
+                        provider: self.name.clone(),
+                        detail: format!("request timed out after {timeout:?}"),
+                    });
+                }
+            };
+            resp.require_success(&self.name)?;
+            return self.parse_openai_response(&resp.body, &model, false);
         }
         if self.openai_dialect.is_some() {
             let model = self.openai_model(opts).unwrap_or_default();
@@ -1003,5 +1198,289 @@ mod tests {
                 .transcribe_pcm16(&[], 1, 16_000, &SttOptions::default())
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn xai_stt_auto_language_omits_format() {
+        // Old model `grok-stt`, no language but format=true configured:
+        // POST /stt with the normalized model and no format/prompt fields.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"text":"  hello  ","language":"auto"}),
+        )]));
+        let client = HttpSttClient::new(
+            "xai",
+            "https://api.x.ai/v1",
+            Some("xai-key".into()),
+            "grok-stt",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_rest_dialect(RestSttDialect::Xai {
+            format: true,
+            diarize: false,
+        });
+        let opts = SttOptions {
+            model: Some("grok-stt".into()),
+            language: None,
+            prompt: Some("ignored prompt".into()),
+        };
+        let out = client.transcribe(&upload(), &opts).await.unwrap();
+        assert_eq!(out.text, "hello");
+        assert_eq!(out.model, "grok-voice-transcribe-2.0");
+        let captured = fake.captured();
+        assert_eq!(captured[0].url, "https://api.x.ai/v1/stt");
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer xai-key"),
+            "headers: {:?}",
+            captured[0].headers
+        );
+        match &captured[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(parts[0].name, "file");
+                assert_eq!(
+                    field_value(parts, "model").as_deref(),
+                    Some("grok-voice-transcribe-2.0")
+                );
+                assert_eq!(field_value(parts, "language"), None);
+                assert_eq!(field_value(parts, "format"), None);
+                assert_eq!(field_value(parts, "prompt"), None);
+                assert_eq!(field_value(parts, "diarize"), None);
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+
+        // With an explicit language, format:true goes out as a multipart string.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"text":"hi","language":"en"}),
+        )]));
+        let client = HttpSttClient::new(
+            "xai",
+            "https://api.x.ai/v1",
+            Some("xai-key".into()),
+            "grok-stt",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_rest_dialect(RestSttDialect::Xai {
+            format: true,
+            diarize: false,
+        });
+        let opts = SttOptions {
+            model: None,
+            language: Some("en".into()),
+            prompt: None,
+        };
+        let out = client.transcribe(&upload(), &opts).await.unwrap();
+        assert_eq!(out.text, "hi");
+        assert_eq!(out.model, "grok-voice-transcribe-2.0");
+        match &fake.captured()[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(field_value(parts, "language").as_deref(), Some("en"));
+                assert_eq!(field_value(parts, "format").as_deref(), Some("true"));
+                assert_eq!(field_value(parts, "prompt"), None);
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+
+        // Blank explicit model falls back to the current xAI model, while an
+        // explicit non-legacy model passes through unchanged.
+        for (requested, expected) in [
+            ("  ", "grok-voice-transcribe-2.0"),
+            ("grok-voice-transcribe-2.0", "grok-voice-transcribe-2.0"),
+            ("custom-xai-model", "custom-xai-model"),
+        ] {
+            let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+                200,
+                serde_json::json!({"text":"hi"}),
+            )]));
+            let client = HttpSttClient::new("xai", "https://api.x.ai/v1", None, "", fake.clone())
+                .unwrap()
+                .with_rest_dialect(RestSttDialect::Xai {
+                    format: true,
+                    diarize: true,
+                });
+            let opts = SttOptions {
+                model: Some(requested.into()),
+                language: Some("en".into()),
+                prompt: None,
+            };
+            let out = client.transcribe(&upload(), &opts).await.unwrap();
+            assert_eq!(out.model, expected, "requested={requested:?}");
+            match &fake.captured()[0].body {
+                HttpBody::Multipart(parts) => {
+                    assert_eq!(
+                        field_value(parts, "model").as_deref(),
+                        Some(expected),
+                        "requested={requested:?}"
+                    );
+                    assert_eq!(field_value(parts, "diarize").as_deref(), Some("true"));
+                }
+                other => panic!("expected multipart, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scribe_stt_uses_scribe_headers_and_fields() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"text":"  hello scribe  ","language":"en"}),
+        )]));
+        let client = HttpSttClient::new(
+            "elevenlabs",
+            "https://api.elevenlabs.io/v1",
+            Some("el-key".into()),
+            "scribe_v2",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_rest_dialect(RestSttDialect::ElevenLabs {
+            diarize: true,
+            tag_audio_events: false,
+        });
+        let opts = SttOptions {
+            model: None,
+            language: Some("en".into()),
+            prompt: Some("ignored prompt".into()),
+        };
+        let out = client.transcribe(&upload(), &opts).await.unwrap();
+        assert_eq!(out.text, "hello scribe");
+        assert_eq!(out.language.as_deref(), Some("en"));
+        assert_eq!(out.model, "scribe_v2");
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://api.elevenlabs.io/v1/speech-to-text"
+        );
+        // Exact xi-api-key header, and no Authorization Bearer at all.
+        assert_eq!(
+            captured[0]
+                .headers
+                .iter()
+                .filter(|(k, _)| k == "xi-api-key")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["el-key"]
+        );
+        assert!(
+            !captured[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "headers: {:?}",
+            captured[0].headers
+        );
+        match &captured[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(parts.iter().filter(|p| p.name == "file").count(), 1);
+                assert_eq!(parts[0].filename.as_deref(), Some("clip.ogg"));
+                assert_eq!(field_value(parts, "model_id").as_deref(), Some("scribe_v2"));
+                assert_eq!(field_value(parts, "model"), None);
+                assert_eq!(field_value(parts, "language_code").as_deref(), Some("en"));
+                assert_eq!(field_value(parts, "language"), None);
+                assert_eq!(field_value(parts, "diarize").as_deref(), Some("true"));
+                // Booleans are explicit even when false.
+                assert_eq!(
+                    field_value(parts, "tag_audio_events").as_deref(),
+                    Some("false")
+                );
+                assert_eq!(field_value(parts, "prompt"), None);
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+
+        // diarize=false is still sent explicitly as "false".
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"text":"hi"}),
+        )]));
+        let client = HttpSttClient::new(
+            "elevenlabs",
+            "https://api.elevenlabs.io/v1",
+            Some("el-key".into()),
+            "",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_rest_dialect(RestSttDialect::ElevenLabs {
+            diarize: false,
+            tag_audio_events: false,
+        });
+        let out = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out.model, "scribe_v2");
+        match &fake.captured()[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(parts.iter().filter(|p| p.name == "file").count(), 1);
+                assert_eq!(field_value(parts, "diarize").as_deref(), Some("false"));
+                assert_eq!(
+                    field_value(parts, "tag_audio_events").as_deref(),
+                    Some("false")
+                );
+                assert_eq!(field_value(parts, "language_code"), None);
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn voxtral_stt_uses_model_language_prompt() {
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![FakeTransport::json_response(
+            200,
+            serde_json::json!({"text":"  bonjour  ","language":"fr"}),
+        )]));
+        let client = HttpSttClient::new(
+            "mistral",
+            "https://api.mistral.ai/v1",
+            Some("mistral-key".into()),
+            "voxtral-mini-latest",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_rest_dialect(RestSttDialect::Mistral);
+        let opts = SttOptions {
+            model: None,
+            language: Some("fr".into()),
+            prompt: Some("technical vocabulary".into()),
+        };
+        let out = client.transcribe(&upload(), &opts).await.unwrap();
+        assert_eq!(out.text, "bonjour");
+        assert_eq!(out.language.as_deref(), Some("fr"));
+        assert_eq!(out.model, "voxtral-mini-latest");
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url,
+            "https://api.mistral.ai/v1/audio/transcriptions"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mistral-key"),
+            "headers: {:?}",
+            captured[0].headers
+        );
+        match &captured[0].body {
+            HttpBody::Multipart(parts) => {
+                assert_eq!(parts[0].name, "file");
+                assert_eq!(
+                    field_value(parts, "model").as_deref(),
+                    Some("voxtral-mini-latest")
+                );
+                assert_eq!(field_value(parts, "language").as_deref(), Some("fr"));
+                assert_eq!(
+                    field_value(parts, "prompt").as_deref(),
+                    Some("technical vocabulary")
+                );
+            }
+            other => panic!("expected multipart, got {other:?}"),
+        }
     }
 }
