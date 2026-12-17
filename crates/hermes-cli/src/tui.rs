@@ -290,6 +290,61 @@ enum DetailRowId {
 /// (row y, first drawn x, one past last drawn x, row id).
 type DetailHit = (u16, u16, u16, DetailRowId);
 
+/// Which plain-text domain a [`TextSelection`] indexes: the
+/// wrapped transcript view (rendered line bodies joined by
+/// newlines) or the composer draft bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionDomain {
+    Transcript,
+    Composer,
+}
+
+/// One native text selection (G12): `anchor` and `head` are
+/// grapheme-safe byte offsets in the active
+/// [`SelectionDomain`]'s text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextSelection {
+    anchor: usize,
+    head: usize,
+}
+
+impl TextSelection {
+    fn range(&self) -> (usize, usize) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// Who currently owns keyboard input; a change clears the
+/// selection because its domain context changed with the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputOwner {
+    Approval,
+    Clarify,
+    Setup,
+    Overlay,
+    QueueEdit,
+    Composer,
+}
+
+/// Last drawn geometry the selection cell mapping needs,
+/// recorded by `render` (which takes `&App`, hence `RefCell`).
+#[derive(Debug, Clone, Copy, Default)]
+struct SelectionView {
+    transcript_rect: Rect,
+    composer_rect: Rect,
+    frame_width: u16,
+    composer_prompt_width: u16,
+}
+
+/// Selection clipboard write/read hooks (test overrides fall
+/// back to the shared F6 clipboard tools when `None`).
+type ClipboardWriter = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+type ClipboardReader = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
 /// What [`App::handle_key`] decided a key press means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -1617,6 +1672,22 @@ pub struct App {
     /// Roster rows behind the open `/agents` overlay, kept so
     /// Enter can show detail without re-reading the store.
     agents_roster: Vec<RosterRow>,
+    /// Active text selection (G12) and its plain-text domain.
+    selection: Option<TextSelection>,
+    selection_domain: SelectionDomain,
+    /// Input owner at the last selection sync; a change clears
+    /// the selection (session/owner changes invalidate offsets).
+    selection_owner: InputOwner,
+    /// In-progress left-button drag: (domain, anchor offset).
+    /// A plain click (no drag movement) collapses to nothing on
+    /// mouse-up so the detail-row click toggle keeps working.
+    selection_drag: Option<(SelectionDomain, usize)>,
+    /// Clipboard overrides for tests; `None` uses the F6
+    /// clipboard tools shared with `hermes clipboard`.
+    clipboard_writer: Option<ClipboardWriter>,
+    clipboard_reader: Option<ClipboardReader>,
+    /// Drawn geometry for cell-to-offset selection mapping.
+    selection_view: RefCell<SelectionView>,
 }
 
 /// Cached live to-do snapshot (`load_session_todos` result for
@@ -2215,6 +2286,13 @@ impl App {
             live_work: None,
             live_dock_collapsed: false,
             agents_roster: Vec::new(),
+            selection: None,
+            selection_domain: SelectionDomain::Transcript,
+            selection_owner: InputOwner::Composer,
+            selection_drag: None,
+            clipboard_writer: None,
+            clipboard_reader: None,
+            selection_view: RefCell::new(SelectionView::default()),
         }
     }
 
@@ -2386,6 +2464,8 @@ impl App {
         self.drop_sent_pastes();
         self.staged_pastes.clear();
         self.draft_pastes.clear();
+        // Selection offsets index the old session's domain.
+        self.clear_selection();
     }
 
     /// After a transcript suffix trim at `pos`, spans keyed at
@@ -3034,6 +3114,9 @@ impl App {
     fn toggle_detail_row(&mut self, id: DetailRowId) {
         let next = !self.detail_expanded(id);
         self.detail_overrides.insert(id, next);
+        // Expanding/collapsing a row rebuilds the transcript
+        // layout, so any live selection anchor is stale.
+        self.clear_selection();
     }
 
     /// Move the keyboard detail focus (Alt+Up/Alt+Down) through
@@ -3699,11 +3782,222 @@ impl App {
         }
     }
 
+    /// Current input owner (approval/clarify card, setup
+    /// wizard, picker overlay, queue edit, or the composer).
+    fn input_owner(&self) -> InputOwner {
+        if self.pending_approval.is_some() {
+            InputOwner::Approval
+        } else if self.pending_clarify.is_some() {
+            InputOwner::Clarify
+        } else if self.setup.is_some() {
+            InputOwner::Setup
+        } else if self.overlay.is_some() {
+            InputOwner::Overlay
+        } else if self.queue_edit.is_some() {
+            InputOwner::QueueEdit
+        } else {
+            InputOwner::Composer
+        }
+    }
+
+    /// Clear the selection when the input owner changed since
+    /// the last key/mouse event: selection offsets belong to
+    /// the previous owner's domain context.
+    fn sync_selection_owner(&mut self) {
+        let owner = self.input_owner();
+        if owner != self.selection_owner {
+            self.selection_owner = owner;
+            self.clear_selection();
+        }
+    }
+
+    /// Drop any text selection and in-progress drag.
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selection_drag = None;
+    }
+
+    /// Selection drags/copies via mouse need button tracking;
+    /// with capture off the host terminal keeps its own
+    /// selection untouched.
+    fn selection_mouse_allowed(&self) -> bool {
+        self.mouse_enabled
+            && matches!(
+                self.mouse_mode,
+                MouseTrackingMode::All | MouseTrackingMode::Buttons
+            )
+    }
+
+    /// Transcript selection domain text: rendered line bodies
+    /// (gutter chrome excluded) joined by newlines, at the
+    /// last drawn frame width.
+    fn transcript_domain_text(&self) -> Option<String> {
+        let width = self.selection_view.borrow().frame_width as usize;
+        if width == 0 {
+            return None;
+        }
+        let (lines, _, _) = transcript_lines_detailed(self, width);
+        let bodies: Vec<String> = lines.iter().map(rendered_line_body).collect();
+        Some(bodies.join("\n"))
+    }
+
+    /// Snapped (lo, hi) byte range of the active selection in
+    /// `text`, expanded outward to grapheme boundaries.
+    fn selection_range_in(&self, text: &str) -> Option<(usize, usize)> {
+        let sel = self.selection?;
+        if sel.is_empty() {
+            return None;
+        }
+        let (lo, hi) = sel.range();
+        let (lo, hi) = snap_range_graphemes(text, lo, hi);
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Currently selected plain text, grapheme-snapped.
+    fn selected_text(&self) -> Option<String> {
+        match self.selection_domain {
+            SelectionDomain::Composer => {
+                let (lo, hi) = self.selection_range_in(&self.input)?;
+                Some(self.input[lo..hi].to_owned())
+            }
+            SelectionDomain::Transcript => {
+                let text = self.transcript_domain_text()?;
+                let (lo, hi) = self.selection_range_in(&text)?;
+                Some(text[lo..hi].to_owned())
+            }
+        }
+    }
+
+    /// Send text through the shared F6 clipboard path (or the
+    /// test override). The payload is never echoed.
+    fn write_selection_clipboard(&self, text: &str) -> Result<(), String> {
+        if let Some(writer) = &self.clipboard_writer {
+            writer(text)
+        } else {
+            crate::cli_tails_b::tui_write_clipboard_text(text)
+        }
+    }
+
+    /// Copy the active selection to the clipboard with the
+    /// same confirmation line as `/copy`. Returns success.
+    fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        match self.write_selection_clipboard(&text) {
+            Ok(()) => {
+                self.push_system(&[format!(
+                    "Copied {} chars to clipboard.",
+                    text.chars().count()
+                )]);
+                true
+            }
+            Err(e) => {
+                self.push_system(&[format!("Cannot copy to clipboard: {e}")]);
+                false
+            }
+        }
+    }
+
+    /// Cut the composer selection: the draft changes only
+    /// after the clipboard write succeeds, so a failed cut
+    /// preserves every draft byte (and keeps the selection).
+    fn cut_selection(&mut self) -> bool {
+        if self.selection_domain != SelectionDomain::Composer {
+            return false;
+        }
+        let Some((lo, hi)) = self.selection_range_in(&self.input.clone()) else {
+            return false;
+        };
+        let text = self.input[lo..hi].to_owned();
+        match self.write_selection_clipboard(&text) {
+            Ok(()) => {
+                self.input.drain(lo..hi);
+                self.cursor = clamp_to_boundary(&self.input, lo);
+                self.clear_selection();
+                true
+            }
+            Err(e) => {
+                self.push_system(&[format!("Cannot cut to clipboard: {e}")]);
+                false
+            }
+        }
+    }
+
+    /// Map a transcript cell to a domain byte offset through
+    /// the wrapped view at the last drawn geometry. Gutter
+    /// cells clamp to the line body start; wide-cluster second
+    /// cells snap after the cluster.
+    fn transcript_offset_at(&self, column: u16, row: u16) -> Option<usize> {
+        let view = *self.selection_view.borrow();
+        if view.frame_width == 0 || view.transcript_rect.height == 0 {
+            return None;
+        }
+        let rect = view.transcript_rect;
+        if row < rect.y
+            || row >= rect.y.saturating_add(rect.height)
+            || column < rect.x
+            || column >= rect.x.saturating_add(rect.width)
+        {
+            return None;
+        }
+        let (lines, _, _) = transcript_lines_detailed(self, view.frame_width as usize);
+        if lines.is_empty() {
+            return None;
+        }
+        let bodies: Vec<String> = lines.iter().map(rendered_line_body).collect();
+        let max_scroll = bodies.len() - 1;
+        let end = bodies.len() - self.scroll_offset.min(max_scroll);
+        let start = end.saturating_sub(rect.height as usize);
+        let index = start + (row - rect.y) as usize;
+        if index >= bodies.len() {
+            return None;
+        }
+        let gutter = line_gutter_width(&lines[index]);
+        let col_in_body = (column - rect.x).saturating_sub(gutter as u16) as usize;
+        let in_line = offset_at_column(&bodies[index], col_in_body);
+        let domain_start: usize = bodies[..index].iter().map(|b| b.len() + 1).sum();
+        Some(domain_start + in_line)
+    }
+
+    /// Map a composer cell to a draft byte offset through the
+    /// last drawn composer geometry and display mapping
+    /// (folded paste chips snap to their span boundaries).
+    fn composer_offset_at(&self, column: u16, row: u16) -> Option<usize> {
+        let view = *self.selection_view.borrow();
+        let rect = view.composer_rect;
+        if rect.width == 0 || rect.height == 0 || row != rect.y {
+            return None;
+        }
+        if column < rect.x || column >= rect.x.saturating_add(rect.width) {
+            return None;
+        }
+        let (display, map) = composer_display_map(&self.input, &self.draft_pastes);
+        let (_, display_cursor) =
+            paste::composer_display(&self.input, &self.draft_pastes, self.cursor);
+        let avail = rect.width.saturating_sub(view.composer_prompt_width) as usize;
+        let start_char = if avail == 0 || display_cursor < avail {
+            0
+        } else {
+            display_cursor + 1 - avail
+        };
+        let byte_start = display
+            .char_indices()
+            .nth(start_char)
+            .map(|(b, _)| b)
+            .unwrap_or(display.len());
+        let col_off = column.saturating_sub(rect.x + view.composer_prompt_width) as usize;
+        let byte = byte_start + offset_at_column(&display[byte_start..], col_off);
+        let char_index = display[..byte].chars().count().min(map.len() - 1);
+        Some(map[char_index])
+    }
+
     /// Mouse input: wheel scrolls the transcript (or moves the
     /// open picker/wizard selection), left click selects a
     /// picker row and a second click on the selected row
     /// confirms it. Returns the same actions as the keyboard.
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Action {
+        self.sync_selection_owner();
         match event.kind {
             MouseEventKind::ScrollUp => {
                 if self.setup.is_some() {
@@ -3765,8 +4059,38 @@ impl App {
                 }
                 // Per-turn detail rows (no picker/wizard open): a
                 // click toggles that row's detail expansion and
-                // focuses the row for the keyboard path.
+                // focuses the row for the keyboard path. The same
+                // press also anchors a possible selection drag
+                // (transcript or composer); drags extend it and
+                // a no-movement release collapses it, leaving the
+                // click toggle above as the plain-click outcome.
                 if self.overlay.is_none() {
+                    self.selection_drag = None;
+                    if self.selection_mouse_allowed()
+                        && matches!(
+                            self.selection_owner,
+                            InputOwner::Composer | InputOwner::QueueEdit
+                        )
+                    {
+                        let hit = self
+                            .transcript_offset_at(event.column, event.row)
+                            .map(|offset| (SelectionDomain::Transcript, offset))
+                            .or_else(|| {
+                                self.composer_offset_at(event.column, event.row)
+                                    .map(|offset| (SelectionDomain::Composer, offset))
+                            });
+                        if let Some((domain, offset)) = hit {
+                            self.selection_domain = domain;
+                            self.selection = Some(TextSelection {
+                                anchor: offset,
+                                head: offset,
+                            });
+                            self.selection_drag = Some((domain, offset));
+                            if domain == SelectionDomain::Composer {
+                                self.cursor = clamp_to_boundary(&self.input, offset);
+                            }
+                        }
+                    }
                     let hits = self.detail_hits.borrow().clone();
                     if let Some(&(_, _, _, row_id)) = hits.iter().find(|(y, x0, x1, _)| {
                         event.row == *y && event.column >= *x0 && event.column < *x1
@@ -3800,6 +4124,60 @@ impl App {
                     Some((value, _)) => Action::OverlaySelect(overlay.kind, value.clone()),
                     None => Action::None,
                 }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((domain, anchor)) = self.selection_drag {
+                    let offset = match domain {
+                        SelectionDomain::Transcript => {
+                            self.transcript_offset_at(event.column, event.row)
+                        }
+                        SelectionDomain::Composer => {
+                            self.composer_offset_at(event.column, event.row)
+                        }
+                    };
+                    if let Some(offset) = offset {
+                        self.selection = Some(TextSelection {
+                            anchor,
+                            head: offset,
+                        });
+                    }
+                }
+                Action::None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // A press that never dragged was a plain click:
+                // collapse the anchor instead of leaving an
+                // empty selection behind.
+                if self.selection_drag.take().is_some()
+                    && self.selection.is_some_and(|sel| sel.is_empty())
+                {
+                    self.clear_selection();
+                }
+                Action::None
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                // Right click: copy the selection when one
+                // exists, otherwise paste clipboard text into
+                // the current input owner (never submits).
+                if !self.selection_mouse_allowed() {
+                    return Action::None;
+                }
+                if self.selected_text().is_some() {
+                    self.copy_selection();
+                } else {
+                    let read = if let Some(reader) = &self.clipboard_reader {
+                        reader()
+                    } else {
+                        crate::cli_tails_b::tui_read_clipboard_text()
+                    };
+                    match read {
+                        Ok(text) => handle_paste_text(self, &text),
+                        Err(e) => {
+                            self.push_system(&[format!("Cannot read clipboard: {e}")]);
+                        }
+                    }
+                }
+                Action::None
             }
             _ => Action::None,
         }
@@ -4218,11 +4596,25 @@ impl App {
         } else {
             Some(self.input.clone())
         };
+        // A composer edit invalidates composer-domain offsets
+        // (the cut arm clears its own selection on success).
+        let selection_before =
+            if self.selection.is_some() && self.selection_domain == SelectionDomain::Composer {
+                Some(self.input.clone())
+            } else {
+                None
+            };
         let action = self.handle_key_at(key, Instant::now());
         if let Some(prev) = before
             && !self.draft_pastes.is_empty()
         {
             paste::shift_spans(&prev, &self.input, &mut self.draft_pastes);
+        }
+        if let Some(prev) = selection_before
+            && prev != self.input
+            && self.selection_domain == SelectionDomain::Composer
+        {
+            self.clear_selection();
         }
         action
     }
@@ -4234,6 +4626,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.sync_selection_owner();
         self.sync_completion();
         // Plain Esc is Esc without Ctrl/Alt (Shift state is
         // ignored). Non-plain Esc reaches no general action
@@ -4440,6 +4833,30 @@ impl App {
         {
             self.detail_focus = None;
         }
+        // Selection copy/cut claim their chords first, but only
+        // where a selection actually exists: Ctrl+C copies
+        // instead of quitting/interrupting/discarding, and
+        // Ctrl+X cuts only a composer selection. Modal owners
+        // above (cards, setup, overlay, queue edit) already
+        // returned, and an owner change cleared any selection.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('c' | 'C') if self.selected_text().is_some() => {
+                    self.copy_selection();
+                    return Action::None;
+                }
+                KeyCode::Char('x' | 'X')
+                    if self.selection_domain == SelectionDomain::Composer
+                        && self.selected_text().is_some() =>
+                {
+                    self.cut_selection();
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c' | 'C') if ctrl => {
@@ -4465,6 +4882,7 @@ impl App {
             }
             KeyCode::Char('l' | 'L') if ctrl => {
                 self.transcript.clear();
+                self.clear_selection();
                 self.drop_sent_pastes();
                 self.detail_overrides.clear();
                 self.detail_focus = None;
@@ -5280,6 +5698,277 @@ fn wrap_styled(chars: StyledChars, width: usize, hard: bool) -> Vec<StyledChars>
     }
     lines.push(line);
     lines
+}
+
+/// Combining/extend characters that never start a grapheme
+/// cluster (simplified UAX #29 extend set: combining marks,
+/// variation selectors, emoji modifiers, tag characters).
+fn is_grapheme_extend(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+/// Grapheme cluster byte ranges of `text` under the simplified
+/// segmentation above (ZWJ sequences and regional-indicator
+/// pairs stay whole; newlines always break).
+fn grapheme_clusters(text: &str) -> Vec<(usize, usize)> {
+    const ZWJ: char = '\u{200D}';
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut prev: Option<char> = None;
+    let mut regional_in_cluster = 0usize;
+    for (index, ch) in text.char_indices() {
+        match start {
+            None => {
+                start = Some(index);
+            }
+            Some(cluster_start) => {
+                let newline_break =
+                    ch == '\n' || ch == '\r' || prev == Some('\n') || prev == Some('\r');
+                let extends = is_grapheme_extend(ch) || ch == ZWJ || prev == Some(ZWJ);
+                let regional_pair = is_regional_indicator(ch)
+                    && prev.is_some_and(is_regional_indicator)
+                    && regional_in_cluster % 2 == 1;
+                let break_before = !(prev == Some('\r') && ch == '\n')
+                    && (newline_break || (!extends && !regional_pair));
+                if break_before {
+                    clusters.push((cluster_start, index));
+                    start = Some(index);
+                    regional_in_cluster = 0;
+                }
+            }
+        }
+        if is_regional_indicator(ch) {
+            regional_in_cluster += 1;
+        }
+        prev = Some(ch);
+    }
+    if let Some(cluster_start) = start {
+        clusters.push((cluster_start, text.len()));
+    }
+    clusters
+}
+
+/// Expand `[lo, hi)` outward to grapheme boundaries (clamped
+/// to `text`), so a stale selection never slices a cluster.
+fn snap_range_graphemes(text: &str, lo: usize, hi: usize) -> (usize, usize) {
+    let lo = lo.min(text.len());
+    let hi = hi.min(text.len()).max(lo);
+    let mut snapped_lo = lo;
+    let mut snapped_hi = hi;
+    for (start, end) in grapheme_clusters(text) {
+        if lo > start && lo < end {
+            snapped_lo = start;
+        }
+        if hi > start && hi < end {
+            snapped_hi = end;
+        }
+    }
+    (snapped_lo, snapped_hi)
+}
+
+/// Byte offset in `text` for display `column` (0-based cell
+/// count from the text start): a column inside a wide cluster
+/// snaps after the cluster; past the end clamps to `len`.
+fn offset_at_column(text: &str, column: usize) -> usize {
+    if column == 0 || text.is_empty() {
+        return 0;
+    }
+    let mut acc = 0usize;
+    for (start, end) in grapheme_clusters(text) {
+        let width = Span::raw(&text[start..end]).width();
+        if width == 0 {
+            continue;
+        }
+        if column < acc + width {
+            return if column == acc { start } else { end };
+        }
+        acc += width;
+    }
+    text.len()
+}
+
+/// True for the short generated gutter spans `push_wrapped`
+/// prepends (spaces plus one role glyph): generated chrome,
+/// not selectable text.
+fn line_is_gutter_span(content: &str) -> bool {
+    !content.is_empty()
+        && content.chars().count() <= 4
+        && content
+            .chars()
+            .all(|c| matches!(c, ' ' | '❯' | '·' | '┊' | '◆' | '◇' | '▸' | '›' | '│'))
+}
+
+/// Display-cell width of a rendered line's gutter span (0 when
+/// the first span is body text).
+fn line_gutter_width(line: &Line<'static>) -> usize {
+    match line.spans.first() {
+        Some(span) if line_is_gutter_span(&span.content) => span.width(),
+        _ => 0,
+    }
+}
+
+/// A rendered line's selectable body text: all spans except a
+/// gutter prefix span. Markup tokens never reach the rendered
+/// spans, so they cannot be selected or copied.
+fn rendered_line_body(line: &Line<'static>) -> String {
+    let skip_gutter = line
+        .spans
+        .first()
+        .is_some_and(|span| line_is_gutter_span(&span.content));
+    line.spans
+        .iter()
+        .skip(usize::from(skip_gutter))
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// Composer display text with, per display character, the
+/// draft byte offset at its start (plus a sentinel at
+/// `input.len()`). Mirrors `paste::composer_display`:
+/// newlines flatten to spaces, expanded spans map 1:1, and
+/// folded chip label characters map to their span start.
+fn composer_display_map(input: &str, spans: &[paste::PasteSpan]) -> (String, Vec<usize>) {
+    let mut valid: Vec<&paste::PasteSpan> = spans
+        .iter()
+        .filter(|span| {
+            span.range.start <= span.range.end
+                && span.range.end <= input.len()
+                && input.is_char_boundary(span.range.start)
+                && input.is_char_boundary(span.range.end)
+        })
+        .collect();
+    valid.sort_by_key(|span| span.range.start);
+    let mut display = String::new();
+    let mut map: Vec<usize> = Vec::new();
+    let push_plain = |display: &mut String, map: &mut Vec<usize>, from: usize, to: usize| {
+        for (offset, ch) in input[from..to].char_indices() {
+            map.push(from + offset);
+            display.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
+        }
+    };
+    let mut pos = 0usize;
+    for span in valid {
+        if span.range.start < pos {
+            continue;
+        }
+        push_plain(&mut display, &mut map, pos, span.range.start);
+        if span.expanded {
+            push_plain(&mut display, &mut map, span.range.start, span.range.end);
+        } else {
+            for ch in span.label.chars() {
+                map.push(span.range.start);
+                display.push(ch);
+            }
+        }
+        pos = span.range.end;
+    }
+    push_plain(&mut display, &mut map, pos, input.len());
+    map.push(input.len());
+    (display, map)
+}
+
+/// Paint the `[lo, hi)` domain range of one rendered line with
+/// the selection background, preserving per-span styles.
+fn highlight_line_range(
+    line: Line<'static>,
+    line_start: usize,
+    lo: usize,
+    hi: usize,
+) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_style: Option<Style> = None;
+    let flush = |run: &mut String, spans: &mut Vec<Span<'static>>, style: Style| {
+        if !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(run), style));
+        }
+    };
+    let mut offset = line_start;
+    for (index, span) in line.spans.into_iter().enumerate() {
+        let is_gutter = index == 0 && line_is_gutter_span(&span.content);
+        for (byte, ch) in span.content.char_indices() {
+            let selected = !is_gutter && offset + byte >= lo && offset + byte < hi;
+            let style = if selected {
+                span.style.bg(theme::SELECTION_BG)
+            } else {
+                span.style
+            };
+            if run_style != Some(style) {
+                flush(&mut run, &mut spans, run_style.unwrap_or_default());
+                run_style = Some(style);
+            }
+            run.push(ch);
+        }
+        if !is_gutter {
+            offset += span.content.len();
+        }
+    }
+    flush(&mut run, &mut spans, run_style.unwrap_or_default());
+    Line::from(spans)
+}
+
+/// Apply the transcript-domain selection highlight to the
+/// visible lines (domain line `visible_start` first).
+fn highlight_transcript_selection(
+    app: &App,
+    visible: Vec<Line<'static>>,
+    visible_start: usize,
+    all_lines: &[Line<'static>],
+) -> Vec<Line<'static>> {
+    if app.selection_domain != SelectionDomain::Transcript {
+        return visible;
+    }
+    let bodies: Vec<String> = all_lines.iter().map(rendered_line_body).collect();
+    let domain = bodies.join("\n");
+    let Some((lo, hi)) = app.selection_range_in(&domain) else {
+        return visible;
+    };
+    let mut starts: Vec<usize> = Vec::with_capacity(bodies.len());
+    let mut acc = 0usize;
+    for body in &bodies {
+        starts.push(acc);
+        acc += body.len() + 1;
+    }
+    visible
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| match starts.get(visible_start + index) {
+            Some(start) => highlight_line_range(line, *start, lo, hi),
+            None => line,
+        })
+        .collect()
 }
 
 fn push_wrapped(
@@ -7614,18 +8303,28 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
 
     // Transcript: flush-left flex area, bottom-pinned by rows.
     let inner = rect_of(Zone::Transcript);
-    let (visible, visible_hits): (Vec<Line<'static>>, Vec<Option<DetailRowId>>) =
-        if all_lines.is_empty() || inner.height == 0 {
-            (Vec::new(), Vec::new())
-        } else {
-            let max_scroll = all_lines.len() - 1;
-            let end = all_lines.len() - app.scroll_offset().min(max_scroll);
-            let start = end.saturating_sub(inner.height as usize);
-            (
-                all_lines[start..end].to_vec(),
-                all_hits[start..end].to_vec(),
-            )
-        };
+    {
+        let mut view = app.selection_view.borrow_mut();
+        view.transcript_rect = inner;
+        view.frame_width = frame_width as u16;
+    }
+    let (visible, visible_hits, visible_start): (
+        Vec<Line<'static>>,
+        Vec<Option<DetailRowId>>,
+        usize,
+    ) = if all_lines.is_empty() || inner.height == 0 {
+        (Vec::new(), Vec::new(), 0)
+    } else {
+        let max_scroll = all_lines.len() - 1;
+        let end = all_lines.len() - app.scroll_offset().min(max_scroll);
+        let start = end.saturating_sub(inner.height as usize);
+        (
+            all_lines[start..end].to_vec(),
+            all_hits[start..end].to_vec(),
+            start,
+        )
+    };
+    let visible = highlight_transcript_selection(app, visible, visible_start, &all_lines);
     frame.render_widget(Paragraph::new(visible), inner);
     if let Some(sticky) = sticky_text {
         let sticky_rect = rect_of(Zone::Sticky);
@@ -7756,6 +8455,11 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     };
     let prompt_display = format!("{prompt_text} ");
     let prompt_width = prompt_display.chars().count() as u16;
+    {
+        let mut view = app.selection_view.borrow_mut();
+        view.composer_rect = input_area;
+        view.composer_prompt_width = prompt_width;
+    }
     let avail = composer_inner.width.saturating_sub(prompt_width) as usize;
     let mut spans = vec![Span::styled(prompt_display, prompt_style)];
     let mut cursor_x = composer_inner.x + prompt_width;
@@ -7800,8 +8504,47 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
             cursor + 1 - avail
         };
         let end = (start + avail).min(chars.len());
-        let visible: String = chars[start..end].iter().collect();
-        spans.push(Span::styled(visible, Style::default().fg(TEXT)));
+        let composer_selection = if app.selection_domain == SelectionDomain::Composer {
+            app.selection_range_in(app.input())
+        } else {
+            None
+        };
+        match composer_selection {
+            Some((lo, hi)) => {
+                let (_, map) = composer_display_map(app.input(), &app.draft_pastes);
+                let base = Style::default().fg(TEXT);
+                let mut run = String::new();
+                let mut run_style: Option<Style> = None;
+                for (index, ch) in chars[start..end].iter().enumerate() {
+                    let byte = map
+                        .get(start + index)
+                        .copied()
+                        .unwrap_or_else(|| app.input().len());
+                    let style = if byte >= lo && byte < hi {
+                        base.bg(theme::SELECTION_BG)
+                    } else {
+                        base
+                    };
+                    if run_style != Some(style) {
+                        if !run.is_empty() {
+                            spans.push(Span::styled(
+                                std::mem::take(&mut run),
+                                run_style.unwrap_or_default(),
+                            ));
+                        }
+                        run_style = Some(style);
+                    }
+                    run.push(*ch);
+                }
+                if !run.is_empty() {
+                    spans.push(Span::styled(run, run_style.unwrap_or_default()));
+                }
+            }
+            None => {
+                let visible: String = chars[start..end].iter().collect();
+                spans.push(Span::styled(visible, Style::default().fg(TEXT)));
+            }
+        }
         cursor_x += (cursor - start) as u16;
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), composer_inner);
@@ -17042,6 +17785,12 @@ fn handle_tui_command(
             }
         }
         "copy" => {
+            // Bare `/copy` with a live selection copies the
+            // selection; explicit [n] always picks a reply block.
+            if arg.trim().is_empty() && app.selected_text().is_some() {
+                app.copy_selection();
+                return SlashOutcome::Handled;
+            }
             // Bare copies the last reply; [n] copies the nth
             // assistant block from the first (clamped to last).
             let blocks = assistant_blocks(app.transcript());
@@ -22547,6 +23296,9 @@ fn handle_paste_text(app: &mut App, text: &str) {
     }
     let cursor = app.cursor.min(app.input.len());
     let cursor = clamp_to_boundary(&app.input, cursor);
+    // The insert shifts composer text under any live selection
+    // anchor; drop it before mutating.
+    app.clear_selection();
     app.input.insert_str(cursor, &normalized);
     app.cursor = cursor + normalized.len();
     // Rebase existing spans across the insertion, then bind a
@@ -23094,7 +23846,11 @@ async fn run_loop<W: Write>(
             maybe_key = key_rx.recv() => {
                 match maybe_key {
                     None => break 'outer,
-                    Some(InputEvent::Resize) => {}
+                    Some(InputEvent::Resize) => {
+                        // Wrapped-domain offsets depend on the
+                        // frame width; a resize invalidates them.
+                        app.clear_selection();
+                    }
                     Some(InputEvent::Paste(text)) => {
                         handle_paste_text(&mut app, &text);
                     }
@@ -27137,6 +27893,153 @@ mod tests {
             "live overrides cleared: {:?}",
             app.detail_overrides
         );
+    }
+
+    fn selection_clipboard_capture(app: &mut App) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        app.clipboard_writer = Some(std::sync::Arc::new(move |text: &str| {
+            sink.lock()
+                .expect("clipboard capture lock")
+                .push(text.to_owned());
+            Ok(())
+        }));
+        captured
+    }
+
+    fn find_buffer_row(terminal: &Terminal<ratatui::backend::TestBackend>, needle: &str) -> u16 {
+        for y in 0..terminal.backend().buffer().area.height {
+            if row_text(terminal, y).contains(needle) {
+                return y;
+            }
+        }
+        panic!("row containing {needle:?} not rendered");
+    }
+
+    #[test]
+    fn mouse_selection_copy_on_wrapped_unicode() {
+        let mut app = App::new("default");
+        // Width 14 wraps the assistant body (12 chars) after
+        // 这是一个; the combining acute rides on the `e` at the
+        // start of the continuation word.
+        app.transcript
+            .push("Assistant: 你好世界 这是一个 e\u{301}测试 文本行啊 好".to_owned());
+        let captured = selection_clipboard_capture(&mut app);
+        let terminal = render_terminal(&app, 14, 12);
+        let first_row = find_buffer_row(&terminal, "你");
+        // Anchor on 好 (gutter ┊+space, then 你 at cells 2-3,
+        // 好 at 4-5). Drag onto the second cell of 测 on the
+        // continuation row (three-space gutter, then e+combining
+        // at cell 3, 测 at 4-5): the head snaps after the whole
+        // wide cluster, never inside it, and the combining
+        // mark stays attached to its base char.
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 4, first_row));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            5,
+            first_row + 1,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            5,
+            first_row + 1,
+        ));
+        assert_eq!(
+            app.selected_text().as_deref(),
+            Some("好世界 这是一个\ne\u{301}测")
+        );
+        // The selected range renders with the selection
+        // background on the anchor cell.
+        let terminal = render_terminal(&app, 14, 12);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(4, first_row)].bg, theme::SELECTION_BG);
+        // Ctrl+C claims the selection (copy, never quit).
+        assert_eq!(app.handle_key(ctrl('c')), Action::None);
+        let copied = captured.lock().expect("clipboard capture lock").clone();
+        assert_eq!(copied, vec!["好世界 这是一个\ne\u{301}测".to_owned()]);
+    }
+
+    #[test]
+    fn selection_cut_preserves_text_on_clipboard_error() {
+        let mut app = App::new("default");
+        app.input = "hello world".to_owned();
+        app.cursor = app.input.len();
+        app.clipboard_writer = Some(std::sync::Arc::new(|_: &str| Err("boom".to_owned())));
+        let terminal = render_terminal(&app, 40, 10);
+        let composer_row = find_buffer_row(&terminal, "hello");
+        // Prompt ❯+space occupies cells 0-1; drag h..o (cells
+        // 2..7) selects "hello".
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            2,
+            composer_row,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            7,
+            composer_row,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            7,
+            composer_row,
+        ));
+        assert_eq!(app.selected_text().as_deref(), Some("hello"));
+        // Failed clipboard write: draft bytes and selection
+        // survive, and the error reaches the transcript.
+        assert_eq!(app.handle_key(ctrl('x')), Action::None);
+        assert_eq!(app.input(), "hello world");
+        assert_eq!(app.selected_text().as_deref(), Some("hello"));
+        assert!(joined(&app).contains("boom"), "{}", joined(&app));
+        // Successful write: only the selected range leaves the
+        // composer, and the selection clears.
+        let captured = selection_clipboard_capture(&mut app);
+        assert_eq!(app.handle_key(ctrl('x')), Action::None);
+        assert_eq!(app.input(), " world");
+        assert_eq!(
+            captured.lock().expect("clipboard capture lock").clone(),
+            vec!["hello".to_owned()]
+        );
+        assert_eq!(app.selected_text(), None);
+    }
+
+    #[test]
+    fn selection_shortcuts_copy_and_right_click_pastes() {
+        let mut app = App::new("default");
+        app.transcript.push("Assistant: copy me please".to_owned());
+        let captured = selection_clipboard_capture(&mut app);
+        app.clipboard_reader = Some(std::sync::Arc::new(|| Ok("PASTED".to_owned())));
+        let terminal = render_terminal(&app, 40, 10);
+        let row = find_buffer_row(&terminal, "copy");
+        // Assistant gutter ┊+space, then "copy" at cells 2..6.
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, row));
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 6, row));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 6, row));
+        assert_eq!(app.selected_text().as_deref(), Some("copy"));
+        // Ctrl+Shift+C copies the selection.
+        let ctrl_shift_c = KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(app.handle_key(ctrl_shift_c), Action::None);
+        assert_eq!(
+            captured.lock().expect("clipboard capture lock").clone(),
+            vec!["copy".to_owned()]
+        );
+        // Right click with a selection copies again (no paste).
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 2, row));
+        assert_eq!(
+            captured.lock().expect("clipboard capture lock").clone(),
+            vec!["copy".to_owned(), "copy".to_owned()]
+        );
+        assert_eq!(app.input(), "");
+        // Session switch clears the selection; right click then
+        // pastes into the composer without submitting.
+        let mut session_override: Option<String> = None;
+        switch_ui_session(&mut app, &mut session_override, "sess-2");
+        assert_eq!(app.selected_text(), None);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 2, row));
+        assert_eq!(app.input(), "PASTED");
     }
 
     #[test]

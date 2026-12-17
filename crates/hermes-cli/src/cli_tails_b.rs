@@ -4804,6 +4804,29 @@ fn clipboard_write_text(env: &ClipboardEnv, text: &str) -> (u8, Option<String>) 
     )
 }
 
+/// Clipboard text write at the process tool environment, for
+/// the TUI selection copy/cut paths (G12). The `Err` carries
+/// the F6 backend diagnostic; text is never echoed back.
+pub(crate) fn tui_write_clipboard_text(text: &str) -> Result<(), String> {
+    let (code, error) = clipboard_write_text(&ClipboardEnv::from_process(), text);
+    if code == CLIP_EXIT_OK {
+        Ok(())
+    } else {
+        Err(error.unwrap_or_else(|| "clipboard write failed".to_owned()))
+    }
+}
+
+/// Clipboard text read at the process tool environment, for
+/// the TUI right-click paste path (G12).
+pub(crate) fn tui_read_clipboard_text() -> Result<String, String> {
+    let (text, code, error) = clipboard_read_text(&ClipboardEnv::from_process());
+    if code == CLIP_EXIT_OK {
+        text.ok_or_else(|| "the clipboard holds no readable text".to_owned())
+    } else {
+        Err(error.unwrap_or_else(|| "clipboard read failed".to_owned()))
+    }
+}
+
 /// `hermes clipboard` at the process tool environment (integration
 /// entrypoint). `image` prints the destination path (or one JSON
 /// object with `--json`); errors go to stderr unless JSON is on.
