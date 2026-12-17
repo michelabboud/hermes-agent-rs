@@ -26,6 +26,7 @@ use crate::db::{
     run_from_row, substantive, task_from_row,
 };
 use crate::error::{KanbanError, KanbanResult};
+use crate::notify::inherit_notify_subs;
 use crate::types::{
     BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, DryBlockReport, DryCompleteReport,
     DryCreateReport, EditTask, FailureDisposition, RecordFailure, ResolvedProject, ReviewHandoff,
@@ -785,6 +786,8 @@ impl crate::db::KanbanDb {
                 ins.now,
             )?;
         }
+        let parent_refs: Vec<&str> = ins.parents.iter().map(String::as_str).collect();
+        inherit_notify_subs(tx, ins.task_id, &parent_refs, ins.now)?;
         load_task(tx, ins.task_id)?.ok_or_else(|| {
             KanbanError::InvalidInput(format!("task {} vanished after insert", ins.task_id))
         })
@@ -1356,6 +1359,7 @@ impl crate::db::KanbanDb {
                     )?;
                 }
             }
+            inherit_notify_subs(tx, child_id, &[parent_id], now)?;
             Ok(n == 1)
         })
     }
@@ -3589,8 +3593,9 @@ impl crate::db::KanbanDb {
     /// termination — this kernel never signals processes; the run
     /// fence still closes the active run). CAS `status != archived`,
     /// clears claim/worker fields, ends the active run `reclaimed`,
-    /// audits `archived`, then promotes children via
-    /// `recompute_ready`. Completion booking afterwards loses the
+    /// audits `archived`, strips the task's notify subscriptions
+    /// (the transfer scrub's per-task analogue), then promotes
+    /// children via `recompute_ready`. Completion booking afterwards loses the
     /// run fence (no current run remains).
     pub fn archive_task(&self, task_id: &str, now: i64) -> KanbanResult<bool> {
         let landed = self.write_txn(|tx| {
@@ -3613,6 +3618,10 @@ impl crate::db::KanbanDb {
                 },
             )?;
             append_event(tx, task_id, "archived", None, run_id, now)?;
+            tx.execute(
+                "DELETE FROM kanban_notify_subs WHERE task_id = ?1",
+                [task_id],
+            )?;
             Ok(true)
         })?;
         if landed {
@@ -3749,6 +3758,12 @@ impl crate::db::KanbanDb {
                         now,
                     )?;
                 }
+            }
+            // Inherit after every child event (created + linked) is
+            // appended, so inherited cursors sit at each child's
+            // current max and no synthetic event replays.
+            for cid in &ids {
+                inherit_notify_subs(tx, cid, &[task_id], now)?;
             }
             for cid in &ids {
                 tx.execute(
@@ -4246,15 +4261,19 @@ fn swarm_topology_in(tx: &Transaction<'_>, root_id: &str) -> KanbanResult<Option
 }
 
 /// Delete every row referencing `task_id` (the schema has no
-/// `ON DELETE CASCADE`; `kanban_notify_subs` is deferred in this
-/// build and has no table to clean). Caller holds the write txn;
-/// call AFTER deleting the task row when that order matters.
+/// `ON DELETE CASCADE`). Caller holds the write txn; call AFTER
+/// deleting the task row when that order matters.
 fn delete_task_relations(tx: &Transaction<'_>, task_id: &str) -> KanbanResult<()> {
     tx.execute(
         "DELETE FROM task_links WHERE parent_id = ?1 OR child_id = ?1",
         [task_id],
     )?;
-    for table in ["task_comments", "task_events", "task_runs"] {
+    for table in [
+        "task_comments",
+        "task_events",
+        "task_runs",
+        "kanban_notify_subs",
+    ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE task_id = ?1"),
             [task_id],

@@ -67,9 +67,11 @@
 //!   (`store_attachment`/`list_attachments` — blob storage stays the
 //!   caller's), project-link resolution from a profile
 //!   `projects.db` ([`resolve_project_link`], read-only; the
-//!   kernel takes the resolved row, never reads config), and
-//!   `build_worker_context` are kernel-backed (see [`kernel`]);
-//!   notify subscriptions, dashboard/CLI adapters, respawn guard,
+//!   kernel takes the resolved row, never reads config),
+//!   `build_worker_context`, and notify subscriptions
+//!   ([`notify`]: home subscribe/unsubscribe/list rows with
+//!   create/link/decompose inheritance) are kernel-backed (see
+//!   [`kernel`]); dashboard/CLI adapters, respawn guard,
 //!   worker log trailers, and the `gh` PR-acceptance collector
 //!   remain deferred.
 //! - The tool-level [`kernel::KanbanDb::heartbeat_task`] keys on
@@ -82,6 +84,7 @@ pub mod diagnostics;
 pub mod dispatch;
 pub mod error;
 pub mod kernel;
+pub mod notify;
 pub mod schema;
 pub mod types;
 
@@ -99,6 +102,7 @@ pub use kernel::{
     DEFAULT_FAILURE_LIMIT, FAILURE_ERROR_CAP_CHARS, SWARM_BLACKBOARD_PREFIX, resolve_project_link,
     validate_completion_contract,
 };
+pub use notify::NotifySub;
 pub use types::{
     BlockKind, Claim, CompleteOpts, CreateTask, DecomposedChild, DryBlockReport, DryCompleteReport,
     DryCreateReport, EditTask, FailureDisposition, KanbanWorkerIdentity, RecordFailure,

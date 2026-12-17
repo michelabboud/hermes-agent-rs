@@ -2,10 +2,12 @@
 //!
 //! The DDL follows the Python `SCHEMA_SQL` (`kanban_db.py`) for the
 //! tables this kernel owns — `tasks`, `task_links`, `task_comments`,
-//! `task_events`, `task_runs` — plus `kanban_meta` for the schema
-//! version and the two Rust PR-link columns. `kanban_notify_subs`
-//! remains deferred (see crate docs); `task_attachments` landed with
-//! schema v2 (the `kanban_attach*` tools).
+//! `task_events`, `task_runs`, `kanban_notify_subs` — plus
+//! `kanban_meta` for the schema version and the two Rust PR-link
+//! columns. `task_attachments` landed with schema v2 (the
+//! `kanban_attach*` tools); `kanban_notify_subs` joins the same
+//! idempotent base DDL, so an older database gains it on next open
+//! without a version-gated rebuild.
 //!
 //! Migration is declarative and re-runnable (the `hermes-store`
 //! precedent): `CREATE TABLE/INDEX IF NOT EXISTS`, then column
@@ -125,6 +127,23 @@ CREATE TABLE IF NOT EXISTS task_attachments (
     created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id, created_at);
+CREATE TABLE IF NOT EXISTS kanban_notify_subs (
+    task_id            TEXT NOT NULL,
+    platform           TEXT NOT NULL,
+    chat_id            TEXT NOT NULL,
+    thread_id          TEXT NOT NULL DEFAULT '',
+    user_id            TEXT,
+    user_id_alt        TEXT,
+    chat_type          TEXT,
+    notifier_profile   TEXT,
+    delivery_mode      TEXT NOT NULL DEFAULT 'notify',
+    delivery_metadata  TEXT,
+    created_at         INTEGER NOT NULL,
+    last_event_id      INTEGER NOT NULL DEFAULT 0,
+    last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, platform, chat_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_notify_task ON kanban_notify_subs(task_id);
 ";
 
 /// `(column, ADD COLUMN ddl)` pairs reconciliation can add to a
