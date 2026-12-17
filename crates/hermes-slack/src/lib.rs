@@ -31,7 +31,10 @@ pub mod ssrf;
 pub mod transport;
 pub mod watermark;
 
-pub use adapter::{SHUTDOWN_WATCHDOG, STALE_AFTER, SlackAdapter, SlackConfig, WATCHDOG_INTERVAL};
+pub use adapter::{
+    SHUTDOWN_WATCHDOG, STALE_AFTER, SlackAdapter, SlackConfig, SlackLive, SlackMode,
+    WATCHDOG_INTERVAL,
+};
 pub use ssrf::SsrfError;
 pub use transport::{FakeTransport, SlackTransport, SocketStream, TransportError};
 pub use watermark::ThreadWatermarks;

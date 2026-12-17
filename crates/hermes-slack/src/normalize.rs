@@ -7,8 +7,12 @@
 //! non-message payloads) normalize to `Ok(None)` and are dropped by the
 //! loop after acking.
 
-use hermes_gateway::{AdapterError, InboundMessage};
+use std::collections::HashSet;
+
+use hermes_gateway::{AdapterError, Event, InboundMessage, Kind, Route};
 use serde_json::Value;
+
+use crate::adapter::SlackLive;
 
 pub const PLATFORM: &str = "slack";
 
@@ -52,8 +56,14 @@ fn str_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
 }
 
 fn parse_ts_f64(ts: &str) -> Result<f64, AdapterError> {
-    ts.parse::<f64>()
-        .map_err(|_| malformed(format!("unparseable ts: {ts}")))
+    let parsed = ts
+        .parse::<f64>()
+        .map_err(|_| malformed(format!("unparseable ts: {ts}")))?;
+    if parsed.is_finite() {
+        Ok(parsed)
+    } else {
+        Err(malformed(format!("non-finite ts: {ts}")))
+    }
 }
 
 /// Normalize one raw Socket Mode frame.
@@ -73,16 +83,7 @@ pub fn normalize_envelope(raw: &str) -> Result<Option<InboundMessage>, AdapterEr
         return Ok(None);
     }
     // Payload lives under "payload"; tolerate bare event frames too.
-    let payload = match value.get("payload") {
-        Some(p) => p.clone(),
-        None => {
-            if value.get("event").is_some() || value.get("command").is_some() {
-                value.clone()
-            } else {
-                return Err(malformed("missing payload"));
-            }
-        }
-    };
+    let payload = payload_of(&value).ok_or_else(|| malformed("missing payload"))?;
     match payload.get("type").and_then(Value::as_str) {
         Some("event_callback") => normalize_event_callback(&payload),
         Some("slash_commands") => Ok(Some(normalize_slash_command(&payload)?)),
@@ -145,6 +146,309 @@ fn normalize_event_callback(payload: &Value) -> Result<Option<InboundMessage>, A
         text,
         message_id: Some(ts),
         timestamp,
+    }))
+}
+
+/// Payload object of one raw Socket Mode frame: `payload` when
+/// present, the frame itself for bare event frames, else `None`
+/// (activity frames such as `hello`).
+fn payload_of(value: &Value) -> Option<Value> {
+    match value.get("payload") {
+        Some(p) => Some(p.clone()),
+        None => {
+            if value.get("event").is_some() || value.get("command").is_some() {
+                Some(value.clone())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Extract the event-callback payload of one raw frame for the rich
+/// path. `Ok(None)` for activity frames without a payload.
+pub(crate) fn event_callback_payload(raw: &str) -> Result<Option<Value>, AdapterError> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|e| malformed(format!("invalid JSON: {e}")))?;
+    Ok(payload_of(&value))
+}
+
+#[derive(Default)]
+struct MentionScan {
+    bot: bool,
+    other: bool,
+}
+
+/// Scan mrkdwn `<@USER>` / `<@USER|label>` tokens for the bot id and
+/// any other mentioned user.
+fn scan_text_mentions(text: &str, bot: &str, scan: &mut MentionScan) {
+    let mut rest = text;
+    while let Some(start) = rest.find("<@") {
+        let after = &rest[start + 2..];
+        let id_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if id_len == 0 {
+            rest = after;
+            continue;
+        }
+        if &after[..id_len] == bot {
+            scan.bot = true;
+        } else {
+            scan.other = true;
+        }
+        rest = &after[id_len..];
+    }
+}
+
+/// Scan native rich-text blocks: `user` elements count as mentions and
+/// `text` elements are collected as plain text for payloads whose
+/// mrkdwn `text` field is empty.
+fn scan_rich_blocks(value: &Value, bot: &str, scan: &mut MentionScan, text_out: &mut String) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                scan_rich_blocks(item, bot, scan, text_out);
+            }
+        }
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "user" {
+                if let Some(user_id) = map.get("user_id").and_then(Value::as_str) {
+                    if user_id == bot {
+                        scan.bot = true;
+                    } else {
+                        scan.other = true;
+                    }
+                    text_out.push_str("<@");
+                    text_out.push_str(user_id);
+                    text_out.push('>');
+                }
+                return;
+            }
+            if kind == "text" {
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    text_out.push_str(text);
+                }
+                return;
+            }
+            for child in map.values() {
+                scan_rich_blocks(child, bot, scan, text_out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Remove only the bot's own `<@BOT>` / `<@BOT|label>` tokens.
+fn strip_bot_mentions(text: &str, bot: &str) -> String {
+    let needle = format!("<@{bot}");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(&needle) {
+        let after = &rest[start + needle.len()..];
+        match after.chars().next() {
+            Some('>') => {
+                out.push_str(&rest[..start]);
+                rest = &after[1..];
+            }
+            Some('|') => match after.find('>') {
+                Some(end) => {
+                    out.push_str(&rest[..start]);
+                    rest = &after[end + 1..];
+                }
+                None => break,
+            },
+            _ => {
+                // A longer id sharing the bot id as a prefix is a
+                // different user; keep it verbatim and move on.
+                out.push_str(&rest[..start + needle.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Normalize one event-callback payload into a rich [`Event`] under
+/// the live configuration. `Ok(None)` is a policy drop (foreign team
+/// or author, own user, unsupported subtype, channel gate, or no
+/// addressing wake); malformed payloads are `Err(Malformed)` like
+/// the legacy parser. `message_changed` carries the original `ts`
+/// as its event id, so core dedup keeps it only when the original
+/// id was unseen.
+pub(crate) fn normalize_rich_message(
+    payload: &Value,
+    live: &SlackLive,
+    bot_user_id: Option<&str>,
+    touched: &HashSet<(String, String)>,
+) -> Result<Option<Event>, AdapterError> {
+    let Some(bot) = bot_user_id.filter(|id| !id.is_empty()) else {
+        // Own identity unresolved (auth.test has not run yet): rich
+        // messages stay unavailable instead of being misrouted.
+        return Ok(None);
+    };
+    if payload.get("type").and_then(Value::as_str) != Some("event_callback") {
+        return Ok(None);
+    }
+    let payload_team = str_field(payload, "team_id").or_else(|| {
+        payload
+            .get("event")
+            .and_then(|event| str_field(event, "team_id"))
+    });
+    if payload_team != Some(live.team.as_str()) {
+        return Ok(None);
+    }
+    let event = payload
+        .get("event")
+        .ok_or_else(|| malformed("event_callback without event"))?;
+    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+    if event_type != "message" && event_type != "app_mention" {
+        return Ok(None);
+    }
+    let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
+    let msg: &Value = if subtype == "message_changed" {
+        event
+            .get("message")
+            .ok_or_else(|| malformed("message_changed without inner message"))?
+    } else {
+        event
+    };
+    let msg_subtype = msg
+        .get("subtype")
+        .and_then(Value::as_str)
+        .unwrap_or(subtype);
+    if subtype != "message_changed" && !ALLOWED_SUBTYPES.contains(&msg_subtype) {
+        return Ok(None);
+    }
+    // Foreign Slack Connect DM authors belong to another workspace.
+    let author_team = str_field(msg, "user_team")
+        .or_else(|| str_field(msg, "team_id"))
+        .or_else(|| str_field(msg, "team"))
+        .or_else(|| str_field(event, "user_team"));
+    if let Some(team) = author_team
+        && team != live.team
+    {
+        return Ok(None);
+    }
+    let channel = str_field(msg, "channel")
+        .or_else(|| str_field(event, "channel"))
+        .ok_or_else(|| malformed("message event without channel"))?
+        .to_owned();
+    let user = str_field(msg, "user")
+        .or_else(|| str_field(event, "user"))
+        .ok_or_else(|| malformed("message event without user"))?
+        .to_owned();
+    let ts = str_field(msg, "ts")
+        .or_else(|| str_field(msg, "event_ts"))
+        .or_else(|| str_field(event, "event_ts"))
+        .ok_or_else(|| malformed("message event without ts"))?
+        .to_owned();
+    let timestamp = parse_ts_f64(&ts)?;
+    if user == bot {
+        return Ok(None);
+    }
+    let is_bot = msg.get("bot_id").is_some() || msg_subtype == "bot_message";
+    let channel_type = str_field(msg, "channel_type")
+        .or_else(|| str_field(event, "channel_type"))
+        .unwrap_or("");
+    let is_dm = channel_type == "im" || channel.starts_with('D');
+    if is_dm && live.disable_dms {
+        return Ok(None);
+    }
+    if live.ignored_channels.iter().any(|c| c == &channel) {
+        return Ok(None);
+    }
+    if !is_dm
+        && !live.allowed_channels.is_empty()
+        && !live.allowed_channels.iter().any(|c| c == &channel)
+    {
+        return Ok(None);
+    }
+    let thread_raw = str_field(msg, "thread_ts")
+        .or_else(|| str_field(event, "thread_ts"))
+        .map(ToOwned::to_owned);
+    let is_reply = thread_raw.as_deref().is_some_and(|thread| thread != ts);
+    let root = thread_raw.unwrap_or_else(|| ts.clone());
+
+    let raw_text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+    let mut scan = MentionScan::default();
+    scan_text_mentions(raw_text, bot, &mut scan);
+    let mut rich_text_out = String::new();
+    if let Some(blocks) = msg.get("blocks") {
+        scan_rich_blocks(blocks, bot, &mut scan, &mut rich_text_out);
+    }
+    let mentioned = scan.bot || event_type == "app_mention";
+    let other_mention = scan.other;
+    let mut text = if raw_text.is_empty() && !rich_text_out.is_empty() {
+        rich_text_out
+    } else {
+        raw_text.to_owned()
+    };
+    if scan.bot {
+        let stripped = strip_bot_mentions(&text, bot);
+        if stripped != text {
+            text = stripped.trim().to_owned();
+        }
+    }
+
+    let in_list = |list: &[String]| list.iter().any(|c| c == &channel);
+    let addressed = if is_dm || mentioned {
+        true
+    } else if (live.ignore_other_user_mentions && other_mention)
+        || (is_reply && (live.thread_require_mention || live.strict_mention))
+    {
+        false
+    } else if is_reply && touched.contains(&(channel.clone(), root.clone())) {
+        true
+    } else if in_list(&live.require_mention_channels) {
+        false
+    } else if in_list(&live.free_response_channels) {
+        true
+    } else {
+        !live.require_mention
+    };
+    // Unaddressed events are dropped, except channel thread
+    // follow-ups, which are emitted unaddressed unless silence is
+    // configured (Plan 01 has no per-event reply-expectation flag).
+    if !addressed && !(is_reply && !is_dm && !live.thread_followup_silence) {
+        return Ok(None);
+    }
+
+    let (kind, route_thread) = if is_reply {
+        (Kind::Thread, Some(root))
+    } else if is_dm {
+        let thread = live.dm_top_level_threads_as_sessions.then(|| ts.clone());
+        (Kind::Dm, thread)
+    } else if channel_type == "mpim" || channel_type == "group" {
+        let thread = live.reply_in_thread.then(|| ts.clone());
+        (Kind::Group, thread)
+    } else {
+        let thread = live.reply_in_thread.then(|| ts.clone());
+        (Kind::Channel, thread)
+    };
+    Ok(Some(Event {
+        msg: InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id: channel.clone(),
+            user_id: user,
+            text,
+            message_id: Some(ts.clone()),
+            timestamp,
+        },
+        route: Route {
+            chat: channel,
+            kind,
+            thread: route_thread,
+            scope: Some(live.team.clone()),
+        },
+        event_id: ts,
+        files: Vec::new(),
+        addressed,
+        callback: None,
+        bot: is_bot,
     }))
 }
 
@@ -314,6 +618,307 @@ mod tests {
             }
         }
         assert_eq!(extract_envelope_id("{not json"), None);
+    }
+
+    fn live_default() -> crate::adapter::SlackLive {
+        crate::adapter::SlackLive {
+            mode: crate::adapter::SlackMode::Socket,
+            team: "T1".to_owned(),
+            checkpoint: std::path::PathBuf::from("slack-T1.json"),
+            require_mention: true,
+            thread_require_mention: false,
+            strict_mention: false,
+            ignore_other_user_mentions: false,
+            thread_followup_silence: false,
+            disable_dms: false,
+            reply_in_thread: true,
+            dm_top_level_threads_as_sessions: true,
+            allowed_channels: Vec::new(),
+            ignored_channels: Vec::new(),
+            free_response_channels: Vec::new(),
+            require_mention_channels: Vec::new(),
+            commands: Vec::new(),
+        }
+    }
+
+    fn rich_payload(event: Value) -> Value {
+        serde_json::json!({
+            "type": "event_callback", "team_id": "T1", "event_id": "Ev1",
+            "event": event,
+        })
+    }
+
+    #[test]
+    fn app_mention_and_message_share_workspace_key() {
+        use std::collections::HashSet;
+        let live = live_default();
+        let touched: HashSet<(String, String)> = HashSet::new();
+        let mention = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "app_mention", "user": "U1", "channel": "C1",
+                "text": "<@UBOT> hi", "ts": "1.000001", "channel_type": "channel",
+            })),
+            &live,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("some");
+        let message = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "message", "user": "U1", "channel": "C1",
+                "text": "<@UBOT> hi", "ts": "1.000001", "channel_type": "channel",
+            })),
+            &live,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("some");
+        assert_eq!(mention.event_id, "1.000001");
+        assert_eq!(mention.event_id, message.event_id);
+        assert_eq!(mention.route.scope.as_deref(), Some("T1"));
+        assert_eq!(message.route.scope.as_deref(), Some("T1"));
+        assert_eq!(
+            hermes_gateway::messaging::chat_key("", &mention, false, false),
+            hermes_gateway::messaging::chat_key("", &message, false, false)
+        );
+        assert!(mention.addressed && message.addressed);
+        assert_eq!(mention.msg.text, "hi");
+        assert_eq!(mention.msg.message_id.as_deref(), Some("1.000001"));
+    }
+
+    #[test]
+    fn rich_drops_foreign_team_own_user_and_unknown_bot() {
+        use std::collections::HashSet;
+        let live = live_default();
+        let touched: HashSet<(String, String)> = HashSet::new();
+        let foreign = serde_json::json!({
+            "type": "event_callback", "team_id": "T2",
+            "event": {"type": "app_mention", "user": "U1", "channel": "C1",
+                      "text": "<@UBOT> hi", "ts": "1.000001"},
+        });
+        assert!(
+            normalize_rich_message(&foreign, &live, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+        // Slack Connect DM author from another workspace.
+        let connect = rich_payload(serde_json::json!({
+            "type": "message", "user": "U9", "user_team": "T9", "channel": "D1",
+            "text": "hi", "ts": "1.000002", "channel_type": "im",
+        }));
+        assert!(
+            normalize_rich_message(&connect, &live, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+        let own = rich_payload(serde_json::json!({
+            "type": "message", "user": "UBOT", "channel": "C1",
+            "text": "echo", "ts": "1.000003", "channel_type": "channel",
+        }));
+        assert!(
+            normalize_rich_message(&own, &live, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+        // Identity unresolved: rich messages stay unavailable.
+        let pending = rich_payload(serde_json::json!({
+            "type": "app_mention", "user": "U1", "channel": "C1",
+            "text": "<@UBOT> hi", "ts": "1.000004", "channel_type": "channel",
+        }));
+        assert!(
+            normalize_rich_message(&pending, &live, None, &touched)
+                .expect("ok")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rich_kinds_and_thread_roots() {
+        use hermes_gateway::Kind;
+        use std::collections::HashSet;
+        let live = live_default();
+        let touched: HashSet<(String, String)> = HashSet::new();
+        let dm = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "message", "user": "U1", "channel": "D1",
+                "text": "hello", "ts": "1.000010", "channel_type": "im",
+            })),
+            &live,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("dm some");
+        assert_eq!(dm.route.kind, Kind::Dm);
+        assert!(dm.addressed);
+        assert_eq!(dm.route.thread.as_deref(), Some("1.000010"));
+
+        let mut flat = live_default();
+        flat.dm_top_level_threads_as_sessions = false;
+        let dm_flat = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "message", "user": "U1", "channel": "D1",
+                "text": "hello", "ts": "1.000010", "channel_type": "im",
+            })),
+            &flat,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("dm some");
+        assert_eq!(dm_flat.route.thread, None);
+
+        let mpim = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "message", "user": "U1", "channel": "G1",
+                "text": "<@UBOT> hi", "ts": "1.000011", "channel_type": "mpim",
+            })),
+            &live,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("mpim some");
+        assert_eq!(mpim.route.kind, Kind::Group);
+
+        let reply = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "message", "user": "U1", "channel": "C1",
+                "text": "<@UBOT> again", "ts": "2.000001", "thread_ts": "1.000001",
+                "channel_type": "channel",
+            })),
+            &live,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("reply some");
+        assert_eq!(reply.route.kind, Kind::Thread);
+        assert_eq!(reply.route.thread.as_deref(), Some("1.000001"));
+        assert_eq!(reply.event_id, "2.000001");
+
+        let edited = normalize_rich_message(
+            &rich_payload(serde_json::json!({
+                "type": "message", "subtype": "message_changed", "channel": "C1",
+                "event_ts": "3.000001",
+                "message": {"type": "message", "user": "U1", "ts": "1.000020",
+                            "text": "<@UBOT> edited", "channel_type": "channel"},
+            })),
+            &live,
+            Some("UBOT"),
+            &touched,
+        )
+        .expect("ok")
+        .expect("edited some");
+        assert_eq!(edited.event_id, "1.000020");
+    }
+
+    #[test]
+    fn rich_mention_and_channel_gates() {
+        use std::collections::HashSet;
+        let live = live_default();
+        let touched: HashSet<(String, String)> = HashSet::new();
+        // Unmentioned top-level in a mention-required channel: dropped.
+        let quiet = rich_payload(serde_json::json!({
+            "type": "message", "user": "U1", "channel": "C1",
+            "text": "hello", "ts": "1.000030", "channel_type": "channel",
+        }));
+        assert!(
+            normalize_rich_message(&quiet, &live, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+        // Free channel bypasses, unless also listed as require-mention.
+        let mut free = live_default();
+        free.free_response_channels = vec!["C2".to_owned()];
+        let free_msg = rich_payload(serde_json::json!({
+            "type": "message", "user": "U1", "channel": "C2",
+            "text": "hello", "ts": "1.000031", "channel_type": "channel",
+        }));
+        let got = normalize_rich_message(&free_msg, &free, Some("UBOT"), &touched)
+            .expect("ok")
+            .expect("free some");
+        assert!(got.addressed);
+        let mut free_strict = live_default();
+        free_strict.free_response_channels = vec!["C2".to_owned()];
+        free_strict.require_mention_channels = vec!["C2".to_owned()];
+        assert!(
+            normalize_rich_message(&free_msg, &free_strict, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+        // Bot-touched thread follow-up wakes without a mention.
+        let mut touched2: HashSet<(String, String)> = HashSet::new();
+        touched2.insert(("C1".to_owned(), "1.000001".to_owned()));
+        let follow = rich_payload(serde_json::json!({
+            "type": "message", "user": "U1", "channel": "C1",
+            "text": "more", "ts": "2.500001", "thread_ts": "1.000001",
+            "channel_type": "channel",
+        }));
+        let got = normalize_rich_message(&follow, &live, Some("UBOT"), &touched2)
+            .expect("ok")
+            .expect("follow some");
+        assert!(got.addressed);
+        // Thread-require-mention turns the same follow-up unaddressed.
+        let mut treq = live_default();
+        treq.thread_require_mention = true;
+        let got = normalize_rich_message(&follow, &treq, Some("UBOT"), &touched2)
+            .expect("ok")
+            .expect("follow some");
+        assert!(!got.addressed);
+        // Silence drops that unaddressed follow-up entirely.
+        let mut silent = live_default();
+        silent.thread_require_mention = true;
+        silent.thread_followup_silence = true;
+        assert!(
+            normalize_rich_message(&follow, &silent, Some("UBOT"), &touched2)
+                .expect("ok")
+                .is_none()
+        );
+        // Ignored channels always drop; allowlist does not gate DMs.
+        let mut gated = live_default();
+        gated.ignored_channels = vec!["C1".to_owned()];
+        gated.allowed_channels = vec!["C9".to_owned()];
+        assert!(
+            normalize_rich_message(&quiet, &gated, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+        let dm = rich_payload(serde_json::json!({
+            "type": "message", "user": "U1", "channel": "D1",
+            "text": "hi", "ts": "1.000032", "channel_type": "im",
+        }));
+        assert!(
+            normalize_rich_message(&dm, &gated, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_some()
+        );
+        // Tagging someone else stays quiet when configured.
+        let mut other = live_default();
+        other.ignore_other_user_mentions = true;
+        other.free_response_channels = vec!["C2".to_owned()];
+        let tagged_other = rich_payload(serde_json::json!({
+            "type": "message", "user": "U1", "channel": "C2",
+            "text": "<@U5> hi", "ts": "1.000033", "channel_type": "channel",
+        }));
+        assert!(
+            normalize_rich_message(&tagged_other, &other, Some("UBOT"), &touched)
+                .expect("ok")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn non_finite_timestamps_are_malformed() {
+        for ts in ["inf", "NaN", "1e400", "-inf"] {
+            assert!(parse_ts_f64(ts).is_err(), "ts {ts} must be refused");
+        }
+        assert_eq!(
+            parse_ts_f64("1700000000.000123").ok(),
+            Some(1700000000.000123)
+        );
     }
 
     #[test]
