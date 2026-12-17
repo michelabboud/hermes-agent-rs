@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, MediaSource,
-    OutboundMessage, PlatformAdapter, ReceiptId,
+    AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Kind, Limits, MediaMessage,
+    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
@@ -73,9 +73,58 @@ impl Default for DiscordConfig {
     }
 }
 
+/// Guild/DM admission and mention routing knobs for rich ingest
+/// ([`DiscordAdapter::ingest_message`]). The default requires an
+/// explicit bot mention in guild channels and enables auto-threading
+/// (acted on by the threading slice); every other flag is false and
+/// every channel list is empty. Channel lists match a message's
+/// channel id, its thread's parent id, or `"*"`; ignored channels
+/// always win over allowed ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordRouting {
+    /// Guild messages must explicitly tag the bot (or be in a free
+    /// channel or a known bot thread) to be addressed.
+    pub require_mention: bool,
+    /// Known bot threads additionally require an explicit tag.
+    pub thread_require_mention: bool,
+    /// Auto-create threads for admitted top-level guild messages.
+    pub auto_thread: bool,
+    /// Free-response channels also auto-thread on admission.
+    pub free_response_auto_thread: bool,
+    /// Refuse DM messages entirely.
+    pub disable_dms: bool,
+    /// Guild channel allowlist (empty admits every non-ignored guild
+    /// channel); entries match channel, thread parent, or `"*"`.
+    pub allowed_channels: Vec<String>,
+    /// Guild channels always ignored (matches channel, thread
+    /// parent, or `"*"`); wins over the allowlist.
+    pub ignored_channels: Vec<String>,
+    /// Guild channels that address the bot without a mention.
+    pub free_response_channels: Vec<String>,
+    /// Guild channels excluded from auto-threading.
+    pub no_thread_channels: Vec<String>,
+}
+
+impl Default for DiscordRouting {
+    fn default() -> Self {
+        Self {
+            require_mention: true,
+            thread_require_mention: false,
+            auto_thread: true,
+            free_response_auto_thread: false,
+            disable_dms: false,
+            allowed_channels: Vec::new(),
+            ignored_channels: Vec::new(),
+            free_response_channels: Vec::new(),
+            no_thread_channels: Vec::new(),
+        }
+    }
+}
+
 /// Discord implementation of the F3a contract.
 pub struct DiscordAdapter {
     config: DiscordConfig,
+    routing: DiscordRouting,
     transport: Arc<dyn RestTransport>,
     // std mutex: only ever held for synchronous bucket bookkeeping,
     // never across an await (see transport::request_paced).
@@ -84,22 +133,34 @@ pub struct DiscordAdapter {
     closed: AtomicBool,
     inbox_tx: Mutex<Option<mpsc::Sender<InboundMessage>>>,
     inbox_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+    event_tx: Mutex<Option<mpsc::Sender<Event>>>,
+    event_rx: Mutex<Option<mpsc::Receiver<Event>>>,
 }
 
 impl DiscordAdapter {
     /// Build an adapter over an arbitrary transport (tests, proxies).
     pub fn new(config: DiscordConfig, transport: Arc<dyn RestTransport>) -> Self {
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
+        let (event_tx, event_rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
         let dedup = DedupSet::new(config.dedup_capacity);
         Self {
             config,
+            routing: DiscordRouting::default(),
             transport,
             pacer: StdMutex::new(BucketPacer::new()),
             dedup: Mutex::new(dedup),
             closed: AtomicBool::new(false),
             inbox_tx: Mutex::new(Some(tx)),
             inbox_rx: Mutex::new(Some(rx)),
+            event_tx: Mutex::new(Some(event_tx)),
+            event_rx: Mutex::new(Some(event_rx)),
         }
+    }
+
+    /// Replace the routing policy used by [`Self::ingest_message`].
+    pub fn with_routing(mut self, routing: DiscordRouting) -> Self {
+        self.routing = routing;
+        self
     }
 
     /// Build an adapter with the production reqwest transport for
@@ -144,6 +205,29 @@ impl DiscordAdapter {
         }
     }
 
+    /// Sender half for rich-event producers (live gateway task,
+    /// tests). Returns `None` after shutdown.
+    pub async fn event_sender(&self) -> Option<mpsc::Sender<Event>> {
+        let guard = self.event_tx.lock().await;
+        guard.clone()
+    }
+
+    /// Enqueue one normalised rich event for
+    /// [`PlatformAdapter::next_event`]. Returns `false` when shut
+    /// down or the bounded queue is full. Enqueueing never claims
+    /// the event id for dedup: that happens only on core settlement
+    /// acceptance (see [`PlatformAdapter::settled`]).
+    pub async fn feed_event(&self, event: Event) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let guard = self.event_tx.lock().await;
+        match guard.as_ref() {
+            Some(tx) => tx.try_send(event).is_ok(),
+            None => false,
+        }
+    }
+
     /// Parse one raw gateway `MESSAGE_CREATE` payload and enqueue it.
     ///
     /// Returns `Ok(Some(msg))` when admitted to the queue, `Ok(None)`
@@ -169,6 +253,166 @@ impl DiscordAdapter {
         } else {
             Ok(None)
         }
+    }
+
+    /// Normalise one raw gateway `MESSAGE_CREATE` payload into a
+    /// rich [`Event`] under the configured [`DiscordRouting`]. This
+    /// only normalises: it enqueues nothing and makes no HTTP calls
+    /// (producers feed the result via [`Self::feed_event`]).
+    ///
+    /// `parent` is the validated parent channel of the message's
+    /// channel when channel metadata says it is a thread; `None` for
+    /// plain channels and DMs. `known_thread` marks channels the bot
+    /// is known to participate in (mention-exempt unless
+    /// `thread_require_mention` is set). Returns `Ok(None)` for
+    /// payloads the adapter ignores: message types other than 0/19,
+    /// self-authored messages (dropped even when allowlisted),
+    /// non-allowlisted or ignored guild channels, disabled DMs, and
+    /// guild messages that do not address the bot. Addressing reads
+    /// the explicit `<@bot>`/`<@!bot>` tag from the raw content
+    /// before self-mentions are stripped; a reply ping or a quoted
+    /// (forwarded/referenced) tag alone never addresses the bot.
+    /// A known guild thread without parent metadata is rejected
+    /// with `Err(Malformed)` (the live channel lookup that would
+    /// supply the parent is a later slice).
+    pub async fn ingest_message(
+        &self,
+        value: &Value,
+        parent: Option<&str>,
+        known_thread: bool,
+    ) -> Result<Option<Event>, AdapterError> {
+        if let Some(kind) = value.get("type").and_then(Value::as_u64)
+            && kind != 0
+            && kind != 19
+        {
+            // Python admission only accepts default/reply types.
+            return Ok(None);
+        }
+        let object = value
+            .as_object()
+            .ok_or_else(|| malformed("inbound payload is not a JSON object"))?;
+        let bot_id = self.config.bot_user_id.as_deref();
+        let mut msg = normalize_inbound_value(value, bot_id)?;
+        if bot_id.is_some_and(|bot| msg.user_id == bot) {
+            return Ok(None); // self-authored: dropped even if allowed
+        }
+        let author = object
+            .get("author")
+            .and_then(Value::as_object)
+            .ok_or_else(|| malformed("inbound payload author is missing or not an object"))?;
+        let is_bot = match author.get("bot") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(malformed("inbound payload author.bot is not a bool")),
+        };
+        let guild_id = optional_id(object, "guild_id")?;
+        let parent_id = match parent {
+            Some(raw) => Some(parse_snowflake(raw, "parent")?.to_string()),
+            None => None,
+        };
+        let raw_content = match object.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            _ => String::new(),
+        };
+
+        let route = match &guild_id {
+            None => {
+                // Absence of guild: DM. DMs bypass the mention gate
+                // unless disabled; guild channel lists do not apply.
+                if self.routing.disable_dms {
+                    return Ok(None);
+                }
+                Route {
+                    chat: msg.chat_id.clone(),
+                    kind: Kind::Dm,
+                    thread: None,
+                    scope: None,
+                }
+            }
+            Some(guild) => {
+                if known_thread && parent_id.is_none() {
+                    // Guild thread whose channel metadata (hence
+                    // parent) is missing: reject rather than guess
+                    // a route. The shard lookup supplying parents
+                    // is a later slice.
+                    return Err(malformed(
+                        "guild thread channel metadata missing: parent channel unknown",
+                    ));
+                }
+                if parent_id.as_deref() == Some(msg.chat_id.as_str()) {
+                    return Err(malformed("thread parent id equals the thread channel id"));
+                }
+                // Channel lists match the channel id, the thread
+                // parent id, or "*".
+                let mut keys = vec![msg.chat_id.clone()];
+                if let Some(parent) = &parent_id {
+                    keys.push(parent.clone());
+                }
+                let list_matches = |list: &[String]| {
+                    list.iter()
+                        .any(|entry| entry == "*" || keys.iter().any(|key| key == entry))
+                };
+                if list_matches(&self.routing.ignored_channels) {
+                    return Ok(None);
+                }
+                if !self.routing.allowed_channels.is_empty()
+                    && !list_matches(&self.routing.allowed_channels)
+                {
+                    return Ok(None);
+                }
+                let free = list_matches(&self.routing.free_response_channels);
+                let explicit_tag = bot_id.is_some_and(|bot| {
+                    raw_content.contains(&format!("<@{bot}>"))
+                        || raw_content.contains(&format!("<@!{bot}>"))
+                });
+                let addressed = if known_thread && self.routing.thread_require_mention {
+                    explicit_tag || free
+                } else if known_thread {
+                    true
+                } else {
+                    !self.routing.require_mention || explicit_tag || free
+                };
+                if !addressed {
+                    return Ok(None);
+                }
+                match &parent_id {
+                    Some(parent) => {
+                        // Thread: route (and the legacy chat id)
+                        // stay on the parent; the actual thread id
+                        // rides in `route.thread` as the native
+                        // send target.
+                        let thread_id = msg.chat_id.clone();
+                        msg.chat_id = parent.clone();
+                        Route {
+                            chat: parent.clone(),
+                            kind: Kind::Thread,
+                            thread: Some(thread_id),
+                            scope: Some(guild.clone()),
+                        }
+                    }
+                    None => Route {
+                        chat: msg.chat_id.clone(),
+                        kind: Kind::Channel,
+                        thread: None,
+                        scope: Some(guild.clone()),
+                    },
+                }
+            }
+        };
+
+        let event_id = msg
+            .message_id
+            .clone()
+            .ok_or_else(|| malformed("inbound payload id missing after normalisation"))?;
+        Ok(Some(Event {
+            msg,
+            route,
+            event_id,
+            files: Vec::new(),
+            addressed: true,
+            callback: None,
+            bot: is_bot,
+        }))
     }
 
     /// Create a thread in `channel_id`. With `from_message_id` the
@@ -240,6 +484,31 @@ impl DiscordAdapter {
             Ok(())
         } else {
             Err(outcome_error(&outcome, "command registration"))
+        }
+    }
+
+    /// Shared legacy poll behind `next_inbound` and the legacy
+    /// branch of `next_event`: self-authored messages are dropped
+    /// and replayed message ids are claimed (dropped when already
+    /// seen). Returns `None` only when the receiver closes.
+    async fn next_legacy_inbound(
+        &self,
+        rx: &mut mpsc::Receiver<InboundMessage>,
+    ) -> Option<InboundMessage> {
+        loop {
+            let msg = rx.recv().await?;
+            if let Some(bot_id) = self.config.bot_user_id.as_deref()
+                && msg.user_id == bot_id
+            {
+                continue; // self-authored: Python admission drops these
+            }
+            if let Some(message_id) = msg.message_id.as_deref() {
+                let mut dedup = self.dedup.lock().await;
+                if dedup.claim(message_id) {
+                    continue; // replay/echo of an already-seen id
+                }
+            }
+            return Some(msg);
         }
     }
 
@@ -390,20 +659,142 @@ impl PlatformAdapter for DiscordAdapter {
     async fn next_inbound(&self) -> Option<InboundMessage> {
         let mut rx_guard = self.inbox_rx.lock().await;
         let rx = rx_guard.as_mut()?;
+        self.next_legacy_inbound(rx).await
+    }
+
+    /// Cancel-safe poll over the rich queue and the legacy queue.
+    /// One consumer must use either `next_event` or `next_inbound`
+    /// for legacy messages; both share the legacy receiver. Rich
+    /// events are preferred when both are ready. Rich dedup is by
+    /// settlement only: an event whose id was already claimed (via
+    /// [`Self::settled`] acceptance or a legacy claim) is dropped,
+    /// and polling never claims an id — enqueueing and polling
+    /// record nothing.
+    async fn next_event(&self) -> Option<Event> {
+        let mut rich_guard = self.event_rx.lock().await;
+        let mut legacy_guard = self.inbox_rx.lock().await;
         loop {
-            let msg = rx.recv().await?;
-            if let Some(bot_id) = self.config.bot_user_id.as_deref()
-                && msg.user_id == bot_id
-            {
-                continue; // self-authored: Python admission drops these
+            match (rich_guard.as_mut(), legacy_guard.as_mut()) {
+                (Some(rx), Some(lx)) => tokio::select! {
+                    biased;
+                    rich = rx.recv() => match rich {
+                        Some(event) => {
+                            let dedup = self.dedup.lock().await;
+                            if dedup.contains(&event.event_id) {
+                                continue; // settled/claimed replay
+                            }
+                            return Some(event);
+                        }
+                        None => *rich_guard = None,
+                    },
+                    legacy = self.next_legacy_inbound(lx) => match legacy {
+                        Some(msg) => {
+                            if msg.timestamp.is_finite() {
+                                return Some(Event::legacy(msg));
+                            }
+                        }
+                        None => *legacy_guard = None,
+                    },
+                },
+                (Some(rx), None) => match rx.recv().await {
+                    Some(event) => {
+                        let dedup = self.dedup.lock().await;
+                        if dedup.contains(&event.event_id) {
+                            continue;
+                        }
+                        return Some(event);
+                    }
+                    None => *rich_guard = None,
+                },
+                (None, Some(lx)) => match self.next_legacy_inbound(lx).await {
+                    Some(msg) => {
+                        if msg.timestamp.is_finite() {
+                            return Some(Event::legacy(msg));
+                        }
+                    }
+                    None => *legacy_guard = None,
+                },
+                (None, None) => return None,
             }
-            if let Some(message_id) = msg.message_id.as_deref() {
-                let mut dedup = self.dedup.lock().await;
-                if dedup.claim(message_id) {
-                    continue; // replay/echo of an already-seen id
-                }
-            }
-            return Some(msg);
+        }
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            text: MAX_MESSAGE_LENGTH,
+            caption: MAX_MESSAGE_LENGTH,
+            utf16: false,
+            max_parts: None,
+        }
+    }
+
+    /// Send text to `route`: a threaded route posts to the native
+    /// thread channel with a cloned message and skips the reply
+    /// reference (which points at a parent-channel message) instead
+    /// of falling back to the parent chat.
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        if route.chat != msg.chat_id {
+            return Err(malformed("route chat does not match message chat"));
+        }
+        let mut effective = msg.clone();
+        effective.chat_id = native_target(route)?;
+        if route
+            .thread
+            .as_deref()
+            .is_some_and(|thread| !thread.is_empty())
+        {
+            effective.reply_to = None;
+        }
+        self.send(&effective).await
+    }
+
+    /// Send media or voice to `route` with the same native thread
+    /// target and parent-reply-reference skip as [`Self::send_to`].
+    async fn media_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<ReceiptId, AdapterError> {
+        if route.chat != msg.chat_id {
+            return Err(malformed("route chat does not match message chat"));
+        }
+        let mut effective = msg.clone();
+        effective.chat_id = native_target(route)?;
+        if route
+            .thread
+            .as_deref()
+            .is_some_and(|thread| !thread.is_empty())
+        {
+            effective.reply_to = None;
+        }
+        if voice {
+            self.send_voice(&effective).await
+        } else {
+            self.send_media(&effective).await
+        }
+    }
+
+    /// Typing in `route` targets the native thread channel when the
+    /// route carries a thread.
+    async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
+        let target = native_target(route)?;
+        self.send_typing(&target).await
+    }
+
+    /// Record a rich event id only when core accepted the delivery:
+    /// accepted ids join the shared bounded dedup set (replays are
+    /// then dropped at poll time); unaccepted deliveries stay
+    /// claimable so a redelivery can be polled again. Nothing is
+    /// recorded on enqueue.
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        if accepted && !event_id.is_empty() {
+            let mut dedup = self.dedup.lock().await;
+            dedup.claim(event_id);
         }
     }
 
@@ -620,10 +1011,12 @@ impl PlatformAdapter for DiscordAdapter {
 
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        // Dropping the stored sender lets next_inbound drain queued
-        // messages and then observe channel closure as None.
+        // Dropping the stored senders lets next_inbound/next_event
+        // drain queued messages and then observe closure as None.
         let mut guard = self.inbox_tx.lock().await;
         *guard = None;
+        let mut event_guard = self.event_tx.lock().await;
+        *event_guard = None;
     }
 }
 
@@ -687,6 +1080,16 @@ fn resolve_channel_id(chat_id: &str) -> Result<String, AdapterError> {
     let target = chat_id.rsplit(':').next().unwrap_or(chat_id);
     let numeric = parse_snowflake(target, "chat_id")?;
     Ok(numeric.to_string())
+}
+
+/// Native REST channel for a rich `route`: the thread snowflake when
+/// the route carries one (Discord threads are channels of their
+/// own), otherwise the route chat. Both are validated snowflakes.
+fn native_target(route: &Route) -> Result<String, AdapterError> {
+    match route.thread.as_deref().filter(|thread| !thread.is_empty()) {
+        Some(thread) => Ok(parse_snowflake(thread, "route.thread")?.to_string()),
+        None => resolve_channel_id(&route.chat),
+    }
 }
 
 /// Extract the created object's `id` from a 2xx outcome, or map the
@@ -806,6 +1209,22 @@ pub fn normalize_inbound_value(
         message_id: Some(message_id),
         timestamp,
     })
+}
+
+/// Like [`required_id`] but an absent or null field yields `None`
+/// (used for `guild_id`, whose absence marks a DM).
+fn optional_id(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, AdapterError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(parse_snowflake(s, field)?.to_string())),
+        Some(Value::Number(n)) => Ok(Some(parse_snowflake(&n.to_string(), field)?.to_string())),
+        Some(_) => Err(malformed(format!(
+            "inbound payload field {field} is not an id"
+        ))),
+    }
 }
 
 fn required_id(
@@ -1426,5 +1845,230 @@ mod tests {
             .await
             .expect_err("shut down refuses");
         assert!(matches!(err, AdapterError::Unavailable(_)));
+    }
+
+    fn adapter_with_bot(
+        bot: &str,
+        outcomes: Vec<RestOutcome>,
+    ) -> (DiscordAdapter, Arc<FakeTransport>) {
+        let fake = Arc::new(FakeTransport::new(outcomes));
+        let config = DiscordConfig {
+            bot_user_id: Some(bot.to_owned()),
+            dedup_capacity: 100,
+        };
+        (DiscordAdapter::new(config, fake.clone()), fake)
+    }
+
+    #[tokio::test]
+    async fn rich_thread_keeps_parent_and_native_target() {
+        let (adapter, fake) = adapter_with_bot("99", vec![outcome(200, r#"{"id":"555"}"#)]);
+        let adapter = adapter.with_routing(DiscordRouting::default());
+        let value = json!({
+            "id": "40",
+            "channel_id": "20",
+            "guild_id": "7",
+            "author": {"id": "30", "username": "someone", "bot": false},
+            "content": "hello thread",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "type": 0,
+        });
+        let event = adapter
+            .ingest_message(&value, Some("10"), true)
+            .await
+            .expect("ingest ok")
+            .expect("known bot thread admits");
+        assert_eq!(event.msg.chat_id, "10");
+        assert_eq!(event.route.chat, "10");
+        assert_eq!(event.route.thread.as_deref(), Some("20"));
+        assert_eq!(event.route.scope.as_deref(), Some("7"));
+        assert_eq!(event.route.kind, Kind::Thread);
+        assert_eq!(event.event_id, "40");
+        assert_eq!(event.msg.message_id.as_deref(), Some("40"));
+        assert_eq!(event.msg.user_id, "30");
+        assert!(event.addressed);
+        assert!(!event.bot);
+
+        assert!(adapter.feed_event(event.clone()).await);
+        let polled = adapter.next_event().await.expect("rich event polls");
+        assert_eq!(polled.route.chat, "10");
+        assert_eq!(polled.route.thread.as_deref(), Some("20"));
+
+        let receipt = adapter
+            .send_to(
+                &event.route,
+                &OutboundMessage {
+                    chat_id: "10".to_owned(),
+                    text: "reply".to_owned(),
+                    reply_to: Some("40".to_owned()),
+                },
+            )
+            .await
+            .expect("send_to ok");
+        assert_eq!(receipt, "555");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "channels/20/messages");
+        assert!(calls[0].2.get("message_reference").is_none());
+    }
+
+    #[tokio::test]
+    async fn mention_gate_uses_raw_text() {
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting::default());
+        let tagged = json!({
+            "id": "41",
+            "channel_id": "20",
+            "guild_id": "7",
+            "author": {"id": "30", "username": "someone", "bot": false},
+            "content": "<@!99> hi",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "type": 0,
+        });
+        let event = adapter
+            .ingest_message(&tagged, None, false)
+            .await
+            .expect("ingest ok")
+            .expect("explicit tag admits");
+        assert!(event.addressed);
+        assert_eq!(event.msg.text, " hi");
+
+        let reply_ping_only = json!({
+            "id": "42",
+            "channel_id": "20",
+            "guild_id": "7",
+            "author": {"id": "30", "username": "someone", "bot": false},
+            "content": "hi",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "type": 19,
+            "message_reference": {"message_id": "40", "channel_id": "20", "guild_id": "7"},
+            "referenced_message": {
+                "id": "40",
+                "author": {"id": "99", "username": "bot", "bot": true},
+                "content": "<@99> earlier",
+            },
+        });
+        let gated = adapter
+            .ingest_message(&reply_ping_only, None, false)
+            .await
+            .expect("ingest ok");
+        assert!(
+            gated.is_none(),
+            "reply ping / quoted tag alone must not address the bot"
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_gates_self_types_snowflakes_and_lists() {
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting {
+            allowed_channels: vec!["10".to_owned()],
+            ..DiscordRouting::default()
+        });
+        let base = |id: &str, channel: &str, guild: Option<&str>, author: &str, ty: u64| {
+            let mut value = json!({
+                "id": id,
+                "channel_id": channel,
+                "author": {"id": author, "bot": false},
+                "content": "<@99> hi",
+                "timestamp": "2024-01-01T00:00:00Z",
+                "type": ty,
+            });
+            if let Some(g) = guild {
+                value["guild_id"] = json!(g);
+            }
+            value
+        };
+        // Self-authored dropped even though parent 10 is allowlisted.
+        assert!(
+            adapter
+                .ingest_message(&base("50", "20", Some("7"), "99", 0), Some("10"), false)
+                .await
+                .expect("ingest ok")
+                .is_none()
+        );
+        // Thread admitted via the parent id matching the allowlist.
+        assert!(
+            adapter
+                .ingest_message(&base("51", "20", Some("7"), "30", 0), Some("10"), false)
+                .await
+                .expect("ingest ok")
+                .is_some()
+        );
+        // Non-allowlisted parent dropped.
+        assert!(
+            adapter
+                .ingest_message(&base("52", "21", Some("7"), "30", 0), Some("11"), false)
+                .await
+                .expect("ingest ok")
+                .is_none()
+        );
+        // Message types other than 0/19 refused.
+        assert!(
+            adapter
+                .ingest_message(&base("53", "20", Some("7"), "30", 3), Some("10"), false)
+                .await
+                .expect("ingest ok")
+                .is_none()
+        );
+        // Invalid snowflake is an error, not a panic.
+        let err = adapter
+            .ingest_message(&base("x", "20", Some("7"), "30", 0), Some("10"), false)
+            .await
+            .expect_err("invalid id rejected");
+        assert!(matches!(err, AdapterError::Malformed { .. }), "{err:?}");
+        // Known guild thread without parent metadata rejected.
+        let err = adapter
+            .ingest_message(&base("54", "20", Some("7"), "30", 0), None, true)
+            .await
+            .expect_err("missing thread metadata rejected");
+        assert!(matches!(err, AdapterError::Malformed { .. }), "{err:?}");
+        // DM (no guild) admitted without a mention.
+        let mut dm = base("55", "60", None, "30", 0);
+        dm["content"] = json!("hello");
+        let event = adapter
+            .ingest_message(&dm, None, false)
+            .await
+            .expect("ingest ok")
+            .expect("dm admitted");
+        assert_eq!(event.route.kind, Kind::Dm);
+        assert_eq!(event.route.chat, "60");
+    }
+
+    #[tokio::test]
+    async fn rich_dedup_claims_only_on_accepted_settlement() {
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let value = json!({
+            "id": "40",
+            "channel_id": "20",
+            "guild_id": "7",
+            "author": {"id": "30", "username": "someone", "bot": false},
+            "content": "<@99> hi",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "type": 0,
+        });
+        let event = adapter
+            .ingest_message(&value, None, false)
+            .await
+            .expect("ingest ok")
+            .expect("admitted");
+        assert!(adapter.feed_event(event.clone()).await);
+        let first = adapter.next_event().await.expect("first delivery");
+        assert_eq!(first.event_id, "40");
+        // Unaccepted settlement claims nothing: redelivery polls again.
+        adapter.settled("40", false).await;
+        assert!(adapter.feed_event(event.clone()).await);
+        let second = adapter
+            .next_event()
+            .await
+            .expect("redelivery before settlement");
+        assert_eq!(second.event_id, "40");
+        // Accepted settlement claims the id; replays drop at poll.
+        adapter.settled("40", true).await;
+        assert!(adapter.feed_event(event).await);
+        adapter.shutdown().await;
+        assert!(
+            adapter.next_event().await.is_none(),
+            "settled replay dropped, then closed"
+        );
     }
 }

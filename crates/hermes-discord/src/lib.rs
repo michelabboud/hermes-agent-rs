@@ -30,8 +30,8 @@ pub mod transport;
 pub mod live;
 
 pub use adapter::{
-    DiscordAdapter, DiscordConfig, MAX_APPLICATION_COMMANDS, normalize_inbound_value,
-    parse_rfc3339_to_epoch, parse_twilight_message,
+    DiscordAdapter, DiscordConfig, DiscordRouting, MAX_APPLICATION_COMMANDS,
+    normalize_inbound_value, parse_rfc3339_to_epoch, parse_twilight_message,
 };
 pub use dedup::{DEFAULT_DEDUP_CAPACITY, DedupSet};
 pub use pacing::{
