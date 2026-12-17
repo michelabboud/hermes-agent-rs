@@ -60,6 +60,8 @@ mod cli_tails_b;
 #[allow(dead_code)]
 mod cli_tails_c;
 #[allow(dead_code)]
+mod gateway_status;
+#[allow(dead_code)]
 mod legacy_query;
 #[allow(dead_code)]
 mod legacy_tools;
@@ -14294,6 +14296,11 @@ async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
                                 "gateway: running (pid {pid}, home {})",
                                 paths.root.display()
                             );
+                            if let Some(summary) =
+                                gateway_status::live_summary(concrete_gateway_bind(), pid).await
+                            {
+                                println!("{summary}");
+                            }
                         }
                         None => {
                             println!(
