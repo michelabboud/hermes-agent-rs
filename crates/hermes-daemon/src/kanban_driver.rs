@@ -736,7 +736,7 @@ fn production_worker_factory_with_slot(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KanbanTickOutcome {
     /// The tick ran; carries the dispatcher accounting.
-    Ran(TickResult),
+    Ran(Box<TickResult>),
     /// The board lock was held elsewhere: cycle skipped, nothing
     /// claimed (upstream `skipped_locked`).
     SkippedLocked,
@@ -1037,7 +1037,7 @@ impl KanbanDriver {
                             result.running_after
                         );
                     }
-                    outcomes.push((info.name.clone(), KanbanTickOutcome::Ran(result)));
+                    outcomes.push((info.name.clone(), KanbanTickOutcome::Ran(Box::new(result))));
                 }
                 Err(error) => {
                     self.warn_once(&info.home, &format!("dispatch tick failed: {error}"));
