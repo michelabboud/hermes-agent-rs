@@ -549,6 +549,68 @@ pub fn resolve_project_link(
     }))
 }
 
+/// One row of a profile `projects.db` projected for board scoping
+/// (upstream `plugin_api.list_kanban_projects`): nullable display
+/// columns read as empty strings, mirroring Python's `or ""`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardProject {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub primary_path: String,
+    pub icon: String,
+    pub color: String,
+    pub archived: bool,
+}
+
+/// List projects from a profile `projects.db`, read-only (upstream
+/// `projects_db.list_projects` projection): archived rows are
+/// filtered unless `include_archived`, ordered by `created_at`
+/// then `id`. A missing file lists as empty and is never created;
+/// a symlinked file is refused by name. The projects owner keeps
+/// the table and its migrations — this kernel never creates or
+/// alters it, so a legacy db missing optional columns surfaces
+/// the SQLite error instead of being silently migrated here.
+pub fn list_board_projects(
+    db_path: &std::path::Path,
+    include_archived: bool,
+) -> KanbanResult<Vec<BoardProject>> {
+    match db_path.symlink_metadata() {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err(KanbanError::InvalidInput(format!(
+                "refusing symlinked projects.db at {}",
+                db_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(KanbanError::Io(e)),
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, slug, name, COALESCE(primary_path, ''), COALESCE(icon, ''), \
+         COALESCE(color, ''), archived FROM projects \
+         WHERE (?1 OR archived = 0) ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([include_archived as i64], |row| {
+        Ok(BoardProject {
+            id: row.get(0)?,
+            slug: row.get(1)?,
+            name: row.get(2)?,
+            primary_path: row.get(3)?,
+            icon: row.get(4)?,
+            color: row.get(5)?,
+            archived: row.get::<_, i64>(6)? != 0,
+        })
+    })?;
+    let mut projects = Vec::new();
+    for project in rows {
+        projects.push(project?);
+    }
+    Ok(projects)
+}
+
 /// Borrowed parameters for one `insert_task` call.
 struct TaskInsert<'a> {
     task_id: &'a str,

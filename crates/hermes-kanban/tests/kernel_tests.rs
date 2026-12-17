@@ -2203,3 +2203,87 @@ fn review_exemption_requires_handoff_evidence() {
             .expect("empty approval with stored artifacts")
     );
 }
+
+#[test]
+fn kanban_project_listing_is_read_only() {
+    use hermes_kanban::kernel::list_board_projects;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+
+    // Absent db: empty listing, and nothing is created.
+    let absent = dir.path().join("projects.db");
+    assert!(
+        list_board_projects(&absent, false)
+            .expect("absent")
+            .is_empty()
+    );
+    assert!(
+        list_board_projects(&absent, true)
+            .expect("absent archived")
+            .is_empty()
+    );
+    assert!(!absent.exists(), "listing must not create projects.db");
+
+    // Schema fixture (mirrors Python `projects_db.SCHEMA_SQL` projects table).
+    let path = dir.path().join("projects.db");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("projects conn");
+        conn.execute_batch(
+            "CREATE TABLE projects (\
+                id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, \
+                description TEXT, icon TEXT, color TEXT, board_slug TEXT, \
+                primary_path TEXT, created_at INTEGER NOT NULL, \
+                archived INTEGER NOT NULL DEFAULT 0); \
+             INSERT INTO projects (id, slug, name, icon, color, primary_path, created_at, archived) VALUES \
+                ('p_zeta', 'zeta', 'Zeta', NULL, NULL, NULL, 300, 0), \
+                ('p_beta', 'beta', 'Beta', 'B', '#0f0', '/srv/beta', 300, 0), \
+                ('p_arch', 'arch', 'Archived', 'A', '#00f', '/srv/arch', 200, 1), \
+                ('p_alpha', 'alpha', 'Alpha', NULL, NULL, '/srv/alpha', 100, 0);",
+        )
+        .expect("seed projects");
+    }
+    let bytes_before = std::fs::read(&path).expect("read fixture bytes");
+
+    // Default: archived filtered out; created_at ASC, then id ASC breaks the 300 tie.
+    let live = list_board_projects(&path, false).expect("list live");
+    let live_ids: Vec<&str> = live.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(live_ids, ["p_alpha", "p_beta", "p_zeta"]);
+    assert!(live.iter().all(|p| !p.archived));
+    // Nullable columns read as empty strings.
+    let alpha = &live[0];
+    assert_eq!(alpha.slug, "alpha");
+    assert_eq!(alpha.name, "Alpha");
+    assert_eq!(alpha.icon, "");
+    assert_eq!(alpha.color, "");
+    assert_eq!(alpha.primary_path, "/srv/alpha");
+    let zeta = &live[2];
+    assert_eq!(zeta.primary_path, "");
+    assert_eq!(zeta.icon, "");
+    assert_eq!(zeta.color, "");
+    let beta = &live[1];
+    assert_eq!(beta.icon, "B");
+    assert_eq!(beta.color, "#0f0");
+
+    // include_archived: the archived row appears in created_at order.
+    let all = list_board_projects(&path, true).expect("list all");
+    let all_ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(all_ids, ["p_alpha", "p_arch", "p_beta", "p_zeta"]);
+    assert!(all[1].archived);
+    assert_eq!(all[1].slug, "arch");
+
+    // Read-only: the file bytes are untouched by either listing.
+    assert_eq!(std::fs::read(&path).expect("read after"), bytes_before);
+
+    // A symlinked projects.db is refused, never followed.
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("projects-link.db");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink fixture");
+        let err = list_board_projects(&link, false).expect_err("symlink refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).expect("read after symlink"),
+            bytes_before
+        );
+    }
+}
