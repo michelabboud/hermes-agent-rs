@@ -15,16 +15,78 @@ use crate::dm::classify_room;
 use crate::ids::{EventId, RoomId, UserId};
 use crate::sanitize::text_to_formatted_html;
 use async_trait::async_trait;
-use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use hermes_gateway::{
+    AdapterError, Event, InboundMessage, Limits, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 
+#[cfg(feature = "live")]
+pub mod routing;
+
 /// Platform id reported to the gateway.
 pub const PLATFORM_ID: &str = "matrix";
 /// Inbound dedup bound (Python: `deque(maxlen=1000)`).
 const DEDUP_CAPACITY: usize = 1000;
+/// Bounded rich-event queue depth (cancel-safe poll via `next_event`).
+const RICH_QUEUE_CAPACITY: usize = 256;
+/// Bound for remembering thread roots the bot participates in.
+const THREAD_SET_CAPACITY: usize = 5000;
+
+/// How a room-level session maps onto threads when no explicit
+/// `m.thread` relation exists (Python `_matrix_session_scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatrixScope {
+    /// Follow `auto_thread` for synthetic roots.
+    #[default]
+    Auto,
+    /// Never synthesize a thread root in non-DM rooms.
+    Room,
+    /// Always synthesize a thread root at the message itself in
+    /// non-DM rooms.
+    Thread,
+}
+
+/// Mention/thread routing policy for one Matrix adapter (Plan 02
+/// Interfaces). Defaults preserve the Python adapter defaults:
+/// mention required in rooms, auto-threading on, DM threading off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatrixRouting {
+    /// Require an explicit bot mention (or a bypass below) in
+    /// non-DM rooms.
+    pub require_mention: bool,
+    /// Even inside a thread the bot participates in, require a
+    /// mention for follow-ups.
+    pub thread_require_mention: bool,
+    /// Synthesize a thread root at the first admitted room message
+    /// (subject to `session_scope`).
+    pub auto_thread: bool,
+    /// Synthesize a thread root for every admitted DM message.
+    pub dm_auto_thread: bool,
+    /// Synthesize a thread root for a DM message that mentions
+    /// the bot.
+    pub dm_mention_threads: bool,
+    /// Room/thread session scope for synthetic roots.
+    pub session_scope: MatrixScope,
+    /// Rooms whose messages always address the bot.
+    pub free_response_rooms: std::collections::HashSet<String>,
+}
+
+impl Default for MatrixRouting {
+    fn default() -> Self {
+        Self {
+            require_mention: true,
+            thread_require_mention: false,
+            auto_thread: true,
+            dm_auto_thread: false,
+            dm_mention_threads: false,
+            session_scope: MatrixScope::Auto,
+            free_response_rooms: std::collections::HashSet::new(),
+        }
+    }
+}
 
 /// One raw inbound room event, as delivered by the sync layer to
 /// [`MatrixAdapter::enqueue_inbound`].
@@ -119,6 +181,21 @@ impl Dedup {
         if self.set.contains(event_id) {
             return true;
         }
+        self.insert(event_id);
+        false
+    }
+
+    /// Whether `event_id` was already recorded, without recording it.
+    #[cfg(feature = "live")]
+    fn contains(&self, event_id: &str) -> bool {
+        self.set.contains(event_id)
+    }
+
+    /// Record `event_id`, evicting the oldest entry at capacity.
+    fn insert(&mut self, event_id: &str) {
+        if self.set.contains(event_id) {
+            return;
+        }
         if self.order.len() >= self.capacity
             && let Some(oldest) = self.order.pop_front()
         {
@@ -126,7 +203,43 @@ impl Dedup {
         }
         self.order.push_back(event_id.to_owned());
         self.set.insert(event_id.to_owned());
-        false
+    }
+}
+
+/// Bounded oldest-evicted set of thread roots the bot participates
+/// in (Python `_threads`).
+#[derive(Debug)]
+struct ThreadSet {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+    capacity: usize,
+}
+
+impl ThreadSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+            capacity,
+        }
+    }
+
+    #[cfg(feature = "live")]
+    fn contains(&self, root: &str) -> bool {
+        self.set.contains(root)
+    }
+
+    fn mark(&mut self, root: &str) {
+        if self.set.contains(root) {
+            return;
+        }
+        if self.order.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.order.push_back(root.to_owned());
+        self.set.insert(root.to_owned());
     }
 }
 
@@ -255,10 +368,14 @@ fn truncate(s: &str, max_chars: usize) -> String {
 pub struct MatrixAdapter<C: MatrixClient> {
     config: MatrixConfig,
     client: Arc<C>,
+    routing: MatrixRouting,
     sender: StdMutex<Option<mpsc::UnboundedSender<InboundMessage>>>,
     receiver: TokioMutex<Option<mpsc::UnboundedReceiver<InboundMessage>>>,
+    rich_sender: StdMutex<Option<mpsc::Sender<Event>>>,
+    rich_receiver: TokioMutex<Option<mpsc::Receiver<Event>>>,
     closed: AtomicBool,
     seen: StdMutex<Dedup>,
+    threads: StdMutex<ThreadSet>,
 }
 
 impl<C: MatrixClient> MatrixAdapter<C> {
@@ -270,14 +387,47 @@ impl<C: MatrixClient> MatrixAdapter<C> {
     /// Create an adapter over an already-shared client.
     pub fn with_client(config: MatrixConfig, client: Arc<C>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
+        let (rich_sender, rich_receiver) = mpsc::channel(RICH_QUEUE_CAPACITY);
         Self {
             config,
             client,
+            routing: MatrixRouting::default(),
             sender: StdMutex::new(Some(sender)),
             receiver: TokioMutex::new(Some(receiver)),
+            rich_sender: StdMutex::new(Some(rich_sender)),
+            rich_receiver: TokioMutex::new(Some(rich_receiver)),
             closed: AtomicBool::new(false),
             seen: StdMutex::new(Dedup::new(DEDUP_CAPACITY)),
+            threads: StdMutex::new(ThreadSet::new(THREAD_SET_CAPACITY)),
         }
+    }
+
+    /// Set the mention/thread routing policy (Plan 02 Interfaces).
+    pub fn with_routing(mut self, routing: MatrixRouting) -> Self {
+        self.routing = routing;
+        self
+    }
+
+    /// The routing policy this adapter runs with.
+    pub fn routing(&self) -> &MatrixRouting {
+        &self.routing
+    }
+
+    /// Remember that the bot participates in the thread rooted at
+    /// `root` (bounded; oldest root evicted at capacity).
+    fn mark_thread_participation(&self, root: &str) {
+        if let Ok(mut threads) = self.threads.lock() {
+            threads.mark(root);
+        }
+    }
+
+    /// Whether the bot already participates in thread `root`.
+    #[cfg(feature = "live")]
+    fn participates_in_thread(&self, root: &str) -> bool {
+        self.threads
+            .lock()
+            .map(|threads| threads.contains(root))
+            .unwrap_or(false)
     }
 
     /// The configuration this adapter runs with.
@@ -354,13 +504,18 @@ impl<C: MatrixClient> MatrixAdapter<C> {
     }
 }
 
-#[async_trait]
-impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
-    fn platform(&self) -> &str {
-        PLATFORM_ID
-    }
-
-    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+impl<C: MatrixClient> MatrixAdapter<C> {
+    /// Shared send path. `thread_root` routes chunks through the
+    /// client's thread send; `rich` suppresses extracted mention
+    /// notices so a routed reply never re-notifies by accident.
+    /// The explicit reply anchor rides only on the first chunk;
+    /// later chunks fall back to the thread root at the client.
+    async fn send_inner(
+        &self,
+        msg: &OutboundMessage,
+        thread_root: Option<&str>,
+        rich: bool,
+    ) -> Result<ReceiptId, AdapterError> {
         if self.is_closed() {
             return Err(AdapterError::Unavailable(
                 "matrix adapter is shut down".to_owned(),
@@ -388,20 +543,77 @@ impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
                 } else {
                     None
                 },
-                mentions: extract_user_mentions(chunk),
+                mentions: if rich {
+                    Vec::new()
+                } else {
+                    extract_user_mentions(chunk)
+                },
             };
-            let receipt = self
-                .client
-                .send_room_message(&request)
-                .await
-                .map_err(|e| platform_error(&e))?;
+            let receipt = match thread_root {
+                Some(root) => self
+                    .client
+                    .send_thread_message(&request, root)
+                    .await
+                    .map_err(|e| platform_error(&e))?,
+                None => self
+                    .client
+                    .send_room_message(&request)
+                    .await
+                    .map_err(|e| platform_error(&e))?,
+            };
             last_receipt = Some(receipt);
         }
         match last_receipt {
-            Some(receipt) => Ok(receipt),
+            Some(receipt) => {
+                if let Some(root) = thread_root {
+                    self.mark_thread_participation(root);
+                }
+                Ok(receipt)
+            }
             None => Err(AdapterError::Unavailable(
                 "no message chunks were sent".to_owned(),
             )),
+        }
+    }
+}
+
+#[async_trait]
+impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
+    fn platform(&self) -> &str {
+        PLATFORM_ID
+    }
+
+    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        self.send_inner(msg, None, false).await
+    }
+
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        if route.chat.is_empty() || route.chat != msg.chat_id {
+            return Err(malformed(
+                "route chat does not match message chat".to_owned(),
+            ));
+        }
+        let thread_root = match route.thread.as_deref() {
+            Some(thread) if !thread.is_empty() => {
+                EventId::parse(thread)
+                    .map_err(|e| malformed(format!("invalid route thread {thread:?}: {e}")))?;
+                Some(thread.to_owned())
+            }
+            _ => None,
+        };
+        self.send_inner(msg, thread_root.as_deref(), true).await
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            text: self.config.max_message_length,
+            caption: self.config.max_message_length,
+            utf16: false,
+            max_parts: None,
         }
     }
 
@@ -413,9 +625,53 @@ impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
         }
     }
 
+    /// Cancel-safe poll over the rich queue and the legacy queue.
+    /// One consumer must use either `next_event` or `next_inbound`
+    /// for legacy messages; both share the legacy receiver. Rich
+    /// messages are preferred when both are ready.
+    async fn next_event(&self) -> Option<Event> {
+        let mut rich_receiver = self.rich_receiver.lock().await;
+        let mut legacy_receiver = self.receiver.lock().await;
+        loop {
+            match (rich_receiver.as_mut(), legacy_receiver.as_mut()) {
+                (Some(rx), Some(lx)) => tokio::select! {
+                    biased;
+                    rich = rx.recv() => match rich {
+                        Some(event) => return Some(event),
+                        None => *rich_receiver = None,
+                    },
+                    legacy = lx.recv() => match legacy {
+                        Some(msg) => {
+                            if msg.timestamp.is_finite() {
+                                return Some(Event::legacy(msg));
+                            }
+                        }
+                        None => *legacy_receiver = None,
+                    },
+                },
+                (Some(rx), None) => match rx.recv().await {
+                    Some(event) => return Some(event),
+                    None => *rich_receiver = None,
+                },
+                (None, Some(lx)) => match lx.recv().await {
+                    Some(msg) => {
+                        if msg.timestamp.is_finite() {
+                            return Some(Event::legacy(msg));
+                        }
+                    }
+                    None => *legacy_receiver = None,
+                },
+                (None, None) => return None,
+            }
+        }
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         if let Ok(mut slot) = self.sender.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.rich_sender.lock() {
             *slot = None;
         }
     }
@@ -690,6 +946,105 @@ mod tests {
         assert!(dedup.check_and_insert("a"));
         assert!(!dedup.check_and_insert("d")); // evicts a
         assert!(!dedup.check_and_insert("a")); // seen as new again
+    }
+
+    #[test]
+    fn routing_defaults_match_plan() {
+        let routing = MatrixRouting::default();
+        assert!(routing.require_mention);
+        assert!(routing.auto_thread);
+        assert!(!routing.thread_require_mention);
+        assert!(!routing.dm_auto_thread);
+        assert!(!routing.dm_mention_threads);
+        assert_eq!(routing.session_scope, MatrixScope::Auto);
+        assert!(routing.free_response_rooms.is_empty());
+
+        let adapter =
+            MatrixAdapter::new(test_config(), FakeMatrixClient::new()).with_routing(routing);
+        assert!(adapter.routing().require_mention);
+        assert_eq!(adapter.routing().session_scope, MatrixScope::Auto);
+    }
+
+    #[tokio::test]
+    async fn send_to_thread_uses_thread_client_with_distinct_anchor() {
+        use hermes_gateway::{Kind, Route};
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let route = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: Some("$r:hs.example.invalid".to_owned()),
+            scope: None,
+        };
+        let mut msg = outbound("!room:hs.example.invalid", "hi @alice:example.org");
+        msg.reply_to = Some("$m:hs.example.invalid".to_owned());
+        let receipt = adapter.send_to(&route, &msg).await.unwrap();
+        assert_eq!(receipt, "$fake-event-1:example.invalid");
+        let thread_sent = adapter.client.thread_sent();
+        assert_eq!(thread_sent.len(), 1);
+        assert_eq!(thread_sent[0].0, "$r:hs.example.invalid");
+        assert_eq!(
+            thread_sent[0].1.reply_to_event_id.as_deref(),
+            Some("$m:hs.example.invalid")
+        );
+        assert!(thread_sent[0].1.mentions.is_empty());
+        assert!(adapter.client.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_to_without_thread_uses_room_send_and_suppresses_mentions() {
+        use hermes_gateway::{Kind, Route};
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let route = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let msg = outbound("!room:hs.example.invalid", "hi @alice:example.org");
+        adapter.send_to(&route, &msg).await.unwrap();
+        let sent = adapter.client.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].mentions.is_empty(), "rich send suppresses mentions");
+        assert!(adapter.client.thread_sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_to_rejects_mismatched_chat_and_bad_thread() {
+        use hermes_gateway::{Kind, Route};
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let bad_chat = Route {
+            chat: "!other:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let msg = outbound("!room:hs.example.invalid", "hi");
+        assert!(matches!(
+            adapter.send_to(&bad_chat, &msg).await,
+            Err(AdapterError::Malformed { .. })
+        ));
+        let bad_thread = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: Some("not-an-event".to_owned()),
+            scope: None,
+        };
+        assert!(matches!(
+            adapter.send_to(&bad_thread, &msg).await,
+            Err(AdapterError::Malformed { .. })
+        ));
+        assert!(adapter.client.sent().is_empty());
+        assert!(adapter.client.thread_sent().is_empty());
+    }
+
+    #[test]
+    fn limits_use_configured_byte_cap() {
+        let mut cfg = test_config();
+        cfg.max_message_length = 4000;
+        let adapter = MatrixAdapter::new(cfg, FakeMatrixClient::new());
+        let limits = adapter.limits();
+        assert_eq!(limits.text, 4000);
+        assert!(!limits.utf16);
     }
 
     #[test]

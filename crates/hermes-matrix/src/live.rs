@@ -152,6 +152,47 @@ impl LiveMatrixClient {
     }
 }
 
+/// Serialized `m.room.message` content for an ordinary send:
+/// plain `m.in_reply_to` relation only when the request carries an
+/// explicit reply anchor.
+pub(crate) fn room_message_content(request: &SendRequest) -> serde_json::Value {
+    let mut content = serde_json::json!({
+        "msgtype": "m.text",
+        "body": request.body,
+    });
+    if let Some(formatted) = &request.formatted_html {
+        content["format"] = serde_json::json!("org.matrix.custom.html");
+        content["formatted_body"] = serde_json::json!(formatted);
+    }
+    if let Some(reply_to) = &request.reply_to_event_id {
+        content["m.relates_to"] = serde_json::json!({
+            "m.in_reply_to": { "event_id": reply_to }
+        });
+    }
+    if !request.mentions.is_empty() {
+        content["m.mentions"] = serde_json::json!({
+            "user_ids": request.mentions
+        });
+    }
+    content
+}
+
+/// Serialized `m.room.message` content for a thread send. The
+/// `m.thread` root and the `m.in_reply_to` anchor stay distinct:
+/// the anchor is the request's explicit reply when present,
+/// otherwise the thread root itself (Plan 02 M1).
+pub(crate) fn thread_message_content(request: &SendRequest, root: &str) -> serde_json::Value {
+    let mut content = room_message_content(request);
+    let anchor = request.reply_to_event_id.as_deref().unwrap_or(root);
+    content["m.relates_to"] = serde_json::json!({
+        "rel_type": "m.thread",
+        "event_id": root,
+        "is_falling_back": true,
+        "m.in_reply_to": { "event_id": anchor },
+    });
+    content
+}
+
 #[async_trait]
 impl MatrixClient for LiveMatrixClient {
     async fn send_room_message(&self, request: &SendRequest) -> Result<String, MatrixClientError> {
@@ -159,30 +200,39 @@ impl MatrixClient for LiveMatrixClient {
         // a client-input problem, reported without any network call.
         crate::ids::RoomId::parse_room_id(&request.room_id)
             .map_err(|e| MatrixClientError::Transport(format!("invalid room id: {e}")))?;
+        self.send_message_content(&request.room_id, room_message_content(request))
+            .await
+    }
 
-        let mut content = serde_json::json!({
-            "msgtype": "m.text",
-            "body": request.body,
-        });
-        if let Some(formatted) = &request.formatted_html {
-            content["format"] = serde_json::json!("org.matrix.custom.html");
-            content["formatted_body"] = serde_json::json!(formatted);
+    async fn send_thread_message(
+        &self,
+        request: &SendRequest,
+        root: &str,
+    ) -> Result<String, MatrixClientError> {
+        crate::ids::RoomId::parse_room_id(&request.room_id)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid room id: {e}")))?;
+        crate::ids::EventId::parse(root)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid thread root id: {e}")))?;
+        if let Some(anchor) = &request.reply_to_event_id {
+            crate::ids::EventId::parse(anchor).map_err(|e| {
+                MatrixClientError::Transport(format!("invalid reply anchor id: {e}"))
+            })?;
         }
-        if let Some(reply_to) = &request.reply_to_event_id {
-            content["m.relates_to"] = serde_json::json!({
-                "m.in_reply_to": { "event_id": reply_to }
-            });
-        }
-        if !request.mentions.is_empty() {
-            content["m.mentions"] = serde_json::json!({
-                "user_ids": request.mentions
-            });
-        }
+        self.send_message_content(&request.room_id, thread_message_content(request, root))
+            .await
+    }
+}
 
+impl LiveMatrixClient {
+    async fn send_message_content(
+        &self,
+        room_id: &str,
+        content: serde_json::Value,
+    ) -> Result<String, MatrixClientError> {
         let url = format!(
             "{}/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
             self.homeserver_url,
-            percent_encode_path_segment(&request.room_id),
+            percent_encode_path_segment(room_id),
             percent_encode_path_segment(&self.next_txn_id())
         );
         let response = self
@@ -201,7 +251,7 @@ impl MatrixClient for LiveMatrixClient {
             return Err(map_http_error(
                 status.as_u16(),
                 &body_text,
-                &request.room_id,
+                room_id,
                 &self.access_token,
             ));
         }
@@ -389,6 +439,52 @@ mod tests {
             LiveMatrixClient::connect("https://hs.example", "  ").await,
             Err(LiveConnectError::EmptyToken)
         ));
+    }
+
+    fn thread_request(reply_to: Option<&str>) -> SendRequest {
+        SendRequest {
+            room_id: "!room:hs.example".to_owned(),
+            body: "hello".to_owned(),
+            formatted_html: Some("hello".to_owned()),
+            reply_to_event_id: reply_to.map(ToOwned::to_owned),
+            mentions: vec![],
+        }
+    }
+
+    #[test]
+    fn thread_root_and_reply_anchor_are_distinct() {
+        let content = thread_message_content(&thread_request(Some("$m:x")), "$r:x");
+        assert_eq!(content["msgtype"], "m.text");
+        assert_eq!(content["m.relates_to"]["rel_type"], "m.thread");
+        assert_eq!(content["m.relates_to"]["event_id"], "$r:x");
+        assert_eq!(content["m.relates_to"]["is_falling_back"], true);
+        assert_eq!(content["m.relates_to"]["m.in_reply_to"]["event_id"], "$m:x");
+        assert!(content.get("m.mentions").is_none());
+    }
+
+    #[test]
+    fn thread_anchor_defaults_to_root_when_no_explicit_reply() {
+        let content = thread_message_content(&thread_request(None), "$r:x");
+        assert_eq!(content["m.relates_to"]["m.in_reply_to"]["event_id"], "$r:x");
+        assert_eq!(content["m.relates_to"]["event_id"], "$r:x");
+    }
+
+    #[test]
+    fn room_message_content_keeps_legacy_shape() {
+        let mut req = thread_request(Some("$m:x"));
+        req.mentions = vec!["@alice:example.org".to_owned()];
+        let content = room_message_content(&req);
+        assert_eq!(
+            content["m.relates_to"],
+            serde_json::json!({"m.in_reply_to": {"event_id": "$m:x"}})
+        );
+        assert_eq!(
+            content["m.mentions"],
+            serde_json::json!({"user_ids": ["@alice:example.org"]})
+        );
+        let plain = room_message_content(&thread_request(None));
+        assert!(plain.get("m.relates_to").is_none());
+        assert!(plain.get("m.mentions").is_none());
     }
 
     #[test]

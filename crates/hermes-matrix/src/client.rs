@@ -49,6 +49,22 @@ pub enum MatrixClientError {
 pub trait MatrixClient: Send + Sync {
     /// Deliver one room text message; returns the homeserver event id.
     async fn send_room_message(&self, request: &SendRequest) -> Result<String, MatrixClientError>;
+
+    /// Deliver one room text message inside the thread rooted at
+    /// `root`; returns the homeserver event id. The reply anchor is
+    /// `request.reply_to_event_id` when set, otherwise `root` itself.
+    /// Default: explicit [`MatrixClientError::Unavailable`] refusal —
+    /// a client without thread support must say so, never silently
+    /// flatten the message into the room.
+    async fn send_thread_message(
+        &self,
+        _request: &SendRequest,
+        _root: &str,
+    ) -> Result<String, MatrixClientError> {
+        Err(MatrixClientError::Unavailable(
+            "thread message sending is not supported by this client".to_owned(),
+        ))
+    }
 }
 
 /// In-memory [`MatrixClient`] double for tests: records every request,
@@ -58,6 +74,7 @@ pub trait MatrixClient: Send + Sync {
 #[derive(Debug, Default)]
 pub struct FakeMatrixClient {
     sent: Mutex<Vec<SendRequest>>,
+    thread_sent: Mutex<Vec<(String, SendRequest)>>,
     fail_next: Mutex<Vec<MatrixClientError>>,
     counter: Mutex<u64>,
 }
@@ -78,6 +95,26 @@ impl FakeMatrixClient {
     pub fn sent(&self) -> Vec<SendRequest> {
         self.sent.lock().expect("fake client lock").clone()
     }
+
+    /// Every `(root, request)` thread send received so far, in order.
+    pub fn thread_sent(&self) -> Vec<(String, SendRequest)> {
+        self.thread_sent.lock().expect("fake client lock").clone()
+    }
+
+    fn take_failure(&self) -> Option<MatrixClientError> {
+        let mut failures = self.fail_next.lock().expect("fake client lock");
+        if failures.is_empty() {
+            None
+        } else {
+            Some(failures.remove(0))
+        }
+    }
+
+    fn mint_event_id(&self) -> String {
+        let mut counter = self.counter.lock().expect("fake client lock");
+        *counter += 1;
+        format!("$fake-event-{}:example.invalid", *counter)
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -88,19 +125,25 @@ impl MatrixClient for FakeMatrixClient {
             .lock()
             .expect("fake client lock")
             .push(request.clone());
-        if let Some(error) = {
-            let mut failures = self.fail_next.lock().expect("fake client lock");
-            if failures.is_empty() {
-                None
-            } else {
-                Some(failures.remove(0))
-            }
-        } {
+        if let Some(error) = self.take_failure() {
             return Err(error);
         }
-        let mut counter = self.counter.lock().expect("fake client lock");
-        *counter += 1;
-        Ok(format!("$fake-event-{}:example.invalid", *counter))
+        Ok(self.mint_event_id())
+    }
+
+    async fn send_thread_message(
+        &self,
+        request: &SendRequest,
+        root: &str,
+    ) -> Result<String, MatrixClientError> {
+        self.thread_sent
+            .lock()
+            .expect("fake client lock")
+            .push((root.to_owned(), request.clone()));
+        if let Some(error) = self.take_failure() {
+            return Err(error);
+        }
+        Ok(self.mint_event_id())
     }
 }
 
@@ -127,6 +170,49 @@ mod tests {
             "$fake-event-2:example.invalid"
         );
         assert_eq!(fake.sent(), vec![req.clone(), req]);
+    }
+
+    #[tokio::test]
+    async fn default_thread_send_is_explicit_unavailable() {
+        struct RoomOnly;
+        #[async_trait]
+        impl MatrixClient for RoomOnly {
+            async fn send_room_message(
+                &self,
+                _request: &SendRequest,
+            ) -> Result<String, MatrixClientError> {
+                Ok("$room-only:x".to_owned())
+            }
+        }
+        let req = SendRequest {
+            room_id: "!r:x".to_owned(),
+            body: "b".to_owned(),
+            formatted_html: None,
+            reply_to_event_id: None,
+            mentions: vec![],
+        };
+        assert!(matches!(
+            RoomOnly.send_thread_message(&req, "$root:x").await,
+            Err(MatrixClientError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_thread_send_records_root() {
+        let fake = FakeMatrixClient::new();
+        let req = SendRequest {
+            room_id: "!r:x".to_owned(),
+            body: "b".to_owned(),
+            formatted_html: None,
+            reply_to_event_id: Some("$m:x".to_owned()),
+            mentions: vec![],
+        };
+        assert_eq!(
+            fake.send_thread_message(&req, "$root:x").await.unwrap(),
+            "$fake-event-1:example.invalid"
+        );
+        assert_eq!(fake.thread_sent(), vec![("$root:x".to_owned(), req)]);
+        assert!(fake.sent().is_empty());
     }
 
     #[tokio::test]
