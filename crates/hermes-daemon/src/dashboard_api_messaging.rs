@@ -885,8 +885,13 @@ fn truthy(value: &str) -> bool {
 }
 
 /// One SPA-shaped platform payload (Python `_messaging_platform_payload`).
+/// Runtime state is read from `home`'s own bindings only: a
+/// configured adapter in another profile never lends this profile
+/// a `running` state (or any other), and a profile with no
+/// recorded binding falls back to the config-only rows below.
 fn platform_payload(
     state: &DashboardState,
+    home: &Path,
     def: &PlatformDef,
     env: &BTreeMap<String, String>,
     config: &Map<String, Value>,
@@ -931,7 +936,7 @@ fn platform_payload(
         state.gateway_state().as_str(),
         crate::state::STATE_RUNNING | crate::state::STATE_DRAINING
     );
-    let runtime_state = state.platforms().get(def.id).cloned();
+    let runtime_state = state.profile_platforms(home).get(def.id).cloned();
     let platform_state: String = if !enabled {
         "disabled".to_owned()
     } else if !configured {
@@ -1004,7 +1009,7 @@ fn all_platform_payloads(state: &DashboardState, home: &Path) -> ApiResult<Vec<V
     let config = read_config_object(home)?;
     Ok(PLATFORMS
         .iter()
-        .map(|def| platform_payload(state, def, &env, &config))
+        .map(|def| platform_payload(state, home, def, &env, &config))
         .collect())
 }
 
@@ -1141,7 +1146,7 @@ pub async fn get_messaging_catalog(
     let platforms: Vec<Value> = PLATFORMS
         .iter()
         .map(|def| {
-            let mut row = platform_payload(&state, def, &env, &config);
+            let mut row = platform_payload(&state, &home, def, &env, &config);
             row["required_env"] = json!(def.required_env);
             row
         })
@@ -1389,7 +1394,7 @@ pub async fn test_messaging_platform(
         Ok(c) => c,
         Err(e) => return e,
     };
-    let payload = platform_payload(&state, def, &env, &config);
+    let payload = platform_payload(&state, &home, def, &env, &config);
     let state_str = payload
         .get("state")
         .and_then(Value::as_str)

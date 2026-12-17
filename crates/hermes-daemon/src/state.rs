@@ -52,7 +52,23 @@ pub struct RuntimeState {
     /// the Host-header check is the rebinding defense.
     dashboard_session_token: String,
     gateway_state: Mutex<String>,
+    /// Flat platform -> state map for this daemon's own (default)
+    /// profile; kept for compatibility with existing readers.
     platforms: Mutex<BTreeMap<String, String>>,
+    /// Per-profile platform bindings: canonical home key -> the
+    /// bare platform id -> reported state. The home key is an
+    /// internal registry key only and is never serialized; every
+    /// public surface keys platforms by bare id and counts across
+    /// bindings. The daemon's own home is mirrored here as well
+    /// (via `set_platform_state`), so this map is the single
+    /// source for cross-binding counts.
+    platforms_by_home: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Homes this daemon explicitly serves (registered at boot /
+    /// profile registration), keyed like `platforms_by_home`.
+    /// Servedness must never be inferred from binding
+    /// non-emptiness: a served profile with zero recorded
+    /// bindings still reports the shared daemon PID.
+    served_homes: Mutex<std::collections::HashSet<String>>,
     /// True only while the cron ticker task is actually spawned
     /// (set by `serve_daemon` after a successful spawn; the
     /// dashboard reports it as `scheduler_active` verbatim).
@@ -96,6 +112,8 @@ impl RuntimeState {
             dashboard_session_token,
             gateway_state: Mutex::new(STATE_STARTING.to_owned()),
             platforms: Mutex::new(BTreeMap::new()),
+            platforms_by_home: Mutex::new(BTreeMap::new()),
+            served_homes: Mutex::new(std::collections::HashSet::new()),
             scheduler_active: AtomicBool::new(false),
             python_root: Mutex::new(None),
             cron_turn_port: Mutex::new(None),
@@ -151,12 +169,109 @@ impl RuntimeState {
     }
 
     /// Record one adapter's reported state (e.g. `"running"`,
-    /// `"connected"`, `"closed"`).
+    /// `"connected"`, `"closed"`) for this daemon's own profile.
     pub fn set_platform_state(&self, platform: &str, state: &str) {
         self.platforms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(platform.to_owned(), state.to_owned());
+        self.set_home_platform_key(&inflight_home_key(&self.home), platform, state);
+    }
+
+    /// Record one adapter's reported state for the profile owning
+    /// `home`. The binding is stored under an internal qualified
+    /// key (canonical home + bare platform id); the home path
+    /// never appears in any public key. For this daemon's own
+    /// home the flat compatibility map is updated instead, so
+    /// `set_platform_state` and `platforms()` keep their meaning.
+    pub fn set_profile_platform(&self, home: &std::path::Path, platform: &str, state: &str) {
+        if self.is_own_home(home) {
+            self.set_platform_state(platform, state);
+            return;
+        }
+        // Recording a binding happens only on this daemon's own
+        // adapter lifecycle, so the home is served by definition.
+        self.mark_served_profile(home);
+        self.set_home_platform_key(&inflight_home_key(home), platform, state);
+    }
+
+    /// Record that this daemon serves the profile owning `home`
+    /// (boot/profile registration), independent of any platform
+    /// bindings recorded yet. The own home is always served.
+    pub fn mark_served_profile(&self, home: &std::path::Path) {
+        self.served_homes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(inflight_home_key(home));
+    }
+
+    /// Whether this daemon serves the profile owning `home`:
+    /// its own home, an explicitly registered served home, never
+    /// inferred from platform bindings.
+    pub fn is_served_profile(&self, home: &std::path::Path) -> bool {
+        self.is_own_home(home)
+            || self
+                .served_homes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&inflight_home_key(home))
+    }
+
+    fn set_home_platform_key(&self, home_key: &str, platform: &str, state: &str) {
+        self.platforms_by_home
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(home_key.to_owned())
+            .or_default()
+            .insert(platform.to_owned(), state.to_owned());
+    }
+
+    /// Whether `home` is this daemon's own profile home (canonical
+    /// comparison, so `..` and symlink spellings agree).
+    fn is_own_home(&self, home: &std::path::Path) -> bool {
+        inflight_home_key(home) == inflight_home_key(&self.home)
+    }
+
+    /// Platform states recorded for the single profile owning
+    /// `home`, keyed by bare platform id. A profile with no
+    /// recorded bindings reads empty: it never borrows another
+    /// profile's runtime state.
+    pub fn profile_platforms(&self, home: &std::path::Path) -> BTreeMap<String, String> {
+        if self.is_own_home(home) {
+            return self.platforms();
+        }
+        self.platforms_by_home
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&inflight_home_key(home))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// (configured, connected) counts across every profile binding
+    /// this daemon serves. `"disabled"` bindings count as neither
+    /// (see [`platform_counts`]); a configured adapter counts as
+    /// connected only once its recorded state is healthy (set
+    /// after the adapter actually started).
+    pub fn all_platform_counts(&self) -> (usize, usize) {
+        let by_home = self
+            .platforms_by_home
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut configured = 0;
+        let mut connected = 0;
+        for per_home in by_home.values() {
+            for state in per_home.values() {
+                if state == "disabled" {
+                    continue;
+                }
+                configured += 1;
+                if HEALTHY_PLATFORM_STATES.contains(&state.as_str()) {
+                    connected += 1;
+                }
+            }
+        }
+        (configured, connected)
     }
 
     /// Whether the cron ticker task is running in this process.
@@ -398,7 +513,10 @@ impl RuntimeState {
         let gateway_ok =
             gateway_running && (gateway_state == STATE_RUNNING || gateway_state == STATE_DRAINING);
         let platforms = self.platforms();
-        let (configured, connected) = platform_counts(&platforms);
+        // Public rollup counts span every served profile binding;
+        // the `platforms` field keeps the flat default-profile map
+        // for compatibility (bare platform ids only).
+        let (configured, connected) = self.all_platform_counts();
         let platforms_ok = connected == configured;
         StatusPayload {
             status: if gateway_ok && platforms_ok {
@@ -704,6 +822,66 @@ mod tests {
         let payload = s.status_payload();
         assert_eq!(payload.status, "ok");
         assert_eq!(payload.components.platforms.configured, Some(0));
+    }
+
+    #[test]
+    fn status_profiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("profiles").join("work");
+        std::fs::create_dir_all(&work).expect("work home");
+        let s = RuntimeState::new(4242, dir.path().to_path_buf());
+        s.set_gateway_state(STATE_RUNNING);
+        s.set_platform_state("telegram", "running");
+        s.set_profile_platform(&work, "telegram", "closed");
+
+        // Each profile reads back only its own binding.
+        assert_eq!(
+            s.profile_platforms(dir.path()),
+            BTreeMap::from([("telegram".to_owned(), "running".to_owned())])
+        );
+        assert_eq!(
+            s.profile_platforms(&work),
+            BTreeMap::from([("telegram".to_owned(), "closed".to_owned())])
+        );
+        // An untouched profile never borrows another profile's state.
+        let other = dir.path().join("profiles").join("other");
+        assert!(s.profile_platforms(&other).is_empty());
+
+        // Rollup counts across bindings: configured 2, connected 1.
+        let payload = s.status_payload();
+        assert_eq!(payload.components.platforms.configured, Some(2));
+        assert_eq!(payload.components.platforms.connected, Some(1));
+        assert_eq!(payload.components.platforms.status, "degraded");
+        assert_eq!(payload.status, "degraded");
+
+        // The flat compatibility map holds only the default binding,
+        // keyed by the bare platform id (no home path in any key).
+        assert_eq!(
+            payload.platforms,
+            BTreeMap::from([("telegram".to_owned(), "running".to_owned())])
+        );
+        for key in payload.platforms.keys() {
+            assert!(!key.contains('/'), "platform key is a bare id: {key}");
+            assert!(
+                !key.contains(&dir.path().display().to_string()),
+                "platform key leaks a home path: {key}"
+            );
+        }
+
+        // Disabled counts as neither configured nor connected, in
+        // any profile.
+        s.set_profile_platform(&work, "irc", "disabled");
+        let payload = s.status_payload();
+        assert_eq!(payload.components.platforms.configured, Some(2));
+        assert_eq!(payload.components.platforms.connected, Some(1));
+
+        // A failed boot row (closed) stays a configured row; it is
+        // never converted to disabled.
+        s.set_profile_platform(&work, "slack", "closed");
+        assert_eq!(s.profile_platforms(&work)["slack"], "closed");
+        let payload = s.status_payload();
+        assert_eq!(payload.components.platforms.configured, Some(3));
+        assert_eq!(payload.components.platforms.connected, Some(1));
     }
 
     #[test]

@@ -1497,23 +1497,48 @@ pub async fn get_gateway_status(
     };
     let payload = state.status_payload();
     let same_home = home == *state.home();
-    let platforms: Map<String, Value> = payload
-        .platforms
+    // Only the resolved home's own bindings: another profile's
+    // runtime state is never borrowed, and platform keys are bare
+    // ids (no qualified key ever carries a home path).
+    let profile_platforms = state.profile_platforms(&home);
+    // Servedness is explicit (served-profile roster), never
+    // inferred from binding non-emptiness: a served profile with
+    // zero recorded bindings still reports the shared daemon PID.
+    let served = same_home || state.is_served_profile(&home);
+    let platforms: Map<String, Value> = profile_platforms
         .iter()
         .map(|(name, s)| (name.clone(), json!({ "state": s })))
         .collect();
-    let recorded_pid = read_pid_record(&home.join(PID_FILENAME)).map(|r| r.pid);
+    let (configured, connected) = crate::state::platform_counts(&profile_platforms);
+    let gateway_ok = payload.gateway_running
+        && (payload.gateway_state == crate::state::STATE_RUNNING
+            || payload.gateway_state == crate::state::STATE_DRAINING);
+    let status = if served && gateway_ok && connected == configured {
+        "ok"
+    } else {
+        "degraded"
+    };
+    // A named profile this daemon serves reports the shared
+    // daemon PID; an unserved profile reports only its own
+    // recorded PID (0 when none was ever recorded).
+    let recorded_pid = if served {
+        payload.pid
+    } else {
+        read_pid_record(&home.join(PID_FILENAME))
+            .map(|r| r.pid)
+            .unwrap_or(0)
+    };
     Json(json!({
-        "running": payload.gateway_running && same_home,
-        "pid": if same_home { payload.pid } else { recorded_pid.unwrap_or(0) },
+        "running": payload.gateway_running && served,
+        "pid": recorded_pid,
         "state": payload.gateway_state,
         "gateway_state": payload.gateway_state,
         "gateway_running": payload.gateway_running,
-        "gateway_pid": payload.pid,
+        "gateway_pid": recorded_pid,
         "gateway_platforms": Value::Object(platforms),
-        "platforms": payload.platforms,
-        "status": payload.status,
-        "overall": if payload.status == "ok" { "ok" } else { "degraded" },
+        "platforms": profile_platforms,
+        "status": status,
+        "overall": status,
         "version": payload.version,
         "home": home.display().to_string(),
         "uptime_s": payload.uptime_s,
@@ -3628,6 +3653,214 @@ mod tests {
         assert_eq!(body["state"], "running");
         assert_eq!(body["gateway_platforms"]["telegram"]["state"], "running");
         assert_eq!(body["overall"], "ok");
+    }
+
+    #[tokio::test]
+    async fn status_profiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("profiles").join("work");
+        std::fs::create_dir_all(&work).expect("work home");
+        std::fs::write(
+            dir.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=default-token-for-test\n",
+        )
+        .expect("default env");
+        std::fs::write(
+            work.join(".env"),
+            "TELEGRAM_BOT_TOKEN=work-token-for-test\n",
+        )
+        .expect("work env");
+        let state = test_state(dir.path());
+        state.set_gateway_state(crate::state::STATE_RUNNING);
+        state.set_platform_state("telegram", "running");
+        state.set_profile_platform(&work, "telegram", "closed");
+
+        // Default profile: only its own running binding, daemon PID.
+        let (status, body) =
+            body_json(get_gateway_status(State(state.clone()), uri("/api/gateway/status")).await)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["platforms"], json!({ "telegram": "running" }));
+        assert_eq!(body["gateway_platforms"]["telegram"]["state"], "running");
+        assert_eq!(body["pid"], 4242);
+        assert_eq!(body["overall"], "ok");
+
+        // Named profile served by the same daemon: only its own
+        // closed binding, still the shared daemon PID.
+        let (status, body) = body_json(
+            get_gateway_status(
+                State(state.clone()),
+                uri("/api/gateway/status?profile=work"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["platforms"], json!({ "telegram": "closed" }));
+        assert_eq!(body["gateway_platforms"]["telegram"]["state"], "closed");
+        assert_eq!(body["pid"], 4242);
+        assert_eq!(body["gateway_pid"], 4242);
+        assert_eq!(body["running"], true);
+        assert_eq!(body["overall"], "degraded");
+
+        // A profile this daemon does not serve borrows nothing: no
+        // platforms, no daemon PID, not running.
+        let (status, body) = body_json(
+            get_gateway_status(
+                State(state.clone()),
+                uri("/api/gateway/status?profile=other"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["platforms"], json!({}));
+        assert_eq!(body["gateway_platforms"], json!({}));
+        assert_ne!(body["pid"], 4242);
+        assert_eq!(body["running"], false);
+
+        // Messaging platforms filter by the same resolved home:
+        // a configured adapter reads running only for the profile
+        // whose adapter actually started.
+        let (_, default_rows) = body_json(
+            crate::dashboard_api_messaging::get_messaging_platforms(
+                State(state.clone()),
+                uri("/api/messaging/platforms"),
+            )
+            .await,
+        )
+        .await;
+        let telegram = default_rows["platforms"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["id"] == "telegram")
+            .expect("telegram row");
+        assert_eq!(telegram["configured"], true);
+        assert_eq!(telegram["state"], "running");
+
+        let (_, work_rows) = body_json(
+            crate::dashboard_api_messaging::get_messaging_platforms(
+                State(state.clone()),
+                uri("/api/messaging/platforms?profile=work"),
+            )
+            .await,
+        )
+        .await;
+        let telegram = work_rows["platforms"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["id"] == "telegram")
+            .expect("telegram row");
+        assert_eq!(telegram["configured"], true);
+        assert_eq!(telegram["state"], "closed");
+    }
+
+    #[tokio::test]
+    async fn status_served_profile_without_bindings_reports_shared_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("profiles").join("work");
+        std::fs::create_dir_all(&work).expect("work home");
+        let state = test_state(dir.path());
+        state.set_gateway_state(crate::state::STATE_RUNNING);
+        state.set_platform_state("telegram", "running");
+        // Served (explicitly registered) but zero platform
+        // bindings recorded: servedness is never inferred from
+        // binding non-emptiness, so the shared daemon PID and
+        // running=true still hold with empty platforms.
+        state.mark_served_profile(&work);
+
+        let (status, body) = body_json(
+            get_gateway_status(
+                State(state.clone()),
+                uri("/api/gateway/status?profile=work"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["platforms"], json!({}));
+        assert_eq!(body["gateway_platforms"], json!({}));
+        assert_eq!(body["pid"], 4242);
+        assert_eq!(body["gateway_pid"], 4242);
+        assert_eq!(body["running"], true);
+        assert_eq!(body["overall"], "ok");
+    }
+
+    #[tokio::test]
+    async fn status_redaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("profiles").join("work");
+        std::fs::create_dir_all(&work).expect("work home");
+        let secrets = [
+            "sekrit-token-987654321",
+            "https://hooks.example.invalid/sekrit-webhook-path",
+            "chat-id-88001122",
+            "sender-user-44556677",
+        ];
+        std::fs::write(
+            work.join(".env"),
+            format!(
+                "TELEGRAM_BOT_TOKEN={}\nSLACK_BOT_TOKEN={}\n",
+                secrets[0], secrets[1]
+            ),
+        )
+        .expect("work env");
+        std::fs::write(
+            work.join("config.yaml"),
+            format!(
+                "platforms:\n  telegram:\n    home_channel:\n      chat_id: \"{}\"\n      sender: \"{}\"\n",
+                secrets[2], secrets[3]
+            ),
+        )
+        .expect("work config");
+        std::fs::write(
+            dir.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=default-sekrit-token-111\n",
+        )
+        .expect("default env");
+        let state = test_state(dir.path());
+        state.set_gateway_state(crate::state::STATE_RUNNING);
+        state.set_platform_state("telegram", "running");
+        state.set_profile_platform(&work, "telegram", "closed");
+
+        let (_, gateway) = body_json(
+            get_gateway_status(
+                State(state.clone()),
+                uri("/api/gateway/status?profile=work"),
+            )
+            .await,
+        )
+        .await;
+        let (_, messaging) = body_json(
+            crate::dashboard_api_messaging::get_messaging_platforms(
+                State(state.clone()),
+                uri("/api/messaging/platforms?profile=work"),
+            )
+            .await,
+        )
+        .await;
+        // Status surface: no token, URL, chat id or sender id, and
+        // nothing from the default profile's bindings or env.
+        let rendered = gateway.to_string();
+        for secret in secrets {
+            assert!(!rendered.contains(secret), "gateway status leaks {secret}");
+        }
+        assert!(!rendered.contains("default-sekrit-token-111"));
+        // Messaging surface for work: its own token stays redacted
+        // and the default profile's token never appears.
+        let rendered = messaging.to_string();
+        for secret in [&secrets[0], &secrets[1]] {
+            assert!(
+                !rendered.contains(*secret),
+                "messaging payload leaks {secret}"
+            );
+        }
+        assert!(!rendered.contains("default-sekrit-token-111"));
+        // Gateway status carries bare platform ids only (no
+        // qualified key with a home path).
+        assert_eq!(gateway["platforms"], json!({ "telegram": "closed" }));
     }
 
     #[test]
