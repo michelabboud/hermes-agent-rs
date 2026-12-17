@@ -19455,10 +19455,20 @@ fn tui_gateway_history(db: &Path, session_id: &str) -> Option<Vec<serde_json::Va
     let sid = SessionId::new(session_id.to_owned());
     reader.load_session(&sid).ok()??;
     let messages = reader.load_messages(&sid).ok()?;
+    // Reactions ride the transcript door (same live-row set, id order);
+    // attach them only when both reads line up row for row, so a
+    // concurrent append between the reads never misattaches one.
+    let transcript = reader.load_transcript_rows(&sid).ok()?;
+    let aligned = transcript.len() == messages.len()
+        && transcript
+            .iter()
+            .zip(&messages)
+            .all(|(row, record)| row.role == record.role);
     Some(
         messages
             .into_iter()
-            .map(|record| {
+            .enumerate()
+            .map(|(index, record)| {
                 let mut message =
                     serde_json::json!({"role": record.role, "content": record.content});
                 if let Some(calls) = record.tool_calls {
@@ -19469,6 +19479,9 @@ fn tui_gateway_history(db: &Path, session_id: &str) -> Option<Vec<serde_json::Va
                 }
                 if let Some(name) = record.tool_name {
                     message["tool_name"] = serde_json::Value::String(name);
+                }
+                if aligned && !transcript[index].reactions.is_empty() {
+                    message["reactions"] = serde_json::json!(transcript[index].reactions);
                 }
                 message
             })
@@ -33444,6 +33457,43 @@ mod tests {
             },
         )
         .expect("append seed messages");
+    }
+
+    #[test]
+    fn tui_gateway_history_propagates_transcript_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        seed_session_store(&db);
+        let holder = StoreHolder::open_own_db(&db).unwrap();
+        hermes_store::MessageRepo::append_messages(
+            &holder,
+            &AppendMessagesRequest {
+                session_id: SessionId::new("alpha-session"),
+                messages: vec![MessageRecord {
+                    role: "user".to_owned(),
+                    content: Some("hello".to_owned()),
+                    tool_name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    timestamp: 1.0,
+                    message_uid: None,
+                }],
+            },
+        )
+        .unwrap();
+        // One row whose display_metadata is a BLOB (TEXT affinity
+        // keeps BLOB storage) makes the whole transcript read
+        // fail the String decode; history must propagate the
+        // failure (None), never silently continue with zero
+        // reactions attached.
+        holder
+            .with_connection(|conn| {
+                conn.execute("UPDATE messages SET display_metadata = X'FFFE'", [])
+                    .map_err(hermes_store::StoreError::from)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(tui_gateway_history(&db, "alpha-session").is_none());
     }
 
     #[test]

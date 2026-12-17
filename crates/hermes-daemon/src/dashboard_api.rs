@@ -3187,7 +3187,7 @@ pub async fn patch_session(
 /// One transcript wire row for the around/by-id reads (the fields
 /// `hermes-store`'s transcript door carries).
 fn transcript_wire_row(row: &hermes_store::TranscriptRow, session_id: &str) -> Value {
-    json!({
+    let mut wire = json!({
         "id": row.id,
         "session_id": session_id,
         "role": row.role,
@@ -3196,7 +3196,11 @@ fn transcript_wire_row(row: &hermes_store::TranscriptRow, session_id: &str) -> V
         "timestamp": row.timestamp,
         "active": 1,
         "compacted": 0,
-    })
+    });
+    if !row.reactions.is_empty() {
+        wire["reactions"] = json!(row.reactions);
+    }
+    wire
 }
 
 fn open_session_reader(

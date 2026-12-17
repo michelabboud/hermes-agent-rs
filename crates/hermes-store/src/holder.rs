@@ -46,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hermes_contracts::{ContractsError, SessionId, SessionRecord};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::read_only::{decode_display_metadata, resume_lineage_ids_on_conn, stored_reactions};
 use crate::schema::{
     DEFERRED_INDEX_SQL, FTS_SQL, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, PLATFORM_MESSAGE_INDEX_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, SESSION_MODEL_USAGE_HEAL_DDL, SESSION_MODEL_USAGE_INDEX_SQL,
@@ -275,6 +276,11 @@ fn sleep_before_retry(started: Instant, patience_s: f64) -> bool {
     Instant::now() < deadline
 }
 
+/// Outcome of [`StoreHolder::set_desktop_agent_reaction`]: the
+/// resolved row id, its role, and the post-write reactions; `None`
+/// when no row resolves.
+pub type DesktopReactionOutcome = Option<(i64, String, Vec<serde_json::Value>)>;
+
 impl StoreHolder {
     /// Open (creating if absent) the owned database at `path` and initialize
     /// its schema to SCHEMA35.
@@ -479,6 +485,123 @@ impl StoreHolder {
                 }));
             }
             Ok(())
+        })
+    }
+
+    /// Set (empty `emoji` clears) the desktop agent's tapback on one
+    /// message, in one write transaction: the row's
+    /// `display_metadata.reactions` keeps every other author and
+    /// metadata key, the same emoji again retracts, a different one
+    /// replaces (Python `set_message_reaction`, `author="agent"`).
+    ///
+    /// With `row_id` the row must be visible in `session`'s verified
+    /// resume lineage (`active = 1 OR compacted = 1`); without it the
+    /// target is the latest active nonempty `user` message of
+    /// `session` itself, stepped back `messages_back` user turns.
+    /// Returns the row id, its role, and the post-write reactions, or
+    /// `None` when no row resolves (nothing is written then).
+    pub fn set_desktop_agent_reaction(
+        &self,
+        session: &SessionId,
+        row_id: Option<i64>,
+        messages_back: u64,
+        emoji: &str,
+    ) -> StoreResult<DesktopReactionOutcome> {
+        let session_id = session.as_str().to_owned();
+        let emoji = emoji.to_owned();
+        self.run_write::<DesktopReactionOutcome>(TRANSCRIPT_WRITE_PATIENCE_S, move |conn| {
+            let target: Option<(i64, String, Option<String>)> = match row_id {
+                Some(wanted) => {
+                    let row: Option<(String, Option<String>, String)> = conn
+                        .query_row(
+                            "SELECT role, display_metadata, session_id FROM messages \
+                                 WHERE id = ?1 AND (active = 1 OR compacted = 1)",
+                            [wanted],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    match row {
+                        Some((role, meta, owner)) => {
+                            let lineage = resume_lineage_ids_on_conn(conn, &session_id)?;
+                            if lineage.contains(&owner) {
+                                Some((wanted, role, meta))
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                }
+                None => {
+                    let offset = i64::try_from(messages_back).unwrap_or(i64::MAX);
+                    conn.query_row(
+                        "SELECT id, role, display_metadata FROM messages \
+                             WHERE session_id = ?1 AND role = 'user' AND active = 1 \
+                               AND content IS NOT NULL AND TRIM(content) != '' \
+                             ORDER BY id DESC LIMIT 1 OFFSET ?2",
+                        rusqlite::params![session_id, offset],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                }
+            };
+            let Some((target_id, role, stored_meta)) = target else {
+                return Ok(None);
+            };
+            let mut meta = decode_display_metadata(stored_meta.as_deref());
+            let existing = stored_reactions(&meta);
+            let mut reactions: Vec<serde_json::Value> = existing
+                .iter()
+                .filter(|entry| {
+                    entry.get("author").and_then(serde_json::Value::as_str) != Some("agent")
+                })
+                .cloned()
+                .collect();
+            let previous_emoji = existing
+                .iter()
+                .find(|entry| {
+                    entry.get("author").and_then(serde_json::Value::as_str) == Some("agent")
+                })
+                .and_then(|entry| entry.get("emoji"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if !emoji.is_empty() && previous_emoji.as_deref() != Some(emoji.as_str()) {
+                reactions.push(serde_json::json!({
+                    "emoji": emoji,
+                    "author": "agent",
+                    "at": now_epoch(),
+                }));
+            }
+            if reactions.is_empty() {
+                meta.remove("reactions");
+            } else {
+                meta.insert(
+                    "reactions".to_owned(),
+                    serde_json::Value::Array(reactions.clone()),
+                );
+            }
+            let new_meta: Option<String> = if meta.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Object(meta).to_string())
+            };
+            conn.execute(
+                "UPDATE messages SET display_metadata = ?1 WHERE id = ?2",
+                rusqlite::params![new_meta, target_id],
+            )?;
+            Ok(Some((target_id, role, reactions)))
         })
     }
 
@@ -3673,5 +3796,319 @@ mod tests {
                 Ok(())
             })
             .expect("trigram assertions");
+    }
+
+    /// Stored `display_metadata` text (or NULL) for one message row.
+    fn reaction_meta_text(holder: &StoreHolder, row_id: i64) -> Option<String> {
+        holder
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT display_metadata FROM messages WHERE id = ?1",
+                    [row_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .expect("read display metadata")
+    }
+
+    fn reaction_meta(holder: &StoreHolder, row_id: i64) -> serde_json::Value {
+        let text = reaction_meta_text(holder, row_id).expect("metadata present");
+        serde_json::from_str(&text).expect("metadata parses")
+    }
+
+    fn reaction_agent_entries(meta: &serde_json::Value) -> Vec<serde_json::Value> {
+        meta["reactions"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter(|entry| entry["author"] == "agent")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn desktop_reaction_toggles_same_emoji() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let holder = StoreHolder::open_own_db(&dir.path().join("state.db")).expect("open holder");
+        let sid = SessionId::new("react-session");
+        let (first_row, second_row) = holder
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'tui', 1.0)",
+                    [sid.as_str()],
+                )?;
+                for (role, content) in [
+                    ("user", "first prompt"),
+                    ("assistant", "first reply"),
+                    ("user", "second prompt"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp, active) \
+                         VALUES (?1, ?2, ?3, 1.0, 1)",
+                        rusqlite::params![sid.as_str(), role, content],
+                    )?;
+                }
+                let ids: Vec<i64> = {
+                    let mut stmt = conn
+                        .prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id ASC")?;
+                    let rows = stmt.query_map([sid.as_str()], |row| row.get::<_, i64>(0))?;
+                    rows.collect::<Result<_, _>>()?
+                };
+                // Arbitrary metadata plus a human tapback on the newest
+                // user row: both must survive every agent write.
+                conn.execute(
+                    "UPDATE messages SET display_metadata = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        "{\"task_count\":3,\"other\":\"keep\",\"reactions\":\
+                         [{\"emoji\":\"👍\",\"author\":\"user\",\"at\":111.0}]}",
+                        ids[2],
+                    ],
+                )?;
+                Ok((ids[0], ids[2]))
+            })
+            .expect("seed reaction session");
+
+        // Set on the latest user message by default.
+        let (row_id, role, reactions) = holder
+            .set_desktop_agent_reaction(&sid, None, 0, "😂")
+            .expect("set reaction")
+            .expect("target row resolves");
+        assert_eq!(row_id, second_row);
+        assert_eq!(role, "user");
+        assert_eq!(reactions.len(), 2, "human reaction plus agent reaction");
+        assert_eq!(reactions[0]["author"], "user");
+        assert_eq!(reactions[0]["emoji"], "👍");
+        assert_eq!(reactions[1]["author"], "agent");
+        assert_eq!(reactions[1]["emoji"], "😂");
+        assert!(
+            reactions[1]["at"].as_f64().is_some_and(|at| at > 0.0),
+            "agent reaction is stamped: {reactions:?}"
+        );
+        let meta = reaction_meta(&holder, second_row);
+        assert_eq!(meta["task_count"], 3, "untouched keys survive: {meta}");
+        assert_eq!(meta["other"], "keep");
+        assert_eq!(reaction_agent_entries(&meta).len(), 1);
+
+        // The same emoji again clears only the agent entry.
+        let (_, _, reactions) = holder
+            .set_desktop_agent_reaction(&sid, None, 0, "😂")
+            .expect("repeat reaction")
+            .expect("target row resolves");
+        assert_eq!(reactions.len(), 1, "only the human reaction remains");
+        assert_eq!(reactions[0]["author"], "user");
+        let meta = reaction_meta(&holder, second_row);
+        assert_eq!(
+            meta["task_count"], 3,
+            "untouched keys survive a clear: {meta}"
+        );
+        assert!(reaction_agent_entries(&meta).is_empty());
+
+        // A different emoji replaces the agent entry.
+        holder
+            .set_desktop_agent_reaction(&sid, None, 0, "🎉")
+            .expect("replace reaction")
+            .expect("target row resolves");
+        let (_, _, reactions) = holder
+            .set_desktop_agent_reaction(&sid, None, 0, "❤️")
+            .expect("replace reaction")
+            .expect("target row resolves");
+        let agents: Vec<_> = reactions
+            .iter()
+            .filter(|entry| entry["author"] == "agent")
+            .collect();
+        assert_eq!(
+            agents.len(),
+            1,
+            "one agent entry after replace: {reactions:?}"
+        );
+        assert_eq!(agents[0]["emoji"], "❤️");
+
+        // messages_back=1 resolves to the earlier user message.
+        let (row_id, role, reactions) = holder
+            .set_desktop_agent_reaction(&sid, None, 1, "🔥")
+            .expect("offset reaction")
+            .expect("offset row resolves");
+        assert_eq!(row_id, first_row);
+        assert_eq!(role, "user");
+        assert_eq!(reactions.len(), 1, "first row had no prior reactions");
+
+        // Empty emoji clears; a row left with no metadata reads NULL.
+        holder
+            .set_desktop_agent_reaction(&sid, Some(first_row), 0, "")
+            .expect("clear reaction")
+            .expect("clear target resolves");
+        assert_eq!(
+            reaction_meta_text(&holder, first_row),
+            None,
+            "empty metadata object stores NULL"
+        );
+        // The newest row keeps its human reaction and agent ❤️.
+        let meta = reaction_meta(&holder, second_row);
+        assert_eq!(reaction_agent_entries(&meta).len(), 1);
+        assert_eq!(meta["reactions"][0]["author"], "user");
+    }
+
+    #[test]
+    fn desktop_reaction_keeps_other_author_and_rejects_foreign_row() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let holder = StoreHolder::open_own_db(&dir.path().join("state.db")).expect("open holder");
+        let (a, b) = (SessionId::new("react-a"), SessionId::new("react-b"));
+        let (row_a, row_b) = holder
+            .with_connection(|conn| {
+                for sid in [a.as_str(), b.as_str()] {
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'tui', 1.0)",
+                        [sid],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp, active) \
+                         VALUES (?1, 'user', 'prompt', 1.0, 1)",
+                        [sid],
+                    )?;
+                }
+                let mut stmt =
+                    conn.prepare("SELECT id FROM messages ORDER BY id ASC")?;
+                let ids = stmt
+                    .query_map([], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                conn.execute(
+                    "UPDATE messages SET display_metadata = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        "{\"keep\":1,\"reactions\":[{\"emoji\":\"👍\",\"author\":\"user\",\"at\":1.0}]}",
+                        ids[0],
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE messages SET display_metadata = ?1 WHERE id = ?2",
+                    rusqlite::params![
+                        "{\"keep\":2,\"reactions\":[{\"emoji\":\"❤️\",\"author\":\"user\",\"at\":2.0}]}",
+                        ids[1],
+                    ],
+                )?;
+                Ok((ids[0], ids[1]))
+            })
+            .expect("seed two sessions");
+
+        // A foreign row id resolves to nothing and changes no rows.
+        let before_a = reaction_meta_text(&holder, row_a);
+        let before_b = reaction_meta_text(&holder, row_b);
+        let foreign = holder
+            .set_desktop_agent_reaction(&a, Some(row_b), 0, "😂")
+            .expect("foreign write");
+        assert_eq!(foreign, None, "foreign row must not resolve");
+        assert_eq!(reaction_meta_text(&holder, row_a), before_a);
+        assert_eq!(reaction_meta_text(&holder, row_b), before_b);
+        // A nonexistent row id likewise changes nothing.
+        let missing = holder
+            .set_desktop_agent_reaction(&a, Some(999_999), 0, "😂")
+            .expect("missing write");
+        assert_eq!(missing, None);
+        assert_eq!(reaction_meta_text(&holder, row_a), before_a);
+        assert_eq!(reaction_meta_text(&holder, row_b), before_b);
+
+        // The owning session writes normally; the other author and the
+        // other session stay untouched.
+        let (row_id, role, reactions) = holder
+            .set_desktop_agent_reaction(&a, Some(row_a), 0, "😂")
+            .expect("own write")
+            .expect("own row resolves");
+        assert_eq!((row_id, role.as_str()), (row_a, "user"));
+        assert_eq!(
+            reactions.len(),
+            2,
+            "human kept, agent appended: {reactions:?}"
+        );
+        assert_eq!(reactions[0]["emoji"], "👍");
+        assert_eq!(reactions[1]["author"], "agent");
+        assert_eq!(reaction_meta_text(&holder, row_b), before_b);
+        let meta = reaction_meta(&holder, row_a);
+        assert_eq!(meta["keep"], 1, "untouched keys survive: {meta}");
+    }
+
+    #[test]
+    fn desktop_reaction_lineage_visibility() {
+        // Explicit ids resolve across the verified compression lineage
+        // only: a genuine continuation sees its compression parent's
+        // rows, while fork/delegate/tool/reset children and a
+        // cross-profile child do not.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let holder = StoreHolder::open_own_db(&dir.path().join("state.db")).expect("open holder");
+        let parent_row = holder
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO sessions (id, source, profile_name, end_reason, started_at) \
+                     VALUES ('lin-root', 'tui', 'default', 'compression', 1.0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp, active) \
+                     VALUES ('lin-root', 'user', 'root prompt', 1.0, 1)",
+                    [],
+                )?;
+                let root_row: i64 = conn.query_row(
+                    "SELECT id FROM messages WHERE session_id = 'lin-root'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                // Genuine compression continuation (profile unset).
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, started_at) \
+                     VALUES ('lin-tip', 'tui', 'lin-root', 2.0)",
+                    [],
+                )?;
+                // Explicit fork, delegate, tool and reset children of
+                // the same compression-ended parent.
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at) \
+                     VALUES ('lin-fork', 'tui', 'lin-root', '{\"_branched_from\":\"lin-root\"}', 3.0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at) \
+                     VALUES ('lin-delegate', 'tui', 'lin-root', '{\"_delegate_from\":\"lin-root\"}', 4.0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, started_at) \
+                     VALUES ('lin-tool', 'tool', 'lin-root', 5.0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at) \
+                     VALUES ('lin-reset', 'tui', 'lin-root', '{\"_reset_from\":\"lin-root\"}', 6.0)",
+                    [],
+                )?;
+                // Continuation shape but a different profile.
+                conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, profile_name, started_at) \
+                     VALUES ('lin-other-profile', 'tui', 'lin-root', 'other', 7.0)",
+                    [],
+                )?;
+                Ok(root_row)
+            })
+            .expect("seed lineage");
+
+        let visible = holder
+            .set_desktop_agent_reaction(&SessionId::new("lin-tip"), Some(parent_row), 0, "😂")
+            .expect("lineage write");
+        assert_eq!(
+            visible.map(|(row_id, _, _)| row_id),
+            Some(parent_row),
+            "compression ancestor row is visible to the continuation"
+        );
+        for sid in [
+            "lin-fork",
+            "lin-delegate",
+            "lin-tool",
+            "lin-reset",
+            "lin-other-profile",
+        ] {
+            let rejected = holder
+                .set_desktop_agent_reaction(&SessionId::new(sid), Some(parent_row), 0, "😂")
+                .expect("rejected lineage write");
+            assert_eq!(rejected, None, "{sid} must not see the root row");
+        }
     }
 }

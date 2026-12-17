@@ -10,6 +10,7 @@
 //! additionally probes FTS tables and can refuse drift; Wave 1 keeps
 //! the plain open).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -72,6 +73,220 @@ pub struct TranscriptRow {
     pub tool_name: Option<String>,
     /// Epoch-seconds timestamp.
     pub timestamp: f64,
+    /// Projected `display_metadata.reactions` entries, each
+    /// `{emoji, author, at}` plus `seen: true` once announced; empty
+    /// when the row carries no well-formed reactions.
+    pub reactions: Vec<serde_json::Value>,
+}
+
+/// Decode one stored `display_metadata` text to its object (Python
+/// `_decode_display_metadata`): pre-guard rows carry a second string
+/// layer, so a JSON string is unwrapped once more; invalid or
+/// non-object values read as an empty object.
+pub(crate) fn decode_display_metadata(
+    raw: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let Some(text) = raw else {
+        return serde_json::Map::new();
+    };
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(map)) => map,
+        Ok(serde_json::Value::String(inner)) => {
+            match serde_json::from_str::<serde_json::Value>(&inner) {
+                Ok(serde_json::Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            }
+        }
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// The stored reaction entries of a decoded display-metadata object:
+/// dict entries only (Python `_reaction_list`), in stored order.
+pub(crate) fn stored_reactions(
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    match meta.get("reactions") {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter(|item| item.is_object())
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Project stored reaction entries to the one wire shape every
+/// history/message read shares: `{emoji, author, at}`, plus
+/// `seen: true` only once the reaction was announced (Python
+/// `MessageReaction` / `_reaction_dict`). Entries without a string
+/// `emoji` and `author` are not well-formed and drop out; a missing
+/// or non-numeric `at` projects as `null`.
+pub(crate) fn project_reactions(
+    meta: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for entry in stored_reactions(meta) {
+        let (Some(emoji), Some(author)) = (entry.get("emoji"), entry.get("author")) else {
+            continue;
+        };
+        let (Some(emoji), Some(author)) = (emoji.as_str(), author.as_str()) else {
+            continue;
+        };
+        let at = match entry.get("at") {
+            Some(serde_json::Value::Number(number)) => serde_json::json!(number.as_f64()),
+            _ => serde_json::Value::Null,
+        };
+        let mut projected = serde_json::json!({
+            "emoji": emoji,
+            "author": author,
+            "at": at,
+        });
+        if entry.get("seen") == Some(&serde_json::Value::Bool(true)) {
+            projected["seen"] = serde_json::json!(true);
+        }
+        out.push(projected);
+    }
+    out
+}
+
+/// The session fields the verified lineage walk reads.
+struct LineageSessionRow {
+    id: String,
+    parent_session_id: Option<String>,
+    source: String,
+    model_config: Option<String>,
+    end_reason: Option<String>,
+    profile_name: Option<String>,
+}
+
+fn load_lineage_session(
+    conn: &Connection,
+    session_id: &str,
+) -> StoreResult<Option<LineageSessionRow>> {
+    let row = conn
+        .query_row(
+            "SELECT id, parent_session_id, source, model_config, end_reason, profile_name \
+             FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| {
+                Ok(LineageSessionRow {
+                    id: row.get(0)?,
+                    parent_session_id: row.get(1)?,
+                    source: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    model_config: row.get(3)?,
+                    end_reason: row.get(4)?,
+                    profile_name: row.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Whether the row is a branch, delegate, or tool child of its parent
+/// (Python `_is_explicit_fork_child_row`; `include_reset` also counts
+/// a reset fork). Markers only count when they point at
+/// `parent_session_id`: compression copies `model_config` onto the
+/// continuation, so presence-only matching would misclassify it.
+fn is_explicit_fork_child_row(session: &LineageSessionRow, include_reset: bool) -> bool {
+    if session.source == "tool" {
+        return true;
+    }
+    let parsed: Option<serde_json::Value> = session
+        .model_config
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok());
+    let Some(config) = parsed.and_then(|value| value.as_object().cloned()) else {
+        return false;
+    };
+    let mut markers: Vec<&serde_json::Value> =
+        vec![config.get("_branched_from"), config.get("_delegate_from")]
+            .into_iter()
+            .flatten()
+            .collect();
+    if include_reset {
+        markers.extend(config.get("_reset_from"));
+    }
+    match &session.parent_session_id {
+        Some(parent_id) => markers
+            .iter()
+            .any(|marker| marker.as_str() == Some(parent_id.as_str())),
+        None => markers.iter().any(|marker| !marker.is_null()),
+    }
+}
+
+/// Whether `child` genuinely continues its parent's conversation
+/// (Python `_is_compression_child_row`): a parent exists, the child
+/// is no explicit fork/delegate/tool/reset child, the parent ended
+/// `compression`, and the hop stays inside one profile (both rows
+/// stamped with different profiles never continue each other).
+fn is_compression_child_on_conn(conn: &Connection, child: &LineageSessionRow) -> StoreResult<bool> {
+    let Some(parent_id) = child.parent_session_id.as_deref() else {
+        return Ok(false);
+    };
+    if is_explicit_fork_child_row(child, true) {
+        return Ok(false);
+    }
+    let Some(parent) = load_lineage_session(conn, parent_id)? else {
+        return Ok(false);
+    };
+    if parent.end_reason.as_deref() != Some("compression") {
+        return Ok(false);
+    }
+    fn profile_of(row: &LineageSessionRow) -> Option<&str> {
+        row.profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+    if let (Some(child_profile), Some(parent_profile)) = (profile_of(child), profile_of(&parent))
+        && child_profile != parent_profile
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Session ids a display resume materializes (Python
+/// `_resume_lineage_ids`): the verified compression lineage from the
+/// root to `session_id`, or the session alone for anything else
+/// (explicit fork/delegate/tool/reset child, missing session). Each
+/// hop's parent must have ended `compression` and the child must be
+/// a genuine continuation; at most 100 segments, cycles stop the
+/// walk. Root-first order.
+pub(crate) fn resume_lineage_ids_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> StoreResult<Vec<String>> {
+    let Some(session) = load_lineage_session(conn, session_id)? else {
+        return Ok(vec![session_id.to_owned()]);
+    };
+    if is_explicit_fork_child_row(&session, false) {
+        return Ok(vec![session_id.to_owned()]);
+    }
+    let mut chain: Vec<String> = vec![session.id.clone()];
+    let mut seen: HashSet<String> = HashSet::from([session.id.clone()]);
+    let mut current = session;
+    while chain.len() < 100 {
+        if !is_compression_child_on_conn(conn, &current)? {
+            break;
+        }
+        let parent_id = current.parent_session_id.clone();
+        let Some(parent_id) = parent_id else {
+            break;
+        };
+        let Some(parent) = load_lineage_session(conn, &parent_id)? else {
+            break;
+        };
+        if !seen.insert(parent.id.clone()) {
+            break;
+        }
+        chain.push(parent.id.clone());
+        current = parent;
+    }
+    chain.reverse();
+    Ok(chain)
 }
 
 /// Read-only view of one owned `state.db` file.
@@ -160,7 +375,7 @@ impl ReadOnlyStore {
     pub fn load_transcript_rows(&self, session_id: &SessionId) -> StoreResult<Vec<TranscriptRow>> {
         self.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, role, content, tool_name, timestamp \
+                "SELECT id, role, content, tool_name, timestamp, display_metadata \
                  FROM messages WHERE session_id = ?1 AND active = 1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map([session_id.as_str()], |row| {
@@ -170,21 +385,31 @@ impl ReadOnlyStore {
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, f64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (id, role, content, tool_name, timestamp) = row?;
+                let (id, role, content, tool_name, timestamp, display_metadata) = row?;
                 out.push(TranscriptRow {
                     id,
                     role,
                     content: decode_content(content),
                     tool_name,
                     timestamp,
+                    reactions: project_reactions(&decode_display_metadata(
+                        display_metadata.as_deref(),
+                    )),
                 });
             }
             Ok(out)
         })
+    }
+
+    /// Verified resume lineage ids for `session_id`, root-first
+    /// (see [`resume_lineage_ids_on_conn`]).
+    pub fn resume_lineage_ids(&self, session_id: &SessionId) -> StoreResult<Vec<String>> {
+        self.with_connection(|conn| resume_lineage_ids_on_conn(conn, session_id.as_str()))
     }
 
     /// Load a session's live user turns in transcript (id) order
