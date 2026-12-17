@@ -10,7 +10,7 @@
 //! additionally probes FTS tables and can refuse drift; Wave 1 keeps
 //! the plain open).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -77,6 +77,61 @@ pub struct TranscriptRow {
     /// `{emoji, author, at}` plus `seen: true` once announced; empty
     /// when the row carries no well-formed reactions.
     pub reactions: Vec<serde_json::Value>,
+}
+
+/// One prompt on a session's display timeline (Electron
+/// `timeline-index.ts`): `row_id` is a durable row in some lineage
+/// segment that the messages/around endpoint can look up (the
+/// tip-most copy when lineage copies a prompt forward), while
+/// `logical_row_id` is the prompt's first row in display order and
+/// the id paging cursors carry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineEntry {
+    /// Durable `messages.id` of the entry's lookable-up copy.
+    pub row_id: i64,
+    /// First display row of this logical prompt (paging cursor).
+    pub logical_row_id: i64,
+    /// Whitespace-collapsed prompt preview.
+    pub preview: String,
+    /// Epoch-seconds timestamp of the prompt's first display row.
+    pub timestamp: f64,
+}
+
+/// One page of [`ReadOnlyStore::read_session_timeline`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionTimeline {
+    /// Entries in this page, display order.
+    pub entries: Vec<TimelineEntry>,
+    /// Total logical prompts on the full timeline.
+    pub total: i64,
+    /// Whether more prompts follow this page.
+    pub has_more: bool,
+}
+
+/// Identity of a logical prompt across lineage copies: its
+/// `message_uid`, else its `display_identity`, else the row itself
+/// (never guessed from text similarity). Only user-role metadata is
+/// read for candidates — tool bodies stay unread.
+#[derive(PartialEq, Eq, Hash)]
+enum LogicalPrompt {
+    Uid(String),
+    Identity(Vec<u8>),
+    Row(String, i64),
+}
+
+/// Collapse prompt text to its timeline preview (Python
+/// `_row_preview`): whitespace runs become one space, ends trim,
+/// and previews cap at 200 chars with an ellipsis. Empty results
+/// mean the row carries no displayable prompt.
+fn timeline_preview(text: &str) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }
 
 /// Decode one stored `display_metadata` text to its object (Python
@@ -412,6 +467,109 @@ impl ReadOnlyStore {
         self.with_connection(|conn| resume_lineage_ids_on_conn(conn, session_id.as_str()))
     }
 
+    /// Read one page of `session_id`'s prompt timeline (Python
+    /// `read_session_timeline`): the verified resume lineage walked
+    /// root-first in display order, keeping visible prompts only
+    /// (active or compacted, non-carrier, not hidden/failed-turn,
+    /// non-blank text) and collapsing duplicate logical prompts
+    /// copied forward by continuation segments. `after_row_id` is
+    /// a logical first-row cursor — paging resumes after it in
+    /// display order, and a cursor no longer on the timeline
+    /// restarts at the first prompt. `None` when the exact session
+    /// id does not exist. Callers validate `limit` (1–500) and a
+    /// nonnegative cursor; a nonpositive limit reads as one entry.
+    pub fn read_session_timeline(
+        &self,
+        session_id: &SessionId,
+        after_row_id: i64,
+        limit: i64,
+    ) -> StoreResult<Option<SessionTimeline>> {
+        self.with_connection(|conn| {
+            if load_session_on_conn(conn, session_id)?.is_none() {
+                return Ok(None);
+            }
+            let lineage = resume_lineage_ids_on_conn(conn, session_id.as_str())?;
+            let mut logical: Vec<TimelineEntry> = Vec::new();
+            let mut positions: HashMap<LogicalPrompt, usize> = HashMap::new();
+            for segment in &lineage {
+                let mut stmt = conn.prepare(
+                    "SELECT id, content, timestamp, message_uid, display_identity \
+                     FROM messages WHERE session_id = ?1 AND role = 'user' \
+                     AND (active = 1 OR compacted = 1) AND _compressed_summary = 0 \
+                     AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn') \
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map([segment.as_str()], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, f64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
+                    ))
+                })?;
+                let mut candidates = Vec::new();
+                for row in rows {
+                    candidates.push(row?);
+                }
+                drop(stmt);
+                for (row_id, content, timestamp, message_uid, display_identity) in candidates {
+                    let preview =
+                        timeline_preview(decode_content(content).as_deref().unwrap_or(""));
+                    if preview.is_empty() {
+                        continue;
+                    }
+                    let key = match message_uid {
+                        Some(uid) if !uid.trim().is_empty() => LogicalPrompt::Uid(uid),
+                        _ => match display_identity {
+                            Some(identity) if !identity.is_empty() => {
+                                LogicalPrompt::Identity(identity)
+                            }
+                            _ => LogicalPrompt::Row(segment.clone(), row_id),
+                        },
+                    };
+                    match positions.get(&key) {
+                        // Duplicate logical copy: the tip-most row
+                        // wins as the lookable-up `row_id`; position,
+                        // logical id, preview, and timestamp stay
+                        // with the first display occurrence.
+                        Some(&index) => logical[index].row_id = row_id,
+                        None => {
+                            positions.insert(key, logical.len());
+                            logical.push(TimelineEntry {
+                                row_id,
+                                logical_row_id: row_id,
+                                preview,
+                                timestamp,
+                            });
+                        }
+                    }
+                }
+            }
+            let total = logical.len() as i64;
+            let start = if after_row_id > 0 {
+                match logical
+                    .iter()
+                    .position(|entry| entry.logical_row_id == after_row_id)
+                {
+                    Some(position) => position + 1,
+                    // Disappeared cursor: restart at the first prompt.
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            let take = limit.max(1) as usize;
+            let entries: Vec<TimelineEntry> = logical.into_iter().skip(start).take(take).collect();
+            let has_more = (start as i64) + (entries.len() as i64) < total;
+            Ok(Some(SessionTimeline {
+                entries,
+                total,
+                has_more,
+            }))
+        })
+    }
+
     /// Load a session's live user turns in transcript (id) order
     /// (rewind targets; compressed-summary carriers and inactive rows
     /// excluded). A session with no such rows loads as empty.
@@ -570,6 +728,236 @@ mod tests {
                 .expect("rows")
                 .is_empty()
         );
+    }
+
+    /// Seed a compression lineage for timeline tests: a compacted
+    /// parent prompt (copied into the child under the same logical
+    /// uid), a rewound parent prompt, and a child carrying a summary
+    /// carrier, a tool row, a hidden prompt, and a second prompt.
+    /// Returns `(parent_prompt_row, child_copy_row, second_row)`.
+    fn seed_timeline_db(db: &Path) -> (i64, i64, i64) {
+        let holder = crate::StoreHolder::open_own_db(db).expect("holder");
+        let ids =
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, end_reason) \
+                     VALUES ('tl-parent', 'desktop', 1000.0, 'compression')",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, parent_session_id) \
+                     VALUES ('tl-child', 'desktop', 1000.0, 'tl-parent')",
+                        [],
+                    )?;
+                    let insert =
+                        |session_id: &str,
+                         role: &str,
+                         content: &str,
+                         ts: f64,
+                         active: i64,
+                         compacted: i64,
+                         summary: i64,
+                         display_kind: Option<&str>,
+                         uid: Option<&str>|
+                         -> rusqlite::Result<i64> {
+                            conn.execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp, active, \
+                         compacted, _compressed_summary, display_kind, message_uid) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        rusqlite::params![
+                            session_id, role, content, ts, active, compacted, summary,
+                            display_kind, uid
+                        ],
+                    )?;
+                            Ok(conn.last_insert_rowid())
+                        };
+                    // Compacted history in the parent; rewound row beside it.
+                    let parent_prompt = insert(
+                        "tl-parent",
+                        "user",
+                        "Compacted hello",
+                        1.0,
+                        0,
+                        1,
+                        0,
+                        None,
+                        Some("u1"),
+                    )?;
+                    insert(
+                        "tl-parent",
+                        "user",
+                        "Rewound prompt",
+                        1.5,
+                        0,
+                        0,
+                        0,
+                        None,
+                        Some("u2"),
+                    )?;
+                    insert(
+                        "tl-parent",
+                        "assistant",
+                        "parent reply",
+                        1.6,
+                        0,
+                        1,
+                        0,
+                        None,
+                        None,
+                    )?;
+                    // Child: summary carrier, copied logical prompt, tool
+                    // body, second prompt, hidden prompt, blank prompt.
+                    insert(
+                        "tl-child",
+                        "user",
+                        "SUMMARY CARRIER",
+                        2.0,
+                        1,
+                        0,
+                        1,
+                        None,
+                        None,
+                    )?;
+                    let child_copy = insert(
+                        "tl-child",
+                        "user",
+                        "Compacted hello",
+                        1.0,
+                        1,
+                        0,
+                        0,
+                        None,
+                        Some("u1"),
+                    )?;
+                    insert(
+                        "tl-child",
+                        "tool",
+                        "TOOL BODY SECRET",
+                        2.5,
+                        1,
+                        0,
+                        0,
+                        None,
+                        None,
+                    )?;
+                    let second = insert(
+                        "tl-child",
+                        "user",
+                        "Second prompt",
+                        3.0,
+                        1,
+                        0,
+                        0,
+                        None,
+                        Some("u3"),
+                    )?;
+                    insert(
+                        "tl-child",
+                        "user",
+                        "Hidden prompt",
+                        3.5,
+                        1,
+                        0,
+                        0,
+                        Some("hidden"),
+                        Some("u4"),
+                    )?;
+                    insert("tl-child", "user", "   ", 4.0, 1, 0, 0, None, Some("u5"))?;
+                    Ok((parent_prompt, child_copy, second))
+                })
+                .expect("seed timeline db");
+        drop(holder);
+        ids
+    }
+
+    #[test]
+    fn desktop_timeline_uses_visible_prompt_rows_only() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let (parent_prompt, child_copy, _second) = seed_timeline_db(&db);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("reader");
+        let timeline = reader
+            .read_session_timeline(&SessionId::new("tl-child"), 0, 500)
+            .expect("timeline")
+            .expect("session exists");
+        // Compacted prompt included once (duplicate logical copy in
+        // the child deduped), rewound/hidden/carrier/blank prompts
+        // suppressed, tool rows never appear.
+        assert_eq!(timeline.total, 2, "{timeline:?}");
+        assert!(!timeline.has_more, "{timeline:?}");
+        assert_eq!(timeline.entries.len(), 2, "{timeline:?}");
+        assert_eq!(timeline.entries[0].preview, "Compacted hello");
+        assert_eq!(timeline.entries[0].timestamp, 1.0);
+        // Logical cursor id is the first display row; the entry
+        // row_id is the child copy messages/around can look up.
+        assert_eq!(timeline.entries[0].logical_row_id, parent_prompt);
+        assert_eq!(timeline.entries[0].row_id, child_copy);
+        assert_eq!(timeline.entries[1].preview, "Second prompt");
+        for entry in &timeline.entries {
+            assert!(
+                !entry.preview.contains("TOOL BODY")
+                    && !entry.preview.contains("Rewound")
+                    && !entry.preview.contains("Hidden")
+                    && !entry.preview.contains("SUMMARY"),
+                "suppressed content leaked: {entry:?}"
+            );
+        }
+        // Exact-id rule: a partial id and a missing id read as absent.
+        assert!(
+            reader
+                .read_session_timeline(&SessionId::new("tl-chil"), 0, 500)
+                .expect("partial")
+                .is_none()
+        );
+        assert!(
+            reader
+                .read_session_timeline(&SessionId::new("no-such"), 0, 500)
+                .expect("missing")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn desktop_timeline_cursor_and_profile_are_stable() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("state.db");
+        let (parent_prompt, child_copy, second) = seed_timeline_db(&db);
+        let reader = ReadOnlyStore::open_read_only(&db).expect("reader");
+        let sid = SessionId::new("tl-child");
+        // Page 1 with limit 1.
+        let page1 = reader
+            .read_session_timeline(&sid, 0, 1)
+            .expect("page1")
+            .expect("exists");
+        assert_eq!(page1.total, 2, "{page1:?}");
+        assert!(page1.has_more, "{page1:?}");
+        assert_eq!(page1.entries.len(), 1, "{page1:?}");
+        assert_eq!(page1.entries[0].logical_row_id, parent_prompt);
+        assert_eq!(page1.entries[0].row_id, child_copy);
+        // Page 2 via the logical cursor returns the second prompt.
+        let page2 = reader
+            .read_session_timeline(&sid, parent_prompt, 1)
+            .expect("page2")
+            .expect("exists");
+        assert_eq!(page2.entries.len(), 1, "{page2:?}");
+        assert_eq!(page2.entries[0].preview, "Second prompt");
+        assert_eq!(page2.entries[0].row_id, second);
+        assert!(!page2.has_more, "{page2:?}");
+        // Repeating page 1 is byte-stable.
+        let again = reader
+            .read_session_timeline(&sid, 0, 1)
+            .expect("again")
+            .expect("exists");
+        assert_eq!(again.entries, page1.entries);
+        assert_eq!(again.total, page1.total);
+        // A cursor that disappeared restarts at the first prompt.
+        let restarted = reader
+            .read_session_timeline(&sid, 999_999, 1)
+            .expect("restarted")
+            .expect("exists");
+        assert_eq!(restarted.entries, page1.entries);
+        assert!(restarted.has_more, "{restarted:?}");
     }
 
     #[test]

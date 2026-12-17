@@ -23,7 +23,7 @@
 //! `webapp_access.py`, `status.py` (`/api/learning/*`, `/api/ssh/*`,
 //! `/api/host/identity`), `linear.py`, `ui_preferences.py`,
 //! `chat_ws.py` (`/api/console` websocket), `sessions.py`
-//! (search/export/prune/timeline/import), `profiles.py` subroutes,
+//! (search/export/prune/import), `profiles.py` subroutes,
 //! `local_models.py` lifecycle, `ops.py`/`transfer.py`
 //! (backup chunk/download, import, transfer), `cron.py`
 //! (runs/cancel/fire/blueprints), `messaging.py` catalog install,
@@ -188,12 +188,6 @@ pub async fn session_prune_unavailable(
     uri: Uri,
 ) -> Response {
     session_stub_or_real(state, method, uri, "prune", SESSION_PRUNE_UNAVAILABLE).await
-}
-
-const SESSION_TIMELINE_UNAVAILABLE: &str = "session timeline is not available in this build";
-/// `GET /api/sessions/{id}/timeline` — upstream `sessions.py`.
-pub async fn session_timeline_unavailable() -> Response {
-    not_implemented(SESSION_TIMELINE_UNAVAILABLE)
 }
 
 const SESSION_IMPORT_UNAVAILABLE: &str = "session import is not available in this build";
@@ -503,10 +497,6 @@ pub fn routes() -> axum::Router<DashboardState> {
         .route("/api/sessions/import", any(session_import_unavailable))
         .route("/api/sessions/prune", any(session_prune_unavailable))
         .route("/api/sessions/{id}/export", any(session_export_unavailable))
-        .route(
-            "/api/sessions/{id}/timeline",
-            any(session_timeline_unavailable),
-        )
         // Profiles subroutes beyond list/create/active.
         .route("/api/profiles/import", any(profiles_unavailable))
         .route(
@@ -743,7 +733,6 @@ mod tests {
                 "session prune",
                 session_prune_unavailable(stub_state.clone(), Method::POST, stub_uri.clone()).await,
             ),
-            ("session timeline", session_timeline_unavailable().await),
             (
                 "session import",
                 session_import_unavailable(stub_state, Method::POST, stub_uri).await,
@@ -796,7 +785,7 @@ mod tests {
             ("ops debug-share", ops_debug_share_unavailable().await),
             ("ops config-migrate", ops_config_migrate_unavailable().await),
         ];
-        assert_eq!(cases.len(), 44, "one direct case per stub handler");
+        assert_eq!(cases.len(), 43, "one direct case per stub handler");
         for (group, resp) in cases {
             let (status, body) = body_json(resp).await;
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{group}");
@@ -866,11 +855,6 @@ mod tests {
             // dedicated probe assertion after the loop).
             ("GET", "/api/sessions/abc/export".into(), "session export"),
             ("POST", "/api/sessions/prune".into(), "session prune"),
-            (
-                "GET",
-                "/api/sessions/abc/timeline".into(),
-                "session timeline",
-            ),
             ("POST", "/api/sessions/import".into(), "session import"),
             ("GET", "/api/profiles/work/soul".into(), "profiles"),
             ("PUT", "/api/profiles/work/soul".into(), "profiles"),

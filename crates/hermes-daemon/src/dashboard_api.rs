@@ -3298,6 +3298,79 @@ pub async fn get_session_messages_around(
     .into_response()
 }
 
+/// `GET /api/sessions/{id}/timeline?limit=&after_row_id=&profile=`
+/// — upstream `get_session_timeline`: the session's visible user
+/// prompts in display order (verified resume lineage, compacted
+/// prompts included, rewound/hidden/duplicate logical prompts
+/// suppressed). `limit` defaults to 500 (range 1–500) and
+/// `after_row_id` to 0 (nonnegative, a logical first-row cursor;
+/// a disappeared cursor restarts at the first prompt). Entries
+/// carry lookable-up `row_id`s; `next_cursor` carries the logical
+/// id. A missing exact session — including a partial id or a
+/// session owned by another profile — is a 404.
+pub async fn get_session_timeline(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let limit = match query_param(&uri, "limit") {
+        None => 500,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(value) if (1..=500).contains(&value) => value,
+            _ => return bad("limit must be between 1 and 500"),
+        },
+    };
+    let after_row_id = match query_param(&uri, "after_row_id") {
+        None => 0,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(value) if value >= 0 => value,
+            _ => return bad("after_row_id must be nonnegative"),
+        },
+    };
+    let query = parse_query(uri.query().unwrap_or(""));
+    let store = match open_session_reader(&state, query.profile.as_deref()) {
+        Ok(Some(store)) => store,
+        Ok(None) => return not_found("Session not found"),
+        Err(e) => return e,
+    };
+    let session_id = hermes_contracts::SessionId::new(id.clone());
+    let timeline = match store.read_session_timeline(&session_id, after_row_id, limit) {
+        Ok(timeline) => timeline,
+        Err(e) => return server_err(format!("read session timeline: {e}")),
+    };
+    let Some(timeline) = timeline else {
+        return not_found("Session not found");
+    };
+    let next_cursor = timeline
+        .entries
+        .last()
+        .map(|entry| entry.logical_row_id)
+        .unwrap_or(after_row_id);
+    let entries: Vec<Value> = timeline
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "row_id": entry.row_id,
+                "preview": entry.preview,
+                "timestamp": entry.timestamp,
+            })
+        })
+        .collect();
+    let returned = entries.len() as i64;
+    Json(json!({
+        "session_id": id,
+        "profile": serving_profile_name(query.profile.as_deref()),
+        "entries": entries,
+        "pagination": {
+            "limit": limit, "after_row_id": after_row_id,
+            "returned": returned, "total": timeline.total,
+            "has_more": timeline.has_more, "next_cursor": next_cursor,
+        },
+    }))
+    .into_response()
+}
+
 /// `GET /api/sessions/{id}/messages/{message_id}` — upstream
 /// `get_session_message`: one display-visible row with full
 /// content ("Show all"). Session-local subset (see
@@ -5108,6 +5181,7 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
             "/api/sessions/{id}/messages/around",
             get(get_session_messages_around),
         )
+        .route("/api/sessions/{id}/timeline", get(get_session_timeline))
         .route(
             "/api/sessions/{id}/messages/{message_id}",
             get(get_session_message_by_id),
@@ -6839,6 +6913,331 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = body_json(resp).await;
+    }
+
+    /// Seed a compression lineage timeline home (parent compacted
+    /// prompt copied into the child, rewound row, tool body, hidden
+    /// and carrier rows) plus a `work` profile store holding only an
+    /// unrelated session. Returns `(parent_prompt, child_copy, second)`.
+    fn seed_timeline_home(home: &Path) -> (i64, i64, i64) {
+        let holder =
+            hermes_store::StoreHolder::open_own_db(&home.join("state.db")).expect("holder");
+        let ids =
+            holder
+                .with_connection(|conn| {
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, end_reason) \
+                     VALUES ('tl-parent', 'desktop', 1000.0, 'compression')",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO sessions (id, source, started_at, parent_session_id) \
+                     VALUES ('tl-child', 'desktop', 1000.0, 'tl-parent')",
+                        [],
+                    )?;
+                    let insert =
+                        |session_id: &str,
+                         role: &str,
+                         content: &str,
+                         ts: f64,
+                         active: i64,
+                         compacted: i64,
+                         summary: i64,
+                         display_kind: Option<&str>,
+                         uid: Option<&str>|
+                         -> Result<i64, hermes_store::StoreError> {
+                            conn.execute(
+                        "INSERT INTO messages (session_id, role, content, timestamp, active, \
+                         compacted, _compressed_summary, display_kind, message_uid) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        (
+                            session_id, role, content, ts, active, compacted, summary,
+                            display_kind, uid,
+                        ),
+                    )?;
+                            Ok(conn.last_insert_rowid())
+                        };
+                    let parent_prompt = insert(
+                        "tl-parent",
+                        "user",
+                        "Compacted hello",
+                        1.0,
+                        0,
+                        1,
+                        0,
+                        None,
+                        Some("u1"),
+                    )?;
+                    insert(
+                        "tl-parent",
+                        "user",
+                        "Rewound prompt",
+                        1.5,
+                        0,
+                        0,
+                        0,
+                        None,
+                        Some("u2"),
+                    )?;
+                    insert(
+                        "tl-child",
+                        "user",
+                        "SUMMARY CARRIER",
+                        2.0,
+                        1,
+                        0,
+                        1,
+                        None,
+                        None,
+                    )?;
+                    let child_copy = insert(
+                        "tl-child",
+                        "user",
+                        "Compacted hello",
+                        1.0,
+                        1,
+                        0,
+                        0,
+                        None,
+                        Some("u1"),
+                    )?;
+                    insert(
+                        "tl-child",
+                        "tool",
+                        "TOOL BODY SECRET",
+                        2.5,
+                        1,
+                        0,
+                        0,
+                        None,
+                        None,
+                    )?;
+                    let second = insert(
+                        "tl-child",
+                        "user",
+                        "Second prompt",
+                        3.0,
+                        1,
+                        0,
+                        0,
+                        None,
+                        Some("u3"),
+                    )?;
+                    insert(
+                        "tl-child",
+                        "user",
+                        "Hidden prompt",
+                        3.5,
+                        1,
+                        0,
+                        0,
+                        Some("hidden"),
+                        Some("u4"),
+                    )?;
+                    Ok((parent_prompt, child_copy, second))
+                })
+                .expect("seed timeline home");
+        drop(holder);
+        // The `work` profile owns a different session only.
+        let work_home = home.join("profiles").join("work");
+        std::fs::create_dir_all(&work_home).expect("work profile dir");
+        let work_holder =
+            hermes_store::StoreHolder::open_own_db(&work_home.join("state.db")).expect("work");
+        work_holder
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO sessions (id, source, started_at) \
+                     VALUES ('work-only', 'desktop', 1000.0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp, active) \
+                     VALUES ('work-only', 'user', 'work prompt', 1.0, 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed work profile");
+        drop(work_holder);
+        ids
+    }
+
+    #[tokio::test]
+    async fn desktop_timeline_uses_visible_prompt_rows_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (parent_prompt, child_copy, _second) = seed_timeline_home(dir.path());
+        // Page 1, limit 1: only the compacted prompt, once.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/tl-child/timeline?limit=1&after_row_id=0"),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["session_id"], "tl-child", "{body}");
+        assert_eq!(body["profile"], "default", "{body}");
+        let entries = body["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 1, "{body}");
+        assert_eq!(entries[0]["preview"], "Compacted hello", "{body}");
+        assert_eq!(entries[0]["timestamp"], 1.0, "{body}");
+        // Entry row_id is the child copy; the cursor is logical.
+        assert_eq!(entries[0]["row_id"], child_copy, "{body}");
+        assert_eq!(body["pagination"]["next_cursor"], parent_prompt, "{body}");
+        assert_eq!(body["pagination"]["total"], 2, "{body}");
+        assert_eq!(body["pagination"]["has_more"], true, "{body}");
+        assert_eq!(body["pagination"]["returned"], 1, "{body}");
+        let wire = body.to_string();
+        for leaked in ["TOOL BODY", "Rewound", "Hidden prompt", "SUMMARY CARRIER"] {
+            assert!(!wire.contains(leaked), "{leaked} leaked: {body}");
+        }
+        // The entry row_id is lookable-up through messages/around.
+        let resp = get_session_messages_around(
+            State(state.clone()),
+            uri(&format!(
+                "/api/sessions/tl-child/messages/around?row_id={child_copy}"
+            )),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_json(resp).await;
+        // Page 2 via next_cursor returns the second prompt, done.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri(&format!(
+                "/api/sessions/tl-child/timeline?limit=1&after_row_id={parent_prompt}"
+            )),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let entries = body["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 1, "{body}");
+        assert_eq!(entries[0]["preview"], "Second prompt", "{body}");
+        assert_eq!(body["pagination"]["has_more"], false, "{body}");
+        // Full page in stable display order.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/tl-child/timeline"),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let previews: Vec<&str> = body["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|e| e["preview"].as_str().expect("preview"))
+            .collect();
+        assert_eq!(previews, vec!["Compacted hello", "Second prompt"]);
+        assert_eq!(body["pagination"]["limit"], 500, "{body}");
+        assert_eq!(body["pagination"]["after_row_id"], 0, "{body}");
+    }
+
+    #[tokio::test]
+    async fn desktop_timeline_cursor_and_profile_are_stable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (parent_prompt, _child_copy, _second) = seed_timeline_home(dir.path());
+        // Foreign profile: tl-child does not exist under `work`.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/tl-child/timeline?profile=work"),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // Partial id is not an exact durable id.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/tl-chil/timeline"),
+            AxPath("tl-chil".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // Missing session.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/ghost/timeline"),
+            AxPath("ghost".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = body_json(resp).await;
+        // Page 1 twice is identical.
+        let first = {
+            let resp = get_session_timeline(
+                State(state.clone()),
+                uri("/api/sessions/tl-child/timeline?limit=1"),
+                AxPath("tl-child".to_owned()),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        };
+        let second = {
+            let resp = get_session_timeline(
+                State(state.clone()),
+                uri("/api/sessions/tl-child/timeline?limit=1"),
+                AxPath("tl-child".to_owned()),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        };
+        assert_eq!(first, second);
+        // A disappeared cursor restarts at the first prompt.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/tl-child/timeline?limit=1&after_row_id=999999"),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let restarted = body_json(resp).await;
+        assert_eq!(restarted["entries"], first["entries"], "{restarted}");
+        assert_eq!(restarted["pagination"]["has_more"], true, "{restarted}");
+        // Paging after the logical cursor reaches the tail.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri(&format!(
+                "/api/sessions/tl-child/timeline?limit=1&after_row_id={parent_prompt}"
+            )),
+            AxPath("tl-child".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let tail = body_json(resp).await;
+        assert_eq!(tail["entries"][0]["preview"], "Second prompt", "{tail}");
+        assert_eq!(tail["pagination"]["has_more"], false, "{tail}");
+        // Limit/after validation: 1-500 and nonnegative.
+        for query in ["limit=0", "limit=501", "limit=-1", "after_row_id=-1"] {
+            let resp = get_session_timeline(
+                State(state.clone()),
+                uri(&format!("/api/sessions/tl-child/timeline?{query}")),
+                AxPath("tl-child".to_owned()),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{query}");
+            let _ = body_json(resp).await;
+        }
+        // The work profile serves its own session under its own name.
+        let resp = get_session_timeline(
+            State(state.clone()),
+            uri("/api/sessions/work-only/timeline?profile=work"),
+            AxPath("work-only".to_owned()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["profile"], "work", "{body}");
+        assert_eq!(body["entries"][0]["preview"], "work prompt", "{body}");
     }
 
     #[tokio::test]
