@@ -36,6 +36,7 @@ pub mod extract;
 pub mod install;
 pub mod manifest;
 pub mod service_manager;
+pub mod service_windows;
 pub mod transport;
 pub mod units;
 
@@ -43,3 +44,4 @@ pub mod units;
 pub mod windows_scm;
 
 pub use error::{InstallerError, InstallerResult};
+pub use service_windows::{WindowsStatus, windows_status};
