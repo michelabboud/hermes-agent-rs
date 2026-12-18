@@ -92,7 +92,7 @@ fn config_path_of(home: &Path) -> PathBuf {
 }
 
 /// Read the profile's own `.env` (same parsing as `dashboard_api`).
-fn read_env_file(home: &Path) -> BTreeMap<String, String> {
+pub(crate) fn read_env_file(home: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(env_path_of(home)) else {
         return out;
@@ -141,7 +141,7 @@ fn write_env_file_locked(home: &Path, values: &BTreeMap<String, String>) -> ApiR
 }
 
 /// Raw profile config as a JSON object (missing file = empty object).
-fn read_config_object(home: &Path) -> ApiResult<Map<String, Value>> {
+pub(crate) fn read_config_object(home: &Path) -> ApiResult<Map<String, Value>> {
     match std::fs::read_to_string(config_path_of(home)) {
         Ok(text) if !text.trim().is_empty() => {
             match hermes_yaml::parse_yaml_to_value(&text)
@@ -189,7 +189,10 @@ fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiRes
     write_config_object_locked(home, &config)
 }
 
-fn platform_config(config: &Map<String, Value>, platform_id: &str) -> Map<String, Value> {
+pub(crate) fn platform_config(
+    config: &Map<String, Value>,
+    platform_id: &str,
+) -> Map<String, Value> {
     match config
         .get("platforms")
         .and_then(Value::as_object)
@@ -201,6 +204,13 @@ fn platform_config(config: &Map<String, Value>, platform_id: &str) -> Map<String
 }
 
 // ---- platform registry (static catalog of this workspace's adapters) -----
+
+/// Ids of the adapters in the static catalog, in registry order. The
+/// kanban home-channel routes use it to know which platforms may carry
+/// a `<PLATFORM>_HOME_CHANNEL` variable in the profile `.env`.
+pub(crate) fn registry_platform_ids() -> impl Iterator<Item = &'static str> {
+    PLATFORMS.iter().map(|def| def.id)
+}
 
 /// One env var declared by a platform card. `password` mirrors the
 /// Python card metadata (`is_password`); allowlists are detected by
