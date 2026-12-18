@@ -88,13 +88,31 @@ fn tui_ws_startup_warning(raw: Option<&str>) -> Option<String> {
 
 /// Read `<home>/config.yaml` as a JSON value (missing/empty/unparseable
 /// reads as null: config-gate helpers then report "not configured" by
-/// name instead of failing boot).
-fn read_profile_doc(home: &std::path::Path) -> serde_json::Value {
+/// name instead of failing boot). This lenient fallback serves the
+/// Wave 11.3 gates only; platform factories use
+/// [`read_profile_doc_checked`], which refuses a config it cannot read.
+pub(crate) fn read_profile_doc(home: &std::path::Path) -> serde_json::Value {
+    read_profile_doc_checked(home).unwrap_or(serde_json::Value::Null)
+}
+
+/// Fixed diagnostic for a `config.yaml` that exists but cannot be read
+/// or parsed. Never carries file content.
+pub(crate) const ERR_PROFILE_DOC: &str = "profile config.yaml is unreadable or invalid";
+
+/// Strict form of [`read_profile_doc`], same parser: a missing or blank
+/// file reads as null (nothing authored); a file that exists but cannot
+/// be read, or does not parse, is an error — never silently "nothing
+/// authored", which could enable a platform the operator disabled.
+pub(crate) fn read_profile_doc_checked(
+    home: &std::path::Path,
+) -> Result<serde_json::Value, &'static str> {
     match std::fs::read_to_string(home.join("config.yaml")) {
         Ok(text) if !text.trim().is_empty() => {
-            hermes_yaml::parse_yaml_to_value(&text).unwrap_or(serde_json::Value::Null)
+            hermes_yaml::parse_yaml_to_value(&text).map_err(|_| ERR_PROFILE_DOC)
         }
-        _ => serde_json::Value::Null,
+        Ok(_) => Ok(serde_json::Value::Null),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(_) => Err(ERR_PROFILE_DOC),
     }
 }
 

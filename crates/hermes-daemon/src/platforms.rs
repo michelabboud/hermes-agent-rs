@@ -1,0 +1,739 @@
+//! The one registration point for messaging platforms: each platform is
+//! a [`Factory`] in [`FACTORIES`], and [`collect`] runs every factory for
+//! every profile and returns one [`Catalog`] per profile.
+//!
+//! The contract, all checked before anything starts:
+//!
+//! - **Profile isolation.** A factory sees only its profile's
+//!   [`Boot`]: its `config.yaml` and its [`isolated_secrets`]. The
+//!   default profile resolves against the startup process-env snapshot
+//!   (then its `.env`, then the Python home's); a named profile resolves
+//!   against its own `.env` only — never the daemon's shell environment
+//!   and never the Python home — so a bot token, home channel or
+//!   provider key exported for the default profile cannot start or feed
+//!   a second bot.
+//! - **One bot, one profile.** `(platform, account)` is unique across
+//!   every catalog; a copied token rejects both copies.
+//! - **Literal routes.** Factory keys and profile names are validated
+//!   path segments and both are unique, so a binding's webhook route
+//!   (`/webhooks/{platform}/{profile}`) cannot collide with another's.
+//!   Routes stay in [`Binding`] until boot mounts them.
+//! - **Fail closed.** A `config.yaml` that exists but cannot be read or
+//!   parsed is an error, never "nothing authored": a platform the
+//!   operator disabled must not come up on a credential because the
+//!   file holding `enabled: false` had a typo.
+//! - **Fixed diagnostics.** Errors are static strings; the boot log
+//!   names only the profile and platform, never a credential or
+//!   account id.
+//!
+//! `Ok(None)` from a factory means the platform is disabled for that
+//! profile and is simply omitted. Adapters not yet converted to a
+//! factory keep their Wave 11.3 registration in `serve.rs`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use hermes_agent::turn_factory::{ProcessEnvSnapshot, ProfileSecrets};
+use hermes_gateway::admission::PlatformAdmission;
+use hermes_gateway::{AdapterRegistry, PlatformAdapter, Route};
+
+pub use crate::chat_access::{DmRule, ReplyMode};
+use crate::cron_ticker::ProfileInfo;
+
+/// What a factory may read for one profile.
+pub struct Boot<'a> {
+    /// The profile being built.
+    pub profile: &'a ProfileInfo,
+    /// The profile's whole `config.yaml` (null when none is authored).
+    pub config: &'a serde_json::Value,
+    /// The profile's [`isolated_secrets`].
+    pub secrets: &'a ProfileSecrets,
+}
+
+/// One enabled platform in one profile, ready to register and start.
+pub struct Binding {
+    /// The live adapter; its `platform()` equals the factory key.
+    pub adapter: Arc<dyn PlatformAdapter>,
+    /// Nonsecret bot/account id, unique per platform across profiles.
+    pub account: String,
+    /// Authenticated webhook router for `/webhooks/{platform}/{profile}`,
+    /// mounted by boot; `None` when the platform polls.
+    pub webhook: Option<axum::Router>,
+    /// User and chat grants for this platform.
+    pub admission: PlatformAdmission,
+    /// Home channel for cron and notices, when configured.
+    pub home: Option<Route>,
+    /// Groups must address the bot.
+    pub require_mention: bool,
+    /// Users admitted in groups only.
+    pub group_users: HashSet<String>,
+    /// Answer to an unauthorized DM (see [`dm_rule`]).
+    pub dm: DmRule,
+    /// Which outbound parts quote the inbound message.
+    pub reply: ReplyMode,
+}
+
+/// Builds one platform's [`Binding`] for one profile. `Ok(None)` means
+/// disabled; `Err` is a fixed diagnostic that never carries a value.
+pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str>;
+
+/// Every converted platform, keyed by its platform id. Adding a platform
+/// is one module and one tuple here; nothing else switches on platform.
+pub const FACTORIES: &[(&str, Factory)] = &[];
+
+/// One profile's enabled platforms, keyed by platform id, and the frozen
+/// registry holding the same adapters.
+pub struct Catalog {
+    /// The profile these bindings belong to.
+    pub profile: ProfileInfo,
+    /// Every binding's adapter, registered once by platform id.
+    pub registry: Arc<AdapterRegistry>,
+    /// Enabled platforms only; disabled ones are absent.
+    pub bindings: BTreeMap<String, Binding>,
+}
+
+/// `config.yaml` exists but cannot be read, does not parse, or is not a
+/// mapping.
+pub const ERR_CONFIG: &str = crate::serve::ERR_PROFILE_DOC;
+/// A profile name is not a valid, literal path segment.
+pub const ERR_PROFILE_NAME: &str = "platforms: profile name is invalid";
+/// The same profile name was given twice.
+pub const ERR_DUPLICATE_PROFILE: &str = "platforms: profile listed twice";
+/// A factory key is not a literal `[a-z0-9][a-z0-9_]*` segment.
+pub const ERR_FACTORY_KEY: &str = "platforms: factory key is not a valid platform id";
+/// Two factories share one key.
+pub const ERR_DUPLICATE_FACTORY: &str = "platforms: two factories share one platform id";
+/// A factory returned an adapter for a different platform.
+pub const ERR_PLATFORM_MISMATCH: &str =
+    "platforms: factory key does not match its adapter's platform";
+/// A binding's account id is empty or malformed.
+pub const ERR_EMPTY_ACCOUNT: &str = "platforms: binding account id is empty or malformed";
+/// Two bindings share one `(platform, account)`.
+pub const ERR_DUPLICATE_ACCOUNT: &str =
+    "platforms: the same bot account is configured in more than one profile";
+/// The registry refused an adapter.
+pub const ERR_REGISTRY: &str = "platforms: adapter registration failed";
+/// The unauthorized-DM settings are unrecognised or not text.
+pub const ERR_DM_RULE: &str = "platforms: unauthorized_dm_behavior or dm_policy is invalid";
+
+/// Longest accepted platform id (matches the profile-name bound).
+const MAX_PLATFORM_ID: usize = 64;
+
+/// Boot-log prefix shared with the rest of the daemon.
+const LOG: &str = "hermes-agent gateway";
+
+/// The secrets a profile's platforms and turns resolve against.
+///
+/// The default profile keeps the daemon's full layering
+/// ([`ProfileInfo::secrets`]): captured process env, then its `.env`,
+/// then the Python home's. A named profile reads its own `.env` and
+/// nothing else — no process env, no Python fallback — so credentials
+/// exported for the default bot never reach another profile.
+pub fn isolated_secrets(p: &ProfileInfo, env: &ProcessEnvSnapshot) -> ProfileSecrets {
+    if p.name == hermes_home::DEFAULT_PROFILE {
+        p.secrets(env)
+    } else {
+        ProfileSecrets::load(&ProcessEnvSnapshot::default(), &p.home, None)
+    }
+}
+
+/// Resolve a platform's unauthorized-DM rule from a profile config:
+/// `platforms.<platform>.extra.unauthorized_dm_behavior`, then the
+/// top-level `unauthorized_dm_behavior`, then
+/// `platforms.<platform>.extra.dm_policy`, then `has_allowlist`
+/// (see [`crate::chat_access::resolve_dm_rule`]). A present value that
+/// is not text, or not a recognised choice, is an error — never a
+/// silent default.
+pub fn dm_rule(
+    config: &serde_json::Value,
+    platform: &str,
+    has_allowlist: bool,
+) -> Result<DmRule, &'static str> {
+    let platform_choice = text_at(
+        config,
+        &["platforms", platform, "extra", "unauthorized_dm_behavior"],
+    )?;
+    let global_choice = text_at(config, &["unauthorized_dm_behavior"])?;
+    let dm_policy = text_at(config, &["platforms", platform, "extra", "dm_policy"])?;
+    crate::chat_access::resolve_dm_rule(platform_choice, global_choice, dm_policy, has_allowlist)
+        .map_err(|_| ERR_DM_RULE)
+}
+
+/// Text at `path`: absent or null is `None`; any other non-text value is
+/// [`ERR_DM_RULE`].
+fn text_at<'a>(doc: &'a serde_json::Value, path: &[&str]) -> Result<Option<&'a str>, &'static str> {
+    let mut cur = doc;
+    for seg in path {
+        match cur.get(*seg) {
+            Some(next) => cur = next,
+            None => return Ok(None),
+        }
+    }
+    match cur {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s)),
+        _ => Err(ERR_DM_RULE),
+    }
+}
+
+/// A platform id usable as a literal route segment.
+fn is_platform_id(key: &str) -> bool {
+    let mut chars = key.chars();
+    key.len() <= MAX_PLATFORM_ID
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A nonblank account id with no surrounding whitespace or control
+/// characters.
+fn is_account(account: &str) -> bool {
+    !account.is_empty() && account.trim() == account && !account.chars().any(char::is_control)
+}
+
+/// Run every factory for every profile and verify the result as a whole.
+///
+/// Returns one [`Catalog`] per profile, in input order, or the first
+/// fixed diagnostic. Nothing is started here: a conflict anywhere —
+/// invalid config, a factory error, a platform mismatch, an empty or
+/// shared account — rejects the whole set, so no bot starts beside a
+/// misconfigured one.
+pub fn collect(
+    profiles: Vec<ProfileInfo>,
+    env: &ProcessEnvSnapshot,
+    factories: &[(&str, Factory)],
+) -> Result<Vec<Catalog>, &'static str> {
+    let mut keys = BTreeSet::new();
+    for (key, _) in factories {
+        if !is_platform_id(key) {
+            return Err(ERR_FACTORY_KEY);
+        }
+        if !keys.insert(*key) {
+            return Err(ERR_DUPLICATE_FACTORY);
+        }
+    }
+
+    let mut names = HashSet::new();
+    // (platform, account) → owning profile, for the duplicate diagnostic.
+    let mut owners: HashMap<(String, String), String> = HashMap::new();
+    let mut catalogs = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        if hermes_home::validate_profile_name(&profile.name).is_err() {
+            return Err(ERR_PROFILE_NAME);
+        }
+        if !names.insert(profile.name.clone()) {
+            eprintln!("{LOG}: profile '{}' is listed twice", profile.name);
+            return Err(ERR_DUPLICATE_PROFILE);
+        }
+        let config = crate::serve::read_profile_doc_checked(&profile.home)
+            .ok()
+            .filter(|doc| doc.is_null() || doc.is_object())
+            .ok_or_else(|| {
+                eprintln!(
+                    "{LOG}: profile '{}': config.yaml is unreadable, invalid or not a mapping; \
+                     no platform starts until it is fixed",
+                    profile.name
+                );
+                ERR_CONFIG
+            })?;
+        let secrets = isolated_secrets(&profile, env);
+        let boot = Boot {
+            profile: &profile,
+            config: &config,
+            secrets: &secrets,
+        };
+
+        let mut registry = AdapterRegistry::new();
+        let mut bindings = BTreeMap::new();
+        for (key, factory) in factories {
+            let built = factory(&boot).inspect_err(|e| {
+                eprintln!(
+                    "{LOG}: profile '{}': {key} platform refused: {e}",
+                    profile.name
+                );
+            })?;
+            let Some(binding) = built else {
+                continue;
+            };
+            if binding.adapter.platform() != *key {
+                eprintln!(
+                    "{LOG}: profile '{}': {key} factory built another platform",
+                    profile.name
+                );
+                return Err(ERR_PLATFORM_MISMATCH);
+            }
+            if !is_account(&binding.account) {
+                eprintln!(
+                    "{LOG}: profile '{}': {key} binding has no usable account id",
+                    profile.name
+                );
+                return Err(ERR_EMPTY_ACCOUNT);
+            }
+            let slot = ((*key).to_owned(), binding.account.clone());
+            if let Some(other) = owners.get(&slot) {
+                eprintln!(
+                    "{LOG}: {key} bot is configured in both profile '{other}' and profile '{}'; \
+                     neither starts",
+                    profile.name
+                );
+                return Err(ERR_DUPLICATE_ACCOUNT);
+            }
+            owners.insert(slot, profile.name.clone());
+            registry
+                .register_shared(Arc::clone(&binding.adapter))
+                .map_err(|_| ERR_REGISTRY)?;
+            bindings.insert((*key).to_owned(), binding);
+        }
+        catalogs.push(Catalog {
+            profile,
+            registry: Arc::new(registry),
+            bindings,
+        });
+    }
+    Ok(catalogs)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use hermes_agent::turn_factory::ProcessEnvSnapshot;
+    use hermes_gateway::admission::PlatformAdmission;
+    use hermes_gateway::{
+        AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId,
+    };
+
+    use super::*;
+    use crate::cron_ticker::ProfileInfo;
+
+    /// What one factory call saw, per profile.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Seen {
+        profile: String,
+        token: Option<String>,
+        home: Option<String>,
+        provider: Option<String>,
+    }
+
+    thread_local! {
+        static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+        static STARTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct FakeAdapter {
+        platform: &'static str,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for FakeAdapter {
+        fn platform(&self) -> &str {
+            self.platform
+        }
+        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            Ok("receipt".to_owned())
+        }
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+        async fn start(&self) -> Result<(), AdapterError> {
+            STARTS.with(|s| s.set(s.get() + 1));
+            Ok(())
+        }
+    }
+
+    fn binding(platform: &'static str, account: &str) -> Binding {
+        Binding {
+            adapter: Arc::new(FakeAdapter { platform }),
+            account: account.to_owned(),
+            webhook: None,
+            admission: PlatformAdmission::default(),
+            home: None,
+            require_mention: false,
+            group_users: Default::default(),
+            dm: DmRule::Pair,
+            reply: ReplyMode::First,
+        }
+    }
+
+    /// Fake Telegram factory: records what it saw, enables on a
+    /// nonblank token, account = the token's prefix before `:`.
+    fn fake_telegram(boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        SEEN.with(|seen| {
+            seen.borrow_mut().push(Seen {
+                profile: boot.profile.name.clone(),
+                token: boot.secrets.get("TELEGRAM_BOT_TOKEN").map(str::to_owned),
+                home: boot.secrets.get("TELEGRAM_HOME_CHANNEL").map(str::to_owned),
+                provider: boot.secrets.get("OPENAI_API_KEY").map(str::to_owned),
+            })
+        });
+        let Some(token) = boot
+            .secrets
+            .get("TELEGRAM_BOT_TOKEN")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return Ok(None);
+        };
+        let account = token.split(':').next().unwrap_or_default();
+        Ok(Some(binding("telegram", account)))
+    }
+
+    fn mismatched(_boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        Ok(Some(binding("telegram", "1")))
+    }
+
+    fn blank_account(_boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        Ok(Some(binding("telegram", "  ")))
+    }
+
+    fn failing(_boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        Err("telegram: token is malformed")
+    }
+
+    fn profile(name: &str, home: &Path) -> ProfileInfo {
+        ProfileInfo {
+            name: name.to_owned(),
+            home: home.to_path_buf(),
+            root: home.to_path_buf(),
+            python_root: None,
+        }
+    }
+
+    fn process_env() -> ProcessEnvSnapshot {
+        ProcessEnvSnapshot::from_vars([
+            ("TELEGRAM_BOT_TOKEN", "111:default-process-secret"),
+            ("TELEGRAM_HOME_CHANNEL", "-100111"),
+            ("OPENAI_API_KEY", "sk-default-process-secret"),
+        ])
+    }
+
+    fn take_seen() -> Vec<Seen> {
+        SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+    }
+
+    #[test]
+    fn factory_profile_isolation() {
+        let root = tempfile::tempdir().expect("root");
+        let work = tempfile::tempdir().expect("work");
+        let ops = tempfile::tempdir().expect("ops");
+        take_seen();
+        let catalogs = collect(
+            vec![
+                profile("default", root.path()),
+                profile("ops", ops.path()),
+                profile("work", work.path()),
+            ],
+            &process_env(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .expect("collect");
+
+        let seen = take_seen();
+        assert_eq!(
+            seen,
+            vec![
+                Seen {
+                    profile: "default".to_owned(),
+                    token: Some("111:default-process-secret".to_owned()),
+                    home: Some("-100111".to_owned()),
+                    provider: Some("sk-default-process-secret".to_owned()),
+                },
+                Seen {
+                    profile: "ops".to_owned(),
+                    token: None,
+                    home: None,
+                    provider: None,
+                },
+                Seen {
+                    profile: "work".to_owned(),
+                    token: None,
+                    home: None,
+                    provider: None,
+                },
+            ],
+            "captured process values feed the default profile only"
+        );
+        let names: Vec<&str> = catalogs.iter().map(|c| c.profile.name.as_str()).collect();
+        assert_eq!(names, ["default", "ops", "work"]);
+        assert_eq!(catalogs[0].bindings.len(), 1);
+        assert_eq!(catalogs[0].bindings["telegram"].account, "111");
+        assert!(catalogs[0].registry.contains("telegram"));
+        for named in &catalogs[1..] {
+            assert!(
+                named.bindings.is_empty(),
+                "{} inherited a bot",
+                named.profile.name
+            );
+            assert!(named.registry.is_empty());
+        }
+    }
+
+    #[test]
+    fn factory_named_profile_uses_its_own_env_file_only() {
+        let root = tempfile::tempdir().expect("root");
+        let work = tempfile::tempdir().expect("work");
+        std::fs::write(
+            work.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=222:work-file-secret\n",
+        )
+        .expect("env");
+        take_seen();
+        let catalogs = collect(
+            vec![
+                profile("default", root.path()),
+                profile("work", work.path()),
+            ],
+            &process_env(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .expect("collect");
+        let seen = take_seen();
+        assert_eq!(seen[1].token.as_deref(), Some("222:work-file-secret"));
+        assert_eq!(seen[1].home, None, "no inherited home channel");
+        assert_eq!(seen[1].provider, None, "no inherited provider key");
+        assert_eq!(catalogs[1].bindings["telegram"].account, "222");
+    }
+
+    #[test]
+    fn factory_isolated_secrets_default_keeps_process_and_file_layers() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(root.path().join(".env"), "TELEGRAM_HOME_CHANNEL=-100999\n").expect("env");
+        let default = isolated_secrets(&profile("default", root.path()), &process_env());
+        assert_eq!(
+            default.get("TELEGRAM_BOT_TOKEN"),
+            Some("111:default-process-secret")
+        );
+        assert_eq!(
+            default.get("TELEGRAM_HOME_CHANNEL"),
+            Some("-100111"),
+            "explicit process env still wins for the default profile"
+        );
+        let named = isolated_secrets(&profile("work", root.path()), &process_env());
+        assert_eq!(named.get("TELEGRAM_BOT_TOKEN"), None);
+        assert_eq!(named.get("OPENAI_API_KEY"), None);
+        assert_eq!(named.get("TELEGRAM_HOME_CHANNEL"), Some("-100999"));
+    }
+
+    #[test]
+    fn factory_duplicate_account() {
+        let root = tempfile::tempdir().expect("root");
+        let work = tempfile::tempdir().expect("work");
+        std::fs::write(
+            work.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=111:copied-into-work\n",
+        )
+        .expect("env");
+        STARTS.with(|s| s.set(0));
+        let err = collect(
+            vec![
+                profile("default", root.path()),
+                profile("work", work.path()),
+            ],
+            &process_env(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .err()
+        .expect("duplicate account rejected");
+        assert_eq!(err, ERR_DUPLICATE_ACCOUNT);
+        assert!(!err.contains("111"), "no account or token in diagnostics");
+        assert_eq!(STARTS.with(Cell::get), 0, "rejected before any start");
+        take_seen();
+    }
+
+    #[test]
+    fn factory_same_account_on_different_platforms_is_allowed() {
+        fn other(_boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+            Ok(Some(binding("other", "111")))
+        }
+        let root = tempfile::tempdir().expect("root");
+        let catalogs = collect(
+            vec![profile("default", root.path())],
+            &process_env(),
+            &[
+                ("telegram", fake_telegram as Factory),
+                ("other", other as Factory),
+            ],
+        )
+        .expect("collect");
+        assert_eq!(catalogs[0].registry.platforms(), ["other", "telegram"]);
+        take_seen();
+    }
+
+    #[test]
+    fn factory_absent() {
+        let root = tempfile::tempdir().expect("root");
+        let catalogs = collect(
+            vec![profile("default", root.path())],
+            &ProcessEnvSnapshot::default(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .expect("collect");
+        assert_eq!(catalogs.len(), 1);
+        assert!(catalogs[0].bindings.is_empty(), "disabled platform omitted");
+        assert!(!catalogs[0].registry.contains("telegram"));
+        take_seen();
+
+        let empty = collect(
+            vec![profile("default", root.path())],
+            &process_env(),
+            FACTORIES,
+        )
+        .expect("collect with no factories");
+        assert!(empty[0].bindings.is_empty());
+    }
+
+    #[test]
+    fn factory_key_must_match_adapter_platform() {
+        let root = tempfile::tempdir().expect("root");
+        let err = collect(
+            vec![profile("default", root.path())],
+            &process_env(),
+            &[("slack", mismatched as Factory)],
+        )
+        .err()
+        .expect("mismatch rejected");
+        assert_eq!(err, ERR_PLATFORM_MISMATCH);
+    }
+
+    #[test]
+    fn factory_rejects_blank_account_and_factory_errors() {
+        let root = tempfile::tempdir().expect("root");
+        let profiles = || vec![profile("default", root.path())];
+        let err = collect(profiles(), &process_env(), &[("telegram", blank_account)])
+            .err()
+            .expect("blank account");
+        assert_eq!(err, ERR_EMPTY_ACCOUNT);
+        let err = collect(profiles(), &process_env(), &[("telegram", failing)])
+            .err()
+            .expect("factory error");
+        assert_eq!(err, "telegram: token is malformed");
+    }
+
+    #[test]
+    fn factory_rejects_route_collisions() {
+        let root = tempfile::tempdir().expect("root");
+        let other = tempfile::tempdir().expect("other");
+        let err = collect(
+            vec![
+                profile("default", root.path()),
+                profile("default", other.path()),
+            ],
+            &ProcessEnvSnapshot::default(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .err()
+        .expect("duplicate profile");
+        assert_eq!(err, ERR_DUPLICATE_PROFILE);
+        let err = collect(
+            vec![profile("default", root.path())],
+            &ProcessEnvSnapshot::default(),
+            &[
+                ("telegram", fake_telegram as Factory),
+                ("telegram", fake_telegram as Factory),
+            ],
+        )
+        .err()
+        .expect("duplicate factory key");
+        assert_eq!(err, ERR_DUPLICATE_FACTORY);
+        let err = collect(
+            vec![profile("default", root.path())],
+            &ProcessEnvSnapshot::default(),
+            &[("Tele/gram", fake_telegram as Factory)],
+        )
+        .err()
+        .expect("unsafe factory key");
+        assert_eq!(err, ERR_FACTORY_KEY);
+        let err = collect(
+            vec![profile("../x", root.path())],
+            &ProcessEnvSnapshot::default(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .err()
+        .expect("unsafe profile name");
+        assert_eq!(err, ERR_PROFILE_NAME);
+        take_seen();
+    }
+
+    #[test]
+    fn factory_invalid_config_is_rejected_not_ignored() {
+        let root = tempfile::tempdir().expect("root");
+        for bad in ["platforms: [unclosed\n", "- just\n- a list\n", "42\n"] {
+            std::fs::write(root.path().join("config.yaml"), bad).expect("config");
+            take_seen();
+            let err = collect(
+                vec![profile("default", root.path())],
+                &process_env(),
+                &[("telegram", fake_telegram as Factory)],
+            )
+            .err()
+            .expect("invalid config rejected");
+            assert_eq!(err, ERR_CONFIG, "config {bad:?}");
+            assert!(take_seen().is_empty(), "no factory ran on {bad:?}");
+        }
+        std::fs::write(root.path().join("config.yaml"), "  \n").expect("config");
+        collect(
+            vec![profile("default", root.path())],
+            &process_env(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .expect("blank config reads as absent");
+        take_seen();
+    }
+
+    #[test]
+    fn factory_boot_carries_the_profile_config() {
+        fn reads_config(boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+            let enabled = boot
+                .config
+                .pointer("/platforms/telegram/enabled")
+                .and_then(serde_json::Value::as_bool);
+            Ok((enabled == Some(true)).then(|| binding("telegram", "7")))
+        }
+        let root = tempfile::tempdir().expect("root");
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "platforms:\n  telegram:\n    enabled: true\n",
+        )
+        .expect("config");
+        let catalogs = collect(
+            vec![profile("default", root.path())],
+            &ProcessEnvSnapshot::default(),
+            &[("telegram", reads_config as Factory)],
+        )
+        .expect("collect");
+        assert_eq!(catalogs[0].bindings["telegram"].account, "7");
+    }
+
+    #[test]
+    fn factory_dm_rule_resolution() {
+        let doc = |yaml: &str| hermes_yaml::parse_yaml_to_value(yaml).expect("yaml");
+        assert_eq!(
+            dm_rule(&serde_json::Value::Null, "telegram", false),
+            Ok(DmRule::Pair)
+        );
+        assert_eq!(
+            dm_rule(&serde_json::Value::Null, "telegram", true),
+            Ok(DmRule::Ignore)
+        );
+        let platform_wins = doc(
+            "unauthorized_dm_behavior: ignore\nplatforms:\n  telegram:\n    extra:\n      unauthorized_dm_behavior: decline\n",
+        );
+        assert_eq!(
+            dm_rule(&platform_wins, "telegram", false),
+            Ok(DmRule::Decline)
+        );
+        let global = doc("unauthorized_dm_behavior: decline\n");
+        assert_eq!(dm_rule(&global, "telegram", false), Ok(DmRule::Decline));
+        let policy = doc("platforms:\n  telegram:\n    extra:\n      dm_policy: pairing\n");
+        assert_eq!(dm_rule(&policy, "telegram", true), Ok(DmRule::Pair));
+        let typo =
+            doc("platforms:\n  telegram:\n    extra:\n      unauthorized_dm_behavior: maybe\n");
+        assert_eq!(dm_rule(&typo, "telegram", false), Err(ERR_DM_RULE));
+        let wrong_type = doc("unauthorized_dm_behavior: 3\n");
+        assert_eq!(dm_rule(&wrong_type, "telegram", false), Err(ERR_DM_RULE));
+    }
+}

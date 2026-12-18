@@ -64,6 +64,7 @@ pub mod kanban_tick_report;
 pub mod kanban_worker_log;
 pub mod kanban_workspace;
 pub mod pid_lock;
+pub mod platforms;
 pub mod serve;
 pub mod state;
 pub mod supervisor;

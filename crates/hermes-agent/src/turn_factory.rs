@@ -221,7 +221,8 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// image/video handlers receive them only as resolved endpoint
 /// config, never values at dispatch), plus
 /// `HERMES_NO_TERMINAL_TOOL` (terminal registration) and
-/// `SUDO_PASSWORD` (sudo-stdin presence). Only these are captured
+/// `SUDO_PASSWORD` (sudo-stdin presence). Only these and
+/// [`MESSAGING_ENV_KEYS`] are captured
 /// into a [`ProcessEnvSnapshot`]: the daemon holds other variables
 /// (tokens for unrelated surfaces) in the real process env only,
 /// never copied into per-profile secret snapshots. Capturing the
@@ -262,6 +263,33 @@ pub const CAPTURED_ENV_KEYS: [&str; 31] = [
     "KREA_API_KEY",
 ];
 
+/// Messaging settings the daemon's platform factories read, captured
+/// in the same startup snapshot as [`CAPTURED_ENV_KEYS`] (a separate
+/// slice so that list keeps its order and length). They reach only
+/// the default profile: the daemon gives named profiles an isolated
+/// snapshot, so a shell bot token can never start a second bot. Python
+/// also reads `TELEGRAM_WEBHOOK_HOST` and `TELEGRAM_WEBHOOK_PORT`; the
+/// daemon serves webhooks on its own gateway listener, so they are
+/// deliberately not captured.
+pub const MESSAGING_ENV_KEYS: [&str; 16] = [
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_WEBHOOK_URL",
+    "TELEGRAM_WEBHOOK_SECRET",
+    "TELEGRAM_ALLOWED_USERS",
+    "TELEGRAM_GROUP_ALLOWED_USERS",
+    "TELEGRAM_GROUP_ALLOWED_CHATS",
+    "GATEWAY_ALLOWED_USERS",
+    "TELEGRAM_ALLOW_ALL_USERS",
+    "GATEWAY_ALLOW_ALL_USERS",
+    "TELEGRAM_REQUIRE_MENTION",
+    "TELEGRAM_FREE_RESPONSE_CHATS",
+    "TELEGRAM_REPLY_TO_MODE",
+    "TELEGRAM_HOME_CHANNEL",
+    "TELEGRAM_HOME_CHANNEL_NAME",
+    "TELEGRAM_HOME_CHANNEL_THREAD_ID",
+    "HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS",
+];
+
 /// Captured value for one key: `Some(value)` when readable UTF-8,
 /// `Some("")` when the variable is present but not UTF-8, `None`
 /// when unset. The empty sentinel preserves the pre-snapshot
@@ -295,13 +323,21 @@ pub struct ProcessEnvSnapshot {
 }
 
 impl ProcessEnvSnapshot {
-    /// Capture the [`CAPTURED_ENV_KEYS`] currently set in the
-    /// process environment. A present-but-non-UTF8 value captures
-    /// as set-but-empty (see `captured_value`), never as unset.
+    /// Capture the [`CAPTURED_ENV_KEYS`] and [`MESSAGING_ENV_KEYS`]
+    /// currently set in the process environment. A
+    /// present-but-non-UTF8 value captures as set-but-empty (see
+    /// `captured_value`), never as unset.
     pub fn capture() -> Self {
+        Self::capture_with(captured_value)
+    }
+
+    /// [`Self::capture`] over an explicit lookup, so the key set is
+    /// testable without touching the real process environment.
+    fn capture_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let vars = CAPTURED_ENV_KEYS
             .iter()
-            .filter_map(|key| captured_value(key).map(|v| ((*key).to_owned(), v)))
+            .chain(MESSAGING_ENV_KEYS.iter())
+            .filter_map(|key| lookup(key).map(|v| ((*key).to_owned(), v)))
             .collect();
         Self { vars }
     }
@@ -14475,6 +14511,38 @@ fallback_providers:
         assert!(CAPTURED_ENV_KEYS.contains(&"DEEPINFRA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KREA_API_KEY"));
         assert_eq!(CAPTURED_ENV_KEYS.len(), 31);
+    }
+
+    #[test]
+    fn snapshot_captures_messaging_keys_beside_the_resolution_keys() {
+        // Every messaging name is captured once at startup, alongside
+        // (never instead of) the resolution keys; nothing else is.
+        for key in MESSAGING_ENV_KEYS {
+            assert!(
+                !CAPTURED_ENV_KEYS.contains(&key),
+                "{key} listed in both slices"
+            );
+        }
+        let snapshot = ProcessEnvSnapshot::capture_with(|key| match key {
+            "TELEGRAM_BOT_TOKEN" => Some("1:t".to_owned()),
+            "HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS" => Some("2.5".to_owned()),
+            "OPENAI_API_KEY" => Some("sk".to_owned()),
+            "TELEGRAM_WEBHOOK_PORT" | "SLACK_BOT_TOKEN" => Some("uncaptured".to_owned()),
+            _ => None,
+        });
+        assert_eq!(snapshot.get("TELEGRAM_BOT_TOKEN"), Some("1:t"));
+        assert_eq!(
+            snapshot.get("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS"),
+            Some("2.5")
+        );
+        assert_eq!(snapshot.get("OPENAI_API_KEY"), Some("sk"));
+        assert_eq!(snapshot.get("TELEGRAM_WEBHOOK_PORT"), None);
+        assert_eq!(snapshot.get("SLACK_BOT_TOKEN"), None);
+        assert_eq!(
+            snapshot.vars.len(),
+            3,
+            "only listed names enter the snapshot"
+        );
     }
 
     #[test]
