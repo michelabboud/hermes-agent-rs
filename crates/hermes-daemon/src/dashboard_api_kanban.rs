@@ -55,6 +55,7 @@ use hermes_kanban::{KanbanDb, KanbanError};
 use serde_json::{Map, Value, json};
 
 pub mod attachments;
+pub mod aux;
 pub mod boards;
 pub mod create;
 pub mod edit;
