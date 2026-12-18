@@ -34,6 +34,7 @@ pub mod dist;
 pub mod error;
 pub mod extract;
 pub mod install;
+pub mod managed;
 pub mod manifest;
 pub mod native_bundle;
 // systemd and launchd only exist on Unix; the module leans on Unix
