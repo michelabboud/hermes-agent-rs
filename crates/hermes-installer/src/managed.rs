@@ -13,6 +13,7 @@
 //! | `selection.json` | `{"schema":1,"current":{..},"previous":{..}\|null}` — the active release |
 //! | `bin/hermes-agent[.exe]` | the stable launcher, copied once from the first activated release |
 //! | `launcher.sha256` | lowercase sha256 of the stable launcher, recorded before it is installed |
+//! | `remove.json` | the removal journal, present only while a removal runs or was interrupted |
 //!
 //! Safety model:
 //! - [`ManagedInstall::lock`] refuses relative prefixes, `..`
@@ -65,6 +66,15 @@
 //!   is the integrity gate, and the prefix is private to its owner.
 //! - Selections hold only generation identities; old generations are
 //!   retained until uninstall.
+//!
+//! Removal (`managed_remove.rs`, see [`preview_remove`] and
+//! [`ManagedInstall::remove`]) deletes only files it can prove are
+//! ours — known prefix files and the files listed by each generation's
+//! own manifest, every one hash-checked — journaled in `remove.json`
+//! so an interrupted removal resumes. While that journal exists,
+//! staging, activation and rollback refuse. Unknown files, edited
+//! files and the data root are never deleted; `owner.json` and the
+//! lock file stay as the empty-install marker.
 
 use crate::error::{InstallerError, InstallerResult};
 use crate::install::{InstallPlan, InstallReceipt, install};
@@ -80,6 +90,11 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+// Removal lives beside the locked install state it must respect.
+#[path = "managed_remove.rs"]
+mod remove;
+pub use remove::{REMOVE_JOURNAL_MAX_BYTES, preview_remove, retained_entries};
 
 /// Ownership marker file name, directly under the prefix.
 pub const OWNER_MARKER: &str = "owner.json";
@@ -104,6 +119,9 @@ pub const SELECTION_MAX_BYTES: u64 = 4096;
 pub const SELECTION_SCHEMA: u32 = 1;
 /// Recorded digest of the stable launcher, directly under the prefix.
 pub const LAUNCHER_DIGEST_NAME: &str = "launcher.sha256";
+/// The removal journal, directly under the prefix; present only while
+/// a removal runs or after one was interrupted.
+pub const REMOVE_JOURNAL_NAME: &str = "remove.json";
 /// The exact error text when there is nothing to roll back to.
 pub const NO_PREVIOUS_RELEASE: &str = "no previous managed release";
 
@@ -582,8 +600,25 @@ impl ManagedInstall {
         refuse_links_below(&self.prefix)
     }
 
-    /// [`Self::recheck_paths`] plus a marker that still names us.
+    /// [`Self::recheck_marker`], and no removal in progress: staging,
+    /// activation and rollback refuse while `remove.json` exists, so
+    /// nothing is published into a prefix that is being taken apart.
     fn recheck_owned(&self) -> InstallerResult<()> {
+        self.recheck_marker()?;
+        if path_exists(&self.prefix.join(REMOVE_JOURNAL_NAME))? {
+            return Err(refuse(
+                &self.prefix,
+                &format!(
+                    "has a removal in progress ({REMOVE_JOURNAL_NAME}); finish the removal \
+                     before staging or activating a release"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::recheck_paths`] plus a marker that still names us.
+    fn recheck_marker(&self) -> InstallerResult<()> {
         self.recheck_paths()?;
         match classify(&self.prefix)? {
             PrefixState::Owned => Ok(()),
@@ -1902,15 +1937,15 @@ mod tests {
     /// A target whose binary names match this host's, so the stable
     /// launcher and the launch path line up on every platform.
     #[cfg(windows)]
-    const HOST_TARGET: &str = "x86_64-pc-windows-msvc";
+    pub(super) const HOST_TARGET: &str = "x86_64-pc-windows-msvc";
     #[cfg(not(windows))]
-    const HOST_TARGET: &str = LINUX;
-    const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
-    const V1: &str = "0.19.37";
-    const V2: &str = "0.19.38";
+    pub(super) const HOST_TARGET: &str = LINUX;
+    pub(super) const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
+    pub(super) const V1: &str = "0.19.37";
+    pub(super) const V2: &str = "0.19.38";
 
     /// A valid native bundle for this host with chosen binary bytes.
-    fn host_bundle(version: &str, agent: &[u8], launcher: &[u8]) -> Vec<u8> {
+    pub(super) fn host_bundle(version: &str, agent: &[u8], launcher: &[u8]) -> Vec<u8> {
         let release =
             format!("{{\"schema\":1,\"version\":\"{version}\",\"target\":\"{HOST_TARGET}\"}}");
         let files: Vec<(String, Vec<u8>, bool)> = vec![
@@ -1950,7 +1985,7 @@ mod tests {
         write_bundle_zip(&entries).expect("zip")
     }
 
-    fn stage_host(
+    pub(super) fn stage_host(
         managed: &ManagedInstall,
         version: &str,
         agent: &[u8],
@@ -1963,7 +1998,7 @@ mod tests {
             .expect("stage host bundle")
     }
 
-    fn agent_of(prefix: &Path, generation: &Generation) -> PathBuf {
+    pub(super) fn agent_of(prefix: &Path, generation: &Generation) -> PathBuf {
         generation_path(prefix, generation)
             .expect("generation path")
             .join(PAYLOAD_NAME)
@@ -1971,14 +2006,14 @@ mod tests {
             .join(format!("hermes-agent{EXE}"))
     }
 
-    fn err_text<T: std::fmt::Debug>(result: InstallerResult<T>) -> String {
+    pub(super) fn err_text<T: std::fmt::Debug>(result: InstallerResult<T>) -> String {
         match result {
             Err(err) => err.to_string(),
             Ok(value) => panic!("expected an error, got {value:?}"),
         }
     }
 
-    fn fresh_prefix() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn fresh_prefix() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let root = tempfile::tempdir().expect("tempdir");
         let base = fs::canonicalize(root.path()).expect("canonical");
         let data = base.join("data");
