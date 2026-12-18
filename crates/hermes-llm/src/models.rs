@@ -714,6 +714,21 @@ fn curated_listing(
     }
 }
 
+/// Bare model ids of the curated, offline inventory for one provider
+/// slug, in listing order: the built-in list for `openai`,
+/// `anthropic` and `openai-codex` (and their aliases), otherwise the
+/// caller's own `current_model` alone (the one id config names for a
+/// provider with no built-in catalog). Never performs I/O, so a
+/// caller that must stay offline (a dashboard picker for a provider
+/// with a custom endpoint) can use it where [`list_provider_models`]
+/// would contact the network. The result is empty for a provider with
+/// no built-in list and no usable current model.
+pub fn curated_model_ids(provider_slug: &str, current_model: &str) -> Vec<String> {
+    let slug = provider_slug.trim().to_lowercase();
+    let (_, models, _) = curated_listing(&slug, current_model);
+    models.into_iter().map(|model| model.id).collect()
+}
+
 /// Fail-soft assembly: a live failure reason replaces the curated
 /// notice with `(live list unavailable: <reason>)`; the curated
 /// models are returned unchanged.
@@ -1249,6 +1264,37 @@ mod tests {
 
     fn ids(listing: &ModelListing) -> Vec<&str> {
         listing.models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn curated_model_ids_are_offline_ids_in_listing_order() {
+        // Native providers: the built-in ids, aliases and case folded.
+        let anthropic: Vec<String> = ANTHROPIC_CURATED_MODELS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_eq!(curated_model_ids("anthropic", ""), anthropic);
+        assert_eq!(curated_model_ids("  Claude ", "ignored"), anthropic);
+        let openai: Vec<String> = OPENAI_CURATED_MODELS
+            .iter()
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
+        assert_eq!(curated_model_ids("openai", "gpt-4o"), openai);
+        assert_eq!(
+            curated_model_ids("codex", ""),
+            CODEX_CURATED_MODELS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect::<Vec<_>>()
+        );
+        // No built-in catalog: only the configured current model.
+        assert_eq!(
+            curated_model_ids("my-gateway", " team-model "),
+            vec!["team-model".to_owned()]
+        );
+        // ... and nothing when there is no usable current model.
+        assert!(curated_model_ids("my-gateway", "").is_empty());
+        assert!(curated_model_ids("my-gateway", "   ").is_empty());
     }
 
     #[test]

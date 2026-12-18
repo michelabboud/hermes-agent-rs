@@ -1766,6 +1766,149 @@ pub async fn get_model_info(State(state): State<DashboardState>, uri: axum::http
     .into_response()
 }
 
+/// The configured model and the effective provider slug for one
+/// profile's config: the provider is `model.provider`, else inferred
+/// from the model's prefix, else openai — the resolution the TUI
+/// picker and the CLI `model` command use. Shared by the dashboard
+/// picker and the kanban curated model options.
+pub(crate) fn current_model_and_effective_provider(
+    home: &Path,
+    config: &Value,
+) -> (String, String) {
+    let (current_model, _configured_provider, _) = model_fields(config);
+    let effective = hermes_agent::turn_factory::effective_model_provider_at(home, &current_model);
+    (current_model, effective)
+}
+
+/// Whether a registry provider has key material in the process
+/// environment or the profile's own `.env` (names only; a value never
+/// leaves this function).
+fn registry_provider_configured(
+    profile: &hermes_providers::ProviderProfile,
+    env_file: &BTreeMap<String, String>,
+) -> bool {
+    profile.env_vars.iter().any(|name| {
+        std::env::var(name).is_ok_and(|v| !v.is_empty())
+            || env_file.get(name).is_some_and(|v| !v.is_empty())
+    })
+}
+
+/// Whether one of the three built-in wires has a usable credential
+/// in this profile (process env, profile `.env`, or the Codex OAuth
+/// store). Local reads only; no refresh, no network.
+fn native_provider_authenticated(
+    home: &Path,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+    slug: &str,
+) -> bool {
+    use hermes_agent::turn_factory::{
+        JUDGE_ANTHROPIC_KEY_ENVS, JUDGE_OPENAI_KEY_ENVS, codex_oauth_key, judge_env_key,
+    };
+    match slug {
+        "anthropic" | "claude" => judge_env_key(&JUDGE_ANTHROPIC_KEY_ENVS, secrets).is_some(),
+        "openai" => judge_env_key(&JUDGE_OPENAI_KEY_ENVS, secrets).is_some(),
+        "openai-codex" | "codex" => codex_oauth_key(home).is_some(),
+        _ => false,
+    }
+}
+
+/// Built-in providers the curated inventory adds when they have a
+/// credential, after the registry rows and the effective provider.
+const CURATED_BUILTIN_PROVIDERS: [&str; 3] = ["openai", "anthropic", "openai-codex"];
+
+/// One provider of the curated, offline model inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CuratedProviderOptions {
+    pub slug: String,
+    pub label: String,
+    /// Bare model ids, in the provider's curated order.
+    pub models: Vec<String>,
+}
+
+/// The configured model with a leading `<provider>/` route prefix
+/// removed, so it reads as the bare id the provider itself serves.
+fn bare_model_for_provider(model: &str, provider: &str) -> String {
+    let model = model.trim();
+    let prefix = format!("{}/", provider.to_ascii_lowercase());
+    if model.len() > prefix.len() && model[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        model[prefix.len()..].to_owned()
+    } else {
+        model.to_owned()
+    }
+}
+
+/// Provider/model inventory for one profile in **pure curated mode**:
+/// built from `config.yaml`, the profile `.env`, the process
+/// environment and the built-in curated lists only. It never
+/// contacts a provider, custom endpoint or catalog, so a configured
+/// `model.base_url` is never dereferenced, and no credential value
+/// enters the result.
+///
+/// Providers, in order: registry providers with key material (sorted
+/// by name), the effective provider (always kept so the saved
+/// selection stays visible), then the built-in `openai`, `anthropic`
+/// and `openai-codex` wires that have a credential. A provider with
+/// no model ids is omitted. The effective provider's configured model
+/// is listed for it: a custom model comes from config, never from
+/// discovery.
+///
+/// `Err` carries a one-line reason (an unreadable `config.yaml`).
+pub(crate) fn curated_model_inventory_at(
+    home: &Path,
+) -> Result<Vec<CuratedProviderOptions>, String> {
+    let config = read_config_file(home)
+        .map_err(|response| format!("config.yaml unreadable ({})", response.status()))?;
+    let (current_model, effective_slug) = current_model_and_effective_provider(home, &config);
+    let env_file = read_env_file(home);
+    let secrets = hermes_agent::turn_factory::ProfileSecrets::load_from_process_env(home, None);
+    let registry = hermes_providers::ProviderRegistry::new();
+
+    let mut rows: Vec<CuratedProviderOptions> = Vec::new();
+    let mut push = |slug: &str, label: &str| {
+        if rows.iter().any(|row| row.slug == slug) {
+            return;
+        }
+        let current = if slug == effective_slug {
+            bare_model_for_provider(&current_model, slug)
+        } else {
+            String::new()
+        };
+        let mut models = hermes_llm::models::curated_model_ids(slug, &current);
+        // The saved model stays selectable on a provider that has a
+        // built-in list but does not curate that exact id.
+        if !models.is_empty() && !current.is_empty() && !models.contains(&current) {
+            models.push(current);
+        }
+        if models.is_empty() {
+            return;
+        }
+        let label = if label.trim().is_empty() { slug } else { label };
+        rows.push(CuratedProviderOptions {
+            slug: slug.to_owned(),
+            label: label.to_owned(),
+            models,
+        });
+    };
+    for profile in registry.listed() {
+        if registry_provider_configured(&profile, &env_file) {
+            push(&profile.name, &profile.display_name);
+        }
+    }
+    let effective_label = registry
+        .listed()
+        .into_iter()
+        .find(|profile| profile.name == effective_slug)
+        .map(|profile| profile.display_name)
+        .unwrap_or_default();
+    push(&effective_slug, &effective_label);
+    for slug in CURATED_BUILTIN_PROVIDERS {
+        if native_provider_authenticated(home, &secrets, slug) {
+            push(slug, "");
+        }
+    }
+    Ok(rows)
+}
+
 pub async fn get_model_options(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -1776,12 +1919,10 @@ pub async fn get_model_options(
         Err(e) => return e,
     };
     let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
-    let (current_model, _configured_provider, _) = model_fields(&config);
     // Effective provider (config `model.provider`, else prefix
     // inferred, else openai) — the same resolution the TUI picker
     // and CLI `model` command use.
-    let effective_slug =
-        hermes_agent::turn_factory::effective_model_provider_at(&home, &current_model);
+    let (current_model, effective_slug) = current_model_and_effective_provider(&home, &config);
     let env_file = read_env_file(&home);
     let include_unconfigured = uri
         .query()
@@ -1796,10 +1937,7 @@ pub async fn get_model_options(
     let registry = hermes_providers::ProviderRegistry::new();
     let mut providers = Vec::new();
     for profile in registry.listed() {
-        let configured = profile.env_vars.iter().any(|name| {
-            std::env::var(name).is_ok_and(|v| !v.is_empty())
-                || env_file.get(name).is_some_and(|v| !v.is_empty())
-        });
+        let configured = registry_provider_configured(&profile, &env_file);
         if !configured && (!include_unconfigured || explicit_only) {
             continue;
         }
@@ -1843,28 +1981,11 @@ pub async fn get_model_options(
     let listing_home = home.clone();
     let listing_model = current_model.clone();
     let listings = tokio::task::spawn_blocking(move || {
-        use hermes_agent::turn_factory::{
-            JudgeWire, ProfileSecrets, effective_model_provider_at, judge_env_key,
-        };
+        use hermes_agent::turn_factory::{JudgeWire, ProfileSecrets, effective_model_provider_at};
         type ListingAuth = (hermes_llm::ModelListing, bool);
         let secrets = ProfileSecrets::load_from_process_env(&listing_home, None);
-        let authenticated_for = |slug: &str| -> bool {
-            match slug {
-                "anthropic" | "claude" => judge_env_key(
-                    &hermes_agent::turn_factory::JUDGE_ANTHROPIC_KEY_ENVS,
-                    &secrets,
-                )
-                .is_some(),
-                "openai" => {
-                    judge_env_key(&hermes_agent::turn_factory::JUDGE_OPENAI_KEY_ENVS, &secrets)
-                        .is_some()
-                }
-                "openai-codex" | "codex" => {
-                    hermes_agent::turn_factory::codex_oauth_key(&listing_home).is_some()
-                }
-                _ => false,
-            }
-        };
+        let authenticated_for =
+            |slug: &str| -> bool { native_provider_authenticated(&listing_home, &secrets, slug) };
         let wire_base_key = |slug: &str| -> Option<(String, Option<String>)> {
             let wire = match slug {
                 "anthropic" | "claude" => JudgeWire::Anthropic,
