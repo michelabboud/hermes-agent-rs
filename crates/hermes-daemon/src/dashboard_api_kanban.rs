@@ -53,6 +53,7 @@ use hermes_kanban::{KanbanDb, KanbanError};
 use serde_json::{Map, Value, json};
 
 pub mod boards;
+pub mod create;
 pub mod read;
 pub mod wire;
 
@@ -317,6 +318,7 @@ pub fn routes() -> Router<DashboardState> {
         .route(CONFIG_PATH, get(get_config))
         .merge(read::routes())
         .merge(boards::routes())
+        .merge(create::routes())
 }
 
 #[cfg(test)]
