@@ -6,7 +6,9 @@
 //! `grants`); this module carries the inbox and route verbs, the
 //! delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
 //! `recover`, the route-scoped model and settings, the per-platform
-//! homes, and the compare-and-set `adopt`.
+//! homes, the compare-and-set `adopt`, and the exact-call approval
+//! grants (`grant`, `granted`), keyed by a call fingerprint, never the
+//! call's arguments.
 //!
 //! Every verb opens one short connection, runs one `BEGIN IMMEDIATE`
 //! transaction and closes it; async callers wrap a call in
@@ -92,6 +94,9 @@ pub const MAX_JSON_BYTES: usize = 64 * 1024;
 
 /// Largest receipt, model name or session id accepted.
 const MAX_TOKEN_BYTES: usize = 1024;
+
+/// Length of a grant fingerprint: a SHA-256 digest in hex.
+const FINGERPRINT_HEX_LEN: usize = 64;
 
 /// Settings a route carries after creation or reset.
 const DEFAULT_SETTINGS: &str = "{}";
@@ -542,6 +547,42 @@ impl Mailbox {
         })
     }
 
+    /// Record that user `u` of route `k` approved the exact call
+    /// `fingerprint` for `scope`.
+    ///
+    /// `fingerprint` is the lowercase hex SHA-256 the daemon derives from
+    /// the tool name and canonical arguments; raw arguments never reach
+    /// this table, and anything that is not such a digest is refused.
+    /// `scope` is the session id for a session grant or `"always"` for a
+    /// persistent one. Recording an existing grant again is a no-op.
+    /// Callers persist a grant only after the choice was accepted by the
+    /// waiting call.
+    pub fn grant(&self, k: &str, u: &str, fingerprint: &str, scope: &str) -> StoreResult<()> {
+        validate_grant(k, u, fingerprint, scope)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO grants(k, u, fingerprint, scope) VALUES (?1, ?2, ?3, ?4)",
+                params![k, u, fingerprint, scope],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether [`Mailbox::grant`] recorded exactly `(k, u, fingerprint,
+    /// scope)`. Every column must match: a grant never covers another
+    /// route, user, call or scope.
+    pub fn granted(&self, k: &str, u: &str, fingerprint: &str, scope: &str) -> StoreResult<bool> {
+        validate_grant(k, u, fingerprint, scope)?;
+        self.write(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants \
+                 WHERE k = ?1 AND u = ?2 AND fingerprint = ?3 AND scope = ?4)",
+                params![k, u, fingerprint, scope],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// A fresh verified connection to this mailbox's file, bound to the
     /// identity recorded at [`Mailbox::open`].
     pub(crate) fn connection(&self) -> StoreResult<Connection> {
@@ -611,6 +652,23 @@ fn validate_token(label: &str, value: &str, max: usize) -> StoreResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Validate the four columns of a grant: K, a user token, a SHA-256
+/// hex fingerprint and a scope token. Messages never echo the values.
+fn validate_grant(k: &str, u: &str, fingerprint: &str, scope: &str) -> StoreResult<()> {
+    validate_composite("key", k, KEY_ARITY)?;
+    validate_token("grant user", u, MAX_TOKEN_BYTES)?;
+    let is_digest = fingerprint.len() == FINGERPRINT_HEX_LEN
+        && fingerprint
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !is_digest {
+        return Err(invalid(format!(
+            "mailbox grant fingerprint must be {FINGERPRINT_HEX_LEN} lowercase hex characters"
+        )));
+    }
+    validate_token("grant scope", scope, MAX_TOKEN_BYTES)
 }
 
 /// Parse `raw` as a bounded JSON object and return its canonical form.
@@ -1473,6 +1531,61 @@ mod tests {
         assert!(mailbox.enqueue(&k("42"), &i("e"), b"{}", 1).is_err());
         assert!(mailbox.route(&k("42"), false).is_err());
         assert_eq!(file_bytes(&fixture), before);
+    }
+
+    #[test]
+    fn mailbox_grants() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let fp = "a".repeat(64);
+        let other = "b".repeat(64);
+
+        assert!(!mailbox.granted(&k("42"), "u1", &fp, "s1").unwrap());
+        mailbox.grant(&k("42"), "u1", &fp, "s1").unwrap();
+        // Idempotent: a second accepted choice for the same call is one row.
+        mailbox.grant(&k("42"), "u1", &fp, "s1").unwrap();
+        assert!(mailbox.granted(&k("42"), "u1", &fp, "s1").unwrap());
+
+        // Exact match on every column: another scope, user, K or call
+        // is not covered by this grant.
+        assert!(!mailbox.granted(&k("42"), "u1", &fp, "always").unwrap());
+        assert!(!mailbox.granted(&k("42"), "u2", &fp, "s1").unwrap());
+        assert!(!mailbox.granted(&k("43"), "u1", &fp, "s1").unwrap());
+        assert!(!mailbox.granted(&k("42"), "u1", &other, "s1").unwrap());
+
+        mailbox.grant(&k("42"), "u1", &other, "always").unwrap();
+        assert!(mailbox.granted(&k("42"), "u1", &other, "always").unwrap());
+
+        let conn = inspect(&home.path().join(MESSAGING_DB_FILE));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+
+        // Only a SHA-256 hex digest is a fingerprint: raw arguments,
+        // uppercase or short hashes are refused before any write.
+        for bad in [
+            "rm -rf /".to_owned(),
+            "A".repeat(64),
+            "a".repeat(63),
+            "g".repeat(64),
+            String::new(),
+        ] {
+            assert!(mailbox.grant(&k("42"), "u1", &bad, "s1").is_err(), "{bad}");
+            assert!(
+                mailbox.granted(&k("42"), "u1", &bad, "s1").is_err(),
+                "{bad}"
+            );
+        }
+        // Malformed K, blank user and blank or control-laden scope.
+        assert!(mailbox.grant("[\"telegram\"]", "u1", &fp, "s1").is_err());
+        assert!(mailbox.grant(&k("42"), " ", &fp, "s1").is_err());
+        assert!(mailbox.grant(&k("42"), "u1", &fp, "").is_err());
+        assert!(mailbox.grant(&k("42"), "u1", &fp, "s\n1").is_err());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "refused grants write nothing");
     }
 
     #[cfg(unix)]
