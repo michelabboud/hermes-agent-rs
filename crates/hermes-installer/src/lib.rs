@@ -37,6 +37,7 @@ pub mod install;
 pub mod managed;
 pub mod manifest;
 pub mod native_bundle;
+pub mod release;
 // systemd and launchd only exist on Unix; the module leans on Unix
 // inode identity to refuse symlinks and swapped files.
 #[cfg(unix)]
