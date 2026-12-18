@@ -6,7 +6,7 @@
 //! `setMessageReaction`, `getChat` and the multipart uploads make.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -33,6 +33,13 @@ struct Recorded {
 struct StubState {
     requests: tokio::sync::Mutex<Vec<Recorded>>,
     edit_not_modified: AtomicBool,
+    /// Number of upcoming requests answered with a 429 (`retry_after`
+    /// 0 so tests never sleep) before requests succeed again.
+    flood_remaining: AtomicU32,
+    /// Answer every request with a 429.
+    flood_always: AtomicBool,
+    /// Reject any request carrying `message_thread_id` as a vanished topic.
+    thread_gone: AtomicBool,
 }
 
 async fn handle(
@@ -46,11 +53,32 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
+    let has_thread = String::from_utf8_lossy(&body).contains("message_thread_id");
     state.requests.lock().await.push(Recorded {
         method: method.clone(),
         content_type,
         body: body.to_vec(),
     });
+    let flooded = state.flood_always.load(Ordering::SeqCst)
+        || state
+            .flood_remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+    if flooded {
+        return Json(json!({
+            "ok": false,
+            "error_code": 429,
+            "description": "Too Many Requests: retry after 0",
+            "parameters": {"retry_after": 0}
+        }));
+    }
+    if has_thread && state.thread_gone.load(Ordering::SeqCst) {
+        return Json(json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: message thread not found"
+        }));
+    }
     match method.as_str() {
         "editMessageText" if state.edit_not_modified.load(Ordering::SeqCst) => Json(json!({
             "ok": false,
@@ -579,4 +607,219 @@ async fn capabilities_report_all_rich_verbs_and_shutdown_refuses() {
         .expect_err("shut-down adapter refuses");
     assert!(matches!(err, hermes_gateway::AdapterError::Unavailable(_)));
     assert!(state.requests.lock().await.is_empty());
+}
+
+fn text_msg(chat: &str, reply_to: Option<&str>) -> OutboundMessage {
+    OutboundMessage {
+        chat_id: chat.to_owned(),
+        text: "hi".to_owned(),
+        reply_to: reply_to.map(ToOwned::to_owned),
+    }
+}
+
+fn media_msg(chat: &str, source: MediaSource, reply_to: Option<&str>) -> MediaMessage {
+    MediaMessage {
+        chat_id: chat.to_owned(),
+        source,
+        caption: None,
+        file_name: Some("report.pdf".to_owned()),
+        reply_to: reply_to.map(ToOwned::to_owned),
+    }
+}
+
+fn assert_malformed<T: std::fmt::Debug>(
+    result: Result<T, hermes_gateway::AdapterError>,
+    what: &str,
+) {
+    match result {
+        Err(hermes_gateway::AdapterError::Malformed { .. }) => {}
+        other => panic!("{what}: expected Malformed refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_ids_refused_without_request() {
+    let (adapter, state) = setup().await;
+    let route = thread_route("-8", Some("7"));
+
+    // Message ids must be positive integers.
+    for bad in ["0", "-3", "abc", ""] {
+        assert_malformed(
+            adapter.edit_message("555", bad, "x").await,
+            "edit message id",
+        );
+        assert_malformed(
+            adapter.delete_message("555", bad).await,
+            "delete message id",
+        );
+    }
+    // Reply anchors are message ids: invalid ones are refused, never dropped.
+    for bad in ["abc", "0", "-9"] {
+        assert_malformed(
+            adapter.send_to(&route, &text_msg("-8", Some(bad))).await,
+            "send_to reply anchor",
+        );
+        assert_malformed(
+            adapter.send(&text_msg("-8", Some(bad))).await,
+            "send reply anchor",
+        );
+        assert_malformed(
+            adapter
+                .media_to(
+                    &route,
+                    &media_msg(
+                        "-8",
+                        MediaSource::Url("https://example.invalid/a.pdf".to_owned()),
+                        Some(bad),
+                    ),
+                    false,
+                )
+                .await,
+            "media_to url reply anchor",
+        );
+        assert_malformed(
+            adapter
+                .media_to(
+                    &route,
+                    &media_msg("-8", MediaSource::Bytes(b"%PDF".to_vec()), Some(bad)),
+                    false,
+                )
+                .await,
+            "media_to bytes reply anchor",
+        );
+    }
+    // Chat ids: a non-zero integer or an @username, nothing else.
+    for bad in ["0", "abc", "-0", "12 34", "@x"] {
+        assert_malformed(adapter.send(&text_msg(bad, None)).await, "send chat");
+        assert_malformed(adapter.edit_message(bad, "42", "x").await, "edit chat");
+        assert_malformed(adapter.delete_message(bad, "42").await, "delete chat");
+        assert_malformed(adapter.send_typing(bad).await, "legacy typing chat");
+        assert_malformed(
+            adapter.typing_in(&thread_route(bad, Some("7"))).await,
+            "typing_in chat",
+        );
+    }
+    assert!(state.requests.lock().await.is_empty(), "no request sent");
+
+    // Valid forms still go through: negative supergroup id and @username.
+    adapter
+        .send(&text_msg("-1001234567890", None))
+        .await
+        .expect("supergroup id ok");
+    adapter
+        .send(&text_msg("@teamchat", None))
+        .await
+        .expect("username ok");
+    assert_eq!(state.requests.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn rich_verbs_honour_flood_budget_and_keep_topic_on_retry() {
+    let (adapter, state) = setup().await;
+    let route = thread_route("-8", Some("7"));
+
+    // Two 429s then success: edit, typing, answer_callback and the topic
+    // sends each retry in place and finish on the third request.
+    state.flood_remaining.store(2, Ordering::SeqCst);
+    let receipt = adapter
+        .edit_message("555", "42", "again")
+        .await
+        .expect("edit survives flood");
+    assert_eq!(receipt, "999");
+    assert_eq!(state.requests.lock().await.len(), 3);
+    state.requests.lock().await.clear();
+
+    state.flood_remaining.store(2, Ordering::SeqCst);
+    adapter
+        .answer_callback("q1", "ok")
+        .await
+        .expect("callback survives flood");
+    assert_eq!(state.requests.lock().await.len(), 3);
+    state.requests.lock().await.clear();
+
+    state.flood_remaining.store(2, Ordering::SeqCst);
+    adapter
+        .typing_in(&route)
+        .await
+        .expect("typing survives flood");
+    state.flood_remaining.store(2, Ordering::SeqCst);
+    adapter
+        .send_to(&route, &text_msg("-8", Some("9")))
+        .await
+        .expect("topic send survives flood");
+    state.flood_remaining.store(2, Ordering::SeqCst);
+    adapter
+        .media_to(
+            &route,
+            &media_msg("-8", MediaSource::Bytes(b"%PDF".to_vec()), None),
+            false,
+        )
+        .await
+        .expect("topic upload survives flood");
+    let requests = state.requests.lock().await;
+    assert_eq!(requests.len(), 9);
+    for r in requests.iter() {
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("message_thread_id"),
+            "{} retry lost the topic",
+            r.method
+        );
+    }
+    drop(requests);
+    state.requests.lock().await.clear();
+
+    // A flood that never ends stops at the ten-retry cap: 11 requests.
+    state.flood_always.store(true, Ordering::SeqCst);
+    let err = adapter
+        .edit_message("555", "42", "never")
+        .await
+        .expect_err("endless flood is an error");
+    assert!(
+        matches!(err, hermes_gateway::AdapterError::Platform { .. }),
+        "{err:?}"
+    );
+    assert_eq!(state.requests.lock().await.len(), 11);
+}
+
+#[tokio::test]
+async fn topic_failure_is_never_retried_in_parent_chat() {
+    let (adapter, state) = setup().await;
+    let route = thread_route("-8", Some("7"));
+    state.thread_gone.store(true, Ordering::SeqCst);
+
+    let err = adapter
+        .send_to(&route, &text_msg("-8", None))
+        .await
+        .expect_err("vanished topic is an error");
+    assert!(
+        matches!(err, hermes_gateway::AdapterError::Platform { .. }),
+        "{err:?}"
+    );
+    assert!(!format!("{err:?}").contains(DUMMY_TOKEN), "{err:?}");
+    adapter
+        .media_to(
+            &route,
+            &media_msg("-8", MediaSource::Bytes(b"%PDF".to_vec()), None),
+            false,
+        )
+        .await
+        .expect_err("vanished topic fails uploads too");
+    adapter
+        .typing_in(&route)
+        .await
+        .expect_err("vanished topic fails typing");
+
+    let requests = state.requests.lock().await;
+    assert_eq!(
+        requests.len(),
+        3,
+        "one attempt per verb, no parent-chat retry"
+    );
+    for r in requests.iter() {
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("message_thread_id"),
+            "{} attempt was not in the topic",
+            r.method
+        );
+    }
 }

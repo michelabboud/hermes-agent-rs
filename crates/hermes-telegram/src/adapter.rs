@@ -210,15 +210,12 @@ fn thread_for_typing(thread: Option<&str>) -> Result<Option<i64>, AdapterError> 
 }
 
 /// Refuse a route whose chat disagrees with the message chat (or is
-/// empty) before any request is made.
+/// empty or not a valid chat reference) before any request is made.
 fn ensure_route_chat(route_chat: &str, chat_id: &str) -> Result<(), AdapterError> {
     if route_chat.is_empty() || route_chat != chat_id {
-        return Err(AdapterError::Malformed {
-            platform: PLATFORM.to_owned(),
-            detail: "route chat does not match message chat".to_owned(),
-        });
+        return Err(malformed("route chat does not match message chat"));
     }
-    Ok(())
+    chat_id_json(route_chat).map(drop)
 }
 
 /// Percent-decode `%HH` escapes lossily, so a bot token hidden
@@ -367,12 +364,65 @@ fn provider_error(env: &crate::parse::Envelope, token: &str) -> AdapterError {
     }
 }
 
-/// `chat_id` as the Bot API expects it: integer when numeric.
-fn chat_id_json(chat_id: &str) -> Value {
-    match chat_id.parse::<i64>() {
-        Ok(n) => json!(n),
-        Err(_) => json!(chat_id),
+/// Shortest and longest public `@username` body Telegram issues.
+const USERNAME_LEN: std::ops::RangeInclusive<usize> = 5..=32;
+
+fn malformed(detail: &str) -> AdapterError {
+    AdapterError::Malformed {
+        platform: PLATFORM.to_owned(),
+        detail: detail.to_owned(),
     }
+}
+
+/// Validate a chat reference and render it as the Bot API expects:
+/// a non-zero integer (supergroup and channel ids are negative), or a
+/// public `@username`. Anything else is refused before a request, a
+/// lock or any file access, so garbage never reaches the wire.
+fn chat_id_json(chat_id: &str) -> Result<Value, AdapterError> {
+    if let Ok(n) = chat_id.parse::<i64>() {
+        return if n == 0 {
+            Err(malformed("chat_id must not be zero"))
+        } else {
+            Ok(json!(n))
+        };
+    }
+    match chat_id.strip_prefix('@') {
+        Some(name)
+            if USERNAME_LEN.contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            Ok(json!(chat_id))
+        }
+        _ => Err(malformed(
+            "chat_id is neither a non-zero integer nor an @username",
+        )),
+    }
+}
+
+/// A validated chat as multipart form text (integers normalised).
+fn chat_id_form_text(chat_id: &str) -> Result<String, AdapterError> {
+    Ok(match chat_id_json(chat_id)? {
+        Value::String(name) => name,
+        other => other.to_string(),
+    })
+}
+
+/// A Telegram message id: a positive integer.
+fn parse_message_id(message_id: &str) -> Result<i64, AdapterError> {
+    match message_id.parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(malformed("message_id is not a positive integer")),
+    }
+}
+
+/// The reply anchor, when present, is a message id: an invalid one is
+/// refused instead of being silently dropped.
+fn parse_reply_to(reply_to: Option<&str>) -> Result<Option<i64>, AdapterError> {
+    reply_to
+        .map(|id| {
+            parse_message_id(id).map_err(|_| malformed("reply_to is not a positive message id"))
+        })
+        .transpose()
 }
 
 /// Shared state cloned into the polling task.
@@ -792,7 +842,7 @@ impl TelegramAdapter {
         file_name: &str,
         bytes: &[u8],
         caption: Option<&str>,
-        reply_to: Option<&str>,
+        reply_to: Option<i64>,
         thread_id: Option<i64>,
     ) -> Result<Value, AdapterError> {
         let ext = ext_lower(file_name);
@@ -811,10 +861,8 @@ impl TelegramAdapter {
             if let Some(caption) = caption {
                 form = form.text("caption", caption.to_owned());
             }
-            if let Some(reply_to) = reply_to
-                && let Ok(n) = reply_to.parse::<i64>()
-            {
-                form = form.text("reply_to_message_id", n.to_string());
+            if let Some(reply_to) = reply_to {
+                form = form.text("reply_to_message_id", reply_to.to_string());
             }
             if let Some(thread_id) = thread_id {
                 form = form.text("message_thread_id", thread_id.to_string());
@@ -884,6 +932,8 @@ impl TelegramAdapter {
         voice: bool,
         thread_id: Option<i64>,
     ) -> Result<ReceiptId, AdapterError> {
+        let chat = chat_id_json(&msg.chat_id)?;
+        let reply_to = parse_reply_to(msg.reply_to.as_deref())?;
         let caption = caption_clamped(msg.caption.as_deref());
         if let MediaSource::Url(url) = &msg.source {
             if url.trim().is_empty() {
@@ -898,16 +948,14 @@ impl TelegramAdapter {
                 .unwrap_or_else(|| base_name(url.split(['?', '#']).next().unwrap_or(url)));
             let (method, param) = route_media(voice, &ext_lower(&name));
             let mut payload = json!({
-                "chat_id": chat_id_json(&msg.chat_id),
+                "chat_id": chat,
                 param: url,
             });
             if let Some(caption) = &caption {
                 payload["caption"] = json!(caption);
             }
-            if let Some(reply_to) = &msg.reply_to
-                && let Ok(n) = reply_to.parse::<i64>()
-            {
-                payload["reply_to_message_id"] = json!(n);
+            if let Some(reply_to) = reply_to {
+                payload["reply_to_message_id"] = json!(reply_to);
             }
             if let Some(thread_id) = thread_id {
                 payload["message_thread_id"] = json!(thread_id);
@@ -921,11 +969,11 @@ impl TelegramAdapter {
             .upload_media(
                 method,
                 param,
-                &msg.chat_id,
+                &chat_id_form_text(&msg.chat_id)?,
                 &file_name,
                 &bytes,
                 caption.as_deref(),
-                msg.reply_to.as_deref(),
+                reply_to,
                 thread_id,
             )
             .await?;
@@ -933,13 +981,7 @@ impl TelegramAdapter {
     }
 
     fn message_id_json(message_id: &str) -> Result<Value, AdapterError> {
-        message_id
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|_| AdapterError::Malformed {
-                platform: PLATFORM.to_owned(),
-                detail: format!("message_id is not an integer: {message_id:?}"),
-            })
+        parse_message_id(message_id).map(Value::from)
     }
 
     async fn send_inner(
@@ -961,50 +1003,21 @@ impl TelegramAdapter {
                 ),
             });
         }
-        let chat_id_json = match msg.chat_id.parse::<i64>() {
-            Ok(n) => json!(n),
-            Err(_) => json!(msg.chat_id),
-        };
+        let chat = chat_id_json(&msg.chat_id)?;
+        let reply_to = parse_reply_to(msg.reply_to.as_deref())?;
         let mut payload = json!({
-            "chat_id": chat_id_json,
+            "chat_id": chat,
             "text": msg.text,
         });
-        if let Some(reply_to) = &msg.reply_to
-            && let Ok(n) = reply_to.parse::<i64>()
-        {
-            payload["reply_to_message_id"] = json!(n);
+        if let Some(reply_to) = reply_to {
+            payload["reply_to_message_id"] = json!(reply_to);
         }
         if let Some(thread_id) = thread_id {
             payload["message_thread_id"] = json!(thread_id);
         }
 
-        let mut waited = Duration::ZERO;
-        let mut flood_retries: u32 = 0;
-        loop {
-            let envelope = self.post_once("sendMessage", payload.clone()).await?;
-            match envelope.result {
-                Some(result) => return receipt_from_send_result(&result),
-                None => {
-                    let retry_after = envelope.retry_after.map(Duration::from_secs);
-                    let is_flood = envelope.error_code == Some(429) || retry_after.is_some();
-                    if is_flood {
-                        let wait = retry_after.unwrap_or(Duration::from_secs(1));
-                        let nap = flood_wait(
-                            waited,
-                            wait,
-                            flood_retries,
-                            self.shared.config.flood_budget,
-                            self.shared.config.max_flood_retries,
-                        )?;
-                        flood_retries += 1;
-                        waited = waited.saturating_add(nap);
-                        tokio::time::sleep(nap).await;
-                        continue;
-                    }
-                    return Err(provider_error(&envelope, &self.shared.config.token));
-                }
-            }
-        }
+        let result = self.call_with_flood("sendMessage", payload).await?;
+        receipt_from_send_result(&result)
     }
 
     /// One `sendChatAction` typing poke, optionally in a topic.
@@ -1016,7 +1029,7 @@ impl TelegramAdapter {
         thread_id: Option<i64>,
     ) -> Result<(), AdapterError> {
         let mut payload = json!({
-            "chat_id": chat_id_json(chat_id),
+            "chat_id": chat_id_json(chat_id)?,
             "action": "typing",
         });
         if let Some(thread_id) = thread_id {
@@ -1039,6 +1052,7 @@ impl PlatformAdapter for TelegramAdapter {
                 "telegram adapter is shut down".to_owned(),
             ));
         }
+        chat_id_json(&msg.chat_id)?;
         // Per-chat FIFO: the lock is held for the whole send (including
         // flood sleeps), so sends to one chat complete in submission
         // order while different chats proceed in parallel.
@@ -1119,6 +1133,7 @@ impl PlatformAdapter for TelegramAdapter {
 
     async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
         self.ensure_open()?;
+        chat_id_json(&msg.chat_id)?;
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
         self.send_media_inner(msg, false, None).await
@@ -1126,6 +1141,7 @@ impl PlatformAdapter for TelegramAdapter {
 
     async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
         self.ensure_open()?;
+        chat_id_json(&msg.chat_id)?;
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
         self.send_media_inner(msg, true, None).await
@@ -1176,7 +1192,7 @@ impl PlatformAdapter for TelegramAdapter {
     /// Typing in `route`, retaining General topic `1` (unlike sends).
     async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
         self.ensure_open()?;
-        ensure_route_chat(&route.chat, &route.chat)?;
+        chat_id_json(&route.chat)?;
         let thread_id = thread_for_typing(route.thread.as_deref())?;
         let lock = self.chat_lock(&route.chat).await;
         let _guard = lock.lock().await;
@@ -1222,10 +1238,11 @@ impl PlatformAdapter for TelegramAdapter {
             });
         }
         let message_id_value = Self::message_id_json(message_id)?;
+        let chat = chat_id_json(chat_id)?;
         let lock = self.chat_lock(chat_id).await;
         let _guard = lock.lock().await;
         let payload = json!({
-            "chat_id": chat_id_json(chat_id),
+            "chat_id": chat,
             "message_id": message_id_value,
             "text": content,
         });
@@ -1243,7 +1260,7 @@ impl PlatformAdapter for TelegramAdapter {
     async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<(), AdapterError> {
         self.ensure_open()?;
         let payload = json!({
-            "chat_id": chat_id_json(chat_id),
+            "chat_id": chat_id_json(chat_id)?,
             "message_id": Self::message_id_json(message_id)?,
         });
         self.call_with_flood("deleteMessage", payload).await?;
@@ -1272,7 +1289,7 @@ impl PlatformAdapter for TelegramAdapter {
             });
         }
         let payload = json!({
-            "chat_id": chat_id_json(chat_id),
+            "chat_id": chat_id_json(chat_id)?,
             "message_id": Self::message_id_json(message_id)?,
             "reaction": [{"type": "emoji", "emoji": emoji}],
         });
@@ -1292,7 +1309,7 @@ impl PlatformAdapter for TelegramAdapter {
     ) -> Result<(), AdapterError> {
         self.ensure_open()?;
         let payload = json!({
-            "chat_id": chat_id_json(chat_id),
+            "chat_id": chat_id_json(chat_id)?,
             "message_id": Self::message_id_json(message_id)?,
             "reaction": [],
         });
@@ -1302,7 +1319,7 @@ impl PlatformAdapter for TelegramAdapter {
 
     async fn get_chat_info(&self, chat_id: &str) -> Result<ChatInfo, AdapterError> {
         self.ensure_open()?;
-        let payload = json!({ "chat_id": chat_id_json(chat_id) });
+        let payload = json!({ "chat_id": chat_id_json(chat_id)? });
         let chat = self.call_with_flood("getChat", payload).await?;
         let str_field = |key: &str| {
             chat.get(key)
