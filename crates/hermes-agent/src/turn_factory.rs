@@ -30,6 +30,7 @@ use hermes_llm::{
 };
 use hermes_tools::HermesToolRegistry;
 
+mod chat_policy;
 pub mod speech;
 
 /// `agent.max_turns` from one home's `config.yaml` (positive only;
@@ -5786,6 +5787,28 @@ fn blocked_envelope(message: String) -> serde_json::Value {
     })
 }
 
+/// Refusal for a call reached after the turn was cancelled (the
+/// interrupted outcome; never counted as a policy block).
+const CANCELLED_BEFORE_DISPATCH: &str =
+    "turn cancelled before tool dispatch; the tool call was not run";
+
+/// One gate's verdict for a terminal, stdin, or Python call.
+/// Unattended gates only ever answer `Pass` or `Blocked`; `Ask`
+/// comes only from the chat policy, and only it can wait.
+enum GateVerdict {
+    /// Delegate to the inner registry.
+    Pass,
+    /// Refuse with this envelope; the call never runs.
+    Blocked(serde_json::Value),
+    /// Ask the chat gate (fixed `reason` label) for at most
+    /// `timeout`; `tail` closes any refusal message.
+    Ask {
+        reason: &'static str,
+        timeout: std::time::Duration,
+        tail: &'static str,
+    },
+}
+
 /// Unattended tool gate for cron/kanban/goals turns: a
 /// deny-prompt decorator over the SAME shared policy snapshot
 /// the CLI interactive gate builds ([`crate::policy`]), rebuilt
@@ -5815,6 +5838,20 @@ fn blocked_envelope(message: String) -> serde_json::Value {
 /// `delegate_task` nor `cronjob_manage`, and callers that layer
 /// those tools under this gate must carry the same gate into
 /// their child turns (the CLI does; see its turn runners).
+///
+/// Chat turns install a [`ChatGate`] (see
+/// [`Self::with_chat_gate`]); everything above describes the
+/// unattended branch, which a registry without one keeps
+/// unchanged. With a chat gate, terminal, stdin, and Python calls
+/// are judged against a fresh interactive snapshot (no yolo
+/// override, not forced unattended, the profile's sudo flag) by
+/// the same classifiers and lock guards; only an `Ask` decision
+/// prompts, bounded by `approvals.timeout` and raced with
+/// cancellation, and a granted call is rechecked (cancellation,
+/// estop, hard refusals) before the inner registry runs it exactly
+/// once. Every chat call refuses while the emergency stop is
+/// engaged, malformed policy never prompts, and browser and MCP
+/// tools stay denied. See `turn_factory::chat_policy`.
 pub struct DenyPromptRegistry {
     inner: Arc<dyn ToolRegistry>,
     /// Profile home the policy snapshot is built from.
@@ -5840,9 +5877,9 @@ pub struct DenyPromptRegistry {
     cancel: Option<crate::CancellationToken>,
     /// Interactive chat approval gate, installed only for chat
     /// turns (see [`DenyPromptRegistry::with_chat_gate`]).
-    /// Unattended turns never carry one. Until the approval-gate
-    /// task teaches dispatch to consult it, Ask-class policy
-    /// decisions still deny exactly as unattended turns do.
+    /// Unattended turns never carry one, so their Ask-class policy
+    /// decisions deny with no human to ask; chat turns consult it
+    /// for Ask-class terminal, stdin, and Python calls only.
     chat_gate: Option<Arc<dyn ChatGate>>,
     /// Per-call evidence in dispatch order: every call that
     /// reached this gate, with `success` true only when the
@@ -5988,7 +6025,31 @@ impl DenyPromptRegistry {
         }
     }
 
-    fn gate_terminal(&self, command: &str, workdir: Option<&str>) -> Option<serde_json::Value> {
+    /// Chat-turn verdict for one gated source: a fresh
+    /// interactive snapshot judged by [`chat_policy::chat_decision`].
+    fn chat_verdict(&self, source: &chat_policy::ChatSource<'_>) -> GateVerdict {
+        let snapshot =
+            chat_policy::chat_snapshot(&self.profile_home, self.sudo_password_configured);
+        match chat_policy::chat_decision(source, &snapshot) {
+            chat_policy::ChatDecision::Allow => GateVerdict::Pass,
+            chat_policy::ChatDecision::Refuse(message) => {
+                GateVerdict::Blocked(blocked_envelope(message))
+            }
+            chat_policy::ChatDecision::Ask(reason) => GateVerdict::Ask {
+                reason,
+                timeout: snapshot.timeout,
+                tail: source.tail(),
+            },
+        }
+    }
+
+    fn gate_terminal(&self, command: &str, workdir: Option<&str>) -> GateVerdict {
+        if self.chat_gate.is_some() {
+            return self.chat_verdict(&chat_policy::ChatSource::Terminal {
+                command,
+                cwd: crate::policy::effective_terminal_cwd(&self.base_dir, workdir),
+            });
+        }
         let snapshot = self.snapshot();
         // Skill-lock hard-deny before classification (same guard
         // order as the CLI gate): no allowlist entry bypasses it.
@@ -5997,26 +6058,26 @@ impl DenyPromptRegistry {
         // executor will run — never the base alone.
         let cwd = crate::policy::effective_terminal_cwd(&self.base_dir, workdir);
         if let Some(text) = crate::policy::locked_terminal_refusal_at(command, &cwd, &snapshot) {
-            return Some(blocked_envelope(format!("BLOCKED: {text}")));
+            return GateVerdict::Blocked(blocked_envelope(format!("BLOCKED: {text}")));
         }
         let policy = Self::unattended_policy(&snapshot);
         let assessment = hermes_security::classify_command(command);
         match hermes_security::decide(command, &assessment, &policy) {
-            hermes_security::ApprovalDecision::Allow => None,
+            hermes_security::ApprovalDecision::Allow => GateVerdict::Pass,
             hermes_security::ApprovalDecision::Deny => {
                 let reasons = assessment.reasons.join("; ");
                 if reasons.is_empty() {
-                    Some(blocked_envelope(
+                    GateVerdict::Blocked(blocked_envelope(
                         "BLOCKED: command denied by approval policy. The command was not run."
                             .to_owned(),
                     ))
                 } else {
-                    Some(blocked_envelope(format!(
+                    GateVerdict::Blocked(blocked_envelope(format!(
                         "BLOCKED: command denied by approval policy ({reasons}). The command was not run."
                     )))
                 }
             }
-            hermes_security::ApprovalDecision::Ask => Some(blocked_envelope(
+            hermes_security::ApprovalDecision::Ask => GateVerdict::Blocked(blocked_envelope(
                 "BLOCKED: unattended cron turns cannot prompt for approval; denied by default. \
                  The command was not run."
                     .to_owned(),
@@ -6059,19 +6120,27 @@ impl DenyPromptRegistry {
         None
     }
 
-    /// Gate one `execute_code` Python source unattended: lock
+    /// Gate one `execute_code` Python source. Unattended: lock
     /// refusal first, then Python classification — every tier
     /// (Dangerous, clean Ask-tier, ScanIncomplete) denies
-    /// unattended, so this always returns a refusal envelope.
-    fn gate_python(&self, code: &str) -> serde_json::Value {
+    /// unattended, so the unattended branch always refuses. Chat:
+    /// the same guard and classifier through the chat policy,
+    /// where an Ask-tier source may be granted by the chat gate.
+    fn gate_python(&self, code: &str) -> GateVerdict {
+        if self.chat_gate.is_some() {
+            return self.chat_verdict(&chat_policy::ChatSource::Python {
+                code,
+                base_dir: &self.base_dir,
+            });
+        }
         let snapshot = self.snapshot();
         if let Some(text) = crate::policy::locked_python_refusal(code, &self.base_dir, &snapshot) {
-            return blocked_envelope(format!("BLOCKED: {text}"));
+            return GateVerdict::Blocked(blocked_envelope(format!("BLOCKED: {text}")));
         }
         let policy = Self::unattended_policy(&snapshot);
         let assessment = hermes_security::classify_python_source(code);
         let reasons = assessment.reasons.join("; ");
-        match hermes_security::decide_python_source(code, &assessment, &policy) {
+        GateVerdict::Blocked(match hermes_security::decide_python_source(code, &assessment, &policy) {
             hermes_security::ApprovalDecision::Deny => blocked_envelope(format!(
                 "BLOCKED: execute_code denied by approval policy ({reasons}). The code was not run."
             )),
@@ -6080,7 +6149,7 @@ impl DenyPromptRegistry {
                  The code was not run."
                     .to_owned(),
             ),
-        }
+        })
     }
 
     /// Gate one `process_manage` stdin write unattended (H3):
@@ -6091,38 +6160,131 @@ impl DenyPromptRegistry {
     /// `terminal` command. Only an outright Allow passes;
     /// Ask-tier (cannot prompt) and Deny both refuse and
     /// nothing is written.
-    fn gate_stdin(&self, data: &str) -> Option<serde_json::Value> {
+    fn gate_stdin(&self, data: &str) -> GateVerdict {
+        if self.chat_gate.is_some() {
+            return self.chat_verdict(&chat_policy::ChatSource::Stdin {
+                data,
+                cwd: crate::policy::effective_terminal_cwd(&self.base_dir, None),
+            });
+        }
         let snapshot = self.snapshot();
         let cwd = crate::policy::effective_terminal_cwd(&self.base_dir, None);
         if let Some(text) = crate::policy::locked_terminal_refusal_at(data, &cwd, &snapshot) {
-            return Some(blocked_envelope(format!(
+            return GateVerdict::Blocked(blocked_envelope(format!(
                 "BLOCKED: {text} The stdin write was not made."
             )));
         }
         let policy = Self::unattended_policy(&snapshot);
         let assessment = hermes_security::classify_command(data);
         match hermes_security::decide(data, &assessment, &policy) {
-            hermes_security::ApprovalDecision::Allow => None,
+            hermes_security::ApprovalDecision::Allow => GateVerdict::Pass,
             hermes_security::ApprovalDecision::Deny => {
                 let reasons = assessment.reasons.join("; ");
                 if reasons.is_empty() {
-                    Some(blocked_envelope(
+                    GateVerdict::Blocked(blocked_envelope(
                         "BLOCKED: stdin write denied by approval policy. \
                          Nothing was written to the process stdin."
                             .to_owned(),
                     ))
                 } else {
-                    Some(blocked_envelope(format!(
+                    GateVerdict::Blocked(blocked_envelope(format!(
                         "BLOCKED: stdin write denied by approval policy ({reasons}). \
                          Nothing was written to the process stdin."
                     )))
                 }
             }
-            hermes_security::ApprovalDecision::Ask => Some(blocked_envelope(
+            hermes_security::ApprovalDecision::Ask => GateVerdict::Blocked(blocked_envelope(
                 "BLOCKED: unattended turns cannot prompt for approval; stdin write denied by default. \
                  Nothing was written to the process stdin."
                     .to_owned(),
             )),
+        }
+    }
+
+    /// Count and record one refused call, returning its envelope.
+    fn refuse(&self, name: &str, envelope: serde_json::Value) -> serde_json::Value {
+        self.blocked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.record_evidence(name, false);
+        envelope
+    }
+
+    /// The existing interrupted outcome: failed evidence and the
+    /// cancellation envelope, never counted as a policy block.
+    fn interrupted(&self, name: &str) -> serde_json::Value {
+        self.record_evidence(name, false);
+        blocked_envelope(CANCELLED_BEFORE_DISPATCH.to_owned())
+    }
+
+    /// Settle one gate verdict. `None` lets the call continue to
+    /// the inner registry; `Some` is the refusal already counted.
+    /// An `Ask` waits on the chat gate (bounded, cancellable),
+    /// then rechecks cancellation, estop, and the policy through
+    /// `recheck` so a Deny that landed during the wait wins over
+    /// the grant. The approved call itself is dispatched once, by
+    /// the caller, after this returns `None`.
+    async fn settle_verdict(
+        &self,
+        call: &ToolCall,
+        verdict: GateVerdict,
+        recheck: impl Fn() -> GateVerdict + Send + Sync,
+    ) -> Option<serde_json::Value> {
+        let name = call.name.as_str();
+        let (reason, timeout, tail) = match verdict {
+            GateVerdict::Pass => return None,
+            GateVerdict::Blocked(envelope) => return Some(self.refuse(name, envelope)),
+            GateVerdict::Ask {
+                reason,
+                timeout,
+                tail,
+            } => (reason, timeout, tail),
+        };
+        let Some(gate) = self.chat_gate.as_ref() else {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(chat_policy::no_channel_message(tail)),
+            ));
+        };
+        match chat_policy::await_grant(gate.as_ref(), call, reason, timeout, self.cancel.as_ref())
+            .await
+        {
+            chat_policy::ChatWait::Granted => {}
+            chat_policy::ChatWait::Cancelled => return Some(self.interrupted(name)),
+            chat_policy::ChatWait::Refused => {
+                let label = chat_policy::denial_label(gate.as_ref());
+                return Some(self.refuse(
+                    name,
+                    blocked_envelope(chat_policy::refused_message(&label, tail)),
+                ));
+            }
+            chat_policy::ChatWait::TimedOut => {
+                return Some(
+                    self.refuse(name, blocked_envelope(chat_policy::timed_out_message(tail))),
+                );
+            }
+            chat_policy::ChatWait::Unbounded => {
+                return Some(
+                    self.refuse(name, blocked_envelope(chat_policy::unbounded_message(tail))),
+                );
+            }
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            return Some(self.interrupted(name));
+        }
+        if crate::policy::estop_is_engaged(&self.profile_home) {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(chat_policy::PAUSED_REFUSAL.to_owned()),
+            ));
+        }
+        match recheck() {
+            GateVerdict::Blocked(envelope) => Some(self.refuse(name, envelope)),
+            // The grant covers this call's Ask; nothing new denies.
+            GateVerdict::Pass | GateVerdict::Ask { .. } => None,
         }
     }
 
@@ -6308,9 +6470,15 @@ impl ToolRegistry for DenyPromptRegistry {
         if let Some(token) = &self.cancel
             && token.is_cancelled()
         {
-            self.record_evidence(&name, false);
-            return Ok(blocked_envelope(
-                "turn cancelled before tool dispatch; the tool call was not run".to_owned(),
+            return Ok(self.interrupted(&name));
+        }
+        // Chat turns re-read the emergency stop per call: engaging
+        // it mid-turn puts every further tool call on hold. (The
+        // unattended branch refuses at turn start only.)
+        if self.chat_gate.is_some() && crate::policy::estop_is_engaged(&self.profile_home) {
+            return Ok(self.refuse(
+                &name,
+                blocked_envelope(chat_policy::PAUSED_REFUSAL.to_owned()),
             ));
         }
         if call.name == hermes_tools::TERMINAL_NAME
@@ -6319,21 +6487,23 @@ impl ToolRegistry for DenyPromptRegistry {
                 .get("command")
                 .and_then(serde_json::Value::as_str)
                 .filter(|c| !c.trim().is_empty())
-            && let Some(blocked) = self.gate_terminal(
-                command,
-                call.arguments
-                    .get("workdir")
-                    .and_then(serde_json::Value::as_str),
-            )
         {
-            self.blocked
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.record_evidence(&name, false);
-            return Ok(blocked);
+            let workdir = call
+                .arguments
+                .get("workdir")
+                .and_then(serde_json::Value::as_str);
+            let verdict = self.gate_terminal(command, workdir);
+            if let Some(refusal) = self
+                .settle_verdict(&call, verdict, || self.gate_terminal(command, workdir))
+                .await
+            {
+                return Ok(refusal);
+            }
         }
         // execute_code registers on core turns (persistent
-        // kernel); unattended its Python source is classified as
-        // Python (never shell) and always denied.
+        // kernel); its Python source is classified as Python
+        // (never shell): always denied unattended, Ask-tier
+        // promptable in chat.
         if call.name == hermes_tools::EXECUTE_CODE_NAME
             && let Some(code) = call
                 .arguments
@@ -6341,11 +6511,13 @@ impl ToolRegistry for DenyPromptRegistry {
                 .and_then(serde_json::Value::as_str)
                 .filter(|c| !c.trim().is_empty())
         {
-            let blocked = self.gate_python(code);
-            self.blocked
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.record_evidence(&name, false);
-            return Ok(blocked);
+            let verdict = self.gate_python(code);
+            if let Some(refusal) = self
+                .settle_verdict(&call, verdict, || self.gate_python(code))
+                .await
+            {
+                return Ok(refusal);
+            }
         }
         // Browser navigation/raw CDP and MCP server tools drive
         // operator-configured external surface (a live browser
@@ -6364,12 +6536,19 @@ impl ToolRegistry for DenyPromptRegistry {
                 | hermes_tools::BROWSER_VAULT_NAME
         ) || call.name.starts_with("mcp__")
         {
+            // No Rust policy classifies these as promptable, so a
+            // chat turn denies them too (with chat wording).
+            let message = if self.chat_gate.is_some() {
+                chat_policy::not_promptable_message(&name)
+            } else {
+                format!(
+                    "BLOCKED: unattended turns cannot prompt for approval; '{name}' denied by default. The call was not run."
+                )
+            };
             self.blocked
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.record_evidence(&name, false);
-            return Ok(blocked_envelope(format!(
-                "BLOCKED: unattended turns cannot prompt for approval; '{name}' denied by default. The call was not run."
-            )));
+            return Ok(blocked_envelope(message));
         }
         if matches!(
             call.name.as_str(),
@@ -6386,12 +6565,14 @@ impl ToolRegistry for DenyPromptRegistry {
         // the payload exactly like a terminal command.
         if call.name == hermes_tools::PROCESS_MANAGE_NAME
             && let Some(data) = stdin_write_data(&call.arguments)
-            && let Some(blocked) = self.gate_stdin(&data)
         {
-            self.blocked
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.record_evidence(&name, false);
-            return Ok(blocked);
+            let verdict = self.gate_stdin(&data);
+            if let Some(refusal) = self
+                .settle_verdict(&call, verdict, || self.gate_stdin(&data))
+                .await
+            {
+                return Ok(refusal);
+            }
         }
         // Local-image vision uploads need canonical containment
         // inside the profile home unattended (H1); URL/data
@@ -6803,7 +6984,13 @@ impl UnattendedTurnOutcome {
 /// optionally names the fixed local denial label shown when
 /// it refuses. Installed only for chat turns (see
 /// [`DenyPromptRegistry::with_chat_gate`]); unattended turns
-/// never carry one and keep denying Ask by default.
+/// never carry one and keep denying Ask by default. The
+/// registry bounds every `ask` by `approvals.timeout` and turn
+/// cancellation and drops the future when either fires, so an
+/// implementation that cannot deliver the prompt (closed
+/// channel) should answer `false`, and a late answer is void.
+/// Implementations render the call for the human themselves and
+/// must never echo its arguments into plain chat text.
 #[async_trait::async_trait]
 pub trait ChatGate: Send + Sync {
     /// Grant (`true`) or refuse (`false`) one Ask-class call.
@@ -13595,8 +13782,6 @@ fallback_providers:
     }
 
     /// Recording chat-gate double: grant is recorded by tool name.
-    /// Task 14 only wires the gate into the registry; the policy
-    /// still denies Ask until the next task.
     struct RecordingChatGate {
         calls: Arc<StdMutex<Vec<String>>>,
     }
@@ -14241,33 +14426,480 @@ fallback_providers:
         }
     }
 
-    #[tokio::test]
-    async fn chat_turn_gate_never_grants_ask_class_calls_yet() {
-        // The chat gate rides on the deny-prompt registry but the
-        // policy still denies Ask: the gate is never consulted and
-        // the inner registry never sees the call (the next task
-        // wires the prompt).
-        let (chat_gate, gate_calls) = recording_chat_gate();
+    /// Scripted chat gate: records every ask as `name|reason`,
+    /// runs an optional hook while the prompt is open (cancel the
+    /// turn, edit config, engage estop), then grants, refuses, or
+    /// never answers.
+    struct ScriptedChatGate {
+        asks: Arc<StdMutex<Vec<String>>>,
+        grant: bool,
+        never_answers: bool,
+        label: Option<String>,
+        during_ask: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatGate for ScriptedChatGate {
+        async fn ask(&self, call: &ToolCall, reason: &str) -> bool {
+            self.asks
+                .lock()
+                .unwrap()
+                .push(format!("{}|{reason}", call.name));
+            if let Some(hook) = &self.during_ask {
+                hook();
+            }
+            if self.never_answers {
+                std::future::pending::<()>().await;
+            }
+            self.grant
+        }
+        fn denial_reason(&self) -> Option<String> {
+            self.label.clone()
+        }
+    }
+
+    fn scripted_chat_gate(
+        grant: bool,
+        never_answers: bool,
+        label: Option<&str>,
+        during_ask: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> (Arc<dyn ChatGate>, Arc<StdMutex<Vec<String>>>) {
+        let asks = Arc::new(StdMutex::new(Vec::new()));
+        let gate: Arc<dyn ChatGate> = Arc::new(ScriptedChatGate {
+            asks: asks.clone(),
+            grant,
+            never_answers,
+            label: label.map(str::to_owned),
+            during_ask,
+        });
+        (gate, asks)
+    }
+
+    /// Deny-prompt registry over [`RecordingRegistry`] whose sudo
+    /// flag comes from a temp-home secrets snapshot (never the
+    /// live process env), optionally carrying a chat gate.
+    fn gated_with_sudo_at(
+        profile_home: &Path,
+        sudo_configured: bool,
+        chat_gate: Option<Arc<dyn ChatGate>>,
+    ) -> (DenyPromptRegistry, Arc<StdMutex<Vec<String>>>) {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let inner: Arc<dyn ToolRegistry> = Arc::new(RecordingRegistry { seen: seen.clone() });
+        let vars: Vec<(&str, &str)> = if sudo_configured {
+            vec![("SUDO_PASSWORD", "configured-for-test")]
+        } else {
+            Vec::new()
+        };
+        let secrets =
+            ProfileSecrets::load(&ProcessEnvSnapshot::from_vars(vars), profile_home, None);
+        let gate = DenyPromptRegistry::new_with_secrets(
+            inner,
+            profile_home.to_path_buf(),
+            profile_home.to_path_buf(),
+            &secrets,
+        );
+        let gate = match chat_gate {
+            Some(chat_gate) => gate.with_chat_gate(chat_gate),
+            None => gate,
+        };
+        (gate, seen)
+    }
+
+    /// The prompt-class terminal case from
+    /// `deny_gate_blocks_hardline_and_prompt_class_without_dispatch`.
+    const PROMPT_CLASS_COMMAND: &str = "echo hi | sudo -S id";
+    /// The hardline case from the same test.
+    const HARDLINE_COMMAND: &str = "rm -rf /";
+
+    fn content_of(out: &serde_json::Value) -> &str {
+        out["content"].as_str().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn chat_gate_ask() {
         let home = tempfile::tempdir().expect("tempdir");
-        let gate =
-            DenyPromptRegistry::new(inner, home.path().to_path_buf(), home.path().to_path_buf())
-                .with_chat_gate(chat_gate);
+        let (chat_gate, asks) = scripted_chat_gate(true, false, None, None);
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate));
+        // A safe call is classified Allow: no prompt.
+        let out = gate
+            .dispatch(call("terminal", serde_json::json!({"command": "ls -la"})))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "terminal", "{out}");
+        assert!(asks.lock().unwrap().is_empty(), "Allow never prompts");
+        // The prompt-class command asks once and, granted once,
+        // reaches the inner registry exactly once.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "terminal", "{out}");
+        assert_eq!(asks.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["terminal", "terminal"]);
+        // Python and process stdin are the other gated sources.
         let out = gate
             .dispatch(call(
                 hermes_tools::EXECUTE_CODE_NAME,
                 serde_json::json!({"code": "print('hello')"}),
             ))
             .await
-            .expect("dispatch returns a denial value");
-        assert_eq!(out["is_error"], true, "{out}");
-        assert!(
-            out["content"].as_str().unwrap().contains("BLOCKED"),
-            "{out}"
+            .unwrap();
+        assert_eq!(out["ran"], hermes_tools::EXECUTE_CODE_NAME, "{out}");
+        let out = gate
+            .dispatch(call(
+                hermes_tools::PROCESS_MANAGE_NAME,
+                serde_json::json!({"action": "write", "data": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], hermes_tools::PROCESS_MANAGE_NAME, "{out}");
+        let asked = asks.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        for entry in &asked {
+            // The reason is a fixed classifier label: never the
+            // command, source, or stdin payload.
+            assert!(
+                !entry.contains("sudo") && !entry.contains("echo") && !entry.contains("print"),
+                "{entry}"
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 4, "each grant ran exactly once");
+        assert_eq!(gate.attempted(), 4);
+        assert_eq!(gate.blocked(), 0);
+        assert!(gate.evidence().iter().all(|entry| entry.success));
+        assert!(gate.all_refused_error().is_none());
+
+        // A refusal blocks without dispatch and shows only the
+        // gate's fixed local label (first line, no chat text).
+        let (refusing, refused_asks) = scripted_chat_gate(
+            false,
+            false,
+            Some("denied in chat\nrm -rf / private chat text"),
+            None,
         );
-        assert!(seen.lock().unwrap().is_empty(), "inner never dispatched");
-        assert!(gate_calls.lock().unwrap().is_empty(), "gate not consulted");
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(refusing));
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        let text = content_of(&out);
+        assert!(text.starts_with("BLOCKED"), "{text}");
+        assert!(text.contains("denied in chat"), "{text}");
+        assert!(!text.contains("private chat text"), "{text}");
+        assert!(!text.contains("sudo"), "{text}");
+        assert_eq!(refused_asks.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty(), "refused call never runs");
+        assert_eq!(gate.blocked(), 1);
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "terminal".to_owned(),
+                success: false
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_gate_hard_deny() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let (chat_gate, asks) = scripted_chat_gate(true, false, None, None);
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate.clone()));
+        // Hardline: denied, never asked.
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": HARDLINE_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(content_of(&out).starts_with("BLOCKED"), "{out}");
+        // Browser and MCP calls are not promptable.
+        for name in [hermes_tools::BROWSER_EXEC_NAME, "mcp__server__tool"] {
+            let out = gate
+                .dispatch(call(name, serde_json::json!({"url": "https://x"})))
+                .await
+                .unwrap();
+            assert_eq!(out["is_error"], true, "{name}: {out}");
+        }
+        assert!(asks.lock().unwrap().is_empty(), "hard denies never ask");
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(gate.blocked(), 3);
+
+        // sudo -S with no configured password is a floor deny.
+        let (gate, seen) = gated_with_sudo_at(home.path(), false, Some(chat_gate.clone()));
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(asks.lock().unwrap().is_empty(), "floor deny never asks");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Operator deny globs deny Python without a prompt.
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "approvals:\n  deny:\n    - '*deploy-prod*'\n",
+        )
+        .unwrap();
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate.clone()));
+        let out = gate
+            .dispatch(call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('deploy-prod')"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(asks.lock().unwrap().is_empty(), "deny glob never asks");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // A malformed policy fails closed: prompt-class denies.
+        std::fs::write(home.path().join("config.yaml"), "- not\n- a mapping\n").unwrap();
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate.clone()));
+        for (name, args) in [
+            (
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ),
+            (
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('hello')"}),
+            ),
+        ] {
+            let out = gate.dispatch(call(name, args)).await.unwrap();
+            assert_eq!(out["is_error"], true, "{name}: {out}");
+        }
+        assert!(
+            asks.lock().unwrap().is_empty(),
+            "malformed policy never asks"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        std::fs::remove_file(home.path().join("config.yaml")).unwrap();
+
+        // Estop engaged: chat calls refuse before any prompt.
+        crate::policy::estop_engage(home.path(), "test halt").expect("engage");
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate.clone()));
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(asks.lock().unwrap().is_empty(), "estop never asks");
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(crate::policy::estop_disengage(home.path()));
+
+        // A new Deny that lands while the prompt is open wins over
+        // the grant: no cached approval overrides it.
+        let config = home.path().join("config.yaml");
+        let (late_deny, late_asks) = scripted_chat_gate(
+            true,
+            false,
+            None,
+            Some(Box::new(move || {
+                std::fs::write(&config, "approvals:\n  deny:\n    - '*sudo*'\n").unwrap();
+            })),
+        );
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(late_deny));
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert_eq!(late_asks.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty(), "post-wait deny blocks");
+        assert_eq!(gate.blocked(), 1);
+        std::fs::remove_file(home.path().join("config.yaml")).unwrap();
+
+        // Estop engaged while the prompt is open also wins.
+        let estop_home = home.path().to_path_buf();
+        let (late_estop, _late_asks) = scripted_chat_gate(
+            true,
+            false,
+            None,
+            Some(Box::new(move || {
+                crate::policy::estop_engage(&estop_home, "mid-wait halt").expect("engage");
+            })),
+        );
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(late_estop));
+        let out = gate
+            .dispatch(call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('hello')"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "post-wait estop blocks");
+        assert_eq!(gate.blocked(), 1);
+        assert!(crate::policy::estop_disengage(home.path()));
+    }
+
+    #[tokio::test]
+    async fn chat_gate_cancel() {
+        let home = tempfile::tempdir().expect("tempdir");
+        // Cancelled between grant and dispatch: the grant is void,
+        // the call settles as the existing interrupted outcome
+        // (cancel envelope, failed evidence, not a policy block).
+        let token = crate::CancellationToken::new();
+        let hook_token = token.clone();
+        let (chat_gate, asks) = scripted_chat_gate(
+            true,
+            false,
+            None,
+            Some(Box::new(move || hook_token.cancel())),
+        );
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate));
+        let gate = gate.with_cancel_token(token);
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(content_of(&out).contains("turn cancelled"), "{out}");
+        assert_eq!(asks.lock().unwrap().len(), 1);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "cancelled grant never runs"
+        );
+        assert_eq!(gate.blocked(), 0, "cancellation is not a policy block");
+        assert_eq!(
+            gate.evidence(),
+            vec![ToolEvidence {
+                name: "terminal".to_owned(),
+                success: false
+            }]
+        );
+
+        // Cancelled while the prompt is still open: the wait ends
+        // at once instead of running to approvals.timeout.
+        let token = crate::CancellationToken::new();
+        let hook_token = token.clone();
+        let (pending, _asks) = scripted_chat_gate(
+            true,
+            true,
+            None,
+            Some(Box::new(move || hook_token.cancel())),
+        );
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(pending));
+        let gate = gate.with_cancel_token(token);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            gate.dispatch(call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('hello')"}),
+            )),
+        )
+        .await
+        .expect("cancellation must end the wait")
+        .unwrap();
+        assert!(content_of(&out).contains("turn cancelled"), "{out}");
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(gate.blocked(), 0);
+    }
+
+    #[tokio::test]
+    async fn chat_gate_timeout_denies() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "approvals:\n  timeout: 0.05\n",
+        )
+        .unwrap();
+        let (pending, asks) = scripted_chat_gate(true, true, None, None);
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(pending));
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            gate.dispatch(call(
+                hermes_tools::PROCESS_MANAGE_NAME,
+                serde_json::json!({"action": "write", "data": PROMPT_CLASS_COMMAND}),
+            )),
+        )
+        .await
+        .expect("approvals.timeout must bound the wait")
+        .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(content_of(&out).contains("timed out"), "{out}");
+        assert!(!content_of(&out).contains("sudo"), "{out}");
+        assert_eq!(asks.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty(), "late answers never run");
+        assert_eq!(gate.blocked(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_gate_unattended() {
+        // Cron/unattended registries carry no chat gate, so a
+        // prompt-class call keeps the exact unattended refusal
+        // even when the profile could otherwise be prompted.
+        let home = tempfile::tempdir().expect("tempdir");
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, None);
+        assert!(gate.chat_gate().is_none(), "cron carries no chat gate");
+        let out = gate
+            .dispatch(call(
+                "terminal",
+                serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            content_of(&out),
+            "BLOCKED: command denied by approval policy (sudo password guessing via stdin (sudo -S/--stdin); sudo command). The command was not run.",
+        );
+        let out = gate
+            .dispatch(call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('hello')"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            content_of(&out),
+            "BLOCKED: execute_code denied by approval policy (execute_code runs Python source; no escape-capable constructs detected). The code was not run.",
+        );
+        let out = gate
+            .dispatch(call(
+                hermes_tools::BROWSER_EXEC_NAME,
+                serde_json::json!({"url": "https://x"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            content_of(&out),
+            "BLOCKED: unattended turns cannot prompt for approval; 'browser_exec' denied by default. The call was not run.",
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "cron never runs Ask-class calls"
+        );
+        assert_eq!(gate.blocked(), 3);
+        // Estop is not a per-dispatch check unattended (the turn
+        // refuses before work); the unattended branch is unchanged.
+        crate::policy::estop_engage(home.path(), "test halt").expect("engage");
+        let out = gate
+            .dispatch(call("read_file", serde_json::json!({"path": "notes.md"})))
+            .await
+            .unwrap();
+        assert_eq!(out["ran"], "read_file", "{out}");
+        assert!(crate::policy::estop_disengage(home.path()));
     }
 
     fn turn_result(
