@@ -32,7 +32,13 @@
 //! Profile scoping: these upstream routes take no `?profile=`; they
 //! serve the bootstrap (`default`) profile, resolved through
 //! `profile_home(&state, None)`. The board is an independent
-//! selector handled by the board endpoints, not by this root.
+//! selector: [`board_call`] resolves the profile home, selects the
+//! board under it ([`crate::kanban_boards`]) and opens its database,
+//! all inside [`blocking`]. An operation that must outlive a slow step
+//! (a provider call, a multipart read) captures the `BoardRef` and the
+//! board identity UUID with a first [`board_call`] and finishes with
+//! [`pinned_board_call`], which refuses a board replaced meanwhile
+//! with 409 `board was replaced`.
 
 use std::path::Path;
 
@@ -43,10 +49,11 @@ use axum::extract::{Path as AxPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use hermes_kanban::KanbanError;
+use hermes_kanban::{KanbanDb, KanbanError};
 use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, profile_home, read_config_file};
+use crate::kanban_boards::{BoardError, BoardRef, open_board, select_board};
 
 /// Result type for kanban handlers: the error arm is a finished
 /// HTTP response (already shaped as `{"detail": ...}`).
@@ -55,12 +62,15 @@ pub type KResult<T> = Result<T, Response>;
 /// Full path of the dashboard preferences endpoint.
 const CONFIG_PATH: &str = "/api/plugins/kanban/config";
 
-/// Detail text for a blocking task that panicked or was cancelled.
-const JOIN_FAILURE_DETAIL: &str = "kanban operation failed";
+/// Detail text for every server-side kanban failure: a blocking task
+/// that panicked or was cancelled, a SQLite or filesystem error, or a
+/// refused board path. The underlying error (SQLite text, filesystem
+/// paths) is logged, never returned.
+const OPERATION_FAILED_DETAIL: &str = "kanban operation failed";
 
-/// Detail text for a kanban storage failure. The underlying error
-/// (SQLite text, filesystem paths) is logged, never returned.
-const STORAGE_FAILURE_DETAIL: &str = "kanban storage error";
+/// Detail text when a pinned board's identity changed between the
+/// capturing call and the pinned one.
+const BOARD_REPLACED_DETAIL: &str = "board was replaced";
 
 /// Detail text for a request whose body, query or path failed to
 /// deserialize or coerce.
@@ -85,7 +95,7 @@ pub fn detail(status: StatusCode, message: impl Into<String>) -> Response {
 /// to the daemon log, the client sees only a fixed detail.
 pub fn storage_error(error: KanbanError) -> Response {
     eprintln!("hermes-agent dashboard: kanban storage error: {error}");
-    detail(StatusCode::INTERNAL_SERVER_ERROR, STORAGE_FAILURE_DETAIL)
+    detail(StatusCode::INTERNAL_SERVER_ERROR, OPERATION_FAILED_DETAIL)
 }
 
 /// 422 `{"detail":"invalid request parameters"}` for a request
@@ -107,10 +117,93 @@ pub async fn blocking<T: Send + 'static>(
             eprintln!("hermes-agent dashboard: kanban blocking task failed: {join_error}");
             Err(detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                JOIN_FAILURE_DETAIL,
+                OPERATION_FAILED_DETAIL,
             ))
         }
     }
+}
+
+/// Response for a board that could not be selected or opened: 400 for
+/// a malformed slug (with the slug message), 404 for an unknown or
+/// archived board, and a scrubbed 500 for storage failures (already
+/// logged by the selector).
+fn board_error(error: BoardError) -> Response {
+    let status = match &error {
+        BoardError::Invalid(_) => StatusCode::BAD_REQUEST,
+        BoardError::Missing(_) | BoardError::Archived(_) => StatusCode::NOT_FOUND,
+        BoardError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    detail(status, error.to_string())
+}
+
+/// Run `f` against the selected board of the serving profile.
+///
+/// The profile home (`profile_home(&state, None)`), the board
+/// selection (`board`: the client's slug, or `None` for the daemon's
+/// active board) and the database open all run inside [`blocking`].
+/// Use `db.board_identity().map_err(storage_error)` inside `f` to
+/// capture the identity a later [`pinned_board_call`] checks.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the board endpoint groups (K03 onward) are its callers"
+    )
+)]
+pub(crate) async fn board_call<T: Send + 'static>(
+    state: DashboardState,
+    board: Option<String>,
+    f: impl FnOnce(BoardRef, KanbanDb) -> KResult<T> + Send + 'static,
+) -> KResult<T> {
+    blocking(move || {
+        let home = profile_home(&state, None)?;
+        let selected = select_board(&home, board.as_deref()).map_err(board_error)?;
+        let db = open_board(&selected).map_err(board_error)?;
+        f(selected, db)
+    })
+    .await
+}
+
+/// Run `f` against a board captured by an earlier [`board_call`].
+///
+/// Re-selects the board by its explicit slug under the same profile
+/// home (so it must still be published and unarchived, and its paths
+/// still pass the symlink checks), reopens it, and requires the same
+/// identity UUID: a board deleted and re-created, or whose database
+/// was swapped, is a 409 `board was replaced`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the board endpoint groups (K03 onward) are its callers"
+    )
+)]
+pub(crate) async fn pinned_board_call<T: Send + 'static>(
+    board: BoardRef,
+    identity: String,
+    f: impl FnOnce(BoardRef, KanbanDb) -> KResult<T> + Send + 'static,
+) -> KResult<T> {
+    blocking(move || {
+        let current = select_board(&board.home, Some(&board.slug)).map_err(board_error)?;
+        if current != board {
+            eprintln!(
+                "hermes-agent dashboard: kanban board '{}' resolved to a different location",
+                board.slug
+            );
+            return Err(detail(StatusCode::CONFLICT, BOARD_REPLACED_DETAIL));
+        }
+        let db = open_board(&current).map_err(board_error)?;
+        let now = db.board_identity().map_err(storage_error)?;
+        if now != identity {
+            eprintln!(
+                "hermes-agent dashboard: kanban board '{}' identity changed",
+                current.slug
+            );
+            return Err(detail(StatusCode::CONFLICT, BOARD_REPLACED_DETAIL));
+        }
+        f(current, db)
+    })
+    .await
 }
 
 /// Map an extractor rejection: an oversized body keeps its 413 and
@@ -361,7 +454,132 @@ mod tests {
         ));
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = body_json(response).await;
-        assert_eq!(body, json!({ "detail": "kanban storage error" }));
+        assert_eq!(body, json!({ "detail": "kanban operation failed" }));
+    }
+
+    /// Publish a named board under `home` (dir, `board.json`, DB).
+    fn publish(home: &Path, slug: &str) -> std::path::PathBuf {
+        let dir = home.join("kanban").join("boards").join(slug);
+        std::fs::create_dir_all(&dir).expect("board dir");
+        std::fs::write(dir.join("board.json"), "{\"archived\":false}").expect("board.json");
+        drop(KanbanDb::open(&dir.join("kanban.db")).expect("init board db"));
+        dir
+    }
+
+    #[tokio::test]
+    async fn board_call_maps_selection_errors_and_opens_the_board() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let state = state_at(&home);
+
+        let err = board_call(state.clone(), Some("../etc".to_owned()), |_, _| Ok(()))
+            .await
+            .expect_err("traversal");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let message = body_json(err).await["detail"]
+            .as_str()
+            .expect("detail")
+            .to_owned();
+        assert!(
+            message.starts_with("invalid board slug '../etc'"),
+            "{message}"
+        );
+
+        let err = board_call(state.clone(), Some("ghost".to_owned()), |_, _| Ok(()))
+            .await
+            .expect_err("unknown");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(err).await,
+            json!({ "detail": "board 'ghost' does not exist" })
+        );
+
+        // The default board initializes on first request.
+        let (slug, db_path) = board_call(state.clone(), Some("default".to_owned()), |b, db| {
+            Ok((b.slug, db.path().to_path_buf()))
+        })
+        .await
+        .expect("default board");
+        assert_eq!(slug, "default");
+        assert_eq!(db_path, home.join("kanban.db"));
+        assert!(home.join("kanban.db").is_file());
+
+        // The closure's own error passes through.
+        let err = board_call(state, Some("default".to_owned()), |_, _| {
+            Err::<(), _>(detail(StatusCode::IM_A_TEAPOT, "closure"))
+        })
+        .await
+        .expect_err("closure error");
+        assert_eq!(err.status(), StatusCode::IM_A_TEAPOT);
+    }
+
+    #[tokio::test]
+    async fn pinned_board_call_refuses_a_replaced_board() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let board_dir = publish(&home, "alpha");
+        let state = state_at(&home);
+
+        let (board, identity) = board_call(state, Some("alpha".to_owned()), |b, db| {
+            let id = db.board_identity().map_err(storage_error)?;
+            Ok((b, id))
+        })
+        .await
+        .expect("capture");
+        let seen = pinned_board_call(board.clone(), identity.clone(), |b, db| {
+            Ok((b.slug, db.board_identity().map_err(storage_error)?))
+        })
+        .await
+        .expect("same board");
+        assert_eq!(seen, ("alpha".to_owned(), identity.clone()));
+
+        // Delete and re-publish the board: same slug and paths, new UUID.
+        for name in ["kanban.db", "kanban.db-wal", "kanban.db-shm"] {
+            let path = board_dir.join(name);
+            if path.exists() {
+                std::fs::remove_file(&path).expect("remove fixture db file");
+            }
+        }
+        drop(KanbanDb::open(&board_dir.join("kanban.db")).expect("re-create db"));
+        let err = pinned_board_call(board.clone(), identity.clone(), |_, _| Ok(()))
+            .await
+            .expect_err("replaced");
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(err).await,
+            json!({ "detail": "board was replaced" })
+        );
+
+        // Archived after capture: the explicit slug is revalidated.
+        std::fs::write(board_dir.join("board.json"), "{\"archived\":true}").expect("archive");
+        let err = pinned_board_call(board, identity, |_, _| Ok(()))
+            .await
+            .expect_err("archived");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(err).await,
+            json!({ "detail": "board 'alpha' is archived" })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn board_call_scrubs_refused_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("kanban").join("boards")).expect("boards");
+        let outside = dir.path().join("outside");
+        let target = publish(&outside, "evil");
+        std::os::unix::fs::symlink(&target, home.join("kanban").join("boards").join("evil"))
+            .expect("symlink");
+        let err = board_call(state_at(&home), Some("evil".to_owned()), |_, _| Ok(()))
+            .await
+            .expect_err("symlink refused");
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(err).await,
+            json!({ "detail": "kanban operation failed" })
+        );
     }
 
     #[derive(Debug, serde::Deserialize)]

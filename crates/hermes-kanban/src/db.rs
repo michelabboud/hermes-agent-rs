@@ -57,7 +57,27 @@ impl KanbanDb {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        Self::initialize(path, Connection::open(path)?)
+    }
+
+    /// Open an already-published database read-write and apply the
+    /// schema idempotently, like [`Self::open`], but never create it:
+    /// no directories and no file are made, and a missing path is an
+    /// error. The dashboard opens named boards this way so a board
+    /// removed between selection and open is not re-initialized as an
+    /// empty one.
+    pub fn open_existing(path: &Path) -> KanbanResult<Self> {
+        refuse_foreign(path)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::initialize(path, conn)
+    }
+
+    /// Shared tail of the read-write opens: WAL, pragmas, schema, and
+    /// the dashboard board identity.
+    fn initialize(path: &Path, conn: Connection) -> KanbanResult<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;\
              PRAGMA foreign_keys=ON;\
@@ -75,8 +95,43 @@ impl KanbanDb {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
         };
-        db.write_txn(crate::schema::migrate)?;
+        // Minted once per open, outside the retried callback, so a
+        // replayed transaction inserts the same candidate. `OR IGNORE`
+        // keeps an existing identity: it is minted exactly once per
+        // database file and survives every later open.
+        let candidate_id = uuid::Uuid::new_v4().to_string();
+        db.write_txn(|tx| {
+            crate::schema::migrate(tx)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO kanban_meta(key,value) VALUES ('dashboard_board_id',?1)",
+                [candidate_id.as_str()],
+            )?;
+            Ok(())
+        })?;
         Ok(db)
+    }
+
+    /// The dashboard identity of this board database: a UUID minted
+    /// when the schema was first initialized. A board directory whose
+    /// database was replaced (deleted and re-created, or swapped for
+    /// another file) carries a different identity, which is how a
+    /// pinned dashboard operation detects the swap.
+    pub fn board_identity(&self) -> KanbanResult<String> {
+        self.with_connection(|conn| {
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM kanban_meta WHERE key = 'dashboard_board_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            id.filter(|value| !value.trim().is_empty()).ok_or_else(|| {
+                KanbanError::InvalidInput(format!(
+                    "kanban database {} has no dashboard board identity",
+                    self.path.display()
+                ))
+            })
+        })
     }
 
     /// Open an existing database read-only, for board-wide reads over
@@ -1080,5 +1135,66 @@ mod board_event_cursor_tests {
             "{err:?}"
         );
         assert!(!foreign.exists(), "foreign refusal creates nothing");
+    }
+
+    #[test]
+    fn board_identity_is_minted_once_and_open_existing_creates_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("kanban.db");
+        let first = KanbanDb::open(&path)
+            .expect("open")
+            .board_identity()
+            .expect("identity");
+        assert!(uuid::Uuid::parse_str(&first).is_ok(), "{first}");
+        // Reopening, either way, keeps the minted identity.
+        let again = KanbanDb::open(&path)
+            .expect("reopen")
+            .board_identity()
+            .expect("identity again");
+        assert_eq!(again, first);
+        let existing = KanbanDb::open_existing(&path)
+            .expect("open existing")
+            .board_identity()
+            .expect("identity existing");
+        assert_eq!(existing, first);
+
+        // A different database file is a different board.
+        let other = dir.path().join("other").join("kanban.db");
+        let other_id = KanbanDb::open(&other)
+            .expect("open other")
+            .board_identity()
+            .expect("other identity");
+        assert_ne!(other_id, first);
+
+        // A database whose identity row is absent (opened read-only
+        // and never initialized here) reports a typed error.
+        let bare = dir.path().join("bare").join("kanban.db");
+        std::fs::create_dir_all(bare.parent().expect("parent")).expect("bare dir");
+        rusqlite::Connection::open(&bare)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE kanban_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                )
+            })
+            .expect("bare schema");
+        let err = KanbanDb::open_existing_read_only(&bare)
+            .expect("read-only bare")
+            .board_identity()
+            .expect_err("no identity row");
+        assert!(matches!(err, KanbanError::InvalidInput(_)), "{err:?}");
+
+        // open_existing never creates the file or its directory.
+        let missing = dir.path().join("gone").join("kanban.db");
+        assert!(KanbanDb::open_existing(&missing).is_err(), "missing errors");
+        assert!(!missing.exists(), "no file created");
+        assert!(!dir.path().join("gone").exists(), "no directory created");
+        let foreign = dir.path().join("cron.db");
+        let err = KanbanDb::open_existing(&foreign)
+            .map(|_| ())
+            .expect_err("foreign refused");
+        assert!(
+            matches!(err, KanbanError::ForeignDatabase { .. }),
+            "{err:?}"
+        );
     }
 }
