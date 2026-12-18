@@ -33,6 +33,14 @@
 //! the check and the open is caught only afterwards — by a second
 //! `symlink_metadata` check after the open and, for pinned operations,
 //! by the board identity UUID (`KanbanDb::board_identity`).
+//!
+//! Board switcher (K14): [`discover_boards`] lists the default board
+//! and every valid slug directory under `boards` with the same
+//! confinement — a symlinked entry is skipped, never followed — and
+//! [`read_meta`] projects a board's `board.json` (upstream
+//! `read_board_metadata`). Discovery never opens a database:
+//! [`open_board_snapshot`] opens an existing live one read-only, for
+//! counts, and never creates or migrates it.
 
 use std::fmt;
 use std::fs::{self, File, Metadata};
@@ -40,7 +48,8 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use hermes_kanban::KanbanDb;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Map, Value};
 
 /// Slug of the board that lives directly in the profile's kanban home.
 pub(crate) const DEFAULT_BOARD: &str = "default";
@@ -71,6 +80,8 @@ const MAX_POINTER_BYTES: u64 = 1024;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 /// UTF-8 byte-order mark some editors prepend to the pointer file.
 const UTF8_BOM: char = '\u{FEFF}';
+/// The same mark as raw bytes, stripped from `board.json` before parsing.
+const UTF8_BOM_BYTES: &[u8] = b"\xEF\xBB\xBF";
 
 /// A selected board: where it lives under the admitted profile home.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,11 +161,7 @@ fn select_board_with_env(
     raw: Option<&str>,
     env_board: Option<&str>,
 ) -> Result<BoardRef, BoardError> {
-    match fs::metadata(home) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(storage("profile home is not a directory", home)),
-        Err(error) => return Err(storage_io("profile home", home, &error)),
-    }
+    check_home(home)?;
     if let Some(raw) = raw
         && let Some(slug) = normalize_slug(raw).map_err(BoardError::Invalid)?
     {
@@ -167,6 +174,16 @@ fn select_board_with_env(
         return Ok(board);
     }
     default_board(home)
+}
+
+/// The admitted profile home must be a directory (followed: the home
+/// itself is admitted by the dashboard, not chosen by the client).
+fn check_home(home: &Path) -> Result<(), BoardError> {
+    match fs::metadata(home) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(storage("profile home is not a directory", home)),
+        Err(error) => Err(storage_io("profile home", home, &error)),
+    }
 }
 
 /// Open the selected board's database. The default board is created
@@ -377,22 +394,270 @@ fn read_current_pointer(home: &Path) -> Result<Option<String>, BoardError> {
 /// non-boolean value is `false`; an unreadable or unparseable file, or
 /// one that is not a JSON object, is a storage failure.
 fn read_archived(path: &Path) -> Result<bool, BoardError> {
+    Ok(archived_flag(&read_metadata_object(path)?))
+}
+
+/// The `archived` flag of a parsed `board.json`: a boolean, else false.
+fn archived_flag(object: &Map<String, Value>) -> bool {
+    object
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Parse a regular `board.json` (an optional UTF-8 BOM is stripped)
+/// into its JSON object. Oversized, unreadable, unparseable and
+/// non-object files are storage failures, logged here.
+fn read_metadata_object(path: &Path) -> Result<Map<String, Value>, BoardError> {
     let bytes = read_regular(path, MAX_METADATA_BYTES)?
         .ok_or_else(|| storage("board metadata is oversized", path))?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+    let text = bytes.strip_prefix(UTF8_BOM_BYTES).unwrap_or(&bytes);
+    let value: Value = serde_json::from_slice(text).map_err(|error| {
         eprintln!(
             "hermes-agent dashboard: kanban board: unparseable metadata {}: {error}",
             path.display()
         );
         BoardError::Storage
     })?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| storage("board metadata is not a JSON object", path))?;
-    Ok(object
-        .get("archived")
-        .and_then(Value::as_bool)
-        .unwrap_or(false))
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(storage("board metadata is not a JSON object", path)),
+    }
+}
+
+/// A board's display metadata (upstream `read_board_metadata`), as the
+/// board switcher serializes it. `slug` is always the selected board's
+/// own slug and the database path is never read from `board.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct BoardMeta {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub color: String,
+    pub default_workdir: Option<String>,
+    pub project_id: Option<String>,
+    pub created_at: Option<i64>,
+    pub archived: bool,
+}
+
+impl BoardMeta {
+    /// Metadata of a board with no (readable) `board.json`.
+    fn defaults(slug: &str) -> Self {
+        Self {
+            slug: slug.to_owned(),
+            name: title_from_slug(slug),
+            description: String::new(),
+            icon: String::new(),
+            color: String::new(),
+            default_workdir: None,
+            project_id: None,
+            created_at: None,
+            archived: false,
+        }
+    }
+
+    /// Overlay the typed fields of a parsed `board.json`. A field of
+    /// the wrong type keeps its default; `slug` and paths are ignored.
+    fn overlay(&mut self, object: &Map<String, Value>) {
+        let text = |key: &str| object.get(key).and_then(Value::as_str);
+        let non_blank = |key: &str| {
+            text(key)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(name) = non_blank("name") {
+            self.name = name;
+        }
+        for (key, field) in [
+            ("description", &mut self.description),
+            ("icon", &mut self.icon),
+            ("color", &mut self.color),
+        ] {
+            if let Some(value) = text(key) {
+                value.clone_into(field);
+            }
+        }
+        self.default_workdir = non_blank("default_workdir");
+        self.project_id = non_blank("project_id");
+        self.created_at = object.get("created_at").and_then(epoch_seconds);
+        self.archived = archived_flag(object);
+    }
+}
+
+/// Epoch seconds from a JSON number: an integer, or a finite float in
+/// range (truncated, as Python's `int()` would).
+fn epoch_seconds(value: &Value) -> Option<i64> {
+    if let Some(seconds) = value.as_i64() {
+        return Some(seconds);
+    }
+    let seconds = value.as_f64()?;
+    // `i64::MAX as f64` rounds up to 2^63, so the upper bound is exclusive.
+    (seconds.is_finite() && seconds >= i64::MIN as f64 && seconds < i64::MAX as f64)
+        .then_some(seconds.trunc() as i64)
+}
+
+/// Default display name: the slug's words (split on `-` and `_`)
+/// title-cased the way Python's `str.title()` does — a letter is
+/// upper-cased after a non-letter and lower-cased after a letter.
+fn title_from_slug(slug: &str) -> String {
+    let mut name = String::with_capacity(slug.len());
+    let mut after_letter = false;
+    for c in slug.chars() {
+        let c = if c == '-' || c == '_' { ' ' } else { c };
+        if c.is_alphabetic() {
+            if after_letter {
+                name.extend(c.to_lowercase());
+            } else {
+                name.extend(c.to_uppercase());
+            }
+            after_letter = true;
+        } else {
+            name.push(c);
+            after_letter = false;
+        }
+    }
+    name
+}
+
+/// A board's metadata from `<dir>/board.json` (the default board's is
+/// `<home>/kanban/board.json`). An absent file is the defaults; a
+/// symlinked, non-regular, oversized or unparseable one is logged and
+/// also served as the defaults, like upstream's tolerant read. The
+/// default board is never archived.
+pub(crate) fn read_meta(board: &BoardRef) -> BoardMeta {
+    let mut meta = BoardMeta::defaults(&board.slug);
+    let path = board.dir.join(METADATA_FILE);
+    match entry(&path) {
+        Ok(Entry::File) => {
+            if let Ok(object) = read_metadata_object(&path) {
+                meta.overlay(&object);
+            }
+        }
+        Ok(Entry::Absent) => {}
+        Ok(Entry::Dir | Entry::Other) => {
+            eprintln!(
+                "hermes-agent dashboard: kanban board: ignoring non-regular metadata: {}",
+                path.display()
+            );
+        }
+        // `entry` logged the refused symlink or failed inspection.
+        Err(_) => {}
+    }
+    if board.slug == DEFAULT_BOARD {
+        meta.archived = false;
+    }
+    meta
+}
+
+/// Every board under the profile `home`: the default board first, then
+/// the valid slug directories under `<home>/kanban/boards`, sorted. A
+/// live named board needs both `board.json` and its database; an
+/// archived tombstone needs only `board.json` and is listed only with
+/// `include_archived`. A directory named `default` or with an invalid
+/// slug is ignored, and a board whose entries fail confinement (a
+/// symlink anywhere among them) is logged and skipped. A symlinked
+/// `kanban` or `boards` directory refuses the whole listing. No
+/// database is opened or created here.
+pub(crate) fn discover_boards(
+    home: &Path,
+    include_archived: bool,
+) -> Result<Vec<BoardRef>, BoardError> {
+    check_home(home)?;
+    let mut boards = vec![default_board(home)?];
+    let kanban = home.join(KANBAN_DIR);
+    if entry(&kanban)? != Entry::Dir {
+        return Ok(boards);
+    }
+    let boards_dir = kanban.join(BOARDS_DIR);
+    if entry(&boards_dir)? != Entry::Dir {
+        return Ok(boards);
+    }
+    let listing = fs::read_dir(&boards_dir).map_err(|e| storage_io("list", &boards_dir, &e))?;
+    let mut slugs = Vec::new();
+    for item in listing {
+        let item = item.map_err(|e| storage_io("list", &boards_dir, &e))?;
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
+        if name != DEFAULT_BOARD && valid_slug(&name).as_deref() == Some(name.as_str()) {
+            slugs.push(name);
+        }
+    }
+    slugs.sort();
+    for slug in slugs {
+        match discovered_board(home, &boards_dir, &slug, include_archived) {
+            Ok(Some(board)) => boards.push(board),
+            Ok(None) => {}
+            // The refused or failed path was logged by the check.
+            Err(_) => eprintln!(
+                "hermes-agent dashboard: kanban board: skipping board '{slug}' in the board list"
+            ),
+        }
+    }
+    Ok(boards)
+}
+
+/// The board in `<boards_dir>/<slug>` when it is listable (module docs
+/// and [`discover_boards`]).
+fn discovered_board(
+    home: &Path,
+    boards_dir: &Path,
+    slug: &str,
+    include_archived: bool,
+) -> Result<Option<BoardRef>, BoardError> {
+    let dir = boards_dir.join(slug);
+    if entry(&dir)? != Entry::Dir {
+        return Ok(None);
+    }
+    let metadata = dir.join(METADATA_FILE);
+    let db = dir.join(DB_FILE);
+    let metadata_kind = entry(&metadata)?;
+    let db_kind = entry(&db)?;
+    check_sidecars(&db)?;
+    if metadata_kind != Entry::File {
+        // A database-only stub is a failed publication.
+        return Ok(None);
+    }
+    let archived = read_archived(&metadata)?;
+    let listable = if archived {
+        include_archived
+    } else {
+        db_kind == Entry::File
+    };
+    Ok(listable.then(|| BoardRef {
+        home: home.to_path_buf(),
+        slug: slug.to_owned(),
+        dir,
+        db,
+    }))
+}
+
+/// Open a listed board's existing database read-only, for counts:
+/// `Ok(None)` when it has none. Nothing is created or migrated; the
+/// database and its sidecars must be regular files (never symlinks),
+/// re-checked after the open.
+pub(crate) fn open_board_snapshot(board: &BoardRef) -> Result<Option<KanbanDb>, BoardError> {
+    match entry(&board.db)? {
+        Entry::Absent => return Ok(None),
+        Entry::File => {}
+        Entry::Dir | Entry::Other => {
+            return Err(storage("board database is not a regular file", &board.db));
+        }
+    }
+    check_sidecars(&board.db)?;
+    let db = KanbanDb::open_existing_read_only(&board.db).map_err(|error| {
+        eprintln!(
+            "hermes-agent dashboard: kanban board '{}': read-only open failed: {error}",
+            board.slug
+        );
+        BoardError::Storage
+    })?;
+    match entry(&board.db)? {
+        Entry::File => Ok(Some(db)),
+        _ => Err(storage("board database changed during open", &board.db)),
+    }
 }
 
 /// Read a regular file of at most `cap` bytes without following a

@@ -2380,8 +2380,9 @@ pub async fn fs_download(State(state): State<DashboardState>, uri: Uri) -> Respo
 
 /// Walk up from `start` (file → parent dir) for a `.git` entry, stopping
 /// at (and including) the confined root. Python walks to the filesystem
-/// root; confinement stops at the profile home.
-fn find_git_root(start: &Path, root: &Path) -> Option<PathBuf> {
+/// root; confinement stops at the profile home. The kanban board
+/// list passes a filesystem root to probe a board's default workdir.
+pub(crate) fn find_git_root(start: &Path, root: &Path) -> Option<PathBuf> {
     let mut dir = if start.is_dir() {
         start.to_path_buf()
     } else {
