@@ -41,6 +41,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
+use hermes_media::stt::{HttpSttClient, OpenAiSttDialect, RestSttDialect, SttOptions, SttProvider};
+use hermes_media::stt_prepare::SttPrepOptions;
 use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, auth_header, join_url};
 use hermes_media::tts::{HttpTtsClient, TtsProvider};
 use hermes_media::tts_cloud::{MistralTts, XaiTts, XaiTtsOptions};
@@ -851,6 +853,431 @@ fn read_profile_persona(home: &Path, file: &Path) -> Result<String, &'static str
     String::from_utf8(bytes).map_err(|_| "is not UTF-8 text")
 }
 
+/// One transcription engine resolved for the active profile (plan 07 S09d).
+///
+/// No `Debug` on purpose: `provider` holds a live key.
+pub struct ResolvedStt {
+    /// The selected vendor's client; carries only that vendor's route.
+    pub provider: Arc<dyn SttProvider>,
+    /// Per-call hints: `model` is always the final model id the client
+    /// sends (the S06 duration limit keys on it), `language` the S01
+    /// hint, and `prompt` is never defaulted for cloud engines.
+    pub options: SttOptions,
+    /// S06b silence trimming and the S06c Silk decoder for this profile.
+    pub prep: SttPrepOptions,
+}
+
+/// Refusal when `stt.enabled` is false (upstream wording).
+pub const STT_DISABLED: &str = "STT is disabled in config.yaml (stt.enabled: false).";
+
+/// Default request timeout for the OpenAI-compatible transcription
+/// family (`stt.openai.timeout`, upstream 60 s).
+pub const STT_OPENAI_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default transient retries for native OpenAI transcription
+/// (`stt.openai.max_retries`, upstream 1).
+pub const STT_OPENAI_DEFAULT_MAX_RETRIES: u8 = 1;
+
+/// Profile secret supplying the last-resort language hint (S01).
+const STT_LANGUAGE_ENV: &str = "HERMES_LOCAL_STT_LANGUAGE";
+
+/// Task defaults per vendor (plan 07 S07/S08, mirroring the private
+/// dialect defaults in `hermes_media::stt`). Kept here because
+/// [`SttOptions::model`] must carry the final id, not a blank.
+const OPENAI_STT_DEFAULT_MODEL: &str = "whisper-1";
+const GROQ_STT_DEFAULT_MODEL: &str = "whisper-large-v3-turbo";
+const MISTRAL_STT_DEFAULT_MODEL: &str = "voxtral-mini-latest";
+const XAI_STT_DEFAULT_MODEL: &str = "grok-voice-transcribe-2.0";
+const ELEVENLABS_STT_DEFAULT_MODEL: &str = "scribe_v2";
+
+/// Legacy xAI id upstream's `normalize_xai_stt_model` rewrites.
+const XAI_LEGACY_STT_MODEL: &str = "grok-stt";
+
+/// OpenAI's transcription catalog: Groq cannot serve these, so the
+/// Groq dialect remaps them to its default (S07).
+const OPENAI_STT_CATALOG: [&str; 4] = [
+    "whisper-1",
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-transcribe",
+    "gpt-transcribe",
+];
+
+/// Groq's transcription catalog: native OpenAI cannot serve these (S07).
+const GROQ_STT_CATALOG: [&str; 2] = ["whisper-large-v3-turbo", "whisper-large-v3"];
+
+/// Groq models shut down upstream; both OpenAI dialects remap them (S07).
+const RETIRED_GROQ_STT_MODELS: [&str; 1] = ["distil-whisper-large-v3-en"];
+
+/// One cloud transcription candidate, in upstream auto-detect order.
+/// `key_settings` and `base_env` restate [`resolve_speech_route`]'s STT
+/// specs: they decide whether a candidate is usable before its route is
+/// resolved, and name the settings in the no-provider error.
+struct SttCandidate {
+    name: &'static str,
+    key_settings: &'static [&'static str],
+    base_env: Option<&'static str>,
+    default_base: &'static str,
+}
+
+/// Auto-detect order until S18 adds the local engines ahead of these.
+const STT_AUTODETECT: [SttCandidate; 6] = [
+    SttCandidate {
+        name: "groq",
+        key_settings: &["GROQ_API_KEY"],
+        base_env: Some("GROQ_BASE_URL"),
+        default_base: GROQ_SPEECH_BASE_URL,
+    },
+    SttCandidate {
+        name: "openai",
+        key_settings: &OPENAI_KEY_ENVS,
+        base_env: Some("STT_OPENAI_BASE_URL"),
+        default_base: OPENAI_SPEECH_BASE_URL,
+    },
+    SttCandidate {
+        name: "mistral",
+        key_settings: &["MISTRAL_API_KEY"],
+        base_env: None,
+        default_base: hermes_media::tts_cloud::DEFAULT_MISTRAL_BASE_URL,
+    },
+    SttCandidate {
+        name: "xai",
+        key_settings: &["XAI_API_KEY"],
+        base_env: Some("XAI_STT_BASE_URL"),
+        default_base: hermes_media::tts_cloud::DEFAULT_XAI_BASE_URL,
+    },
+    SttCandidate {
+        name: "elevenlabs",
+        key_settings: &["ELEVENLABS_API_KEY"],
+        base_env: Some("ELEVENLABS_STT_BASE_URL"),
+        default_base: ELEVENLABS_STT_BASE_URL,
+    },
+    SttCandidate {
+        name: "deepinfra",
+        key_settings: &["DEEPINFRA_API_KEY"],
+        base_env: Some("DEEPINFRA_BASE_URL"),
+        default_base: DEEPINFRA_SPEECH_BASE_URL,
+    },
+];
+
+/// Resolve the active profile's transcription engine.
+///
+/// Order of decisions:
+/// 1. `stt.enabled` false refuses with [`STT_DISABLED`] before anything
+///    else, so no key is read and no HTTP call is made.
+/// 2. An explicit `stt.provider` (trimmed, lowercased) is the only engine
+///    tried: a missing key, a malformed endpoint or an unknown name is
+///    that provider's error, never another vendor's client.
+/// 3. With no provider configured, the first usable candidate of Groq,
+///    OpenAI, Mistral, xAI, ElevenLabs, DeepInfra wins. A candidate is
+///    usable when its key is present, or (OpenAI only) when the operator
+///    points it at a keyless local server. A candidate whose endpoint the
+///    operator configured is validated first, and a malformed one fails
+///    the whole resolution rather than letting audio fall through to a
+///    later cloud vendor. Nothing usable returns the upstream
+///    `No STT provider available.` message naming every key setting.
+///
+/// The model is the operator's nonblank `stt.<provider>.model`
+/// (`model_id` for ElevenLabs), else the matching `STT_<VENDOR>_MODEL`
+/// profile secret, else the task default; DeepInfra without a pin asks
+/// its live catalog (the only HTTP call made here). Because the merged
+/// config always carries the shipped default model, a configured value
+/// equal to that default counts as the operator's only when `home`'s own
+/// `config.yaml` sets it; otherwise the environment override still
+/// applies. The language follows S01 with `HERMES_LOCAL_STT_LANGUAGE`
+/// from `secrets` as the last hint. OpenAI-family engines take
+/// `stt.openai.timeout` (positive seconds, default 60) and native OpenAI
+/// `stt.openai.max_retries` (default 1, capped at 2 by the client).
+/// Silence trimming comes from `stt.cloud_trim_*` and the Silk decoder
+/// from the absolute path in `stt.silk.decoder`.
+pub async fn resolve_stt(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<ResolvedStt, String> {
+    let speech = SpeechConfig::new(config);
+    if !speech.stt_enabled() {
+        return Err(STT_DISABLED.to_owned());
+    }
+    let prep = stt_prep_options(config, secrets)?;
+    if let Some(selected) = speech.stt_provider() {
+        let name = selected.trim().to_ascii_lowercase();
+        let route = resolve_speech_route(SpeechKind::Stt, &name, config, secrets)?;
+        return build_stt(home, config, secrets, transport, route, prep).await;
+    }
+    for candidate in &STT_AUTODETECT {
+        let section = speech.section("stt", candidate.name);
+        let has_key = if candidate.name == "openai" {
+            config_string(section, "stt", "openai", "api_key", secrets)?.is_some()
+                || first_secret(secrets, candidate.key_settings).is_some()
+        } else {
+            first_secret(secrets, candidate.key_settings).is_some()
+        };
+        let has_endpoint = section
+            .get("base_url")
+            .and_then(Value::as_str)
+            .is_some_and(|base| !base.trim().is_empty())
+            || candidate
+                .base_env
+                .is_some_and(|env| secret_nonempty(secrets, env).is_some());
+        if !has_key && !has_endpoint {
+            continue;
+        }
+        if has_endpoint {
+            resolve_base(
+                SpeechKind::Stt,
+                candidate.name,
+                section,
+                secrets,
+                candidate.base_env,
+                candidate.default_base,
+                false,
+            )?;
+        }
+        match resolve_speech_route(SpeechKind::Stt, candidate.name, config, secrets) {
+            Ok(route) => return build_stt(home, config, secrets, transport, route, prep).await,
+            Err(error) if has_key => return Err(error),
+            // A valid operator endpoint with no credential (and not a
+            // keyless local OpenAI server) is simply not usable.
+            Err(_) => continue,
+        }
+    }
+    Err(no_stt_provider())
+}
+
+/// Upstream's no-provider message, naming every key setting that would
+/// make a candidate usable. Never carries a value.
+fn no_stt_provider() -> String {
+    let keys: Vec<String> = STT_AUTODETECT
+        .iter()
+        .map(|candidate| candidate.key_settings.join(" or "))
+        .collect();
+    format!(
+        "No STT provider available. Set {} in the active profile, point \
+         stt.openai.base_url at a local OpenAI-compatible server, or choose an engine \
+         with stt.provider.",
+        keys.join(", ")
+    )
+}
+
+/// The client, options and prep for one resolved STT `route`.
+async fn build_stt(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    transport: Arc<dyn HttpTransport>,
+    route: SpeechRoute,
+    prep: SttPrepOptions,
+) -> Result<ResolvedStt, String> {
+    let speech = SpeechConfig::new(config);
+    let name = route.provider.clone();
+    let section = speech.section("stt", &name);
+    let model = match name.as_str() {
+        "deepinfra" => {
+            let pin = config_string(section, "stt", &name, "model", secrets)?;
+            deepinfra_speech_model(SpeechKind::Stt, pin.as_deref(), &route, transport.as_ref())
+                .await?
+        }
+        _ => stt_model(home, &name, section, secrets)?,
+    };
+    let language_hint = secret_nonempty(secrets, STT_LANGUAGE_ENV);
+    let options = SttOptions {
+        model: Some(model.clone()),
+        language: speech.stt_language(&name, language_hint.as_deref()),
+        prompt: None,
+    };
+    let media = |e: hermes_media::MediaError| format!("STT provider '{name}' setup failed: {e}");
+    let client = HttpSttClient::new(name.as_str(), &route.base_url, route.key, model, transport)
+        .map_err(media)?;
+    let openai_section = speech.section("stt", "openai");
+    let client = match name.as_str() {
+        "openai" => client
+            .with_openai_dialect(OpenAiSttDialect::OpenAi, stt_openai_timeout(openai_section))
+            .with_max_retries(stt_openai_max_retries(openai_section)),
+        "groq" => {
+            client.with_openai_dialect(OpenAiSttDialect::Groq, stt_openai_timeout(openai_section))
+        }
+        "deepinfra" => client.with_openai_dialect(
+            OpenAiSttDialect::DeepInfra,
+            stt_openai_timeout(openai_section),
+        ),
+        "mistral" => client.with_rest_dialect(RestSttDialect::Mistral),
+        "xai" => client.with_rest_dialect(RestSttDialect::Xai {
+            format: config_bool(section, "format").unwrap_or(true),
+            diarize: config_bool(section, "diarize").unwrap_or(false),
+        }),
+        "elevenlabs" => client.with_rest_dialect(RestSttDialect::ElevenLabs {
+            diarize: config_bool(section, "diarize").unwrap_or(false),
+            tag_audio_events: config_bool(section, "tag_audio_events").unwrap_or(false),
+        }),
+        // resolve_speech_route only yields the six cloud STT vendors.
+        _ => return Err(format!("STT provider '{name}' is not available")),
+    };
+    Ok(ResolvedStt {
+        provider: Arc::new(client),
+        options,
+        prep,
+    })
+}
+
+/// The final model id for a directly keyed STT vendor (see
+/// [`resolve_stt`] for the precedence), normalized the way the S07/S08
+/// dialects will send it.
+fn stt_model(
+    home: &Path,
+    name: &str,
+    section: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<String, String> {
+    let (field, env, default) = match name {
+        "openai" => ("model", "STT_OPENAI_MODEL", OPENAI_STT_DEFAULT_MODEL),
+        "groq" => ("model", "STT_GROQ_MODEL", GROQ_STT_DEFAULT_MODEL),
+        "mistral" => ("model", "STT_MISTRAL_MODEL", MISTRAL_STT_DEFAULT_MODEL),
+        "xai" => ("model", "STT_XAI_MODEL", XAI_STT_DEFAULT_MODEL),
+        "elevenlabs" => (
+            "model_id",
+            "STT_ELEVENLABS_MODEL",
+            ELEVENLABS_STT_DEFAULT_MODEL,
+        ),
+        _ => return Err(format!("STT provider '{name}' is not available")),
+    };
+    let configured = config_string(section, "stt", name, field, secrets)?;
+    let env_model = secret_nonempty(secrets, env);
+    let chosen = match (configured, env_model) {
+        (Some(configured), Some(env_model)) => {
+            if operator_set_stt_model(home, name, field, &configured) {
+                configured
+            } else {
+                env_model
+            }
+        }
+        (Some(configured), None) => configured,
+        (None, Some(env_model)) => env_model,
+        (None, None) => default.to_owned(),
+    };
+    Ok(normalize_stt_model(name, chosen))
+}
+
+/// Whether a configured STT model is the operator's rather than the
+/// shipped default merged underneath: any value other than that default
+/// is, and the default value itself only when `home`'s own `config.yaml`
+/// writes this key (the same raw-file explicitness the profile config
+/// readers use).
+fn operator_set_stt_model(home: &Path, name: &str, field: &str, configured: &str) -> bool {
+    let defaults = hermes_config::default_config();
+    let shipped = SpeechConfig::new(&defaults)
+        .section("stt", name)
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if configured != shipped {
+        return true;
+    }
+    super::raw_profile_config_at(home).is_some_and(|raw| {
+        SpeechConfig::new(&raw)
+            .section("stt", name)
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+/// Apply the S07/S08 dialect remaps so [`SttOptions::model`] names what
+/// the client will actually send: xAI's legacy id, and catalog models
+/// one OpenAI-compatible vendor cannot serve for the other.
+fn normalize_stt_model(name: &str, model: String) -> String {
+    let id = model.as_str();
+    let remapped = match name {
+        "xai" if id == XAI_LEGACY_STT_MODEL => XAI_STT_DEFAULT_MODEL,
+        "groq" if OPENAI_STT_CATALOG.contains(&id) || RETIRED_GROQ_STT_MODELS.contains(&id) => {
+            GROQ_STT_DEFAULT_MODEL
+        }
+        "openai" if GROQ_STT_CATALOG.contains(&id) || RETIRED_GROQ_STT_MODELS.contains(&id) => {
+            OPENAI_STT_DEFAULT_MODEL
+        }
+        _ => return model,
+    };
+    remapped.to_owned()
+}
+
+/// `stt.openai.timeout`: positive finite seconds, else (with a warning
+/// naming the setting) [`STT_OPENAI_DEFAULT_TIMEOUT`]. Absent or null
+/// is the default without a warning.
+fn stt_openai_timeout(section: &Value) -> Duration {
+    if section.get("timeout").is_none_or(Value::is_null) {
+        return STT_OPENAI_DEFAULT_TIMEOUT;
+    }
+    match config_number(section, "timeout")
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    {
+        Some(timeout) => timeout,
+        None => {
+            eprintln!(
+                "warning: stt.openai.timeout must be a positive number of seconds; using {}s",
+                STT_OPENAI_DEFAULT_TIMEOUT.as_secs()
+            );
+            STT_OPENAI_DEFAULT_TIMEOUT
+        }
+    }
+}
+
+/// `stt.openai.max_retries`: a whole number from zero (the client caps
+/// it at two), else (with a warning naming the setting)
+/// [`STT_OPENAI_DEFAULT_MAX_RETRIES`].
+fn stt_openai_max_retries(section: &Value) -> u8 {
+    if section.get("max_retries").is_none_or(Value::is_null) {
+        return STT_OPENAI_DEFAULT_MAX_RETRIES;
+    }
+    match config_integer(section, "max_retries").filter(|retries| *retries >= 0) {
+        Some(retries) => u8::try_from(retries).unwrap_or(u8::MAX),
+        None => {
+            eprintln!(
+                "warning: stt.openai.max_retries must be a whole number of at least 0; \
+                 using {STT_OPENAI_DEFAULT_MAX_RETRIES}"
+            );
+            STT_OPENAI_DEFAULT_MAX_RETRIES
+        }
+    }
+}
+
+/// S06b trimming from `stt.cloud_trim_silence` / `_threshold_db` /
+/// `_keep_ms` (invalid values take the defaults: a threshold must be at
+/// most 0 dBFS) and the S06c decoder from `stt.silk.decoder`, which must
+/// be an absolute path. Operator config only; no chat input reaches it.
+fn stt_prep_options(
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<SttPrepOptions, String> {
+    let defaults = SttPrepOptions::default();
+    let stt = config
+        .get("stt")
+        .filter(|value| value.is_object())
+        .unwrap_or(&Value::Null);
+    let threshold_db = config_integer(stt, "cloud_trim_threshold_db")
+        .and_then(|value| i32::try_from(value).ok())
+        .filter(|value| *value <= 0)
+        .unwrap_or(defaults.threshold_db);
+    let silk = SpeechConfig::new(config).section("stt", "silk");
+    let silk_decoder = match config_string(silk, "stt", "silk", "decoder", secrets)? {
+        None => None,
+        Some(decoder) => {
+            let path = std::path::PathBuf::from(decoder);
+            if !path.is_absolute() {
+                return Err("stt.silk.decoder must be an absolute path".to_owned());
+            }
+            Some(path)
+        }
+    };
+    Ok(SttPrepOptions {
+        trim_silence: config_bool(stt, "cloud_trim_silence").unwrap_or(defaults.trim_silence),
+        threshold_db,
+        keep_ms: config_u32(stt, "cloud_trim_keep_ms").unwrap_or(defaults.keep_ms),
+        silk_decoder,
+    })
+}
+
 /// State shared between a [`Deadline`] and its timer thread.
 struct DeadlineShared {
     expired: AtomicBool,
@@ -1071,14 +1498,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use hermes_media::{HttpBody, HttpRequest, HttpResponse, HttpTransport, TtsRequest};
+    use hermes_media::{
+        AudioUpload, HttpBody, HttpRequest, HttpResponse, HttpTransport, TtsRequest,
+    };
     use serde_json::json;
 
     use super::super::ProfileSecrets;
     use super::{
-        NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedTts, SpeechKind, SpeechRoute,
-        deepinfra_speech_model, deepinfra_speech_model_within, no_deepinfra_model,
-        resolve_speech_route, resolve_tts,
+        NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedStt, ResolvedTts, SpeechKind,
+        SpeechRoute, deepinfra_speech_model, deepinfra_speech_model_within, no_deepinfra_model,
+        resolve_speech_route, resolve_stt, resolve_tts,
     };
 
     /// One injected profile snapshot; nothing here reads the process env.
@@ -2081,5 +2510,522 @@ mod tests {
             let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
             assert_eq!(body["contents"][0]["parts"][0]["text"], "Hello", "{file}");
         }
+    }
+
+    async fn resolve_stt_ok(
+        home: &Path,
+        config: &serde_json::Value,
+        secrets: &ProfileSecrets,
+        transport: &Arc<CatalogTransport>,
+    ) -> ResolvedStt {
+        let shared: Arc<dyn HttpTransport> = transport.clone();
+        match resolve_stt(home, config, Some(secrets), shared).await {
+            Ok(resolved) => resolved,
+            Err(e) => panic!("expected an STT provider, got error: {e}"),
+        }
+    }
+
+    async fn resolve_stt_err(
+        home: &Path,
+        config: &serde_json::Value,
+        secrets: &ProfileSecrets,
+        transport: &Arc<CatalogTransport>,
+    ) -> String {
+        let shared: Arc<dyn HttpTransport> = transport.clone();
+        match resolve_stt(home, config, Some(secrets), shared).await {
+            Ok(resolved) => panic!(
+                "expected an error, got provider {}",
+                resolved.provider.name()
+            ),
+            Err(e) => e,
+        }
+    }
+
+    fn transcript_response() -> HttpResponse {
+        json_response(200, &json!({"text": "hello there"}))
+    }
+
+    fn stt_upload() -> AudioUpload {
+        match AudioUpload::new(b"RIFF\0\0\0\0WAVEfmt ".to_vec(), "clip.wav", "audio/wav") {
+            Ok(upload) => upload,
+            Err(e) => panic!("upload: {e}"),
+        }
+    }
+
+    /// Transcribe once with the resolved options; return the request
+    /// that went on the wire and its text fields by name.
+    async fn stt_wire(
+        resolved: &ResolvedStt,
+        transport: &CatalogTransport,
+    ) -> (HttpRequest, Vec<(String, String)>) {
+        let before = transport.captured().len();
+        if let Err(e) = resolved
+            .provider
+            .transcribe(&stt_upload(), &resolved.options)
+            .await
+        {
+            panic!("transcription failed: {e}");
+        }
+        let captured = transport.captured();
+        assert_eq!(captured.len(), before + 1, "one transcription request");
+        let (req, _) = captured[before].clone();
+        let fields = match &req.body {
+            HttpBody::Multipart(parts) => parts
+                .iter()
+                .filter(|part| part.filename.is_none())
+                .map(|part| {
+                    (
+                        part.name.clone(),
+                        String::from_utf8_lossy(&part.data).into_owned(),
+                    )
+                })
+                .collect(),
+            _ => panic!("transcription body must be multipart"),
+        };
+        (req, fields)
+    }
+
+    fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn header<'a>(req: &'a HttpRequest, name: &str) -> Vec<&'a str> {
+        req.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stt_explicit_missing_credentials_never_falls_through() {
+        let home = tempdir();
+        let groq_only = profile(&[("GROQ_API_KEY", "groq-key")]);
+
+        // xAI selected, only a Groq key: the xAI key error, never Groq.
+        for selection in ["xai", " XAI "] {
+            let config = json!({"stt": {"provider": selection}});
+            let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+            let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
+            assert!(message.contains("XAI_API_KEY"), "{message}");
+            assert!(!message.contains("groq-key"), "{message}");
+            assert!(!message.to_ascii_lowercase().contains("groq"), "{message}");
+            assert!(transport.captured().is_empty(), "no HTTP for a refusal");
+        }
+
+        // Every other explicit cloud selection behaves the same way.
+        for (selection, key) in [
+            ("openai", "OPENAI_API_KEY"),
+            ("mistral", "MISTRAL_API_KEY"),
+            ("elevenlabs", "ELEVENLABS_API_KEY"),
+            ("deepinfra", "DEEPINFRA_API_KEY"),
+        ] {
+            let config = json!({"stt": {"provider": selection}});
+            let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+            let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
+            assert!(message.contains(key), "{selection}: {message}");
+            assert!(transport.captured().is_empty(), "{selection}: no HTTP");
+        }
+
+        // Explicit unregistered names identify the chosen value; local
+        // engines are honest refusals until they exist; nous never
+        // borrows a direct key.
+        for (selection, name) in [
+            ("WhisperX", "whisperx"),
+            ("local", "local"),
+            ("local_command", "local_command"),
+            ("gemini", "gemini"),
+        ] {
+            let config = json!({"stt": {"provider": selection}});
+            let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+            let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
+            assert_eq!(message, format!("STT provider '{name}' is not available"));
+        }
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let message = resolve_stt_err(
+            home.path(),
+            &json!({"stt": {"provider": "nous"}}),
+            &groq_only,
+            &transport,
+        )
+        .await;
+        assert_eq!(message, NOUS_GATEWAY_UNAVAILABLE);
+
+        // An explicit provider with a malformed endpoint fails validation.
+        let config = json!({"stt": {
+            "provider": "groq",
+            "groq": {"base_url": "http://speech.example/v1"}
+        }});
+        let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
+        assert!(message.contains("stt.groq.base_url"), "{message}");
+        assert!(!message.contains("speech.example"), "{message}");
+
+        // Auto-detect: a configured but malformed endpoint fails instead
+        // of falling through to a later cloud candidate that has a key.
+        let mistral_only = profile(&[("MISTRAL_API_KEY", "mistral-key")]);
+        let config = json!({"stt": {"openai": {"base_url": "http://speech.example/v1"}}});
+        let message = resolve_stt_err(home.path(), &config, &mistral_only, &transport).await;
+        assert!(message.contains("stt.openai.base_url"), "{message}");
+        assert!(!message.contains("speech.example"), "{message}");
+        let env_endpoint = profile(&[
+            ("ELEVENLABS_API_KEY", "el-key"),
+            ("XAI_STT_BASE_URL", "ftp://stt.example/v1"),
+        ]);
+        let message = resolve_stt_err(home.path(), &json!({}), &env_endpoint, &transport).await;
+        assert!(message.contains("XAI_STT_BASE_URL"), "{message}");
+
+        // A selected provider's own unresolved reference fails closed too.
+        let config = json!({"stt": {"provider": "openai", "openai": {"api_key": "${MISSING}"}}});
+        let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
+        assert!(message.contains("stt.openai.api_key"), "{message}");
+        assert!(transport.captured().is_empty(), "no HTTP for any refusal");
+
+        // No usable provider at all: upstream's prefix, the key settings named.
+        let message = resolve_stt_err(home.path(), &json!({}), &profile(&[]), &transport).await;
+        assert!(
+            message.starts_with("No STT provider available."),
+            "{message}"
+        );
+        for setting in [
+            "GROQ_API_KEY",
+            "OPENAI_API_KEY",
+            "VOICE_TOOLS_OPENAI_KEY",
+            "MISTRAL_API_KEY",
+            "XAI_API_KEY",
+            "ELEVENLABS_API_KEY",
+            "DEEPINFRA_API_KEY",
+            "stt.provider",
+        ] {
+            assert!(message.contains(setting), "{setting}: {message}");
+        }
+        // A well-formed remote endpoint without its key is not usable, so
+        // auto-detect moves on rather than failing.
+        let remote = json!({"stt": {"groq": {"base_url": "https://groq.example/v1"}}});
+        let message = resolve_stt_err(home.path(), &remote, &profile(&[]), &transport).await;
+        assert!(
+            message.starts_with("No STT provider available."),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stt_autodetect_and_language_priority() {
+        let home = tempdir();
+        let keys = profile(&[
+            ("GROQ_API_KEY", "groq-key"),
+            ("OPENAI_API_KEY", "openai-key"),
+            ("HERMES_LOCAL_STT_LANGUAGE", "es"),
+        ]);
+
+        // No provider configured, Groq and OpenAI keys: Groq, its own key,
+        // and the per-vendor language over the global and the environment.
+        let config = json!({"stt": {"language": "fr", "groq": {"language": " de "}}});
+        let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+        let resolved = resolve_stt_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.provider.name(), "groq");
+        assert!(transport.captured().is_empty(), "no HTTP at resolve time");
+        assert_eq!(resolved.options.language.as_deref(), Some("de"));
+        assert_eq!(
+            resolved.options.model.as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        assert_eq!(resolved.options.prompt, None, "no cloud prompt default");
+        let (req, fields) = stt_wire(&resolved, &transport).await;
+        assert_eq!(
+            req.url,
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        );
+        assert_eq!(bearer(&req), vec!["Bearer groq-key"]);
+        assert_eq!(field(&fields, "language"), Some("de"));
+        assert_eq!(field(&fields, "model"), Some("whisper-large-v3-turbo"));
+
+        // Global language beats the injected environment hint...
+        let config = json!({"stt": {"language": "fr"}});
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let resolved = resolve_stt_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.options.language.as_deref(), Some("fr"));
+        // ...which applies only when neither is set.
+        let resolved = resolve_stt_ok(home.path(), &json!({}), &keys, &transport).await;
+        assert_eq!(resolved.options.language.as_deref(), Some("es"));
+        let resolved = resolve_stt_ok(
+            home.path(),
+            &json!({}),
+            &profile(&[("GROQ_API_KEY", "groq-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(resolved.options.language, None);
+
+        // Without Groq, the next usable candidate in upstream order.
+        let resolved = resolve_stt_ok(
+            home.path(),
+            &json!({}),
+            &profile(&[("OPENAI_API_KEY", "openai-key"), ("XAI_API_KEY", "xai-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(resolved.provider.name(), "openai");
+        assert_eq!(resolved.options.model.as_deref(), Some("whisper-1"));
+        let resolved = resolve_stt_ok(
+            home.path(),
+            &json!({}),
+            &profile(&[("ELEVENLABS_API_KEY", "el-key"), ("XAI_API_KEY", "xai-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(resolved.provider.name(), "xai");
+        // A keyless operator-run local OpenAI server is usable on its own.
+        let local = json!({"stt": {"openai": {"base_url": "http://127.0.0.1:8000/v1"}}});
+        let resolved = resolve_stt_ok(
+            home.path(),
+            &local,
+            &profile(&[("MISTRAL_API_KEY", "mistral-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(resolved.provider.name(), "openai");
+        assert!(transport.captured().is_empty(), "no readiness probes");
+
+        // Disabled wins over everything, with the exact message and no HTTP.
+        for enabled in [json!(false), json!("off"), json!(0)] {
+            let config = json!({"stt": {"enabled": enabled, "provider": "groq"}});
+            let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+            let message = resolve_stt_err(home.path(), &config, &keys, &transport).await;
+            assert_eq!(
+                message,
+                "STT is disabled in config.yaml (stt.enabled: false)."
+            );
+            assert!(
+                transport.captured().is_empty(),
+                "disabled makes no HTTP call"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stt_models_dialects_and_prep_settings() {
+        use hermes_media::stt_prepare::{DEFAULT_TRIM_KEEP_MS, DEFAULT_TRIM_THRESHOLD_DB};
+
+        let home = tempdir();
+        let groq = profile(&[
+            ("GROQ_API_KEY", "groq-key"),
+            ("STT_GROQ_MODEL", " whisper-large-v3 "),
+        ]);
+
+        // Shipped defaults merged underneath: the environment override is
+        // not shadowed by the default JSON value.
+        let merged = hermes_config::merge_with_defaults_under(&json!({}));
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let resolved = resolve_stt_ok(home.path(), &merged, &groq, &transport).await;
+        assert_eq!(resolved.provider.name(), "groq");
+        assert_eq!(resolved.options.model.as_deref(), Some("whisper-large-v3"));
+        assert_eq!(resolved.options.language.as_deref(), Some("en"));
+        // The same value written in the profile's own config.yaml is the
+        // operator's choice and beats the environment.
+        write(
+            &home.path().join("config.yaml"),
+            b"stt:\n  groq:\n    model: whisper-large-v3-turbo\n",
+        );
+        let resolved = resolve_stt_ok(home.path(), &merged, &groq, &transport).await;
+        assert_eq!(
+            resolved.options.model.as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        // A non-default configured value is the operator's in any case.
+        let custom = json!({"stt": {"groq": {"model": "whisper-large-v3"}}});
+        let env_turbo = profile(&[
+            ("GROQ_API_KEY", "groq-key"),
+            ("STT_GROQ_MODEL", "whisper-large-v3-turbo"),
+        ]);
+        let other_home = tempdir();
+        let resolved = resolve_stt_ok(other_home.path(), &custom, &env_turbo, &transport).await;
+        assert_eq!(resolved.options.model.as_deref(), Some("whisper-large-v3"));
+        // An OpenAI-catalog model is remapped for Groq, as the client does.
+        let foreign = json!({"stt": {"groq": {"model": "whisper-1"}}});
+        let resolved = resolve_stt_ok(other_home.path(), &foreign, &groq, &transport).await;
+        assert_eq!(
+            resolved.options.model.as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+
+        // ElevenLabs reads model_id, language_code and its explicit booleans.
+        let config = json!({"stt": {"provider": "elevenlabs", "elevenlabs": {
+            "model_id": "scribe_v1",
+            "language_code": "it",
+            "diarize": true
+        }}});
+        let keys = profile(&[
+            ("ELEVENLABS_API_KEY", "el-key"),
+            ("STT_ELEVENLABS_MODEL", "scribe_v9"),
+        ]);
+        let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+        let resolved = resolve_stt_ok(other_home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.options.model.as_deref(), Some("scribe_v1"));
+        let (req, fields) = stt_wire(&resolved, &transport).await;
+        assert_eq!(req.url, "https://api.elevenlabs.io/v1/speech-to-text");
+        assert_eq!(header(&req, "xi-api-key"), vec!["el-key"]);
+        assert!(bearer(&req).is_empty(), "ElevenLabs never sends a bearer");
+        assert_eq!(field(&fields, "model_id"), Some("scribe_v1"));
+        assert_eq!(field(&fields, "language_code"), Some("it"));
+        assert_eq!(field(&fields, "diarize"), Some("true"));
+        assert_eq!(field(&fields, "tag_audio_events"), Some("false"));
+        // Blank model_id takes the environment, then the task default.
+        let config = json!({"stt": {"provider": "elevenlabs"}});
+        let resolved = resolve_stt_ok(other_home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.options.model.as_deref(), Some("scribe_v9"));
+        let resolved = resolve_stt_ok(
+            other_home.path(),
+            &config,
+            &profile(&[("ELEVENLABS_API_KEY", "el-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(resolved.options.model.as_deref(), Some("scribe_v2"));
+
+        // xAI: legacy model normalized, format only with a language.
+        let config = json!({"stt": {"provider": "xai", "language": "en",
+            "xai": {"model": "grok-stt", "diarize": true}}});
+        let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+        let resolved = resolve_stt_ok(
+            other_home.path(),
+            &config,
+            &profile(&[("XAI_API_KEY", "xai-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(
+            resolved.options.model.as_deref(),
+            Some("grok-voice-transcribe-2.0")
+        );
+        let (req, fields) = stt_wire(&resolved, &transport).await;
+        assert_eq!(req.url, "https://api.x.ai/v1/stt");
+        assert_eq!(bearer(&req), vec!["Bearer xai-key"]);
+        assert_eq!(field(&fields, "format"), Some("true"));
+        assert_eq!(field(&fields, "diarize"), Some("true"));
+
+        // Mistral speaks its REST dialect with its own default model.
+        let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+        let resolved = resolve_stt_ok(
+            other_home.path(),
+            &json!({"stt": {"provider": "mistral"}}),
+            &profile(&[("MISTRAL_API_KEY", "mistral-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(
+            resolved.options.model.as_deref(),
+            Some("voxtral-mini-latest")
+        );
+        let (req, _) = stt_wire(&resolved, &transport).await;
+        assert_eq!(req.url, "https://api.mistral.ai/v1/audio/transcriptions");
+
+        // DeepInfra with no pin asks the catalog once for an stt model.
+        let transport = Arc::new(CatalogTransport::answering(vec![
+            json_response(200, &catalog_fixture()),
+            transcript_response(),
+        ]));
+        let resolved = resolve_stt_ok(
+            other_home.path(),
+            &json!({"stt": {"provider": "deepinfra", "deepinfra": {"model": ""}}}),
+            &profile(&[("DEEPINFRA_API_KEY", "di-key")]),
+            &transport,
+        )
+        .await;
+        assert_eq!(transport.captured().len(), 1, "one catalog GET");
+        assert_eq!(resolved.options.model.as_deref(), Some("acme/first-stt"));
+        let (req, fields) = stt_wire(&resolved, &transport).await;
+        assert_eq!(
+            req.url,
+            "https://api.deepinfra.com/v1/openai/audio/transcriptions"
+        );
+        assert_eq!(field(&fields, "model"), Some("acme/first-stt"));
+
+        // OpenAI: max_retries defaults to one transient retry...
+        let openai = profile(&[("OPENAI_API_KEY", "openai-key")]);
+        let failing = || {
+            vec![
+                json_response(503, &json!({"error": "busy"})),
+                json_response(503, &json!({"error": "busy"})),
+                json_response(503, &json!({"error": "busy"})),
+            ]
+        };
+        let config = json!({"stt": {"provider": "openai"}});
+        let transport = Arc::new(CatalogTransport::answering(failing()));
+        let resolved = resolve_stt_ok(other_home.path(), &config, &openai, &transport).await;
+        assert!(
+            resolved
+                .provider
+                .transcribe(&stt_upload(), &resolved.options)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.captured().len(), 2, "one retry by default");
+        // ...and an explicit zero sends exactly once.
+        let config = json!({"stt": {"provider": "openai", "openai": {"max_retries": 0}}});
+        let transport = Arc::new(CatalogTransport::answering(failing()));
+        let resolved = resolve_stt_ok(other_home.path(), &config, &openai, &transport).await;
+        assert!(
+            resolved
+                .provider
+                .transcribe(&stt_upload(), &resolved.options)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.captured().len(), 1, "no retry when set to zero");
+        // stt.openai.timeout bounds each request.
+        let config = json!({"stt": {"provider": "openai", "openai": {"timeout": 0.05}}});
+        let transport = Arc::new(CatalogTransport::hanging());
+        let resolved = resolve_stt_ok(other_home.path(), &config, &openai, &transport).await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolved
+                .provider
+                .transcribe(&stt_upload(), &resolved.options),
+        )
+        .await;
+        match outcome {
+            Ok(Err(e)) => assert!(e.to_string().contains("timed out"), "{e}"),
+            Ok(Ok(_)) => panic!("a hanging transport cannot transcribe"),
+            Err(_) => panic!("stt.openai.timeout was not applied"),
+        }
+
+        // Prep settings: shipped defaults, then the operator's values.
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let resolved = resolve_stt_ok(other_home.path(), &json!({}), &openai, &transport).await;
+        assert!(resolved.prep.trim_silence);
+        assert_eq!(resolved.prep.threshold_db, DEFAULT_TRIM_THRESHOLD_DB);
+        assert_eq!(resolved.prep.keep_ms, DEFAULT_TRIM_KEEP_MS);
+        assert_eq!(resolved.prep.silk_decoder, None);
+        let decoder = other_home.path().join("bin").join("silk-decoder");
+        let config = json!({"stt": {
+            "cloud_trim_silence": false,
+            "cloud_trim_threshold_db": -55,
+            "cloud_trim_keep_ms": 120,
+            "silk": {"decoder": decoder.to_string_lossy()}
+        }});
+        let resolved = resolve_stt_ok(other_home.path(), &config, &openai, &transport).await;
+        assert!(!resolved.prep.trim_silence);
+        assert_eq!(resolved.prep.threshold_db, -55);
+        assert_eq!(resolved.prep.keep_ms, 120);
+        assert_eq!(
+            resolved.prep.silk_decoder.as_deref(),
+            Some(decoder.as_path())
+        );
+        // Invalid trim numbers take the defaults.
+        let config = json!({"stt": {
+            "cloud_trim_threshold_db": 6,
+            "cloud_trim_keep_ms": -1
+        }});
+        let resolved = resolve_stt_ok(other_home.path(), &config, &openai, &transport).await;
+        assert_eq!(resolved.prep.threshold_db, DEFAULT_TRIM_THRESHOLD_DB);
+        assert_eq!(resolved.prep.keep_ms, DEFAULT_TRIM_KEEP_MS);
+        // A relative decoder path is refused without echoing it.
+        let config = json!({"stt": {"silk": {"decoder": "bin/secret-decoder"}}});
+        let message = resolve_stt_err(other_home.path(), &config, &openai, &transport).await;
+        assert!(message.contains("stt.silk.decoder"), "{message}");
+        assert!(!message.contains("secret-decoder"), "{message}");
     }
 }
