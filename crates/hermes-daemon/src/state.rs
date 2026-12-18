@@ -105,6 +105,11 @@ pub struct RuntimeState {
     /// fences a delete, so one running handler cannot block
     /// deletes in unrelated sessions or profiles.
     inflight_sessions: Mutex<BTreeMap<String, BTreeMap<String, usize>>>,
+    /// Bounded nudge queue into the running production kanban driver
+    /// (K26e), installed only when `serve_daemon` starts that driver.
+    /// Absent in dashboard-only state and whenever unattended drivers
+    /// were refused at startup; the driver closes its end at shutdown.
+    kanban_nudges: Mutex<Option<tokio::sync::mpsc::Sender<crate::kanban_driver::DispatchNudge>>>,
 }
 
 impl RuntimeState {
@@ -132,7 +137,51 @@ impl RuntimeState {
             completed: AtomicUsize::new(0),
             handler_failures: AtomicUsize::new(0),
             inflight_sessions: Mutex::new(BTreeMap::new()),
+            kanban_nudges: Mutex::new(None),
         }
+    }
+
+    /// Register the running kanban driver's nudge queue. Called by
+    /// `serve::spawn_kanban_driver` once the production driver task
+    /// is spawned, never when unattended drivers were refused.
+    pub(crate) fn install_kanban_nudge_sender(
+        &self,
+        sender: tokio::sync::mpsc::Sender<crate::kanban_driver::DispatchNudge>,
+    ) {
+        *self
+            .kanban_nudges
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(sender);
+    }
+
+    /// The running kanban driver's nudge queue, for the dashboard's
+    /// dispatch route (K26d); `None` when no driver was started
+    /// (dashboard-only state, unattended drivers refused, or not yet
+    /// registered) or the driver has shut down and closed the queue.
+    ///
+    /// Caller contract (see `kanban_driver::dispatch_via_driver`,
+    /// which implements it): `try_send` only, never a waiting send —
+    /// a full queue is 409 `kanban dispatcher busy`; an absent or
+    /// closed sender is 503 `kanban dispatcher unavailable`. Await
+    /// the driver's actual answer for a real tick; a request canceled
+    /// before the driver picks it up is skipped by the driver, and one
+    /// canceled after pickup still runs to its booking.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the dashboard dispatch route (K26d) is its caller"
+        )
+    )]
+    pub(crate) fn kanban_nudge_sender(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Sender<crate::kanban_driver::DispatchNudge>> {
+        self.kanban_nudges
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .filter(|sender| !sender.is_closed())
+            .cloned()
     }
 
     /// Daemon PID.

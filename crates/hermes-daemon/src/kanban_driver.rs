@@ -1528,6 +1528,124 @@ pub enum KanbanTickOutcome {
     SkippedLocked,
 }
 
+/// Depth of the running driver's nudge queue. One is a safety
+/// invariant, not a tunable: a single request may wait while a tick
+/// runs, and every further request is refused busy instead of
+/// building a backlog of real ticks (each of which runs worker turns).
+pub(crate) const DISPATCH_NUDGE_QUEUE_CAPACITY: usize = 1;
+/// Client detail when the nudge queue's one slot is taken (409).
+pub(crate) const DISPATCHER_BUSY_DETAIL: &str = "kanban dispatcher busy";
+/// Client detail when no driver is running to take a nudge — never
+/// started (unattended drivers refused, dashboard-only state, not yet
+/// registered), shut down, or gone before it answered (503).
+pub(crate) const DISPATCHER_UNAVAILABLE_DETAIL: &str = "kanban dispatcher unavailable";
+/// Client detail when a nudged tick's blocking step panicked (500);
+/// the panic and its fenced crash booking are in the daemon log.
+const DISPATCH_FAILED_DETAIL: &str = "kanban dispatch failed";
+
+/// One real targeted tick asked of the running driver (K26e): tick
+/// `board` once with at most `max` spawns, through the driver's own
+/// blocking path and locks, and answer on `reply`.
+pub(crate) struct DispatchNudge {
+    pub board: BoardRef,
+    pub max: usize,
+    pub reply: tokio::sync::oneshot::Sender<KResult<DispatchReport>>,
+}
+
+impl std::fmt::Debug for DispatchNudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchNudge")
+            .field("board", &self.board)
+            .field("max", &self.max)
+            .field("reply_closed", &self.reply.is_closed())
+            .finish()
+    }
+}
+
+/// The bounded queue between the dashboard and the running driver
+/// (capacity [`DISPATCH_NUDGE_QUEUE_CAPACITY`]).
+pub(crate) fn dispatch_nudge_channel() -> (
+    tokio::sync::mpsc::Sender<DispatchNudge>,
+    tokio::sync::mpsc::Receiver<DispatchNudge>,
+) {
+    tokio::sync::mpsc::channel(DISPATCH_NUDGE_QUEUE_CAPACITY)
+}
+
+/// Hand `nudge` to the running driver without waiting for room.
+/// A full queue is 409 [`DISPATCHER_BUSY_DETAIL`]; an absent sender
+/// (no driver registered) or a closed one (driver gone) is 503
+/// [`DISPATCHER_UNAVAILABLE_DETAIL`].
+pub(crate) fn offer_dispatch_nudge(
+    sender: Option<&tokio::sync::mpsc::Sender<DispatchNudge>>,
+    nudge: DispatchNudge,
+) -> KResult<()> {
+    let unavailable = || {
+        detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            DISPATCHER_UNAVAILABLE_DETAIL,
+        )
+    };
+    let Some(sender) = sender else {
+        return Err(unavailable());
+    };
+    match sender.try_send(nudge) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            Err(detail(StatusCode::CONFLICT, DISPATCHER_BUSY_DETAIL))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(unavailable()),
+    }
+}
+
+/// The caller's side of a nudge (the K26d dispatch route): queue one
+/// real tick of `board` and await the driver's actual answer — the
+/// tick's report, or its refusal. Refusals before pickup are
+/// [`offer_dispatch_nudge`]'s; a driver that stops before answering
+/// is 503 [`DISPATCHER_UNAVAILABLE_DETAIL`]. Dropping this future
+/// (the HTTP request canceled) before the driver picks the request
+/// up makes the driver skip it; after pickup the tick still runs to
+/// its booking and only the answer is discarded.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the dashboard dispatch route (K26d) is its caller"
+    )
+)]
+pub(crate) async fn dispatch_via_driver(
+    sender: Option<tokio::sync::mpsc::Sender<DispatchNudge>>,
+    board: BoardRef,
+    max: usize,
+) -> KResult<DispatchReport> {
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let slug = board.slug.clone();
+    offer_dispatch_nudge(sender.as_ref(), DispatchNudge { board, max, reply })?;
+    match response.await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!(
+                "hermes-agent gateway: kanban: dispatch request for board '{slug}' dropped unanswered: the driver stopped first"
+            );
+            Err(detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                DISPATCHER_UNAVAILABLE_DETAIL,
+            ))
+        }
+    }
+}
+
+/// How one blocking driver step ended.
+enum StepEnd<T> {
+    /// The step returned (`Some`) or panicked (`None`, already logged
+    /// and its in-flight run booked crashed).
+    Settled(Option<T>),
+    /// Shutdown flipped while the step ran. The driver latched, cancelled
+    /// the in-flight worker and waited the grace: `Some` when the step
+    /// settled within it, `None` when it panicked or outlived the
+    /// grace (booked crashed, thread detached).
+    ShutDown(Option<T>),
+}
+
 /// The 60 s kanban driver over every profile board under one
 /// effective root.
 pub struct KanbanDriver {
@@ -1784,14 +1902,8 @@ impl KanbanDriver {
     /// turn. A lock held elsewhere is `skipped_locked: true` with no
     /// database read or write. Like [`Self::tick_cycle_at`], call only
     /// from a non-async thread: a real tick runs its worker turns
-    /// in-process and returns when they settle.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the dashboard dispatch route (K26d) and driver nudges (K26e) are its callers"
-        )
-    )]
+    /// in-process and returns when they settle. The running driver
+    /// serves dashboard nudges through it ([`Self::run_with_nudges`]).
     pub(crate) fn tick_board_at(
         &mut self,
         board: &BoardRef,
@@ -2126,84 +2238,219 @@ impl KanbanDriver {
         slot.end(run.run_id);
     }
 
-    /// Surface a blocking cycle's join result: a worker panic
+    /// Surface a blocking step's join result: a worker panic
     /// is logged with its payload and the in-flight run booked
     /// crashed (same fenced path as grace expiry) — never
     /// discarded, never left to lease expiry alone.
-    fn handle_cycle_join(slot: &KanbanWorkerSlot, joined: Result<(), tokio::task::JoinError>) {
+    fn handle_step_join<T>(
+        slot: &KanbanWorkerSlot,
+        joined: Result<T, tokio::task::JoinError>,
+    ) -> Option<T> {
         match joined {
-            Ok(()) => {}
+            Ok(value) => Some(value),
             Err(error) if error.is_panic() => {
                 let payload = panic_payload(error.into_panic());
                 eprintln!("hermes-agent gateway: kanban: worker cycle panicked: {payload}");
                 Self::book_slot_crashed(slot, &format!("worker panicked: {payload}"));
+                None
             }
             Err(error) => {
                 eprintln!("hermes-agent gateway: kanban: worker cycle join cancelled: {error}");
+                None
             }
         }
     }
 
-    /// Tick forever on the 60 s cadence until shutdown flips.
-    /// Each cycle runs on the blocking pool: the sync cycle's
+    /// Run one blocking driver step (a timer cycle or a nudged tick)
+    /// on the blocking pool, raced against shutdown. The sync step's
     /// production worker builds its own runtime and `block_on`s,
-    /// which panics if called inline in this async context (after
-    /// the claim and heartbeat start, before any booking).
+    /// which panics if called inline in this async context.
     ///
-    /// Shutdown during a cycle cancels the in-flight worker's
-    /// token (cooperative stop at its next tool boundary) and
-    /// waits up to the grace for the cycle to settle through
-    /// the dispatcher. A worker still running after the grace
-    /// is booked crashed from the driver (run-id fenced) and
-    /// the blocking thread detached with an honest log — the
-    /// fence makes its late booking a no-op. A panicking cycle
-    /// takes the same fenced path immediately. Aborting this
-    /// task outright still detaches the blocking cycle (tokio
-    /// cannot cancel `spawn_blocking`); its heartbeat guard
-    /// stops the lease thread however the turn exits.
-    pub async fn run(self, shutdown_rx: ShutdownReceiver) {
-        let driver = Arc::new(Mutex::new(self));
-        loop {
-            let (slot, grace) = {
-                let driver = driver.lock().unwrap_or_else(|poison| poison.into_inner());
-                (driver.slot.clone(), driver.shutdown_grace)
-            };
-            let shared = driver.clone();
-            let now = now_unix();
-            let mut handle = tokio::task::spawn_blocking(move || {
-                let mut driver = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                driver.tick_cycle_at(now);
-            });
-            tokio::select! {
-                joined = &mut handle => {
-                    Self::handle_cycle_join(&slot, joined);
+    /// Shutdown during the step latches the slot, cancels the
+    /// in-flight worker's token (cooperative stop at its next tool
+    /// boundary) and waits up to the grace for the step to settle
+    /// through the dispatcher. A worker still running after the
+    /// grace is booked crashed from the driver (run-id fenced) and
+    /// the blocking thread detached with an honest log — the fence
+    /// makes its late booking a no-op. A panicking step takes the
+    /// same fenced path immediately.
+    async fn run_step<T, F>(
+        driver: &Arc<Mutex<Self>>,
+        shutdown_rx: &ShutdownReceiver,
+        step: F,
+    ) -> StepEnd<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Self) -> T + Send + 'static,
+    {
+        let (slot, grace) = {
+            let driver = driver.lock().unwrap_or_else(|poison| poison.into_inner());
+            (driver.slot.clone(), driver.shutdown_grace)
+        };
+        let shared = driver.clone();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let mut driver = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+            step(&mut driver)
+        });
+        tokio::select! {
+            joined = &mut handle => StepEnd::Settled(Self::handle_step_join(&slot, joined)),
+            _ = shutdown_waited(shutdown_rx.clone()) => {
+                // Latch BEFORE cancelling: the blocking step checks
+                // the latch before each new worker turn, so the
+                // grace window cannot start fresh work after this
+                // point.
+                slot.latch_shutdown();
+                slot.cancel_current();
+                match tokio::time::timeout(grace, &mut handle).await {
+                    Ok(joined) => StepEnd::ShutDown(Self::handle_step_join(&slot, joined)),
+                    Err(_) => {
+                        eprintln!(
+                            "hermes-agent gateway: kanban: shutdown grace ({grace:?}) elapsed with the worker still running; booking its run crashed (run-id fenced) and detaching the blocking thread"
+                        );
+                        Self::book_slot_crashed(
+                            &slot,
+                            "worker did not stop within the shutdown grace after cancellation",
+                        );
+                        StepEnd::ShutDown(None)
+                    }
                 }
-                _ = shutdown_waited(shutdown_rx.clone()) => {
-                    // Latch BEFORE cancelling: the blocking cycle
-                    // checks the latch before each new worker
-                    // turn, so the grace window cannot start
-                    // fresh work after this point.
-                    slot.latch_shutdown();
-                    slot.cancel_current();
-                    match tokio::time::timeout(grace, &mut handle).await {
-                        Ok(joined) => Self::handle_cycle_join(&slot, joined),
-                        Err(_) => {
-                            eprintln!(
-                                "hermes-agent gateway: kanban: shutdown grace ({grace:?}) elapsed with the worker still running; booking its run crashed (run-id fenced) and detaching the blocking thread"
-                            );
-                            Self::book_slot_crashed(
-                                &slot,
-                                "worker did not stop within the shutdown grace after cancellation",
-                            );
+            }
+        }
+    }
+
+    /// Serve one nudge picked up from the queue: skip it when its
+    /// caller already went away, otherwise run the targeted tick
+    /// through [`Self::run_step`] (the same blocking path, locks and
+    /// shutdown handling as the timer cycle) and answer. Returns
+    /// whether shutdown flipped, so the loop stops taking requests.
+    async fn serve_nudge(
+        driver: &Arc<Mutex<Self>>,
+        shutdown_rx: &ShutdownReceiver,
+        nudge: DispatchNudge,
+    ) -> bool {
+        let DispatchNudge { board, max, reply } = nudge;
+        let slug = board.slug.clone();
+        if reply.is_closed() {
+            eprintln!(
+                "hermes-agent gateway: kanban: dispatch request for board '{slug}' skipped: its caller went away before pickup; nothing ticked"
+            );
+            return false;
+        }
+        let end = Self::run_step(driver, shutdown_rx, move |driver| {
+            driver.tick_board_at(&board, max, false, now_unix())
+        })
+        .await;
+        let (answer, shut_down) = match end {
+            StepEnd::Settled(Some(result)) => (result, false),
+            StepEnd::Settled(None) => (
+                Err(detail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    DISPATCH_FAILED_DETAIL,
+                )),
+                false,
+            ),
+            StepEnd::ShutDown(Some(result)) => (result, true),
+            StepEnd::ShutDown(None) => (
+                Err(detail(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    DISPATCHER_UNAVAILABLE_DETAIL,
+                )),
+                true,
+            ),
+        };
+        if reply.send(answer).is_err() {
+            // The tick is already booked; only the answer is lost.
+            eprintln!(
+                "hermes-agent gateway: kanban: dispatch request for board '{slug}' ran, but its caller went away before the answer; the tick stays booked"
+            );
+        }
+        shut_down
+    }
+
+    /// Tick forever on the 60 s cadence until shutdown flips, with
+    /// no nudge queue (see [`Self::run_with_nudges`]).
+    pub async fn run(self, shutdown_rx: ShutdownReceiver) {
+        // The sender is dropped at once: the queue is closed from the
+        // start, so the loop only ever sleeps on its timer.
+        let (sender, requests) = dispatch_nudge_channel();
+        drop(sender);
+        self.run_with_nudges(shutdown_rx, requests).await;
+    }
+
+    /// Tick every board on the 60 s cadence until shutdown flips,
+    /// and between cycles serve targeted ticks asked through
+    /// `requests` (K26e). Every cycle and every nudged tick runs
+    /// through [`Self::run_step`] one at a time, so a nudge takes the
+    /// driver's own locks in the same order as the timer and is never
+    /// concurrent with a cycle.
+    ///
+    /// While sleeping the loop selects, in priority order: shutdown,
+    /// the periodic deadline, the next nudge. A nudge never moves
+    /// the deadline: after it the loop resumes waiting for the same
+    /// deadline, and a nudge that ran past it is followed at once by
+    /// the due cycle. A nudge whose caller went away before pickup is
+    /// skipped; one whose caller goes away after pickup still runs
+    /// to its booking. Requests arriving while a step runs wait in
+    /// the queue's one slot. After shutdown nothing more is taken:
+    /// the queue is closed and any waiting request dropped unticked
+    /// (its caller sees the driver gone).
+    ///
+    /// Aborting this task outright still detaches a running step
+    /// (tokio cannot cancel `spawn_blocking`); its heartbeat guard
+    /// stops the lease thread however the turn exits.
+    pub(crate) async fn run_with_nudges(
+        self,
+        shutdown_rx: ShutdownReceiver,
+        mut requests: tokio::sync::mpsc::Receiver<DispatchNudge>,
+    ) {
+        let driver = Arc::new(Mutex::new(self));
+        let interval = Duration::from_secs(KANBAN_DISPATCH_INTERVAL_SECS);
+        let mut nudges_open = true;
+        'driver: loop {
+            let now = now_unix();
+            let cycle = Self::run_step(&driver, &shutdown_rx, move |driver| {
+                driver.tick_cycle_at(now);
+            })
+            .await;
+            if matches!(cycle, StepEnd::ShutDown(_)) {
+                break;
+            }
+            let deadline = tokio::time::Instant::now() + interval;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_waited(shutdown_rx.clone()) => break 'driver,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    nudge = requests.recv(), if nudges_open => {
+                        let Some(nudge) = nudge else {
+                            // Every sender is gone: timer only from here.
+                            nudges_open = false;
+                            continue;
+                        };
+                        if Self::serve_nudge(&driver, &shutdown_rx, nudge).await {
+                            break 'driver;
                         }
                     }
-                    break;
                 }
             }
-            tokio::select! {
-                _ = shutdown_waited(shutdown_rx.clone()) => break,
-                _ = tokio::time::sleep(Duration::from_secs(KANBAN_DISPATCH_INTERVAL_SECS)) => {}
-            }
+        }
+        Self::close_nudges(&mut requests);
+    }
+
+    /// Stop taking nudges at shutdown: close the queue (every sender
+    /// now reports it closed) and drop any request still waiting,
+    /// unticked, which its caller observes as the driver gone.
+    fn close_nudges(requests: &mut tokio::sync::mpsc::Receiver<DispatchNudge>) {
+        requests.close();
+        let mut dropped = 0usize;
+        // Each request taken here is dropped at once, reply included.
+        while requests.try_recv().is_ok() {
+            dropped += 1;
+        }
+        if dropped > 0 {
+            eprintln!(
+                "hermes-agent gateway: kanban: shutting down; dropped {dropped} queued dispatch request(s) unticked"
+            );
         }
     }
 }
@@ -3700,5 +3947,226 @@ mod tests {
         let board = crate::kanban_boards::board_for_slug(&root, "default").unwrap();
         let report = drv.tick_board_at(&board, 1, false, T0 + 60).unwrap();
         assert_eq!(report.spawned.len(), 1, "{report:?}");
+    }
+
+    /// Worker factory recording every invocation; a card titled
+    /// `hold…` blocks its worker until `release` is set.
+    fn gated_factory(calls: Invocations, release: Arc<AtomicBool>) -> Arc<KanbanWorkerFactory> {
+        Arc::new(move |_info: &ProfileInfo, db: &Path| -> Arc<dyn WorkerFn> {
+            let calls = calls.clone();
+            let release = release.clone();
+            let db = db.to_path_buf();
+            Arc::new(move |ctx: &WorkerContext| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((db.clone(), ctx.task_id.clone(), ctx.assignee.clone()));
+                if ctx.title.starts_with("hold") {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while !release.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "test never released the held worker"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                WorkerOutcome::Done {
+                    result: Some("did the work".to_owned()),
+                    summary: None,
+                    observed_pr_head_sha: None,
+                }
+            })
+        })
+    }
+
+    fn nudge(
+        board: &BoardRef,
+    ) -> (
+        DispatchNudge,
+        tokio::sync::oneshot::Receiver<KResult<DispatchReport>>,
+    ) {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        (
+            DispatchNudge {
+                board: board.clone(),
+                max: 8,
+                reply,
+            },
+            response,
+        )
+    }
+
+    async fn refusal(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kanban_nudge_runs_in_existing_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("profiles").join("worker")).unwrap();
+        let alpha_db = seed_named_board(&root, "alpha", false);
+        let beta_db = seed_named_board(&root, "beta", false);
+        let alpha_task = seed_assigned(&alpha_db, "alpha work", Some("worker"));
+        let beta_task = seed_assigned(&beta_db, "beta work", Some("worker"));
+        // The timer cycle dispatches nothing here, so every tick the
+        // test observes is one a nudge asked for.
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  dispatch_in_gateway: false\n  max_in_progress_per_profile: 5\n",
+        )
+        .unwrap();
+        let alpha = crate::kanban_boards::board_for_slug(&root, "alpha").unwrap();
+        let beta = crate::kanban_boards::board_for_slug(&root, "beta").unwrap();
+        let calls: Invocations = Arc::new(Mutex::new(Vec::new()));
+        let release = Arc::new(AtomicBool::new(false));
+        let ran_on_alpha = |calls: &Invocations| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(db, _, _)| *db == alpha_db)
+        };
+
+        // Dashboard-only state has no sender until a driver starts.
+        let state = crate::state::RuntimeState::new(1, root.clone());
+        assert!(state.kanban_nudge_sender().is_none());
+        let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
+        let factory = gated_factory(calls.clone(), release.clone());
+        let driver_root = root.clone();
+        let task = crate::serve::spawn_kanban_driver(
+            &state,
+            false,
+            move || KanbanDriver::with_worker_factory(driver_root, None, factory),
+            shutdown_rx,
+        )
+        .expect("driver starts when unattended drivers are enabled");
+
+        // 1. A nudge ticks only its target board, in the driver.
+        let report = dispatch_via_driver(state.kanban_nudge_sender(), beta.clone(), 8)
+            .await
+            .expect("beta tick");
+        assert_eq!(
+            report.spawned,
+            vec![(beta_task.clone(), "worker".to_owned(), None)]
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(
+                beta_db.clone(),
+                beta_task.clone(),
+                Some("worker".to_owned())
+            )]
+        );
+        assert_eq!(task_of(&beta_db, &beta_task).status, TaskStatus::Done);
+        assert_eq!(task_of(&alpha_db, &alpha_task).status, TaskStatus::Ready);
+
+        // 2. While a tick runs, one request may wait; the next is
+        //    refused busy. A waiting request whose caller went away
+        //    is skipped at pickup.
+        let held = seed_assigned(&beta_db, "hold beta", Some("worker"));
+        let sender = state.kanban_nudge_sender().expect("live sender");
+        let (held_nudge, held_reply) = nudge(&beta);
+        sender.try_send(held_nudge).expect("idle queue accepts");
+        wait_until("the held worker to start", || {
+            calls.lock().unwrap().iter().any(|(_, id, _)| *id == held)
+        })
+        .await;
+        let (gone_nudge, gone_reply) = nudge(&alpha);
+        drop(gone_reply);
+        offer_dispatch_nudge(Some(&sender), gone_nudge).expect("the one slot is free");
+        let (busy_nudge, _busy_reply) = nudge(&alpha);
+        let busy = offer_dispatch_nudge(Some(&sender), busy_nudge).unwrap_err();
+        assert_eq!(
+            refusal(busy).await,
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "detail": "kanban dispatcher busy" })
+            )
+        );
+        release.store(true, Ordering::SeqCst);
+        let held_report = held_reply.await.expect("held tick replies").unwrap();
+        assert_eq!(
+            held_report.spawned,
+            vec![(held.clone(), "worker".to_owned(), None)]
+        );
+        // The slot frees only when the driver takes the canceled
+        // request (until then a new request is rightly refused busy);
+        // the next reply proves the driver finished with it first.
+        wait_until("the driver to take the canceled request", || {
+            sender.capacity() == DISPATCH_NUDGE_QUEUE_CAPACITY
+        })
+        .await;
+        let after = dispatch_via_driver(state.kanban_nudge_sender(), beta.clone(), 8)
+            .await
+            .expect("empty beta tick");
+        assert!(after.spawned.is_empty(), "{after:?}");
+        assert!(!ran_on_alpha(&calls), "a canceled request ran a tick");
+        assert_eq!(task_of(&alpha_db, &alpha_task).status, TaskStatus::Ready);
+
+        // 3. Shutdown: the running tick settles and answers, the
+        //    queued request is dropped untouched, the driver exits
+        //    cleanly and no nudge is accepted afterwards.
+        release.store(false, Ordering::SeqCst);
+        let held_again = seed_assigned(&beta_db, "hold beta again", Some("worker"));
+        let (running_nudge, running_reply) = nudge(&beta);
+        sender.try_send(running_nudge).expect("idle queue accepts");
+        wait_until("the second held worker to start", || {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, id, _)| *id == held_again)
+        })
+        .await;
+        let (queued_nudge, queued_reply) = nudge(&alpha);
+        sender.try_send(queued_nudge).expect("the one slot is free");
+        shutdown_tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.store(true, Ordering::SeqCst);
+        let running = running_reply.await.expect("running tick answers");
+        assert_eq!(running.expect("running tick booked").spawned.len(), 1);
+        assert!(
+            queued_reply.await.is_err(),
+            "a request queued at shutdown must be dropped, never ticked"
+        );
+        task.await.expect("driver exits without panicking");
+        assert!(!ran_on_alpha(&calls));
+        assert_eq!(task_of(&alpha_db, &alpha_task).status, TaskStatus::Ready);
+        assert!(
+            state.kanban_nudge_sender().is_none(),
+            "closed after shutdown"
+        );
+        let (late_nudge, _late_reply) = nudge(&alpha);
+        let late = offer_dispatch_nudge(Some(&sender), late_nudge).unwrap_err();
+        assert_eq!(
+            refusal(late).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "detail": "kanban dispatcher unavailable" })
+            )
+        );
+        let absent = dispatch_via_driver(state.kanban_nudge_sender(), alpha.clone(), 8)
+            .await
+            .unwrap_err();
+        assert_eq!(absent.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 4. A refused startup (unattended drivers disabled) builds no
+        //    driver and installs no sender.
+        let refused_state = crate::state::RuntimeState::new(2, root.clone());
+        let (_refused_tx, refused_rx) = crate::shutdown_pair();
+        let none = crate::serve::spawn_kanban_driver(
+            &refused_state,
+            true,
+            || -> KanbanDriver { panic!("a refused startup must not build a driver") },
+            refused_rx,
+        );
+        assert!(none.is_none());
+        assert!(refused_state.kanban_nudge_sender().is_none());
     }
 }

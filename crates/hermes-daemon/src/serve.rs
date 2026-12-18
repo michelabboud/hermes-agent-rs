@@ -1266,6 +1266,32 @@ fn validate_inherited_socket(
     Ok(())
 }
 
+/// Start the kanban driver built by `build` and register its nudge
+/// queue in `state` (K26e), or — when unattended drivers were refused
+/// at startup (`ticker_refused`: the effective home could not be
+/// diverted safely) — build nothing and install no sender, so the
+/// dashboard's dispatch route answers 503. The driver closes its
+/// queue at shutdown, after which `state` reports no sender.
+pub(crate) fn spawn_kanban_driver(
+    state: &RuntimeState,
+    ticker_refused: bool,
+    build: impl FnOnce() -> crate::kanban_driver::KanbanDriver,
+    shutdown_rx: crate::ShutdownReceiver,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if ticker_refused {
+        return None;
+    }
+    let (sender, requests) = crate::kanban_driver::dispatch_nudge_channel();
+    let task = tokio::spawn(build().run_with_nudges(shutdown_rx, requests));
+    state.install_kanban_nudge_sender(sender);
+    eprintln!(
+        "hermes-agent gateway: kanban dispatcher active: ticks every {}s per profile board (per-profile cap from kanban.max_in_progress_per_profile, default {}; host-wide kanban.max_in_progress enforced across profiles when set, otherwise only the per-profile caps bound dispatch); dashboard dispatch requests run in this driver, one waiting at most",
+        crate::kanban_driver::KANBAN_DISPATCH_INTERVAL_SECS,
+        crate::kanban_driver::DEFAULT_KANBAN_PER_PROFILE_CAP
+    );
+    Some(task)
+}
+
 /// Bind both listeners and run the supervisor until shutdown.
 /// Home and binds resolve from the process environment.
 pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
@@ -1482,24 +1508,20 @@ pub async fn serve_daemon_with(
     // (default 1, noted per profile by the driver). Same
     // diversion refusal as the cron ticker: never tick the
     // Python-live board.
-    let kanban_task = if ticker_refused {
-        None
-    } else {
-        let task = tokio::spawn(
+    // The running driver also serves the dashboard's dispatch
+    // nudges (K26e): its queue registers in `state` only here.
+    let kanban_task = spawn_kanban_driver(
+        &state,
+        ticker_refused,
+        || {
             crate::kanban_driver::KanbanDriver::production_with_env_snapshot(
                 home.clone(),
                 python_root.clone(),
                 env_snapshot.clone(),
             )
-            .run(shutdown_tx.subscribe()),
-        );
-        eprintln!(
-            "hermes-agent gateway: kanban dispatcher active: ticks every {}s per profile board (per-profile cap from kanban.max_in_progress_per_profile, default {}; host-wide kanban.max_in_progress enforced across profiles when set, otherwise only the per-profile caps bound dispatch)",
-            crate::kanban_driver::KANBAN_DISPATCH_INTERVAL_SECS,
-            crate::kanban_driver::DEFAULT_KANBAN_PER_PROFILE_CAP
-        );
-        Some(task)
-    };
+        },
+        shutdown_tx.subscribe(),
+    );
     // Goals/loop watcher: idle goals and due loops continue via
     // real unattended turns every 5 s. Honest surface gap: this
     // daemon has no synthetic gateway-message injection (no
