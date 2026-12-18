@@ -3,6 +3,7 @@
 //! acknowledged inbox (`next_event` + `settled`, or legacy
 //! `next_inbound`).
 
+mod download;
 mod intake;
 
 use std::collections::{HashMap, HashSet};
@@ -13,8 +14,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Limits, MediaMessage,
-    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+    AdapterCapabilities, AdapterError, ChatInfo, Download, Event, InboundMessage, Limits,
+    MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, RemoteFile, Route,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
@@ -1197,6 +1198,17 @@ impl PlatformAdapter for TelegramAdapter {
         let lock = self.chat_lock(&route.chat).await;
         let _guard = lock.lock().await;
         self.send_typing_inner(&route.chat, thread_id).await
+    }
+
+    /// Download an inbound file through the cloud Bot API: `getFile`
+    /// (flood-safe), a strictly validated `file_path`, then one
+    /// redirect-free GET capped at `max` (clamped to 20 MiB) before
+    /// and during the read. The MIME is the one the event declared, or
+    /// `application/octet-stream`; consumers validate it again. Local
+    /// Bot API paths are unsupported and never read from the host.
+    async fn download(&self, file: &RemoteFile, max: usize) -> Result<Download, AdapterError> {
+        self.ensure_open()?;
+        download::fetch(self, file, max).await
     }
 
     /// Answer a callback query via `answerCallbackQuery`, honouring
