@@ -316,7 +316,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> ApiResult<()> {
         .map_err(|e| server_err(e.to_string()))
 }
 
-fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
+pub(crate) fn write_config_file_locked(home: &Path, value: &Value) -> ApiResult<()> {
     let yaml_text =
         hermes_yaml::emit_yaml(value).map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
     hermes_config::atomic_write_config_file(&config_path_of(home), yaml_text.as_bytes())
@@ -580,7 +580,7 @@ pub async fn list_profiles(State(state): State<DashboardState>) -> Response {
     Json(json!({ "profiles": profiles, "unfinished_deletes": [] })).into_response()
 }
 
-fn active_profile_name(root: &Path) -> String {
+pub(crate) fn active_profile_name(root: &Path) -> String {
     std::fs::read_to_string(root.join("active_profile"))
         .map(|text| {
             let name = text.trim().to_owned();
