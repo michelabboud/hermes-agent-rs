@@ -70,6 +70,7 @@ mod legacy_trajectories;
 mod pets;
 mod plugin_inventory;
 mod tui;
+mod tui_desktop;
 
 use legacy_query::{LegacyClapFields, LegacyRunOptions};
 
@@ -22193,6 +22194,10 @@ async fn main() -> ExitCode {
             // the store (`load_history` below). Streaming deltas are
             // not fabricated: the runner returns the final text and
             // the gateway stamps a terminal completion only.
+            // A turn admitted from an authenticated desktop window
+            // runs `turn_factory::run_desktop_turn` instead, with the
+            // gateway's desktop hook (`tui_desktop`): real fragments,
+            // redacted tool events, and the window's own approvals.
             // Startup failures (unresolvable profile, engaged
             // emergency stop, no usable model transport) refuse BY
             // NAME before any socket is bound; nothing listens.
@@ -22230,6 +22235,24 @@ async fn main() -> ExitCode {
                 let run_python_root = paths.python_root.clone();
                 let run_secrets = secrets.clone();
                 let history_db = paths.state_db.clone();
+                // Desktop turns (authenticated desktop windows only)
+                // run on this long-lived runtime with the same
+                // profile, secrets, skills and cancellation map.
+                let desktop_hosts = Arc::new(tui_desktop::DesktopHosts::new(
+                    paths.profile_home.clone(),
+                    &profile,
+                ));
+                let ended_hosts = desktop_hosts.clone();
+                let desktop = tui_desktop::GatewayDesktopRunner {
+                    runtime: tokio::runtime::Handle::current(),
+                    home: paths.profile_home.clone(),
+                    profile: profile.clone(),
+                    python_root: paths.python_root.clone(),
+                    secrets: secrets.clone(),
+                    skills: skills_roots.clone(),
+                    hosts: desktop_hosts,
+                    tokens: tokens.clone(),
+                };
                 let responder = hermes_tui_gateway::ClosureResponder::new(
                     move |session_id: &str, prompt: &str| -> Result<String, String> {
                         let token = hermes_agent::CancellationToken::new();
@@ -22285,7 +22308,9 @@ async fn main() -> ExitCode {
                         token.cancel();
                     }
                 })
-                .with_history(move |session_id| tui_gateway_history(&history_db, session_id));
+                .with_history(move |session_id| tui_gateway_history(&history_db, session_id))
+                .with_desktop(move |io, session_id, prompt| desktop.run(io, session_id, prompt))
+                .with_session_end(move |session_id| ended_hosts.expire(session_id));
                 Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)))
             })();
             match startup {

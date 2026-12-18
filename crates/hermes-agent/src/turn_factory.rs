@@ -6839,6 +6839,7 @@ pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, 
         steer: Some(turn.steer),
         chat_gate: Some(turn.gate),
         preferences: Some(turn.preferences),
+        desktop: None,
     })
     .await
 }
@@ -7072,6 +7073,89 @@ async fn run_unattended_turn_inner(
         steer: None,
         chat_gate: None,
         preferences: None,
+        // Deny-by-default: no unattended entry (cron, goals,
+        // kanban, PTY, plain gateway peers) ever receives a
+        // desktop hook.
+        desktop: None,
+    })
+    .await
+}
+
+/// Session source stamped on desktop turns: the same surface as
+/// the TUI gateway's plain turns, so history and usage group the
+/// desktop window with the gateway that served it.
+pub const DESKTOP_TURN_SOURCE: &str = "tui_gateway";
+
+/// Per-turn desktop wiring a gateway server supplies for one
+/// authenticated desktop window. It is the only way desktop tools
+/// (computer use, the desktop UI suite) reach a turn's registry,
+/// and the only way the turn's live events reach that window.
+///
+/// `install` runs once per turn, on the turn's own fresh core
+/// registry, before the deny-prompt gate wraps it: the hook never
+/// keeps the registry, so raw registry access stays inside this
+/// call. An `Err` refuses the turn before any model call. The
+/// unattended gate still applies to every tool the hook adds and
+/// to the core terminal, file and `execute_code` tools.
+pub trait DesktopTurnSetup: Send + Sync {
+    fn install(&self, registry: &HermesToolRegistry) -> Result<(), String>;
+    fn observer(&self) -> Arc<dyn crate::TurnObserver>;
+}
+
+/// One desktop turn: the gateway's profile, session and prompt
+/// plus the server-provided [`DesktopTurnSetup`]. There is no
+/// constructor without a setup — a turn without a hook is an
+/// unattended turn and goes through [`run_unattended_turn`].
+pub struct DesktopTurn<'a> {
+    pub home: &'a Path,
+    pub profile: &'a str,
+    pub python_root: Option<&'a Path>,
+    pub secrets: &'a ProfileSecrets,
+    pub skills: &'a [PathBuf],
+    pub session: &'a str,
+    pub prompt: &'a str,
+    pub cancel: crate::CancellationToken,
+    pub setup: Arc<dyn DesktopTurnSetup>,
+}
+
+/// Run one desktop window's turn through the shared runner. The
+/// pipeline (emergency stop, model, transport, store, core
+/// registry, deny-prompt gate, agent config) is exactly the
+/// unattended one; the setup adds its tools to the core registry
+/// and supplies the turn observer. Ask-class tool calls still
+/// deny as unattended — desktop tools carry their own approval
+/// through the window that owns the session.
+pub async fn run_desktop_turn(turn: DesktopTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
+    if turn.home.as_os_str().is_empty() {
+        return Err("desktop turn home must not be empty".to_owned());
+    }
+    if turn.profile.trim().is_empty() {
+        return Err("desktop turn profile must not be empty".to_owned());
+    }
+    let session = turn.session.trim();
+    if session.is_empty() || session.chars().any(|c| c.is_control()) {
+        return Err("desktop turn session must not be empty".to_owned());
+    }
+    let observer = turn.setup.observer();
+    run_common_turn(CommonTurn {
+        profile_home: turn.home,
+        profile_name: turn.profile,
+        python_root: turn.python_root,
+        secrets: turn.secrets,
+        skills_roots: turn.skills,
+        session_id: session,
+        prompt: turn.prompt,
+        source: DESKTOP_TURN_SOURCE,
+        shared_store: None,
+        cancel: turn.cancel,
+        kanban_identity: None,
+        model_override: None,
+        images: &[],
+        observer: Some(observer),
+        steer: None,
+        chat_gate: None,
+        preferences: None,
+        desktop: Some(turn.setup),
     })
     .await
 }
@@ -7097,6 +7181,9 @@ struct CommonTurn<'a> {
     steer: Option<Arc<crate::SteerInbox>>,
     chat_gate: Option<Arc<dyn ChatGate>>,
     preferences: Option<&'a serde_json::Value>,
+    /// Server-provided desktop hook; `Some` only from
+    /// [`run_desktop_turn`].
+    desktop: Option<Arc<dyn DesktopTurnSetup>>,
 }
 
 async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
@@ -7118,6 +7205,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         steer,
         chat_gate,
         preferences,
+        desktop,
     } = req;
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
@@ -7165,6 +7253,11 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         kanban_identity,
         Some(&model),
     )?;
+    // Desktop tools enter only through the server's hook, on this
+    // turn's own registry, before the gate wraps it.
+    if let Some(desktop) = &desktop {
+        desktop.install(&core)?;
+    }
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
     let gate_registry = DenyPromptRegistry::new_with_secrets(
         core.clone(),
@@ -13074,6 +13167,150 @@ fallback_providers:
             "validation errors must not echo request text: {error}"
         );
         assert!(!home.path().join("state.db").exists());
+    }
+
+    /// Desktop setup double: installs one probe tool through the
+    /// hook and streams fragments to a recording observer.
+    struct ProbeDesktopSetup {
+        installs: Arc<StdMutex<usize>>,
+        observer: Arc<RecordingTurnObserver>,
+    }
+
+    impl DesktopTurnSetup for ProbeDesktopSetup {
+        fn install(&self, registry: &HermesToolRegistry) -> Result<(), String> {
+            *self.installs.lock().unwrap() += 1;
+            registry
+                .register_with_handler(
+                    hermes_contracts::ToolSpec {
+                        name: "desktop_probe".to_owned(),
+                        description: "Desktop-only probe tool.".to_owned(),
+                        parameters: serde_json::json!({"type": "object", "properties": {}}),
+                    },
+                    hermes_tools::handler_fn(|_args| async { Ok(serde_json::json!({"ok": true})) }),
+                )
+                .map_err(|e| e.to_string())
+        }
+        fn observer(&self) -> Arc<dyn crate::TurnObserver> {
+            self.observer.clone()
+        }
+    }
+
+    fn requests_naming_tool(captured: &StdMutex<Vec<String>>, tool: &str) -> usize {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|raw| raw.contains(&format!("\"name\":\"{tool}\"")))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn desktop_hook_is_absent_from_unattended_turn() {
+        let (base, captured) = fake_openai_server("desktop reply");
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join(".env"),
+            format!("OPENAI_API_KEY=desktop-test-key\nHERMES_LLM_BASE_URL={base}\n"),
+        )
+        .expect("seed .env");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+
+        // The unattended entry builds its registry with no desktop
+        // hook: the model is never offered a desktop tool.
+        let unattended = run_unattended_turn_cancellable(
+            home.path(),
+            "default",
+            None,
+            &secrets,
+            &[],
+            "unattended-session",
+            "hello unattended",
+            "cron",
+            crate::CancellationToken::new(),
+        )
+        .await
+        .expect("unattended turn runs");
+        assert!(unattended.completed, "{unattended:?}");
+        let sent_before = captured.lock().unwrap().len();
+        assert!(sent_before > 0, "the unattended turn reached the model");
+        assert_eq!(
+            requests_naming_tool(&captured, "desktop_probe"),
+            0,
+            "unattended turns must carry no desktop tool"
+        );
+        assert!(
+            requests_naming_tool(&captured, "terminal") > 0,
+            "the core registry is still offered unattended"
+        );
+
+        // The desktop entry installs exactly what the server hook
+        // supplies, once per turn, and streams to its observer.
+        let texts = Arc::new(StdMutex::new(Vec::new()));
+        let installs = Arc::new(StdMutex::new(0usize));
+        let setup: Arc<dyn DesktopTurnSetup> = Arc::new(ProbeDesktopSetup {
+            installs: installs.clone(),
+            observer: Arc::new(RecordingTurnObserver {
+                texts: texts.clone(),
+                tool_names: Arc::new(StdMutex::new(Vec::new())),
+            }),
+        });
+        let desktop = run_desktop_turn(DesktopTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "desktop-session",
+            prompt: "hello desktop",
+            cancel: crate::CancellationToken::new(),
+            setup,
+        })
+        .await
+        .expect("desktop turn runs");
+        assert!(desktop.completed, "{desktop:?}");
+        assert_eq!(*installs.lock().unwrap(), 1, "hook installs once per turn");
+        assert!(
+            requests_naming_tool(&captured, "desktop_probe") > 0,
+            "the desktop turn offers the hook's tools"
+        );
+        assert!(
+            texts.lock().unwrap().join("").contains("desktop reply"),
+            "the hook's observer receives real fragments"
+        );
+
+        // A refusing hook fails the turn before any model call.
+        struct RefusingSetup;
+        impl DesktopTurnSetup for RefusingSetup {
+            fn install(&self, _registry: &HermesToolRegistry) -> Result<(), String> {
+                Err("seat not verified".to_owned())
+            }
+            fn observer(&self) -> Arc<dyn crate::TurnObserver> {
+                Arc::new(RecordingTurnObserver {
+                    texts: Arc::new(StdMutex::new(Vec::new())),
+                    tool_names: Arc::new(StdMutex::new(Vec::new())),
+                })
+            }
+        }
+        let sent = captured.lock().unwrap().len();
+        let refused = run_desktop_turn(DesktopTurn {
+            home: home.path(),
+            profile: "default",
+            python_root: None,
+            secrets: &secrets,
+            skills: &[],
+            session: "desktop-session",
+            prompt: "again",
+            cancel: crate::CancellationToken::new(),
+            setup: Arc::new(RefusingSetup),
+        })
+        .await
+        .expect_err("a refusing hook refuses the turn");
+        assert!(refused.contains("seat not verified"), "{refused}");
+        assert_eq!(captured.lock().unwrap().len(), sent, "no model call");
     }
 
     #[test]

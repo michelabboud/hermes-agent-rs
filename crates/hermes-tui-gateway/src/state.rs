@@ -11,6 +11,7 @@
 use crate::inventory::SERVER_REQUEST_METHODS;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
@@ -44,6 +45,34 @@ const APPROVAL_GRANT_CHOICES: &[&str] = &[
 ];
 const APPROVAL_DENY_CHOICE: &str = "deny";
 const TERMINAL_OUTPUT_EVENT: &str = "agent.terminal.output";
+
+/// Live turn events a desktop turn may publish through
+/// [`DesktopTurnIo::emit`]. They are sequenced into the session's
+/// replay ring beside `message.start`/`message.complete`, carry the
+/// turn's admission id, and stop the moment that admission ends.
+pub const DESKTOP_TURN_EVENTS: &[&str] = &["message.delta", "tool.start", "tool.complete"];
+
+/// Ephemeral GUI events a desktop turn may push to the window that
+/// owns its session. Never stamped into replay: a reconnect must not
+/// re-run a pane, preview or terminal action.
+pub const DESKTOP_GUI_EVENTS: &[&str] = &[
+    "agent.terminal.output",
+    "message.reaction",
+    "pane.reveal",
+    "preview.close",
+    "preview.open",
+    "terminal.close",
+    "tip.show",
+];
+
+/// JSON-RPC server-error code for a desktop request that could not
+/// be delivered, was withdrawn, or was refused before sending
+/// (implementation-defined range -32000..-32099). `data.reason`
+/// names the [`DesktopUnavailable`] variant.
+pub const DESKTOP_REQUEST_UNAVAILABLE: i64 = -32001;
+/// JSON-RPC server-error code for a desktop request the owning
+/// window did not answer before its deadline.
+pub const DESKTOP_REQUEST_TIMED_OUT: i64 = -32002;
 
 /// Structured RPC failure: standard JSON-RPC codes plus the upstream
 /// domain codes used by the TUI gateway handlers.
@@ -94,6 +123,30 @@ pub trait Responder: Send + Sync {
     fn load_history(&self, _session_id: &str) -> Option<Vec<Value>> {
         None
     }
+    /// Whether this responder runs desktop turns. Only then does a
+    /// turn admitted for an authenticated desktop window go through
+    /// [`Responder::respond_desktop`]. Default: no desktop support.
+    fn supports_desktop(&self) -> bool {
+        false
+    }
+    /// Run one turn for the authenticated desktop window that owns
+    /// `session_id`, with the server-provided [`DesktopTurnIo`] as
+    /// the turn's only route to that window. Called only when
+    /// [`Responder::supports_desktop`] is true. Default: the plain
+    /// turn, with no desktop hook.
+    fn respond_desktop(
+        &self,
+        _io: DesktopTurnIo,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        self.respond(session_id, prompt)
+    }
+    /// The desktop state bound to `session_id` ends: its owning
+    /// window disconnected or was replaced, or the session closed.
+    /// Responders drop per-session desktop hosts and grants here.
+    /// Default: nothing is kept per session.
+    fn desktop_session_ended(&self, _session_id: &str) {}
 }
 
 /// Test-only responder: echoes the prompt back. Production binaries
@@ -113,11 +166,15 @@ impl Responder for EchoResponder {
 type RunHook = dyn Fn(&str, &str) -> Result<String, String> + Send + Sync;
 type CancelHook = dyn Fn(&str) + Send + Sync;
 type HistoryHook = dyn Fn(&str) -> Option<Vec<Value>> + Send + Sync;
+type DesktopHook = dyn Fn(DesktopTurnIo, &str, &str) -> Result<String, String> + Send + Sync;
+type SessionEndHook = dyn Fn(&str) + Send + Sync;
 
 pub struct ClosureResponder {
     run: Arc<RunHook>,
     cancel: Arc<CancelHook>,
     history: Arc<HistoryHook>,
+    desktop: Option<Arc<DesktopHook>>,
+    session_end: Arc<SessionEndHook>,
 }
 
 impl ClosureResponder {
@@ -126,7 +183,27 @@ impl ClosureResponder {
             run: Arc::new(run),
             cancel: Arc::new(|_| {}),
             history: Arc::new(|_| None),
+            desktop: None,
+            session_end: Arc::new(|_| {}),
         }
+    }
+
+    /// Desktop turn runner: receives the server-provided
+    /// [`DesktopTurnIo`] for turns admitted from an authenticated
+    /// desktop window. Without it every turn is a plain turn.
+    pub fn with_desktop(
+        mut self,
+        desktop: impl Fn(DesktopTurnIo, &str, &str) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.desktop = Some(Arc::new(desktop));
+        self
+    }
+
+    /// Called when a session's desktop state ends (see
+    /// [`Responder::desktop_session_ended`]).
+    pub fn with_session_end(mut self, session_end: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.session_end = Arc::new(session_end);
+        self
     }
 
     pub fn with_cancel(mut self, cancel: impl Fn(&str) + Send + Sync + 'static) -> Self {
@@ -152,6 +229,23 @@ impl Responder for ClosureResponder {
     }
     fn load_history(&self, session_id: &str) -> Option<Vec<Value>> {
         (self.history)(session_id)
+    }
+    fn supports_desktop(&self) -> bool {
+        self.desktop.is_some()
+    }
+    fn respond_desktop(
+        &self,
+        io: DesktopTurnIo,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        match &self.desktop {
+            Some(desktop) => desktop(io, session_id, prompt),
+            None => (self.run)(session_id, prompt),
+        }
+    }
+    fn desktop_session_ended(&self, session_id: &str) {
+        (self.session_end)(session_id);
     }
 }
 
@@ -222,6 +316,19 @@ impl SessionState {
 /// [`AppState::register_peer`]; never reused within a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PeerId(u64);
+
+/// What a connection proved when it attached. Fixed for the life of
+/// the connection. Only a [`PeerKind::DesktopOperator`] window gets
+/// desktop turns (tools, live turn events, renderer requests); a
+/// legacy peer — every connection that presented no desktop
+/// credential, whatever it claims in `client.capabilities` — never
+/// does. The transport that authenticates the desktop credential
+/// chooses the kind ([`AppState::register_peer_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerKind {
+    Legacy,
+    DesktopOperator,
+}
 
 /// One open server->client request awaiting a response.
 #[derive(Debug, Clone)]
@@ -358,6 +465,7 @@ pub enum DesktopSettle {
 /// Which server->client methods a connection said it will answer.
 #[derive(Debug, Clone)]
 struct PeerEntry {
+    kind: PeerKind,
     outbound: mpsc::Sender<String>,
     server_requests: HashSet<String>,
     /// `desktop_local` from `client.capabilities`. A hint about the
@@ -569,6 +677,8 @@ impl AppState {
         inner.owners.remove(session_id);
         let open = Self::desktop_ids_for_session(&inner, session_id);
         Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::SessionClosed);
+        drop(inner);
+        self.responder.desktop_session_ended(session_id);
         Some(session.messages)
     }
 
@@ -628,7 +738,7 @@ impl AppState {
     /// written.
     pub fn submit_prompt(&self, session_id: &str, text: &str) -> RpcResult<SubmitOutcome> {
         let admission_id = format!("adm-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        {
+        let desktop_owner = {
             let mut inner = self.lock();
             let session = Self::session_mut(&mut inner, session_id)?;
             session.running = true;
@@ -649,8 +759,21 @@ impl AppState {
                 json!({"type": "message.start", "session_id": session_id,
                        "payload": {"admission_id": admission_id}}),
             );
-        }
-        let assistant_text = match self.responder.respond(session_id, text) {
+            // Only a window that authenticated as the desktop
+            // operator and owns this session gets a desktop turn.
+            inner
+                .owners
+                .get(session_id)
+                .and_then(|owner| inner.peers.get(owner))
+                .is_some_and(|peer| peer.kind == PeerKind::DesktopOperator)
+        };
+        let desktop_io = (desktop_owner && self.responder.supports_desktop())
+            .then(|| DesktopTurnIo::new(self.clone(), session_id, &admission_id));
+        let responded = match &desktop_io {
+            Some(io) => self.responder.respond_desktop(io.clone(), session_id, text),
+            None => self.responder.respond(session_id, text),
+        };
+        let assistant_text = match responded {
             Ok(text) => text,
             Err(error) => {
                 let mut inner = self.lock();
@@ -670,13 +793,21 @@ impl AppState {
             }
         };
         let mut inner = self.lock();
-        Self::stamp_event(
-            &mut inner,
-            &self.config,
-            session_id,
-            json!({"type": "message.delta", "session_id": session_id,
-                   "payload": {"text": assistant_text}}),
-        );
+        // A desktop turn that published real fragments already
+        // delivered the text; repeating it as one more delta would
+        // duplicate it. The completion always carries the full text.
+        if !desktop_io
+            .as_ref()
+            .is_some_and(DesktopTurnIo::fragments_written)
+        {
+            Self::stamp_event(
+                &mut inner,
+                &self.config,
+                session_id,
+                json!({"type": "message.delta", "session_id": session_id,
+                       "payload": {"text": assistant_text}}),
+            );
+        }
         Self::stamp_event(
             &mut inner,
             &self.config,
@@ -914,6 +1045,13 @@ impl AppState {
     /// gateway pushes to it (desktop requests, owner-scoped events); the
     /// transport must call [`AppState::unregister_peer`] when it closes.
     pub fn register_peer(&self) -> (PeerId, mpsc::Receiver<String>) {
+        self.register_peer_as(PeerKind::Legacy)
+    }
+
+    /// [`AppState::register_peer`] with the kind the transport
+    /// authenticated. Only an authenticated desktop upgrade may pass
+    /// [`PeerKind::DesktopOperator`].
+    pub fn register_peer_as(&self, kind: PeerKind) -> (PeerId, mpsc::Receiver<String>) {
         let (outbound, frames) = mpsc::channel(PEER_OUTBOUND_CAPACITY);
         let mut inner = self.lock();
         inner.next_peer += 1;
@@ -921,6 +1059,7 @@ impl AppState {
         inner.peers.insert(
             peer,
             PeerEntry {
+                kind,
                 outbound,
                 server_requests: HashSet::new(),
                 desktop_local: false,
@@ -933,11 +1072,24 @@ impl AppState {
     /// every desktop request waiting on it ends as
     /// [`DesktopUnavailable::OwnerDisconnected`].
     pub fn unregister_peer(&self, peer: PeerId) {
-        let mut inner = self.lock();
-        inner.peers.remove(&peer);
-        inner.owners.retain(|_, owner| *owner != peer);
-        let open = Self::desktop_ids_where(&inner, |e| e.owner == Some(peer));
-        Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::OwnerDisconnected);
+        let ended: Vec<String> = {
+            let mut inner = self.lock();
+            inner.peers.remove(&peer);
+            let ended: Vec<String> = inner
+                .owners
+                .iter()
+                .filter(|(_, owner)| **owner == peer)
+                .map(|(session, _)| session.clone())
+                .collect();
+            inner.owners.retain(|_, owner| *owner != peer);
+            let open = Self::desktop_ids_where(&inner, |e| e.owner == Some(peer));
+            Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::OwnerDisconnected);
+            ended
+        };
+        // Outside the lock: the responder may tear down hosts.
+        for session_id in ended {
+            self.responder.desktop_session_ended(&session_id);
+        }
     }
 
     /// Record `client.capabilities` for a connection. `server_requests`
@@ -1015,16 +1167,24 @@ impl AppState {
     /// and submit attach). When ownership moves, desktop requests raised
     /// toward the previous owner close: new calls need fresh approval.
     pub fn attach_session_owner(&self, session_id: &str, peer: PeerId) {
-        let mut inner = self.lock();
-        if !inner.peers.contains_key(&peer) {
-            return;
-        }
-        let previous = inner.owners.insert(session_id.to_owned(), peer);
-        if previous.is_some_and(|prev| prev != peer) {
-            let stale = Self::desktop_ids_where(&inner, |e| {
-                e.session_id == session_id && e.owner != Some(peer)
-            });
-            Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
+        let moved = {
+            let mut inner = self.lock();
+            if !inner.peers.contains_key(&peer) {
+                return;
+            }
+            let previous = inner.owners.insert(session_id.to_owned(), peer);
+            let moved = previous.is_some_and(|prev| prev != peer);
+            if moved {
+                let stale = Self::desktop_ids_where(&inner, |e| {
+                    e.session_id == session_id && e.owner != Some(peer)
+                });
+                Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
+            }
+            moved
+        };
+        // Grants held for the previous window do not carry over.
+        if moved {
+            self.responder.desktop_session_ended(session_id);
         }
     }
 
@@ -1120,6 +1280,22 @@ impl AppState {
         params: Value,
         timeout: Duration,
     ) -> DesktopOutcome {
+        self.request_desktop_fenced(session_id, None, method, params, timeout)
+            .await
+    }
+
+    /// [`AppState::request_desktop`], refused as
+    /// [`DesktopUnavailable::Superseded`] unless the session's live
+    /// admission is still `admission` (checked under the same lock
+    /// that registers the request).
+    async fn request_desktop_fenced(
+        &self,
+        session_id: &str,
+        admission: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> DesktopOutcome {
         use DesktopUnavailable as U;
         if !DESKTOP_REQUEST_METHODS.contains(&method) {
             return DesktopOutcome::Unavailable(U::MethodNotAllowed);
@@ -1141,6 +1317,11 @@ impl AppState {
                 return DesktopOutcome::Unavailable(U::SessionNotFound);
             };
             let admission_id = session.last_admission_id.clone();
+            if admission.is_some_and(|expected| {
+                !session.running || admission_id.as_deref() != Some(expected)
+            }) {
+                return DesktopOutcome::Unavailable(U::Superseded);
+            }
             let Some(owner) = inner.owners.get(session_id).copied() else {
                 return DesktopOutcome::Unavailable(U::NoOwner);
             };
@@ -1361,5 +1542,327 @@ impl SessionEmitter {
         });
         self.state
             .emit_to_session_owner(&self.session_id, self.peer, &frame)
+    }
+}
+
+/// The server-provided route between one desktop turn and the window
+/// that owns its session: live turn events into the session's replay
+/// ring, ephemeral GUI events to the owner, and renderer requests
+/// answered only by the owner. Bound to one session and one turn
+/// admission: once that admission ends (completion, cancel, a newer
+/// turn, close) every emit reports `false` and every ask is refused.
+/// Built only by [`AppState::submit_prompt`] for an authenticated
+/// desktop window; there is no public constructor.
+#[derive(Clone)]
+pub struct DesktopTurnIo {
+    state: AppState,
+    session_id: String,
+    admission_id: String,
+    fragments_written: Arc<AtomicBool>,
+}
+
+impl DesktopTurnIo {
+    fn new(state: AppState, session_id: &str, admission_id: &str) -> Self {
+        Self {
+            state,
+            session_id: session_id.to_owned(),
+            admission_id: admission_id.to_owned(),
+            fragments_written: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The session this turn runs in (trusted: set by the server).
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// The admission this turn was granted.
+    pub fn admission_id(&self) -> &str {
+        &self.admission_id
+    }
+
+    /// Whether a non-empty `message.delta` fragment was published.
+    pub fn fragments_written(&self) -> bool {
+        self.fragments_written.load(Ordering::Acquire)
+    }
+
+    /// Publish one event for this turn. [`DESKTOP_TURN_EVENTS`] are
+    /// stamped into the session's replay ring with this turn's
+    /// `admission_id`; [`DESKTOP_GUI_EVENTS`] go to the owning window
+    /// only and are never replayed. `false` when the event is not
+    /// allowlisted, `payload` is not an object, the admission ended,
+    /// or (GUI events) no owner can take the frame now.
+    pub fn emit(&self, event: &str, payload: Value) -> bool {
+        let Value::Object(mut payload) = payload else {
+            return false;
+        };
+        let mut inner = self.state.lock();
+        let live = inner.sessions.get(&self.session_id).is_some_and(|session| {
+            session.running && session.last_admission_id.as_deref() == Some(&self.admission_id)
+        });
+        if !live {
+            return false;
+        }
+        if DESKTOP_TURN_EVENTS.contains(&event) {
+            let fragment = event == "message.delta"
+                && payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty());
+            payload.insert(
+                "admission_id".to_owned(),
+                Value::String(self.admission_id.clone()),
+            );
+            AppState::stamp_event(
+                &mut inner,
+                &self.state.config,
+                &self.session_id,
+                json!({"type": event, "session_id": self.session_id,
+                       "payload": Value::Object(payload)}),
+            );
+            if fragment {
+                self.fragments_written.store(true, Ordering::Release);
+            }
+            return true;
+        }
+        if !DESKTOP_GUI_EVENTS.contains(&event) {
+            return false;
+        }
+        let Some(owner) = inner.owners.get(&self.session_id).copied() else {
+            return false;
+        };
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": event, "session_id": self.session_id,
+                       "payload": Value::Object(payload)},
+        });
+        inner.peers.get(&owner).is_some_and(|peer| {
+            peer.kind == PeerKind::DesktopOperator
+                && peer.outbound.try_send(frame.to_string()).is_ok()
+        })
+    }
+
+    /// Ask the owning window one renderer request
+    /// ([`DESKTOP_REQUEST_METHODS`]) and wait at most `timeout`.
+    /// `Ok` carries the owner's validated result. A decline is the
+    /// owner's JSON-RPC error; anything that kept the owner from
+    /// answering is [`DESKTOP_REQUEST_UNAVAILABLE`] (with
+    /// `data.reason`) or [`DESKTOP_REQUEST_TIMED_OUT`]. Callers treat
+    /// every `Err` as "no answer" — for an approval, a denial.
+    pub async fn ask(&self, method: &str, params: Value, timeout: Duration) -> RpcResult<Value> {
+        let outcome = self
+            .state
+            .request_desktop_fenced(
+                &self.session_id,
+                Some(&self.admission_id),
+                method,
+                params,
+                timeout,
+            )
+            .await;
+        match outcome {
+            DesktopOutcome::Answered(result) => Ok(result),
+            DesktopOutcome::Declined { code, message } => Err(RpcError::new(code, message)),
+            DesktopOutcome::Unavailable(reason) => Err(RpcError::with_data(
+                DESKTOP_REQUEST_UNAVAILABLE,
+                "desktop request unavailable",
+                json!({"reason": format!("{reason:?}")}),
+            )),
+            DesktopOutcome::TimedOut => Err(RpcError::new(
+                DESKTOP_REQUEST_TIMED_OUT,
+                "desktop request timed out",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Captured = Arc<Mutex<Vec<DesktopTurnIo>>>;
+
+    /// Responder whose desktop hook keeps the server's io and emits
+    /// the given fragments; the plain path is recorded separately.
+    fn desktop_responder(fragments: &'static [&'static str]) -> (ClosureResponder, Captured) {
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        let responder = ClosureResponder::new(|_, _| Ok("plain reply".to_owned())).with_desktop(
+            move |io, _session, _prompt| {
+                for fragment in fragments {
+                    assert!(io.emit("message.delta", json!({"text": fragment})));
+                }
+                seen.lock().unwrap().push(io);
+                Ok("desktop reply".to_owned())
+            },
+        );
+        (responder, captured)
+    }
+
+    fn session_with_owner(
+        state: &AppState,
+        kind: PeerKind,
+    ) -> (String, PeerId, mpsc::Receiver<String>) {
+        let session = state.create_session(None, None, None, None, None, Vec::new());
+        let (peer, frames) = state.register_peer_as(kind);
+        state.attach_session_owner(&session.session_id, peer);
+        (session.session_id, peer, frames)
+    }
+
+    fn event_types(state: &AppState, session_id: &str) -> Vec<(String, Value)> {
+        state
+            .events_since(session_id, 0)
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|e| (e["type"].as_str().unwrap().to_owned(), e["payload"].clone()))
+            .collect()
+    }
+
+    #[test]
+    fn only_an_operator_window_gets_a_desktop_turn() {
+        let (responder, captured) = desktop_responder(&[]);
+        let state = AppState::new(Arc::new(responder));
+        let (legacy, _peer, _frames) = session_with_owner(&state, PeerKind::Legacy);
+        let plain = state.submit_prompt(&legacy, "hi").unwrap();
+        assert_eq!(plain.assistant_text, "plain reply");
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "legacy peer got a hook"
+        );
+
+        // `desktop_local` and server_requests claims grant nothing.
+        let (claimed, peer, _f) = session_with_owner(&state, PeerKind::Legacy);
+        state
+            .record_client_capabilities(peer, Some(&json!(true)), Some(&json!(true)))
+            .unwrap();
+        assert_eq!(
+            state.submit_prompt(&claimed, "hi").unwrap().assistant_text,
+            "plain reply"
+        );
+
+        let unowned = state.create_session(None, None, None, None, None, Vec::new());
+        assert_eq!(
+            state
+                .submit_prompt(&unowned.session_id, "hi")
+                .unwrap()
+                .assistant_text,
+            "plain reply"
+        );
+
+        let (desktop, _peer, _frames) = session_with_owner(&state, PeerKind::DesktopOperator);
+        let outcome = state.submit_prompt(&desktop, "hi").unwrap();
+        assert_eq!(outcome.assistant_text, "desktop reply");
+        let ios = captured.lock().unwrap();
+        assert_eq!(ios.len(), 1);
+        assert_eq!(ios[0].session_id(), desktop);
+        assert_eq!(ios[0].admission_id(), outcome.admission_id);
+    }
+
+    #[test]
+    fn real_fragments_replace_the_whole_text_delta() {
+        let (responder, _captured) = desktop_responder(&["desk", "top reply"]);
+        let state = AppState::new(Arc::new(responder));
+        let (session, _peer, _frames) = session_with_owner(&state, PeerKind::DesktopOperator);
+        let outcome = state.submit_prompt(&session, "hi").unwrap();
+        let events = event_types(&state, &session);
+        let deltas: Vec<&Value> = events
+            .iter()
+            .filter(|(kind, _)| kind == "message.delta")
+            .map(|(_, payload)| payload)
+            .collect();
+        assert_eq!(deltas.len(), 2, "no extra whole-text delta: {events:?}");
+        assert_eq!(deltas[0]["text"], "desk");
+        assert_eq!(deltas[1]["admission_id"], outcome.admission_id.as_str());
+        let complete = events.last().unwrap();
+        assert_eq!(complete.0, "message.complete");
+        assert_eq!(complete.1["text"], "desktop reply");
+
+        // A desktop turn that streamed nothing still delivers its text.
+        let (quiet, _c) = desktop_responder(&[]);
+        let state = AppState::new(Arc::new(quiet));
+        let (session, _peer, _frames) = session_with_owner(&state, PeerKind::DesktopOperator);
+        state.submit_prompt(&session, "hi").unwrap();
+        let deltas: Vec<Value> = event_types(&state, &session)
+            .into_iter()
+            .filter(|(kind, _)| kind == "message.delta")
+            .map(|(_, payload)| payload)
+            .collect();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0]["text"], "desktop reply");
+    }
+
+    #[tokio::test]
+    async fn io_is_fenced_to_its_admission() {
+        let (responder, captured) = desktop_responder(&[]);
+        let state = AppState::new(Arc::new(responder));
+        let (session, _peer, mut frames) = session_with_owner(&state, PeerKind::DesktopOperator);
+        state
+            .record_client_capabilities(_peer, Some(&json!(true)), None)
+            .unwrap();
+        state.submit_prompt(&session, "hi").unwrap();
+        let io = captured.lock().unwrap().pop().unwrap();
+        let before = state.events_since(&session, 0).unwrap().latest_seq;
+        assert!(!io.emit("message.delta", json!({"text": "late"})));
+        assert!(!io.emit("tool.start", json!({"name": "x"})));
+        assert!(!io.emit("preview.open", json!({"url": "x"})));
+        assert_eq!(state.events_since(&session, 0).unwrap().latest_seq, before);
+        let error = io
+            .ask("approval", json!({}), Duration::from_secs(30))
+            .await
+            .expect_err("an ended turn cannot ask");
+        assert_eq!(error.code, DESKTOP_REQUEST_UNAVAILABLE);
+        assert!(frames.try_recv().is_err(), "nothing reached the window");
+    }
+
+    #[test]
+    fn gui_events_reach_only_the_owner_and_are_never_replayed() {
+        let frames_seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = frames_seen.clone();
+        let responder =
+            ClosureResponder::new(|_, _| Ok("plain".to_owned())).with_desktop(move |io, _, _| {
+                let mut results = seen.lock().unwrap();
+                results.push(io.emit("preview.open", json!({"url": "file:///tmp/x"})));
+                results.push(io.emit("unknown.event", json!({})));
+                results.push(io.emit("tool.start", json!("not an object")));
+                Ok("done".to_owned())
+            });
+        let state = AppState::new(Arc::new(responder));
+        let (session, _peer, mut frames) = session_with_owner(&state, PeerKind::DesktopOperator);
+        let (_other, _other_frames) = state.register_peer_as(PeerKind::DesktopOperator);
+        state.submit_prompt(&session, "hi").unwrap();
+        assert_eq!(*frames_seen.lock().unwrap(), vec![true, false, false]);
+        let frame: Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["params"]["type"], "preview.open");
+        assert!(
+            event_types(&state, &session)
+                .iter()
+                .all(|(kind, _)| kind != "preview.open"),
+            "GUI events stay out of replay"
+        );
+    }
+
+    #[test]
+    fn desktop_state_ends_on_disconnect_move_and_close() {
+        let ended: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = ended.clone();
+        let responder = ClosureResponder::new(|_, _| Ok(String::new()))
+            .with_session_end(move |sid| log.lock().unwrap().push(sid.to_owned()));
+        let state = AppState::new(Arc::new(responder));
+
+        let (a, peer_a, _fa) = session_with_owner(&state, PeerKind::DesktopOperator);
+        state.unregister_peer(peer_a);
+        assert_eq!(*ended.lock().unwrap(), vec![a.clone()]);
+
+        let (b, _peer_b, _fb) = session_with_owner(&state, PeerKind::DesktopOperator);
+        let (peer_c, _fc) = state.register_peer_as(PeerKind::DesktopOperator);
+        state.attach_session_owner(&b, peer_c);
+        // Re-attaching the same owner is not a move.
+        state.attach_session_owner(&b, peer_c);
+        assert_eq!(*ended.lock().unwrap(), vec![a.clone(), b.clone()]);
+
+        state.close_session(&b).unwrap();
+        assert_eq!(*ended.lock().unwrap(), vec![a, b.clone(), b]);
     }
 }
