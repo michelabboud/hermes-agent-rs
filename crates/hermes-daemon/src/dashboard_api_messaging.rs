@@ -1484,12 +1484,7 @@ pub async fn test_messaging_platform(
 
 // ---- pairing store (Python gateway/pairing.py layout) ----------------------
 
-/// Python `CODE_TTL_SECONDS`: pending codes live one hour.
-const PAIRING_TTL_SECONDS: u64 = 3600;
-/// Python `MAX_FAILED_ATTEMPTS` before lockout on the code path.
-const PAIRING_MAX_FAILED: i64 = 5;
-/// Python `LOCKOUT_SECONDS`.
-const PAIRING_LOCKOUT_SECONDS: u64 = 3600;
+pub mod pairing;
 
 fn pairing_dir(home: &Path) -> PathBuf {
     home.join("platforms").join("pairing")
@@ -1508,7 +1503,8 @@ fn pairing_limits_path(home: &Path) -> PathBuf {
 }
 
 /// Read a JSON object file; missing/malformed/non-object = empty
-/// (Python `_load_json_file` semantics, minus its diagnostics).
+/// (Python `_load_json_file` semantics, minus its diagnostics). The
+/// pairing transactions use their own strict loader instead.
 fn read_json_object(path: &Path) -> Map<String, Value> {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
@@ -1525,206 +1521,18 @@ fn write_json_object(path: &Path, map: &Map<String, Value>) -> ApiResult<()> {
     atomic_write_mode(path, text.as_bytes(), Some(0o600))
 }
 
-fn pairing_platforms(home: &Path, suffix: &str) -> Vec<String> {
-    let tail = format!("-{suffix}.json");
-    let Ok(entries) = std::fs::read_dir(pairing_dir(home)) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter_map(|name| name.strip_suffix(&tail).map(ToOwned::to_owned))
-        .filter(|p| !p.starts_with('_'))
-        .collect();
-    names.sort();
-    names
-}
-
-fn entry_created_at(entry: &Value) -> Option<f64> {
-    entry.get("created_at").and_then(Value::as_f64)
-}
-
-/// Drop expired/malformed pending entries; returns the live map and
-/// whether it changed (Python `_cleanup_expired`).
-fn cleanup_expired(
-    home: &Path,
-    platform: &str,
-    pending: &Map<String, Value>,
-) -> ApiResult<Map<String, Value>> {
-    let now = now_unix_s() as f64;
-    let mut live = Map::new();
-    for (id, entry) in pending {
-        if let Some(created) = entry_created_at(entry)
-            && now - created <= PAIRING_TTL_SECONDS as f64
-        {
-            live.insert(id.clone(), entry.clone());
-        }
-    }
-    if live.len() != pending.len() {
-        write_json_object(&pairing_pending_path(home, platform), &live)?;
-    }
-    Ok(live)
-}
-
-fn list_pending_rows(home: &Path) -> ApiResult<Vec<Value>> {
-    let mut rows = Vec::new();
-    for platform in pairing_platforms(home, "pending") {
-        let pending = read_json_object(&pairing_pending_path(home, &platform));
-        let live = cleanup_expired(home, &platform, &pending)?;
-        let mut entries: Vec<(&String, &Value)> = live.iter().collect();
-        entries.sort_by(|a, b| {
-            entry_created_at(a.1)
-                .unwrap_or(0.0)
-                .partial_cmp(&entry_created_at(b.1).unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for (entry_id, info) in entries {
-            let Some(created) = entry_created_at(info) else {
-                continue;
-            };
-            let modern = info.get("hash").is_some_and(Value::is_string)
-                && info.get("salt").is_some_and(Value::is_string);
-            rows.push(json!({
-                "platform": platform,
-                "request_id": if modern { entry_id.clone() } else { String::new() },
-                "user_id": info.get("user_id").and_then(Value::as_str).unwrap_or(""),
-                "user_name": info.get("user_name").and_then(Value::as_str).unwrap_or(""),
-                "age_minutes": ((now_unix_s() as f64 - created) / 60.0) as i64,
-            }));
-        }
-    }
-    Ok(rows)
-}
-
-fn list_approved_rows(home: &Path) -> Vec<Value> {
-    let mut rows = Vec::new();
-    for platform in pairing_platforms(home, "approved") {
-        let approved = read_json_object(&pairing_approved_path(home, &platform));
-        let mut ids: Vec<&String> = approved.keys().collect();
-        ids.sort();
-        for uid in ids {
-            if let Some(Value::Object(info)) = approved.get(uid) {
-                let mut row = json!({ "platform": platform, "user_id": uid });
-                for (k, v) in info {
-                    row[k] = v.clone();
-                }
-                rows.push(row);
-            } else {
-                rows.push(json!({ "platform": platform, "user_id": uid }));
-            }
-        }
-    }
-    rows
-}
-
 fn approved_count(home: &Path, platform: &str) -> usize {
-    read_json_object(&pairing_approved_path(home, platform)).len()
+    pairing::approved_count(home, platform)
 }
 
-fn pairing_limits(home: &Path) -> Map<String, Value> {
-    read_json_object(&pairing_limits_path(home))
-}
-
-fn is_locked_out(home: &Path, platform: &str) -> bool {
-    let limits = pairing_limits(home);
-    limits
-        .get(&format!("_lockout:{platform}"))
-        .and_then(Value::as_f64)
-        .is_some_and(|until| (now_unix_s() as f64) < until)
-}
-
-fn record_failed_attempt(home: &Path, platform: &str) -> ApiResult<()> {
-    let mut limits = pairing_limits(home);
-    let key = format!("_failures:{platform}");
-    let fails = limits.get(&key).and_then(Value::as_i64).unwrap_or(0) + 1;
-    if fails >= PAIRING_MAX_FAILED {
-        limits.insert(
-            format!("_lockout:{platform}"),
-            json!((now_unix_s() + PAIRING_LOCKOUT_SECONDS) as f64),
-        );
-        limits.insert(key, json!(0));
-    } else {
-        limits.insert(key, json!(fails));
-    }
-    write_json_object(&pairing_limits_path(home), &limits)
-}
-
-fn reset_failed_attempts(home: &Path, platform: &str) -> ApiResult<()> {
-    let mut limits = pairing_limits(home);
-    let key = format!("_failures:{platform}");
-    if limits
-        .get(&key)
-        .and_then(Value::as_i64)
-        .is_some_and(|n| n != 0)
-    {
-        limits.insert(key, json!(0));
-        write_json_object(&pairing_limits_path(home), &limits)?;
-    }
-    Ok(())
-}
-
-fn looks_like_request_id(value: &str) -> bool {
-    value.len() == 16 && value.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-fn hash_pairing_code(code: &str, salt: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(salt);
-    hasher.update(code.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = (bytes[i] as char).to_digit(16)?;
-        let lo = (bytes[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-        i += 2;
-    }
-    Some(out)
-}
-
-/// Remove the matched pending entry and approve its user (Python
-/// `_finish_approval` + `_approve_user`, without the allowlist-env
-/// mirror and WhatsApp identity aliasing).
-fn finish_approval(
-    home: &Path,
-    platform: &str,
-    pending: &mut Map<String, Value>,
-    matched_key: &str,
-) -> ApiResult<Option<Value>> {
-    let Some(entry) = pending.remove(matched_key) else {
-        return Ok(None);
-    };
-    write_json_object(&pairing_pending_path(home, platform), pending)?;
-    reset_failed_attempts(home, platform)?;
-    let user_id = entry
-        .get("user_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let user_name = entry
-        .get("user_name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mut approved = read_json_object(&pairing_approved_path(home, platform));
-    approved.insert(
-        user_id.clone(),
-        json!({ "user_name": user_name, "approved_at": now_unix_s() as f64 }),
-    );
-    write_json_object(&pairing_approved_path(home, platform), &approved)?;
-    Ok(Some(json!({ "user_id": user_id, "user_name": user_name })))
+/// Run a pairing transaction off the reactor: the store's `flock`
+/// blocks. A panicked or cancelled task is reported as a storage error.
+async fn pairing_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|_| Err(pairing::ERR_STORAGE.to_owned()))
 }
 
 /// `GET /api/pairing?profile=` → `{pending, approved}` (Python shapes).
@@ -1733,11 +1541,15 @@ pub async fn list_pairing(State(state): State<DashboardState>, uri: axum::http::
         Ok(home) => home,
         Err(e) => return e,
     };
-    let pending = match list_pending_rows(&home) {
-        Ok(rows) => rows,
-        Err(e) => return e,
-    };
-    Json(json!({ "pending": pending, "approved": list_approved_rows(&home) })).into_response()
+    let listed =
+        pairing_blocking(move || Ok((pairing::pending(&home)?, pairing::approved_rows(&home)?)))
+            .await;
+    match listed {
+        Ok((pending, approved)) => {
+            Json(json!({ "pending": pending, "approved": approved })).into_response()
+        }
+        Err(e) => server_err(e),
+    }
 }
 
 /// `POST /api/pairing/approve` `{platform, request_id|code, profile?}`.
@@ -1763,67 +1575,26 @@ pub async fn approve_pairing(
         Ok(home) => home,
         Err(e) => return e,
     };
-    let by_request_id = !request_id.trim().is_empty() || looks_like_request_id(&target);
-    let pending_raw = read_json_object(&pairing_pending_path(&home, &platform));
-    let mut pending = match cleanup_expired(&home, &platform, &pending_raw) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    let matched: Option<String> = if by_request_id {
-        let wanted = target.to_ascii_lowercase();
-        pending
-            .keys()
-            .find(|id| id.to_ascii_lowercase() == wanted)
-            .cloned()
-    } else {
-        if is_locked_out(&home, &platform) {
-            return err(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("Platform '{platform}' is locked out after too many failed approvals."),
-            );
-        }
-        let normalized: String = target
-            .to_ascii_uppercase()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        pending
-            .iter()
-            .find_map(|(entry_id, entry)| {
-                let hash = entry.get("hash").and_then(Value::as_str)?;
-                let salt_hex = entry.get("salt").and_then(Value::as_str)?;
-                let salt = decode_hex(salt_hex)?;
-                let candidate = hash_pairing_code(&normalized, &salt);
-                secrets_eq(&candidate, hash).then(|| entry_id.clone())
-            })
-            .or_else(|| {
-                // Record the failed attempt (may trip the lockout) and
-                // signal the 429-vs-404 verdict below.
-                if record_failed_attempt(&home, &platform).is_ok()
-                    && is_locked_out(&home, &platform)
-                {
-                    return None;
-                }
-                None
-            })
-    };
-    let Some(key) = matched else {
-        if !by_request_id && is_locked_out(&home, &platform) {
-            return err(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("Platform '{platform}' is locked out after too many failed approvals."),
-            );
-        }
-        return not_found(format!(
-            "Pairing request or code not found or expired for platform '{platform}'."
-        ));
-    };
-    match finish_approval(&home, &platform, &mut pending, &key) {
-        Ok(Some(user)) => Json(json!({ "ok": true, "user": user })).into_response(),
-        Ok(None) => not_found(format!(
+    let by_request_id = !request_id.trim().is_empty() || pairing::looks_like_request_id(&target);
+    let store_platform = platform.clone();
+    let outcome = pairing_blocking(move || {
+        pairing::approve_target(&home, &store_platform, &target, by_request_id, now_unix_s())
+    })
+    .await;
+    match outcome {
+        Ok((user_id, user_name)) => Json(json!({
+            "ok": true,
+            "user": { "user_id": user_id, "user_name": user_name },
+        }))
+        .into_response(),
+        Err(e) if e == pairing::ERR_LOCKED => err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Platform '{platform}' is locked out after too many failed approvals."),
+        ),
+        Err(e) if e == pairing::ERR_NOT_FOUND || e == pairing::ERR_PLATFORM => not_found(format!(
             "Pairing request or code not found or expired for platform '{platform}'."
         )),
-        Err(e) => e,
+        Err(e) => server_err(e),
     }
 }
 
@@ -1849,37 +1620,24 @@ pub async fn revoke_pairing(
     if platform.is_empty() || user_id.trim().is_empty() {
         return bad("platform and user_id are required");
     }
-    let user_id = user_id.trim();
+    let user_id = user_id.trim().to_owned();
     let home = match body_profile_home_same(&state, &body) {
         Ok(home) => home,
         Err(e) => return e,
     };
-    let mut approved = read_json_object(&pairing_approved_path(&home, &platform));
-    if !approved.contains_key(user_id) {
-        return not_found(format!(
+    let (store_platform, store_user) = (platform.clone(), user_id.clone());
+    let outcome =
+        pairing_blocking(move || pairing::revoke(&home, &store_platform, &store_user)).await;
+    match outcome {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => not_found(format!(
             "User {user_id} not found in approved list for {platform}."
-        ));
+        )),
+        Err(e) if e == pairing::ERR_PLATFORM || e == pairing::ERR_USER => not_found(format!(
+            "User {user_id} not found in approved list for {platform}."
+        )),
+        Err(e) => server_err(e),
     }
-    // Invalidate the user's pending codes too (Python revoke does).
-    let mut pending = read_json_object(&pairing_pending_path(&home, &platform));
-    let stale: Vec<String> = pending
-        .iter()
-        .filter(|(_, entry)| entry.get("user_id").and_then(Value::as_str) == Some(user_id))
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in &stale {
-        pending.remove(id);
-    }
-    if !stale.is_empty()
-        && let Err(e) = write_json_object(&pairing_pending_path(&home, &platform), &pending)
-    {
-        return e;
-    }
-    approved.remove(user_id);
-    if let Err(e) = write_json_object(&pairing_approved_path(&home, &platform), &approved) {
-        return e;
-    }
-    Json(json!({ "ok": true })).into_response()
 }
 
 /// `POST /api/pairing/clear-pending` → `{ok, cleared}` (Python count).
@@ -1908,15 +1666,10 @@ pub async fn clear_pending_pairing(
         },
         Err(e) => return e,
     };
-    let mut cleared = 0usize;
-    for platform in pairing_platforms(&home, "pending") {
-        let pending = read_json_object(&pairing_pending_path(&home, &platform));
-        cleared += pending.len();
-        if let Err(e) = write_json_object(&pairing_pending_path(&home, &platform), &Map::new()) {
-            return e;
-        }
+    match pairing_blocking(move || pairing::clear_pending(&home)).await {
+        Ok(cleared) => Json(json!({ "ok": true, "cleared": cleared })).into_response(),
+        Err(e) => server_err(e),
     }
-    Json(json!({ "ok": true, "cleared": cleared })).into_response()
 }
 
 // ---- shared onboarding helpers ---------------------------------------------
@@ -2927,7 +2680,7 @@ mod tests {
         let salt = [7u8; 16];
         let salt_hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
         let entry = json!({
-            "hash": hash_pairing_code(code, &salt),
+            "hash": pairing::hash_pairing_code(code, &salt),
             "salt": salt_hex,
             "user_id": user_id,
             "user_name": "Test User",
