@@ -1335,34 +1335,319 @@ impl crate::db::KanbanDb {
             let child = load_task(tx, child_id)?.ok_or_else(|| {
                 KanbanError::InvalidInput(format!("unknown child task {child_id}"))
             })?;
-            let n = tx.execute(
-                "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?1, ?2)",
-                rusqlite::params![parent_id, child_id],
-            )?;
-            if child.status == TaskStatus::Ready && !parent.status.is_terminal_for_parents() {
-                let demoted = tx.execute(
-                    "UPDATE tasks SET status = 'todo' WHERE id = ?1 AND status = 'ready'",
-                    [child_id],
-                )?;
-                if demoted == 1 {
-                    append_event(
-                        tx,
-                        child_id,
-                        "dependency_wait",
-                        Some(json!({
-                            "reason": "parent_not_done",
-                            "demoted": true,
-                            "parent": parent_id,
-                        })),
-                        None,
-                        now,
-                    )?;
-                }
-            }
-            inherit_notify_subs(tx, child_id, &[parent_id], now)?;
-            Ok(n == 1)
+            let edge = link_edge_in(tx, &parent, &child, false, now)?;
+            Ok(edge.inserted)
         })
     }
+
+    /// Dashboard edge creation (Python `link_tasks` as the dashboard
+    /// calls it, with `_would_cycle`). Every check runs inside the
+    /// one write transaction, before insertion, and refuses with the
+    /// upstream message as [`KanbanError::InvalidInput`]: self-link
+    /// (`a task cannot depend on itself`), missing ids
+    /// (`unknown task(s): <ids>`), a running child
+    /// (`cannot link <parent> -> <child>: child is already running`)
+    /// and a cycle — the child can already reach the parent
+    /// (`linking <parent> -> <child> would create a cycle`).
+    ///
+    /// A newly inserted edge is audited `linked` (`parent`, `child`)
+    /// on the child. Returns whether the new edge gated the child
+    /// (a `ready` child demoted to `todo` behind an unfinished
+    /// parent), not whether the edge was inserted — that is
+    /// [`Self::link_tasks_at`]'s answer. Both share one helper, so
+    /// subscription inheritance is identical on both paths.
+    pub fn link_tasks_with_gate(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        if parent_id == child_id {
+            return Err(KanbanError::InvalidInput(
+                "a task cannot depend on itself".into(),
+            ));
+        }
+        self.write_txn(|tx| {
+            let parent = load_task(tx, parent_id)?;
+            let child = load_task(tx, child_id)?;
+            let (parent, child) = match (parent, child) {
+                (Some(p), Some(c)) => (p, c),
+                (p, c) => {
+                    let mut missing: Vec<&str> = Vec::new();
+                    if p.is_none() {
+                        missing.push(parent_id);
+                    }
+                    if c.is_none() {
+                        missing.push(child_id);
+                    }
+                    return Err(KanbanError::InvalidInput(format!(
+                        "unknown task(s): {}",
+                        missing.join(", ")
+                    )));
+                }
+            };
+            if child.status == TaskStatus::Running {
+                return Err(KanbanError::InvalidInput(format!(
+                    "cannot link {parent_id} -> {child_id}: child is already running"
+                )));
+            }
+            if reaches_in(tx, child_id, parent_id)? {
+                return Err(KanbanError::InvalidInput(format!(
+                    "linking {parent_id} -> {child_id} would create a cycle"
+                )));
+            }
+            let edge = link_edge_in(tx, &parent, &child, true, now)?;
+            Ok(edge.demoted)
+        })
+    }
+
+    /// Dashboard status drag (Python `_set_status_direct`), one write
+    /// transaction for the whole move.
+    ///
+    /// Only `ready`, `todo` and `triage` are drag targets; any other
+    /// target is a caller error ([`KanbanError::InvalidInput`]) and
+    /// writes nothing. `Ok(false)` — nothing written — when the task
+    /// is missing, the move would not change its status, or the
+    /// status CAS lost. The effective status can differ from the
+    /// requested one: a `ready` target lands in `todo` while any
+    /// parent is unfinished, and a `running` task dragged to `ready`
+    /// resumes its run's retry phase (`review` for a reviewer run).
+    ///
+    /// The move clears the claim lock/expiry and the worker PID and
+    /// fingerprint, closes the current run (looked up from the task
+    /// row, never from a caller-supplied PID) as `reclaimed` with
+    /// summary `status changed to <effective> (dashboard/direct)`,
+    /// and audits `status` with `status` and `requested_status`. The
+    /// closed run keeps its PID evidence; this kernel never signals
+    /// the worker — a live worker loses its lease and the run-id
+    /// fence refuses its late completion.
+    ///
+    /// Reopening a `done`/`archived` task also demotes every
+    /// transitive descendant in `ready`/`review`/`running`/`done` to
+    /// `todo` in the same transaction (Python
+    /// `invalidate_descendants_for_parent_reopen`), then runs
+    /// [`Self::recompute_ready`] after commit. An error from that
+    /// post-commit pass is returned even though the drag itself is
+    /// already durable.
+    pub fn dashboard_drag(&self, id: &str, target: TaskStatus, now: i64) -> KanbanResult<bool> {
+        if !matches!(
+            target,
+            TaskStatus::Ready | TaskStatus::Todo | TaskStatus::Triage
+        ) {
+            return Err(KanbanError::InvalidInput(format!(
+                "dashboard drag target must be ready, todo or triage, not {target}"
+            )));
+        }
+        let landed = self.write_txn(|tx| {
+            let Some(cur) = load_task(tx, id)? else {
+                return Ok(None);
+            };
+            let effective = if target == TaskStatus::Ready {
+                let phase = if cur.status == TaskStatus::Running {
+                    retry_status_for_run(tx, id, cur.current_run_id)?
+                } else {
+                    TaskStatus::Ready
+                };
+                if parents_satisfied(tx, id)? {
+                    phase
+                } else {
+                    TaskStatus::Todo
+                }
+            } else {
+                target
+            };
+            if effective == cur.status {
+                return Ok(None);
+            }
+            let n = tx.execute(
+                "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
+                    worker_pid = NULL, worker_started_at = NULL \
+                 WHERE id = ?2 AND status = ?3",
+                rusqlite::params![effective.as_str(), id, cur.status.as_str()],
+            )?;
+            if n != 1 {
+                return Ok(None);
+            }
+            let summary = format!("status changed to {effective} (dashboard/direct)");
+            let run_id = end_run(
+                tx,
+                id,
+                &EndRun {
+                    status: Some("reclaimed"),
+                    summary: Some(&summary),
+                    ..EndRun::new("reclaimed", now)
+                },
+            )?;
+            append_event(
+                tx,
+                id,
+                "status",
+                Some(json!({
+                    "status": effective.as_str(),
+                    "requested_status": target.as_str(),
+                })),
+                run_id,
+                now,
+            )?;
+            let demoted = if cur.status.is_terminal_for_parents() {
+                invalidate_descendants_in(tx, id, now)?
+            } else {
+                0
+            };
+            Ok(Some(demoted))
+        })?;
+        match landed {
+            None => Ok(false),
+            Some(0) => Ok(true),
+            Some(_) => {
+                self.recompute_ready(DEFAULT_FAILURE_LIMIT, now)?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// What one `parent -> child` edge write did.
+struct LinkedEdge {
+    /// The edge row was newly inserted.
+    inserted: bool,
+    /// A `ready` child was demoted to `todo` behind the parent.
+    demoted: bool,
+}
+
+/// Insert `parent -> child` (idempotent) inside the caller's write
+/// transaction, gate a `ready` child behind an unfinished parent
+/// (`dependency_wait`), and inherit the parent's notification
+/// subscriptions. `audit_linked` appends a `linked` event for a
+/// newly inserted edge (the dashboard path); the subscription
+/// inheritance runs last so its cursor covers every event this
+/// write appended.
+fn link_edge_in(
+    tx: &Transaction<'_>,
+    parent: &Task,
+    child: &Task,
+    audit_linked: bool,
+    now: i64,
+) -> KanbanResult<LinkedEdge> {
+    let (parent_id, child_id) = (parent.id.as_str(), child.id.as_str());
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?1, ?2)",
+        rusqlite::params![parent_id, child_id],
+    )? == 1;
+    if inserted && audit_linked {
+        append_event(
+            tx,
+            child_id,
+            "linked",
+            Some(json!({"parent": parent_id, "child": child_id})),
+            None,
+            now,
+        )?;
+    }
+    let mut demoted = false;
+    if child.status == TaskStatus::Ready && !parent.status.is_terminal_for_parents() {
+        demoted = tx.execute(
+            "UPDATE tasks SET status = 'todo' WHERE id = ?1 AND status = 'ready'",
+            [child_id],
+        )? == 1;
+        if demoted {
+            append_event(
+                tx,
+                child_id,
+                "dependency_wait",
+                Some(json!({
+                    "reason": "parent_not_done",
+                    "demoted": true,
+                    "parent": parent_id,
+                })),
+                None,
+                now,
+            )?;
+        }
+    }
+    inherit_notify_subs(tx, child_id, &[parent_id], now)?;
+    Ok(LinkedEdge { inserted, demoted })
+}
+
+/// Whether `to` is reachable from `from` along existing
+/// `parent -> child` edges (`from` itself counts). Linking
+/// `parent -> child` closes a cycle exactly when the child already
+/// reaches the parent (Python `_would_cycle`). `UNION` deduplicates,
+/// so a malformed cyclic graph still terminates.
+fn reaches_in(tx: &Transaction<'_>, from: &str, to: &str) -> KanbanResult<bool> {
+    Ok(tx.query_row(
+        "WITH RECURSIVE reach(id) AS (SELECT ?1 UNION \
+            SELECT l.child_id FROM task_links l JOIN reach r ON l.parent_id = r.id) \
+         SELECT EXISTS(SELECT 1 FROM reach WHERE id = ?2)",
+        rusqlite::params![from, to],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+/// Demote every transitive descendant of a reopened `parent_id` that
+/// sits in `ready`/`review`/`running`/`done` back to `todo` inside the
+/// caller's write transaction (Python
+/// `invalidate_descendants_for_parent_reopen`). Each demotion clears
+/// the claim lock/expiry and worker PID/fingerprint, closes any open
+/// run as `reclaimed` (its PID evidence stays on the run row for the
+/// caller), and audits `status` on the descendant with the old status
+/// and the reopened parent, booked to the closed run. Returns the
+/// number demoted.
+fn invalidate_descendants_in(
+    tx: &Transaction<'_>,
+    parent_id: &str,
+    now: i64,
+) -> KanbanResult<usize> {
+    let mut stmt = tx.prepare(
+        "WITH RECURSIVE descendants(id) AS (SELECT child_id FROM task_links WHERE parent_id=?1 \
+            UNION SELECT l.child_id FROM task_links l JOIN descendants d ON l.parent_id=d.id) \
+         SELECT t.id, t.status FROM descendants d JOIN tasks t ON t.id = d.id \
+         WHERE t.status IN ('ready', 'review', 'running', 'done') ORDER BY t.id",
+    )?;
+    let mut rows = stmt.query([parent_id])?;
+    let mut targets: Vec<(String, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        targets.push((row.get(0)?, row.get(1)?));
+    }
+    drop(rows);
+    drop(stmt);
+    let summary = format!("parent {parent_id} reopened (dashboard/direct)");
+    let mut demoted = 0;
+    for (task_id, previous) in targets {
+        let n = tx.execute(
+            "UPDATE tasks SET status = 'todo', claim_lock = NULL, claim_expires = NULL, \
+                worker_pid = NULL, worker_started_at = NULL \
+             WHERE id = ?1 AND status = ?2",
+            rusqlite::params![task_id, previous],
+        )?;
+        if n != 1 {
+            continue;
+        }
+        let run_id = end_run(
+            tx,
+            &task_id,
+            &EndRun {
+                status: Some("reclaimed"),
+                summary: Some(&summary),
+                ..EndRun::new("reclaimed", now)
+            },
+        )?;
+        append_event(
+            tx,
+            &task_id,
+            "status",
+            Some(json!({
+                "status": TaskStatus::Todo.as_str(),
+                "previous_status": previous,
+                "reason": "parent_reopened",
+                "parent": parent_id,
+            })),
+            run_id,
+            now,
+        )?;
+        demoted += 1;
+    }
+    Ok(demoted)
 }
 
 fn comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskComment> {

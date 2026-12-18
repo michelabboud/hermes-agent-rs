@@ -2287,3 +2287,396 @@ fn kanban_project_listing_is_read_only() {
         );
     }
 }
+
+fn event_payload(db: &KanbanDb, task_id: &str, kind: &str) -> Vec<serde_json::Value> {
+    db.list_events(task_id)
+        .expect("events")
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| {
+            serde_json::from_str(e.payload.as_deref().unwrap_or("null")).expect("payload json")
+        })
+        .collect()
+}
+
+fn invalid_input_message(err: KanbanError) -> String {
+    match err {
+        KanbanError::InvalidInput(m) => m,
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
+fn dashboard_reopen_demotes_transitive_descendants() {
+    let (_dir, db, _path) = open_temp();
+    let parent = db.create_task(&spec("parent"), T0).expect("parent");
+    let mut cs = spec("child");
+    cs.parents = vec![parent.id.clone()];
+    let child = db.create_task(&cs, T0).expect("child");
+    let mut gs = spec("grandchild");
+    gs.parents = vec![child.id.clone()];
+    let grand = db.create_task(&gs, T0).expect("grandchild");
+    // An unrelated ready task must be left alone by the invalidation.
+    let bystander = db.create_task(&spec("bystander"), T0).expect("bystander");
+
+    let done = |id: &str, at: i64| {
+        let c = db
+            .claim_task(id, Some("w"), 600, None, at)
+            .expect("claim")
+            .expect("won");
+        assert!(
+            db.complete_task(id, &done_opts(c.run_id, "ok"), at + 1)
+                .expect("complete")
+        );
+    };
+    done(&parent.id, T0 + 1);
+    done(&child.id, T0 + 3);
+    let gclaim = db
+        .claim_task(&grand.id, Some("gw"), 600, None, T0 + 5)
+        .expect("claim grandchild")
+        .expect("won");
+    assert_eq!(
+        db.get_task(&grand.id).expect("g").expect("p").status,
+        TaskStatus::Running
+    );
+
+    // Reopen the done parent to triage from the dashboard.
+    assert!(
+        db.dashboard_drag(&parent.id, TaskStatus::Triage, T0 + 10)
+            .expect("drag")
+    );
+    let p = db.get_task(&parent.id).expect("p").expect("present");
+    assert_eq!(p.status, TaskStatus::Triage);
+    let ps = event_payload(&db, &parent.id, "status");
+    assert_eq!(ps.len(), 1, "{ps:?}");
+    assert_eq!(ps[0]["status"], "triage");
+    assert_eq!(ps[0]["requested_status"], "triage");
+
+    // Two transitive demotions: the done child and the running grandchild.
+    let c = db.get_task(&child.id).expect("c").expect("present");
+    assert_eq!(c.status, TaskStatus::Todo);
+    let g = db.get_task(&grand.id).expect("g").expect("present");
+    assert_eq!(g.status, TaskStatus::Todo);
+    assert!(g.claim_lock.is_none() && g.claim_expires.is_none());
+    assert!(g.worker_pid.is_none() && g.worker_started_at.is_none());
+    assert!(g.current_run_id.is_none());
+    assert_eq!(
+        db.get_task(&bystander.id).expect("b").expect("p").status,
+        TaskStatus::Ready
+    );
+
+    // The grandchild's running attempt was closed as reclaimed.
+    let runs = db.list_runs(&grand.id).expect("runs");
+    let run = runs.iter().find(|r| r.id == gclaim.run_id).expect("run");
+    assert_eq!(run.status, "reclaimed");
+    assert_eq!(run.outcome.as_deref(), Some("reclaimed"));
+    assert_eq!(run.ended_at, Some(T0 + 10));
+
+    // Audit events on each demoted descendant, booked to the old run
+    // when one was open.
+    for (id, previous) in [(&child.id, "done"), (&grand.id, "running")] {
+        let evs = event_payload(&db, id, "status");
+        assert_eq!(evs.len(), 1, "{id}: {evs:?}");
+        assert_eq!(evs[0]["status"], "todo");
+        assert_eq!(evs[0]["previous_status"], previous);
+        assert_eq!(evs[0]["reason"], "parent_reopened");
+        assert_eq!(evs[0]["parent"], parent.id.as_str());
+    }
+    let g_status_event = db
+        .list_events(&grand.id)
+        .expect("events")
+        .into_iter()
+        .find(|e| e.kind == "status")
+        .expect("status event");
+    assert_eq!(g_status_event.run_id, Some(gclaim.run_id));
+
+    // The old run can neither complete nor heartbeat any more.
+    assert!(
+        !db.complete_task(&grand.id, &done_opts(gclaim.run_id, "late"), T0 + 11)
+            .expect("late complete")
+    );
+    assert!(
+        !db.heartbeat_claim(&grand.id, &gclaim.claim_lock, 600, T0 + 11)
+            .expect("late heartbeat")
+    );
+    assert_eq!(
+        db.get_task(&grand.id).expect("g").expect("p").status,
+        TaskStatus::Todo
+    );
+    // Post-commit readiness keeps the open descendants waiting.
+    assert_eq!(db.recompute_ready(2, T0 + 12).expect("recompute"), 0);
+}
+
+#[test]
+fn dashboard_drag_running_ready_guards_and_refusals() {
+    let (_dir, db, _path) = open_temp();
+    // Running -> ready: no retry phase, parents satisfied -> ready.
+    let t = db.create_task(&spec("runner"), T0).expect("create");
+    let claim = db
+        .claim_task(&t.id, Some("w"), 600, None, T0)
+        .expect("claim")
+        .expect("won");
+    db.record_worker_pid(&t.id, Some(claim.run_id), Some(&claim.claim_lock), 4242)
+        .expect("pid");
+    assert!(
+        db.dashboard_drag(&t.id, TaskStatus::Ready, T0 + 1)
+            .expect("drag")
+    );
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Ready);
+    assert!(loaded.claim_lock.is_none() && loaded.worker_pid.is_none());
+    let run = db
+        .list_runs(&t.id)
+        .expect("runs")
+        .into_iter()
+        .find(|r| r.id == claim.run_id)
+        .expect("run");
+    assert_eq!(run.status, "reclaimed");
+    assert_eq!(
+        run.summary.as_deref(),
+        Some("status changed to ready (dashboard/direct)")
+    );
+    // The closed run keeps its pid evidence for the caller to act on.
+    assert_eq!(run.worker_pid, Some(4242));
+    let evs = event_payload(&db, &t.id, "status");
+    assert_eq!(evs[0]["status"], "ready");
+    assert_eq!(evs[0]["requested_status"], "ready");
+    assert!(
+        !db.complete_task(&t.id, &done_opts(claim.run_id, "late"), T0 + 2)
+            .expect("late complete")
+    );
+
+    // Running review retry -> ready lands back in review.
+    let r = db.create_task(&spec("reviewed"), T0).expect("create");
+    let c1 = db
+        .claim_task(&r.id, Some("impl"), 600, None, T0)
+        .expect("claim")
+        .expect("won");
+    assert!(
+        db.request_review(&r.id, Some("done"), None, Some(c1.run_id), false, T0 + 1)
+            .expect("review")
+    );
+    let c2 = db
+        .claim_review_task(&r.id, Some("rev"), 600, None, T0 + 2)
+        .expect("claim review")
+        .expect("won");
+    assert!(
+        db.dashboard_drag(&r.id, TaskStatus::Ready, T0 + 3)
+            .expect("drag review retry")
+    );
+    assert_eq!(
+        db.get_task(&r.id).expect("g").expect("p").status,
+        TaskStatus::Review
+    );
+    let evs = event_payload(&db, &r.id, "status");
+    assert_eq!(evs[0]["status"], "review");
+    assert_eq!(evs[0]["requested_status"], "ready");
+    let run = db
+        .list_runs(&r.id)
+        .expect("runs")
+        .into_iter()
+        .find(|x| x.id == c2.run_id)
+        .expect("run");
+    assert_eq!(
+        run.summary.as_deref(),
+        Some("status changed to review (dashboard/direct)")
+    );
+
+    // Ready guard: open parent lands the drag in todo, not ready.
+    let open_parent = db.create_task(&spec("open parent"), T0).expect("p");
+    let mut cs = spec("gated");
+    cs.parents = vec![open_parent.id.clone()];
+    let gated = db.create_task(&cs, T0).expect("gated");
+    assert!(
+        db.dashboard_drag(&gated.id, TaskStatus::Triage, T0 + 4)
+            .expect("to triage")
+    );
+    assert!(
+        db.dashboard_drag(&gated.id, TaskStatus::Ready, T0 + 5)
+            .expect("to ready")
+    );
+    assert_eq!(
+        db.get_task(&gated.id).expect("g").expect("p").status,
+        TaskStatus::Todo
+    );
+    let evs = event_payload(&db, &gated.id, "status");
+    assert_eq!(evs[1]["status"], "todo");
+    assert_eq!(evs[1]["requested_status"], "ready");
+
+    // Refusals: other targets are a typed error and change nothing;
+    // a missing task or a no-op move is Ok(false) with no event.
+    let before = db.list_events(&gated.id).expect("events").len();
+    for bad in [
+        TaskStatus::Running,
+        TaskStatus::Done,
+        TaskStatus::Archived,
+        TaskStatus::Blocked,
+        TaskStatus::Review,
+        TaskStatus::Scheduled,
+    ] {
+        let msg = invalid_input_message(
+            db.dashboard_drag(&gated.id, bad, T0 + 6)
+                .expect_err("bad target refused"),
+        );
+        assert!(msg.contains(bad.as_str()), "{msg}");
+    }
+    assert!(
+        !db.dashboard_drag("t_missing", TaskStatus::Todo, T0 + 6)
+            .expect("missing")
+    );
+    assert!(
+        !db.dashboard_drag(&gated.id, TaskStatus::Todo, T0 + 6)
+            .expect("no-op")
+    );
+    assert_eq!(db.list_events(&gated.id).expect("events").len(), before);
+    assert_eq!(
+        db.get_task(&gated.id).expect("g").expect("p").status,
+        TaskStatus::Todo
+    );
+}
+
+#[test]
+fn dashboard_link_distinguishes_added_from_gated() {
+    let (_dir, db, _path) = open_temp();
+    let done_parent = db.create_task(&spec("done parent"), T0).expect("dp");
+    assert!(
+        db.complete_task(
+            &done_parent.id,
+            &CompleteOpts {
+                result: Some("ok".into()),
+                ..Default::default()
+            },
+            T0 + 1
+        )
+        .expect("complete")
+    );
+    let open_parent = db.create_task(&spec("open parent"), T0).expect("op");
+    let x = db.create_task(&spec("x"), T0).expect("x");
+    let y = db.create_task(&spec("y"), T0).expect("y");
+
+    // Done parent: edge created, child not gated.
+    assert!(
+        !db.link_tasks_with_gate(&done_parent.id, &x.id, T0 + 2)
+            .expect("link done parent")
+    );
+    assert_eq!(
+        db.parent_ids(&x.id).expect("parents"),
+        vec![done_parent.id.clone()]
+    );
+    assert_eq!(
+        db.get_task(&x.id).expect("x").expect("p").status,
+        TaskStatus::Ready
+    );
+    let linked = event_payload(&db, &x.id, "linked");
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0]["parent"], done_parent.id.as_str());
+    assert_eq!(linked[0]["child"], x.id.as_str());
+
+    // Open parent: the ready child is gated back to todo.
+    assert!(
+        db.link_tasks_with_gate(&open_parent.id, &y.id, T0 + 3)
+            .expect("link open parent")
+    );
+    assert_eq!(
+        db.get_task(&y.id).expect("y").expect("p").status,
+        TaskStatus::Todo
+    );
+    let waits = event_payload(&db, &y.id, "dependency_wait");
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["parent"], open_parent.id.as_str());
+    assert_eq!(event_payload(&db, &y.id, "linked").len(), 1);
+
+    // Re-linking an existing edge: no gate, no duplicate audit.
+    assert!(
+        !db.link_tasks_with_gate(&open_parent.id, &y.id, T0 + 4)
+            .expect("relink")
+    );
+    assert_eq!(event_payload(&db, &y.id, "linked").len(), 1);
+
+    // A back edge (child can already reach parent) is refused before
+    // insertion, transitively too.
+    let msg = invalid_input_message(
+        db.link_tasks_with_gate(&y.id, &open_parent.id, T0 + 5)
+            .expect_err("cycle"),
+    );
+    assert_eq!(
+        msg,
+        format!(
+            "linking {} -> {} would create a cycle",
+            y.id, open_parent.id
+        )
+    );
+    let z = db.create_task(&spec("z"), T0).expect("z");
+    assert!(db.link_tasks_at(&y.id, &z.id, T0 + 5).expect("y->z"));
+    let msg = invalid_input_message(
+        db.link_tasks_with_gate(&z.id, &open_parent.id, T0 + 5)
+            .expect_err("transitive cycle"),
+    );
+    assert!(msg.ends_with("would create a cycle"), "{msg}");
+    assert!(db.parent_ids(&open_parent.id).expect("parents").is_empty());
+
+    // Self, unknown ids and a running child are refused with the
+    // upstream messages and change nothing.
+    assert_eq!(
+        invalid_input_message(
+            db.link_tasks_with_gate(&x.id, &x.id, T0 + 6)
+                .expect_err("self")
+        ),
+        "a task cannot depend on itself"
+    );
+    assert_eq!(
+        invalid_input_message(
+            db.link_tasks_with_gate("t_nope1", "t_nope2", T0 + 6)
+                .expect_err("unknown")
+        ),
+        "unknown task(s): t_nope1, t_nope2"
+    );
+    assert_eq!(
+        invalid_input_message(
+            db.link_tasks_with_gate(&x.id, "t_nope2", T0 + 6)
+                .expect_err("unknown child")
+        ),
+        "unknown task(s): t_nope2"
+    );
+    let r = db.create_task(&spec("running child"), T0).expect("r");
+    db.claim_task(&r.id, Some("w"), 600, None, T0 + 6)
+        .expect("claim")
+        .expect("won");
+    assert_eq!(
+        invalid_input_message(
+            db.link_tasks_with_gate(&open_parent.id, &r.id, T0 + 7)
+                .expect_err("running child")
+        ),
+        format!(
+            "cannot link {} -> {}: child is already running",
+            open_parent.id, r.id
+        )
+    );
+    assert!(db.parent_ids(&r.id).expect("parents").is_empty());
+
+    // Existing link_tasks_at semantics survive: returns inserted, and
+    // still gates a ready child without a `linked` audit row.
+    let w = db.create_task(&spec("w"), T0).expect("w");
+    assert!(
+        db.link_tasks_at(&open_parent.id, &w.id, T0 + 8)
+            .expect("insert")
+    );
+    assert!(
+        !db.link_tasks_at(&open_parent.id, &w.id, T0 + 8)
+            .expect("dup")
+    );
+    assert_eq!(
+        db.get_task(&w.id).expect("w").expect("p").status,
+        TaskStatus::Todo
+    );
+    assert!(event_payload(&db, &w.id, "linked").is_empty());
+    // link_tasks_at keeps its own self-link and unknown-id errors.
+    assert!(matches!(
+        db.link_tasks_at(&w.id, &w.id, T0 + 8),
+        Err(KanbanError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.link_tasks_at("t_nope", &w.id, T0 + 8),
+        Err(KanbanError::UnknownParent { .. })
+    ));
+}
