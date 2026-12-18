@@ -52,6 +52,7 @@ use axum::routing::get;
 use hermes_kanban::{KanbanDb, KanbanError};
 use serde_json::{Map, Value, json};
 
+pub mod read;
 pub mod wire;
 
 use crate::dashboard_api::{DashboardState, profile_home, read_config_file};
@@ -145,13 +146,6 @@ fn board_error(error: BoardError) -> Response {
 /// active board) and the database open all run inside [`blocking`].
 /// Use `db.board_identity().map_err(storage_error)` inside `f` to
 /// capture the identity a later [`pinned_board_call`] checks.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the board endpoint groups (K03 onward) are its callers"
-    )
-)]
 pub(crate) async fn board_call<T: Send + 'static>(
     state: DashboardState,
     board: Option<String>,
@@ -318,7 +312,9 @@ async fn get_config(State(state): State<DashboardState>) -> Response {
 /// Every kanban plugin route, by exact full path. Endpoint groups
 /// merge their own `routes()` here.
 pub fn routes() -> Router<DashboardState> {
-    Router::new().route(CONFIG_PATH, get(get_config))
+    Router::new()
+        .route(CONFIG_PATH, get(get_config))
+        .merge(read::routes())
 }
 
 #[cfg(test)]
