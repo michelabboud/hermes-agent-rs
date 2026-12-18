@@ -1,12 +1,15 @@
 //! Kanban run and active-worker reads: `GET /runs/{run_id}` (the
-//! upstream Python plugin's `_require_run` and `get_run_endpoint`) and
-//! `GET /workers/active` (`list_active_workers`).
+//! upstream Python plugin's `_require_run` and `get_run_endpoint`),
+//! `GET /workers/active` (`list_active_workers`) and
+//! `GET /runs/{run_id}/inspect` (`inspect_run_endpoint`).
 //!
 //! Both read the board the optional `board` query selects (the
 //! [`board_call`] semantics every kanban read shares). The workers list
 //! is what the board recorded — open runs with a worker PID on running
 //! tasks — and never probes a process: live status belongs to the run
-//! inspection endpoint.
+//! inspection endpoint, which reads only the run's own recorded worker
+//! and only after its start fingerprint matches
+//! ([`crate::kanban_process_inspect`]).
 
 use axum::Json;
 use axum::Router;
@@ -22,11 +25,14 @@ use serde_json::{Value, json};
 use super::wire::run_json;
 use super::{KResult, board_call, detail, path_params, query_params, storage_error};
 use crate::dashboard_api::DashboardState;
+use crate::kanban_process_inspect::inspect_worker;
 
 /// Full path of the single-run read.
 const RUN_PATH: &str = "/api/plugins/kanban/runs/{run_id}";
 /// Full path of the recorded active-workers list.
 const ACTIVE_WORKERS_PATH: &str = "/api/plugins/kanban/workers/active";
+/// Full path of the recorded worker's live inspection.
+const INSPECT_PATH: &str = "/api/plugins/kanban/runs/{run_id}/inspect";
 
 /// Query of both reads: only the board selector. Unknown parameters
 /// are ignored.
@@ -96,10 +102,40 @@ async fn active_workers_response(
     .await
 }
 
-/// The run and active-worker routes, by exact full path.
+/// `GET /api/plugins/kanban/runs/{run_id}/inspect` → always 200 with
+/// the [`inspect_worker`] body; an unknown run is a 404.
+async fn inspect_run(
+    State(state): State<DashboardState>,
+    run_id: Result<AxPath<i64>, PathRejection>,
+    query: Result<Query<BoardQuery>, QueryRejection>,
+) -> Response {
+    match inspect_response(state, run_id, query).await {
+        Ok(body) => Json(body).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn inspect_response(
+    state: DashboardState,
+    run_id: Result<AxPath<i64>, PathRejection>,
+    query: Result<Query<BoardQuery>, QueryRejection>,
+) -> KResult<Value> {
+    let run_id = path_params(run_id)?;
+    let query = query_params(query)?;
+    // The `/proc` reads are blocking; they run inside the board call's
+    // blocking task, after the run row is loaded.
+    board_call(state, query.board, move |_board, db| {
+        let run = require_run(&db, run_id)?;
+        Ok(inspect_worker(&run))
+    })
+    .await
+}
+
+/// The run, inspection and active-worker routes, by exact full path.
 pub fn routes() -> Router<DashboardState> {
     Router::new()
         .route(RUN_PATH, get(get_run))
+        .route(INSPECT_PATH, get(inspect_run))
         .route(ACTIVE_WORKERS_PATH, get(list_active_workers))
 }
 
@@ -277,6 +313,83 @@ mod tests {
         assert_eq!(status, 422);
         assert_eq!(body, json!({ "detail": "invalid request parameters" }));
         let (status, _) = get(&format!("{base}/runs/{closed}?board=nope")).await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn inspect_route_reports_recorded_worker_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let db = KanbanDb::open(&home.join("kanban.db")).expect("open default board");
+        let task = create(&db, "inspect task", "builder", 100);
+        set_status(&db, &task, "running");
+        let ended = insert_run(&db, &task, Some(1111), 110, Some(150), "lock-old");
+        let no_pid = insert_run(&db, &task, None, 190, None, "lock-b");
+        // An open run whose worker never stamped a fingerprint.
+        let unstamped = insert_run(&db, &task, Some(4242), 200, None, "lock-a");
+        // This test process itself, stamped with its own fingerprint:
+        // the only real PID the test ever inspects.
+        let own_pid = std::process::id();
+        let own = insert_run(&db, &task, Some(i64::from(own_pid)), 210, None, "lock-own");
+        let own_start = crate::pid_lock::process_start_time(own_pid);
+        if let Some(started) = own_start {
+            let sql =
+                format!("UPDATE task_runs SET worker_started_at = {started} WHERE id = {own}");
+            db.with_connection(|conn| {
+                conn.execute(&sql, [])?;
+                Ok(())
+            })
+            .expect("stamp fingerprint");
+        }
+        drop(db);
+
+        let base = serve(&home).await;
+        let (status, body) = get(&format!("{base}/runs/{ended}/inspect")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"run_id": ended, "alive": false, "reason": "run already ended"})
+        );
+        let (status, body) = get(&format!("{base}/runs/{no_pid}/inspect?board=default")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"run_id": no_pid, "alive": false, "reason": "no worker_pid recorded"})
+        );
+        let (status, body) = get(&format!("{base}/runs/{unstamped}/inspect")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"run_id": unstamped, "alive": false, "pid": 4242,
+                   "reason": "worker identity unavailable"})
+        );
+
+        let (status, body) = get(&format!("{base}/runs/{own}/inspect")).await;
+        assert_eq!(status, 200, "{body}");
+        if cfg!(target_os = "linux") {
+            assert!(own_start.is_some(), "Linux yields a fingerprint");
+            assert_eq!(body["alive"], true, "{body}");
+            assert_eq!(body["pid"], i64::from(own_pid));
+            assert_eq!(body["cmdline"], json!([]));
+            assert_eq!(body["cpu_percent"], Value::Null);
+            assert!(body["num_threads"].as_i64().is_some(), "{body}");
+        } else {
+            assert_eq!(body["alive"], false, "{body}");
+            assert_eq!(body["reason"], "worker identity unavailable");
+        }
+
+        // Unknown run: the shared 404; a non-integer id: 422; an
+        // unknown board: 404.
+        let missing = own + 1000;
+        let (status, body) = get(&format!("{base}/runs/{missing}/inspect")).await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            body,
+            json!({ "detail": format!("run {missing} not found") })
+        );
+        let (status, _) = get(&format!("{base}/runs/abc/inspect")).await;
+        assert_eq!(status, 422);
+        let (status, _) = get(&format!("{base}/runs/{own}/inspect?board=nope")).await;
         assert_eq!(status, 404);
     }
 }
