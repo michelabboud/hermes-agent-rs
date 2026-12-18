@@ -44,6 +44,7 @@ use hermes_contracts::{
     AppendMessagesRequest, EnsureSessionRequest, MessageRecord, SessionId, SessionPort,
 };
 use hermes_home::{HomeResolver, ProcessEnv, validate_profile_name};
+use hermes_installer::service_manager::ServiceAction;
 #[cfg(test)]
 use hermes_llm::{NormalizedRequest, TransportError};
 use hermes_llm::{OpenAiChatConfig, Transport};
@@ -67,6 +68,7 @@ mod legacy_query;
 mod legacy_tools;
 #[allow(dead_code)]
 mod legacy_trajectories;
+mod native_service;
 mod pets;
 mod plugin_inventory;
 mod tui;
@@ -3907,12 +3909,16 @@ enum KanbanCommand {
 }
 
 /// `hermes gateway [verb]`: bare (or `run`) serves in the
-/// foreground exactly as before. `status`/`list` report the live
-/// daemon through the profile pid record; `start`/`stop`/`restart`
-/// drive it through the same detached-spawn + pid-record machinery
-/// the updater's restarter uses. Verbs with no backend in this
-/// build are defined so `--help` is truthful and each handler
-/// refuses honestly by name (exit 1) instead of clap's exit 2.
+/// foreground exactly as before. `install`/`uninstall`/
+/// `service-status` drive the native login services (systemd user
+/// units, LaunchAgents; Windows status only). `status`/`start`/
+/// `stop`/`restart` go through an installed service first and use
+/// the profile pid record plus the detached-spawn machinery only
+/// when no service definition is owned (see `native_service`).
+/// `list` reports the live daemon through the pid record. Verbs
+/// with no backend in this build are defined so `--help` is
+/// truthful and each handler refuses honestly by name (exit 1)
+/// instead of clap's exit 2.
 #[derive(Args, Debug, Default)]
 struct GatewayArgs {
     #[command(subcommand)]
@@ -3923,19 +3929,30 @@ struct GatewayArgs {
 enum GatewayCommand {
     /// Run the gateway in the foreground (same as bare `gateway`)
     Run,
-    /// Show gateway status for the selected profile
-    Status,
-    /// Start the gateway detached (already running is a no-op success)
+    /// Show the login service (when installed) and gateway process status
+    Status {
+        /// Also print the service directory, Hermes root and executable
+        #[arg(long)]
+        deep: bool,
+    },
+    /// Start the gateway (through its login service when installed, else detached on Linux)
     Start,
-    /// Stop the running gateway (SIGTERM, then SIGKILL after a grace wait)
+    /// Stop the gateway (through its login service when installed, else SIGTERM then SIGKILL)
     Stop,
-    /// Restart the gateway (stop, then start detached)
+    /// Restart the gateway (through its login service when installed, else stop then start detached)
     Restart,
     /// List profile homes and their gateway status
     List,
-    /// Install the gateway login service (not available in this build)
-    Install,
-    /// Uninstall the gateway login service (not available in this build)
+    /// Install the gateway and tui-gateway login services (systemd user units or LaunchAgents)
+    Install {
+        /// Replace an installed service whose configuration differs
+        #[arg(long)]
+        force: bool,
+        /// Install and enable without starting now
+        #[arg(long = "no-start", alias = "no-start-now")]
+        no_start: bool,
+    },
+    /// Stop and remove the gateway login services this Hermes root installed
     Uninstall,
     /// Attach a local client ticket (not available in this build)
     Attach,
@@ -3950,9 +3967,13 @@ enum GatewayCommand {
     MigrateLegacy,
     /// Ensure a local runtime (not available in this build)
     Ensure,
-    /// Report the login service (not available in this build)
+    /// Report the login services: installed, enabled and running for each
     #[command(name = "service-status")]
-    ServiceStatus,
+    ServiceStatus {
+        /// Also print the service directory, Hermes root and executable
+        #[arg(long)]
+        deep: bool,
+    },
     /// Configure messaging platforms (not available in this build)
     Setup,
     /// Local proxy (not available in this build)
@@ -3962,14 +3983,6 @@ enum GatewayCommand {
 /// Per-verb refusal reason for gateway verbs with no backend here.
 fn gateway_refusal_reason(verb: &GatewayCommand) -> Option<(&'static str, &'static str)> {
     Some(match verb {
-        GatewayCommand::Install => (
-            "install",
-            "installing a systemd/launchd login service is not wired in this build (run `gateway` in the foreground instead)",
-        ),
-        GatewayCommand::Uninstall => (
-            "uninstall",
-            "removing a login service is not wired in this build (this build installs no service)",
-        ),
         GatewayCommand::Attach => (
             "attach",
             "minting attach tickets for the gateway websocket is not wired in this build",
@@ -3993,10 +4006,6 @@ fn gateway_refusal_reason(verb: &GatewayCommand) -> Option<(&'static str, &'stat
         GatewayCommand::Ensure => (
             "ensure",
             "the machine-readable ensure contract is not wired in this build (use `gateway status`)",
-        ),
-        GatewayCommand::ServiceStatus => (
-            "service-status",
-            "login-service reporting is not wired in this build (this build installs no service; use `gateway status`)",
         ),
         GatewayCommand::Setup => (
             "setup",
@@ -14290,7 +14299,18 @@ async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
                 }
             };
             match verb {
-                GatewayCommand::Status => {
+                GatewayCommand::Status { deep } => {
+                    // An installed service reports supervisor and
+                    // process state itself; the pid-record report
+                    // below runs only when no definition is owned.
+                    match gateway_service(&paths, ServiceAction::Status, *deep) {
+                        Ok(true) => return ExitCode::SUCCESS,
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("gateway status: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                     match live_gateway_pid(&paths.root) {
                         Some(pid) => {
                             println!(
@@ -14336,14 +14356,96 @@ async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
                     }
                     ExitCode::SUCCESS
                 }
-                GatewayCommand::Start => gateway_start(&paths),
-                GatewayCommand::Stop => gateway_stop(&paths, false),
-                GatewayCommand::Restart => match gateway_stop(&paths, true) {
-                    ExitCode::SUCCESS => gateway_start(&paths),
-                    other => other,
+                GatewayCommand::Install { force, no_start } => gateway_service_verb(
+                    "install",
+                    &paths,
+                    ServiceAction::Install {
+                        force: *force,
+                        start_now: !*no_start,
+                    },
+                ),
+                GatewayCommand::Uninstall => {
+                    gateway_service_verb("uninstall", &paths, ServiceAction::Uninstall)
+                }
+                GatewayCommand::ServiceStatus { deep } => {
+                    match gateway_service(&paths, ServiceAction::Status, *deep) {
+                        Ok(true) => ExitCode::SUCCESS,
+                        Ok(false) => {
+                            println!("{}", native_service::service_absent_row());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("gateway service-status: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                // Lifecycle verbs: a manager that fails or refuses
+                // ends the command; the detached pid-record path
+                // runs only when no definition is owned.
+                GatewayCommand::Start => match gateway_service(&paths, ServiceAction::Start, false)
+                {
+                    Ok(true) => ExitCode::SUCCESS,
+                    Ok(false) => gateway_start(&paths),
+                    Err(e) => {
+                        eprintln!("gateway start: {e}");
+                        ExitCode::FAILURE
+                    }
                 },
+                GatewayCommand::Stop => match gateway_service(&paths, ServiceAction::Stop, false) {
+                    Ok(true) => ExitCode::SUCCESS,
+                    Ok(false) => gateway_stop(&paths, false),
+                    Err(e) => {
+                        eprintln!("gateway stop: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                GatewayCommand::Restart => {
+                    match gateway_service(&paths, ServiceAction::Restart, false) {
+                        Ok(true) => ExitCode::SUCCESS,
+                        Ok(false) => match gateway_stop(&paths, true) {
+                            ExitCode::SUCCESS => gateway_start(&paths),
+                            other => other,
+                        },
+                        Err(e) => {
+                            eprintln!("gateway restart: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
                 _ => unreachable!("refusal verbs handled above; run handled above"),
             }
+        }
+    }
+}
+
+/// One native service call for the effective root, with the running
+/// executable as the service executable (an installed release passes
+/// its stable launcher instead once releases are managed).
+fn gateway_service(
+    paths: &EffectivePaths,
+    action: ServiceAction,
+    deep: bool,
+) -> Result<bool, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the running executable: {e}"))?;
+    native_service::service_command(paths, &exe, action, deep)
+}
+
+/// `install` / `uninstall`: always handled by the service manager;
+/// there is no foreground fallback for either.
+fn gateway_service_verb(name: &str, paths: &EffectivePaths, action: ServiceAction) -> ExitCode {
+    match gateway_service(paths, action, false) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!(
+                "gateway {name}: no service manager handled the request. Nothing was changed."
+            );
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("gateway {name}: {e}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -31311,33 +31413,105 @@ mod tests {
     #[test]
     fn gateway_refusal_covers_unbacked_verbs_only() {
         for verb in [
-            GatewayCommand::Install,
-            GatewayCommand::Uninstall,
             GatewayCommand::Attach,
             GatewayCommand::Tickets,
             GatewayCommand::Enroll,
             GatewayCommand::Migrate,
             GatewayCommand::MigrateLegacy,
             GatewayCommand::Ensure,
-            GatewayCommand::ServiceStatus,
             GatewayCommand::Setup,
             GatewayCommand::Proxy,
         ] {
             let (name, reason) = gateway_refusal_reason(&verb).expect("refused verb");
             assert!(!name.is_empty() && !reason.is_empty(), "{name}");
         }
+        // The login-service verbs are backed by the native service
+        // managers now: none of them may refuse as "not available".
         for verb in [
             GatewayCommand::Run,
-            GatewayCommand::Status,
+            GatewayCommand::Status { deep: false },
+            GatewayCommand::Status { deep: true },
             GatewayCommand::Start,
             GatewayCommand::Stop,
             GatewayCommand::Restart,
             GatewayCommand::List,
+            GatewayCommand::Install {
+                force: false,
+                no_start: false,
+            },
+            GatewayCommand::Install {
+                force: true,
+                no_start: true,
+            },
+            GatewayCommand::Uninstall,
+            GatewayCommand::ServiceStatus { deep: false },
+            GatewayCommand::ServiceStatus { deep: true },
         ] {
-            assert!(gateway_refusal_reason(&verb).is_none());
+            assert!(gateway_refusal_reason(&verb).is_none(), "{verb:?}");
         }
-        let (name, _) = gateway_refusal_reason(&GatewayCommand::Install).expect("install");
-        assert_eq!(name, "install");
+        let (name, _) = gateway_refusal_reason(&GatewayCommand::Attach).expect("attach");
+        assert_eq!(name, "attach");
+    }
+
+    #[test]
+    fn gateway_service_verbs_parse() {
+        use clap::Parser as _;
+        let gateway_verb = |argv: &[&str]| -> GatewayCommand {
+            let mut full = vec!["hermes-agent", "gateway"];
+            full.extend_from_slice(argv);
+            match Cli::try_parse_from(full).expect("parse").command {
+                Some(Command::Gateway(GatewayArgs { verb: Some(verb) })) => verb,
+                other => panic!("expected a gateway verb for {argv:?}, got {other:?}"),
+            }
+        };
+        assert!(matches!(
+            gateway_verb(&["install", "--force", "--no-start"]),
+            GatewayCommand::Install {
+                force: true,
+                no_start: true
+            }
+        ));
+        assert!(matches!(
+            gateway_verb(&["install"]),
+            GatewayCommand::Install {
+                force: false,
+                no_start: false
+            }
+        ));
+        // Upstream's spelling stays accepted as an alias.
+        assert!(matches!(
+            gateway_verb(&["install", "--no-start-now"]),
+            GatewayCommand::Install {
+                force: false,
+                no_start: true
+            }
+        ));
+        assert!(matches!(
+            gateway_verb(&["status", "--deep"]),
+            GatewayCommand::Status { deep: true }
+        ));
+        assert!(matches!(
+            gateway_verb(&["status"]),
+            GatewayCommand::Status { deep: false }
+        ));
+        assert!(matches!(
+            gateway_verb(&["service-status", "--deep"]),
+            GatewayCommand::ServiceStatus { deep: true }
+        ));
+        assert!(matches!(
+            gateway_verb(&["uninstall"]),
+            GatewayCommand::Uninstall
+        ));
+        // Bare `gateway` still means the foreground serve.
+        match Cli::try_parse_from(["hermes-agent", "gateway"])
+            .expect("parse")
+            .command
+        {
+            Some(Command::Gateway(GatewayArgs { verb: None })) => {}
+            other => panic!("expected bare gateway, got {other:?}"),
+        }
+        // Flags belong to their own verb only.
+        assert!(Cli::try_parse_from(["hermes-agent", "gateway", "start", "--force"]).is_err());
     }
 
     #[test]

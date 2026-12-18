@@ -26,6 +26,11 @@ hermes-tools = { path = "../hermes-tools" }
 hermes-security = { path = "../hermes-security" }
 hermes-daemon = { path = "../hermes-daemon" }
 hermes-update = { path = "../hermes-update" }
+# `gateway install | uninstall | service-status`: native login-service
+# backends (systemd user units, LaunchAgents, Windows status).
+# First-party workspace member at its existing 0.1.0; adds no
+# third-party crate (its deps are already locked workspace-wide).
+hermes-installer = { path = "../hermes-installer" }
 hermes-tui-gateway = { path = "../hermes-tui-gateway" }
 hermes-acp = { path = "../hermes-acp" }
 hermes-providers = { path = "../hermes-providers" }

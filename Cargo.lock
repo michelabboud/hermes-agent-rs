@@ -3165,6 +3165,7 @@ dependencies = [
  "hermes-daemon",
  "hermes-goals",
  "hermes-home",
+ "hermes-installer",
  "hermes-kanban",
  "hermes-llm",
  "hermes-media",

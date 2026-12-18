@@ -1332,7 +1332,6 @@ fn refused_flag_family_exits_1_and_changes_nothing() {
         (&["--yolo", "doctor"], "--yolo"),
         (&["dashboard", "--insecure"], "--insecure"),
         (&["dashboard", "--host", "0.0.0.0"], "--host '0.0.0.0'"),
-        (&["gateway", "install"], "gateway install"),
         (&["gateway", "proxy"], "gateway proxy"),
         (&["update", "--branch", "foo", "--check"], "--branch"),
         (&["update", "--channel", "beta", "--check"], "--channel"),
@@ -1736,15 +1735,12 @@ fn gateway_and_dashboard_status_verbs_without_daemon() {
         );
     }
     for verb in [
-        "install",
-        "uninstall",
         "attach",
         "tickets",
         "enroll",
         "migrate",
         "migrate-legacy",
         "ensure",
-        "service-status",
         "setup",
         "proxy",
     ] {
@@ -1761,6 +1757,38 @@ fn gateway_and_dashboard_status_verbs_without_daemon() {
             stderr(&out)
         );
     }
+    // I10: install/uninstall/service-status are real verbs now. Against an
+    // empty home uninstall is an idempotent no-op; service-status reports
+    // the absent definition (or a one-line manager error where no user bus
+    // exists); install refuses without a concrete loopback plan.
+    let out = run(home.path(), &["gateway", "uninstall"]);
+    assert!(
+        out.status.success(),
+        "gateway uninstall stderr: {}",
+        stderr(&out)
+    );
+    let out = run(home.path(), &["gateway", "service-status"]);
+    let status_ok = out.status.success() && stdout(&out).contains("installed=no");
+    let status_err =
+        out.status.code() == Some(1) && !stderr(&out).contains("not wired in this build");
+    assert!(
+        status_ok || status_err,
+        "gateway service-status: {} / {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = run(home.path(), &["gateway", "install"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "gateway install stderr: {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("gateway install:"),
+        "gateway install must name itself: {}",
+        stderr(&out)
+    );
     assert!(!home.path().join("gateway.pid").exists());
 }
 
