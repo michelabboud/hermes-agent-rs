@@ -3081,8 +3081,18 @@ struct DashPlugin {
     dashboard_dir: PathBuf,
 }
 
+/// Name of the one dashboard plugin whose backend is native to this
+/// daemon: its routes are the kanban router under
+/// `/api/plugins/kanban`, not a manifest-declared Python `api` file.
+/// The shipped Python manifest declares an `api` field; the Rust daemon
+/// never executes that file, so the entry advertises the backend by
+/// name instead. No other plugin gets this treatment.
+const NATIVE_KANBAN_PLUGIN: &str = "kanban";
+
 /// Python `_dashboard_plugin_entry`: manifest fields with defaults, the
-/// `api` field refused when it escapes the dashboard dir.
+/// `api` field refused when it escapes the dashboard dir. `has_api` is
+/// also true for [`NATIVE_KANBAN_PLUGIN`], whose backend is the native
+/// kanban router whether or not the manifest names an `api` file.
 fn dashboard_plugin_entry(data: &Value, name: &str, dashboard_dir: &Path, source: &str) -> Value {
     let str_field = |key: &str, default: &str| -> String {
         data.get(key)
@@ -3138,7 +3148,7 @@ fn dashboard_plugin_entry(data: &Value, name: &str, dashboard_dir: &Path, source
         "slots": slots,
         "entry": str_field("entry", "dist/index.js"),
         "css": data.get("css").cloned().unwrap_or(Value::Null),
-        "has_api": safe_api.is_some(),
+        "has_api": safe_api.is_some() || name == NATIVE_KANBAN_PLUGIN,
         "source": source,
         "path": dashboard_dir.parent().unwrap_or(dashboard_dir).display().to_string(),
     })
@@ -7881,6 +7891,223 @@ mod tests {
         .expect("entry");
         std::fs::write(dashboard_dir.join("api.py"), "# backend\n").expect("api file");
         dashboard_dir
+    }
+
+    /// Minimal stand-in for the upstream Kanban bundle: it registers the
+    /// page through the plugin SDK surface (`window.__HERMES_PLUGINS__`)
+    /// the dashboard loader expects. The router never interprets it.
+    const KANBAN_FIXTURE_JS: &str = "(function () {\n  \
+        function KanbanPage() { return null; }\n  \
+        window.__HERMES_PLUGINS__.register(\"kanban\", KanbanPage);\n})();\n";
+    const KANBAN_FIXTURE_CSS: &str = ".kanban-board { display: flex; }\n";
+
+    /// Install the fixture under `<home>/plugins/<name>/dashboard`: a
+    /// manifest of the upstream Kanban shape but with NO `api` field,
+    /// plus the two assets it names.
+    fn write_kanban_shaped_plugin(home: &Path, name: &str) {
+        let dashboard_dir = home.join("plugins").join(name).join("dashboard");
+        std::fs::create_dir_all(dashboard_dir.join("dist")).expect("plugin dirs");
+        std::fs::write(
+            dashboard_dir.join("manifest.json"),
+            json!({
+                "name": name,
+                "label": "Kanban",
+                "description": "Multi-agent collaboration board",
+                "icon": "Columns",
+                "version": "1.0.0",
+                "tab": { "path": format!("/{name}"), "position": "after:skills" },
+                "entry": "dist/index.js",
+                "css": "dist/style.css",
+            })
+            .to_string(),
+        )
+        .expect("manifest");
+        std::fs::write(
+            dashboard_dir.join("dist").join("index.js"),
+            KANBAN_FIXTURE_JS,
+        )
+        .expect("entry");
+        std::fs::write(
+            dashboard_dir.join("dist").join("style.css"),
+            KANBAN_FIXTURE_CSS,
+        )
+        .expect("css");
+    }
+
+    /// K28: the Kanban plugin's assets (existing loader) and its native
+    /// backend (the kanban router) are one dashboard listener. The menu
+    /// entry advertises `has_api: true` although the manifest has no
+    /// `api` field; the override is Kanban's alone; hidden and disabled
+    /// suppression is the loader's, unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kanban_plugin_asset_and_backend_share_one_dashboard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        write_kanban_shaped_plugin(&home, "kanban");
+        // Same manifest shape under another name: no override for it.
+        write_kanban_shaped_plugin(&home, "notkanban");
+
+        let state = test_state(&home);
+        let token = state.dashboard_session_token().to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = crate::http::dashboard_router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Menu: the Kanban entry is listed with its upstream tab and an
+        // advertised backend; the lookalike keeps loader behaviour.
+        let listed: Value = client
+            .get(format!("{base}/api/dashboard/plugins"))
+            .send()
+            .await
+            .expect("list transport")
+            .json()
+            .await
+            .expect("list json");
+        let listed = listed.as_array().expect("plugins array");
+        let find = |name: &str| {
+            listed
+                .iter()
+                .find(|p| p["name"] == name)
+                .unwrap_or_else(|| panic!("{name} listed: {listed:?}"))
+        };
+        let kanban = find("kanban");
+        assert_eq!(kanban["tab"]["path"], "/kanban");
+        assert_eq!(kanban["tab"]["position"], "after:skills");
+        assert_eq!(kanban["entry"], "dist/index.js");
+        assert_eq!(kanban["css"], "dist/style.css");
+        assert_eq!(kanban["source"], "user");
+        assert_eq!(
+            kanban["has_api"], true,
+            "the native kanban router is the backend even without a manifest api field"
+        );
+        assert_eq!(
+            find("notkanban")["has_api"],
+            false,
+            "the override is scoped to the kanban plugin by name"
+        );
+
+        // Assets: through the existing confined plugin-asset path, with
+        // the loader's content types.
+        let js = client
+            .get(format!("{base}/dashboard-plugins/kanban/dist/index.js"))
+            .send()
+            .await
+            .expect("js transport");
+        assert_eq!(js.status().as_u16(), 200);
+        assert_eq!(js.headers()["content-type"], "application/javascript");
+        assert_eq!(js.text().await.expect("js body"), KANBAN_FIXTURE_JS);
+        let css = client
+            .get(format!("{base}/dashboard-plugins/kanban/dist/style.css"))
+            .send()
+            .await
+            .expect("css transport");
+        assert_eq!(css.status().as_u16(), 200);
+        assert_eq!(css.headers()["content-type"], "text/css");
+        assert_eq!(css.text().await.expect("css body"), KANBAN_FIXTURE_CSS);
+
+        // Backend, same listener: the board starts empty, an unguarded
+        // write is refused, a tokened write creates the card, and the
+        // board shows it.
+        let cards = |board: &Value| -> Vec<String> {
+            board["columns"]
+                .as_array()
+                .expect("columns")
+                .iter()
+                .flat_map(|c| c["tasks"].as_array().expect("tasks").iter())
+                .map(|t| t["id"].as_str().expect("task id").to_owned())
+                .collect()
+        };
+        let board_url = format!("{base}/api/plugins/kanban/board");
+        let before: Value = client
+            .get(&board_url)
+            .send()
+            .await
+            .expect("board transport")
+            .json()
+            .await
+            .expect("board json");
+        assert!(cards(&before).is_empty(), "fresh board: {before}");
+
+        let create_url = format!("{base}/api/plugins/kanban/tasks");
+        let refused = client
+            .post(&create_url)
+            .json(&json!({ "title": "Ship K28" }))
+            .send()
+            .await
+            .expect("unguarded transport");
+        assert_eq!(refused.status().as_u16(), 401, "unguarded write");
+        let after_refusal: Value = client
+            .get(&board_url)
+            .send()
+            .await
+            .expect("board transport")
+            .json()
+            .await
+            .expect("board json");
+        assert!(
+            cards(&after_refusal).is_empty(),
+            "a refused write must not create a card: {after_refusal}"
+        );
+
+        let created = client
+            .post(&create_url)
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({ "title": "Ship K28" }))
+            .send()
+            .await
+            .expect("create transport");
+        assert_eq!(created.status().as_u16(), 200);
+        let created: Value = created.json().await.expect("create json");
+        let id = created["task"]["id"].as_str().expect("task id").to_owned();
+        assert_eq!(created["task"]["title"], "Ship K28");
+        let board: Value = client
+            .get(&board_url)
+            .send()
+            .await
+            .expect("board transport")
+            .json()
+            .await
+            .expect("board json");
+        assert_eq!(cards(&board), vec![id], "board reflects the new card");
+
+        // Suppression stays the loader's: hidden and disabled both drop
+        // the menu entry and its assets.
+        for (section, key) in [("dashboard", "hidden_plugins"), ("plugins", "disabled")] {
+            std::fs::write(
+                home.join("config.yaml"),
+                format!("{section}:\n  {key}:\n    - kanban\n"),
+            )
+            .expect("config.yaml");
+            let listed: Value = client
+                .get(format!("{base}/api/dashboard/plugins"))
+                .send()
+                .await
+                .expect("list transport")
+                .json()
+                .await
+                .expect("list json");
+            assert!(
+                listed
+                    .as_array()
+                    .expect("plugins array")
+                    .iter()
+                    .all(|p| p["name"] != "kanban"),
+                "{key} must drop the kanban entry: {listed}"
+            );
+            let hidden_asset = client
+                .get(format!("{base}/dashboard-plugins/kanban/dist/index.js"))
+                .send()
+                .await
+                .expect("asset transport");
+            assert_eq!(hidden_asset.status().as_u16(), 404, "{key} asset");
+        }
     }
 
     #[tokio::test]
