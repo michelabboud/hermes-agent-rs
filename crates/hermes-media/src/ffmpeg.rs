@@ -286,6 +286,579 @@ impl Ffmpeg {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Speech boundary
+//
+// The generic builders above serve trusted local media. The speech path
+// handles audio that arrived from outside (a chat attachment, a voice
+// note), so it is narrower on every axis:
+//
+// - input: one private staging file, opened through the `file:` protocol
+//   only, through a demuxer for an accepted speech format only. Playlist and
+//   reference demuxers (hls, dash, concat, image2, ...) are not on the list,
+//   so a file cannot make the sidecar open a second resource; the mov
+//   demuxer's external data references stay at their default (disabled).
+// - output: an allowlist of audio options with validated values, an `-fs`
+//   cap, video/subtitle/data streams dropped, and one `file:` output path in
+//   a private directory. No stdin, no stdout path, no filter that reads or
+//   writes files.
+// - process: `-nostdin`, null stdin and stderr, bounded stdout, timeout with
+//   kill-on-drop.
+// - result: a capped, empty or unprobeable output is a failed conversion.
+//
+// No codec on the accepted list performs I/O while decoding, so the decoder
+// set needs no isolation once demuxing is confined to the input file.
+// ---------------------------------------------------------------------------
+
+/// Protocols the speech boundary lets ffmpeg/ffprobe open: local files.
+pub const SPEECH_PROTOCOL_WHITELIST: &str = "file";
+
+/// Demuxers for the accepted speech suffixes
+/// ([`crate::speech_audio::SUPPORTED_AUDIO_EXTENSIONS`]): mp3/mpga (`mp3`),
+/// mpeg (`mpeg`, `mp3`), mp4/m4a (`mov`), wav, webm (`matroska`),
+/// ogg/oga/opus (`ogg`), aac (ADTS), flac, caf and aif/aiff (`aiff`). Silk
+/// has no ffmpeg demuxer; it goes through its own decoder.
+pub const SPEECH_DEMUXER_WHITELIST: &str = "mp3,mpeg,mov,wav,matroska,ogg,aac,flac,caf,aiff";
+
+/// Default `-fs` cap on converter output: the same bound as speech source
+/// ingestion, so converted output can always be read back. Disk use is
+/// bounded by this plus at most one ffmpeg write buffer of overshoot.
+pub const SPEECH_OUTPUT_MAX_BYTES: u64 = crate::speech_audio::MAX_SPEECH_SOURCE_BYTES as u64;
+
+/// Largest ffprobe JSON accepted on stdout (the speech probe asks for a
+/// handful of fields; anything bigger is malformed).
+const SPEECH_PROBE_MAX_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// ffprobe fields the speech probe asks for (same as [`Ffmpeg::probe_args`]).
+const PROBE_ENTRIES: &str = "format=duration:stream=codec_type,width,height,sample_rate,channels";
+
+/// Encoders a speech conversion may select.
+const SPEECH_CODECS: &[&str] = &[
+    "aac",
+    "alac",
+    "copy",
+    "flac",
+    "libmp3lame",
+    "libopus",
+    "libvorbis",
+    "opus",
+    "pcm_s16be",
+    "pcm_s16le",
+    "vorbis",
+];
+
+/// Muxers a speech conversion may write; each one's output is readable by a
+/// demuxer on [`SPEECH_DEMUXER_WHITELIST`]. Multi-file and fan-out muxers
+/// (segment, hls, tee, image2) are absent.
+const SPEECH_MUXERS: &[&str] = &[
+    "adts", "aiff", "caf", "flac", "ipod", "matroska", "mp3", "mp4", "ogg", "opus", "wav", "webm",
+];
+
+/// Audio filters a speech conversion may use. None of them reads or writes a
+/// file or a socket (unlike movie/amovie, ametadata=file, sendcmd, arnndn).
+const SPEECH_FILTERS: &[&str] = &[
+    "afade",
+    "aformat",
+    "anull",
+    "apad",
+    "aresample",
+    "asetpts",
+    "atrim",
+    "dynaudnorm",
+    "highpass",
+    "loudnorm",
+    "lowpass",
+    "silenceremove",
+    "volume",
+];
+
+const SPEECH_SAMPLE_FORMATS: &[&str] = &["dbl", "flt", "fltp", "s16", "s16p", "s32", "s32p", "u8"];
+
+/// How the value after one allowlisted output option is validated.
+#[derive(Clone, Copy)]
+enum SpeechValue {
+    /// Flag without a value.
+    Flag,
+    /// Unsigned integer.
+    Integer,
+    /// Non-negative decimal seconds or quality.
+    Decimal,
+    /// Bitrate such as `32k` or `64000`.
+    Bitrate,
+    /// One of a fixed set of words.
+    OneOf(&'static [&'static str]),
+    /// Audio filter chain built from [`SPEECH_FILTERS`].
+    Filter,
+    /// Audio stream selector from input 0.
+    AudioMap,
+}
+
+/// Output options a speech conversion may carry. Anything else — a second
+/// `-i`, `-filter_complex`, `-fs`, protocol options, `-y`/`-n` (the boundary
+/// sets them) — is refused.
+const SPEECH_OUTPUT_OPTIONS: &[(&str, SpeechValue)] = &[
+    ("-vn", SpeechValue::Flag),
+    ("-sn", SpeechValue::Flag),
+    ("-dn", SpeechValue::Flag),
+    ("-ac", SpeechValue::Integer),
+    ("-ar", SpeechValue::Integer),
+    ("-c:a", SpeechValue::OneOf(SPEECH_CODECS)),
+    ("-codec:a", SpeechValue::OneOf(SPEECH_CODECS)),
+    ("-acodec", SpeechValue::OneOf(SPEECH_CODECS)),
+    ("-b:a", SpeechValue::Bitrate),
+    ("-q:a", SpeechValue::Decimal),
+    ("-af", SpeechValue::Filter),
+    ("-filter:a", SpeechValue::Filter),
+    ("-ss", SpeechValue::Decimal),
+    ("-t", SpeechValue::Decimal),
+    ("-to", SpeechValue::Decimal),
+    ("-f", SpeechValue::OneOf(SPEECH_MUXERS)),
+    (
+        "-movflags",
+        SpeechValue::OneOf(&["+faststart", "faststart"]),
+    ),
+    (
+        "-application",
+        SpeechValue::OneOf(&["voip", "audio", "lowdelay"]),
+    ),
+    ("-vbr", SpeechValue::OneOf(&["on", "off", "constrained"])),
+    ("-compression_level", SpeechValue::Integer),
+    ("-frame_duration", SpeechValue::Decimal),
+    ("-map", SpeechValue::AudioMap),
+    ("-map_metadata", SpeechValue::OneOf(&["-1"])),
+    ("-sample_fmt", SpeechValue::OneOf(SPEECH_SAMPLE_FORMATS)),
+];
+
+fn is_integer(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 12 && v.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_decimal(v: &str) -> bool {
+    match v.split_once('.') {
+        Some((whole, frac)) => is_integer(whole) && is_integer(frac),
+        None => is_integer(v),
+    }
+}
+
+fn is_bitrate(v: &str) -> bool {
+    is_integer(v.strip_suffix(['k', 'K']).unwrap_or(v))
+}
+
+fn is_audio_map(v: &str) -> bool {
+    let v = v.strip_suffix('?').unwrap_or(v);
+    match v.strip_prefix("0:a") {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix(':').is_some_and(is_integer),
+        None => false,
+    }
+}
+
+/// A filter chain of allowlisted audio filters. Quotes, escapes, labels,
+/// graph separators and path characters are refused outright, so the only
+/// structure left is `name[=k=v:k=v],name...`.
+fn is_speech_filter(v: &str) -> bool {
+    let charset_ok = !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_=:.,+-".contains(&b));
+    charset_ok
+        && v.split(',').all(|stage| {
+            let name = stage.split_once('=').map_or(stage, |(name, _)| name);
+            SPEECH_FILTERS.contains(&name)
+        })
+}
+
+fn speech_value_ok(kind: SpeechValue, v: &str) -> bool {
+    match kind {
+        SpeechValue::Flag => true,
+        SpeechValue::Integer => is_integer(v),
+        SpeechValue::Decimal => is_decimal(v),
+        SpeechValue::Bitrate => is_bitrate(v),
+        SpeechValue::OneOf(words) => words.contains(&v),
+        SpeechValue::Filter => is_speech_filter(v),
+        SpeechValue::AudioMap => is_audio_map(v),
+    }
+}
+
+/// Basename of a path for errors (never the directory).
+fn speech_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string())
+}
+
+/// Path as one `file:` argv element. Validated like every other argv path;
+/// the explicit `file:` prefix keeps a `name:with:colons.wav` from being
+/// parsed as a protocol.
+fn speech_file_arg(path: &Path, what: &str) -> Result<String> {
+    validate_argv_path(path, what).map_err(|_| {
+        MediaError::InvalidArgument(format!(
+            "speech {what} path is not a safe file name: {}",
+            speech_name(path)
+        ))
+    })?;
+    Ok(format!("file:{}", path.to_string_lossy()))
+}
+
+/// Refuse an output path that names a protocol, stdout, or a pattern.
+fn check_speech_output_path(raw: &str) -> Result<&Path> {
+    let path = Path::new(raw);
+    let first = raw.split('/').next().unwrap_or("");
+    if raw == "-" || first.contains(':') || raw.contains('%') {
+        return Err(MediaError::InvalidArgument(
+            "speech output must be one plain local file path".into(),
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(MediaError::InvalidArgument(
+            "speech output path has no file name".into(),
+        ));
+    }
+    Ok(path)
+}
+
+/// Directory that holds `path` must be a real (non-symlink) directory with
+/// no group or other permissions (Unix) — a private staging directory.
+/// Note that `tempfile::tempdir()` honours the umask (typically 0755); a
+/// caller creates its staging directory with
+/// `tempfile::Builder::new().permissions(0o700)` instead.
+async fn require_private_parent(path: &Path, what: &str) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let meta = tokio::fs::symlink_metadata(parent).await.map_err(|e| {
+        MediaError::InvalidArgument(format!(
+            "speech {what} directory for {} is not accessible: {}",
+            speech_name(path),
+            e.kind()
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(MediaError::InvalidArgument(format!(
+            "speech {what} directory for {} is not a real directory",
+            speech_name(path)
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(MediaError::InvalidArgument(format!(
+                "speech {what} directory for {} is not private",
+                speech_name(path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Input must be a non-empty regular file (not a symlink) within the speech
+/// ingestion cap, inside a private directory.
+async fn check_speech_input(input: &Path) -> Result<()> {
+    let name = speech_name(input);
+    let meta = tokio::fs::symlink_metadata(input).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            MediaError::InvalidArgument(format!("File not found: {name}"))
+        } else {
+            MediaError::InvalidArgument(format!("cannot inspect speech input {name}: {}", e.kind()))
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(MediaError::InvalidArgument(format!(
+            "speech input is not a regular file: {name}"
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(MediaError::InvalidArgument(format!(
+            "speech input is empty: {name}"
+        )));
+    }
+    if meta.len() > SPEECH_OUTPUT_MAX_BYTES {
+        return Err(MediaError::InvalidArgument(format!(
+            "File too large: {name} is {} bytes; the limit is {SPEECH_OUTPUT_MAX_BYTES} bytes",
+            meta.len()
+        )));
+    }
+    require_private_parent(input, "input").await
+}
+
+/// Output must sit in a private directory and, if it already exists, be a
+/// regular file (ffmpeg would otherwise write through a symlink).
+async fn check_speech_output(output: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(output).await {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(MediaError::InvalidArgument(format!(
+                "speech output exists and is not a regular file: {}",
+                speech_name(output)
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(MediaError::InvalidArgument(format!(
+                "cannot inspect speech output {}: {}",
+                speech_name(output),
+                e.kind()
+            )));
+        }
+    }
+    require_private_parent(output, "output").await
+}
+
+impl Ffmpeg {
+    /// ffprobe argv for the speech boundary: local `file:` protocol and the
+    /// speech demuxer list set before the single `-i` input.
+    pub fn speech_probe_args(input: &Path) -> Result<Vec<String>> {
+        Ok(vec![
+            "-hide_banner".into(),
+            "-v".into(),
+            "error".into(),
+            "-protocol_whitelist".into(),
+            SPEECH_PROTOCOL_WHITELIST.into(),
+            "-format_whitelist".into(),
+            SPEECH_DEMUXER_WHITELIST.into(),
+            "-show_entries".into(),
+            PROBE_ENTRIES.into(),
+            "-of".into(),
+            "json".into(),
+            "-i".into(),
+            speech_file_arg(input, "input")?,
+        ])
+    }
+
+    /// ffmpeg argv for the speech boundary. `output_args` is a sequence of
+    /// allowlisted audio output options followed by exactly one output path
+    /// (last element). The boundary adds `-nostdin`, `-y`, the input guards,
+    /// `-vn -sn -dn` and the `-fs` cap.
+    pub fn speech_ffmpeg_args(
+        input: &Path,
+        output_args: &[String],
+        max_output_bytes: u64,
+    ) -> Result<Vec<String>> {
+        if max_output_bytes == 0 {
+            return Err(MediaError::InvalidArgument(
+                "speech output cap must be at least 1 byte".into(),
+            ));
+        }
+        let (output_raw, options) = output_args.split_last().ok_or_else(|| {
+            MediaError::InvalidArgument("speech conversion needs an output path".into())
+        })?;
+        let output = check_speech_output_path(output_raw)?;
+        if output == input {
+            return Err(MediaError::InvalidArgument(
+                "speech output must differ from its input".into(),
+            ));
+        }
+
+        let mut args: Vec<String> = vec![
+            "-nostdin".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+            "-protocol_whitelist".into(),
+            SPEECH_PROTOCOL_WHITELIST.into(),
+            "-format_whitelist".into(),
+            SPEECH_DEMUXER_WHITELIST.into(),
+            "-i".into(),
+            speech_file_arg(input, "input")?,
+        ];
+        let mut i = 0;
+        while i < options.len() {
+            let flag = options[i].as_str();
+            let kind = SPEECH_OUTPUT_OPTIONS
+                .iter()
+                .find(|(name, _)| *name == flag)
+                .map(|(_, kind)| *kind)
+                .ok_or_else(|| {
+                    MediaError::InvalidArgument(format!(
+                        "speech output option not allowed: {flag:?}"
+                    ))
+                })?;
+            args.push(flag.to_string());
+            if matches!(kind, SpeechValue::Flag) {
+                i += 1;
+                continue;
+            }
+            let value = options.get(i + 1).ok_or_else(|| {
+                MediaError::InvalidArgument(format!("speech output option {flag} needs a value"))
+            })?;
+            if !speech_value_ok(kind, value) {
+                return Err(MediaError::InvalidArgument(format!(
+                    "speech output option {flag} has a disallowed value"
+                )));
+            }
+            args.push(value.clone());
+            i += 2;
+        }
+        args.extend([
+            "-vn".to_string(),
+            "-sn".to_string(),
+            "-dn".to_string(),
+            "-fs".to_string(),
+            max_output_bytes.to_string(),
+            speech_file_arg(output, "output")?,
+        ]);
+        Ok(args)
+    }
+
+    /// Probe one private staging file through the speech boundary. A probe
+    /// with no audio stream is an error: it is not speech input.
+    pub async fn speech_probe(&self, input: &Path) -> Result<Probe> {
+        check_speech_input(input).await?;
+        let args = Self::speech_probe_args(input)?;
+        let stdout = self
+            .run_bounded(
+                &self.ffprobe_bin,
+                &args,
+                Some(SPEECH_PROBE_MAX_STDOUT_BYTES),
+            )
+            .await?;
+        let probe = Probe::parse_json(&stdout, "ffprobe")?;
+        if probe.audio_stream().is_none() {
+            return Err(MediaError::invalid_response(
+                "ffprobe",
+                format!("no audio stream in {}", speech_name(input)),
+            ));
+        }
+        Ok(probe)
+    }
+
+    /// Convert one private staging file through the speech boundary, with
+    /// output capped at [`SPEECH_OUTPUT_MAX_BYTES`]. See
+    /// [`Ffmpeg::speech_ffmpeg_args`] for the shape of `output_args`.
+    ///
+    /// Success means the output exists, is a non-empty regular file under
+    /// the cap, and probes as audio through [`Ffmpeg::speech_probe`]. A
+    /// failed conversion may leave a partial output in the caller's private
+    /// directory; the caller owns that directory and its cleanup.
+    pub async fn run_speech_ffmpeg(&self, input: &Path, output_args: &[String]) -> Result<()> {
+        self.run_speech_ffmpeg_capped(input, output_args, SPEECH_OUTPUT_MAX_BYTES)
+            .await
+    }
+
+    /// [`Ffmpeg::run_speech_ffmpeg`] with an explicit output cap in bytes
+    /// (at most [`SPEECH_OUTPUT_MAX_BYTES`]).
+    pub async fn run_speech_ffmpeg_capped(
+        &self,
+        input: &Path,
+        output_args: &[String],
+        max_output_bytes: u64,
+    ) -> Result<()> {
+        let cap = max_output_bytes.min(SPEECH_OUTPUT_MAX_BYTES);
+        let args = Self::speech_ffmpeg_args(input, output_args, cap)?;
+        // speech_ffmpeg_args proved the last element is a plain output path.
+        let output = Path::new(output_args.last().map(String::as_str).unwrap_or_default());
+        check_speech_input(input).await?;
+        check_speech_output(output).await?;
+        self.run_bounded(&self.ffmpeg_bin, &args, None).await?;
+
+        let program = self.ffmpeg_bin.to_string_lossy().into_owned();
+        let name = speech_name(output);
+        let meta =
+            tokio::fs::symlink_metadata(output)
+                .await
+                .map_err(|e| MediaError::SidecarFailed {
+                    program: program.clone(),
+                    detail: format!("no output {name}: {}", e.kind()),
+                })?;
+        if !meta.file_type().is_file() || meta.len() == 0 {
+            return Err(MediaError::SidecarFailed {
+                program,
+                detail: format!("empty or invalid output {name}"),
+            });
+        }
+        // ffmpeg stops muxing once the output crosses -fs (it can overshoot
+        // by one write buffer: -fs 2048 measured 8270 bytes on ffmpeg 9.1)
+        // and still exits 0, so an output at or past the cap is truncated,
+        // not converted.
+        if meta.len() >= cap {
+            return Err(MediaError::SidecarFailed {
+                program,
+                detail: format!("output {name} reached the {cap}-byte cap"),
+            });
+        }
+        self.speech_probe(output)
+            .await
+            .map_err(|e| MediaError::SidecarFailed {
+                program,
+                detail: format!("output {name} is not valid audio: {e}"),
+            })?;
+        Ok(())
+    }
+
+    /// Spawn with null stdin and stderr, optionally capture at most
+    /// `stdout_limit` bytes of stdout, and kill the child if the timeout
+    /// fires or the future is dropped. Errors carry the exit code only, never
+    /// stderr (which echoes input paths).
+    async fn run_bounded(
+        &self,
+        program: &Path,
+        args: &[String],
+        stdout_limit: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let program_name = program.to_string_lossy().into_owned();
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(if stdout_limit.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MediaError::SidecarMissing {
+                    program: program_name.clone(),
+                }
+            } else {
+                MediaError::SidecarFailed {
+                    program: program_name.clone(),
+                    detail: format!("spawn: {}", e.kind()),
+                }
+            }
+        })?;
+        let stdout = child.stdout.take();
+        let work = async {
+            let mut buf = Vec::new();
+            if let (Some(pipe), Some(limit)) = (stdout, stdout_limit) {
+                use tokio::io::AsyncReadExt;
+                pipe.take(limit as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|e| format!("read stdout: {}", e.kind()))?;
+                if buf.len() > limit {
+                    return Err(format!("stdout exceeded {limit} bytes"));
+                }
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| format!("wait: {}", e.kind()))?;
+            if status.success() {
+                Ok(buf)
+            } else {
+                Err(format!("exit {:?}", status.code()))
+            }
+        };
+        // On timeout or an oversized stdout, dropping `work` drops `child`,
+        // and kill_on_drop terminates the process.
+        match tokio::time::timeout(self.timeout, work).await {
+            Ok(Ok(buf)) => Ok(buf),
+            Ok(Err(detail)) => Err(MediaError::SidecarFailed {
+                program: program_name,
+                detail,
+            }),
+            Err(_) => Err(MediaError::SidecarFailed {
+                program: program_name,
+                detail: format!("timed out after {:?}", self.timeout),
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +997,307 @@ mod tests {
         let p2 = ff.probe(&m4a).await.unwrap();
         assert_eq!(p2.audio_stream().unwrap().sample_rate, Some(16000));
         assert_eq!(p2.audio_stream().unwrap().channels, Some(1));
+    }
+
+    /// Owner-only staging directory, as the speech boundary requires.
+    /// (`tempfile::tempdir()` alone uses the umask default, e.g. 0755.)
+    fn private_tempdir() -> tempfile::TempDir {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder.tempdir().unwrap()
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Value following `flag` in `args`, asserting the flag sits before `-i`.
+    fn value_before_input<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let at = args
+            .iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("{flag} missing from {args:?}"));
+        let input_at = args.iter().position(|a| a == "-i").expect("-i missing");
+        assert!(at < input_at, "{flag} must precede -i: {args:?}");
+        &args[at + 1]
+    }
+
+    #[test]
+    fn speech_probe_disables_external_input() {
+        let input = Path::new("/private/stage/clip.ogg");
+        let args = Ffmpeg::speech_probe_args(input).unwrap();
+        assert_eq!(value_before_input(&args, "-protocol_whitelist"), "file");
+        let demuxers = value_before_input(&args, "-format_whitelist");
+        for needed in ["ogg", "wav", "mp3", "mov", "matroska", "flac"] {
+            assert!(demuxers.split(',').any(|d| d == needed), "{demuxers}");
+        }
+        for banned in ["hls", "concat", "dash", "image2", "lavfi", "tee", "data"] {
+            assert!(!demuxers.split(',').any(|d| d == banned), "{demuxers}");
+        }
+        // Exactly one input, forced onto the file protocol, and last.
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 1);
+        assert_eq!(args.last().unwrap(), "file:/private/stage/clip.ogg");
+        assert_eq!(
+            args.iter().filter(|a| a.contains("clip.ogg")).count(),
+            1,
+            "{args:?}"
+        );
+        // No stdout/stdin path and no protocol other than the forced file:.
+        assert!(!args.iter().any(|a| a == "-" || a.starts_with("pipe:")));
+
+        // The converter argv carries the same input guard plus -nostdin, an
+        // -fs cap, and a single file: output with no stdout path.
+        let run = Ffmpeg::speech_ffmpeg_args(
+            input,
+            &strings(&["-c:a", "aac", "-b:a", "32k", "/private/stage/out.m4a"]),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(run[0], "-nostdin");
+        assert_eq!(value_before_input(&run, "-protocol_whitelist"), "file");
+        assert_eq!(value_before_input(&run, "-format_whitelist"), demuxers);
+        assert_eq!(run.iter().filter(|a| *a == "-i").count(), 1);
+        let fs_at = run.iter().position(|a| a == "-fs").expect("-fs missing");
+        assert_eq!(run[fs_at + 1], "4096");
+        assert_eq!(run.last().unwrap(), "file:/private/stage/out.m4a");
+        assert!(!run.iter().any(|a| a == "-" || a.starts_with("pipe:")));
+        assert!(run.contains(&"-vn".to_string()));
+        assert!(Ffmpeg::speech_probe_args(Path::new("-i")).is_err());
+    }
+
+    #[test]
+    fn speech_output_args_are_allowlisted() {
+        let input = Path::new("in.wav");
+        let ok = |args: &[&str]| Ffmpeg::speech_ffmpeg_args(input, &strings(args), 1024);
+        // Shapes the speech callers need.
+        ok(&[
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "32k",
+            "-movflags",
+            "+faststart",
+            "out.m4a",
+        ])
+        .unwrap();
+        ok(&[
+            "-af",
+            "silenceremove=start_periods=1:start_threshold=-40dB:start_silence=0.3:stop_periods=-1:stop_threshold=-40dB:stop_silence=0.3",
+            "out.wav",
+        ])
+        .unwrap();
+        ok(&[
+            "-ss",
+            "12.5",
+            "-t",
+            "30",
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "part-001.m4a",
+        ])
+        .unwrap();
+        ok(&[
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "48k",
+            "-vbr",
+            "on",
+            "-application",
+            "voip",
+            "-compression_level",
+            "10",
+            "-f",
+            "ogg",
+            "-map_metadata",
+            "-1",
+            "voice.ogg",
+        ])
+        .unwrap();
+
+        // Every way out of the boundary is refused before any spawn.
+        for bad in [
+            &["-"][..],
+            &["pipe:1"],
+            &["http://example.invalid/out.wav"],
+            &["-c:a", "aac", "-"],
+            &["-i", "/etc/passwd", "out.wav"],
+            &["-af", "amovie=/etc/passwd", "out.wav"],
+            &["-af", "aresample=16000;[x]anull", "out.wav"],
+            &["-af", "ametadata=mode=print:file=leak.txt", "out.wav"],
+            &["-filter_complex", "anull", "out.wav"],
+            &["-f", "segment", "out%03d.wav"],
+            &["-f", "tee", "out.wav"],
+            &["-fs", "99999999999", "out.wav"],
+            &["-protocol_whitelist", "file,http", "out.wav"],
+            &["-c:a", "aac; rm -rf /", "out.wav"],
+            &["-ss", "1e9", "out.wav"],
+            &["-map", "0:v", "out.wav"],
+            &["-ac"],
+            &[],
+            &["-c:a", "aac", "-b:a"],
+            &["-y", "out.wav"],
+        ] {
+            assert!(ok(bad).is_err(), "accepted unsafe output args {bad:?}");
+        }
+        // Output must not be the input.
+        assert!(ok(&["in.wav"]).is_err());
+        assert!(Ffmpeg::speech_ffmpeg_args(input, &strings(&["out.wav"]), 0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speech_inputs_must_be_private_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let ff = Ffmpeg {
+            ffmpeg_bin: PathBuf::from("ffmpeg-definitely-missing-xyz"),
+            ffprobe_bin: PathBuf::from("ffprobe-definitely-missing-xyz"),
+            timeout: Duration::from_secs(5),
+        };
+        let dir = private_tempdir();
+        let wav = dir.path().join("a.wav");
+        std::fs::write(&wav, b"RIFF....WAVE").unwrap();
+        let out = vec![dir.path().join("b.m4a").to_string_lossy().into_owned()];
+
+        // Valid private input reaches the spawn: the binary is missing.
+        assert!(matches!(
+            ff.speech_probe(&wav).await,
+            Err(MediaError::SidecarMissing { .. })
+        ));
+        assert!(matches!(
+            ff.run_speech_ffmpeg(&wav, &out).await,
+            Err(MediaError::SidecarMissing { .. })
+        ));
+
+        // A symlink, a missing file, a directory and an empty file are
+        // refused before any spawn (InvalidArgument, not SidecarMissing).
+        let link = dir.path().join("link.wav");
+        std::os::unix::fs::symlink(&wav, &link).unwrap();
+        let empty = dir.path().join("empty.wav");
+        std::fs::write(&empty, b"").unwrap();
+        let folder = dir.path().join("folder.wav");
+        std::fs::create_dir(&folder).unwrap();
+        for bad in [&link, &dir.path().join("missing.wav"), &empty, &folder] {
+            let err = ff.speech_probe(bad).await.unwrap_err();
+            assert!(matches!(err, MediaError::InvalidArgument(_)), "{err:?}");
+            let err = ff.run_speech_ffmpeg(bad, &out).await.unwrap_err();
+            assert!(matches!(err, MediaError::InvalidArgument(_)), "{err:?}");
+        }
+
+        // A group/world-accessible directory is not a private staging dir,
+        // and the error names only the basename.
+        let shared = dir.path().join("shared-secret-dir");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exposed = shared.join("c.wav");
+        std::fs::write(&exposed, b"RIFF....WAVE").unwrap();
+        let err = ff.speech_probe(&exposed).await.unwrap_err();
+        assert!(matches!(err, MediaError::InvalidArgument(_)), "{err:?}");
+        assert!(!err.to_string().contains("shared-secret-dir"), "{err}");
+        // An output in a shared directory, or an existing symlink output, is
+        // refused as well.
+        let shared_out = vec![shared.join("d.m4a").to_string_lossy().into_owned()];
+        assert!(matches!(
+            ff.run_speech_ffmpeg(&wav, &shared_out).await,
+            Err(MediaError::InvalidArgument(_))
+        ));
+        let out_link = dir.path().join("out-link.m4a");
+        std::os::unix::fs::symlink(&exposed, &out_link).unwrap();
+        let link_out = vec![out_link.to_string_lossy().into_owned()];
+        assert!(matches!(
+            ff.run_speech_ffmpeg(&wav, &link_out).await,
+            Err(MediaError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn real_speech_ffmpeg_bounded_when_present() {
+        let ff = Ffmpeg::default();
+        let dir = private_tempdir();
+        let wav = dir.path().join("tone.wav");
+        let make = ff
+            .run_ffmpeg(&[
+                "-y".into(),
+                "-f".into(),
+                "lavfi".into(),
+                "-i".into(),
+                "sine=frequency=440:duration=1".into(),
+                "-ar".into(),
+                "44100".into(),
+                wav.to_string_lossy().into_owned(),
+            ])
+            .await;
+        if matches!(make, Err(MediaError::SidecarMissing { .. })) {
+            eprintln!("ffmpeg absent on host; speech roundtrip skipped (typed error asserted)");
+            return;
+        }
+        make.unwrap();
+
+        let probe = ff.speech_probe(&wav).await.unwrap();
+        assert!(probe.duration_secs.unwrap_or(0.0) > 0.9, "probe={probe:?}");
+        assert_eq!(probe.audio_stream().unwrap().sample_rate, Some(44100));
+
+        let m4a = dir.path().join("tone.m4a");
+        let mut out: Vec<String> = STT_M4A_ENCODE_ARGS.iter().map(|s| s.to_string()).collect();
+        out.push(m4a.to_string_lossy().into_owned());
+        ff.run_speech_ffmpeg(&wav, &out).await.unwrap();
+        let p2 = ff.speech_probe(&m4a).await.unwrap();
+        assert_eq!(p2.audio_stream().unwrap().sample_rate, Some(16000));
+        assert_eq!(p2.audio_stream().unwrap().channels, Some(1));
+
+        // An output that hits the -fs cap is a failed conversion.
+        let capped = dir.path().join("capped.wav");
+        let err = ff
+            .run_speech_ffmpeg_capped(&wav, &strings(&[capped.to_str().unwrap()]), 2048)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MediaError::SidecarFailed { .. }), "{err:?}");
+
+        // Reference/playlist demuxers are off: an HLS playlist or an ffconcat
+        // script dressed as audio cannot make the sidecar open another file.
+        // (Recent ffmpeg already refuses HLS under a non-playlist suffix; the
+        // concat script is the case only the demuxer allowlist stops.)
+        let hls = dir.path().join("playlist.ogg");
+        std::fs::write(
+            &hls,
+            format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{}\n#EXT-X-ENDLIST\n",
+                wav.display()
+            ),
+        )
+        .unwrap();
+        let concat = dir.path().join("script.wav");
+        std::fs::write(&concat, "ffconcat version 1.0\nfile 'tone.wav'\n").unwrap();
+        // The generic probe follows the script into tone.wav; the speech
+        // probe refuses to open it at all.
+        assert!(ff.probe(&concat).await.is_ok());
+        for disguised in [&hls, &concat] {
+            assert!(
+                ff.speech_probe(disguised).await.is_err(),
+                "{disguised:?} probed"
+            );
+            let out = dir.path().join("never.wav");
+            assert!(
+                ff.run_speech_ffmpeg(disguised, &[out.to_string_lossy().into_owned()])
+                    .await
+                    .is_err()
+            );
+        }
+
+        // A malformed file with an accepted suffix fails the probe.
+        let junk = dir.path().join("junk.mp3");
+        std::fs::write(&junk, b"definitely not audio at all").unwrap();
+        assert!(ff.speech_probe(&junk).await.is_err());
     }
 }

@@ -10,7 +10,12 @@
 //!   Python capability clamps and submit/poll video.
 //! - [`ffmpeg`] — ffmpeg/ffprobe sidecars via `Command` argv templates;
 //!   missing binaries are typed errors, hostile filenames are rejected or
-//!   inert single argv elements. No shell strings anywhere.
+//!   inert single argv elements. No shell strings anywhere. The speech
+//!   entry points (`speech_probe`, `run_speech_ffmpeg`) add a local-file
+//!   protocol allowlist, a demuxer allowlist, an output-option allowlist,
+//!   an `-fs` output cap and a kill-on-drop timeout.
+//! - [`speech_audio`] — speech source validation, provider upload limits,
+//!   and a bounded reader from a staging file to an `AudioUpload`.
 //! - [`audio`] — pure PCM math (resample, channel/format conversion,
 //!   chunking); rubato sits behind `audio-capture`.
 //! - [`capture`] — cpal microphone seam behind `audio-capture`.
@@ -37,6 +42,7 @@ pub mod error;
 pub mod ffmpeg;
 pub mod image_gen;
 pub mod media_files;
+pub mod speech_audio;
 pub mod speech_config;
 pub mod stt;
 pub mod transport;
