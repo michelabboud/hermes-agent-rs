@@ -21,7 +21,10 @@
 //!    assignee profile with its kanban tools bound to this board
 //!    (an unresolvable assignee, board grant or model setting is
 //!    booked as the exit-78 infrastructure refusal before any
-//!    turn starts), lease heartbeat thread while the turn
+//!    turn starts), its tools based in the card's owned workspace
+//!    (`kanban_workspace::resolve_worker_workspace`, computed under
+//!    the held dispatch lock; a refused workspace is a counted
+//!    failure before any turn), lease heartbeat thread while the turn
 //!    runs, and the Done gate — `done` books only when the typed
 //!    turn outcome satisfies completion (completed AND at
 //!    least one successful mutating tool; see
@@ -297,10 +300,18 @@ fn board_slug_for_db(home: &Path, db_path: &Path) -> Result<String, String> {
 /// grant carries absolute paths (canonical database; attachment
 /// root under the canonical board directory, as the dashboard
 /// computes it), so tools never resolve against the process cwd.
+/// The checked selection itself is returned beside the grant: the
+/// worker computes the run's owned workspace under its directory.
 fn worker_board_grant(
     home: &Path,
     db_path: &Path,
-) -> Result<hermes_tools::KanbanWorkerBoard, String> {
+) -> Result<
+    (
+        crate::kanban_boards::BoardRef,
+        hermes_tools::KanbanWorkerBoard,
+    ),
+    String,
+> {
     let slug = board_slug_for_db(home, db_path)?;
     let board = crate::kanban_boards::board_for_slug(home, &slug)
         .map_err(|error| format!("kanban board '{slug}' refused for a worker grant: {error}"))?;
@@ -334,11 +345,12 @@ fn worker_board_grant(
             dir.display()
         ));
     }
-    Ok(hermes_tools::KanbanWorkerBoard {
+    let grant = hermes_tools::KanbanWorkerBoard {
         slug,
         db_path: db,
         attachments_root: dir.join(BOARD_ATTACHMENTS_DIR),
-    })
+    };
+    Ok((board, grant))
 }
 
 /// The card's model settings, captured once when the worker admits
@@ -387,12 +399,16 @@ fn select_assignee_profile(
 
 /// Everything a production worker turn needs, settled before the
 /// turn starts: the profile it runs as and that profile's secrets,
-/// the owner's board grant, and the card settings captured now.
+/// the owner's board grant (and the checked board selection it came
+/// from), the card settings captured now, and the card row whose
+/// workspace settings the run's owned workspace is computed from.
 struct WorkerAdmission {
     assignee: ProfileInfo,
     secrets: hermes_agent::turn_factory::ProfileSecrets,
+    board_ref: crate::kanban_boards::BoardRef,
     board: hermes_tools::KanbanWorkerBoard,
     overrides: Option<hermes_agent::turn_factory::KanbanTurnOverrides>,
+    task: hermes_kanban::Task,
 }
 
 /// Host-plumbing env names a kanban worker may inherit from the
@@ -733,7 +749,8 @@ impl ProductionKanbanWorker {
                 exit_code: Some(TERMINAL_PROVIDER_EXIT_CODE),
             }
         };
-        let board = worker_board_grant(&self.info.home, &self.db_path).map_err(refuse)?;
+        let (board_ref, board) =
+            worker_board_grant(&self.info.home, &self.db_path).map_err(refuse)?;
         let task = KanbanDb::open_existing(&board.db_path)
             .and_then(|db| db.get_task(&ctx.task_id))
             .map_err(|error| WorkerOutcome::Failed {
@@ -773,8 +790,10 @@ impl ProductionKanbanWorker {
         Ok(WorkerAdmission {
             assignee,
             secrets,
+            board_ref,
             board,
             overrides,
+            task,
         })
     }
 
@@ -907,8 +926,10 @@ impl WorkerFn for ProductionKanbanWorker {
         let WorkerAdmission {
             assignee,
             secrets,
+            board_ref,
             board,
             overrides,
+            task,
         } = match self.admit(ctx) {
             Ok(admission) => admission,
             Err(refusal) => return refusal,
@@ -937,39 +958,63 @@ impl WorkerFn for ProductionKanbanWorker {
                 KANBAN_HEARTBEAT_INTERVAL_SECS,
             ),
         );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        // The claimed run's grant reaches the kanban tools through
-        // the bound registry; the stable per-run session keeps one
-        // board's run apart from another board's same task id.
-        let identity = kanban_worker_identity(ctx);
-        let resolver: hermes_agent::turn_factory::KanbanWorkerIdentityResolver =
-            Arc::new(move || Some(identity.clone()));
-        let session_id = format!("kanban-{}-{}-r{}", board.slug, ctx.task_id, ctx.run_id);
-        let outcome = match runtime {
-            Ok(runtime) => runtime.block_on(
-                hermes_agent::turn_factory::run_unattended_turn_bound_to_kanban(
-                    &assignee.home,
-                    &assignee.name,
-                    assignee.python_root.as_deref(),
-                    &secrets,
-                    &assignee.skills_roots(),
-                    &session_id,
-                    &build_kanban_worker_prompt_for(&self.db_path, ctx),
-                    "kanban",
-                    cancel,
-                    &board,
-                    resolver,
-                    // No per-task workspace is computed here: the
-                    // registry keeps the daemon's working directory.
-                    None,
-                    overrides.as_ref(),
-                ),
-            ),
-            Err(error) => Err(format!("cannot build worker runtime: {error}")),
+        // The run's owned workspace, computed before any turn (and so
+        // before any tool) starts, with the lease heartbeat already
+        // renewing the claim so a slow `git worktree add` cannot let it
+        // expire. This runs inside the dispatcher tick, while the
+        // driver holds this board's dispatch lock (taking it again
+        // here would contend with our own lock), so no other worker of
+        // this board creates the same workspace concurrently. A
+        // refusal is the ordinary counted worker failure (upstream
+        // spawn failure); nothing existing is removed. The daemon's own
+        // working directory never changes: the path reaches the turn as
+        // its tool registry's base directory.
+        let outcome = match crate::kanban_workspace::resolve_worker_workspace(&board_ref, &task) {
+            Ok(workspace) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                // The claimed run's grant reaches the kanban tools
+                // through the bound registry; the stable per-run
+                // session keeps one board's run apart from another
+                // board's same task id.
+                let identity = kanban_worker_identity(ctx);
+                let resolver: hermes_agent::turn_factory::KanbanWorkerIdentityResolver =
+                    Arc::new(move || Some(identity.clone()));
+                let session_id = format!("kanban-{}-{}-r{}", board.slug, ctx.task_id, ctx.run_id);
+                let outcome = match runtime {
+                    Ok(runtime) => runtime.block_on(
+                        hermes_agent::turn_factory::run_unattended_turn_bound_to_kanban(
+                            &assignee.home,
+                            &assignee.name,
+                            assignee.python_root.as_deref(),
+                            &secrets,
+                            &assignee.skills_roots(),
+                            &session_id,
+                            &build_kanban_worker_prompt_for(&self.db_path, ctx),
+                            "kanban",
+                            cancel,
+                            &board,
+                            resolver,
+                            Some(workspace.as_path()),
+                            overrides.as_ref(),
+                        ),
+                    ),
+                    Err(error) => Err(format!("cannot build worker runtime: {error}")),
+                };
+                production_worker_outcome(outcome)
+            }
+            Err(reason) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: task {} run {} workspace refused before worker start: {reason}",
+                    ctx.task_id, ctx.run_id
+                );
+                WorkerOutcome::Failed {
+                    error: format!("kanban worker workspace refused: {reason}"),
+                    exit_code: None,
+                }
+            }
         };
-        let outcome = production_worker_outcome(outcome);
         // Settled: clear the slot before the dispatcher books
         // (a panic above skips this, leaving the snapshot for
         // the driver's fenced crash booking).
@@ -1745,7 +1790,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         seed_task(&home, "default card");
-        let grant = worker_board_grant(&home, &home.join("kanban.db")).expect("default grant");
+        let (selected, grant) =
+            worker_board_grant(&home, &home.join("kanban.db")).expect("default grant");
+        assert_eq!(selected.dir, home.join("kanban"), "workspaces anchor");
         assert_eq!(grant.slug, "default");
         assert_eq!(grant.db_path, home.join("kanban.db"));
         assert_eq!(
@@ -1757,7 +1804,9 @@ mod tests {
         std::fs::create_dir_all(&ops).unwrap();
         std::fs::write(ops.join("board.json"), "{}").unwrap();
         KanbanDb::open(&ops.join("kanban.db")).unwrap();
-        let grant = worker_board_grant(&home, &ops.join("kanban.db")).expect("named grant");
+        let (selected, grant) =
+            worker_board_grant(&home, &ops.join("kanban.db")).expect("named grant");
+        assert_eq!(selected.dir, ops, "workspaces anchor");
         assert_eq!(grant.slug, "ops");
         assert_eq!(grant.db_path, ops.join("kanban.db"));
         assert_eq!(grant.attachments_root, ops.join("attachments"));
