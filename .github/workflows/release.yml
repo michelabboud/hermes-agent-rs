@@ -1,0 +1,560 @@
+name: Release
+
+# Manual release pipeline for the native installer archives (plan task I16a).
+#
+#   validate -> build (4 native runners) -> collect -> publish (only when asked)
+#
+# Safety properties, each enforced by a step that exits 1 on violation:
+#   * The `tag` input is validated against checkpoint/X.Y.Z (the grammar of
+#     hermes-installer's `valid_release_version`: exactly three numeric parts,
+#     no leading zeros) BEFORE any checkout, and only ever reaches a shell as an
+#     environment variable, never through `${{ }}` inside `run:` source.
+#   * The checked-out `VERSION` file, trimmed, must equal the tag's version.
+#   * Every runner's `rustc -vV` host must equal its matrix target.
+#   * The assembled asset set must be exactly four ZIPs (one per supported
+#     target), SHA256SUMS and the two bootstrap scripts; every checksum
+#     fragment must match its downloaded ZIP.
+#   * Only the `publish` job holds `contents: write`; it runs only when
+#     `publish` is true, only after every matrix leg and the collect job have
+#     succeeded, never replaces a published release, never moves or creates a
+#     tag (`--verify-tag`), and finishes its draft only after every uploaded
+#     asset's digest is verified.
+# With `publish` false (the default) the run is a dry run: the assembled
+# directory is still kept as a downloadable workflow artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build, checkpoint/X.Y.Z (must already exist and match VERSION)"
+        required: true
+        type: string
+      publish:
+        description: "Create (draft, verify, then publish) the GitHub release; false = dry run, artifacts only"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  # The exact set of native targets a release must carry (hermes-installer's
+  # SUPPORTED_TARGETS). The build matrix below must stay in step with it.
+  RELEASE_TARGETS: "aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu"
+
+jobs:
+  validate:
+    name: Validate tag and VERSION
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - name: Validate tag input
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # checkpoint/ + MAJOR.MINOR.PATCH: numeric, no leading zeros, at most
+          # 18 digits per part so each fits u64 (Version::parse and the packer's
+          # valid_release_version reject anything else). The raw value is never
+          # echoed: it is untrusted and could carry workflow commands.
+          re='^checkpoint/(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})$'
+          if [[ -z "${TAG:-}" ]] || ! [[ "$TAG" =~ $re ]]; then
+            echo "::error::tag input must be checkpoint/MAJOR.MINOR.PATCH (numeric parts, no leading zeros)"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#checkpoint/}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the validated tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Require VERSION to equal the tag version
+        id: pin
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          file_version="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' VERSION)"
+          if [ "$file_version" != "$VERSION" ]; then
+            echo "::error::VERSION file ('$file_version') does not equal the tag version ('$VERSION')"
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not resolve the checked-out commit"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Tag ${VERSION} pinned to commit ${sha}"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            exe: ""
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: ""
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Validate tag input
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          re='^checkpoint/(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})$'
+          if [[ -z "${TAG:-}" ]] || ! [[ "$TAG" =~ $re ]]; then
+            echo "::error::validated tag output is missing or malformed"
+            exit 1
+          fi
+
+      - name: Check out the pinned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Require VERSION to equal the tag version
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          EXPECTED_SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          file_version="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' VERSION)"
+          if [ "$file_version" != "$VERSION" ]; then
+            echo "::error::VERSION file ('$file_version') does not equal the tag version ('$VERSION')"
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$head_sha" != "$EXPECTED_SHA" ]; then
+            echo "::error::checked-out commit differs from the commit the validate job pinned"
+            exit 1
+          fi
+
+      - name: Install repo-pinned toolchain via rustup
+        shell: bash
+        run: |
+          # Same explicit install as ci.yml: rustup 1.28+ no longer installs the
+          # active toolchain implicitly.
+          channel="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)"
+          test -n "$channel" || { echo "no channel pin found in rust-toolchain.toml" >&2; exit 1; }
+          rustup toolchain install "$channel" --profile minimal
+          rustup show
+          rustc -Vv
+          cargo -V
+
+      - name: Verify runner host target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$host" != "$TARGET" ]; then
+            echo "::error::runner host target ('$host') does not match the matrix target ('$TARGET')"
+            exit 1
+          fi
+          echo "Runner host target $host matches the matrix target"
+
+      - name: Build locked release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            -p hermes-cli -p hermes-installer \
+            --bin hermes-agent --bin hermes-launcher --bin hermes-pack-release
+
+      - name: Pack release archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          # Relative paths only: a native Windows packer does not understand
+          # Git-Bash style absolute paths.
+          for bin in "target/release/hermes-agent${EXE}" "target/release/hermes-launcher${EXE}" \
+            "target/release/hermes-pack-release${EXE}" LICENSE; do
+            test -f "$bin" || { echo "::error::missing build input $bin"; exit 1; }
+          done
+          rm -rf dist
+          mkdir dist
+          "target/release/hermes-pack-release${EXE}" "$VERSION" "$TARGET" \
+            "target/release/hermes-agent${EXE}" "target/release/hermes-launcher${EXE}" \
+            LICENSE dist
+          zip="hermes-agent-rs-${VERSION}-${TARGET}.zip"
+          found="$(ls -1A dist | LC_ALL=C sort)"
+          want="$(printf '%s\n%s\n' "$zip" "$zip.sha256" | LC_ALL=C sort)"
+          if [ "$found" != "$want" ]; then
+            echo "::error::packer output differs from the expected archive and checksum fragment"
+            echo "found:"; echo "$found"
+            echo "want:"; echo "$want"
+            exit 1
+          fi
+
+      - name: Upload archive and checksum fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-part-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  collect:
+    name: Collect and verify release assets
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate tag input
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          re='^checkpoint/(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})$'
+          if [[ -z "${TAG:-}" ]] || ! [[ "$TAG" =~ $re ]]; then
+            echo "::error::validated tag output is missing or malformed"
+            exit 1
+          fi
+
+      - name: Check out the pinned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download all archive artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-part-*
+          path: parts
+
+      - name: Assemble and verify release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TARGETS: ${{ env.RELEASE_TARGETS }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          fail() { echo "::error::$*"; exit 1; }
+          [ -n "${VERSION:-}" ] || fail "VERSION is empty"
+          targets="$(printf '%s\n' $TARGETS | sort)"
+
+          # 1. Exact asset set: four per-target directories holding exactly
+          #    one ZIP and one checksum fragment each, nothing else.
+          want_dirs="$(for t in $targets; do echo "parts/release-part-$t"; done | sort)"
+          want_files="$(for t in $targets; do
+            z="hermes-agent-rs-${VERSION}-${t}.zip"
+            echo "parts/release-part-$t/$z"
+            echo "parts/release-part-$t/$z.sha256"
+          done | sort)"
+          found_dirs="$(find parts -mindepth 1 -type d | sort)"
+          found_files="$(find parts -mindepth 1 ! -type d | sort)"
+          if [ "$found_dirs" != "$want_dirs" ] || [ "$found_files" != "$want_files" ]; then
+            echo "::error::downloaded asset set differs from the expected four-target set"
+            echo "expected files:"; echo "$want_files"
+            echo "found files:"; echo "$found_files"
+            exit 1
+          fi
+          # Regular files only: a symlink would pass the name check above.
+          while IFS= read -r f; do
+            [ -f "$f" ] && [ ! -L "$f" ] || fail "asset is not a regular file: $f"
+          done <<<"$found_files"
+
+          # 2. Every fragment must say exactly "<sha256>  <zip name>" and the
+          #    hash must match the downloaded ZIP.
+          rm -rf dist
+          mkdir dist
+          : > dist/SHA256SUMS.tmp
+          for t in $targets; do
+            d="parts/release-part-$t"
+            z="hermes-agent-rs-${VERSION}-${t}.zip"
+            actual="$(sha256sum "$d/$z" | cut -d' ' -f1)"
+            fragment="$(cat "$d/$z.sha256")"
+            if [ "$fragment" != "$actual  $z" ]; then
+              fail "checksum fragment for $z does not match the downloaded ZIP"
+            fi
+            printf '%s  %s\n' "$actual" "$z" >> dist/SHA256SUMS.tmp
+            cp "$d/$z" "dist/$z"
+          done
+
+          # 3. SHA256SUMS: sorted by asset name, four unique lines.
+          sort -k2,2 dist/SHA256SUMS.tmp > dist/SHA256SUMS
+          rm dist/SHA256SUMS.tmp
+          [ "$(wc -l < dist/SHA256SUMS)" -eq 4 ] || fail "SHA256SUMS does not have exactly four lines"
+          awk '{print $2}' dist/SHA256SUMS | sort -c -u || fail "SHA256SUMS has duplicate or unsorted names"
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+
+          # 4. The bootstrap scripts travel with the release.
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+
+          # 5. Final listing must be exactly the seven expected files.
+          want_dist="$({ for t in $targets; do echo "hermes-agent-rs-${VERSION}-${t}.zip"; done; \
+            echo SHA256SUMS; echo install.sh; echo install.ps1; } | sort)"
+          found_dist="$(ls -1A dist | sort)"
+          if [ "$found_dist" != "$want_dist" ]; then
+            echo "::error::assembled directory differs from the expected release asset set"
+            echo "$found_dist"
+            exit 1
+          fi
+          echo "Assembled release assets for ${VERSION}:"
+          ls -l dist
+
+      - name: Upload assembled release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ needs.validate.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summarize
+        shell: bash
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          {
+            echo "### Release ${VERSION}"
+            echo "Assembled 4 archives, SHA256SUMS and both bootstrap scripts (downloadable as the workflow artifact)."
+            if [ "$PUBLISH" = "true" ]; then
+              echo "publish=true: the publish job follows."
+            else
+              echo "publish=false: dry run, nothing is published."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish release
+    needs: [validate, collect]
+    if: ${{ inputs.publish == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The only job in this workflow that can write to the repository. It has
+    # no checkout: the write token never meets code from the tag.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate tag input
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          re='^checkpoint/(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})\.(0|[1-9][0-9]{0,17})$'
+          if [[ -z "${TAG:-}" ]] || ! [[ "$TAG" =~ $re ]]; then
+            echo "::error::validated tag output is missing or malformed"
+            exit 1
+          fi
+
+      - name: Download assembled release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets-${{ needs.validate.outputs.version }}
+          path: assets
+
+      - name: Re-verify assembled assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TARGETS: ${{ env.RELEASE_TARGETS }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          fail() { echo "::error::$*"; exit 1; }
+          targets="$(printf '%s\n' $TARGETS | sort)"
+          want="$({ for t in $targets; do echo "hermes-agent-rs-${VERSION}-${t}.zip"; done; \
+            echo SHA256SUMS; echo install.sh; echo install.ps1; } | sort)"
+          found="$(find assets -mindepth 1 | sed 's|^assets/||' | sort)"
+          if [ "$found" != "$want" ]; then
+            echo "::error::downloaded release assets differ from the expected set"
+            echo "$found"
+            exit 1
+          fi
+          while IFS= read -r name; do
+            [ -f "assets/$name" ] && [ ! -L "assets/$name" ] || fail "asset is not a regular file: $name"
+          done <<<"$want"
+          (cd assets && sha256sum --check --strict SHA256SUMS)
+          [ "$(wc -l < assets/SHA256SUMS)" -eq 4 ] || fail "SHA256SUMS does not have exactly four lines"
+          # Local digests of all seven files: the reference for every later
+          # comparison against what the release actually holds.
+          (cd assets && while IFS= read -r name; do sha256sum -- "$name"; done <<<"$want") \
+            > "$RUNNER_TEMP/expected-assets.sums"
+          [ "$(wc -l < "$RUNNER_TEMP/expected-assets.sums")" -eq 7 ] || fail "expected seven asset digests"
+          cat "$RUNNER_TEMP/expected-assets.sums"
+
+      - name: Require the tag to still point at the pinned commit
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          PINNED_SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Follow annotated tags down to the commit; never trust a name alone.
+          type="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.type)"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
+          hops=0
+          while [ "$type" = "tag" ]; do
+            hops=$((hops + 1))
+            [ "$hops" -le 5 ] || { echo "::error::tag nesting too deep"; exit 1; }
+            type="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.type)"
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha)"
+          done
+          if [ "$type" != "commit" ] || [ "$sha" != "$PINNED_SHA" ]; then
+            echo "::error::tag no longer points at the commit that was built; refusing to publish"
+            exit 1
+          fi
+
+      - name: Create or reuse the draft release and upload assets
+        id: draft
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          fail() { echo "::error::$*"; exit 1; }
+          expected="$RUNNER_TEMP/expected-assets.sums"
+
+          find_release() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              | jq -s --arg tag "$TAG" '(add // []) | map(select(.tag_name == $tag))'
+          }
+
+          matches="$(find_release)"
+          count="$(jq 'length' <<<"$matches")"
+          [ "$count" -le 1 ] || fail "more than one release already exists for this tag; refusing to guess"
+
+          if [ "$count" -eq 1 ]; then
+            # A release for this tag exists. A published one is never touched.
+            [ "$(jq -r '.[0].draft' <<<"$matches")" = "true" ] \
+              || fail "a published release already exists for this tag; refusing to modify or replace it"
+            # A reused draft must hold only assets that match what we built.
+            while IFS=$'\t' read -r name digest; do
+              [ -n "$name" ] || continue
+              want_hash="$(awk -v n="$name" '$2 == n {print $1}' "$expected")"
+              [ -n "$want_hash" ] || fail "existing draft holds an unexpected asset: $name"
+              [ "$digest" = "sha256:$want_hash" ] || fail "existing draft asset $name does not match the built file"
+            done < <(jq -r '.[0].assets[] | [.name, (.digest // "")] | @tsv' <<<"$matches")
+            echo "Reusing the existing draft release; matching assets are kept"
+          else
+            gh release create "$TAG" --verify-tag --draft \
+              --title "$TAG" \
+              --notes "Native release archives for hermes-agent-rs ${VERSION}, with SHA256SUMS and the bootstrap scripts (install.sh, install.ps1)."
+            matches="$(find_release)"
+            [ "$(jq 'length' <<<"$matches")" -eq 1 ] || fail "could not find the draft release that was just created"
+          fi
+
+          release_id="$(jq -r '.[0].id' <<<"$matches")"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || fail "unexpected release id"
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+          # Upload what the draft does not hold yet. Nothing is overwritten:
+          # an asset that exists is never replaced.
+          present="$(jq -r '.[0].assets[].name' <<<"$matches" | sort)"
+          missing=()
+          while read -r _ name; do
+            if ! grep -Fxq -- "$name" <<<"$present"; then
+              missing+=("assets/$name")
+            fi
+          done < "$expected"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+
+      - name: Verify uploaded assets
+        shell: bash
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          fail() { echo "::error::$*"; exit 1; }
+          expected="$RUNNER_TEMP/expected-assets.sums"
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "missing release id"
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")"
+          [ "$(jq -r '.draft' <<<"$release")" = "true" ] || fail "release is no longer a draft"
+
+          # Required filenames: exactly the seven expected, none extra.
+          want_names="$(awk '{print $2}' "$expected" | sort)"
+          have_names="$(jq -r '.assets[].name' <<<"$release" | sort)"
+          if [ "$want_names" != "$have_names" ]; then
+            echo "::error::release asset names differ from the expected set"
+            echo "expected:"; echo "$want_names"
+            echo "found:"; echo "$have_names"
+            exit 1
+          fi
+
+          # Digests: trust the API digest when present; otherwise download the
+          # asset and hash it. Anything else is a failure.
+          while read -r want_hash name; do
+            state="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .state' <<<"$release")"
+            [ "$state" = "uploaded" ] || fail "asset $name is in state '$state', not uploaded"
+            digest="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | (.digest // "")' <<<"$release")"
+            if [ -n "$digest" ]; then
+              got="${digest#sha256:}"
+              [ "$digest" = "sha256:$got" ] || fail "asset $name has a non-sha256 digest"
+            else
+              asset_id="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' <<<"$release")"
+              [[ "$asset_id" =~ ^[0-9]+$ ]] || fail "asset $name has no id"
+              got="$(gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" | sha256sum | cut -d' ' -f1)"
+            fi
+            [ "$got" = "$want_hash" ] || fail "uploaded asset $name has digest $got, expected $want_hash"
+            echo "verified $name"
+          done < "$expected"
+
+      - name: Publish the verified draft
+        shell: bash
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing release id"; exit 1; }
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --jq '.html_url'
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.draft')" = "false" ] \
+            || { echo "::error::release is still a draft after publishing"; exit 1; }
