@@ -63,6 +63,7 @@ pub mod describe;
 pub mod dispatch;
 pub mod edit;
 pub mod estimate;
+pub mod events;
 pub mod home;
 pub mod ops;
 pub mod options;
@@ -371,6 +372,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(triage::routes())
         .merge(decompose::routes())
         .merge(dispatch::routes())
+        .merge(events::routes())
 }
 
 #[cfg(test)]

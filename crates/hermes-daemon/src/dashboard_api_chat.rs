@@ -157,7 +157,10 @@ fn verify_ticket_with<C: Clock>(
 /// fallback. Pub/events and the attach registry key by this subject,
 /// so named subjects and loopback never cross-deliver. `None` =
 /// rejected.
-fn authenticate_subject(state: &DashboardState, query: &HashMap<String, String>) -> Option<String> {
+pub(crate) fn authenticate_subject(
+    state: &DashboardState,
+    query: &HashMap<String, String>,
+) -> Option<String> {
     if let Some(ticket) = query.get("ticket") {
         let claims = verify_ticket_with(ticket_verifier(), ticket).ok()?;
         Some(claims.subject)
@@ -178,7 +181,7 @@ fn authenticate_subject(state: &DashboardState, query: &HashMap<String, String>)
 /// non-browser clients; the credential check still gates them).
 /// Shares the router guard's helper so direct handler calls and
 /// routed calls agree.
-fn ws_browser_refusal(headers: &HeaderMap) -> Option<Response> {
+pub(crate) fn ws_browser_refusal(headers: &HeaderMap) -> Option<Response> {
     let host_authority = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok());
@@ -240,7 +243,7 @@ fn url_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_query_map(query: &str) -> HashMap<String, String> {
+pub(crate) fn parse_query_map(query: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for pair in query.split('&') {
         if pair.is_empty() {

@@ -448,7 +448,8 @@ fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
 ///    for the SPA, or `Authorization: Bearer` / `X-Hermes-Token`
 ///    for CLI clients) — 401 without it.
 /// 3. The chat websocket/SSE paths (`/api/ws`, `/api/pty`,
-///    `/api/pub`, `/api/events`) are `GET` upgrades, so they ride
+///    `/api/pub`, `/api/events`) and the kanban live event stream
+///    (`/api/plugins/kanban/events`) are `GET` upgrades, so they ride
 ///    the read-only exemption above: the same browser checks (2)
 ///    apply to them before the upgrade, while the credential
 ///    itself (verified ws-ticket or a `?token=` value matching the
@@ -491,14 +492,15 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
     let mutating_api = path.starts_with("/api/")
         && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     // Chat websocket/SSE upgrades are GETs that can write (PTY
-    // input, pub fan-out), so the browser checks apply to them
+    // input, pub fan-out), and the kanban event stream carries card
+    // data to whoever holds the socket, so the browser checks apply to them
     // before the upgrade even though the credential check itself
     // lives in the chat handlers (verified ticket / matching
     // token query value).
     let websocket_api = matches!(method, Method::GET | Method::HEAD)
         && matches!(
             path.as_str(),
-            "/api/ws" | "/api/pty" | "/api/pub" | "/api/events"
+            "/api/ws" | "/api/pty" | "/api/pub" | "/api/events" | "/api/plugins/kanban/events"
         );
     if (mutating_api || websocket_api)
         && let Some(detail) = browser_request_refusal(&headers, Some(&host_authority))
