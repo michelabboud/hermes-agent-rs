@@ -18,11 +18,23 @@
 //!   loopback only; no userinfo or fragment; a query only on MiniMax's
 //!   complete endpoint.
 //!
+//! [`deepinfra_speech_model`] (plan 07 S09b) picks the DeepInfra speech
+//! model: the operator's pin, else the first `tts`/`stt`-tagged model the
+//! live catalog serves, fetched with the resolved route's own bearer.
+//!
 //! Errors name the missing key or the offending setting and never carry
 //! a key or URL value. [`SpeechRoute`] deliberately derives neither
 //! `Debug` nor `Serialize`, so a key cannot reach a log by formatting.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
+use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, auth_header, join_url};
 use serde_json::Value;
 
 use super::{ProfileSecrets, secret_nonempty};
@@ -57,6 +69,16 @@ const MINIMAX_CN_DOMAIN: &str = "minimaxi.com";
 /// OpenAI key chain after an explicit `<surface>.openai.api_key`.
 const OPENAI_KEY_ENVS: [&str; 2] = ["VOICE_TOOLS_OPENAI_KEY", "OPENAI_API_KEY"];
 
+/// DeepInfra catalog query (upstream `_fetch_deepinfra_catalog`): only
+/// models DeepInfra serves, in Hermes ranking order.
+const DEEPINFRA_CATALOG_QUERY: &str = "filter=true&sort_by=hermes";
+
+/// Wall-clock bound on one DeepInfra catalog lookup (plan 07 S09b).
+const DEEPINFRA_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Largest catalog body read (plan 07 S09b: 1 MiB).
+const DEEPINFRA_CATALOG_MAX_BYTES: usize = 1024 * 1024;
+
 /// Which speech surface a route serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechKind {
@@ -77,6 +99,15 @@ impl SpeechKind {
         match self {
             Self::Tts => "TTS",
             Self::Stt => "STT",
+        }
+    }
+
+    /// The exact `metadata.tags` entry the DeepInfra catalog uses for
+    /// this surface.
+    fn catalog_tag(self) -> &'static str {
+        match self {
+            Self::Tts => "tts",
+            Self::Stt => "stt",
         }
     }
 }
@@ -350,6 +381,194 @@ fn resolve_minimax(
     })
 }
 
+/// The DeepInfra model for `kind`: a nonblank `pinned` id (trimmed)
+/// returns at once with no HTTP call; otherwise the first id the live
+/// catalog serves whose `metadata.tags` holds exactly `tts` / `stt`.
+///
+/// The catalog is `GET {route.base_url}/models?filter=true&sort_by=hermes`
+/// through `transport`, carrying only `route`'s own bearer, bounded to
+/// five seconds and a 1 MiB body. The route's base is the OpenAI-compatible
+/// one ([`DEEPINFRA_SPEECH_BASE_URL`] or the operator's), so `models` is
+/// joined relative to it and never gains a second `/openai` segment.
+/// Entries with a blank id, missing or null metadata, or no exact tag are
+/// skipped; a chat model is never substituted. Any failure (transport,
+/// timeout, status, body cap, shape, no match) returns the one
+/// "No DeepInfra … model available" message naming the pin setting, and
+/// never a key or URL. Nothing is cached across calls: the caller keeps
+/// the resolved id for the client it builds.
+pub async fn deepinfra_speech_model(
+    kind: SpeechKind,
+    pinned: Option<&str>,
+    route: &SpeechRoute,
+    transport: &dyn HttpTransport,
+) -> Result<String, String> {
+    deepinfra_speech_model_within(kind, pinned, route, transport, DEEPINFRA_CATALOG_TIMEOUT).await
+}
+
+/// [`deepinfra_speech_model`] with an explicit catalog deadline.
+async fn deepinfra_speech_model_within(
+    kind: SpeechKind,
+    pinned: Option<&str>,
+    route: &SpeechRoute,
+    transport: &dyn HttpTransport,
+    limit: Duration,
+) -> Result<String, String> {
+    if let Some(pin) = pinned.map(str::trim).filter(|pin| !pin.is_empty()) {
+        return Ok(pin.to_owned());
+    }
+    // The catalog request carries the route's bearer: never send another
+    // vendor's key to it, nor DeepInfra's key to another vendor.
+    if route.provider != "deepinfra" {
+        return Err(format!(
+            "the DeepInfra {} catalog needs a deepinfra speech route, not '{}'",
+            kind.label(),
+            route.provider
+        ));
+    }
+    let request = HttpRequest {
+        method: "GET".to_owned(),
+        url: join_url(
+            &route.base_url,
+            &format!("models?{DEEPINFRA_CATALOG_QUERY}"),
+        ),
+        headers: auth_header(&route.key),
+        body: HttpBody::Empty,
+    };
+    let fetch = with_deadline(
+        limit,
+        transport.execute_limited(&request, DEEPINFRA_CATALOG_MAX_BYTES),
+    )
+    .map_err(|e| {
+        format!(
+            "could not start the DeepInfra {} catalog deadline timer: {e}",
+            kind.label()
+        )
+    })?;
+    let Some(Ok(response)) = fetch.await else {
+        return Err(no_deepinfra_model(kind));
+    };
+    if !(200..300).contains(&response.status) {
+        return Err(no_deepinfra_model(kind));
+    }
+    let catalog: Value =
+        serde_json::from_slice(&response.body).map_err(|_| no_deepinfra_model(kind))?;
+    first_tagged_model(&catalog, kind.catalog_tag()).ok_or_else(|| no_deepinfra_model(kind))
+}
+
+/// Upstream's "nothing usable in the catalog" message for `kind`.
+fn no_deepinfra_model(kind: SpeechKind) -> String {
+    format!(
+        "No DeepInfra {} model available. Pin one (a DeepInfra model id) under \
+         {}.deepinfra.model or check connectivity so the live catalog can be fetched.",
+        kind.label(),
+        kind.surface()
+    )
+}
+
+/// First nonblank `data[].id` whose `metadata.tags` array holds `tag`
+/// exactly, in catalog order.
+fn first_tagged_model(catalog: &Value, tag: &str) -> Option<String> {
+    catalog.get("data")?.as_array()?.iter().find_map(|entry| {
+        let id = entry.get("id")?.as_str()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let tags = entry.get("metadata")?.get("tags")?.as_array()?;
+        tags.iter()
+            .any(|candidate| candidate.as_str() == Some(tag))
+            .then(|| id.to_owned())
+    })
+}
+
+/// State shared between a [`Deadline`] and its timer thread.
+struct DeadlineShared {
+    expired: AtomicBool,
+    finished: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+/// `work` raced against a wall-clock deadline, independent of any async
+/// runtime (this crate has no tokio dependency; its callers choose the
+/// runtime). Resolves `Some(output)` if `work` finishes first, `None`
+/// once the deadline passes.
+struct Deadline<'a, T> {
+    work: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+    shared: Arc<DeadlineShared>,
+    timer: std::thread::Thread,
+}
+
+impl<T> Future for Deadline<'_, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Poll::Ready(output) = self.work.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        // Store the waker before reading the flag: the timer sets the flag
+        // before taking the waker, so one side always sees the other.
+        *self
+            .shared
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+        if self.shared.expired.load(Ordering::Acquire) {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl<T> Drop for Deadline<'_, T> {
+    fn drop(&mut self) {
+        // Release the timer thread now instead of at the deadline.
+        self.shared.finished.store(true, Ordering::Release);
+        self.timer.unpark();
+    }
+}
+
+/// Start the timer thread for `limit` and wrap `work` in a [`Deadline`].
+fn with_deadline<'a, T>(
+    limit: Duration,
+    work: impl Future<Output = T> + Send + 'a,
+) -> std::io::Result<Deadline<'a, T>> {
+    let shared = Arc::new(DeadlineShared {
+        expired: AtomicBool::new(false),
+        finished: AtomicBool::new(false),
+        waker: Mutex::new(None),
+    });
+    let timer_shared = Arc::clone(&shared);
+    let deadline = Instant::now() + limit;
+    let handle = std::thread::Builder::new()
+        .name("speech-catalog-deadline".to_owned())
+        .spawn(move || {
+            loop {
+                if timer_shared.finished.load(Ordering::Acquire) {
+                    return;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    timer_shared.expired.store(true, Ordering::Release);
+                    let waker = timer_shared
+                        .waker
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                    return;
+                }
+                std::thread::park_timeout(deadline - now);
+            }
+        })?;
+    Ok(Deadline {
+        work: Box::pin(work),
+        shared,
+        timer: handle.thread().clone(),
+    })
+}
+
 /// A validated base URL and where it came from.
 struct ResolvedBase {
     url: String,
@@ -476,11 +695,17 @@ fn is_local_or_lan_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use hermes_media::{HttpBody, HttpRequest, HttpResponse, HttpTransport};
     use serde_json::json;
 
     use super::super::ProfileSecrets;
     use super::{
         NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, SpeechKind, SpeechRoute,
+        deepinfra_speech_model, deepinfra_speech_model_within, no_deepinfra_model,
         resolve_speech_route,
     };
 
@@ -803,5 +1028,285 @@ mod tests {
             None,
         ));
         assert!(message.contains("MINIMAX_API_KEY"), "{message}");
+    }
+
+    /// Recording transport: captures every request and the body cap it
+    /// was sent with, answers from a queue, or never answers at all.
+    struct CatalogTransport {
+        captured: Mutex<Vec<(HttpRequest, usize)>>,
+        responses: Mutex<VecDeque<HttpResponse>>,
+        hang: bool,
+    }
+
+    impl CatalogTransport {
+        fn answering(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                captured: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+                hang: false,
+            }
+        }
+
+        fn hanging() -> Self {
+            Self {
+                hang: true,
+                ..Self::answering(Vec::new())
+            }
+        }
+
+        fn captured(&self) -> Vec<(HttpRequest, usize)> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for CatalogTransport {
+        async fn execute(&self, _req: &HttpRequest) -> hermes_media::Result<HttpResponse> {
+            Err(hermes_media::MediaError::Transport {
+                provider: "catalog-test".into(),
+                detail: "the catalog must use the capped path".into(),
+            })
+        }
+
+        async fn execute_limited(
+            &self,
+            req: &HttpRequest,
+            max_body_bytes: usize,
+        ) -> hermes_media::Result<HttpResponse> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((req.clone(), max_body_bytes));
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
+            let response = self
+                .responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .ok_or_else(|| hermes_media::MediaError::Transport {
+                    provider: "catalog-test".into(),
+                    detail: "no queued response".into(),
+                })?;
+            if response.body.len() > max_body_bytes {
+                return Err(hermes_media::MediaError::Transport {
+                    provider: "catalog-test".into(),
+                    detail: "response body exceeds cap".into(),
+                });
+            }
+            Ok(response)
+        }
+    }
+
+    fn json_response(status: u16, value: &serde_json::Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(value).unwrap_or_default(),
+        }
+    }
+
+    fn catalog_fixture() -> serde_json::Value {
+        json!({"data": [
+            {"id": "acme/untagged"},
+            {"id": "acme/null-metadata", "metadata": null},
+            {"id": "acme/chat", "metadata": {"tags": ["text-generation"]}},
+            {"id": "acme/near-miss", "metadata": {"tags": ["tts-hd", "STT"]}},
+            {"id": "acme/string-tags", "metadata": {"tags": "tts"}},
+            {"id": "   ", "metadata": {"tags": ["tts", "stt"]}},
+            {"metadata": {"tags": ["tts", "stt"]}},
+            {"id": "acme/first-stt", "metadata": {"tags": ["stt"]}},
+            {"id": "acme/first-tts", "metadata": {"tags": ["text-generation", "tts"]}},
+            {"id": "acme/second-tts", "metadata": {"tags": ["tts"]}},
+            {"id": "acme/second-stt", "metadata": {"tags": ["stt"]}}
+        ]})
+    }
+
+    fn deepinfra_route(vars: &[(&str, &str)]) -> SpeechRoute {
+        ok(resolve_speech_route(
+            SpeechKind::Tts,
+            "deepinfra",
+            &json!({}),
+            Some(&profile(vars)),
+        ))
+    }
+
+    fn bearer(req: &HttpRequest) -> Vec<&str> {
+        req.headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deepinfra_catalog_selects_first_served_matching_tag() {
+        let route = deepinfra_route(&[("DEEPINFRA_API_KEY", "alpha-deepinfra")]);
+        // A second profile's key must never ride on this route's request.
+        let _other = deepinfra_route(&[("DEEPINFRA_API_KEY", "beta-deepinfra")]);
+        let transport = CatalogTransport::answering(vec![
+            json_response(200, &catalog_fixture()),
+            json_response(200, &catalog_fixture()),
+        ]);
+
+        let tts = deepinfra_speech_model(SpeechKind::Tts, None, &route, &transport).await;
+        assert_eq!(tts.as_deref(), Ok("acme/first-tts"));
+        let stt = deepinfra_speech_model(SpeechKind::Stt, Some("  "), &route, &transport).await;
+        assert_eq!(stt.as_deref(), Ok("acme/first-stt"));
+
+        let captured = transport.captured();
+        assert_eq!(captured.len(), 2, "one catalog GET per call, no cache");
+        for (req, cap) in &captured {
+            assert_eq!(req.method, "GET");
+            assert_eq!(
+                req.url,
+                "https://api.deepinfra.com/v1/openai/models?filter=true&sort_by=hermes"
+            );
+            assert_eq!(req.body, HttpBody::Empty);
+            assert_eq!(bearer(req), vec!["Bearer alpha-deepinfra"]);
+            assert_eq!(*cap, 1024 * 1024);
+        }
+
+        // A configured base that already carries the OpenAI route path is
+        // joined as-is: no duplicated `/openai` segment.
+        let proxied = deepinfra_route(&[
+            ("DEEPINFRA_API_KEY", "gamma-deepinfra"),
+            ("DEEPINFRA_BASE_URL", "https://proxy.example/v1/openai/"),
+        ]);
+        let transport = CatalogTransport::answering(vec![json_response(200, &catalog_fixture())]);
+        let tts = deepinfra_speech_model(SpeechKind::Tts, None, &proxied, &transport).await;
+        assert_eq!(tts.as_deref(), Ok("acme/first-tts"));
+        let captured = transport.captured();
+        assert_eq!(
+            captured[0].0.url,
+            "https://proxy.example/v1/openai/models?filter=true&sort_by=hermes"
+        );
+        assert_eq!(bearer(&captured[0].0), vec!["Bearer gamma-deepinfra"]);
+    }
+
+    #[tokio::test]
+    async fn deepinfra_pin_skips_catalog() {
+        let route = deepinfra_route(&[("DEEPINFRA_API_KEY", "alpha-deepinfra")]);
+        let transport = CatalogTransport::answering(vec![json_response(200, &catalog_fixture())]);
+        let tts = deepinfra_speech_model(
+            SpeechKind::Tts,
+            Some("  hexgrad/Kokoro-82M "),
+            &route,
+            &transport,
+        )
+        .await;
+        assert_eq!(tts.as_deref(), Ok("hexgrad/Kokoro-82M"));
+        let stt = deepinfra_speech_model(
+            SpeechKind::Stt,
+            Some("openai/whisper-large-v3"),
+            &route,
+            &transport,
+        )
+        .await;
+        assert_eq!(stt.as_deref(), Ok("openai/whisper-large-v3"));
+        assert!(transport.captured().is_empty(), "a pin makes no HTTP call");
+
+        // Callers hold this future across spawned tasks: it must be Send.
+        fn assert_send<T: Send>(_: &T) {}
+        let lookup = deepinfra_speech_model(SpeechKind::Tts, None, &route, &transport);
+        assert_send(&lookup);
+        drop(lookup);
+        assert!(
+            transport.captured().is_empty(),
+            "an unpolled lookup sends nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepinfra_catalog_failures_name_the_pin_setting() {
+        let route = deepinfra_route(&[("DEEPINFRA_API_KEY", "alpha-deepinfra")]);
+        let tts_failure = no_deepinfra_model(SpeechKind::Tts);
+        let stt_failure = no_deepinfra_model(SpeechKind::Stt);
+        assert!(
+            tts_failure.starts_with("No DeepInfra TTS model available. Pin one"),
+            "{tts_failure}"
+        );
+        assert!(
+            tts_failure.contains("under tts.deepinfra.model"),
+            "{tts_failure}"
+        );
+        assert!(
+            stt_failure.starts_with("No DeepInfra STT model available. Pin one"),
+            "{stt_failure}"
+        );
+        assert!(
+            stt_failure.contains("under stt.deepinfra.model"),
+            "{stt_failure}"
+        );
+
+        let oversized = HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![b' '; 1024 * 1024 + 1],
+        };
+        let only_chat = json!({"data": [
+            {"id": "acme/chat", "metadata": {"tags": ["text-generation"]}}
+        ]});
+        let cases: Vec<(&str, HttpResponse)> = vec![
+            ("unauthorized", json_response(401, &catalog_fixture())),
+            ("server error", json_response(503, &catalog_fixture())),
+            (
+                "not JSON",
+                HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"<html>".to_vec(),
+                },
+            ),
+            ("no data array", json_response(200, &json!({"models": []}))),
+            ("chat models only", json_response(200, &only_chat)),
+            ("oversized body", oversized),
+        ];
+        for (label, response) in cases {
+            let transport = CatalogTransport::answering(vec![response]);
+            let result = deepinfra_speech_model(SpeechKind::Tts, None, &route, &transport).await;
+            let message = result.expect_err(label);
+            assert_eq!(message, tts_failure, "{label}");
+            assert!(!message.contains("alpha-deepinfra"), "{label}");
+        }
+
+        // Transport failure (empty queue) on the STT surface.
+        let transport = CatalogTransport::answering(Vec::new());
+        let result = deepinfra_speech_model(SpeechKind::Stt, None, &route, &transport).await;
+        assert_eq!(result, Err(stt_failure.clone()));
+
+        // A catalog that never answers is cut off by the deadline.
+        let transport = CatalogTransport::hanging();
+        let started = std::time::Instant::now();
+        let result = deepinfra_speech_model_within(
+            SpeechKind::Stt,
+            None,
+            &route,
+            &transport,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(result, Err(stt_failure));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(transport.captured().len(), 1);
+
+        // Another provider's route never reaches the DeepInfra catalog.
+        let openai = ok(resolve_speech_route(
+            SpeechKind::Tts,
+            "openai",
+            &json!({}),
+            Some(&profile(&[("OPENAI_API_KEY", "alpha-openai")])),
+        ));
+        let transport = CatalogTransport::answering(vec![json_response(200, &catalog_fixture())]);
+        let message = deepinfra_speech_model(SpeechKind::Tts, None, &openai, &transport)
+            .await
+            .expect_err("openai route");
+        assert!(message.contains("openai"), "{message}");
+        assert!(!message.contains("alpha-openai"), "{message}");
+        assert!(transport.captured().is_empty());
     }
 }
