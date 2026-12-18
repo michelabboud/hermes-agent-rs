@@ -17,34 +17,74 @@
 //! projects store and read through the kanban kernel's read-only
 //! projection ([`list_board_projects`]); a missing store is an empty
 //! selector, never created.
+//!
+//! Board mutations (K15) — `POST /boards` (create, or re-put an
+//! existing board), `PATCH /boards/{slug}`, `POST /boards/{slug}/switch`
+//! and `DELETE /boards/{slug}` — are the wire layer over the K15a
+//! lifecycle API ([`put_board`], [`set_current_board`],
+//! [`remove_board`]), which owns every write under the exclusive board
+//! lifecycle lock. This layer validates the slug before any filesystem
+//! use, validates and canonicalizes a client workdir (upstream
+//! `_validate_workdir`), and resolves a project id or slug (upstream
+//! `_resolve_project`). Switching writes only the profile's `current`
+//! pointer — never the process environment — so an operator's
+//! `HERMES_KANBAN_BOARD` pin still wins for requests with no selector,
+//! and every `current` returned here is that effective board. Archived
+//! boards are never reopened: switch and edit refuse them with 404
+//! (stricter than upstream's switch check).
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{Path as AxPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use hermes_kanban::TaskStatus;
-use hermes_kanban::kernel::{BoardProject, list_board_projects};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use axum::routing::{get, patch, post};
+use hermes_home::EnvSource;
+use hermes_kanban::kernel::{BoardProject, list_board_projects, resolve_project_link};
+use hermes_kanban::{ResolvedProject, TaskStatus};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
 
-use super::{KResult, bad_body, blocking, board_error, detail, query_params};
+use super::{
+    KResult, bad_body, blocking, board_error, detail, json_body, path_params, query_params,
+};
 use crate::dashboard_api::{DashboardState, profile_home};
 use crate::dashboard_api_files::find_git_root;
+use crate::kanban_board_lifecycle::{BoardPatch, put_board, remove_board, set_current_board};
 use crate::kanban_boards::{
-    BoardRef, discover_boards, open_board_snapshot, read_meta, select_board,
+    BOARDS_DIR, BoardError, BoardMeta, BoardRef, DB_FILE, DEFAULT_BOARD, KANBAN_DIR,
+    board_for_slug, board_lifecycle_lock, discover_boards, entry, invalid_slug_message,
+    normalize_slug, open_board_snapshot, read_meta, select_board,
 };
 
-/// Full path of the board list.
+/// Full path of the board list (GET) and board creation (POST).
 const BOARDS_PATH: &str = "/api/plugins/kanban/boards";
+/// Full path of one board: edit (PATCH) and removal (DELETE).
+const BOARD_PATH: &str = "/api/plugins/kanban/boards/{slug}";
+/// Full path of the board switch.
+const SWITCH_PATH: &str = "/api/plugins/kanban/boards/{slug}/switch";
 /// Full path of the project selector.
 const PROJECTS_PATH: &str = "/api/plugins/kanban/projects";
+
+/// 400 detail for a create whose slug is blank.
+const SLUG_REQUIRED_DETAIL: &str = "board slug is required";
+/// 400 detail for a workdir that is not absolute after `~` expansion
+/// (upstream `_validate_workdir`'s exact text).
+const WORKDIR_NOT_ABSOLUTE_DETAIL: &str = "Project directory must be an absolute path.";
+/// 400 detail for a workdir that is not an existing directory
+/// (upstream `_validate_workdir`'s exact text).
+const WORKDIR_NOT_DIRECTORY_DETAIL: &str = "Project directory must be an existing directory.";
+/// 500 detail when the projects store cannot be read; the cause is logged.
+const RESOLVE_PROJECT_FAILED_DETAIL: &str = "failed to resolve project";
+/// The operator-home prefix a workdir may start with (`~` or `~/…`;
+/// `~user` is not expanded and so fails the absolute-path check).
+const HOME_PREFIX: &str = "~";
 
 /// The projects store, in the profile home (owned by the projects
 /// component; the kanban tools read the same file).
@@ -189,12 +229,27 @@ fn annotate_board(board: &BoardRef, current: &str, projects: &[BoardProject]) ->
         .filter(|(status, _)| **status != TaskStatus::Archived.as_str())
         .map(|(_, count)| count)
         .sum();
+    let mut entry = board_fields(&meta, &board.db, projects)?;
+    entry.insert("is_current".to_owned(), json!(board.slug == current));
+    entry.insert("counts".to_owned(), json!(counts));
+    entry.insert("total".to_owned(), json!(total));
+    Ok(Value::Object(entry))
+}
+
+/// A board's metadata plus the fields every board payload carries:
+/// `db_path`, `default_workspace_kind` and `project_name` (null when
+/// unlinked or unresolved).
+fn board_fields(
+    meta: &BoardMeta,
+    db: &Path,
+    projects: &[BoardProject],
+) -> KResult<Map<String, Value>> {
     let workspace_kind = default_workspace_kind(meta.default_workdir.as_deref());
     let project = meta
         .project_id
         .as_deref()
         .and_then(|id| project_name(projects, id));
-    let Value::Object(mut entry) = serde_json::to_value(&meta).map_err(|error| {
+    let Value::Object(mut entry) = serde_json::to_value(meta).map_err(|error| {
         eprintln!("hermes-agent dashboard: kanban board metadata did not serialize: {error}");
         detail(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -208,13 +263,10 @@ fn annotate_board(board: &BoardRef, current: &str, projects: &[BoardProject]) ->
             super::OPERATION_FAILED_DETAIL,
         ));
     };
-    entry.insert("db_path".to_owned(), json!(board.db.display().to_string()));
-    entry.insert("is_current".to_owned(), json!(board.slug == current));
-    entry.insert("counts".to_owned(), json!(counts));
-    entry.insert("total".to_owned(), json!(total));
+    entry.insert("db_path".to_owned(), json!(db.display().to_string()));
     entry.insert("default_workspace_kind".to_owned(), json!(workspace_kind));
     entry.insert("project_name".to_owned(), json!(project));
-    Ok(Value::Object(entry))
+    Ok(entry)
 }
 
 /// `GET /boards?include_archived=` — every board of the serving
@@ -289,10 +341,392 @@ async fn list_projects(State(state): State<DashboardState>) -> Response {
     }
 }
 
-/// The board-list and project-list routes, by exact full path.
+/// Deserialize a field that is present in the body (`Some`), keeping an
+/// explicit `null` (`Some(None)`) apart from an omitted field (`None`,
+/// via `#[serde(default)]`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// `POST /boards` body (upstream `CreateBoardBody`). Unknown fields are
+/// ignored; `null` is the same as omitted, except for `switch`, which
+/// must be a boolean when present.
+#[derive(Debug, Deserialize)]
+struct CreateBoardBody {
+    slug: String,
+    name: Option<String>,
+    description: Option<String>,
+    icon: Option<String>,
+    color: Option<String>,
+    default_workdir: Option<String>,
+    project_id: Option<String>,
+    #[serde(default)]
+    switch: bool,
+}
+
+/// `PATCH /boards/{slug}` body (upstream `RenameBoardBody`): the
+/// display and scope fields only — a `slug` or `switch` is ignored, so
+/// the slug is immutable. `null` keeps the stored value; for the two
+/// scope fields an omitted field and an explicit `null` differ (a
+/// newly selected project fills the workdir only when it is omitted).
+#[derive(Debug, Default, Deserialize)]
+struct PatchBoardBody {
+    name: Option<String>,
+    description: Option<String>,
+    icon: Option<String>,
+    color: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    default_workdir: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    project_id: Option<Option<String>>,
+}
+
+/// `DELETE /boards/{slug}` query. Unknown parameters are ignored.
+#[derive(Debug, Default, Deserialize)]
+struct DeleteQuery {
+    /// Pydantic-style boolean text; absent means `false` (archive).
+    delete: Option<String>,
+}
+
+/// A path slug normalized before any filesystem use: malformed or blank
+/// is 400 with the slug message.
+fn path_slug(raw: &str) -> KResult<String> {
+    match normalize_slug(raw) {
+        Ok(Some(slug)) => Ok(slug),
+        Ok(None) => Err(detail(StatusCode::BAD_REQUEST, invalid_slug_message(raw))),
+        Err(message) => Err(detail(StatusCode::BAD_REQUEST, message)),
+    }
+}
+
+/// The operator's own home directory, for `~` expansion (never the
+/// profile home, which is a Hermes directory).
+fn operator_home() -> Option<PathBuf> {
+    hermes_home::ProcessEnv.home_dir()
+}
+
+/// Expand a leading `~` or `~/` under `user_home` (Python's
+/// `os.path.expanduser` for the current user). `~user` forms, and any
+/// `~` when no home is known, are returned unchanged.
+fn expand_user(raw: &str, user_home: Option<&Path>) -> PathBuf {
+    let Some(rest) = raw.strip_prefix(HOME_PREFIX) else {
+        return PathBuf::from(raw);
+    };
+    let Some(home) = user_home else {
+        return PathBuf::from(raw);
+    };
+    if rest.is_empty() {
+        return home.to_path_buf();
+    }
+    match rest.strip_prefix(std::path::MAIN_SEPARATOR) {
+        Some(tail) => home.join(tail.trim_start_matches(std::path::MAIN_SEPARATOR)),
+        None => PathBuf::from(raw),
+    }
+}
+
+/// Upstream `_validate_workdir`: expand `~`, require an absolute path
+/// naming an existing directory, and return its canonical form (every
+/// symlink resolved). A non-blank, trimmed `raw` is expected.
+fn validate_workdir(raw: &str, user_home: Option<&Path>) -> KResult<String> {
+    let expanded = expand_user(raw, user_home);
+    if !expanded.is_absolute() {
+        return Err(detail(StatusCode::BAD_REQUEST, WORKDIR_NOT_ABSOLUTE_DETAIL));
+    }
+    let not_directory = || detail(StatusCode::BAD_REQUEST, WORKDIR_NOT_DIRECTORY_DETAIL);
+    let canonical = match fs::canonicalize(&expanded) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            eprintln!(
+                "hermes-agent dashboard: kanban board workdir {}: {error}",
+                expanded.display()
+            );
+            return Err(not_directory());
+        }
+    };
+    if !canonical.is_dir() {
+        return Err(not_directory());
+    }
+    canonical.into_os_string().into_string().map_err(|path| {
+        eprintln!(
+            "hermes-agent dashboard: kanban board workdir is not UTF-8 once resolved: {}",
+            PathBuf::from(path).display()
+        );
+        not_directory()
+    })
+}
+
+/// A client workdir field: blank clears (`Some("")`), anything else is
+/// validated and canonicalized.
+fn workdir_field(raw: &str, user_home: Option<&Path>) -> KResult<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        Ok(String::new())
+    } else {
+        validate_workdir(raw, user_home)
+    }
+}
+
+/// Upstream `_resolve_project`: a blank reference is no scope
+/// (`Ok(None)`); otherwise the project by id, then by slug, from the
+/// profile's projects store (archived projects included, as the link
+/// resolver reads them). Unknown is 400 `project '<ref>' does not
+/// exist`; a symlinked or unreadable store is a scrubbed 500.
+fn resolve_project(home: &Path, raw: &str) -> KResult<Option<ResolvedProject>> {
+    let reference = raw.trim();
+    if reference.is_empty() {
+        return Ok(None);
+    }
+    let store = home.join(PROJECTS_DB_FILE);
+    // Refuse a symlinked store (logged), as the project selector does.
+    entry(&store).map_err(board_error)?;
+    match resolve_project_link(&store, reference) {
+        Ok(Some(project)) => Ok(Some(project)),
+        Ok(None) => Err(detail(
+            StatusCode::BAD_REQUEST,
+            format!("project '{reference}' does not exist"),
+        )),
+        Err(error) => {
+            eprintln!("hermes-agent dashboard: kanban board project lookup failed: {error}");
+            Err(detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                RESOLVE_PROJECT_FAILED_DETAIL,
+            ))
+        }
+    }
+}
+
+/// A board's database path, derived from its slug exactly as selection
+/// derives it (`<home>/kanban.db`, or `<home>/kanban/boards/<slug>/kanban.db`).
+fn board_db_path(home: &Path, slug: &str) -> PathBuf {
+    if slug == DEFAULT_BOARD {
+        home.join(DB_FILE)
+    } else {
+        home.join(KANBAN_DIR)
+            .join(BOARDS_DIR)
+            .join(slug)
+            .join(DB_FILE)
+    }
+}
+
+/// The payload of a board just written: its metadata plus `db_path`,
+/// `default_workspace_kind` and `project_name`.
+fn written_board(home: &Path, meta: &BoardMeta) -> KResult<Value> {
+    let projects = projects_for_names(home);
+    let fields = board_fields(meta, &board_db_path(home, &meta.slug), &projects)?;
+    Ok(Value::Object(fields))
+}
+
+/// The board the dashboard serves with no selector (environment pin,
+/// then the `current` pointer, then `default`).
+fn current_slug(home: &Path) -> KResult<String> {
+    Ok(select_board(home, None).map_err(board_error)?.slug)
+}
+
+/// Current time in epoch seconds.
+fn unix_now() -> KResult<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or_else(|| {
+            eprintln!("hermes-agent dashboard: kanban board: system clock before the epoch");
+            board_error(BoardError::Storage)
+        })
+}
+
+fn respond(result: KResult<Value>) -> Response {
+    match result {
+        Ok(body) => Json(body).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// `POST /boards` — create a board, or re-put an existing live one
+/// (its database is kept and only the provided fields change), then
+/// optionally switch to it. A resolved project's primary path becomes
+/// the default workdir unless an explicit (non-blank) workdir is given.
+async fn create_board(
+    State(state): State<DashboardState>,
+    body: Result<Json<CreateBoardBody>, JsonRejection>,
+) -> Response {
+    respond(create_response(state, body).await)
+}
+
+async fn create_response(
+    state: DashboardState,
+    body: Result<Json<CreateBoardBody>, JsonRejection>,
+) -> KResult<Value> {
+    let body = json_body(body)?;
+    let slug = match normalize_slug(&body.slug) {
+        Ok(Some(slug)) => slug,
+        Ok(None) => return Err(detail(StatusCode::BAD_REQUEST, SLUG_REQUIRED_DETAIL)),
+        Err(message) => return Err(detail(StatusCode::BAD_REQUEST, message)),
+    };
+    blocking(move || {
+        let home = profile_home(&state, None)?;
+        let user_home = operator_home();
+        let workdir = body
+            .default_workdir
+            .as_deref()
+            .map(|raw| workdir_field(raw, user_home.as_deref()))
+            .transpose()?;
+        let project = body
+            .project_id
+            .as_deref()
+            .map(|raw| resolve_project(&home, raw))
+            .transpose()?;
+        let explicit_workdir = workdir.as_deref().is_some_and(|w| !w.is_empty());
+        let project_path = project
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|project| project.primary_path.clone());
+        let default_workdir = match project_path {
+            Some(path) if !explicit_workdir => Some(path),
+            _ => workdir,
+        };
+        let patch = BoardPatch {
+            name: body.name,
+            description: body.description,
+            icon: body.icon,
+            color: body.color,
+            default_workdir,
+            project_id: project.map(|project| project.map(|p| p.id).unwrap_or_default()),
+        };
+        let meta = put_board(&home, &slug, patch, true)?;
+        if body.switch {
+            set_current_board(&home, &slug)?;
+        }
+        Ok(json!({
+            "board": written_board(&home, &meta)?,
+            "current": current_slug(&home)?,
+        }))
+    })
+    .await
+}
+
+/// `PATCH /boards/{slug}` — edit a live board's display and scope
+/// fields. Malformed slug 400; unknown or archived board 404 before
+/// the body is validated.
+async fn patch_board(
+    State(state): State<DashboardState>,
+    slug: Result<AxPath<String>, PathRejection>,
+    body: Result<Json<PatchBoardBody>, JsonRejection>,
+) -> Response {
+    respond(patch_response(state, slug, body).await)
+}
+
+async fn patch_response(
+    state: DashboardState,
+    slug: Result<AxPath<String>, PathRejection>,
+    body: Result<Json<PatchBoardBody>, JsonRejection>,
+) -> KResult<Value> {
+    let slug = path_slug(&path_params(slug)?)?;
+    let body = json_body(body)?;
+    blocking(move || {
+        let home = profile_home(&state, None)?;
+        {
+            // Advisory existence check so a missing board is 404 before
+            // any body validation; `put_board` re-checks under exclusive
+            // access. The shared hold ends before that call.
+            let mut lifecycle = board_lifecycle_lock(&home).map_err(board_error)?;
+            lifecycle
+                .with_shared(|| board_for_slug(&home, &slug))
+                .map_err(board_error)?
+                .map_err(board_error)?;
+        }
+        let user_home = operator_home();
+        let workdir = match &body.default_workdir {
+            Some(Some(raw)) => Some(workdir_field(raw, user_home.as_deref())?),
+            Some(None) | None => None,
+        };
+        let project = match &body.project_id {
+            Some(Some(raw)) => Some(resolve_project(&home, raw)?),
+            Some(None) | None => None,
+        };
+        let project_path = project
+            .as_ref()
+            .and_then(Option::as_ref)
+            .and_then(|project| project.primary_path.clone());
+        let default_workdir = match project_path {
+            Some(path) if body.default_workdir.is_none() => Some(path),
+            _ => workdir,
+        };
+        let patch = BoardPatch {
+            name: body.name,
+            description: body.description,
+            icon: body.icon,
+            color: body.color,
+            default_workdir,
+            project_id: project.map(|project| project.map(|p| p.id).unwrap_or_default()),
+        };
+        let meta = put_board(&home, &slug, patch, false)?;
+        Ok(json!({ "board": written_board(&home, &meta)? }))
+    })
+    .await
+}
+
+/// `POST /boards/{slug}/switch` — point the profile's `current` at a
+/// live board. Takes no body. Malformed slug 400; unknown or archived
+/// board 404.
+async fn switch_board(
+    State(state): State<DashboardState>,
+    slug: Result<AxPath<String>, PathRejection>,
+) -> Response {
+    respond(switch_response(state, slug).await)
+}
+
+async fn switch_response(
+    state: DashboardState,
+    slug: Result<AxPath<String>, PathRejection>,
+) -> KResult<Value> {
+    let slug = path_slug(&path_params(slug)?)?;
+    blocking(move || {
+        let home = profile_home(&state, None)?;
+        set_current_board(&home, &slug)?;
+        Ok(json!({ "current": current_slug(&home)? }))
+    })
+    .await
+}
+
+/// `DELETE /boards/{slug}?delete=` — archive (default) or hard-delete a
+/// named board. Takes no body. The 400 and 409 errors are the lifecycle
+/// layer's own ([`remove_board`]).
+async fn delete_board(
+    State(state): State<DashboardState>,
+    slug: Result<AxPath<String>, PathRejection>,
+    query: Result<Query<DeleteQuery>, QueryRejection>,
+) -> Response {
+    respond(delete_response(state, slug, query).await)
+}
+
+async fn delete_response(
+    state: DashboardState,
+    slug: Result<AxPath<String>, PathRejection>,
+    query: Result<Query<DeleteQuery>, QueryRejection>,
+) -> KResult<Value> {
+    let slug = path_slug(&path_params(slug)?)?;
+    let query = query_params(query)?;
+    let delete = match query.delete.as_deref() {
+        None => false,
+        Some(raw) => parse_query_bool(raw).ok_or_else(bad_body)?,
+    };
+    blocking(move || {
+        let home = profile_home(&state, None)?;
+        let result = remove_board(&home, &slug, delete, unix_now()?)?;
+        Ok(json!({ "result": result, "current": current_slug(&home)? }))
+    })
+    .await
+}
+
+/// The board, board-mutation and project-list routes, by exact full path.
 pub fn routes() -> Router<DashboardState> {
     Router::new()
-        .route(BOARDS_PATH, get(list_boards))
+        .route(BOARDS_PATH, get(list_boards).post(create_board))
+        .route(BOARD_PATH, patch(patch_board).delete(delete_board))
+        .route(SWITCH_PATH, post(switch_board))
         .route(PROJECTS_PATH, get(list_projects))
 }
 
@@ -602,5 +1036,433 @@ mod tests {
         let (status, body) = get(&format!("{base}/projects")).await;
         assert_eq!(status, 500);
         assert_eq!(body, json!({ "detail": "failed to list projects" }));
+    }
+
+    async fn send(request: reqwest::RequestBuilder) -> (u16, Value) {
+        let response = request.send().await.expect("transport");
+        let status = response.status().as_u16();
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    async fn post(url: &str, body: Option<Value>) -> (u16, Value) {
+        let request = reqwest::Client::new().post(url);
+        let request = match body {
+            Some(body) => request.json(&body),
+            None => request,
+        };
+        send(request).await
+    }
+
+    async fn patch(url: &str, body: Value) -> (u16, Value) {
+        send(reqwest::Client::new().patch(url).json(&body)).await
+    }
+
+    async fn delete(url: &str) -> (u16, Value) {
+        send(reqwest::Client::new().delete(url)).await
+    }
+
+    fn task_count(db_path: &Path) -> usize {
+        let db = KanbanDb::open(db_path).expect("open board db");
+        db.with_connection(|conn| {
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?;
+            Ok(count)
+        })
+        .expect("count tasks")
+        .try_into()
+        .expect("non-negative count")
+    }
+
+    fn canonical(path: &Path) -> String {
+        fs::canonicalize(path)
+            .expect("canonicalize")
+            .display()
+            .to_string()
+    }
+
+    /// `~` expansion uses the injected operator home (the process
+    /// environment is never changed); `~user` and a missing home are
+    /// left unexpanded and so fail as relative.
+    #[test]
+    fn workdir_tilde_expands_under_operator_home() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let user_home = root.path().join("operator");
+        fs::create_dir_all(user_home.join("code")).expect("operator code dir");
+        let canonical_home = canonical(&user_home);
+        assert_eq!(
+            super::workdir_field("  ~  ", Some(&user_home)).ok(),
+            Some(canonical_home.clone())
+        );
+        assert_eq!(
+            super::workdir_field("~/code", Some(&user_home)).ok(),
+            Some(canonical(&user_home.join("code")))
+        );
+        assert_eq!(
+            super::workdir_field("   ", Some(&user_home)).ok(),
+            Some(String::new())
+        );
+        for (raw, user_home) in [("~other/code", Some(user_home.as_path())), ("~/code", None)] {
+            let response = super::workdir_field(raw, user_home).expect_err(raw);
+            assert_eq!(response.status(), 400, "{raw}");
+        }
+        assert_eq!(
+            super::workdir_field("~/absent", Some(&user_home))
+                .expect_err("absent")
+                .status(),
+            400
+        );
+    }
+
+    #[tokio::test]
+    async fn board_mutation_wire() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+        let work = root.path().join("work");
+        fs::create_dir_all(&work).expect("work dir");
+        let project_dir = root.path().join("project-one");
+        fs::create_dir_all(&project_dir).expect("project dir");
+        let a_file = root.path().join("a-file");
+        fs::write(&a_file, b"x").expect("plain file");
+        {
+            let db = KanbanDb::open(&home.join("projects.db")).expect("projects fixture");
+            db.with_connection(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE projects (\
+                        id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, \
+                        description TEXT, icon TEXT, color TEXT, board_slug TEXT, \
+                        primary_path TEXT, created_at INTEGER NOT NULL, \
+                        archived INTEGER NOT NULL DEFAULT 0);",
+                )?;
+                conn.execute(
+                    "INSERT INTO projects (id, slug, name, primary_path, created_at) \
+                     VALUES ('p_one', 'one', 'Project One', ?1, 100)",
+                    [project_dir.display().to_string()],
+                )?;
+                Ok(())
+            })
+            .expect("seed projects");
+        }
+        let base = serve(&home).await;
+        let boards = format!("{base}/boards");
+
+        // Normalized create: slug trimmed and lowercased, name defaults
+        // to the title of the slug, database initialized, no switch.
+        let (status, body) = post(&boards, Some(json!({ "slug": "  My-Board " }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["current"], "default");
+        let created = &body["board"];
+        assert_eq!(created["slug"], "my-board");
+        assert_eq!(created["name"], "My Board");
+        assert_eq!(created["description"], "");
+        assert_eq!(created["archived"], false);
+        assert_eq!(created["default_workdir"], Value::Null);
+        assert_eq!(created["project_id"], Value::Null);
+        assert_eq!(created["project_name"], Value::Null);
+        assert_eq!(created["default_workspace_kind"], "scratch");
+        assert!(created["created_at"].is_i64(), "{created}");
+        let my_db = home.join("kanban/boards/my-board/kanban.db");
+        assert_eq!(created["db_path"], my_db.display().to_string());
+        assert!(my_db.is_file(), "database initialized");
+
+        // Slug validation before any filesystem use.
+        assert_eq!(
+            post(&boards, Some(json!({ "slug": "   " }))).await,
+            (400, json!({ "detail": "board slug is required" }))
+        );
+        let (status, body) = post(&boards, Some(json!({ "slug": "../evil" }))).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("invalid board slug '../evil'")),
+            "{body}"
+        );
+        assert!(!home.join("kanban/evil").exists());
+        let (status, _) = post(&boards, Some(json!({ "name": "no slug" }))).await;
+        assert_eq!(status, 422, "slug is a required field");
+
+        // A repeat create keeps the database and its card, applies only
+        // the provided display fields, and can switch.
+        {
+            let db = KanbanDb::open(&my_db).expect("board db");
+            task(&db, "keep me", 100);
+        }
+        let (status, body) = post(
+            &boards,
+            Some(json!({ "slug": "my-board", "description": "Mine", "switch": true })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["current"], "my-board");
+        assert_eq!(body["board"]["name"], "My Board", "absent name preserved");
+        assert_eq!(body["board"]["description"], "Mine");
+        assert_eq!(
+            body["board"]["created_at"], created["created_at"],
+            "created_at set once"
+        );
+        assert_eq!(task_count(&my_db), 1, "repeat create preserves the card");
+
+        // Invalid workdirs, with the exact upstream texts.
+        for (workdir, message) in [
+            (
+                "relative/dir",
+                "Project directory must be an absolute path.",
+            ),
+            (
+                "~user-that-is-not-expanded",
+                "Project directory must be an absolute path.",
+            ),
+            (
+                root.path().join("missing").to_str().expect("utf8"),
+                "Project directory must be an existing directory.",
+            ),
+            (
+                a_file.to_str().expect("utf8"),
+                "Project directory must be an existing directory.",
+            ),
+        ] {
+            assert_eq!(
+                post(
+                    &boards,
+                    Some(json!({ "slug": "wd", "default_workdir": workdir }))
+                )
+                .await,
+                (400, json!({ "detail": message })),
+                "{workdir}"
+            );
+        }
+        assert!(
+            !home.join("kanban/boards/wd").exists(),
+            "rejected create never touches storage"
+        );
+
+        // A valid workdir is canonicalized.
+        let dotted = work.join("..").join("work");
+        let (status, body) = post(
+            &boards,
+            Some(json!({ "slug": "wd", "default_workdir": dotted.display().to_string() })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["default_workdir"], canonical(&work));
+
+        // Missing project: 400 and nothing created.
+        assert_eq!(
+            post(
+                &boards,
+                Some(json!({ "slug": "ghosted", "project_id": " ghost " }))
+            )
+            .await,
+            (400, json!({ "detail": "project 'ghost' does not exist" }))
+        );
+        assert!(!home.join("kanban/boards/ghosted").exists());
+
+        // A blank project is no scope; a project by slug resolves to its
+        // id, and its primary path becomes the workdir.
+        let (status, body) = post(
+            &boards,
+            Some(json!({ "slug": "unscoped", "project_id": "  " })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["project_id"], Value::Null);
+        let (status, body) = post(
+            &boards,
+            Some(json!({ "slug": "scoped", "project_id": "ONE", "name": "Scoped", "icon": "S", "color": "#123" })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let scoped = &body["board"];
+        assert_eq!(scoped["project_id"], "p_one");
+        assert_eq!(scoped["project_name"], "Project One");
+        assert_eq!(scoped["default_workdir"], project_dir.display().to_string());
+        // `dir` or `worktree`: a host temp directory may itself sit
+        // inside a git checkout.
+        assert_ne!(scoped["default_workspace_kind"], "scratch");
+        assert_eq!(
+            (scoped["icon"].clone(), scoped["color"].clone()),
+            (json!("S"), json!("#123"))
+        );
+        // An explicit workdir wins over the project's path.
+        let (status, body) = post(
+            &boards,
+            Some(json!({
+                "slug": "explicit",
+                "project_id": "p_one",
+                "default_workdir": work.display().to_string(),
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["default_workdir"], canonical(&work));
+        assert_eq!(body["board"]["project_id"], "p_one");
+
+        // PATCH: immutable slug, null preserves, empty clears.
+        let scoped_url = format!("{boards}/scoped");
+        let (status, body) = patch(
+            &scoped_url,
+            json!({ "slug": "renamed", "switch": true, "name": "Renamed",
+                    "default_workdir": null, "project_id": null }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["slug"], "scoped");
+        assert_eq!(body["board"]["name"], "Renamed");
+        assert_eq!(body["board"]["project_id"], "p_one");
+        assert_eq!(
+            body["board"]["default_workdir"],
+            project_dir.display().to_string()
+        );
+        assert!(body.get("current").is_none(), "{body}");
+        assert!(!home.join("kanban/boards/renamed").exists());
+        let (status, body) = patch(
+            &scoped_url,
+            json!({ "description": "", "icon": "", "color": "",
+                    "default_workdir": "", "project_id": "" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let cleared = &body["board"];
+        assert_eq!(cleared["default_workdir"], Value::Null);
+        assert_eq!(cleared["project_id"], Value::Null);
+        assert_eq!(cleared["project_name"], Value::Null);
+        assert_eq!(cleared["icon"], "");
+        assert_eq!(cleared["default_workspace_kind"], "scratch");
+        assert_eq!(cleared["name"], "Renamed", "omitted name preserved");
+        // A newly selected project supplies the workdir only when the
+        // field is omitted.
+        let (status, body) = patch(&scoped_url, json!({ "project_id": "one" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["board"]["default_workdir"],
+            project_dir.display().to_string()
+        );
+        assert_eq!(body["board"]["project_id"], "p_one");
+        patch(
+            &scoped_url,
+            json!({ "default_workdir": "", "project_id": "" }),
+        )
+        .await;
+        let (status, body) = patch(
+            &scoped_url,
+            json!({ "project_id": "one", "default_workdir": null }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["default_workdir"], Value::Null);
+        let (status, body) = patch(
+            &scoped_url,
+            json!({ "project_id": "one", "default_workdir": work.display().to_string() }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["default_workdir"], canonical(&work));
+        assert_eq!(
+            patch(&scoped_url, json!({ "default_workdir": "rel" })).await,
+            (
+                400,
+                json!({ "detail": "Project directory must be an absolute path." })
+            )
+        );
+        assert_eq!(
+            patch(&scoped_url, json!({ "project_id": "ghost" })).await,
+            (400, json!({ "detail": "project 'ghost' does not exist" }))
+        );
+        assert_eq!(
+            patch(&format!("{boards}/nope"), json!({ "name": "x" })).await,
+            (404, json!({ "detail": "board 'nope' does not exist" }))
+        );
+        assert_eq!(
+            patch(
+                &format!("{boards}/nope"),
+                json!({ "default_workdir": "rel" })
+            )
+            .await
+            .0,
+            404,
+            "a missing board is 404 before body validation"
+        );
+        let (status, body) = patch(&format!("{boards}/Bad.Name"), json!({ "name": "x" })).await;
+        assert_eq!(status, 400, "{body}");
+        // The default board's metadata is editable too.
+        let (status, body) = patch(&format!("{boards}/default"), json!({ "name": "Main" })).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["board"]["name"], "Main");
+        assert_eq!(
+            body["board"]["db_path"],
+            home.join("kanban.db").display().to_string()
+        );
+
+        // Switch.
+        assert_eq!(
+            post(&format!("{boards}/scoped/switch"), None).await,
+            (200, json!({ "current": "scoped" }))
+        );
+        let (_, listed) = get(&boards).await;
+        assert_eq!(listed["current"], "scoped");
+        assert_eq!(
+            post(&format!("{boards}/ghost/switch"), None).await,
+            (404, json!({ "detail": "board 'ghost' does not exist" }))
+        );
+        let (status, _) = post(&format!("{boards}/Bad.Name/switch"), None).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            post(&format!("{boards}/my-board/switch"), None).await,
+            (200, json!({ "current": "my-board" }))
+        );
+
+        // Archive via DELETE (the default action): the database is kept
+        // in the archive and the current pointer falls back.
+        let (status, body) = delete(&format!("{boards}/my-board?delete=false")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["current"], "default");
+        assert_eq!(body["result"]["slug"], "my-board");
+        assert_eq!(body["result"]["action"], "archived");
+        let archived = PathBuf::from(body["result"]["new_path"].as_str().expect("new_path"));
+        assert_eq!(
+            task_count(&archived.join("kanban.db")),
+            1,
+            "archive keeps the DB"
+        );
+
+        // A stale archived slug: reads, switch, edit and removal refuse it.
+        let (status, body) = get(&format!("{base}/board?board=my-board")).await;
+        assert_eq!(status, 404, "{body}");
+        let (status, _) = post(&format!("{boards}/my-board/switch"), None).await;
+        assert_eq!(status, 404);
+        let (status, _) = patch(&format!("{boards}/my-board"), json!({ "name": "x" })).await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            delete(&format!("{boards}/my-board")).await,
+            (400, json!({ "detail": "board 'my-board' does not exist" }))
+        );
+        assert!(
+            !home.join("kanban/boards/my-board/kanban.db").exists(),
+            "archived board never reopened"
+        );
+
+        // Removal errors come from the lifecycle layer verbatim.
+        assert_eq!(
+            delete(&format!("{boards}/default")).await,
+            (
+                400,
+                json!({ "detail": "the 'default' board cannot be removed" })
+            )
+        );
+        let (status, _) = delete(&format!("{boards}/wd?delete=maybe")).await;
+        assert_eq!(status, 422);
+        let (status, body) = delete(&format!("{boards}/wd?delete=true")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["result"],
+            json!({ "slug": "wd", "action": "deleted", "new_path": "" })
+        );
+        assert!(!home.join("kanban/boards/wd").exists());
+
+        // Recreating an archived slug starts from an empty database.
+        let (status, body) = post(&boards, Some(json!({ "slug": "my-board" }))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(task_count(&my_db), 0);
     }
 }
