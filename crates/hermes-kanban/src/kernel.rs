@@ -85,6 +85,16 @@ fn canonical_assignee(a: Option<&str>) -> Option<String> {
     a.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
 }
 
+/// Reclaim reason a dashboard reassignment records when the caller
+/// gives none (Python `reassign_task`).
+const DEFAULT_REASSIGN_REASON: &str = "reassign";
+
+/// A worker holds this task right now: assignment must not change
+/// under it without a reclaim first.
+fn is_claimed_running(task: &Task) -> bool {
+    task.claim_lock.is_some() && task.status == TaskStatus::Running
+}
+
 /// Validate a completion contract: `local-only`, `OWNER/REPO`, or an
 /// exact `https://github.com/OWNER/REPO/pull/N` URL (Python
 /// `validate_contract`). Returns the normalized stored form.
@@ -1507,6 +1517,123 @@ impl crate::db::KanbanDb {
     }
 }
 
+/// Operator reclaim inside the caller's write transaction (shared by
+/// [`KanbanDb::reclaim_task`], [`KanbanDb::reclaim_dashboard_run`]
+/// and [`KanbanDb::reassign_dashboard_task`]). With `expected_run`,
+/// refuses (`Ok(false)`) unless `tasks.current_run_id` is that run
+/// and the run row is open and owned by `task_id`. On success: the
+/// run's retry phase is restored, the claim and worker fields are
+/// cleared, the failure streak is reset, the run closes `reclaimed`
+/// and a `reclaimed` event is appended.
+fn reclaim_in(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    expected_run: Option<i64>,
+    reason: Option<&str>,
+    now: i64,
+) -> KanbanResult<bool> {
+    let Some(cur) = load_task(tx, task_id)? else {
+        return Ok(false);
+    };
+    if cur.status != TaskStatus::Running && cur.claim_lock.is_none() {
+        return Ok(false);
+    }
+    if let Some(expected) = expected_run {
+        if cur.current_run_id != Some(expected) {
+            return Ok(false);
+        }
+        let open_and_owned = tx
+            .query_row(
+                "SELECT 1 FROM task_runs WHERE id = ?1 AND task_id = ?2 AND ended_at IS NULL",
+                rusqlite::params![expected, task_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !open_and_owned {
+            return Ok(false);
+        }
+    }
+    let prev_lock = cur.claim_lock.clone();
+    let retry = retry_status_for_run(tx, task_id, cur.current_run_id)?;
+    let n = tx.execute(
+        "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
+            worker_pid = NULL, worker_started_at = NULL, \
+            consecutive_failures = 0, last_failure_error = NULL \
+         WHERE id = ?2 AND status IN ('running', 'ready', 'blocked') \
+           AND claim_lock IS ?3 AND current_run_id IS ?4",
+        rusqlite::params![retry.as_str(), task_id, prev_lock, cur.current_run_id],
+    )?;
+    if n != 1 {
+        return Ok(false);
+    }
+    let lock_text = prev_lock.as_deref().unwrap_or("None");
+    let error = match reason {
+        Some(r) if !r.trim().is_empty() => format!("manual_reclaim: {r}"),
+        _ => format!("manual_reclaim lock={lock_text}"),
+    };
+    let run_id = end_run(
+        tx,
+        task_id,
+        &EndRun {
+            status: Some("reclaimed"),
+            error: Some(&error),
+            metadata: Some(json!({"manual": true})),
+            ..EndRun::new("reclaimed", now)
+        },
+    )?;
+    append_event(
+        tx,
+        task_id,
+        "reclaimed",
+        Some(json!({
+            "manual": true,
+            "reason": reason,
+            "prev_lock": prev_lock,
+            "retry_status": retry.as_str(),
+        })),
+        run_id,
+        now,
+    )?;
+    Ok(true)
+}
+
+/// Assignment mutation inside the caller's write transaction (shared
+/// by [`KanbanDb::assign_task`] and
+/// [`KanbanDb::reassign_dashboard_task`]): `profile` is already
+/// canonical; a changed assignee resets the failure streak; always
+/// audits `assigned` with the previous assignee. The running-claim
+/// guard is the caller's, because the two callers answer it
+/// differently.
+fn assign_in(
+    tx: &Transaction<'_>,
+    cur: &Task,
+    profile: Option<&str>,
+    now: i64,
+) -> KanbanResult<()> {
+    if cur.assignee.as_deref() != profile {
+        tx.execute(
+            "UPDATE tasks SET assignee = ?1, consecutive_failures = 0, \
+                last_failure_error = NULL WHERE id = ?2",
+            rusqlite::params![profile, cur.id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE tasks SET assignee = ?1 WHERE id = ?2",
+            rusqlite::params![profile, cur.id],
+        )?;
+    }
+    append_event(
+        tx,
+        &cur.id,
+        "assigned",
+        Some(json!({"assignee": profile, "from": cur.assignee})),
+        None,
+        now,
+    )?;
+    Ok(())
+}
+
 /// What one `parent -> child` edge write did.
 struct LinkedEdge {
     /// The edge row was newly inserted.
@@ -1758,33 +1885,13 @@ impl crate::db::KanbanDb {
             let Some(cur) = load_task(tx, task_id)? else {
                 return Ok(false);
             };
-            if cur.claim_lock.is_some() && cur.status == TaskStatus::Running {
+            if is_claimed_running(&cur) {
                 return Err(KanbanError::InvalidInput(format!(
                     "cannot reassign {task_id}: currently running (claimed). \
                      Wait for completion or reclaim the stale lock first."
                 )));
             }
-            let changed = cur.assignee != profile;
-            if changed {
-                tx.execute(
-                    "UPDATE tasks SET assignee = ?1, consecutive_failures = 0, \
-                        last_failure_error = NULL WHERE id = ?2",
-                    rusqlite::params![profile, task_id],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE tasks SET assignee = ?1 WHERE id = ?2",
-                    rusqlite::params![profile, task_id],
-                )?;
-            }
-            append_event(
-                tx,
-                task_id,
-                "assigned",
-                Some(json!({"assignee": profile, "from": cur.assignee})),
-                None,
-                now,
-            )?;
+            assign_in(tx, &cur, profile.as_deref(), now)?;
             Ok(true)
         })
     }
@@ -3591,75 +3698,80 @@ impl crate::db::KanbanDb {
     /// Operator reclaim regardless of TTL (Python `reclaim_task`,
     /// minus worker termination — this kernel never signals
     /// processes): CAS on the previous claim lock restores the
-    /// run's retry phase, closes the run `reclaimed`, then resets
-    /// the failure counter in its own transaction. `Ok(false)`
-    /// when not running / nothing claimed.
+    /// run's retry phase, closes the run `reclaimed` and resets the
+    /// failure counter, all in one transaction. `Ok(false)` when
+    /// not running / nothing claimed.
     pub fn reclaim_task(
         &self,
         task_id: &str,
         reason: Option<&str>,
         now: i64,
     ) -> KanbanResult<bool> {
-        let landed = self.write_txn(|tx| {
+        self.write_txn(|tx| reclaim_in(tx, task_id, None, reason, now))
+    }
+
+    /// Dashboard reclaim fenced on the run the operator saw. With
+    /// `expected_run`, the reclaim lands only while
+    /// `tasks.current_run_id` is that run and the run is still open
+    /// and owned by `task_id`; a stale click after the task moved on
+    /// to a replacement worker is `Ok(false)` and leaves the
+    /// replacement's lock, run and failure streak untouched. `None`
+    /// reclaims whatever is current, exactly like
+    /// [`Self::reclaim_task`]. The status/lock update, the run close,
+    /// the `reclaimed` audit and the failure-counter reset share one
+    /// transaction, so a concurrent new worker's failure can never
+    /// be wiped by a reset that lands after it. Never signals a
+    /// process: the old worker observes lease loss through its
+    /// heartbeat, and the run-id fence refuses its late result.
+    pub fn reclaim_dashboard_run(
+        &self,
+        task_id: &str,
+        expected_run: Option<i64>,
+        reason: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        self.write_txn(|tx| reclaim_in(tx, task_id, expected_run, reason, now))
+    }
+
+    /// Dashboard reassignment (Python `reassign_task`, minus worker
+    /// termination). `reclaim_first` reclaims a running task's
+    /// current claim (reason defaults to `reassign`; a task that is
+    /// not running is not reclaimed) and assigns in the same
+    /// transaction, so no worker can claim under the old assignee
+    /// in between. Without it, a task running under a claim is
+    /// `Ok(false)` and nothing changes; a missing task is
+    /// `Ok(false)`. The assignment reuses [`Self::assign_task`]'s
+    /// normalization, `assigned` audit and changed-assignee failure
+    /// reset.
+    pub fn reassign_dashboard_task(
+        &self,
+        task_id: &str,
+        assignee: Option<&str>,
+        reclaim_first: bool,
+        reason: Option<&str>,
+        now: i64,
+    ) -> KanbanResult<bool> {
+        let profile = canonical_assignee(assignee);
+        let reason = match reason {
+            Some(r) if !r.trim().is_empty() => r,
+            _ => DEFAULT_REASSIGN_REASON,
+        };
+        self.write_txn(|tx| {
+            let Some(before) = load_task(tx, task_id)? else {
+                return Ok(false);
+            };
+            if reclaim_first && before.status == TaskStatus::Running {
+                reclaim_in(tx, task_id, None, Some(reason), now)?;
+            }
             let Some(cur) = load_task(tx, task_id)? else {
                 return Ok(false);
             };
-            if cur.status != TaskStatus::Running && cur.claim_lock.is_none() {
+            if is_claimed_running(&cur) {
                 return Ok(false);
             }
-            let prev_lock = cur.claim_lock.clone();
-            let retry = retry_status_for_run(tx, task_id, cur.current_run_id)?;
-            let n = tx.execute(
-                "UPDATE tasks SET status = ?1, claim_lock = NULL, claim_expires = NULL, \
-                    worker_pid = NULL, worker_started_at = NULL \
-                 WHERE id = ?2 AND status IN ('running', 'ready', 'blocked') \
-                   AND claim_lock IS ?3",
-                rusqlite::params![retry.as_str(), task_id, prev_lock],
-            )?;
-            if n != 1 {
-                return Ok(false);
-            }
-            let lock_text = prev_lock.as_deref().unwrap_or("None");
-            let error = match reason {
-                Some(r) if !r.trim().is_empty() => format!("manual_reclaim: {r}"),
-                _ => format!("manual_reclaim lock={lock_text}"),
-            };
-            let run_id = end_run(
-                tx,
-                task_id,
-                &EndRun {
-                    status: Some("reclaimed"),
-                    error: Some(&error),
-                    metadata: Some(json!({"manual": true})),
-                    ..EndRun::new("reclaimed", now)
-                },
-            )?;
-            append_event(
-                tx,
-                task_id,
-                "reclaimed",
-                Some(json!({
-                    "manual": true,
-                    "reason": reason,
-                    "prev_lock": prev_lock,
-                    "retry_status": retry.as_str(),
-                })),
-                run_id,
-                now,
-            )?;
+            assign_in(tx, &cur, profile.as_deref(), now)?;
             Ok(true)
-        })?;
-        if landed {
-            let _ = self.write_txn(|tx| {
-                tx.execute(
-                    "UPDATE tasks SET consecutive_failures = 0, last_failure_error = NULL \
-                     WHERE id = ?1",
-                    [task_id],
-                )?;
-                Ok(())
-            });
-        }
-        Ok(landed)
+        })
     }
 
     /// Edit whitelisted fields (Python `edit_task`): `title`/`body`/

@@ -2680,3 +2680,215 @@ fn dashboard_link_distinguishes_added_from_gated() {
         Err(KanbanError::UnknownParent { .. })
     ));
 }
+
+#[test]
+fn dashboard_stale_run_cannot_reclaim_replacement() {
+    let (_dir, db, _path) = open_temp();
+    let t = db.create_task(&spec("fenced"), T0).expect("create");
+
+    // Worker A claims; the dashboard reclaims exactly run A.
+    let a = db
+        .claim_task(&t.id, Some("wa"), 600, None, T0)
+        .expect("claim a")
+        .expect("won a");
+    assert!(
+        db.reclaim_dashboard_run(&t.id, Some(a.run_id), Some("stuck"), T0 + 1)
+            .expect("reclaim a")
+    );
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Ready);
+    assert!(loaded.claim_lock.is_none() && loaded.current_run_id.is_none());
+    let run_a = db
+        .list_runs(&t.id)
+        .expect("runs")
+        .into_iter()
+        .find(|r| r.id == a.run_id)
+        .expect("run a");
+    assert_eq!(run_a.status, "reclaimed");
+    assert_eq!(run_a.error.as_deref(), Some("manual_reclaim: stuck"));
+    let evs = event_payload(&db, &t.id, "reclaimed");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["manual"], true);
+    assert_eq!(evs[0]["reason"], "stuck");
+    assert_eq!(evs[0]["prev_lock"], a.claim_lock.as_str());
+    assert_eq!(evs[0]["retry_status"], "ready");
+
+    // Worker B claims and fails; worker C replaces it. The failure
+    // streak belongs to the replacement and must survive stale clicks.
+    let b = db
+        .claim_task(&t.id, Some("wb"), 600, None, T0 + 2)
+        .expect("claim b")
+        .expect("won b");
+    db.fail_task(&t.id, Some(b.run_id), "boom", 10, T0 + 3)
+        .expect("fail b");
+    let c = db
+        .claim_task(&t.id, Some("wc"), 600, None, T0 + 4)
+        .expect("claim c")
+        .expect("won c");
+    assert_eq!(
+        db.get_task(&t.id)
+            .expect("get")
+            .expect("present")
+            .consecutive_failures,
+        1
+    );
+
+    // Stale A (reclaimed) and stale B (ended) are refused; C keeps
+    // its lock, run, status and failure streak; nothing is audited.
+    let events_before = db.list_events(&t.id).expect("events").len();
+    for stale in [a.run_id, b.run_id, c.run_id + 1000] {
+        assert!(
+            !db.reclaim_dashboard_run(&t.id, Some(stale), Some("stale"), T0 + 5)
+                .expect("stale reclaim")
+        );
+    }
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Running);
+    assert_eq!(loaded.claim_lock.as_deref(), Some(c.claim_lock.as_str()));
+    assert_eq!(loaded.current_run_id, Some(c.run_id));
+    assert_eq!(loaded.consecutive_failures, 1);
+    assert_eq!(db.list_events(&t.id).expect("events").len(), events_before);
+    let run_c = db
+        .list_runs(&t.id)
+        .expect("runs")
+        .into_iter()
+        .find(|r| r.id == c.run_id)
+        .expect("run c");
+    assert!(run_c.ended_at.is_none());
+    // C's heartbeat still lands under its own lock.
+    assert!(
+        db.record_heartbeat(&t.id, &c.claim_lock, T0 + 6)
+            .expect("hb c")
+    );
+
+    // Missing task is false, never an error.
+    assert!(
+        !db.reclaim_dashboard_run("t_missing", Some(c.run_id), None, T0 + 6)
+            .expect("missing")
+    );
+
+    // The exact replacement run reclaims, ends C and clears the
+    // streak in the same transaction.
+    assert!(
+        db.reclaim_dashboard_run(&t.id, Some(c.run_id), None, T0 + 7)
+            .expect("reclaim c")
+    );
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Ready);
+    assert!(loaded.claim_lock.is_none() && loaded.current_run_id.is_none());
+    assert_eq!(loaded.consecutive_failures, 0);
+    assert!(loaded.last_failure_error.is_none());
+    let run_c = db
+        .list_runs(&t.id)
+        .expect("runs")
+        .into_iter()
+        .find(|r| r.id == c.run_id)
+        .expect("run c");
+    assert_eq!(run_c.status, "reclaimed");
+    assert_eq!(
+        run_c.error.as_deref(),
+        Some(format!("manual_reclaim lock={}", c.claim_lock).as_str())
+    );
+    assert!(
+        !db.record_heartbeat(&t.id, &c.claim_lock, T0 + 8)
+            .expect("hb after reclaim")
+    );
+    assert_eq!(event_payload(&db, &t.id, "reclaimed").len(), 2);
+}
+
+#[test]
+fn dashboard_reassign_claim_is_atomic() {
+    let (_dir, db, _path) = open_temp();
+    let mut s = spec("reassign me");
+    s.assignee = Some("dev".into());
+    let t = db.create_task(&s, T0).expect("create");
+    let c1 = db
+        .claim_task(&t.id, Some("w1"), 600, None, T0)
+        .expect("claim 1")
+        .expect("won 1");
+    db.fail_task(&t.id, Some(c1.run_id), "boom", 10, T0 + 1)
+        .expect("fail 1");
+    let c2 = db
+        .claim_task(&t.id, Some("w2"), 600, None, T0 + 2)
+        .expect("claim 2")
+        .expect("won 2");
+
+    // Without reclaim_first a running claim is refused: false, no
+    // event, the worker keeps its claim and its failure streak.
+    let events_before = db.list_events(&t.id).expect("events").len();
+    assert!(
+        !db.reassign_dashboard_task(&t.id, Some("Other"), false, None, T0 + 3)
+            .expect("refused")
+    );
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Running);
+    assert_eq!(loaded.assignee.as_deref(), Some("dev"));
+    assert_eq!(loaded.claim_lock.as_deref(), Some(c2.claim_lock.as_str()));
+    assert_eq!(loaded.current_run_id, Some(c2.run_id));
+    assert_eq!(loaded.consecutive_failures, 1);
+    assert_eq!(db.list_events(&t.id).expect("events").len(), events_before);
+
+    // With reclaim_first the reclaim and the assignment land together.
+    assert!(
+        db.reassign_dashboard_task(&t.id, Some("  Other "), true, None, T0 + 4)
+            .expect("reassign")
+    );
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.status, TaskStatus::Ready);
+    assert_eq!(loaded.assignee.as_deref(), Some("other"));
+    assert!(loaded.claim_lock.is_none() && loaded.current_run_id.is_none());
+    assert_eq!(loaded.consecutive_failures, 0);
+    let run = db
+        .list_runs(&t.id)
+        .expect("runs")
+        .into_iter()
+        .find(|r| r.id == c2.run_id)
+        .expect("run 2");
+    assert_eq!(run.status, "reclaimed");
+    assert_eq!(run.error.as_deref(), Some("manual_reclaim: reassign"));
+    let events = db.list_events(&t.id).expect("events");
+    let tail: Vec<&str> = events[events_before..]
+        .iter()
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert_eq!(tail, ["reclaimed", "assigned"]);
+    let reclaimed = event_payload(&db, &t.id, "reclaimed");
+    assert_eq!(reclaimed[0]["reason"], "reassign");
+    let assigned = event_payload(&db, &t.id, "assigned");
+    assert_eq!(assigned.last().expect("assigned")["assignee"], "other");
+    assert_eq!(assigned.last().expect("assigned")["from"], "dev");
+
+    // Idle task: reclaim_first is harmless; an explicit reason is kept
+    // only when something was reclaimed. Unassign works, missing is false.
+    assert!(
+        db.reassign_dashboard_task(&t.id, None, true, Some("idle"), T0 + 5)
+            .expect("unassign idle")
+    );
+    let loaded = db.get_task(&t.id).expect("get").expect("present");
+    assert_eq!(loaded.assignee, None);
+    assert_eq!(loaded.status, TaskStatus::Ready);
+    assert_eq!(event_payload(&db, &t.id, "reclaimed").len(), 1);
+    assert!(
+        !db.reassign_dashboard_task("t_missing", Some("x"), true, None, T0 + 5)
+            .expect("missing")
+    );
+
+    // Unchanged assignee keeps the failure streak (assign_task's rule).
+    let c3 = db
+        .claim_task(&t.id, Some("w3"), 600, None, T0 + 6)
+        .expect("claim 3")
+        .expect("won 3");
+    db.fail_task(&t.id, Some(c3.run_id), "boom again", 10, T0 + 7)
+        .expect("fail 3");
+    assert!(
+        db.reassign_dashboard_task(&t.id, None, false, None, T0 + 8)
+            .expect("same assignee")
+    );
+    assert_eq!(
+        db.get_task(&t.id)
+            .expect("get")
+            .expect("present")
+            .consecutive_failures,
+        1
+    );
+}
