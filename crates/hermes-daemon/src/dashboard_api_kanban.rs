@@ -69,6 +69,7 @@ pub mod profiles;
 pub mod read;
 pub mod runs;
 pub mod transfer;
+pub mod triage;
 pub mod wire;
 
 use crate::dashboard_api::{DashboardState, profile_home, read_config_file};
@@ -365,6 +366,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(profiles::routes())
         .merge(orchestration::routes())
         .merge(estimate::routes())
+        .merge(triage::routes())
 }
 
 #[cfg(test)]
