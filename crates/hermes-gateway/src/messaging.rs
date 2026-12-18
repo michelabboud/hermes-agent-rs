@@ -264,6 +264,61 @@ pub fn chat_key(
     parts.join(":")
 }
 
+/// Length of one scalar in the unit a platform limit counts.
+fn scalar_units(ch: char, utf16: bool) -> usize {
+    if utf16 { ch.len_utf16() } else { 1 }
+}
+
+/// Split plain `text` into pieces of at most `limit` units, rejoining
+/// losslessly (`parts.concat() == text`).
+///
+/// Units are Unicode scalars, or UTF-16 code units when `utf16` is set
+/// (see [`Limits::utf16`]). A piece breaks after the last newline that
+/// fits the budget, else after the last space, else at the last scalar
+/// boundary that fits; the delimiter stays at the end of the piece it
+/// closes, so nothing is dropped or invented. A scalar, and therefore a
+/// UTF-16 surrogate pair, is never divided.
+///
+/// No piece is empty. Empty input and a `limit` below two units yield
+/// no parts: two is the smallest budget that holds every scalar in both
+/// counting modes. The caller treats a nonempty input that produced no
+/// parts as an error, and enforces any [`Limits::max_parts`] cap itself
+/// (Telegram sends the whole text as a `response.md` upload instead).
+/// This splits plain text only; it does not understand markup.
+pub fn chunks(text: &str, limit: usize, utf16: bool) -> Vec<String> {
+    if limit < 2 {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        // `fit` is the byte length of the longest prefix within budget.
+        let mut used = 0usize;
+        let mut fit = rest.len();
+        for (index, ch) in rest.char_indices() {
+            used += scalar_units(ch, utf16);
+            if used > limit {
+                fit = index;
+                break;
+            }
+        }
+        if fit == rest.len() {
+            parts.push(rest.to_owned());
+            break;
+        }
+        // `limit >= 2` guarantees at least one scalar fits, so `fit > 0`.
+        let window = &rest[..fit];
+        let cut = window
+            .rfind('\n')
+            .or_else(|| window.rfind(' '))
+            .map_or(fit, |at| at + 1);
+        let (piece, tail) = rest.split_at(cut);
+        parts.push(piece.to_owned());
+        rest = tail;
+    }
+    parts
+}
+
 /// SHA-256 fingerprint of the serialised legacy message, used only
 /// when the provider supplied no usable message id.
 fn fallback_event_id(msg: &InboundMessage) -> String {
@@ -339,6 +394,101 @@ mod tests {
             callback: None,
             bot: false,
         }
+    }
+
+    /// Length of `s` in the unit `chunks` counts.
+    fn units(s: &str, utf16: bool) -> usize {
+        if utf16 {
+            s.encode_utf16().count()
+        } else {
+            s.chars().count()
+        }
+    }
+
+    /// Assert the contract every split must keep: lossless rejoin, no
+    /// empty piece, every piece within budget.
+    fn assert_split(input: &str, limit: usize, utf16: bool) -> Vec<String> {
+        let parts = chunks(input, limit, utf16);
+        assert_eq!(parts.concat(), input, "rejoin differs (limit {limit})");
+        for part in &parts {
+            assert!(!part.is_empty(), "empty piece (limit {limit})");
+            assert!(
+                units(part, utf16) <= limit,
+                "piece of {} units exceeds {limit}",
+                units(part, utf16)
+            );
+        }
+        parts
+    }
+
+    #[test]
+    fn chunks_emoji() {
+        // Newlines: the split prefers the last newline inside the budget.
+        let lines = format!("{}\n{}\n{}", "a".repeat(30), "b".repeat(30), "c".repeat(30));
+        let parts = assert_split(&lines, 64, true);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].ends_with('\n'));
+
+        // 4095 ASCII plus one emoji: 4097 UTF-16 units, so the pair
+        // must move whole into the second piece.
+        let edge = format!("{}😀", "a".repeat(4095));
+        let parts = assert_split(&edge, 4096, true);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], "a".repeat(4095));
+        assert_eq!(parts[1], "😀");
+        // Counting scalars instead, the same text fits in one piece.
+        assert_eq!(assert_split(&edge, 4096, false).len(), 1);
+
+        // 8193 ASCII has no delimiter: hard splits at the budget.
+        let long = "a".repeat(8193);
+        let parts = assert_split(&long, 4096, true);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            [4096, 4096, 1]
+        );
+    }
+
+    #[test]
+    fn chunks_prefers_newline_then_space() {
+        let text = "aaaa bbbb\ncccc dddd";
+        // Window "aaaa bbbb\nc" holds a newline: break after it.
+        assert_eq!(chunks(text, 11, false), ["aaaa bbbb\n", "cccc dddd"]);
+        // No newline in the window: break after the last space.
+        assert_eq!(chunks("aaaa bbbb cccc", 12, false), ["aaaa bbbb ", "cccc"]);
+        // Neither: hard split at the budget.
+        assert_eq!(chunks("abcdefgh", 3, false), ["abc", "def", "gh"]);
+        // Delimiters are preserved, including runs of them.
+        assert_split("a\n\n\n b  c\n", 3, false);
+    }
+
+    #[test]
+    fn chunks_never_split_scalar_or_surrogate_pair() {
+        let emoji = "😀".repeat(10);
+        // Budget 3 UTF-16 units holds one emoji (2 units), never 1.5.
+        let parts = assert_split(&emoji, 3, true);
+        assert_eq!(parts.len(), 10);
+        // Budget 2 is the smallest accepted: exactly one emoji each.
+        assert_eq!(assert_split(&emoji, 2, true).len(), 10);
+        // Scalar counting packs three per piece.
+        assert_eq!(assert_split(&emoji, 3, false).len(), 4);
+        // Mixed widths across many budgets stay lossless and in budget.
+        let mixed = "añ漢😀 x\n😀😀é漢 \u{10FFFF}z".repeat(7);
+        for limit in 2..40 {
+            for utf16 in [false, true] {
+                assert_split(&mixed, limit, utf16);
+            }
+        }
+    }
+
+    #[test]
+    fn chunks_degenerate_inputs_yield_no_parts() {
+        assert!(chunks("", 4096, true).is_empty());
+        assert!(chunks("hello", 0, false).is_empty());
+        assert!(chunks("hello", 1, false).is_empty());
+        assert!(chunks("😀", 1, true).is_empty());
+        assert_eq!(chunks("hello", 2, false), ["he", "ll", "o"]);
+        // Text that fits is one untouched piece.
+        assert_eq!(chunks("hi there", 4096, true), ["hi there"]);
     }
 
     #[test]
