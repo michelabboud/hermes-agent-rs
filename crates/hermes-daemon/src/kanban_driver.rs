@@ -17,7 +17,11 @@
 //! 3. `Dispatcher::tick` (recompute → reclaim expired leases →
 //!    recompute → claim → run → book) with the production
 //!    worker: a real deny-prompt-gated agent turn in session
-//!    `kanban-<task-id>`, lease heartbeat thread while the turn
+//!    `kanban-<board>-<task-id>-r<run-id>`, run as the claim's
+//!    assignee profile with its kanban tools bound to this board
+//!    (an unresolvable assignee, board grant or model setting is
+//!    booked as the exit-78 infrastructure refusal before any
+//!    turn starts), lease heartbeat thread while the turn
 //!    runs, and the Done gate — `done` books only when the typed
 //!    turn outcome satisfies completion (completed AND at
 //!    least one successful mutating tool; see
@@ -60,7 +64,8 @@ use std::time::Duration;
 
 use hermes_kanban::{
     DEFAULT_CLAIM_TTL_SECONDS, DEFAULT_FAILURE_LIMIT, DONE_GATE_REFUSAL, Dispatcher, KanbanDb,
-    KanbanWorkerIdentity, TickCaps, TickResult, WorkerContext, WorkerFn, WorkerOutcome, now_unix,
+    KanbanWorkerIdentity, TERMINAL_PROVIDER_EXIT_CODE, TickCaps, TickResult, WorkerContext,
+    WorkerFn, WorkerOutcome, now_unix,
 };
 
 use crate::ShutdownReceiver;
@@ -208,9 +213,11 @@ pub fn kanban_worker_identity(ctx: &WorkerContext) -> KanbanWorkerIdentity {
 /// Worker prompt from the kernel's capped `build_worker_context`
 /// (header, body, attachments, prior attempts, parent handoffs,
 /// comments — upstream worker-context parity) plus the driver-
-/// owned identity lines and the done protocol. Falls back to
-/// [`build_kanban_worker_prompt`] with an honest log line when
-/// the board cannot be opened or rendered.
+/// owned task/run identity lines and the done protocol. The claim
+/// lock is deliberately absent: the claim proof travels through the
+/// turn's bound kanban tool registry, never through text the model
+/// reads. Falls back to [`build_kanban_worker_prompt`] with an
+/// honest log line when the board cannot be opened or rendered.
 pub fn build_kanban_worker_prompt_for(db_path: &Path, ctx: &WorkerContext) -> String {
     match KanbanDb::open(db_path) {
         Ok(db) => match db.build_worker_context(&ctx.task_id, now_unix()) {
@@ -218,11 +225,10 @@ pub fn build_kanban_worker_prompt_for(db_path: &Path, ctx: &WorkerContext) -> St
                 let identity = kanban_worker_identity(ctx);
                 format!(
                     "{context}\nWorker identity (dispatcher grant): \
-                     HERMES_KANBAN_TASK={} HERMES_KANBAN_RUN_ID={} \
-                     HERMES_KANBAN_CLAIM_LOCK={}\n\n{}",
+                     HERMES_KANBAN_TASK={} HERMES_KANBAN_RUN_ID={}\n\
+                     Your kanban tools are already bound to this task's board and claim.\n\n{}",
                     identity.task_id,
                     identity.run_id.unwrap_or_default(),
-                    identity.claim_lock.as_deref().unwrap_or_default(),
                     KANBAN_DONE_PROTOCOL
                 )
             }
@@ -243,6 +249,150 @@ pub fn build_kanban_worker_prompt_for(db_path: &Path, ctx: &WorkerContext) -> St
             build_kanban_worker_prompt(ctx)
         }
     }
+}
+
+/// Per-task attachment directory inside a board directory (the
+/// dashboard's attachment store and the kanban tools share it).
+const BOARD_ATTACHMENTS_DIR: &str = "attachments";
+
+/// The slug of the board whose database the driver is ticking:
+/// `default` for `<home>/kanban.db`, `<slug>` for
+/// `<home>/kanban/boards/<slug>/kanban.db` with a well-formed slug.
+/// Anything else is not a board of this profile.
+fn board_slug_for_db(home: &Path, db_path: &Path) -> Result<String, String> {
+    use crate::kanban_boards::{BOARDS_DIR, DB_FILE, DEFAULT_BOARD, KANBAN_DIR, normalize_slug};
+    if db_path == home.join(DB_FILE) {
+        return Ok(DEFAULT_BOARD.to_owned());
+    }
+    let not_a_board = || {
+        format!(
+            "kanban database {} is not a board of profile home {}",
+            db_path.display(),
+            home.display()
+        )
+    };
+    if db_path.file_name().and_then(|n| n.to_str()) != Some(DB_FILE) {
+        return Err(not_a_board());
+    }
+    let slug_dir = db_path.parent().ok_or_else(not_a_board)?;
+    if slug_dir.parent() != Some(home.join(KANBAN_DIR).join(BOARDS_DIR).as_path()) {
+        return Err(not_a_board());
+    }
+    let raw = slug_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(not_a_board)?;
+    match normalize_slug(raw) {
+        Ok(Some(slug)) if slug == raw => Ok(slug),
+        _ => Err(not_a_board()),
+    }
+}
+
+/// The trusted board grant for one worker turn, derived only from
+/// the driver's own board path under the owner profile `home`:
+/// the path maps to a slug, the slug goes through the same checked
+/// selection the dashboard uses (`kanban_boards::board_for_slug`:
+/// no symlinks, published and unarchived named boards only), and
+/// the selected database must be exactly the one being ticked. The
+/// grant carries absolute paths (canonical database; attachment
+/// root under the canonical board directory, as the dashboard
+/// computes it), so tools never resolve against the process cwd.
+fn worker_board_grant(
+    home: &Path,
+    db_path: &Path,
+) -> Result<hermes_tools::KanbanWorkerBoard, String> {
+    let slug = board_slug_for_db(home, db_path)?;
+    let board = crate::kanban_boards::board_for_slug(home, &slug)
+        .map_err(|error| format!("kanban board '{slug}' refused for a worker grant: {error}"))?;
+    if board.db != db_path {
+        return Err(format!(
+            "kanban board '{slug}' selection does not match the ticked database {}",
+            db_path.display()
+        ));
+    }
+    let db = std::fs::canonicalize(&board.db).map_err(|error| {
+        format!(
+            "kanban board '{slug}' database {} cannot be resolved: {error}",
+            board.db.display()
+        )
+    })?;
+    let dir = match std::fs::canonicalize(&board.dir) {
+        Ok(dir) => dir,
+        // The default board's directory is created on first
+        // attachment; its configured path is the root until then.
+        Err(error) if error.kind() == ErrorKind::NotFound => board.dir.clone(),
+        Err(error) => {
+            return Err(format!(
+                "kanban board '{slug}' directory {} cannot be resolved: {error}",
+                board.dir.display()
+            ));
+        }
+    };
+    if !dir.is_absolute() {
+        return Err(format!(
+            "kanban board '{slug}' directory {} is not absolute",
+            dir.display()
+        ));
+    }
+    Ok(hermes_tools::KanbanWorkerBoard {
+        slug,
+        db_path: db,
+        attachments_root: dir.join(BOARD_ATTACHMENTS_DIR),
+    })
+}
+
+/// The card's model settings, captured once when the worker admits
+/// its claimed run (upstream per-task `model_override`,
+/// `provider_override`, `reasoning_effort`). The returned copy is
+/// what the turn uses to the end: a dashboard edit afterwards only
+/// affects a future run. `None` when the card sets nothing.
+fn capture_turn_overrides(
+    task: &hermes_kanban::Task,
+) -> Option<hermes_agent::turn_factory::KanbanTurnOverrides> {
+    let overrides = hermes_agent::turn_factory::KanbanTurnOverrides {
+        model: task.model_override.clone(),
+        provider: task.provider_override.clone(),
+        reasoning_effort: task.reasoning_effort.clone(),
+    };
+    (overrides != hermes_agent::turn_factory::KanbanTurnOverrides::default()).then_some(overrides)
+}
+
+/// The profile a claimed run executes as (upstream spawns the
+/// worker under `-p <assignee>`): the board owner when the claim
+/// carries no assignee or names the owner, otherwise the daemon
+/// profile with exactly that name, from the same symlink-checked
+/// enumeration the driver ticks. Its config and secrets build the
+/// transport; the board stays the owner's. An assignee that names
+/// no profile is unresolved configuration.
+fn select_assignee_profile(
+    owner: &ProfileInfo,
+    python_root: Option<&Path>,
+    assignee: Option<&str>,
+) -> Result<ProfileInfo, String> {
+    let Some(name) = assignee.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(owner.clone());
+    };
+    if name == owner.name {
+        return Ok(owner.clone());
+    }
+    enumerate_profiles(&owner.root, python_root)
+        .into_iter()
+        .find(|profile| profile.name == name)
+        .ok_or_else(|| {
+            format!(
+                "kanban task assignee '{name}' names no profile under this daemon; its transport configuration cannot be loaded"
+            )
+        })
+}
+
+/// Everything a production worker turn needs, settled before the
+/// turn starts: the profile it runs as and that profile's secrets,
+/// the owner's board grant, and the card settings captured now.
+struct WorkerAdmission {
+    assignee: ProfileInfo,
+    secrets: hermes_agent::turn_factory::ProfileSecrets,
+    board: hermes_tools::KanbanWorkerBoard,
+    overrides: Option<hermes_agent::turn_factory::KanbanTurnOverrides>,
 }
 
 /// Host-plumbing env names a kanban worker may inherit from the
@@ -493,15 +643,21 @@ fn production_worker_outcome(
 }
 
 /// Production worker: one real unattended agent turn per claimed
-/// task, deny-prompt gated, in session `kanban-<task-id>`, with
-/// a heartbeat thread renewing the claim lease while the turn
-/// runs (a second `KanbanDb` handle; WAL-safe).
+/// task, deny-prompt gated, in session
+/// `kanban-<board>-<task-id>-r<run-id>`, run as the claim's assignee
+/// profile with kanban tools bound to the ticked board, with a
+/// heartbeat thread renewing the claim lease while the turn runs (a
+/// second `KanbanDb` handle; WAL-safe).
 pub struct ProductionKanbanWorker {
     info: ProfileInfo,
     db_path: PathBuf,
     /// Process env captured once at daemon startup; this
     /// profile's `.env` layer resolves against it per turn.
     env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    /// The driver's Python-live root, for enumerating the profile
+    /// a claimed run's assignee names (the `default` profile reads
+    /// its model and `.env` from it when diverted).
+    python_root: Option<PathBuf>,
     /// Driver-owned in-flight slot (cancellation + fenced
     /// crash booking); `None` only for workers built outside
     /// a driver, whose turns still honour lease-loss
@@ -559,6 +715,69 @@ fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 impl ProductionKanbanWorker {
+    /// Settle everything the turn depends on before it starts (and
+    /// before the run is registered or a heartbeat runs): the owner's
+    /// board grant, the card settings captured now, the assignee
+    /// profile and a configuration preflight of its transport. An
+    /// unresolvable grant, assignee or configuration is the typed
+    /// infrastructure refusal (exit 78, sticky block); a board read
+    /// failure is an ordinary counted failure.
+    fn admit(&self, ctx: &WorkerContext) -> Result<WorkerAdmission, WorkerOutcome> {
+        let refuse = |error: String| {
+            eprintln!(
+                "hermes-agent gateway: kanban: task {} run {} refused before worker start: {error}",
+                ctx.task_id, ctx.run_id
+            );
+            WorkerOutcome::Failed {
+                error,
+                exit_code: Some(TERMINAL_PROVIDER_EXIT_CODE),
+            }
+        };
+        let board = worker_board_grant(&self.info.home, &self.db_path).map_err(refuse)?;
+        let task = KanbanDb::open_existing(&board.db_path)
+            .and_then(|db| db.get_task(&ctx.task_id))
+            .map_err(|error| WorkerOutcome::Failed {
+                error: format!(
+                    "cannot read task {} from board '{}' before worker start: {error}",
+                    ctx.task_id, board.slug
+                ),
+                exit_code: None,
+            })?
+            .ok_or_else(|| WorkerOutcome::Failed {
+                error: format!(
+                    "task {} is no longer on board '{}' at worker start",
+                    ctx.task_id, board.slug
+                ),
+                exit_code: None,
+            })?;
+        let overrides = capture_turn_overrides(&task);
+        let assignee = select_assignee_profile(
+            &self.info,
+            self.python_root.as_deref(),
+            ctx.assignee.as_deref(),
+        )
+        .map_err(refuse)?;
+        let secrets = assignee.secrets(&self.env_snapshot);
+        hermes_agent::turn_factory::kanban_turn_preflight(
+            &assignee.home,
+            assignee.python_root.as_deref(),
+            &secrets,
+            overrides.as_ref(),
+        )
+        .map_err(|error| {
+            refuse(format!(
+                "kanban worker configuration of profile '{}' is unresolved: {error}",
+                assignee.name
+            ))
+        })?;
+        Ok(WorkerAdmission {
+            assignee,
+            secrets,
+            board,
+            overrides,
+        })
+    }
+
     fn spawn_heartbeat(
         db_path: PathBuf,
         task_id: String,
@@ -685,6 +904,15 @@ impl WorkerFn for ProductionKanbanWorker {
                 }
             }
         }
+        let WorkerAdmission {
+            assignee,
+            secrets,
+            board,
+            overrides,
+        } = match self.admit(ctx) {
+            Ok(admission) => admission,
+            Err(refusal) => return refusal,
+        };
         // Register the in-flight run before the turn starts so
         // the driver can cancel it (shutdown) and settle it
         // (panic/grace expiry) even if this thread dies. The
@@ -712,21 +940,33 @@ impl WorkerFn for ProductionKanbanWorker {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
-        let secrets = self.info.secrets(&self.env_snapshot);
+        // The claimed run's grant reaches the kanban tools through
+        // the bound registry; the stable per-run session keeps one
+        // board's run apart from another board's same task id.
+        let identity = kanban_worker_identity(ctx);
+        let resolver: hermes_agent::turn_factory::KanbanWorkerIdentityResolver =
+            Arc::new(move || Some(identity.clone()));
+        let session_id = format!("kanban-{}-{}-r{}", board.slug, ctx.task_id, ctx.run_id);
         let outcome = match runtime {
-            Ok(runtime) => {
-                runtime.block_on(hermes_agent::turn_factory::run_unattended_turn_cancellable(
-                    &self.info.home,
-                    &self.info.name,
-                    self.info.python_root.as_deref(),
+            Ok(runtime) => runtime.block_on(
+                hermes_agent::turn_factory::run_unattended_turn_bound_to_kanban(
+                    &assignee.home,
+                    &assignee.name,
+                    assignee.python_root.as_deref(),
                     &secrets,
-                    &self.info.skills_roots(),
-                    &format!("kanban-{}", ctx.task_id),
+                    &assignee.skills_roots(),
+                    &session_id,
                     &build_kanban_worker_prompt_for(&self.db_path, ctx),
                     "kanban",
                     cancel,
-                ))
-            }
+                    &board,
+                    resolver,
+                    // No per-task workspace is computed here: the
+                    // registry keeps the daemon's working directory.
+                    None,
+                    overrides.as_ref(),
+                ),
+            ),
             Err(error) => Err(format!("cannot build worker runtime: {error}")),
         };
         let outcome = production_worker_outcome(outcome);
@@ -755,7 +995,7 @@ pub fn production_worker_factory() -> Arc<KanbanWorkerFactory> {
 pub fn production_worker_factory_with_env_snapshot(
     env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
 ) -> Arc<KanbanWorkerFactory> {
-    production_worker_factory_with_slot(env_snapshot, Arc::new(KanbanWorkerSlot::new()))
+    production_worker_factory_with_slot(env_snapshot, Arc::new(KanbanWorkerSlot::new()), None)
 }
 
 /// Production worker factory whose workers register their
@@ -764,9 +1004,15 @@ pub fn production_worker_factory_with_env_snapshot(
 /// the factory above gives workers a private slot no driver
 /// can settle from, leaving shutdown/panic settlement to
 /// lease expiry.
+///
+/// `python_root` is the driver's Python-live root, used when a
+/// run's assignee names another profile; factories built outside a
+/// driver pass `None`, so an assignee resolved there reads only its
+/// own profile home.
 fn production_worker_factory_with_slot(
     env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
     slot: Arc<KanbanWorkerSlot>,
+    python_root: Option<PathBuf>,
 ) -> Arc<KanbanWorkerFactory> {
     Arc::new(
         move |info: &ProfileInfo, db_path: &Path| -> Arc<dyn WorkerFn> {
@@ -774,6 +1020,7 @@ fn production_worker_factory_with_slot(
                 info: info.clone(),
                 db_path: db_path.to_path_buf(),
                 env_snapshot: env_snapshot.clone(),
+                python_root: python_root.clone(),
                 slot: Some(slot.clone()),
             })
         },
@@ -838,8 +1085,12 @@ impl KanbanDriver {
         let slot = Arc::new(KanbanWorkerSlot::new());
         Self {
             root,
-            python_root,
-            factory: production_worker_factory_with_slot(env_snapshot.clone(), slot.clone()),
+            python_root: python_root.clone(),
+            factory: production_worker_factory_with_slot(
+                env_snapshot.clone(),
+                slot.clone(),
+                python_root,
+            ),
             env_snapshot,
             skip_preflight: false,
             slot,
@@ -1483,6 +1734,135 @@ mod tests {
         assert!(prompt.contains("HERMES_KANBAN_TASK="), "{prompt}");
         assert!(prompt.contains("HERMES_KANBAN_RUN_ID=3"), "{prompt}");
         assert!(prompt.contains(KANBAN_DONE_PROTOCOL), "{prompt}");
+        // The claim proof travels through the bound tool registry,
+        // never through prompt text.
+        assert!(!prompt.contains("lock-1"), "{prompt}");
+        assert!(!prompt.contains("CLAIM_LOCK"), "{prompt}");
+    }
+
+    #[test]
+    fn worker_board_grant_comes_from_checked_board_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        seed_task(&home, "default card");
+        let grant = worker_board_grant(&home, &home.join("kanban.db")).expect("default grant");
+        assert_eq!(grant.slug, "default");
+        assert_eq!(grant.db_path, home.join("kanban.db"));
+        assert_eq!(
+            grant.attachments_root,
+            home.join("kanban").join("attachments")
+        );
+
+        let ops = home.join("kanban").join("boards").join("ops");
+        std::fs::create_dir_all(&ops).unwrap();
+        std::fs::write(ops.join("board.json"), "{}").unwrap();
+        KanbanDb::open(&ops.join("kanban.db")).unwrap();
+        let grant = worker_board_grant(&home, &ops.join("kanban.db")).expect("named grant");
+        assert_eq!(grant.slug, "ops");
+        assert_eq!(grant.db_path, ops.join("kanban.db"));
+        assert_eq!(grant.attachments_root, ops.join("attachments"));
+
+        // A database outside this profile's boards is never granted.
+        let foreign = tempfile::tempdir().unwrap();
+        KanbanDb::open(&foreign.path().join("kanban.db")).unwrap();
+        assert!(worker_board_grant(&home, &foreign.path().join("kanban.db")).is_err());
+        // An archived board is refused through the checked selection.
+        std::fs::write(ops.join("board.json"), r#"{"archived": true}"#).unwrap();
+        assert!(worker_board_grant(&home, &ops.join("kanban.db")).is_err());
+        // A malformed slug directory is refused before selection.
+        let bad = home.join("kanban").join("boards").join("Bad Slug");
+        std::fs::create_dir_all(&bad).unwrap();
+        assert!(worker_board_grant(&home, &bad.join("kanban.db")).is_err());
+    }
+
+    #[test]
+    fn worker_admission_captures_overrides_and_selects_assignee() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "override card");
+        let db = KanbanDb::open(&root.join("kanban.db")).unwrap();
+        let plain = db.get_task(&task_id).unwrap().unwrap();
+        assert_eq!(capture_turn_overrides(&plain), None);
+        db.set_model_override(&task_id, Some("card-model"), Some("anthropic"), T0)
+            .unwrap();
+        let card = db.get_task(&task_id).unwrap().unwrap();
+        let captured = capture_turn_overrides(&card).expect("captured");
+        assert_eq!(captured.model.as_deref(), Some("card-model"));
+        assert_eq!(captured.provider.as_deref(), Some("anthropic"));
+        // A later card edit does not reach the captured copy.
+        db.set_model_override(&task_id, Some("other-model"), None, T0)
+            .unwrap();
+        assert_eq!(captured.model.as_deref(), Some("card-model"));
+
+        std::fs::create_dir_all(root.join("profiles").join("coder")).unwrap();
+        let owner = ProfileInfo {
+            name: "default".to_owned(),
+            home: root.clone(),
+            root: root.clone(),
+            python_root: None,
+        };
+        for assignee in [None, Some(""), Some("default")] {
+            let selected = select_assignee_profile(&owner, None, assignee).unwrap();
+            assert_eq!(
+                (selected.name.as_str(), selected.home.as_path()),
+                ("default", root.as_path()),
+                "{assignee:?} runs as the board owner"
+            );
+        }
+        let coder = select_assignee_profile(&owner, None, Some("coder")).unwrap();
+        assert_eq!(coder.name, "coder");
+        assert_eq!(coder.home, root.join("profiles").join("coder"));
+        assert!(select_assignee_profile(&owner, None, Some("ghost")).is_err());
+    }
+
+    #[test]
+    fn production_worker_refuses_unknown_assignee_as_infrastructure() {
+        // An assignee whose profile cannot be loaded is unresolved
+        // configuration: the typed infrastructure refusal (exit 78)
+        // sticky-blocks the card, no turn starts, the slot balances.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+        let task_id = {
+            let db = KanbanDb::open(&root.join("kanban.db")).unwrap();
+            db.create_task(
+                &CreateTask {
+                    title: "ghost work".to_owned(),
+                    assignee: Some("ghost".to_owned()),
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap()
+            .id
+        };
+        let slot = Arc::new(KanbanWorkerSlot::new());
+        let mut drv = KanbanDriver::with_worker_factory(
+            root.clone(),
+            None,
+            production_worker_factory_with_slot(
+                Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(
+                    std::iter::empty::<(&str, &str)>(),
+                )),
+                slot.clone(),
+                None,
+            ),
+        );
+        drv.slot = slot.clone();
+        drv.tick_cycle_at(T0 + 60);
+        let task = KanbanDb::open(&root.join("kanban.db"))
+            .unwrap()
+            .get_task(&task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Blocked, "{task:?}");
+        assert!(
+            task.last_failure_error
+                .as_deref()
+                .is_some_and(|e| e.contains("ghost")),
+            "{task:?}"
+        );
+        assert_eq!(slot.in_flight_count(), 0, "no run left registered");
     }
 
     #[test]
@@ -2276,6 +2656,7 @@ mod tests {
         let factory = production_worker_factory_with_slot(
             Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
             slot.clone(),
+            None,
         );
         let info = ProfileInfo {
             name: "default".to_owned(),

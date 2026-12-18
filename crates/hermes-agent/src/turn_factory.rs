@@ -5520,6 +5520,48 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
     turn_model: Option<&str>,
     base_dir: Option<&Path>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    let grant = match kanban_identity {
+        Some(identity) => KanbanToolGrant::Worker(identity),
+        None => KanbanToolGrant::Orchestrator,
+    };
+    build_core_tool_registry_with_grant(
+        skills_roots,
+        profile_home,
+        secrets,
+        grant,
+        turn_model,
+        base_dir,
+    )
+}
+
+/// How a turn's `kanban_*` tools are registered.
+#[derive(Clone)]
+enum KanbanToolGrant<'a> {
+    /// No dispatcher grant: the profile's own board, orchestrator
+    /// semantics (every non-worker turn).
+    Orchestrator,
+    /// A dispatcher identity over the profile's own board (the
+    /// historical worker wiring).
+    Worker(KanbanWorkerIdentityResolver),
+    /// A dispatcher identity bound to a trusted board grant the
+    /// daemon checked: every kanban tool targets the grant's
+    /// database and attachment root, never the profile's board.
+    BoundWorker {
+        board: &'a hermes_tools::KanbanWorkerBoard,
+        identity: KanbanWorkerIdentityResolver,
+    },
+}
+
+/// The core registry builder every public variant and the shared
+/// turn runner use, with the turn's kanban tool grant.
+fn build_core_tool_registry_with_grant(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_grant: KanbanToolGrant<'_>,
+    turn_model: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<Arc<HermesToolRegistry>, String> {
     let registry = Arc::new(match base_dir {
         Some(dir) if dir.is_dir() => HermesToolRegistry::with_base_dir(dir),
         _ => HermesToolRegistry::new(),
@@ -5624,11 +5666,14 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
         Some(secs) => profile_config_value_with_secrets_at(profile_home, secs),
         None => profile_config_value_at(profile_home),
     };
-    match &kanban_identity {
-        Some(resolver) => registry
-            .register_kanban_tools_with_identity(profile_home, resolver.clone())
+    match kanban_grant {
+        KanbanToolGrant::BoundWorker { board, identity } => registry
+            .register_kanban_tools_for_worker_board(profile_home, board, identity)
             .map_err(|e| e.to_string())?,
-        None => registry
+        KanbanToolGrant::Worker(resolver) => registry
+            .register_kanban_tools_with_identity(profile_home, resolver)
+            .map_err(|e| e.to_string())?,
+        KanbanToolGrant::Orchestrator => registry
             .register_kanban_tools(profile_home)
             .map_err(|e| e.to_string())?,
     }
@@ -6832,7 +6877,9 @@ pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, 
         source,
         shared_store: turn.store,
         cancel: turn.cancel,
-        kanban_identity: None,
+        kanban: KanbanToolGrant::Orchestrator,
+        base_dir: None,
+        reasoning_effort: None,
         model_override: turn.model,
         images: turn.images,
         observer: Some(turn.observer),
@@ -6978,6 +7025,172 @@ pub async fn run_unattended_turn_cancellable_with_kanban_identity(
     .await
 }
 
+/// Card-level turn settings a kanban card may carry (upstream
+/// per-task `model_override`, `provider_override` and
+/// `reasoning_effort`). The daemon driver reads them once, when it
+/// admits a claimed run, and hands the frozen copy to
+/// [`run_unattended_turn_bound_to_kanban`]: a card edited while the
+/// turn runs never changes that turn's model or provider. Blank
+/// fields abstain; the model never supplies any of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KanbanTurnOverrides {
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+/// One bound kanban turn's resolved model settings: the chat
+/// model, the profile-scoped secrets (provider-pinned when the card
+/// names a provider) and the validated reasoning effort.
+struct KanbanTurnSettings {
+    model: String,
+    secrets: ProfileSecrets,
+    reasoning_effort: Option<String>,
+}
+
+/// Trimmed, non-blank override value; a control character marks a
+/// malformed stored value and is refused, never forwarded.
+fn kanban_override_field<'a>(
+    field: &'static str,
+    value: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "kanban task {field} override is malformed (control character)"
+        ));
+    }
+    Ok(Some(value))
+}
+
+/// Resolve a bound kanban turn's settings from the assignee
+/// profile: [`resolve_chat_model`] first, then the card's explicit
+/// fields on top. An explicit provider is validated through the
+/// chat routing ([`chat_wire_for_at`], the precedence
+/// [`chat_wire_for`] and the transport share) and pinned on a copy
+/// of the profile's own secrets, so credentials stay this profile's.
+/// Error text names fields and provider names only, never values
+/// read from secrets.
+fn resolve_kanban_turn_settings(
+    profile_home: &Path,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    overrides: Option<&KanbanTurnOverrides>,
+) -> Result<KanbanTurnSettings, String> {
+    let empty = KanbanTurnOverrides::default();
+    let overrides = overrides.unwrap_or(&empty);
+    let model = match kanban_override_field("model", overrides.model.as_deref())? {
+        Some(model) => model.to_owned(),
+        None => resolve_chat_model(profile_home, python_root, secrets),
+    };
+    let secrets = match kanban_override_field("provider", overrides.provider.as_deref())? {
+        Some(provider) => {
+            chat_wire_for_at(Some(provider), None, &model)
+                .map_err(|e| format!("kanban task provider override refused: {e}"))?;
+            secrets.clone().with_provider_pin(Some(provider))
+        }
+        None => secrets.clone(),
+    };
+    let reasoning_effort = match kanban_override_field(
+        "reasoning_effort",
+        overrides.reasoning_effort.as_deref(),
+    )? {
+        Some(effort) => {
+            let word = effort.to_ascii_lowercase();
+            if !VALID_REASONING_EFFORTS.contains(&word.as_str()) {
+                return Err(format!(
+                    "kanban task reasoning_effort override '{word}' is not one of {VALID_REASONING_EFFORTS:?}"
+                ));
+            }
+            Some(word)
+        }
+        None => None,
+    };
+    Ok(KanbanTurnSettings {
+        model,
+        secrets,
+        reasoning_effort,
+    })
+}
+
+/// Configuration preflight for one bound kanban turn: resolve the
+/// settings exactly as [`run_unattended_turn_bound_to_kanban`] will
+/// and build its transport, touching no board and calling no
+/// provider. An `Err` is an unresolved configuration (unknown
+/// provider, invalid effort, missing key) that the driver books as
+/// its typed infrastructure refusal instead of starting a turn.
+pub fn kanban_turn_preflight(
+    profile_home: &Path,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    overrides: Option<&KanbanTurnOverrides>,
+) -> Result<(), String> {
+    let settings = resolve_kanban_turn_settings(profile_home, python_root, secrets, overrides)?;
+    make_transport(&settings.model, profile_home, &settings.secrets).map(|_| ())
+}
+
+/// A dispatcher-spawned kanban worker turn bound to a trusted board
+/// grant. The first nine parameters and the result are exactly
+/// [`run_unattended_turn_cancellable_with_kanban_identity`]'s;
+/// `profile_home` is the selected assignee profile, whose config and
+/// secrets build the transport. Then:
+///
+/// - `board`: the grant the daemon built from a checked board
+///   reference. Every `kanban_*` tool reads and writes its database
+///   and attachment root (`register_kanban_tools_for_worker_board`),
+///   which stay separate from the assignee home; a stale or
+///   malformed grant refuses the turn before any provider call.
+/// - `identity`: the claimed run's dispatcher grant. It travels
+///   through the tool registry, never through prompt text.
+/// - `workspace`: the registry's working directory for terminal,
+///   file and `execute_code` tools when it names a directory;
+///   `None` keeps the process cwd.
+/// - `overrides`: the card settings captured at admission (see
+///   [`KanbanTurnOverrides`]); `None` uses the profile's own.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unattended_turn_bound_to_kanban(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    source: &str,
+    cancel: crate::CancellationToken,
+    board: &hermes_tools::KanbanWorkerBoard,
+    identity: KanbanWorkerIdentityResolver,
+    workspace: Option<&Path>,
+    overrides: Option<&KanbanTurnOverrides>,
+) -> Result<UnattendedTurnOutcome, String> {
+    let settings = resolve_kanban_turn_settings(profile_home, python_root, secrets, overrides)?;
+    run_common_turn(CommonTurn {
+        profile_home,
+        profile_name,
+        python_root,
+        secrets: &settings.secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        shared_store: None,
+        cancel,
+        kanban: KanbanToolGrant::BoundWorker { board, identity },
+        base_dir: workspace,
+        reasoning_effort: settings.reasoning_effort.as_deref(),
+        model_override: Some(&settings.model),
+        images: &[],
+        observer: None,
+        steer: None,
+        chat_gate: None,
+        preferences: None,
+        desktop: None,
+    })
+    .await
+}
+
 /// [`run_unattended_turn`] over a caller-shared [`StoreHolder`]
 /// for the same profile `state.db`, instead of opening a second
 /// holder. Callers that already hold the profile's writer lock
@@ -7066,7 +7279,12 @@ async fn run_unattended_turn_inner(
         source,
         shared_store,
         cancel,
-        kanban_identity,
+        kanban: match kanban_identity {
+            Some(identity) => KanbanToolGrant::Worker(identity),
+            None => KanbanToolGrant::Orchestrator,
+        },
+        base_dir: None,
+        reasoning_effort: None,
         model_override: None,
         images: &[],
         observer: None,
@@ -7148,7 +7366,9 @@ pub async fn run_desktop_turn(turn: DesktopTurn<'_>) -> Result<UnattendedTurnOut
         source: DESKTOP_TURN_SOURCE,
         shared_store: None,
         cancel: turn.cancel,
-        kanban_identity: None,
+        kanban: KanbanToolGrant::Orchestrator,
+        base_dir: None,
+        reasoning_effort: None,
         model_override: None,
         images: &[],
         observer: Some(observer),
@@ -7174,7 +7394,13 @@ struct CommonTurn<'a> {
     source: &'a str,
     shared_store: Option<Arc<hermes_store::StoreHolder>>,
     cancel: crate::CancellationToken,
-    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    /// How the turn's kanban tools are registered.
+    kanban: KanbanToolGrant<'a>,
+    /// Registry working directory (`None`: the process cwd).
+    base_dir: Option<&'a Path>,
+    /// Validated explicit reasoning effort for this turn; wins
+    /// over preferences and the profile config when `Some`.
+    reasoning_effort: Option<&'a str>,
     model_override: Option<&'a str>,
     images: &'a [PathBuf],
     observer: Option<Arc<dyn crate::TurnObserver>>,
@@ -7198,7 +7424,9 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         source,
         shared_store,
         cancel,
-        kanban_identity,
+        kanban,
+        base_dir,
+        reasoning_effort,
         model_override,
         images,
         observer,
@@ -7246,12 +7474,13 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // same model `make_transport` just built the turn transport
     // with; thread it into the registry so the vision tool's
     // main-model fallback cannot diverge from it.
-    let core = build_core_tool_registry_with_kanban_identity_and_model(
+    let core = build_core_tool_registry_with_grant(
         skills_roots,
         profile_home,
         Some(secrets),
-        kanban_identity,
+        kanban,
         Some(&model),
+        base_dir,
     )?;
     // Desktop tools enter only through the server's hook, on this
     // turn's own registry, before the gate wraps it.
@@ -7293,9 +7522,12 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // Chat preferences override the profile config values
     // when they carry a valid effort/tier; unattended turns
     // pass no preferences and keep the config values exactly.
-    config.reasoning_effort = preferences
-        .and_then(preference_reasoning_effort)
-        .or_else(|| config_reasoning_effort_at(profile_home));
+    config.reasoning_effort = match reasoning_effort {
+        Some(effort) => Some(effort.to_owned()),
+        None => preferences
+            .and_then(preference_reasoning_effort)
+            .or_else(|| config_reasoning_effort_at(profile_home)),
+    };
     config.service_tier = preferences
         .and_then(preference_service_tier)
         .or_else(|| config_service_tier_at(profile_home));
@@ -7814,6 +8046,228 @@ mod tests {
             text.contains("task_id is required"),
             "no-grant heartbeat refuses by name: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn production_worker_bound_registry_uses_named_board() {
+        // K26b: a production worker turn is bound to the board grant
+        // the driver checked, never to the assignee profile's own
+        // default board; credentials come from the assignee profile.
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("profiles").join("assignee");
+        std::fs::create_dir_all(&home).expect("assignee home");
+        let now = hermes_kanban::now_unix();
+        let make_task = |db_path: &Path, title: &str| -> String {
+            let db = hermes_kanban::KanbanDb::open(db_path).expect("open board");
+            db.create_task(
+                &hermes_kanban::CreateTask {
+                    title: title.to_owned(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .expect("create")
+            .id
+        };
+        // Store 1: the assignee profile's own default board.
+        let default_tid = make_task(&home.join("kanban.db"), "Default card");
+        // Store 2: the owner's named board the driver granted.
+        let board_dir = root
+            .path()
+            .join("owner")
+            .join("kanban")
+            .join("boards")
+            .join("ops");
+        std::fs::create_dir_all(&board_dir).expect("board dir");
+        let ops_db = board_dir.join("kanban.db");
+        let ops_tid = make_task(&ops_db, "Ops card");
+        let (run_id, claim_lock) = {
+            let db = hermes_kanban::KanbanDb::open_existing(&ops_db).expect("open ops");
+            let claim = db
+                .claim_task(&ops_tid, Some("ops-lock"), 900, None, now)
+                .expect("claim")
+                .expect("claimed");
+            (claim.run_id, claim.claim_lock)
+        };
+        let board = hermes_tools::KanbanWorkerBoard {
+            slug: "ops".to_owned(),
+            db_path: ops_db.clone(),
+            attachments_root: board_dir.join("attachments"),
+        };
+        let identity = hermes_kanban::KanbanWorkerIdentity {
+            task_id: ops_tid.clone(),
+            run_id: Some(run_id),
+            claim_lock: Some(claim_lock),
+        };
+        let resolver: KanbanWorkerIdentityResolver = Arc::new(move || Some(identity.clone()));
+
+        // Registry level: the bound registry reads the named board.
+        let registry = build_core_tool_registry_with_grant(
+            &[],
+            &home,
+            None,
+            KanbanToolGrant::BoundWorker {
+                board: &board,
+                identity: resolver.clone(),
+            },
+            None,
+            None,
+        )
+        .expect("bound registry builds");
+        let dispatch_text = |name: &str, arguments: serde_json::Value| {
+            let registry = registry.clone();
+            let call = ToolCall {
+                name: name.to_owned(),
+                arguments,
+            };
+            async move {
+                let out = registry.dispatch(call).await.expect("dispatch");
+                serde_json::to_string(&out).expect("serialize")
+            }
+        };
+        let shown = dispatch_text("kanban_show", serde_json::json!({})).await;
+        assert!(
+            shown.contains(&ops_tid) && shown.contains("Ops card"),
+            "{shown}"
+        );
+        let beat = dispatch_text("kanban_heartbeat", serde_json::json!({"board": "ops"})).await;
+        assert!(beat.contains(&ops_tid), "{beat}");
+        // Cross-board: a card of the assignee's default board is
+        // unreachable, and an explicit other slug is refused.
+        let foreign =
+            dispatch_text("kanban_show", serde_json::json!({"task_id": default_tid})).await;
+        assert!(
+            foreign.contains("error") && !foreign.contains("Default card"),
+            "{foreign}"
+        );
+        let other = dispatch_text("kanban_show", serde_json::json!({"board": "default"})).await;
+        assert!(
+            other.contains("error") && !other.contains("Ops card"),
+            "{other}"
+        );
+
+        // Turn level: credentials from the assignee profile; a
+        // denied grant or an unresolved override never reaches the
+        // provider.
+        let (base, captured) = fake_openai_server("bound reply");
+        std::fs::write(
+            home.join(".env"),
+            format!("OPENAI_API_KEY=assignee-key\nHERMES_LLM_BASE_URL={base}\n"),
+        )
+        .expect("seed assignee .env");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, &home, None);
+        let session = format!("kanban-ops-{ops_tid}-r{run_id}");
+        let ghost = hermes_tools::KanbanWorkerBoard {
+            slug: "ghost".to_owned(),
+            db_path: root.path().join("owner/kanban/boards/ghost/kanban.db"),
+            attachments_root: root.path().join("owner/kanban/boards/ghost/attachments"),
+        };
+        let denied = run_unattended_turn_bound_to_kanban(
+            &home,
+            "assignee",
+            None,
+            &secrets,
+            &[],
+            &session,
+            "work the card",
+            "kanban",
+            crate::CancellationToken::new(),
+            &ghost,
+            resolver.clone(),
+            None,
+            None,
+        )
+        .await;
+        assert!(denied.is_err(), "stale grant must refuse the turn");
+        assert!(
+            !root.path().join("owner/kanban/boards/ghost").exists(),
+            "a refused grant creates nothing"
+        );
+        for (label, bad) in [
+            (
+                "unknown provider",
+                KanbanTurnOverrides {
+                    model: Some("gpt-4o-mini".to_owned()),
+                    provider: Some("no-such-provider".to_owned()),
+                    reasoning_effort: None,
+                },
+            ),
+            (
+                "invalid effort",
+                KanbanTurnOverrides {
+                    model: None,
+                    provider: None,
+                    reasoning_effort: Some("turbo".to_owned()),
+                },
+            ),
+        ] {
+            let refused = kanban_turn_preflight(&home, None, &secrets, Some(&bad));
+            assert!(refused.is_err(), "{label}: preflight must refuse");
+            let out = run_unattended_turn_bound_to_kanban(
+                &home,
+                "assignee",
+                None,
+                &secrets,
+                &[],
+                &session,
+                "work the card",
+                "kanban",
+                crate::CancellationToken::new(),
+                &board,
+                resolver.clone(),
+                None,
+                Some(&bad),
+            )
+            .await;
+            assert!(out.is_err(), "{label}: turn must refuse");
+        }
+        assert_eq!(
+            captured.lock().unwrap().len(),
+            0,
+            "no provider call for a denied grant or an unresolved override"
+        );
+
+        // The granted board runs, with the card's captured model.
+        let overrides = KanbanTurnOverrides {
+            model: Some("bound-override-model".to_owned()),
+            provider: Some("openai".to_owned()),
+            reasoning_effort: Some("low".to_owned()),
+        };
+        kanban_turn_preflight(&home, None, &secrets, Some(&overrides)).expect("preflight");
+        let outcome = run_unattended_turn_bound_to_kanban(
+            &home,
+            "assignee",
+            None,
+            &secrets,
+            &[],
+            &session,
+            "work the card",
+            "kanban",
+            crate::CancellationToken::new(),
+            &board,
+            resolver,
+            None,
+            Some(&overrides),
+        )
+        .await
+        .expect("bound turn runs");
+        assert!(outcome.text.contains("bound reply"), "{}", outcome.text);
+        let requests = captured.lock().unwrap().clone();
+        assert!(!requests.is_empty(), "the bound turn called the provider");
+        let first = &requests[0];
+        assert!(first.contains("bound-override-model"), "{first}");
+        assert!(first.contains("assignee-key"), "assignee credential");
+        assert!(first.contains("kanban_show"), "bound kanban tools offered");
+        // The assignee's default card was never claimed by the turn.
+        let default_db =
+            hermes_kanban::KanbanDb::open_existing(&home.join("kanban.db")).expect("open default");
+        let card = default_db
+            .get_task(&default_tid)
+            .expect("read")
+            .expect("present");
+        assert_ne!(card.status, hermes_kanban::TaskStatus::Running);
+        assert!(card.claim_lock.is_none(), "default card stays unclaimed");
     }
 
     #[test]
