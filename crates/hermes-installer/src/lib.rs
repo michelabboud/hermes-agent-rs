@@ -35,6 +35,10 @@ pub mod error;
 pub mod extract;
 pub mod install;
 pub mod manifest;
+// systemd and launchd only exist on Unix; the module leans on Unix
+// inode identity to refuse symlinks and swapped files.
+#[cfg(unix)]
+pub mod service_files;
 pub mod service_manager;
 pub mod service_windows;
 pub mod transport;
