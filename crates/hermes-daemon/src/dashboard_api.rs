@@ -444,10 +444,15 @@ pub fn status_json(state: &DashboardState) -> Value {
     // running binary exists to be atomically replaced.
     obj.insert(
         "can_update_hermes".into(),
-        json!(hermes_update::selfupdate::can_apply(
-            &hermes_update::selfupdate::remote_url(),
-            &std::env::current_exe().unwrap_or_default(),
-        )),
+        json!(
+            // Managed, damaged-managed and unknown custody never
+            // self-update from the dashboard; checked before Git.
+            crate::dashboard_api_ops2::update_custody().allows_apply()
+                && hermes_update::selfupdate::can_apply(
+                    &hermes_update::selfupdate::remote_url(),
+                    &std::env::current_exe().unwrap_or_default(),
+                )
+        ),
     );
     obj.insert("auth_required".into(), json!(false));
     obj.insert("auth_providers".into(), json!([]));

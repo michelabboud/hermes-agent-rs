@@ -38,6 +38,8 @@ use crate::pid_lock::{
     GatewayReady, PID_FILENAME, PidRecord, ProcIdentity, SERVICE_ARGV1, gateway_ready_poll_once,
     read_pid_record, record_pid_is_live, signal_verified,
 };
+use hermes_installer::InstallerResult;
+use hermes_installer::release::ReleaseOffer;
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -1754,20 +1756,100 @@ fn receipt_summary_value(receipt: &hermes_update::receipt::Receipt) -> Value {
     })
 }
 
-/// Python `UpdateCheckResponse` shape (plus the Rust extras
-/// `latest_version`/`head_sha`/`checked_at`/`held`/`commits` the SPA
-/// already tolerates). Built from one remote-check result so tests
-/// drive it with fixture tags and no network.
-fn check_update_value(
+/// Who owns the running executable, decided before any Git or network
+/// work (rule: managed detection first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateCustody {
+    /// A source build or checkout: the Git update path applies.
+    Source,
+    /// A managed native release; `version` is the selected current one.
+    Managed { version: String },
+    /// A managed layout whose metadata is unreadable or inconsistent:
+    /// reported for repair, never handed to Git.
+    Invalid,
+    /// The executable path could not be determined.
+    Unknown,
+}
+
+impl UpdateCustody {
+    /// Only a source checkout may replace itself from the dashboard.
+    pub(crate) fn allows_apply(&self) -> bool {
+        matches!(self, Self::Source)
+    }
+}
+
+/// Classify the running executable. Reads only the installer's
+/// layout and `selection.json`; no network, no Git.
+pub(crate) fn update_custody() -> UpdateCustody {
+    update_custody_of(std::env::current_exe())
+}
+
+fn update_custody_of(exe: std::io::Result<PathBuf>) -> UpdateCustody {
+    match exe {
+        Ok(exe) => custody_from_probe(hermes_installer::managed::managed_prefix(&exe)),
+        Err(_) => UpdateCustody::Unknown,
+    }
+}
+
+fn custody_from_probe(probe: InstallerResult<Option<PathBuf>>) -> UpdateCustody {
+    match probe {
+        Ok(None) => UpdateCustody::Source,
+        Ok(Some(prefix)) => match hermes_installer::managed::read_selection(&prefix) {
+            Ok(Some(selection)) => UpdateCustody::Managed {
+                version: selection.current.version,
+            },
+            Ok(None) | Err(_) => UpdateCustody::Invalid,
+        },
+        Err(_) => UpdateCustody::Invalid,
+    }
+}
+
+/// CLI command that updates a managed release.
+const MANAGED_UPDATE_COMMAND: &str = "hermes-agent update";
+/// CLI command that repairs a damaged managed release.
+const MANAGED_REPAIR_COMMAND: &str = "hermes-agent install";
+/// Message when the published-release offer could not be fetched.
+const UPDATE_SOURCE_UNREACHABLE: &str = "Couldn't reach the update source.";
+/// 409 detail for a dashboard update of a managed release.
+const MANAGED_UPDATE_REFUSAL: &str =
+    "Run hermes-agent update from a terminal for a managed release";
+/// 409 detail when the managed release metadata is damaged.
+const MANAGED_REPAIR_REFUSAL: &str =
+    "The managed release is damaged; run hermes-agent install from a terminal to repair it";
+/// 409 detail when the install method cannot be determined.
+const UNKNOWN_INSTALL_REFUSAL: &str =
+    "Hermes cannot determine how it was installed; run hermes-agent update from a terminal";
+
+/// The 409 for custody that must not self-update from the dashboard,
+/// `None` for a source checkout. Never spawns anything: the updater
+/// has to stop the service group this daemon belongs to.
+fn update_refusal(custody: &UpdateCustody) -> Option<Response> {
+    let detail = match custody {
+        UpdateCustody::Source => return None,
+        UpdateCustody::Managed { .. } => MANAGED_UPDATE_REFUSAL,
+        UpdateCustody::Invalid => MANAGED_REPAIR_REFUSAL,
+        UpdateCustody::Unknown => UNKNOWN_INSTALL_REFUSAL,
+    };
+    Some(action_conflict(
+        "hermes-update",
+        None,
+        "update_not_available",
+        detail.to_owned(),
+    ))
+}
+
+/// Response skeleton shared by every install method: every key the
+/// dashboard reads, with the version fields still null.
+fn update_base_object(
+    install_method: &str,
     current_version: &str,
-    result: &hermes_update::UpdateResult<hermes_update::selfupdate::UpdateCheck>,
-    held: bool,
     can_apply: bool,
+    update_command: &str,
+    held: bool,
     head_sha: Option<String>,
-) -> Value {
-    let update_command = if can_apply { "hermes-agent update" } else { "" };
+) -> Map<String, Value> {
     let mut obj = Map::new();
-    obj.insert("install_method".to_owned(), json!("git"));
+    obj.insert("install_method".to_owned(), json!(install_method));
     obj.insert("current_version".to_owned(), json!(current_version));
     obj.insert("can_apply".to_owned(), json!(can_apply));
     obj.insert("update_command".to_owned(), json!(update_command));
@@ -1780,6 +1862,113 @@ fn check_update_value(
     );
     obj.insert("checked_at".to_owned(), json!(iso_now()));
     obj.insert("commits".to_owned(), json!([]));
+    obj.insert("latest_version".to_owned(), Value::Null);
+    obj.insert("source_version".to_owned(), Value::Null);
+    obj.insert("behind".to_owned(), Value::Null);
+    obj.insert("update_available".to_owned(), json!(false));
+    obj.insert("ahead_of_release".to_owned(), Value::Null);
+    obj
+}
+
+/// Update check for a managed native release, from the published
+/// release offer. `behind` stays null (releases have no commit
+/// count) and `commits` stays empty. A failed fetch reports null
+/// versions and the fixed message only: the transport error carries
+/// URLs and is never echoed.
+fn native_update_check_value(
+    current_version: &str,
+    offer: &InstallerResult<ReleaseOffer>,
+    held: bool,
+) -> Value {
+    let mut obj = update_base_object(
+        "release",
+        current_version,
+        false,
+        MANAGED_UPDATE_COMMAND,
+        held,
+        None,
+    );
+    let message = match offer {
+        Ok(offer) => {
+            obj.insert("latest_version".to_owned(), json!(offer.version));
+            obj.insert("source_version".to_owned(), json!(offer.version));
+            match hermes_update::version::cmp_versions(&offer.version, current_version) {
+                Ok(std::cmp::Ordering::Greater) => {
+                    obj.insert("update_available".to_owned(), json!(true));
+                    obj.insert("ahead_of_release".to_owned(), json!(false));
+                    format!(
+                        "Update available: {}. Run {MANAGED_UPDATE_COMMAND} from a terminal.",
+                        offer.version
+                    )
+                }
+                Ok(std::cmp::Ordering::Equal) => {
+                    obj.insert("ahead_of_release".to_owned(), json!(false));
+                    "You're on the latest version.".to_owned()
+                }
+                Ok(std::cmp::Ordering::Less) => {
+                    obj.insert("ahead_of_release".to_owned(), json!(true));
+                    "This build is ahead of the latest release.".to_owned()
+                }
+                Err(_) => "Couldn't compare the installed and published versions.".to_owned(),
+            }
+        }
+        Err(_) => UPDATE_SOURCE_UNREACHABLE.to_owned(),
+    };
+    obj.insert("message".to_owned(), json!(message));
+    Value::Object(obj)
+}
+
+/// Check shape for a managed layout with damaged metadata: no Git, no
+/// network, and the repair command in place of an update command.
+fn managed_repair_value(current_version: &str, held: bool) -> Value {
+    let mut obj = update_base_object(
+        "release",
+        current_version,
+        false,
+        MANAGED_REPAIR_COMMAND,
+        held,
+        None,
+    );
+    obj.insert(
+        "message".to_owned(),
+        json!(format!(
+            "The managed release is damaged. Run {MANAGED_REPAIR_COMMAND} from a terminal to repair it."
+        )),
+    );
+    Value::Object(obj)
+}
+
+/// Check shape when the executable path cannot be determined:
+/// availability unknown, nothing offered, nothing replaceable.
+fn unknown_install_value(current_version: &str, held: bool) -> Value {
+    let mut obj = update_base_object("unknown", current_version, false, "", held, None);
+    obj.insert(
+        "message".to_owned(),
+        json!("Couldn't determine how Hermes was installed."),
+    );
+    Value::Object(obj)
+}
+
+/// Python `UpdateCheckResponse` shape (plus the Rust extras
+/// `latest_version`/`head_sha`/`checked_at`/`held`/`commits` the SPA
+/// already tolerates). Built from one remote-check result so tests
+/// drive it with fixture tags and no network.
+fn check_update_value(
+    current_version: &str,
+    result: &hermes_update::UpdateResult<hermes_update::selfupdate::UpdateCheck>,
+    held: bool,
+    can_apply: bool,
+    head_sha: Option<String>,
+) -> Value {
+    let update_command = if can_apply { "hermes-agent update" } else { "" };
+    let mut obj = update_base_object(
+        "git",
+        current_version,
+        can_apply,
+        update_command,
+        held,
+        head_sha,
+    );
     match result {
         Ok(check) => {
             let latest_version = check.latest.as_ref().map(|t| t.version_str());
@@ -1846,10 +2035,27 @@ pub async fn check_hermes_update(
         Err(e) => return e,
     };
     let current_version = hermes_update::selfupdate::workspace_version();
+    let held = probe_update_lock(&home).active;
+    // Managed custody is decided before any Git or network work.
+    match update_custody() {
+        UpdateCustody::Source => {}
+        UpdateCustody::Managed { version } => {
+            let offer = match hermes_installer::release::native_target() {
+                Ok(target) => hermes_installer::release::latest_release(target).await,
+                Err(e) => Err(e),
+            };
+            return Json(native_update_check_value(&version, &offer, held)).into_response();
+        }
+        UpdateCustody::Invalid => {
+            return Json(managed_repair_value(&current_version, held)).into_response();
+        }
+        UpdateCustody::Unknown => {
+            return Json(unknown_install_value(&current_version, held)).into_response();
+        }
+    }
     let remote = hermes_update::selfupdate::remote_url();
     let exe = std::env::current_exe().unwrap_or_default();
     let can_apply = hermes_update::selfupdate::can_apply(&remote, &exe);
-    let held = probe_update_lock(&home).active;
     let mut head_sha: Option<String> = None;
     if let Ok(cwd) = std::env::current_dir() {
         head_sha = git_head_sha(&cwd);
@@ -1897,6 +2103,11 @@ pub async fn update_hermes(State(state): State<DashboardState>, uri: axum::http:
         Ok(exe) => exe,
         Err(e) => return e,
     };
+    // A managed release updates from a terminal, never from inside the
+    // service group the updater must stop.
+    if let Some(refusal) = update_refusal(&update_custody_of(Ok(exe.clone()))) {
+        return refusal;
+    }
     let probe = probe_update_lock(&home);
     if probe.active {
         let detail = match probe.holder_pid {
@@ -5177,6 +5388,212 @@ d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\trefs/tags/checkpoint/0.17.1\n";
         assert_eq!(body["message"], "You're on the latest version.");
         assert_eq!(body["held"], true);
         assert!(body.get("rollback_to").is_none());
+    }
+
+    fn fake_offer(version: &str) -> hermes_installer::InstallerResult<ReleaseOffer> {
+        let target = "x86_64-unknown-linux-gnu";
+        let asset = format!("hermes-agent-rs-{version}-{target}.zip");
+        let base = format!("https://github.com/owner/repo/releases/download/checkpoint/{version}");
+        Ok(ReleaseOffer {
+            version: version.to_owned(),
+            asset_name: asset.clone(),
+            bundle_url: reqwest::Url::parse(&format!("{base}/{asset}")).expect("url"),
+            sums_url: reqwest::Url::parse(&format!("{base}/SHA256SUMS")).expect("url"),
+        })
+    }
+
+    /// Keys every update-check response carries, git or native.
+    const UPDATE_CHECK_KEYS: [&str; 16] = [
+        "install_method",
+        "current_version",
+        "can_apply",
+        "update_command",
+        "channel",
+        "branch",
+        "held",
+        "head_sha",
+        "checked_at",
+        "commits",
+        "latest_version",
+        "source_version",
+        "behind",
+        "update_available",
+        "ahead_of_release",
+        "message",
+    ];
+
+    fn assert_dashboard_schema(body: &Value) {
+        for key in UPDATE_CHECK_KEYS {
+            assert!(body.get(key).is_some(), "missing key {key}: {body}");
+        }
+    }
+
+    #[test]
+    fn native_update_check_value_keeps_dashboard_schema() {
+        // Newer offer: update available, no commits, CLI command only.
+        let body = native_update_check_value("0.5.0", &fake_offer("0.6.1"), false);
+        assert_dashboard_schema(&body);
+        assert_eq!(body["install_method"], "release");
+        assert_eq!(body["current_version"], "0.5.0");
+        assert_eq!(body["can_apply"], false);
+        assert_eq!(body["update_command"], "hermes-agent update");
+        assert_eq!(body["latest_version"], "0.6.1");
+        assert_eq!(body["source_version"], "0.6.1");
+        assert_eq!(body["behind"], Value::Null);
+        assert_eq!(body["commits"], json!([]));
+        assert_eq!(body["update_available"], true);
+        assert_eq!(body["ahead_of_release"], false);
+        assert_eq!(body["head_sha"], Value::Null);
+        assert_eq!(body["held"], false);
+
+        // Same version: up to date.
+        let body = native_update_check_value("0.6.1", &fake_offer("0.6.1"), true);
+        assert_eq!(body["update_available"], false);
+        assert_eq!(body["ahead_of_release"], false);
+        assert_eq!(body["message"], "You're on the latest version.");
+        assert_eq!(body["held"], true);
+
+        // Offer older than the installed release: ahead, numeric compare
+        // (0.10.0 > 0.9.0 though it sorts lower as a string).
+        let body = native_update_check_value("0.10.0", &fake_offer("0.9.0"), false);
+        assert_eq!(body["update_available"], false);
+        assert_eq!(body["ahead_of_release"], true);
+        assert_eq!(body["latest_version"], "0.9.0");
+
+        // Failed offer fetch: null versions and the exact message.
+        let failed = Err(hermes_installer::InstallerError::Transport {
+            url: "https://api.github.com/secret-path".to_owned(),
+            reason: "connection refused".to_owned(),
+        });
+        let body = native_update_check_value("0.5.0", &failed, false);
+        assert_dashboard_schema(&body);
+        assert_eq!(body["install_method"], "release");
+        assert_eq!(body["latest_version"], Value::Null);
+        assert_eq!(body["source_version"], Value::Null);
+        assert_eq!(body["behind"], Value::Null);
+        assert_eq!(body["update_available"], false);
+        assert_eq!(body["ahead_of_release"], Value::Null);
+        assert_eq!(body["message"], "Couldn't reach the update source.");
+        assert_eq!(body["commits"], json!([]));
+        assert!(!body.to_string().contains("secret-path"));
+    }
+
+    #[test]
+    fn managed_repair_and_unknown_values_never_offer_apply() {
+        let repair = managed_repair_value("0.5.0", false);
+        assert_dashboard_schema(&repair);
+        assert_eq!(repair["install_method"], "release");
+        assert_eq!(repair["can_apply"], false);
+        assert_eq!(repair["update_command"], "hermes-agent install");
+        assert_eq!(repair["latest_version"], Value::Null);
+        assert_eq!(repair["commits"], json!([]));
+        assert!(
+            repair["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("hermes-agent install"))
+        );
+
+        let unknown = unknown_install_value("0.5.0", false);
+        assert_dashboard_schema(&unknown);
+        assert_eq!(unknown["install_method"], "unknown");
+        assert_eq!(unknown["can_apply"], false);
+        assert_eq!(unknown["update_command"], "");
+        assert_eq!(unknown["update_available"], false);
+    }
+
+    fn write_selection(prefix: &Path, version: &str) {
+        let digest = "a".repeat(64);
+        let body = json!({
+            "schema": 1,
+            "current": { "version": version, "sha256": digest },
+            "previous": null,
+        });
+        std::fs::write(prefix.join("selection.json"), body.to_string()).expect("selection");
+    }
+
+    #[test]
+    fn update_custody_classifies_source_managed_invalid_and_unknown() {
+        // Not a managed layout: a source checkout keeps the Git path.
+        assert_eq!(custody_from_probe(Ok(None)), UpdateCustody::Source);
+
+        // Managed prefix with a valid selection: its current version.
+        let prefix = tempfile::tempdir().expect("tempdir");
+        write_selection(prefix.path(), "0.5.0");
+        assert_eq!(
+            custody_from_probe(Ok(Some(prefix.path().to_path_buf()))),
+            UpdateCustody::Managed {
+                version: "0.5.0".to_owned()
+            }
+        );
+
+        // Managed prefix without a readable selection: repair, not Git.
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            custody_from_probe(Ok(Some(empty.path().to_path_buf()))),
+            UpdateCustody::Invalid
+        );
+        let bad = tempfile::tempdir().expect("tempdir");
+        std::fs::write(bad.path().join("selection.json"), b"{not json").expect("write");
+        assert_eq!(
+            custody_from_probe(Ok(Some(bad.path().to_path_buf()))),
+            UpdateCustody::Invalid
+        );
+
+        // A malformed managed tree is invalid custody, never Source.
+        let broken = Err(hermes_installer::InstallerError::InvalidPlan(
+            "owner marker missing".to_owned(),
+        ));
+        assert_eq!(custody_from_probe(broken), UpdateCustody::Invalid);
+
+        // Executable detection failure: unknown, replacement avoided.
+        let no_exe = Err(std::io::Error::other("no exe"));
+        assert_eq!(update_custody_of(no_exe), UpdateCustody::Unknown);
+
+        // The running test binary is a source build.
+        assert_eq!(
+            update_custody_of(std::env::current_exe()),
+            UpdateCustody::Source
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_custody_refuses_dashboard_update_with_conflict() {
+        let managed = UpdateCustody::Managed {
+            version: "0.5.0".to_owned(),
+        };
+        let response = update_refusal(&managed).expect("managed refuses");
+        let (status, body) = body_json(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["name"], "hermes-update");
+        assert_eq!(body["error"], "update_not_available");
+        assert_eq!(
+            body["detail"],
+            "Run hermes-agent update from a terminal for a managed release"
+        );
+        assert_eq!(body["message"], body["detail"]);
+
+        let (status, body) =
+            body_json(update_refusal(&UpdateCustody::Invalid).expect("refuses")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "update_not_available");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("hermes-agent install"))
+        );
+
+        // Source checkouts keep the existing dispatch path.
+        assert!(update_refusal(&UpdateCustody::Source).is_none());
+        assert!(
+            !UpdateCustody::Managed {
+                version: "1.0.0".into()
+            }
+            .allows_apply()
+        );
+        assert!(!UpdateCustody::Invalid.allows_apply());
+        assert!(!UpdateCustody::Unknown.allows_apply());
+        assert!(UpdateCustody::Source.allows_apply());
     }
 
     #[tokio::test]

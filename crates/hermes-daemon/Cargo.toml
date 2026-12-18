@@ -41,6 +41,9 @@ hermes-gateway = { path = "../hermes-gateway" }
 # Acyclic: platforms -> gateway only.
 hermes-platforms = { path = "../hermes-platforms" }
 hermes-home = { path = "../hermes-home" }
+# Managed-release custody + published-release offer for the dashboard
+# update check (I13b). Daemon -> installer; installer has no daemon edge.
+hermes-installer = { path = "../hermes-installer" }
 base64 = "0.23.1"
 futures = "0.3.34"
 hmac = "0.13.0"
