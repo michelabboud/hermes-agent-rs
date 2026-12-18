@@ -58,6 +58,7 @@ pub mod kanban_board_lifecycle;
 pub mod kanban_boards;
 pub mod kanban_driver;
 pub mod kanban_process_inspect;
+pub mod kanban_tick_report;
 pub mod kanban_worker_log;
 pub mod kanban_workspace;
 pub mod pid_lock;

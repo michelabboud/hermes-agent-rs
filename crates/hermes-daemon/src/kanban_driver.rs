@@ -1,20 +1,36 @@
 //! Kanban daemon driver: one unattended dispatch tick per
-//! profile board every 60 s (upstream gateway-embedded
+//! live board every 60 s (upstream gateway-embedded
 //! dispatcher cadence, `kanban.dispatch_interval_seconds`
 //! default 60), under a per-board flock.
 //!
-//! Each tick (profile home with a `kanban.db`; absent boards are
-//! skipped silently, like the cron ticker skips profiles with no
-//! `cron.db`):
-//! 1. Take the board's `<kanban.db>.dispatch.lock` non-blocking
-//!    (upstream `_dispatch_tick_lock` semantics): a held lock
-//!    skips the cycle honestly (`skipped_locked` log line,
-//!    nothing claimed) — the CAS claim stays the correctness
-//!    backstop either way.
+//! Each cycle ticks every live board of every profile whose
+//! `kanban.dispatch_in_gateway` is not false: the default board when
+//! `<home>/kanban.db` exists (an absent one is skipped silently and
+//! never initialized, like the cron ticker skips profiles with no
+//! `cron.db`), then every published, unarchived named board
+//! (`kanban_boards::discover_boards`; archived boards are never
+//! ticked). Each board tick (`KanbanDriver::tick_board_at`, also the
+//! dashboard's targeted dispatch kernel, which returns a
+//! [`DispatchReport`] receipt):
+//! 1. Lock ordering, always — the owner profile's board lifecycle
+//!    lock (shared, bounded wait), then the host dispatch lock
+//!    `<root>/kanban/host-dispatch.lock` (only while a finite host cap
+//!    is computed and enforced), then the board's
+//!    `<kanban.db>.dispatch.lock`; the dispatch locks are taken
+//!    non-blocking (upstream `_dispatch_tick_lock` semantics). The
+//!    lifecycle hold ends once the dispatch locks are held, before any
+//!    worker runs. Any held lock skips the board honestly
+//!    (`skipped_locked`, nothing read or written) — the CAS claim stays
+//!    the correctness backstop either way.
 //! 2. Preflight: build a chat transport without touching the
 //!    board; a missing provider key skips the profile without
 //!    burning task attempts (warned once per home).
-//! 3. `Dispatcher::tick` (recompute → reclaim expired leases →
+//! 3. Routing: a card whose assignee names no installed profile is
+//!    `skipped_nonspawnable` and never claimed; with a valid
+//!    `kanban.default_assignee`, still-unassigned ready cards get it
+//!    (CAS, real ticks only) before any claim; with none configured an
+//!    unassigned card runs as the board owner.
+//! 4. `Dispatcher::tick_with_policy` (recompute → reclaim expired leases →
 //!    recompute → claim → run → book) with the production
 //!    worker: a real deny-prompt-gated agent turn in session
 //!    `kanban-<board>-<task-id>-r<run-id>`, run as the claim's
@@ -41,16 +57,19 @@
 //! is ALSO enforced per-assignee inside the tick ([`TickCaps`],
 //! upstream `skipped_per_profile_capped` bucket) when set.
 //! `kanban.failure_limit` maps onto the dispatcher breaker.
-//! `kanban.dry_run: true` runs a real dry tick: would-spawn is
-//! previewed and logged, nothing is claimed, and the worker
-//! factory is never invoked (nor the transport preflighted).
+//! A targeted tick spawns at most `max_spawn.min(board_bound)`.
+//! `kanban.dry_run: true` (or a dry query) runs a real dry tick on a
+//! read-only connection: would-spawn is previewed and logged,
+//! nothing is written or claimed, no dispatch lock is taken, and the
+//! worker factory is never invoked (nor the transport preflighted).
 //! `kanban.max_in_progress` (host-wide) is enforced across
-//! profiles when set in any profile's `config.yaml`: at each
-//! board decision the accounted total is RUNNING rows across ALL
-//! boards (persisted claims, including other drivers' and
-//! still-running work) plus the shared in-flight worker count
-//! plus claims this driver already made this cycle; a profile
-//! whose share would exceed the cap is skipped (logged). Board
+//! profiles when set in any profile's `config.yaml`, under the host
+//! dispatch lock: at each board decision the accounted total is
+//! RUNNING rows across ALL live boards (read-only counts of persisted
+//! claims, including other drivers' and still-running work) plus the
+//! shared in-flight worker count plus claims this driver already made
+//! this cycle; a board whose share would exceed the cap is skipped
+//! (logged). Board
 //! order rotates per cycle so a busy first profile cannot
 //! starve later ones. When unset, only the per-profile/spawn
 //! caps bound dispatch (the serve startup line says so).
@@ -65,14 +84,24 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::StatusCode;
+use axum::response::Response;
+use hermes_kanban::dispatch::DispatchEligibility;
 use hermes_kanban::{
     DEFAULT_CLAIM_TTL_SECONDS, DEFAULT_FAILURE_LIMIT, DONE_GATE_REFUSAL, Dispatcher, KanbanDb,
-    KanbanWorkerIdentity, TERMINAL_PROVIDER_EXIT_CODE, TickCaps, TickResult, WorkerContext,
-    WorkerFn, WorkerOutcome, now_unix,
+    KanbanWorkerIdentity, TERMINAL_PROVIDER_EXIT_CODE, Task, TaskStatus, TickCaps, TickResult,
+    WorkerContext, WorkerFn, WorkerOutcome, now_unix,
 };
 
 use crate::ShutdownReceiver;
 use crate::cron_ticker::{ProfileInfo, enumerate_profiles};
+use crate::dashboard_api_kanban::{KResult, board_error, detail};
+use crate::kanban_boards::{
+    BoardError, BoardRef, DEFAULT_BOARD, Entry, KANBAN_DIR, board_for_slug, board_lifecycle_lock,
+    check_sidecars, discover_boards, ensure_private_dir, entry, open_board_snapshot,
+    open_lock_file, storage,
+};
+use crate::kanban_tick_report::{DispatchReport, SpawnedWorker};
 use crate::pid_lock::process_start_time;
 
 /// Dispatch tick interval in seconds (upstream gateway embedded
@@ -94,6 +123,10 @@ pub const KANBAN_DISPATCH_LOCK_SUFFIX: &str = ".dispatch.lock";
 /// and never abandons the claim silently.
 pub const WORKER_SHUTDOWN_GRACE_SECS: u64 = 10;
 
+/// Host dispatch lock file, in `<root>/kanban` (see
+/// [`host_dispatch_lock_path`]).
+const HOST_DISPATCH_LOCK_FILE: &str = "host-dispatch.lock";
+
 /// The board dispatch lock path for one `kanban.db` path
 /// (upstream `db_path.name + ".dispatch.lock"` in the same dir).
 pub fn dispatch_lock_path(db_path: &Path) -> PathBuf {
@@ -104,14 +137,27 @@ pub fn dispatch_lock_path(db_path: &Path) -> PathBuf {
     db_path.with_file_name(format!("{file_name}{KANBAN_DISPATCH_LOCK_SUFFIX}"))
 }
 
-/// Total RUNNING rows across every existing board (fresh DB
-/// reads). A board that fails to open/count is logged and
-/// counts 0 for that board — the cap is a concurrency bound,
-/// and the CAS claim + lease remain the correctness backstop.
+/// The host dispatch lock, `<root>/kanban/host-dispatch.lock`: held
+/// (non-blocking, exclusive) by every real board tick while a finite
+/// host-wide cap (`kanban.max_in_progress`) is computed and enforced,
+/// so two dispatchers on this host never claim against the same
+/// capacity. Taken after the owner profile's lifecycle lock and before
+/// the board's dispatch lock (module docs, "Lock ordering").
+pub fn host_dispatch_lock_path(root: &Path) -> PathBuf {
+    root.join(crate::kanban_boards::KANBAN_DIR)
+        .join(HOST_DISPATCH_LOCK_FILE)
+}
+
+/// Total RUNNING rows across every existing board (fresh read-only
+/// snapshots: counting never writes another board, whose dispatch
+/// lock this driver does not hold). A board that fails to
+/// open/count is logged and counts 0 for that board — the cap is a
+/// concurrency bound, and the CAS claim + lease remain the
+/// correctness backstop.
 fn running_across_boards(board_paths: &[PathBuf]) -> i64 {
     let mut total: i64 = 0;
     for path in board_paths {
-        match KanbanDb::open(path) {
+        match KanbanDb::open_existing_read_only(path) {
             Ok(db) => match db.count_status(hermes_kanban::TaskStatus::Running) {
                 Ok(n) => total += n,
                 Err(error) => {
@@ -134,7 +180,7 @@ fn running_across_boards(board_paths: &[PathBuf]) -> i64 {
 
 /// `kanban:` config section of one profile home (positive ints
 /// only; `dry_run` is the exact boolean true).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KanbanDaemonConfig {
     pub max_in_progress_per_profile: Option<usize>,
     /// Host-wide cap (`kanban.max_in_progress`), enforced across
@@ -145,7 +191,32 @@ pub struct KanbanDaemonConfig {
     pub max_spawn: Option<usize>,
     pub failure_limit: Option<i64>,
     pub dry_run: bool,
+    /// `kanban.dispatch_in_gateway` (default true): whether the
+    /// gateway's timer dispatches this profile's boards. Only the
+    /// timer checks it; an explicit dashboard dispatch is not gated.
+    pub dispatch_in_gateway: bool,
+    /// `kanban.default_assignee`, trimmed; `None` when absent, blank
+    /// or not a string. Applied to unassigned ready cards before a
+    /// real tick claims, when it names an installed profile.
+    pub default_assignee: Option<String>,
 }
+
+impl Default for KanbanDaemonConfig {
+    fn default() -> Self {
+        Self {
+            max_in_progress_per_profile: None,
+            max_in_progress: None,
+            max_spawn: None,
+            failure_limit: None,
+            dry_run: false,
+            dispatch_in_gateway: DEFAULT_DISPATCH_IN_GATEWAY,
+            default_assignee: None,
+        }
+    }
+}
+
+/// `kanban.dispatch_in_gateway` when unset: the gateway dispatches.
+const DEFAULT_DISPATCH_IN_GATEWAY: bool = true;
 
 impl KanbanDaemonConfig {
     pub fn at(home: &Path) -> Self {
@@ -168,6 +239,16 @@ impl KanbanDaemonConfig {
                 .and_then(|s| s.get("dry_run"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
+            dispatch_in_gateway: section
+                .and_then(|s| s.get("dispatch_in_gateway"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(DEFAULT_DISPATCH_IN_GATEWAY),
+            default_assignee: section
+                .and_then(|s| s.get("default_assignee"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
         }
     }
 }
@@ -524,6 +605,11 @@ struct KanbanWorkerSlot {
     /// claim-start in `begin`, decremented when the tracked
     /// run clears — normal settle or driver crash booking).
     in_flight: AtomicI64,
+    /// The owned workspace the production worker resolved for its
+    /// current run, keyed by run id: the driver's recording wrapper
+    /// takes it when the invocation returns, so a dispatch receipt
+    /// names the workspace the turn really used (never a guess).
+    workspace: Mutex<Option<(i64, PathBuf)>>,
 }
 
 impl KanbanWorkerSlot {
@@ -533,6 +619,34 @@ impl KanbanWorkerSlot {
             failure_limit: Mutex::new(DEFAULT_FAILURE_LIMIT),
             shutdown: AtomicBool::new(false),
             in_flight: AtomicI64::new(0),
+            workspace: Mutex::new(None),
+        }
+    }
+
+    /// Record the workspace resolved for `run_id` (replacing any
+    /// earlier run's note, which its own invocation already took or
+    /// never will: runs are sequential per driver).
+    fn note_workspace(&self, run_id: i64, workspace: PathBuf) {
+        *self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((run_id, workspace));
+    }
+
+    /// Take the workspace noted for exactly `run_id`; another run's
+    /// note is left untouched.
+    fn take_workspace(&self, run_id: i64) -> Option<PathBuf> {
+        let mut noted = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if noted
+            .as_ref()
+            .is_some_and(|(noted_run, _)| *noted_run == run_id)
+        {
+            noted.take().map(|(_, path)| path)
+        } else {
+            None
         }
     }
 
@@ -973,6 +1087,12 @@ impl WorkerFn for ProductionKanbanWorker {
             &board_ref, &task,
         ) {
             Ok(workspace) => {
+                // The dispatch receipt names this workspace for the run
+                // (`DispatchReport::spawned`), taken by the driver's
+                // recording wrapper when this invocation returns.
+                if let Some(slot) = &self.slot {
+                    slot.note_workspace(ctx.run_id, workspace.clone());
+                }
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build();
@@ -1099,6 +1219,305 @@ fn production_worker_factory_with_slot(
     )
 }
 
+/// Wraps one board tick's worker and records every invocation the
+/// dispatcher actually makes — `[task_id, assignee, workspace]`, taken
+/// as the invocation returns — so a dispatch receipt lists only workers
+/// that really ran (a claim lost to a race, a dry preview or a skipped
+/// card never reaches `run`). The workspace is the one the production
+/// worker noted in the driver's slot for this run, if any.
+struct RecordingWorker<'a> {
+    inner: &'a dyn WorkerFn,
+    slot: &'a KanbanWorkerSlot,
+    spawned: Mutex<Vec<SpawnedWorker>>,
+}
+
+impl<'a> RecordingWorker<'a> {
+    fn new(inner: &'a dyn WorkerFn, slot: &'a KanbanWorkerSlot) -> Self {
+        Self {
+            inner,
+            slot,
+            spawned: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn into_spawned(self) -> Vec<SpawnedWorker> {
+        self.spawned
+            .into_inner()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl WorkerFn for RecordingWorker<'_> {
+    fn run(&self, ctx: &WorkerContext) -> WorkerOutcome {
+        let outcome = self.inner.run(ctx);
+        let workspace = self
+            .slot
+            .take_workspace(ctx.run_id)
+            .map(|path| path.to_string_lossy().into_owned());
+        self.spawned
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push((
+                ctx.task_id.clone(),
+                ctx.assignee.clone().unwrap_or_default(),
+                workspace,
+            ));
+        outcome
+    }
+}
+
+/// Every profile a driver serves with its live boards (or why they
+/// could not be listed), plus the host-wide view.
+struct Survey {
+    profiles: Vec<(ProfileInfo, Result<Vec<BoardRef>, BoardError>)>,
+    view: HostView,
+}
+
+/// What a board tick needs to know about the whole host.
+struct HostView {
+    /// Installed profile names (the assignees a worker can run as).
+    roster: HashSet<String>,
+    /// `kanban.max_in_progress` of the first profile that sets it.
+    host_cap: Option<usize>,
+    /// Every live board database, for RUNNING totals.
+    board_dbs: Vec<PathBuf>,
+}
+
+/// One board tick's result: the kernel accounting when the kernel
+/// ran (the timer's [`KanbanTickOutcome`]), and its receipt.
+struct BoardTick {
+    result: Option<TickResult>,
+    report: DispatchReport,
+}
+
+impl BoardTick {
+    fn locked(dry_run: bool) -> Self {
+        Self {
+            result: None,
+            report: DispatchReport::skipped_locked(dry_run),
+        }
+    }
+
+    fn idle(dry_run: bool) -> Self {
+        Self {
+            result: None,
+            report: DispatchReport::idle(dry_run),
+        }
+    }
+
+    /// The timer's outcome entry: a lost lock or a kernel run; a board
+    /// with nothing to tick (no database yet, host cap accounted)
+    /// produces none, as before.
+    fn outcome(self) -> Option<KanbanTickOutcome> {
+        if self.report.skipped_locked {
+            Some(KanbanTickOutcome::SkippedLocked)
+        } else {
+            self.result
+                .map(|result| KanbanTickOutcome::Ran(Box::new(result)))
+        }
+    }
+}
+
+/// Why one board tick did not run. The timer warns once per board;
+/// the targeted path answers with a scrubbed response (the detail
+/// goes to the daemon log, never to the client).
+#[derive(Debug)]
+enum BoardTickError {
+    /// Shutdown latched: nothing further is claimed.
+    Shutdown,
+    /// The board's profile home is not one this driver serves.
+    NotServed,
+    /// The owner profile's transport configuration is unresolved.
+    Preflight(String),
+    /// Board selection or lifecycle refusal (missing, archived,
+    /// refused symlink, storage), already logged by the selector.
+    Board(BoardError),
+    /// A lock, database or kernel failure, with its log text.
+    Storage(String),
+}
+
+/// Client detail of a targeted tick refused by preflight.
+const PREFLIGHT_REFUSED_DETAIL: &str = "kanban dispatcher cannot run workers for this profile: its provider configuration is unresolved";
+/// Client detail of a targeted tick during shutdown.
+const SHUTDOWN_DETAIL: &str = "kanban dispatcher is shutting down";
+
+impl BoardTickError {
+    fn log_text(&self) -> String {
+        match self {
+            Self::Shutdown => SHUTDOWN_DETAIL.to_owned(),
+            Self::NotServed => "board profile is not served by this dispatcher".to_owned(),
+            Self::Preflight(reason) | Self::Storage(reason) => reason.clone(),
+            Self::Board(error) => format!("board refused: {error}"),
+        }
+    }
+
+    fn into_response(self, board: &BoardRef) -> Response {
+        match self {
+            Self::Shutdown => detail(StatusCode::SERVICE_UNAVAILABLE, SHUTDOWN_DETAIL),
+            Self::NotServed => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: board '{}' at {} is not a board of a profile this dispatcher serves",
+                    board.slug,
+                    board.home.display()
+                );
+                board_error(BoardError::Missing(board.slug.clone()))
+            }
+            Self::Preflight(reason) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: board '{}' dispatch refused by preflight: {reason}",
+                    board.slug
+                );
+                detail(StatusCode::CONFLICT, PREFLIGHT_REFUSED_DETAIL)
+            }
+            Self::Board(error) => board_error(error),
+            Self::Storage(reason) => {
+                eprintln!("hermes-agent gateway: kanban: {reason}");
+                board_error(BoardError::Storage)
+            }
+        }
+    }
+}
+
+/// What a board tick holds once the lifecycle gate has passed. The
+/// guards borrow lock files the tick owns, so they release when the
+/// tick returns — board first, then host (reverse acquisition order).
+enum DispatchGate<'a> {
+    /// The default board has no database yet: nothing to dispatch
+    /// (never initialized by a tick).
+    NoDatabase,
+    /// Dry preview: read-only, so no dispatch lock is taken.
+    Preview,
+    /// Real tick: the board's dispatch lock, and the host lock when a
+    /// finite host cap is enforced. Field order is drop order.
+    Held {
+        _board: fd_lock::RwLockWriteGuard<'a, std::fs::File>,
+        _host: Option<fd_lock::RwLockWriteGuard<'a, std::fs::File>>,
+    },
+    /// A dispatch lock is held by another dispatcher.
+    Locked,
+}
+
+/// Run under the owner's shared lifecycle lock: re-select the board
+/// (it must still be published, unarchived and the same location),
+/// then — for a real tick — take the host dispatch lock (when
+/// `host_capped`) and the board dispatch lock, both non-blocking and
+/// symlink-refusing. The lock files are opened into the caller's
+/// slots so the guards outlive the lifecycle hold.
+fn acquire_dispatch_gate<'a>(
+    root: &Path,
+    board: &BoardRef,
+    dry_run: bool,
+    host_capped: bool,
+    host_slot: &'a mut Option<fd_lock::RwLock<std::fs::File>>,
+    board_slot: &'a mut Option<fd_lock::RwLock<std::fs::File>>,
+) -> Result<DispatchGate<'a>, BoardTickError> {
+    let current = board_for_slug(&board.home, &board.slug).map_err(BoardTickError::Board)?;
+    if current != *board {
+        eprintln!(
+            "hermes-agent gateway: kanban: board '{}' now resolves to a different location; not dispatched",
+            board.slug
+        );
+        return Err(BoardTickError::Board(BoardError::Missing(
+            board.slug.clone(),
+        )));
+    }
+    match entry(&board.db).map_err(BoardTickError::Board)? {
+        Entry::Absent => return Ok(DispatchGate::NoDatabase),
+        Entry::File => {}
+        Entry::Dir | Entry::Other => {
+            return Err(BoardTickError::Board(storage(
+                "board database is not a regular file",
+                &board.db,
+            )));
+        }
+    }
+    if dry_run {
+        return Ok(DispatchGate::Preview);
+    }
+    let try_lock =
+        |path: &Path,
+         slot: &'a mut Option<fd_lock::RwLock<std::fs::File>>|
+         -> Result<Option<fd_lock::RwLockWriteGuard<'a, std::fs::File>>, BoardTickError> {
+            let file = open_lock_file(path).map_err(BoardTickError::Board)?;
+            match slot.insert(fd_lock::RwLock::new(file)).try_write() {
+                Ok(guard) => Ok(Some(guard)),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+                Err(error) => Err(BoardTickError::Storage(format!(
+                    "cannot take dispatch lock {}: {error}",
+                    path.display()
+                ))),
+            }
+        };
+    let host = if host_capped {
+        ensure_private_dir(&root.join(KANBAN_DIR)).map_err(BoardTickError::Board)?;
+        match try_lock(&host_dispatch_lock_path(root), host_slot)? {
+            Some(guard) => Some(guard),
+            None => return Ok(DispatchGate::Locked),
+        }
+    } else {
+        None
+    };
+    match try_lock(&dispatch_lock_path(&board.db), board_slot)? {
+        Some(guard) => Ok(DispatchGate::Held {
+            _board: guard,
+            _host: host,
+        }),
+        None => Ok(DispatchGate::Locked),
+    }
+}
+
+/// Open a board's existing database read-write for a real tick, under
+/// its dispatch lock: never created (a board removed meanwhile is not
+/// re-initialized), sidecars must be regular files, and the path is
+/// re-checked after the open so a symlink swapped in is refused.
+fn open_board_for_dispatch(board: &BoardRef) -> Result<KanbanDb, BoardTickError> {
+    check_sidecars(&board.db).map_err(BoardTickError::Board)?;
+    let db = KanbanDb::open_existing(&board.db).map_err(|error| {
+        BoardTickError::Storage(format!(
+            "cannot open kanban board '{}' at {}: {error}",
+            board.slug,
+            board.db.display()
+        ))
+    })?;
+    match entry(&board.db).map_err(BoardTickError::Board)? {
+        Entry::File => Ok(db),
+        _ => Err(BoardTickError::Board(storage(
+            "board database changed during open",
+            &board.db,
+        ))),
+    }
+}
+
+/// The live boards of one profile home, in board-switcher order: the
+/// default board when its database exists (an absent one is skipped,
+/// never initialized), then every published, unarchived named board.
+fn live_boards(home: &Path) -> Result<Vec<BoardRef>, BoardError> {
+    let mut live = Vec::new();
+    for board in discover_boards(home, false)? {
+        if board.slug == DEFAULT_BOARD && entry(&board.db)? == Entry::Absent {
+            continue;
+        }
+        live.push(board);
+    }
+    Ok(live)
+}
+
+/// `<profile>` for a default board, `<profile>/<slug>` for a named one.
+fn board_label(owner: &ProfileInfo, board: &BoardRef) -> String {
+    if board.slug == DEFAULT_BOARD {
+        owner.name.clone()
+    } else {
+        format!("{}/{}", owner.name, board.slug)
+    }
+}
+
+/// Whether `name` is a profile a worker can run as: the board owner
+/// or an installed profile of this daemon (the same names
+/// `select_assignee_profile` resolves).
+fn is_installed(name: &str, owner: &ProfileInfo, roster: &HashSet<String>) -> bool {
+    name == owner.name || roster.contains(name)
+}
+
 /// One profile's outcome in a driver cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KanbanTickOutcome {
@@ -1131,6 +1550,10 @@ pub struct KanbanDriver {
     warned: HashSet<PathBuf>,
     dry_run_warned: HashSet<PathBuf>,
     cap_noted: HashSet<PathBuf>,
+    /// Profiles already noted as `kanban.dispatch_in_gateway: false`.
+    gateway_off_noted: HashSet<PathBuf>,
+    /// Profiles already warned about an uninstalled default assignee.
+    default_warned: HashSet<PathBuf>,
     /// Cycle counter driving per-cycle board-order rotation
     /// (starting profile index advances each cycle).
     cycle_counter: usize,
@@ -1170,6 +1593,8 @@ impl KanbanDriver {
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
             cap_noted: HashSet::new(),
+            gateway_off_noted: HashSet::new(),
+            default_warned: HashSet::new(),
             cycle_counter: 0,
         }
     }
@@ -1191,6 +1616,8 @@ impl KanbanDriver {
             warned: HashSet::new(),
             dry_run_warned: HashSet::new(),
             cap_noted: HashSet::new(),
+            gateway_off_noted: HashSet::new(),
+            default_warned: HashSet::new(),
             cycle_counter: 0,
         }
     }
@@ -1205,12 +1632,58 @@ impl KanbanDriver {
         }
     }
 
-    /// One cycle at `now` (epoch seconds): tick every profile
-    /// board that exists, under its dispatch lock. Returns
-    /// `(profile, outcome)` for boards actually considered
-    /// (absent boards and preflight/open failures produce no
-    /// entry — they are warned once instead; `kanban.dry_run`
-    /// profiles report a dry-preview `Ran` outcome).
+    /// Warn once per board (keyed by its database) that it was
+    /// skipped this cycle, with the board and its owner named.
+    fn warn_board_once(&mut self, board: &BoardRef, message: &str) {
+        if self.warned.insert(board.db.clone()) {
+            eprintln!(
+                "hermes-agent gateway: warning: kanban dispatcher: board '{}' of profile {} skipped: {}",
+                board.slug,
+                board.home.display(),
+                message
+            );
+        }
+    }
+
+    /// Every profile this driver serves with its live boards, and the
+    /// host-wide view the cap accounting reads (installed roster,
+    /// first configured `kanban.max_in_progress` in enumeration order,
+    /// every live board database).
+    fn survey(&self) -> Survey {
+        let profiles: Vec<(ProfileInfo, Result<Vec<BoardRef>, BoardError>)> =
+            enumerate_profiles(&self.root, self.python_root.as_deref())
+                .into_iter()
+                .map(|info| {
+                    let boards = live_boards(&info.home);
+                    (info, boards)
+                })
+                .collect();
+        let view = HostView {
+            roster: profiles.iter().map(|(info, _)| info.name.clone()).collect(),
+            host_cap: profiles
+                .iter()
+                .find_map(|(info, _)| KanbanDaemonConfig::at(&info.home).max_in_progress),
+            board_dbs: profiles
+                .iter()
+                .filter_map(|(_, boards)| boards.as_ref().ok())
+                .flatten()
+                .map(|board| board.db.clone())
+                .collect(),
+        };
+        Survey { profiles, view }
+    }
+
+    /// One cycle at `now` (epoch seconds): tick every live board of
+    /// every profile — the default board when its database exists,
+    /// then each published, unarchived named board — through
+    /// [`Self::tick_board_at`]'s kernel. Returns `(label, outcome)`
+    /// for boards actually considered, labelled `<profile>` for a
+    /// default board and `<profile>/<slug>` for a named one (absent
+    /// boards and preflight/open failures produce no entry — they are
+    /// warned once instead; `kanban.dry_run` profiles report a
+    /// dry-preview `Ran` outcome). A profile whose
+    /// `kanban.dispatch_in_gateway` is false is not dispatched by
+    /// this timer at all.
     ///
     /// Synchronous by design (the dispatcher and worker seams are
     /// sync; the production worker owns a runtime and `block_on`s
@@ -1225,197 +1698,381 @@ impl KanbanDriver {
             );
             return outcomes;
         }
-        let mut infos = enumerate_profiles(&self.root, self.python_root.as_deref());
+        let Survey { mut profiles, view } = self.survey();
         // Rotate the starting profile per cycle: without this a
         // busy first profile consumes the host-wide slots every
         // cycle and later profiles starve.
-        if !infos.is_empty() {
-            let start = self.cycle_counter % infos.len();
-            infos.rotate_left(start);
+        if !profiles.is_empty() {
+            let start = self.cycle_counter % profiles.len();
+            profiles.rotate_left(start);
         }
         self.cycle_counter = self.cycle_counter.wrapping_add(1);
-        // Every board that exists (for host-wide RUNNING totals).
-        let board_paths: Vec<PathBuf> = infos
-            .iter()
-            .map(|info| info.home.join("kanban.db"))
-            .filter(|path| path.exists())
-            .collect();
-        // Host-wide cap: the first profile (enumeration order) that
-        // sets `kanban.max_in_progress` wins for the whole cycle
-        // (see module docs for the accounted-total formula).
-        let host_cap: Option<usize> = infos
-            .iter()
-            .find_map(|info| KanbanDaemonConfig::at(&info.home).max_in_progress);
+        // Claims this driver made earlier in this cycle count against
+        // the host cap (see module docs for the accounted total).
         let mut host_claimed: i64 = 0;
-        for info in infos {
-            if self.slot.is_shutdown() {
-                eprintln!(
-                    "hermes-agent gateway: kanban: shutdown latched mid-cycle; stopping before profile {} (nothing further claimed)",
-                    info.name
-                );
-                break;
-            }
-            let db_path = info.home.join("kanban.db");
-            if !db_path.exists() {
-                continue;
-            }
-            let cfg = KanbanDaemonConfig::at(&info.home);
-            if cfg.dry_run && self.dry_run_warned.insert(info.home.clone()) {
-                eprintln!(
-                    "hermes-agent gateway: kanban dispatcher: profile {} has kanban.dry_run=true; previewing dispatch without claiming or spawning",
-                    info.home.display()
-                );
-            }
-            if !self.skip_preflight
-                && !cfg.dry_run
-                && let Err(error) = hermes_agent::turn_factory::cron_preflight(
-                    &info.home,
-                    info.python_root.as_deref(),
-                    &info.secrets(&self.env_snapshot),
-                )
-            {
-                self.warn_once(&info.home, &error);
-                continue;
-            }
-            // Per-board non-blocking flock (upstream
-            // `skipped_locked`): the loser skips the cycle and
-            // retries next interval; nothing is claimed.
-            let lock_path = dispatch_lock_path(&db_path);
-            let lock_file = match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&lock_path)
-            {
-                Ok(file) => file,
-                Err(error) => {
-                    self.warn_once(&info.home, &format!("cannot open dispatch lock: {error}"));
-                    continue;
-                }
-            };
-            let mut lock = fd_lock::RwLock::new(lock_file);
-            let _guard = match lock.try_write() {
-                Ok(guard) => guard,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+        for (info, boards) in profiles {
+            if !KanbanDaemonConfig::at(&info.home).dispatch_in_gateway {
+                if self.gateway_off_noted.insert(info.home.clone()) {
                     eprintln!(
-                        "hermes-agent gateway: kanban: profile {} skipped_locked: another dispatcher holds {}; retrying next cycle",
-                        info.name,
-                        lock_path.display()
+                        "hermes-agent gateway: kanban dispatcher: profile {} has kanban.dispatch_in_gateway=false; the gateway timer does not dispatch its boards",
+                        info.home.display()
                     );
-                    outcomes.push((info.name.clone(), KanbanTickOutcome::SkippedLocked));
-                    continue;
                 }
-                Err(error) => {
-                    self.warn_once(&info.home, &format!("cannot take dispatch lock: {error}"));
-                    continue;
-                }
-            };
-            let db = match KanbanDb::open(&db_path) {
-                Ok(db) => db,
-                Err(error) => {
-                    self.warn_once(&info.home, &format!("cannot open kanban board: {error}"));
-                    continue;
-                }
-            };
-            if cfg.max_in_progress_per_profile.is_none() && self.cap_noted.insert(info.home.clone())
-            {
-                eprintln!(
-                    "hermes-agent gateway: kanban: profile {} has no kanban.max_in_progress_per_profile; using daemon default cap {} (set kanban.max_in_progress_per_profile in config.yaml to change)",
-                    info.name, DEFAULT_KANBAN_PER_PROFILE_CAP
-                );
+                continue;
             }
-            let per_profile_cap = cfg
-                .max_in_progress_per_profile
-                .unwrap_or(DEFAULT_KANBAN_PER_PROFILE_CAP);
-            // Board bound: `kanban.max_spawn` when set, else the
-            // per-profile cap as the daemon-v1 board bound.
-            let board_bound = cfg.max_spawn.unwrap_or(per_profile_cap);
-            let effective_cap = match host_cap {
-                Some(cap) => {
-                    // Accounted = RUNNING rows across all boards
-                    // (fresh DB count, incl. other drivers') +
-                    // in-flight workers + claims already made
-                    // by this driver this cycle. Counting only
-                    // this-cycle claims would over-dispatch
-                    // whenever other boards already run work.
-                    let running = running_across_boards(&board_paths);
-                    let accounted = running + self.slot.in_flight_count() + host_claimed;
-                    let remaining = (cap as i64).saturating_sub(accounted);
-                    if remaining <= 0 {
-                        eprintln!(
-                            "hermes-agent gateway: kanban: profile {} skipped: host-wide kanban.max_in_progress={} already accounted ({} running across boards, {} in flight, {} claimed this cycle); retrying next cycle",
-                            info.name,
-                            cap,
-                            running,
-                            self.slot.in_flight_count(),
-                            host_claimed
-                        );
-                        continue;
-                    }
-                    board_bound.min(remaining as usize)
-                }
-                None => board_bound,
-            };
-            let dispatcher = Dispatcher {
-                max_concurrency: effective_cap,
-                failure_limit: cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT),
-                claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
-            };
-            // Stamp the board's failure limit into the slot so
-            // driver-side crash booking (panic/grace) fences
-            // with the same limit the dispatcher books with.
-            self.slot
-                .set_failure_limit(cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT));
-            let tick_caps = TickCaps {
-                max_in_progress_per_profile: cfg.max_in_progress_per_profile,
-                ..Default::default()
-            };
-            let tick_result = if cfg.dry_run {
-                // Dry preview: factory never invoked, worker never
-                // runs, nothing claimed (kernel dry tick).
-                let noop = |_: &WorkerContext| WorkerOutcome::Cancelled {
-                    reason: "kanban dry-run preview; worker never invoked".to_owned(),
-                };
-                dispatcher.tick_with_caps(&db, &noop, now, &tick_caps, true)
-            } else {
-                let worker = (self.factory)(&info, &db_path);
-                dispatcher.tick_with_caps(&db, worker.as_ref(), now, &tick_caps, false)
-            };
-            match tick_result {
-                Ok(result) => {
-                    if result.dry_run {
-                        eprintln!(
-                            "hermes-agent gateway: kanban: profile {} dry-run preview: would_spawn={} would_promote={} would_reclaim={} skipped_per_profile_capped={} (nothing claimed)",
-                            info.name,
-                            result.would_spawn.len(),
-                            result.promoted,
-                            result.lease_expired,
-                            result.skipped_per_profile_capped.len()
-                        );
-                    }
-                    host_claimed += result.claimed;
-                    if result.claimed > 0 || result.promoted > 0 || result.lease_expired > 0 {
-                        eprintln!(
-                            "hermes-agent gateway: kanban: profile {} claimed={} done={} failed={} blocked={} crashed={} rate_limited={} lease_expired={} promoted={} running={}",
-                            info.name,
-                            result.claimed,
-                            result.done,
-                            result.failed,
-                            result.blocked,
-                            result.crashed,
-                            result.rate_limited,
-                            result.lease_expired,
-                            result.promoted,
-                            result.running_after
-                        );
-                    }
-                    outcomes.push((info.name.clone(), KanbanTickOutcome::Ran(Box::new(result))));
-                }
+            let boards = match boards {
+                Ok(boards) => boards,
                 Err(error) => {
-                    self.warn_once(&info.home, &format!("dispatch tick failed: {error}"));
+                    self.warn_once(&info.home, &format!("cannot list kanban boards: {error}"));
+                    continue;
+                }
+            };
+            for board in boards {
+                let label = board_label(&info, &board);
+                match self.tick_board_inner(
+                    &info,
+                    &board,
+                    usize::MAX,
+                    false,
+                    now,
+                    &view,
+                    &mut host_claimed,
+                ) {
+                    Ok(tick) => {
+                        if let Some(outcome) = tick.outcome() {
+                            outcomes.push((label, outcome));
+                        }
+                    }
+                    Err(BoardTickError::Shutdown) => {
+                        eprintln!(
+                            "hermes-agent gateway: kanban: shutdown latched mid-cycle; stopping before board {label} (nothing further claimed)"
+                        );
+                        return outcomes;
+                    }
+                    Err(BoardTickError::Preflight(error)) => {
+                        self.warn_once(&info.home, &error);
+                        // The owner's transport is unresolved for every
+                        // one of its boards alike.
+                        break;
+                    }
+                    Err(error) => {
+                        let message = error.log_text();
+                        self.warn_board_once(&board, &message);
+                    }
                 }
             }
         }
         outcomes
+    }
+
+    /// One targeted tick of `board` at `now` (epoch seconds) — the
+    /// kernel the timer cycle runs per board, exposed for the
+    /// dashboard's dispatch path. `max_spawn` is the caller's bound:
+    /// the tick spawns at most `max_spawn.min(board_bound)` (the
+    /// board bound is `kanban.max_spawn`, else the per-profile cap),
+    /// within the host cap when one is set. `dry_run` previews
+    /// (`dry_run || kanban.dry_run`): a read-only connection, no
+    /// dispatch lock, no provider and no worker, nothing written.
+    ///
+    /// Lock ordering, always: the owner profile's board lifecycle lock
+    /// (shared, bounded wait) → the host dispatch lock (only while a
+    /// finite host cap is computed and enforced) → the board's
+    /// dispatch lock. The lifecycle lock is held from re-selecting the
+    /// board through taking the dispatch locks, then released before
+    /// any worker runs (a held dispatch lock already keeps removal
+    /// away), so board lifecycle edits are never stalled by a worker
+    /// turn. A lock held elsewhere is `skipped_locked: true` with no
+    /// database read or write. Like [`Self::tick_cycle_at`], call only
+    /// from a non-async thread: a real tick runs its worker turns
+    /// in-process and returns when they settle.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the dashboard dispatch route (K26d) and driver nudges (K26e) are its callers"
+        )
+    )]
+    pub(crate) fn tick_board_at(
+        &mut self,
+        board: &BoardRef,
+        max_spawn: usize,
+        dry_run: bool,
+        now: i64,
+    ) -> KResult<DispatchReport> {
+        let Survey { profiles, view } = self.survey();
+        let Some(owner) = profiles
+            .into_iter()
+            .map(|(info, _)| info)
+            .find(|info| info.home == board.home)
+        else {
+            return Err(BoardTickError::NotServed.into_response(board));
+        };
+        let mut host_claimed: i64 = 0;
+        self.tick_board_inner(
+            &owner,
+            board,
+            max_spawn,
+            dry_run,
+            now,
+            &view,
+            &mut host_claimed,
+        )
+        .map(|tick| tick.report)
+        .map_err(|error| error.into_response(board))
+    }
+
+    /// The one-board kernel shared by the timer and the targeted path
+    /// (see [`Self::tick_board_at`] for caps, dry runs and locks).
+    /// `host_claimed` accumulates this driver's claims across one
+    /// timer cycle for the host-cap accounting.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the per-cycle host view and claim tally are threaded explicitly so a targeted tick never inherits a cycle's tally"
+    )]
+    fn tick_board_inner(
+        &mut self,
+        owner: &ProfileInfo,
+        board: &BoardRef,
+        max_spawn: usize,
+        dry_run_query: bool,
+        now: i64,
+        view: &HostView,
+        host_claimed: &mut i64,
+    ) -> Result<BoardTick, BoardTickError> {
+        if self.slot.is_shutdown() {
+            return Err(BoardTickError::Shutdown);
+        }
+        let label = board_label(owner, board);
+        let cfg = KanbanDaemonConfig::at(&owner.home);
+        let dry_run = dry_run_query || cfg.dry_run;
+        if cfg.dry_run && self.dry_run_warned.insert(owner.home.clone()) {
+            eprintln!(
+                "hermes-agent gateway: kanban dispatcher: profile {} has kanban.dry_run=true; previewing dispatch without claiming or spawning",
+                owner.home.display()
+            );
+        }
+        if !self.skip_preflight && !dry_run {
+            hermes_agent::turn_factory::cron_preflight(
+                &owner.home,
+                owner.python_root.as_deref(),
+                &owner.secrets(&self.env_snapshot),
+            )
+            .map_err(BoardTickError::Preflight)?;
+        }
+        // The configured default assignee counts only when it names an
+        // installed profile; otherwise unassigned cards wait, reported.
+        let default_assignee: Option<&str> = match cfg.default_assignee.as_deref() {
+            Some(name) if is_installed(name, owner, &view.roster) => Some(name),
+            Some(name) => {
+                if self.default_warned.insert(owner.home.clone()) {
+                    eprintln!(
+                        "hermes-agent gateway: kanban dispatcher: profile {} names kanban.default_assignee '{name}', which is not an installed profile; unassigned cards stay unclaimed",
+                        owner.home.display()
+                    );
+                }
+                None
+            }
+            None => None,
+        };
+
+        // Lock ordering: lifecycle (shared) → host → board (see
+        // `tick_board_at`). The dispatch locks are owned here and
+        // borrowed by the gate, so they stay held until this function
+        // returns, after the lifecycle hold has ended.
+        let mut lifecycle = board_lifecycle_lock(&board.home).map_err(BoardTickError::Board)?;
+        let mut host_lock: Option<fd_lock::RwLock<std::fs::File>> = None;
+        let mut board_lock: Option<fd_lock::RwLock<std::fs::File>> = None;
+        let root = self.root.clone();
+        let host_capped = view.host_cap.is_some();
+        let gate = lifecycle.with_shared(|| {
+            acquire_dispatch_gate(
+                &root,
+                board,
+                dry_run,
+                host_capped,
+                &mut host_lock,
+                &mut board_lock,
+            )
+        });
+        let _gate = match gate {
+            Err(BoardError::Busy) | Ok(Ok(DispatchGate::Locked)) => {
+                eprintln!(
+                    "hermes-agent gateway: kanban: board {label} skipped_locked: another dispatcher holds its lifecycle, host or dispatch lock; nothing read or written"
+                );
+                return Ok(BoardTick::locked(dry_run));
+            }
+            Err(error) => return Err(BoardTickError::Board(error)),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(DispatchGate::NoDatabase)) => return Ok(BoardTick::idle(dry_run)),
+            Ok(Ok(gate)) => gate,
+        };
+        drop(lifecycle);
+
+        let db = if dry_run {
+            match open_board_snapshot(board).map_err(BoardTickError::Board)? {
+                Some(db) => db,
+                None => return Ok(BoardTick::idle(true)),
+            }
+        } else {
+            open_board_for_dispatch(board)?
+        };
+
+        if cfg.max_in_progress_per_profile.is_none() && self.cap_noted.insert(owner.home.clone()) {
+            eprintln!(
+                "hermes-agent gateway: kanban: profile {} has no kanban.max_in_progress_per_profile; using daemon default cap {} (set kanban.max_in_progress_per_profile in config.yaml to change)",
+                owner.name, DEFAULT_KANBAN_PER_PROFILE_CAP
+            );
+        }
+        let per_profile_cap = cfg
+            .max_in_progress_per_profile
+            .unwrap_or(DEFAULT_KANBAN_PER_PROFILE_CAP);
+        // Board bound: `kanban.max_spawn` when set, else the
+        // per-profile cap as the daemon-v1 board bound; the caller's
+        // `max_spawn` can only lower it.
+        let board_bound = cfg.max_spawn.unwrap_or(per_profile_cap);
+        let mut cap = max_spawn.min(board_bound);
+        if let Some(host_cap) = view.host_cap {
+            // Accounted = RUNNING rows across all live boards (fresh
+            // read-only counts, incl. other drivers') + in-flight
+            // workers + claims already made by this driver this
+            // cycle, computed under the host dispatch lock on a real
+            // tick. Counting only this-cycle claims would
+            // over-dispatch whenever other boards already run work.
+            let running = running_across_boards(&view.board_dbs);
+            let in_flight = self.slot.in_flight_count();
+            let accounted = running + in_flight + *host_claimed;
+            let remaining = (host_cap as i64).saturating_sub(accounted);
+            if remaining <= 0 {
+                eprintln!(
+                    "hermes-agent gateway: kanban: board {label} skipped: host-wide kanban.max_in_progress={host_cap} already accounted ({running} running across boards, {in_flight} in flight, {} claimed this cycle); retrying next cycle",
+                    *host_claimed
+                );
+                return Ok(BoardTick::idle(dry_run));
+            }
+            cap = cap.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        }
+        let failure_limit = cfg.failure_limit.unwrap_or(DEFAULT_FAILURE_LIMIT);
+        let kernel_failed = |what: &str, error: hermes_kanban::KanbanError| {
+            BoardTickError::Storage(format!("{what} on board {label} failed: {error}"))
+        };
+
+        // Default routing applies only in a real tick, under the board
+        // lock, before any claim: promote first (as the kernel's
+        // reclaim phase would) so newly ready cards are routed in the
+        // same tick, then CAS the default onto every still-unassigned
+        // ready card. A manual assignment racing in always wins.
+        let mut auto_assigned: Vec<String> = Vec::new();
+        let mut pre_promoted: i64 = 0;
+        if !dry_run && let Some(profile) = default_assignee {
+            pre_promoted = db
+                .recompute_ready(failure_limit, now)
+                .map_err(|e| kernel_failed("promotion before default routing", e))?;
+            let ready = db
+                .list_tasks(Some(TaskStatus::Ready), None)
+                .map_err(|e| kernel_failed("listing ready cards", e))?;
+            for task in ready.into_iter().filter(|task| task.assignee.is_none()) {
+                if db
+                    .assign_ready_default(&task.id, profile, now)
+                    .map_err(|e| kernel_failed("default assignment", e))?
+                {
+                    auto_assigned.push(task.id);
+                }
+            }
+        }
+
+        // Eligibility before any claim: an assignee must name an
+        // installed profile (else nonspawnable). An unassigned card
+        // runs as the board owner when no default is configured (the
+        // driver's long-standing behavior); with a configured default
+        // it waits unclaimed unless routed above — except that a dry
+        // preview, which never writes, previews it under the default.
+        let default_configured = cfg.default_assignee.is_some();
+        let preview_routes_default = dry_run && default_assignee.is_some();
+        let roster = &view.roster;
+        let eligibility = |task: &Task| -> DispatchEligibility {
+            match task.assignee.as_deref().map(str::trim) {
+                None | Some("") if !default_configured || preview_routes_default => {
+                    DispatchEligibility::Eligible
+                }
+                None | Some("") => DispatchEligibility::Unassigned,
+                Some(name) if is_installed(name, owner, roster) => DispatchEligibility::Eligible,
+                Some(_) => DispatchEligibility::Nonspawnable,
+            }
+        };
+        let dispatcher = Dispatcher {
+            max_concurrency: cap,
+            failure_limit,
+            claim_ttl_seconds: DEFAULT_CLAIM_TTL_SECONDS,
+        };
+        let tick_caps = TickCaps {
+            max_in_progress_per_profile: cfg.max_in_progress_per_profile,
+            ..Default::default()
+        };
+        let (mut result, spawned) = if dry_run {
+            // Dry preview: factory never invoked, worker never runs,
+            // nothing claimed (kernel dry tick on a read-only handle).
+            let noop = |_: &WorkerContext| WorkerOutcome::Cancelled {
+                reason: "kanban dry-run preview; worker never invoked".to_owned(),
+            };
+            let result = dispatcher
+                .tick_with_policy(&db, &noop, now, &tick_caps, true, &eligibility)
+                .map_err(|e| kernel_failed("dry-run preview", e))?;
+            (result, Vec::new())
+        } else {
+            // Stamp the board's failure limit into the slot so
+            // driver-side crash booking (panic/grace) fences with the
+            // same limit the dispatcher books with.
+            self.slot.set_failure_limit(failure_limit);
+            let worker = (self.factory)(owner, &board.db);
+            let recorder = RecordingWorker::new(worker.as_ref(), &self.slot);
+            let ticked =
+                dispatcher.tick_with_policy(&db, &recorder, now, &tick_caps, false, &eligibility);
+            let spawned = recorder.into_spawned();
+            match ticked {
+                Ok(result) => (result, spawned),
+                Err(error) => {
+                    return Err(BoardTickError::Storage(format!(
+                        "dispatch tick on board {label} failed after {} worker invocation(s): {error}",
+                        spawned.len()
+                    )));
+                }
+            }
+        };
+        result.promoted += pre_promoted;
+        *host_claimed += result.claimed;
+        if result.dry_run {
+            eprintln!(
+                "hermes-agent gateway: kanban: board {label} dry-run preview: would_spawn={} would_promote={} would_reclaim={} skipped_per_profile_capped={} (nothing claimed)",
+                result.would_spawn.len(),
+                result.promoted,
+                result.lease_expired,
+                result.skipped_per_profile_capped.len()
+            );
+        }
+        if result.claimed > 0 || result.promoted > 0 || result.lease_expired > 0 {
+            eprintln!(
+                "hermes-agent gateway: kanban: board {label} claimed={} done={} failed={} blocked={} crashed={} rate_limited={} lease_expired={} promoted={} running={}",
+                result.claimed,
+                result.done,
+                result.failed,
+                result.blocked,
+                result.crashed,
+                result.rate_limited,
+                result.lease_expired,
+                result.promoted,
+                result.running_after
+            );
+        }
+        let report = DispatchReport::from_tick(
+            &result,
+            spawned,
+            auto_assigned,
+            preview_routes_default.then_some(default_assignee).flatten(),
+        );
+        Ok(BoardTick {
+            result: Some(result),
+            report,
+        })
     }
 
     /// Book the slot's in-flight run as crashed (run-id
@@ -1893,9 +2550,12 @@ mod tests {
 
     #[test]
     fn production_worker_refuses_unknown_assignee_as_infrastructure() {
-        // An assignee whose profile cannot be loaded is unresolved
-        // configuration: the typed infrastructure refusal (exit 78)
-        // sticky-blocks the card, no turn starts, the slot balances.
+        // The driver never claims a card whose assignee names no
+        // installed profile (skipped_nonspawnable, still ready). Should
+        // one be claimed anyway (the profile vanished between the
+        // eligibility check and admission), the worker's own refusal
+        // holds: the typed infrastructure refusal (exit 78), no turn
+        // starts, the slot balances.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(&root).unwrap();
@@ -1925,19 +2585,49 @@ mod tests {
             ),
         );
         drv.slot = slot.clone();
-        drv.tick_cycle_at(T0 + 60);
-        let task = KanbanDb::open(&root.join("kanban.db"))
-            .unwrap()
-            .get_task(&task_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(task.status, TaskStatus::Blocked, "{task:?}");
-        assert!(
-            task.last_failure_error
-                .as_deref()
-                .is_some_and(|e| e.contains("ghost")),
-            "{task:?}"
+        let outcomes = drv.tick_cycle_at(T0 + 60);
+        let KanbanTickOutcome::Ran(result) = &outcomes[0].1 else {
+            panic!("expected Ran, got {outcomes:?}");
+        };
+        assert_eq!(result.skipped_nonspawnable, vec![task_id.clone()]);
+        assert_eq!(result.claimed, 0, "{result:?}");
+        let db_path = root.join("kanban.db");
+        let db = KanbanDb::open(&db_path).unwrap();
+        assert_eq!(
+            db.get_task(&task_id).unwrap().unwrap().status,
+            TaskStatus::Ready
         );
+
+        let claim = db
+            .claim_task(&task_id, Some("test"), 900, Some("ghost"), T0 + 60)
+            .unwrap()
+            .expect("claim lands");
+        db.record_worker_pid(
+            &task_id,
+            Some(claim.run_id),
+            Some(&claim.claim_lock),
+            i64::from(std::process::id()),
+        )
+        .unwrap();
+        let info = enumerate_profiles(&root, None).remove(0);
+        let worker = (drv.factory)(&info, &db_path);
+        let outcome = worker.run(&WorkerContext {
+            task_id: task_id.clone(),
+            run_id: claim.run_id,
+            claim_lock: claim.claim_lock.clone(),
+            claim_expires: claim.claim_expires,
+            assignee: Some("ghost".to_owned()),
+            title: "ghost work".to_owned(),
+            body: None,
+            attempt_failures: 0,
+        });
+        match &outcome {
+            WorkerOutcome::Failed { error, exit_code } => {
+                assert_eq!(*exit_code, Some(TERMINAL_PROVIDER_EXIT_CODE), "{outcome:?}");
+                assert!(error.contains("ghost"), "{outcome:?}");
+            }
+            other => panic!("expected the infrastructure refusal, got {other:?}"),
+        }
         assert_eq!(slot.in_flight_count(), 0, "no run left registered");
     }
 
@@ -2757,5 +3447,258 @@ mod tests {
             "latched worker must not start a turn: {outcome:?}"
         );
         assert_eq!(slot.in_flight_count(), 0, "no run registered");
+    }
+
+    /// `(board database, task id, assignee)` of every worker invocation.
+    type Invocations = Arc<Mutex<Vec<(PathBuf, String, Option<String>)>>>;
+
+    /// Worker factory recording which board each invocation ran on.
+    fn recording_factory(calls: Invocations) -> Arc<KanbanWorkerFactory> {
+        Arc::new(move |_info: &ProfileInfo, db: &Path| -> Arc<dyn WorkerFn> {
+            let calls = calls.clone();
+            let db = db.to_path_buf();
+            Arc::new(move |ctx: &WorkerContext| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((db.clone(), ctx.task_id.clone(), ctx.assignee.clone()));
+                WorkerOutcome::Done {
+                    result: Some("did the work".to_owned()),
+                    summary: None,
+                    observed_pr_head_sha: None,
+                }
+            })
+        })
+    }
+
+    /// Publish a named board (`board.json` + database) under `home`.
+    fn seed_named_board(home: &Path, slug: &str, archived: bool) -> PathBuf {
+        let dir = home.join("kanban").join("boards").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("board.json"),
+            serde_json::json!({ "name": slug, "archived": archived }).to_string(),
+        )
+        .unwrap();
+        let db = dir.join("kanban.db");
+        KanbanDb::open(&db).unwrap();
+        db
+    }
+
+    fn seed_assigned(db_path: &Path, title: &str, assignee: Option<&str>) -> String {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        KanbanDb::open(db_path)
+            .unwrap()
+            .create_task(
+                &CreateTask {
+                    title: title.to_owned(),
+                    assignee: assignee.map(str::to_owned),
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap()
+            .id
+    }
+
+    /// The main database bytes plus the WAL contents (an absent WAL
+    /// and an empty one are the same: nothing was written).
+    fn db_bytes(db: &Path) -> (Vec<u8>, Vec<u8>) {
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        (
+            std::fs::read(db).unwrap(),
+            std::fs::read(PathBuf::from(wal)).unwrap_or_default(),
+        )
+    }
+
+    fn task_of(db: &Path, id: &str) -> hermes_kanban::Task {
+        KanbanDb::open(db).unwrap().get_task(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn named_board_cycle_respects_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("profiles").join("worker")).unwrap();
+        let default_db = root.join("kanban.db");
+        let default_task = seed_assigned(&default_db, "default work", Some("worker"));
+        let alpha_db = seed_named_board(&root, "alpha", false);
+        let alpha_tasks: Vec<String> = (0..3)
+            .map(|i| seed_assigned(&alpha_db, &format!("alpha {i}"), Some("worker")))
+            .collect();
+        // Highest priority, so the kernel's ready scan (which stops
+        // once the spawn budget is spent) always reaches it first.
+        let ghost = KanbanDb::open(&alpha_db)
+            .unwrap()
+            .create_task(
+                &CreateTask {
+                    title: "ghost work".to_owned(),
+                    assignee: Some("ghost".to_owned()),
+                    priority: 10,
+                    ..Default::default()
+                },
+                T0,
+            )
+            .unwrap()
+            .id;
+        let loose = seed_assigned(&alpha_db, "loose work", None);
+        let old_db = seed_named_board(&root, "old", true);
+        let old_task = seed_assigned(&old_db, "archived work", Some("worker"));
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  max_spawn: 2\n  max_in_progress_per_profile: 5\n  default_assignee: worker\n",
+        )
+        .unwrap();
+        let calls: Invocations = Arc::new(Mutex::new(Vec::new()));
+        let mut drv =
+            KanbanDriver::with_worker_factory(root.clone(), None, recording_factory(calls.clone()));
+        let alpha = crate::kanban_boards::board_for_slug(&root, "alpha").unwrap();
+
+        // 1. A dry preview writes nothing and invokes no worker.
+        let before = db_bytes(&alpha_db);
+        let preview = drv
+            .tick_board_at(&alpha, 10, true, T0 + 60)
+            .expect("dry preview");
+        assert_eq!(db_bytes(&alpha_db), before, "dry preview wrote the board");
+        assert!(calls.lock().unwrap().is_empty(), "dry preview ran a worker");
+        assert_eq!(preview.dry_run, Some(true));
+        assert!(preview.spawned.is_empty(), "{preview:?}");
+        assert!(preview.auto_assigned_default.is_empty(), "{preview:?}");
+        assert_eq!(preview.skipped_nonspawnable, vec![ghost.clone()]);
+        let would = preview.would_spawn.clone().expect("would_spawn in preview");
+        assert_eq!(would.len(), 2, "board bound 2 caps the preview: {would:?}");
+        assert!(would.iter().all(|(_, who)| who == "worker"), "{would:?}");
+        assert_eq!(task_of(&alpha_db, &loose).assignee, None);
+
+        // 2. A real tick spawns on the intended board within
+        //    max_spawn.min(board_bound), routes the unassigned card to
+        //    the configured default, and never claims the ghost card.
+        let report = drv
+            .tick_board_at(&alpha, 1, false, T0 + 60)
+            .expect("real tick");
+        assert!(!report.skipped_locked);
+        assert_eq!(report.dry_run, None);
+        assert_eq!(report.spawned.len(), 1, "{report:?}");
+        let (spawned_id, spawned_who, workspace) = report.spawned[0].clone();
+        assert_eq!(spawned_who, "worker");
+        assert_eq!(workspace, None, "a fake worker reports no workspace");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[(
+                alpha_db.clone(),
+                spawned_id.clone(),
+                Some("worker".to_owned())
+            )]
+        );
+        assert_eq!(report.auto_assigned_default, vec![loose.clone()]);
+        assert_eq!(report.skipped_nonspawnable, vec![ghost.clone()]);
+        assert_eq!(
+            task_of(&alpha_db, &loose).assignee.as_deref(),
+            Some("worker")
+        );
+        assert_eq!(task_of(&alpha_db, &ghost).status, TaskStatus::Ready);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["spawned"][0],
+            serde_json::json!([spawned_id, "worker", null])
+        );
+        assert!(json.get("dry_run").is_none() && json.get("would_spawn").is_none());
+
+        // 3. An archived board is refused and never ticked.
+        let old = crate::kanban_boards::BoardRef {
+            home: root.clone(),
+            slug: "old".to_owned(),
+            dir: old_db.parent().unwrap().to_path_buf(),
+            db: old_db.clone(),
+        };
+        let refused = drv.tick_board_at(&old, 5, false, T0 + 60).unwrap_err();
+        assert_eq!(refused.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // 4. The cycle covers every live board, each within its bound.
+        calls.lock().unwrap().clear();
+        let outcomes = drv.tick_cycle_at(T0 + 120);
+        let labels: Vec<&str> = outcomes.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(labels, vec!["default", "default/alpha"], "{outcomes:?}");
+        let ran_on = |db: &Path| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(on, _, _)| on == db)
+                .count()
+        };
+        assert_eq!(ran_on(&default_db), 1);
+        assert_eq!(ran_on(&alpha_db), 2, "board bound 2 per tick");
+        assert_eq!(ran_on(&old_db), 0, "archived board skipped");
+        assert_eq!(task_of(&default_db, &default_task).status, TaskStatus::Done);
+        assert_eq!(task_of(&old_db, &old_task).status, TaskStatus::Ready);
+        let alpha_ready = alpha_tasks
+            .iter()
+            .chain([&loose])
+            .filter(|id| task_of(&alpha_db, id).status == TaskStatus::Ready)
+            .count();
+        assert_eq!(alpha_ready, 1);
+
+        // 5. A finite host cap is enforced under the host dispatch
+        //    lock: the loser reports skipped_locked and writes nothing.
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  max_spawn: 2\n  max_in_progress: 10\n  default_assignee: worker\n",
+        )
+        .unwrap();
+        let host_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(host_dispatch_lock_path(&root))
+            .unwrap();
+        let mut held = fd_lock::RwLock::new(host_lock);
+        let _guard = held.try_write().expect("test takes the host lock");
+        calls.lock().unwrap().clear();
+        let before = db_bytes(&alpha_db);
+        let locked = drv
+            .tick_board_at(&alpha, 5, false, T0 + 180)
+            .expect("lock loser still reports");
+        assert!(locked.skipped_locked, "{locked:?}");
+        assert!(locked.spawned.is_empty());
+        let outcomes = drv.tick_cycle_at(T0 + 180);
+        assert!(
+            !outcomes.is_empty()
+                && outcomes
+                    .iter()
+                    .all(|(_, outcome)| *outcome == KanbanTickOutcome::SkippedLocked),
+            "{outcomes:?}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no worker under a lost lock"
+        );
+        assert_eq!(db_bytes(&alpha_db), before, "lock loser wrote the board");
+    }
+
+    #[test]
+    fn dispatch_in_gateway_false_skips_the_timer_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let task_id = seed_task(&root, "gateway off");
+        std::fs::write(
+            root.join("config.yaml"),
+            "kanban:\n  dispatch_in_gateway: false\n",
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut drv = driver(root.clone(), seen.clone());
+        assert!(drv.tick_cycle_at(T0 + 60).is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            task_of(&root.join("kanban.db"), &task_id).status,
+            TaskStatus::Ready
+        );
+        // The explicit (dashboard) path is not gated by the switch.
+        let board = crate::kanban_boards::board_for_slug(&root, "default").unwrap();
+        let report = drv.tick_board_at(&board, 1, false, T0 + 60).unwrap();
+        assert_eq!(report.spawned.len(), 1, "{report:?}");
     }
 }
