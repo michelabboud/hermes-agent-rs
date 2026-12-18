@@ -950,6 +950,322 @@ pub async fn run_gateway_with(
     }
 }
 
+// ---- I06a: dashboard listener, adopted from systemd when activated --
+
+/// Listener label carried by every dashboard bind/adoption error.
+const DASHBOARD_LISTENER: &str = "dashboard";
+
+/// `LISTEN_FDNAMES` entry the systemd socket unit gives the
+/// dashboard socket (`FileDescriptorName=dashboard`). Protocol
+/// constant shared with the installer's unit generator.
+#[cfg(target_os = "linux")]
+const DASHBOARD_FD_NAME: &str = "dashboard";
+
+/// First descriptor systemd passes (`SD_LISTEN_FDS_START`,
+/// sd_listen_fds(3)). The dashboard is the only one accepted.
+#[cfg(target_os = "linux")]
+const SD_LISTEN_FDS_START: std::os::fd::RawFd = 3;
+
+/// The dashboard listener: on Linux under systemd socket activation
+/// addressed to this process, the inherited descriptor (validated
+/// against `expected`); otherwise an ordinary bind of `expected`.
+/// Every failure is a [`DaemonError::Bind`] labelled `dashboard`, so
+/// a mismatched or malformed activation refuses startup instead of
+/// silently binding a second socket.
+async fn dashboard_listener(
+    expected: std::net::SocketAddr,
+) -> crate::DaemonResult<tokio::net::TcpListener> {
+    #[cfg(target_os = "linux")]
+    {
+        let activation = SocketActivation::from_process_env();
+        if let Some(listener) = inherited_dashboard_listener(
+            &activation,
+            std::process::id(),
+            expected,
+            ListenFdStart::claim,
+        )? {
+            return tokio::net::TcpListener::from_std(listener)
+                .map_err(|source| dashboard_bind_error(expected, source));
+        }
+    }
+    tokio::net::TcpListener::bind(expected)
+        .await
+        .map_err(|source| dashboard_bind_error(expected, source))
+}
+
+fn dashboard_bind_error(addr: std::net::SocketAddr, source: std::io::Error) -> DaemonError {
+    DaemonError::Bind {
+        addr,
+        listener: DASHBOARD_LISTENER.to_owned(),
+        source,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dashboard_refusal(addr: std::net::SocketAddr, detail: String) -> DaemonError {
+    dashboard_bind_error(
+        addr,
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, detail),
+    )
+}
+
+/// systemd socket-activation metadata (`LISTEN_PID`, `LISTEN_FDS`,
+/// `LISTEN_FDNAMES`), captured raw so validation is pure over
+/// injected values in tests. The variables are read, never unset:
+/// mutating process env is unsound once the runtime has threads, and
+/// children ignore them anyway because `LISTEN_PID` names this
+/// process while the adopted descriptor is close-on-exec.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, Clone)]
+struct SocketActivation {
+    listen_pid: Option<std::ffi::OsString>,
+    listen_fds: Option<std::ffi::OsString>,
+    listen_fdnames: Option<std::ffi::OsString>,
+}
+
+#[cfg(target_os = "linux")]
+impl SocketActivation {
+    fn from_process_env() -> Self {
+        Self {
+            listen_pid: std::env::var_os("LISTEN_PID"),
+            listen_fds: std::env::var_os("LISTEN_FDS"),
+            listen_fdnames: std::env::var_os("LISTEN_FDNAMES"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn describe_env(value: Option<&std::ffi::OsStr>) -> String {
+    value.map_or_else(|| "unset".to_owned(), |v| format!("{v:?}"))
+}
+
+/// Proof that `SD_LISTEN_FDS_START` is open and claimed by this
+/// process exactly once. Borrowing it does not take ownership, so a
+/// descriptor that fails validation (for example a runtime-owned fd
+/// that happens to sit at 3 when the env lies) is never closed;
+/// ownership moves into an [`OwnedFd`](std::os::fd::OwnedFd) only
+/// after every check passed.
+#[cfg(target_os = "linux")]
+struct ListenFdStart(());
+
+#[cfg(target_os = "linux")]
+impl ListenFdStart {
+    fn claim() -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CLAIMED: AtomicBool = AtomicBool::new(false);
+        if CLAIMED.swap(true, Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("descriptor {SD_LISTEN_FDS_START} was already claimed by this process"),
+            ));
+        }
+        // SAFETY: F_GETFD only queries descriptor flags; an integer
+        // argument that is not open yields -1/EBADF, no memory access.
+        if unsafe { libc::fcntl(SD_LISTEN_FDS_START, libc::F_GETFD) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsFd for ListenFdStart {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: `claim` verified the descriptor is open, and the
+        // one-shot claim guarantees no other owner closes it while
+        // this value (and so the borrow) lives.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(SD_LISTEN_FDS_START) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<ListenFdStart> for std::os::fd::OwnedFd {
+    fn from(_claimed: ListenFdStart) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: systemd passed this descriptor to this process
+        // (LISTEN_PID matched), `claim` verified it is open, and the
+        // claim is one-shot, so it is wrapped in an owner exactly once.
+        unsafe { Self::from_raw_fd(SD_LISTEN_FDS_START) }
+    }
+}
+
+/// `getsockopt(SOL_SOCKET, opt)` for an integer-valued option.
+#[cfg(target_os = "linux")]
+fn socket_int_option(fd: std::os::fd::BorrowedFd<'_>, opt: libc::c_int) -> std::io::Result<i32> {
+    use std::os::fd::AsRawFd;
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a live borrowed descriptor; `value`/`len` are
+    // valid, correctly sized out-pointers for an int option.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            opt,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+/// Adopt the systemd-passed dashboard socket when activation is
+/// addressed to `own_pid`. `Ok(None)` means "not activated for this
+/// process" (no `LISTEN_PID`, or another process's) and the caller
+/// binds normally; `open_fd` is then never called. Addressed to this
+/// process, anything but exactly one descriptor named
+/// [`DASHBOARD_FD_NAME`] that is a listening loopback TCP socket at
+/// exactly `expected` refuses startup. The returned listener is
+/// close-on-exec and nonblocking (ready for Tokio).
+#[cfg(target_os = "linux")]
+fn inherited_dashboard_listener<F>(
+    activation: &SocketActivation,
+    own_pid: u32,
+    expected: std::net::SocketAddr,
+    open_fd: impl FnOnce() -> std::io::Result<F>,
+) -> crate::DaemonResult<Option<std::net::TcpListener>>
+where
+    F: std::os::fd::AsFd + Into<std::os::fd::OwnedFd>,
+{
+    let Some(pid_raw) = activation.listen_pid.as_deref() else {
+        return Ok(None);
+    };
+    let Some(pid) = pid_raw.to_str().and_then(|v| v.parse::<u32>().ok()) else {
+        return Err(dashboard_refusal(
+            expected,
+            format!(
+                "LISTEN_PID={} is not a process id; refusing to guess whether socket activation targets this process",
+                describe_env(Some(pid_raw))
+            ),
+        ));
+    };
+    if pid != own_pid {
+        return Ok(None);
+    }
+    let fds = activation.listen_fds.as_deref();
+    if fds
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.parse::<u32>().ok())
+        != Some(1)
+    {
+        return Err(dashboard_refusal(
+            expected,
+            format!(
+                "LISTEN_FDS={} for this process; the dashboard adopts exactly one inherited socket",
+                describe_env(fds)
+            ),
+        ));
+    }
+    let names = activation.listen_fdnames.as_deref();
+    if names.and_then(|v| v.to_str()) != Some(DASHBOARD_FD_NAME) {
+        return Err(dashboard_refusal(
+            expected,
+            format!(
+                "LISTEN_FDNAMES={} for this process; expected {DASHBOARD_FD_NAME:?}",
+                describe_env(names)
+            ),
+        ));
+    }
+    let candidate = open_fd().map_err(|source| {
+        dashboard_bind_error(
+            expected,
+            std::io::Error::new(
+                source.kind(),
+                format!("inherited descriptor {SD_LISTEN_FDS_START} is unusable: {source}"),
+            ),
+        )
+    })?;
+    validate_inherited_socket(candidate.as_fd(), expected)?;
+
+    // Every check passed: take ownership exactly once, then make it
+    // close-on-exec (children must not inherit the dashboard) and
+    // nonblocking (Tokio requires it).
+    let owned: std::os::fd::OwnedFd = candidate.into();
+    {
+        use std::os::fd::AsRawFd;
+        let raw = owned.as_raw_fd();
+        // SAFETY: `raw` is owned by `owned`, alive for both calls;
+        // F_GETFD/F_SETFD only read and set descriptor flags.
+        let rc = unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            if flags == -1 {
+                -1
+            } else {
+                libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC)
+            }
+        };
+        if rc == -1 {
+            return Err(dashboard_bind_error(
+                expected,
+                std::io::Error::last_os_error(),
+            ));
+        }
+    }
+    let listener = std::net::TcpListener::from(owned);
+    listener
+        .set_nonblocking(true)
+        .map_err(|source| dashboard_bind_error(expected, source))?;
+    Ok(Some(listener))
+}
+
+/// Require a listening TCP/IP stream socket bound to loopback at
+/// exactly `expected`, reading the descriptor without owning it.
+#[cfg(target_os = "linux")]
+fn validate_inherited_socket(
+    fd: std::os::fd::BorrowedFd<'_>,
+    expected: std::net::SocketAddr,
+) -> crate::DaemonResult<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let io_err = |source| dashboard_bind_error(expected, source);
+    let sock_type = socket_int_option(fd, libc::SO_TYPE).map_err(io_err)?;
+    if sock_type != libc::SOCK_STREAM {
+        return Err(dashboard_refusal(
+            expected,
+            format!("inherited descriptor is not a SOCK_STREAM socket (SO_TYPE={sock_type})"),
+        ));
+    }
+    let domain = socket_int_option(fd, libc::SO_DOMAIN).map_err(io_err)?;
+    if domain != libc::AF_INET && domain != libc::AF_INET6 {
+        return Err(dashboard_refusal(
+            expected,
+            format!("inherited socket is not TCP/IP (SO_DOMAIN={domain})"),
+        ));
+    }
+    if socket_int_option(fd, libc::SO_ACCEPTCONN).map_err(io_err)? == 0 {
+        return Err(dashboard_refusal(
+            expected,
+            "inherited socket is not listening (SO_ACCEPTCONN=0)".to_owned(),
+        ));
+    }
+    // A non-owning std view reads the bound address through std's
+    // own sockaddr parsing; ManuallyDrop keeps it from closing `fd`.
+    // SAFETY: `fd` is live for this scope and is a stream socket of
+    // an inet family (checked above); the view is never dropped.
+    let view =
+        std::mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd.as_raw_fd()) });
+    let actual = view.local_addr().map_err(io_err)?;
+    if !actual.ip().is_loopback() {
+        return Err(dashboard_refusal(
+            expected,
+            format!(
+                "inherited socket is bound to non-loopback {actual}; configuration expects {expected}"
+            ),
+        ));
+    }
+    if actual != expected {
+        return Err(dashboard_refusal(
+            expected,
+            format!(
+                "inherited socket is bound to {actual}, but configuration expects {expected}; refusing startup"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Bind both listeners and run the supervisor until shutdown.
 /// Home and binds resolve from the process environment.
 pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
@@ -1052,13 +1368,9 @@ pub async fn serve_daemon_with(
                 listener: "gateway".to_owned(),
                 source,
             })?;
-    let dashboard_listener = tokio::net::TcpListener::bind(binds.dashboard)
-        .await
-        .map_err(|source| DaemonError::Bind {
-            addr: binds.dashboard,
-            listener: "dashboard".to_owned(),
-            source,
-        })?;
+    // Adopted from systemd when socket-activated for this process
+    // (I06a), else bound here; either way before PID publication.
+    let dashboard_listener = dashboard_listener(binds.dashboard).await?;
     // Both listeners are bound: only now publish the PID record
     // that `gateway start`/`status` poll for readiness.
     _pid_lock.publish_record()?;
@@ -1496,5 +1808,198 @@ mod tests {
             .map(|a| hermes_gateway::PlatformAdapter::platform(a.as_ref()))
             .collect();
         assert_eq!(ids, ["whatsapp_cloud", "whatsapp"], "{ids:?}");
+    }
+
+    // ---- I06a: systemd socket adoption for the dashboard ----------
+
+    /// Metadata systemd would set for a dashboard-only activation of
+    /// the process with `pid`.
+    #[cfg(target_os = "linux")]
+    fn activation(pid: &str, fds: Option<&str>, names: Option<&str>) -> SocketActivation {
+        SocketActivation {
+            listen_pid: Some(pid.into()),
+            listen_fds: fds.map(Into::into),
+            listen_fdnames: names.map(Into::into),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn activation_for_self() -> SocketActivation {
+        activation(
+            &std::process::id().to_string(),
+            Some("1"),
+            Some(DASHBOARD_FD_NAME),
+        )
+    }
+
+    /// Clear `FD_CLOEXEC` and `O_NONBLOCK` so the test proves the
+    /// adoption path sets both rather than inheriting std's defaults.
+    #[cfg(target_os = "linux")]
+    fn strip_cloexec_and_nonblock(fd: &std::os::fd::OwnedFd) {
+        use std::os::fd::AsRawFd;
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a live descriptor owned by `fd` for the
+        // duration of these calls; F_SETFD/F_SETFL only change flags.
+        let (fd_rc, fl_rc) = unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            (
+                libc::fcntl(raw, libc::F_SETFD, 0),
+                libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_NONBLOCK),
+            )
+        };
+        assert_eq!((fd_rc, fl_rc), (0, 0), "clear descriptor flags");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dashboard_listener_inherits_listening_loopback_fd() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback bind");
+        let expected = std_listener.local_addr().expect("local addr");
+        // The pre-I06a path binds again: with the inherited socket
+        // already holding the configured address that bind fails.
+        let rebind = tokio::net::TcpListener::bind(expected).await;
+        assert_eq!(
+            rebind.expect_err("address held").kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+
+        let fd = OwnedFd::from(std_listener);
+        strip_cloexec_and_nonblock(&fd);
+        let adopted = inherited_dashboard_listener(
+            &activation_for_self(),
+            std::process::id(),
+            expected,
+            move || Ok(fd),
+        )
+        .expect("valid inherited socket adopted")
+        .expect("activation addressed to this process");
+
+        let raw = adopted.as_raw_fd();
+        // SAFETY: `raw` is owned by `adopted`, alive for these reads.
+        let (fd_flags, fl_flags) = unsafe {
+            (
+                libc::fcntl(raw, libc::F_GETFD),
+                libc::fcntl(raw, libc::F_GETFL),
+            )
+        };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "close-on-exec set");
+        assert_ne!(fl_flags & libc::O_NONBLOCK, 0, "nonblocking set");
+
+        let listener = tokio::net::TcpListener::from_std(adopted).expect("tokio listener");
+        assert_eq!(listener.local_addr().expect("addr"), expected);
+        let client = tokio::spawn(tokio::net::TcpStream::connect(expected));
+        let (_conn, peer) = listener.accept().await.expect("accept on adopted socket");
+        assert!(peer.ip().is_loopback(), "{peer}");
+        client.await.expect("join").expect("client connect");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dashboard_listener_refuses_wrong_address_or_socket_type() {
+        use std::os::fd::OwnedFd;
+
+        // Different local address: both addresses reported.
+        let configured = std::net::TcpListener::bind("127.0.0.1:0").expect("configured");
+        let expected = configured.local_addr().expect("addr");
+        let other = std::net::TcpListener::bind("127.0.0.1:0").expect("other");
+        let actual = other.local_addr().expect("addr");
+        let err = inherited_dashboard_listener(
+            &activation_for_self(),
+            std::process::id(),
+            expected,
+            move || Ok(OwnedFd::from(other)),
+        )
+        .expect_err("wrong address refused");
+        let text = err.to_string();
+        assert!(
+            matches!(&err, DaemonError::Bind { addr, listener, .. }
+                if *addr == expected && listener == "dashboard"),
+            "{err:?}"
+        );
+        assert!(text.contains(&expected.to_string()), "{text}");
+        assert!(text.contains(&actual.to_string()), "{text}");
+
+        // UDP socket at the configured address shape: wrong type.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+        let udp_addr = udp.local_addr().expect("udp addr");
+        let err = inherited_dashboard_listener(
+            &activation_for_self(),
+            std::process::id(),
+            udp_addr,
+            move || Ok(OwnedFd::from(udp)),
+        )
+        .expect_err("udp refused");
+        assert!(err.to_string().contains("SOCK_STREAM"), "{err}");
+
+        // Connected (non-listening) TCP stream: refused.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("server");
+        let stream =
+            std::net::TcpStream::connect(server.local_addr().expect("addr")).expect("connect");
+        let stream_addr = stream.local_addr().expect("stream addr");
+        let err = inherited_dashboard_listener(
+            &activation_for_self(),
+            std::process::id(),
+            stream_addr,
+            move || Ok(OwnedFd::from(stream)),
+        )
+        .expect_err("non-listening refused");
+        assert!(err.to_string().contains("not listening"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dashboard_listener_activation_metadata_gates_adoption() {
+        let expected: std::net::SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        let own = std::process::id();
+        let never =
+            || -> std::io::Result<std::os::fd::OwnedFd> { panic!("descriptor must not be taken") };
+
+        // No activation env: ordinary bind path (None, fd untouched).
+        let none = inherited_dashboard_listener(&SocketActivation::default(), own, expected, never)
+            .expect("absent activation is not an error");
+        assert!(none.is_none());
+        // Activation addressed to another process: ignored.
+        let foreign = activation(&(own + 1).to_string(), Some("1"), Some("dashboard"));
+        let none = inherited_dashboard_listener(&foreign, own, expected, never)
+            .expect("foreign activation is not an error");
+        assert!(none.is_none());
+
+        // Addressed to this process but invalid: refuse startup.
+        let own_s = own.to_string();
+        for (label, meta) in [
+            (
+                "two fds",
+                activation(&own_s, Some("2"), Some("dashboard:gateway")),
+            ),
+            ("zero fds", activation(&own_s, Some("0"), Some("dashboard"))),
+            (
+                "garbage count",
+                activation(&own_s, Some("one"), Some("dashboard")),
+            ),
+            ("missing count", activation(&own_s, None, Some("dashboard"))),
+            ("wrong name", activation(&own_s, Some("1"), Some("gateway"))),
+            ("missing names", activation(&own_s, Some("1"), None)),
+            (
+                "garbage pid",
+                activation("not-a-pid", Some("1"), Some("dashboard")),
+            ),
+        ] {
+            let err = inherited_dashboard_listener(&meta, own, expected, never).expect_err(label);
+            assert!(
+                matches!(&err, DaemonError::Bind { listener, .. } if listener == "dashboard"),
+                "{label}: {err:?}"
+            );
+            assert!(err.to_string().contains("LISTEN_"), "{label}: {err}");
+        }
+
+        // Valid metadata but descriptor 3 unusable: refuse, error kept.
+        let closed = || -> std::io::Result<std::os::fd::OwnedFd> {
+            Err(std::io::Error::from_raw_os_error(libc::EBADF))
+        };
+        let err = inherited_dashboard_listener(&activation_for_self(), own, expected, closed)
+            .expect_err("closed fd refused");
+        assert!(matches!(err, DaemonError::Bind { .. }), "{err:?}");
     }
 }
