@@ -9,10 +9,41 @@
 //! owns no database file; all state is in memory (hard constraint 1).
 
 use crate::inventory::SERVER_REQUEST_METHODS;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+
+/// Server->client request methods this gateway routes to the desktop
+/// window that owns a session, and whose answers it can validate.
+/// Published to clients by `client.capabilities` and
+/// `gateway.capabilities`; anything else is refused before a frame is
+/// sent ([`DesktopUnavailable::MethodNotAllowed`]).
+pub const DESKTOP_REQUEST_METHODS: &[&str] =
+    &["approval", "preview.read", "terminal.read", "window.read"];
+
+/// Process-wide bound on desktop requests awaiting an answer. A turn
+/// raises them one at a time, so this only trips on a runaway caller;
+/// past it a request is refused as [`DesktopUnavailable::QueueFull`].
+pub const MAX_PENDING_DESKTOP_REQUESTS: usize = 64;
+
+/// Frames buffered per connection before an emit reports `false`
+/// instead of growing memory behind a slow or stalled socket.
+pub const PEER_OUTBOUND_CAPACITY: usize = 256;
+
+/// Approval choices that grant the action. Anything else — `deny`, an
+/// unknown word, a missing choice — is a denial (fail closed).
+const APPROVAL_GRANT_CHOICES: &[&str] = &[
+    "once",
+    "session",
+    "always",
+    "allow_once",
+    "allow_session",
+    "allow_always",
+];
+const APPROVAL_DENY_CHOICE: &str = "deny";
+const TERMINAL_OUTPUT_EVENT: &str = "agent.terminal.output";
 
 /// Structured RPC failure: standard JSON-RPC codes plus the upstream
 /// domain codes used by the TUI gateway handlers.
@@ -187,6 +218,11 @@ impl SessionState {
     }
 }
 
+/// Identity of one live websocket connection. Assigned by
+/// [`AppState::register_peer`]; never reused within a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PeerId(u64);
+
 /// One open server->client request awaiting a response.
 #[derive(Debug, Clone)]
 pub struct SrqEntry {
@@ -197,6 +233,13 @@ pub struct SrqEntry {
     pub qids: Option<Vec<String>>,
     pub locked: std::collections::BTreeMap<String, Value>,
     pub result: Option<Value>,
+    /// Connection the request was sent to. `Some` marks a desktop
+    /// request: only this peer may answer it, it is never replayed to
+    /// other peers, and the legacy by-session lookups skip it.
+    pub owner: Option<PeerId>,
+    /// Turn admission live when a desktop request was raised; an
+    /// answer after a newer admission is stale and refused.
+    pub admission_id: Option<String>,
 }
 
 impl SrqEntry {
@@ -222,6 +265,106 @@ impl SrqEntry {
     }
 }
 
+/// Why a desktop request ended without an answer from its owner. Every
+/// variant is a denial for an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopUnavailable {
+    /// The method is not in [`DESKTOP_REQUEST_METHODS`].
+    MethodNotAllowed,
+    /// Request params were neither an object nor null.
+    InvalidParams,
+    /// The session is not live in this process.
+    SessionNotFound,
+    /// No connected window owns the session.
+    NoOwner,
+    /// The owning window did not declare `server_requests` for this method.
+    NotCapable,
+    /// [`MAX_PENDING_DESKTOP_REQUESTS`] are already waiting.
+    QueueFull,
+    /// The owner's writer could not enqueue the request frame.
+    WriterUnavailable,
+    /// The owning connection closed while the request was open.
+    OwnerDisconnected,
+    /// Another window took the session, or a new turn was admitted.
+    Superseded,
+    /// The session was closed.
+    SessionClosed,
+    /// The session's turn was cancelled.
+    Cancelled,
+    /// The owner answered with a malformed or forbidden result.
+    InvalidResponse,
+}
+
+/// Final outcome of [`AppState::request_desktop`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesktopOutcome {
+    /// The owning window answered with a valid result.
+    Answered(Value),
+    /// The owning window answered with a JSON-RPC error (a decline,
+    /// including upstream "not shown"). The request ends here; no other
+    /// window is asked.
+    Declined { code: i64, message: String },
+    /// The request could not be delivered or was withdrawn.
+    Unavailable(DesktopUnavailable),
+    /// No answer before the deadline; the request was withdrawn.
+    TimedOut,
+}
+
+impl DesktopOutcome {
+    /// Whether an `approval` request was granted. Only an accepted
+    /// answer carrying a grant choice counts; every other outcome is a
+    /// denial.
+    pub fn approval_granted(&self) -> bool {
+        match self {
+            Self::Answered(result) => result
+                .get("choice")
+                .and_then(Value::as_str)
+                .is_some_and(|choice| APPROVAL_GRANT_CHOICES.contains(&choice)),
+            _ => false,
+        }
+    }
+}
+
+/// A client's answer to a desktop request, from any answering path.
+#[derive(Debug, Clone)]
+pub enum DesktopReply {
+    Result(Value),
+    Error {
+        code: i64,
+        message: String,
+    },
+    /// The frame carried neither a usable result nor a usable error.
+    Malformed,
+}
+
+/// What [`AppState::settle_desktop`] did with an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopSettle {
+    /// The id is not an open desktop request (a legacy request, an
+    /// unknown id, or one already settled/withdrawn). Nothing changed.
+    NotDesktop,
+    /// The owner's answer was accepted.
+    Accepted,
+    /// The owner declined; the request ended.
+    Declined,
+    /// The owner's answer failed validation; the request ended without
+    /// a grant.
+    Invalid,
+    /// The caller is not the owner, named another session, or the
+    /// answer is stale. Nothing was settled by this answer.
+    Refused,
+}
+
+/// Which server->client methods a connection said it will answer.
+#[derive(Debug, Clone)]
+struct PeerEntry {
+    outbound: mpsc::Sender<String>,
+    server_requests: HashSet<String>,
+    /// `desktop_local` from `client.capabilities`. A hint about the
+    /// client only; it grants nothing.
+    desktop_local: bool,
+}
+
 struct ReplayRing {
     events: VecDeque<Value>,
     bytes: usize,
@@ -239,6 +382,12 @@ struct Inner {
     srq_open: HashMap<String, SrqEntry>,
     srq_order: Vec<String>,
     srq_settled: HashMap<String, Value>,
+    peers: HashMap<PeerId, PeerEntry>,
+    next_peer: u64,
+    /// Session -> the connection that owns its live turn.
+    owners: HashMap<String, PeerId>,
+    /// Desktop request id -> the waiting caller.
+    desktop_waiters: HashMap<String, oneshot::Sender<DesktopOutcome>>,
 }
 
 /// Outcome of one submitted prompt turn.
@@ -417,6 +566,9 @@ impl AppState {
             inner.evicted_through.insert(session_id.to_owned(), seq);
         }
         inner.rings.remove(session_id);
+        inner.owners.remove(session_id);
+        let open = Self::desktop_ids_for_session(&inner, session_id);
+        Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::SessionClosed);
         Some(session.messages)
     }
 
@@ -486,6 +638,10 @@ impl AppState {
             session
                 .messages
                 .push(json!({"role": "user", "content": text}));
+            // A new admission closes desktop requests raised for an
+            // earlier turn: new calls need fresh approval.
+            let stale = Self::desktop_ids_for_session(&inner, session_id);
+            Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
             Self::stamp_event(
                 &mut inner,
                 &self.config,
@@ -549,10 +705,13 @@ impl AppState {
             let session = Self::session_mut(&mut inner, session_id)?;
             session.running = false;
             session.cancelled_turns += 1;
-            admission_id
+            let resolved = admission_id
                 .map(ToOwned::to_owned)
                 .or_else(|| session.last_admission_id.clone())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let open = Self::desktop_ids_for_session(&inner, session_id);
+            Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::Cancelled);
+            resolved
         };
         self.responder.cancel(session_id);
         let mut inner = self.lock();
@@ -637,6 +796,8 @@ impl AppState {
             qids,
             locked: Default::default(),
             result: None,
+            owner: None,
+            admission_id: None,
         };
         let mut inner = self.lock();
         inner.srq_open.insert(id.clone(), entry);
@@ -644,22 +805,41 @@ impl AppState {
         Ok(id)
     }
 
-    /// Open SRQ snapshots for one session, oldest first.
+    /// Open SRQ snapshots for one session, oldest first. Desktop
+    /// requests are excluded: they belong to their owning connection
+    /// alone, are never replayed, and a reconnect closes them.
     pub fn open_requests(&self, session_id: &str) -> Vec<Value> {
         let inner = self.lock();
         inner
             .srq_order
             .iter()
             .filter_map(|id| inner.srq_open.get(id))
-            .filter(|e| e.session_id == session_id)
+            .filter(|e| e.owner.is_none() && e.session_id == session_id)
             .map(SrqEntry::snapshot_json)
             .collect()
     }
 
     /// Settle an open SRQ with a client result. Returns the settled
     /// entry, or `None` when the id is not open (late/duplicate answer).
+    /// Desktop requests are never settled here — only
+    /// [`AppState::settle_desktop`] may, with its ownership checks.
     pub fn resolve_srq(&self, id: &str, result: Value) -> Option<SrqEntry> {
+        self.resolve_srq_for_session(id, None, result)
+    }
+
+    /// [`AppState::resolve_srq`], additionally requiring the request to
+    /// belong to `session_id` when one is given.
+    pub fn resolve_srq_for_session(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+        result: Value,
+    ) -> Option<SrqEntry> {
         let mut inner = self.lock();
+        let open = inner.srq_open.get(id)?;
+        if open.owner.is_some() || session_id.is_some_and(|sid| sid != open.session_id) {
+            return None;
+        }
         let mut entry = inner.srq_open.remove(id)?;
         inner.srq_order.retain(|open| open != id);
         entry.result = Some(result.clone());
@@ -672,17 +852,17 @@ impl AppState {
         self.lock().srq_settled.get(id).cloned()
     }
 
-    /// Oldest open SRQ of `method` for a session.
+    /// Oldest open legacy SRQ of `method` for a session. Desktop
+    /// requests are never found by session: they need their exact id.
     pub fn find_open_srq(&self, method: &str, session_id: &str) -> Option<String> {
         let inner = self.lock();
         inner
             .srq_order
             .iter()
             .find(|id| {
-                inner
-                    .srq_open
-                    .get(*id)
-                    .is_some_and(|e| e.method == method && e.session_id == session_id)
+                inner.srq_open.get(*id).is_some_and(|e| {
+                    e.owner.is_none() && e.method == method && e.session_id == session_id
+                })
             })
             .cloned()
     }
@@ -698,6 +878,9 @@ impl AppState {
     ) -> Option<(bool, usize)> {
         let mut inner = self.lock();
         let entry = inner.srq_open.get_mut(id)?;
+        if entry.owner.is_some() {
+            return None;
+        }
         entry.locked.insert(question_id.to_owned(), answer);
         let remaining = entry
             .qids
@@ -723,5 +906,460 @@ impl AppState {
             return Some((true, 0));
         }
         Some((false, remaining))
+    }
+
+    // ---- connections, session ownership, desktop requests ----------
+
+    /// Register one live connection. The receiver yields frames the
+    /// gateway pushes to it (desktop requests, owner-scoped events); the
+    /// transport must call [`AppState::unregister_peer`] when it closes.
+    pub fn register_peer(&self) -> (PeerId, mpsc::Receiver<String>) {
+        let (outbound, frames) = mpsc::channel(PEER_OUTBOUND_CAPACITY);
+        let mut inner = self.lock();
+        inner.next_peer += 1;
+        let peer = PeerId(inner.next_peer);
+        inner.peers.insert(
+            peer,
+            PeerEntry {
+                outbound,
+                server_requests: HashSet::new(),
+                desktop_local: false,
+            },
+        );
+        (peer, frames)
+    }
+
+    /// Forget a closed connection: it no longer owns any session, and
+    /// every desktop request waiting on it ends as
+    /// [`DesktopUnavailable::OwnerDisconnected`].
+    pub fn unregister_peer(&self, peer: PeerId) {
+        let mut inner = self.lock();
+        inner.peers.remove(&peer);
+        inner.owners.retain(|_, owner| *owner != peer);
+        let open = Self::desktop_ids_where(&inner, |e| e.owner == Some(peer));
+        Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::OwnerDisconnected);
+    }
+
+    /// Record `client.capabilities` for a connection. `server_requests`
+    /// is `true` (every method in [`DESKTOP_REQUEST_METHODS`]), `false`,
+    /// or an array of method names; `desktop_local` is a hint only.
+    pub fn record_client_capabilities(
+        &self,
+        peer: PeerId,
+        server_requests: Option<&Value>,
+        desktop_local: Option<&Value>,
+    ) -> RpcResult<()> {
+        let methods: Option<HashSet<String>> = match server_requests {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(true)) => Some(
+                DESKTOP_REQUEST_METHODS
+                    .iter()
+                    .map(|m| (*m).to_owned())
+                    .collect(),
+            ),
+            Some(Value::Bool(false)) => Some(HashSet::new()),
+            Some(Value::Array(items)) => {
+                let mut set = HashSet::new();
+                for item in items {
+                    let method = item.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            -32602,
+                            "invalid params: server_requests entries must be strings",
+                        )
+                    })?;
+                    set.insert(method.to_owned());
+                }
+                Some(set)
+            }
+            Some(_) => {
+                return Err(RpcError::new(
+                    -32602,
+                    "invalid params: server_requests must be a boolean or an array",
+                ));
+            }
+        };
+        let desktop_local = match desktop_local {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => {
+                return Err(RpcError::new(
+                    -32602,
+                    "invalid params: desktop_local must be a boolean",
+                ));
+            }
+        };
+        let mut inner = self.lock();
+        let entry = inner
+            .peers
+            .get_mut(&peer)
+            .ok_or_else(|| RpcError::new(-32603, "connection is not registered"))?;
+        if let Some(methods) = methods {
+            entry.server_requests = methods;
+        }
+        if let Some(flag) = desktop_local {
+            entry.desktop_local = flag;
+        }
+        Ok(())
+    }
+
+    /// Whether a connection reported itself as the local desktop app.
+    /// A hint for presentation only; never an authorization input.
+    pub fn peer_is_desktop_local(&self, peer: PeerId) -> bool {
+        self.lock()
+            .peers
+            .get(&peer)
+            .is_some_and(|entry| entry.desktop_local)
+    }
+
+    /// Make `peer` the window that owns `session_id` (create, resume
+    /// and submit attach). When ownership moves, desktop requests raised
+    /// toward the previous owner close: new calls need fresh approval.
+    pub fn attach_session_owner(&self, session_id: &str, peer: PeerId) {
+        let mut inner = self.lock();
+        if !inner.peers.contains_key(&peer) {
+            return;
+        }
+        let previous = inner.owners.insert(session_id.to_owned(), peer);
+        if previous.is_some_and(|prev| prev != peer) {
+            let stale = Self::desktop_ids_where(&inner, |e| {
+                e.session_id == session_id && e.owner != Some(peer)
+            });
+            Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
+        }
+    }
+
+    /// The connection that currently owns a session, if any.
+    pub fn session_owner(&self, session_id: &str) -> Option<PeerId> {
+        self.lock().owners.get(session_id).copied()
+    }
+
+    /// Push one frame to a connection. `false` when the connection is
+    /// gone or its bounded writer cannot take the frame now.
+    pub fn emit_to_peer(&self, peer: PeerId, frame: &Value) -> bool {
+        let inner = self.lock();
+        inner
+            .peers
+            .get(&peer)
+            .is_some_and(|entry| entry.outbound.try_send(frame.to_string()).is_ok())
+    }
+
+    fn emit_to_session_owner(&self, session_id: &str, peer: PeerId, frame: &Value) -> bool {
+        let inner = self.lock();
+        if inner.owners.get(session_id) != Some(&peer) {
+            return false;
+        }
+        inner
+            .peers
+            .get(&peer)
+            .is_some_and(|entry| entry.outbound.try_send(frame.to_string()).is_ok())
+    }
+
+    /// Emitter bound to the session's current owner, for tracked
+    /// `agent.terminal.output` frames between turns. It stops delivering
+    /// as soon as another window owns the session or the owner leaves.
+    pub fn session_emitter(&self, session_id: &str) -> Option<SessionEmitter> {
+        let peer = self.session_owner(session_id)?;
+        Some(SessionEmitter {
+            state: self.clone(),
+            session_id: session_id.to_owned(),
+            peer,
+        })
+    }
+
+    fn desktop_ids_where(inner: &Inner, matches: impl Fn(&SrqEntry) -> bool) -> Vec<String> {
+        inner
+            .srq_order
+            .iter()
+            .filter(|id| {
+                inner
+                    .srq_open
+                    .get(*id)
+                    .is_some_and(|e| e.owner.is_some() && matches(e))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn desktop_ids_for_session(inner: &Inner, session_id: &str) -> Vec<String> {
+        Self::desktop_ids_where(inner, |e| e.session_id == session_id)
+    }
+
+    /// Close desktop requests without an answer and wake their waiters.
+    fn withdraw_desktop(inner: &mut Inner, ids: Vec<String>, reason: DesktopUnavailable) {
+        for id in ids {
+            Self::remove_open(inner, &id);
+            if let Some(waiter) = inner.desktop_waiters.remove(&id) {
+                // The waiter may already have given up (timeout or
+                // cancellation); then there is no one left to tell.
+                let _ = waiter.send(DesktopOutcome::Unavailable(reason));
+            }
+        }
+    }
+
+    fn remove_open(inner: &mut Inner, id: &str) -> Option<SrqEntry> {
+        let entry = inner.srq_open.remove(id)?;
+        inner.srq_order.retain(|open| open != id);
+        Some(entry)
+    }
+
+    /// Ask the window that owns `session_id` to answer a server->client
+    /// request and wait for it, at most `timeout`.
+    ///
+    /// The frame (`{"jsonrpc":"2.0","id":"srq-<uuid>","method":..,
+    /// "params":{..,"session_id":..}}`) goes to the owning connection
+    /// only — never broadcast, never stamped into replay. Only that
+    /// connection's answer settles it ([`AppState::settle_desktop`]).
+    /// Owner disconnect, ownership change, a new turn, cancel, close,
+    /// timeout, or dropping this future all withdraw the request, after
+    /// which any answer has no effect. Gateway state is never locked
+    /// while waiting.
+    pub async fn request_desktop(
+        &self,
+        session_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> DesktopOutcome {
+        use DesktopUnavailable as U;
+        if !DESKTOP_REQUEST_METHODS.contains(&method) {
+            return DesktopOutcome::Unavailable(U::MethodNotAllowed);
+        }
+        let mut params = match params {
+            Value::Object(map) => map,
+            Value::Null => Map::new(),
+            _ => return DesktopOutcome::Unavailable(U::InvalidParams),
+        };
+        params.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        let id = format!("srq-{}", uuid::Uuid::new_v4());
+        let (waiter, mut answer) = oneshot::channel();
+        {
+            let mut inner = self.lock();
+            let Some(session) = inner.sessions.get(session_id) else {
+                return DesktopOutcome::Unavailable(U::SessionNotFound);
+            };
+            let admission_id = session.last_admission_id.clone();
+            let Some(owner) = inner.owners.get(session_id).copied() else {
+                return DesktopOutcome::Unavailable(U::NoOwner);
+            };
+            let Some(peer) = inner.peers.get(&owner) else {
+                return DesktopOutcome::Unavailable(U::NoOwner);
+            };
+            if !peer.server_requests.contains(method) {
+                return DesktopOutcome::Unavailable(U::NotCapable);
+            }
+            if inner.desktop_waiters.len() >= MAX_PENDING_DESKTOP_REQUESTS {
+                return DesktopOutcome::Unavailable(U::QueueFull);
+            }
+            let outbound = peer.outbound.clone();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": Value::Object(params.clone()),
+            });
+            // Register before sending so a fast answer finds the entry.
+            inner.srq_open.insert(
+                id.clone(),
+                SrqEntry {
+                    id: id.clone(),
+                    method: method.to_owned(),
+                    session_id: session_id.to_owned(),
+                    params: Value::Object(params),
+                    qids: None,
+                    locked: Default::default(),
+                    result: None,
+                    owner: Some(owner),
+                    admission_id,
+                },
+            );
+            inner.srq_order.push(id.clone());
+            inner.desktop_waiters.insert(id.clone(), waiter);
+            if outbound.try_send(frame.to_string()).is_err() {
+                Self::remove_open(&mut inner, &id);
+                inner.desktop_waiters.remove(&id);
+                return DesktopOutcome::Unavailable(U::WriterUnavailable);
+            }
+        }
+        let guard = PendingDesktop {
+            state: self.clone(),
+            id,
+        };
+        let outcome = match tokio::time::timeout(timeout, &mut answer).await {
+            Ok(Ok(outcome)) => outcome,
+            // Every path that removes the waiter sends first; a dropped
+            // sender without a message means the entry was withdrawn.
+            Ok(Err(_)) => DesktopOutcome::Unavailable(U::Cancelled),
+            Err(_) => {
+                // Withdraw under the lock, then take an answer that was
+                // settled in the same instant, if any.
+                guard.withdraw();
+                answer.try_recv().unwrap_or(DesktopOutcome::TimedOut)
+            }
+        };
+        drop(guard);
+        outcome
+    }
+
+    /// Whether `id` is an open desktop (owner-routed) request.
+    pub fn is_desktop_request(&self, id: &str) -> bool {
+        self.lock()
+            .srq_open
+            .get(id)
+            .is_some_and(|entry| entry.owner.is_some())
+    }
+
+    /// Settle a desktop request with an answer from `caller`, after
+    /// checking, in order: the request is open, `caller` owns it and
+    /// still owns its session, `session_id` (when the path carries one)
+    /// is the request's session, the method is allowlisted, the turn
+    /// admission is unchanged, and the answer's shape. Refused answers
+    /// change nothing; a malformed answer from the owner ends the
+    /// request without a grant; a JSON-RPC error is a decline.
+    pub fn settle_desktop(
+        &self,
+        caller: Option<PeerId>,
+        id: &str,
+        session_id: Option<&str>,
+        reply: DesktopReply,
+    ) -> DesktopSettle {
+        let mut inner = self.lock();
+        let Some(entry) = inner.srq_open.get(id) else {
+            return DesktopSettle::NotDesktop;
+        };
+        let Some(owner) = entry.owner else {
+            return DesktopSettle::NotDesktop;
+        };
+        if caller != Some(owner) || inner.owners.get(&entry.session_id) != Some(&owner) {
+            return DesktopSettle::Refused;
+        }
+        if session_id.is_some_and(|sid| sid != entry.session_id) {
+            return DesktopSettle::Refused;
+        }
+        let method = entry.method.clone();
+        let admission_current = inner
+            .sessions
+            .get(&entry.session_id)
+            .is_some_and(|s| s.last_admission_id == entry.admission_id);
+        if !DESKTOP_REQUEST_METHODS.contains(&method.as_str()) || !admission_current {
+            Self::withdraw_desktop(
+                &mut inner,
+                vec![id.to_owned()],
+                DesktopUnavailable::Superseded,
+            );
+            return DesktopSettle::Refused;
+        }
+        let (outcome, settle) = match reply {
+            DesktopReply::Result(result) if valid_desktop_result(&method, &result) => {
+                (DesktopOutcome::Answered(result), DesktopSettle::Accepted)
+            }
+            DesktopReply::Result(_) | DesktopReply::Malformed => (
+                DesktopOutcome::Unavailable(DesktopUnavailable::InvalidResponse),
+                DesktopSettle::Invalid,
+            ),
+            DesktopReply::Error { code, message } => (
+                DesktopOutcome::Declined { code, message },
+                DesktopSettle::Declined,
+            ),
+        };
+        Self::remove_open(&mut inner, id);
+        if let DesktopOutcome::Answered(result) = &outcome {
+            inner.srq_settled.insert(id.to_owned(), result.clone());
+        }
+        if let Some(waiter) = inner.desktop_waiters.remove(id) {
+            // A waiter that already gave up has withdrawn the entry
+            // under this same lock, so reaching here means it is live;
+            // a failed send can only race its cancellation.
+            let _ = waiter.send(outcome);
+        }
+        settle
+    }
+}
+
+/// Whether an owner's result has the shape its method requires.
+fn valid_desktop_result(method: &str, result: &Value) -> bool {
+    let Some(object) = result.as_object() else {
+        return false;
+    };
+    match method {
+        "approval" => {
+            let choice_known = object
+                .get("choice")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c == APPROVAL_DENY_CHOICE || APPROVAL_GRANT_CHOICES.contains(&c));
+            // A desktop action is approved per request: `all: true`
+            // (approve everything pending) can never grant it.
+            let all_ok = matches!(
+                object.get("all"),
+                None | Some(Value::Null | Value::Bool(false))
+            );
+            choice_known && all_ok
+        }
+        "terminal.read" | "window.read" | "preview.read" => {
+            object.get("value").is_some_and(Value::is_string)
+        }
+        _ => false,
+    }
+}
+
+/// Withdraws a desktop request whose waiter stops waiting (timeout, or
+/// the future being dropped by cancellation).
+struct PendingDesktop {
+    state: AppState,
+    id: String,
+}
+
+impl PendingDesktop {
+    fn withdraw(&self) {
+        // Recover a poisoned lock: this runs from Drop, possibly while
+        // unwinding, and only removes this request's own entries.
+        let mut inner = match self.state.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if inner
+            .srq_open
+            .get(&self.id)
+            .is_some_and(|entry| entry.owner.is_some())
+        {
+            AppState::remove_open(&mut inner, &self.id);
+        }
+        inner.desktop_waiters.remove(&self.id);
+    }
+}
+
+impl Drop for PendingDesktop {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+/// Owner-checked emitter for one session (see
+/// [`AppState::session_emitter`]).
+#[derive(Clone)]
+pub struct SessionEmitter {
+    state: AppState,
+    session_id: String,
+    peer: PeerId,
+}
+
+impl SessionEmitter {
+    /// Send one `agent.terminal.output` event to the session's owner.
+    /// Ephemeral: not stamped into replay. `false` when the owner
+    /// changed, left, or its writer cannot enqueue the frame.
+    pub fn emit_terminal_output(&self, payload: Value) -> bool {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "type": TERMINAL_OUTPUT_EVENT,
+                "session_id": self.session_id,
+                "payload": payload,
+            },
+        });
+        self.state
+            .emit_to_session_owner(&self.session_id, self.peer, &frame)
     }
 }

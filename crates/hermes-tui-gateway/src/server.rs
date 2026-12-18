@@ -9,8 +9,8 @@
 //! loopback address `127.0.0.1:0`, which is also what tests use. No
 //! port number is hardcoded anywhere in this crate.
 
-use crate::dispatch::dispatch_raw;
-use crate::state::AppState;
+use crate::dispatch::dispatch_raw_from;
+use crate::state::{AppState, PeerId};
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -115,8 +115,29 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<SharedState>) -> R
     ws.on_upgrade(move |socket| handle_socket(state, socket))
 }
 
+/// Unregisters a connection however its handler exits, so desktop
+/// requests waiting on it are withdrawn promptly.
+struct PeerRegistration {
+    state: SharedState,
+    peer: PeerId,
+}
+
+impl Drop for PeerRegistration {
+    fn drop(&mut self) {
+        self.state.unregister_peer(self.peer);
+    }
+}
+
+/// One connection: replies to its requests, and forwards the frames the
+/// gateway pushes to it (desktop requests routed to the session owner,
+/// owner-scoped events) from its bounded outbound queue.
 async fn handle_socket(state: SharedState, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
+    let (peer, mut outbound) = state.register_peer();
+    let _registration = PeerRegistration {
+        state: Arc::clone(&state),
+        peer,
+    };
     let ready = json!({
         "jsonrpc": "2.0",
         "method": "event",
@@ -133,38 +154,44 @@ async fn handle_socket(state: SharedState, socket: WebSocket) {
     {
         return;
     }
-    while let Some(Ok(message)) = receiver.next().await {
-        match message {
-            Message::Text(text) => {
-                let text = text.to_string();
-                if is_gateway_ping(&text) {
-                    let id = serde_json::from_str::<serde_json::Value>(&text)
-                        .ok()
-                        .and_then(|v| v.get("id").cloned())
-                        .unwrap_or(serde_json::Value::Null);
-                    let pong = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}});
-                    if sender
-                        .send(Message::Text(pong.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
+    loop {
+        tokio::select! {
+            incoming = receiver.next() => {
+                let Some(Ok(message)) = incoming else { break };
+                match message {
+                    Message::Text(text) => {
+                        let text = text.to_string();
+                        let reply = if is_gateway_ping(&text) {
+                            let id = serde_json::from_str::<serde_json::Value>(&text)
+                                .ok()
+                                .and_then(|v| v.get("id").cloned())
+                                .unwrap_or(serde_json::Value::Null);
+                            Some(json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}).to_string())
+                        } else {
+                            dispatch_raw_from(&state, Some(peer), &text)
+                        };
+                        if let Some(reply) = reply
+                            && sender.send(Message::Text(reply.into())).await.is_err()
+                        {
+                            return;
+                        }
                     }
-                    continue;
+                    Message::Ping(payload) => {
+                        if sender.send(Message::Pong(payload)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    Message::Binary(_) | Message::Pong(_) => {}
                 }
-                if let Some(reply) = dispatch_raw(&state, &text)
-                    && sender.send(Message::Text(reply.into())).await.is_err()
-                {
+            }
+            pushed = outbound.recv() => {
+                // `None` only once the state dropped this peer's sender.
+                let Some(frame) = pushed else { break };
+                if sender.send(Message::Text(frame.into())).await.is_err() {
                     return;
                 }
             }
-            Message::Ping(payload) => {
-                if sender.send(Message::Pong(payload)).await.is_err() {
-                    return;
-                }
-            }
-            Message::Close(_) => break,
-            Message::Binary(_) | Message::Pong(_) => {}
         }
     }
 }

@@ -11,11 +11,18 @@
 //! does (`extra=forbid`). Response frames for server->client requests
 //! (an `srq-*` id with a `result`/`error` and no `method`) settle the
 //! SRQ queue and produce no reply, as upstream `is_response_frame`.
+//!
+//! Every frame is dispatched on behalf of a caller: the websocket
+//! connection it arrived on ([`PeerId`]), or `None` for in-process
+//! callers. Desktop requests ([`AppState::request_desktop`]) are settled
+//! only by the connection they were sent to, on every answering path.
 
 use crate::inventory::{
     CANONICAL_METHODS, LEGACY_METHODS, SERVER_REQUEST_METHODS, is_inventoried, resolve_alias,
 };
-use crate::state::{AppState, RpcError, RpcResult};
+use crate::state::{
+    AppState, DESKTOP_REQUEST_METHODS, DesktopReply, DesktopSettle, PeerId, RpcError, RpcResult,
+};
 use serde_json::{Map, Value, json};
 
 fn ok(id: Value, result: Value) -> Value {
@@ -53,10 +60,18 @@ fn require_session_id(params: &Map<String, Value>) -> RpcResult<String> {
         .ok_or_else(RpcError::missing_session_id)
 }
 
-/// Dispatch one decoded JSON-RPC frame. `None` means no reply is owed:
-/// notifications and server-request response frames.
+/// Dispatch one decoded JSON-RPC frame from an in-process caller (no
+/// connection: it owns no session and cannot answer desktop requests).
+/// `None` means no reply is owed: notifications and server-request
+/// response frames.
 pub fn dispatch_value(state: &AppState, req: &Value) -> Option<Value> {
-    if settle_srq_response_frame(state, req) {
+    dispatch_value_from(state, None, req)
+}
+
+/// Dispatch one decoded JSON-RPC frame received on `caller`'s
+/// connection.
+pub fn dispatch_value_from(state: &AppState, caller: Option<PeerId>, req: &Value) -> Option<Value> {
+    if settle_srq_response_frame(state, caller, req) {
         return None;
     }
     let object = match req.as_object() {
@@ -99,11 +114,31 @@ pub fn dispatch_value(state: &AppState, req: &Value) -> Option<Value> {
             Err(error) => err(reply_id, &error),
         })
     };
-    respond(dispatch_method(state, &method, &params))
+    respond(dispatch_method(state, caller, &method, &params))
+}
+
+/// Decode a client's answer: a `result`, or a JSON-RPC `error` object
+/// with an integer code. Anything else is malformed.
+fn desktop_reply(result: Option<&Value>, error: Option<&Value>) -> DesktopReply {
+    match (result, error) {
+        (Some(result), None) => DesktopReply::Result(result.clone()),
+        (None, Some(Value::Object(error))) => match error.get("code").and_then(Value::as_i64) {
+            Some(code) => DesktopReply::Error {
+                code,
+                message: error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
+            None => DesktopReply::Malformed,
+        },
+        _ => DesktopReply::Malformed,
+    }
 }
 
 /// If `req` is a client answer to a server->client request, settle it.
-fn settle_srq_response_frame(state: &AppState, req: &Value) -> bool {
+fn settle_srq_response_frame(state: &AppState, caller: Option<PeerId>, req: &Value) -> bool {
     let Some(object) = req.as_object() else {
         return false;
     };
@@ -116,6 +151,12 @@ fn settle_srq_response_frame(state: &AppState, req: &Value) -> bool {
     if !id.starts_with("srq-") {
         return false;
     }
+    let reply = desktop_reply(object.get("result"), object.get("error"));
+    if state.settle_desktop(caller, id, None, reply) != DesktopSettle::NotDesktop {
+        // Accepted, declined, ended as invalid, or refused (not the
+        // owner): either way the frame is consumed with no reply.
+        return true;
+    }
     let result = object.get("result").cloned().unwrap_or(Value::Null);
     // Settle if open; a late or duplicate answer is dropped either way
     // (upstream `resolve_response` drops unknown ids), never dispatched.
@@ -126,8 +167,13 @@ fn settle_srq_response_frame(state: &AppState, req: &Value) -> bool {
 /// Dispatch one text frame; parse failures answer `-32700` (upstream
 /// stdio/WS behavior). Returns `None` when no reply is owed.
 pub fn dispatch_raw(state: &AppState, text: &str) -> Option<String> {
+    dispatch_raw_from(state, None, text)
+}
+
+/// [`dispatch_raw`] for a frame received on `caller`'s connection.
+pub fn dispatch_raw_from(state: &AppState, caller: Option<PeerId>, text: &str) -> Option<String> {
     match serde_json::from_str::<Value>(text) {
-        Ok(req) => dispatch_value(state, &req).map(|v| v.to_string()),
+        Ok(req) => dispatch_value_from(state, caller, &req).map(|v| v.to_string()),
         Err(_) => Some(err(Value::Null, &RpcError::new(-32700, "parse error")).to_string()),
     }
 }
@@ -149,6 +195,7 @@ fn unknown_method(method: &str) -> RpcError {
 
 fn dispatch_method(
     state: &AppState,
+    caller: Option<PeerId>,
     raw_method: &str,
     params: &Map<String, Value>,
 ) -> RpcResult<Value> {
@@ -156,24 +203,24 @@ fn dispatch_method(
     match method {
         "ping" => ping(method, params),
         "gateway.capabilities" => gateway_capabilities(method, params, state),
-        "client.capabilities" => client_capabilities(method, params),
+        "client.capabilities" => client_capabilities(method, params, state, caller),
         "client.hello" => client_hello(method, params, state),
         "runtime.describe" => runtime_describe(method, params, state),
-        "session.create" => session_create(method, params, state),
+        "session.create" => session_create(method, params, state, caller),
         "session.list" => session_list(method, params, state),
-        "session.resume" => session_resume(method, params, state),
+        "session.resume" => session_resume(method, params, state, caller),
         "session.close" => session_close(method, params, state),
         "session.status" => session_status(method, params, state),
         "session.history" => session_history(method, params, state),
         "session.info" => session_info(method, params, state),
         "session.events.since" => session_events_since(method, params, state),
         "session.events.stats" => session_events_stats(method, params, state),
-        "prompt.submit" => prompt_submit(method, params, state),
+        "prompt.submit" => prompt_submit(method, params, state, caller),
         "prompt.cancel" | "session.interrupt" => prompt_cancel(method, params, state),
-        "request.answer" => request_answer(method, params, state),
+        "request.answer" => request_answer(method, params, state, caller),
         "clarify.lock" => clarify_lock(method, params, state),
         "clarify.respond" => clarify_respond(method, params, state),
-        "approval.respond" => approval_respond(method, params, state),
+        "approval.respond" => approval_respond(method, params, state, caller),
         _ if method.starts_with("plugin.") => Err(not_implemented(method)),
         _ if is_inventoried(method) => Err(not_implemented(method)),
         _ => Err(unknown_method(method)),
@@ -196,19 +243,33 @@ fn gateway_capabilities(
         "resumed_handshake": false,
         "replay_epoch": state.replay_epoch(),
         "server_requests": SERVER_REQUEST_METHODS,
+        "desktop_requests": DESKTOP_REQUEST_METHODS,
         "canonical_methods": CANONICAL_METHODS.len(),
         "legacy_methods": LEGACY_METHODS.len(),
     }))
 }
 
-fn client_capabilities(method: &str, params: &Map<String, Value>) -> RpcResult<Value> {
+fn client_capabilities(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
         &["server_requests", "desktop_local", "client", "device"],
     )?;
+    if let Some(peer) = caller {
+        state.record_client_capabilities(
+            peer,
+            params.get("server_requests"),
+            params.get("desktop_local"),
+        )?;
+    }
     Ok(json!({
         "server_requests": SERVER_REQUEST_METHODS,
+        "desktop_requests": DESKTOP_REQUEST_METHODS,
         "declines_not_shown": true,
         "canonical_clarify_batch": false,
         "client_activity": false,
@@ -276,7 +337,12 @@ fn opt_str(params: &Map<String, Value>, key: &str) -> Option<String> {
     str_param(params, key).map(ToOwned::to_owned)
 }
 
-fn session_create(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn session_create(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
@@ -336,6 +402,9 @@ fn session_create(method: &str, params: &Map<String, Value>, state: &AppState) -
         str_param(params, "idempotency_key"),
         seed_messages,
     );
+    if let Some(peer) = caller {
+        state.attach_session_owner(&session.session_id, peer);
+    }
     Ok(json!({
         "session_id": session.session_id,
         "stored_session_id": session.stored_session_id,
@@ -361,7 +430,12 @@ fn session_list(method: &str, params: &Map<String, Value>, state: &AppState) -> 
     Ok(json!({"sessions": sessions, "count": count}))
 }
 
-fn session_resume(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn session_resume(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
@@ -371,6 +445,11 @@ fn session_resume(method: &str, params: &Map<String, Value>, state: &AppState) -
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
+    if let Some(peer) = caller {
+        // The resuming window becomes the owner; requests raised toward
+        // a previous window close and new calls need fresh approval.
+        state.attach_session_owner(&session.session_id, peer);
+    }
     Ok(json!({
         "session_id": session.session_id,
         "stored_session_id": session.stored_session_id,
@@ -517,7 +596,12 @@ fn prompt_text(params: &Map<String, Value>) -> RpcResult<String> {
     }
 }
 
-fn prompt_submit(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn prompt_submit(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
@@ -560,6 +644,13 @@ fn prompt_submit(method: &str, params: &Map<String, Value>, state: &AppState) ->
     }
     let session_id = require_session_id(params)?;
     let text = prompt_text(params)?;
+    // The submitting window owns the live turn: desktop requests the
+    // turn raises are routed to it alone.
+    if let Some(peer) = caller
+        && state.get_session(&session_id).is_some()
+    {
+        state.attach_session_owner(&session_id, peer);
+    }
     let outcome = state.submit_prompt(&session_id, &text)?;
     Ok(json!({
         "status": "streaming",
@@ -593,12 +684,34 @@ fn prompt_cancel(method: &str, params: &Map<String, Value>, state: &AppState) ->
     }))
 }
 
-fn request_answer(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+/// Reply for an answer that reached a desktop request.
+fn desktop_settle_reply(settle: DesktopSettle, id: &str) -> Value {
+    match settle {
+        DesktopSettle::Accepted => json!({"ok": true, "status": "answered", "id": id}),
+        DesktopSettle::Declined => json!({"ok": true, "status": "declined", "id": id}),
+        DesktopSettle::Invalid => json!({"ok": false, "status": "invalid", "id": id}),
+        DesktopSettle::Refused | DesktopSettle::NotDesktop => {
+            json!({"ok": false, "status": "refused", "id": id})
+        }
+    }
+}
+
+fn request_answer(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(method, params, &["id", "request_id", "result", "error"])?;
     let id = str_param(params, "id")
         .or_else(|| str_param(params, "request_id"))
         .ok_or_else(|| RpcError::new(4006, "missing request id"))?
         .to_owned();
+    let reply = desktop_reply(params.get("result"), params.get("error"));
+    let settle = state.settle_desktop(caller, &id, None, reply);
+    if settle != DesktopSettle::NotDesktop {
+        return Ok(desktop_settle_reply(settle, &id));
+    }
     let result = params.get("result").cloned().unwrap_or(Value::Null);
     match state.resolve_srq(&id, result) {
         Some(_) => Ok(json!({"ok": true, "status": "answered", "id": id})),
@@ -671,6 +784,7 @@ fn approval_respond(
     method: &str,
     params: &Map<String, Value>,
     state: &AppState,
+    caller: Option<PeerId>,
 ) -> RpcResult<Value> {
     reject_extra(
         method,
@@ -685,12 +799,25 @@ fn approval_respond(
         "all": params.get("all").and_then(Value::as_bool).unwrap_or(false),
         "reason": params.get("reason").cloned().unwrap_or(Value::Null),
     });
-    if let Some(id) = str_param(params, "request_id").or_else(|| str_param(params, "id"))
-        && state.resolve_srq(id, result.clone()).is_some()
-    {
-        return Ok(json!({"ok": true, "status": "answered"}));
+    let session_param = str_param(params, "session_id");
+    if let Some(id) = str_param(params, "request_id").or_else(|| str_param(params, "id")) {
+        // An explicit id settles exactly that request — never a
+        // by-session fallback onto a different one.
+        if state.is_desktop_request(id) {
+            // A desktop action must name its exact request and session.
+            let session_id = session_param.ok_or_else(RpcError::missing_session_id)?;
+            let settle =
+                state.settle_desktop(caller, id, Some(session_id), DesktopReply::Result(result));
+            return Ok(desktop_settle_reply(settle, id));
+        }
+        return Ok(
+            match state.resolve_srq_for_session(id, session_param, result) {
+                Some(_) => json!({"ok": true, "status": "answered"}),
+                None => json!({"ok": false, "status": "expired"}),
+            },
+        );
     }
-    if let Some(session_id) = str_param(params, "session_id")
+    if let Some(session_id) = session_param
         && let Some(id) = state.find_open_srq("approval", session_id)
     {
         state.resolve_srq(&id, result);
