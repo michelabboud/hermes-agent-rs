@@ -98,6 +98,12 @@ pub struct RuntimeState {
     received: AtomicUsize,
     completed: AtomicUsize,
     handler_failures: AtomicUsize,
+    /// Inbound events refused at admission (source mismatch, handler
+    /// refusal, acceptance panic, backpressure or shutdown); each was
+    /// settled negatively so the platform can redeliver it.
+    rejected: AtomicUsize,
+    /// The subset of `rejected` refused for work capacity alone.
+    backpressured: AtomicUsize,
     /// Per-session in-flight turn registry: profile-home key ->
     /// session id -> live turn count. Session bulk-delete fences
     /// only sessions registered here (plus its DB activity
@@ -136,6 +142,8 @@ impl RuntimeState {
             received: AtomicUsize::new(0),
             completed: AtomicUsize::new(0),
             handler_failures: AtomicUsize::new(0),
+            rejected: AtomicUsize::new(0),
+            backpressured: AtomicUsize::new(0),
             inflight_sessions: Mutex::new(BTreeMap::new()),
             kanban_nudges: Mutex::new(None),
         }
@@ -441,6 +449,25 @@ impl RuntimeState {
     /// Count one finished handler invocation (in-flight -1).
     pub fn note_completed(&self) {
         self.completed.fetch_add(1, Ordering::SeqCst);
+        self.release_inflight();
+    }
+
+    /// Count one event refused at admission (in-flight -1, never a
+    /// completion): it was settled negatively and may be redelivered.
+    pub fn note_rejected(&self) {
+        self.rejected.fetch_add(1, Ordering::SeqCst);
+        self.release_inflight();
+    }
+
+    /// Count one event refused because work capacity was full: a
+    /// retryable rejection (also counted by [`Self::rejected`]).
+    pub fn note_backpressure(&self) {
+        self.backpressured.fetch_add(1, Ordering::SeqCst);
+        self.note_rejected();
+    }
+
+    /// Saturating in-flight decrement shared by every terminal outcome.
+    fn release_inflight(&self) {
         let _ = self
             .inflight
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
@@ -471,6 +498,16 @@ impl RuntimeState {
     /// Total handler invocations that panicked/failed.
     pub fn handler_failures(&self) -> usize {
         self.handler_failures.load(Ordering::SeqCst)
+    }
+
+    /// Total events refused at admission, backpressure included.
+    pub fn rejected(&self) -> usize {
+        self.rejected.load(Ordering::SeqCst)
+    }
+
+    /// Total events refused for work capacity (retryable).
+    pub fn backpressured(&self) -> usize {
+        self.backpressured.load(Ordering::SeqCst)
     }
 
     /// Register one in-flight turn for (`home`, `session_id`).
@@ -995,6 +1032,27 @@ mod tests {
         s.note_completed();
         s.note_completed();
         assert_eq!(s.inflight(), 0);
+    }
+
+    #[test]
+    fn rejected_admissions_release_inflight_without_completing() {
+        let s = state();
+        s.note_received();
+        s.note_received();
+        s.note_received();
+        s.note_rejected();
+        assert_eq!(s.rejected(), 1);
+        assert_eq!(s.inflight(), 2);
+        assert_eq!(s.completed(), 0, "a rejection is not a completion");
+        s.note_backpressure();
+        assert_eq!(s.backpressured(), 1);
+        assert_eq!(s.rejected(), 2, "backpressure is a retryable rejection");
+        assert_eq!(s.inflight(), 1);
+        s.note_completed();
+        // Underflow guard: rejecting past zero stays at zero.
+        s.note_rejected();
+        assert_eq!(s.inflight(), 0);
+        assert_eq!(s.received(), 3);
     }
 
     #[test]
