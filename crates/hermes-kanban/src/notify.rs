@@ -13,11 +13,69 @@
 //! make a DM-originated completion wake a fresh group session instead
 //! of the originating DM (Python issue #73030).
 
+//!
+//! Home delivery (K19b): [`KanbanDb::pending_home_events`] and
+//! [`KanbanDb::pending_home_events_page`] read the undelivered
+//! `(subscription, event)` pairs of one notifier profile's plain
+//! `notify` rows, and [`KanbanDb::advance_home_cursor`] settles a row
+//! by compare-and-swap on its exact key, owner and prior cursor. The
+//! gateway-side driver (`hermes-daemon` `kanban_notify_driver`) moves a
+//! cursor only past events it ignored or after the adapter's receipt,
+//! so delivery is at-least-once across a crash.
+//!
+//! [`KanbanDb::pending_home_events`]: crate::KanbanDb::pending_home_events
+//! [`KanbanDb::pending_home_events_page`]: crate::KanbanDb::pending_home_events_page
+//! [`KanbanDb::advance_home_cursor`]: crate::KanbanDb::advance_home_cursor
+
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
 use crate::db::load_task;
 use crate::error::KanbanResult;
+use crate::types::TaskEvent;
+
+/// The only delivery mode home delivery serves. `notify+wake` rows
+/// (session wake-ups) belong to another consumer and are never read.
+pub const HOME_DELIVERY_MODE: &str = "notify";
+
+/// Subscription columns qualified by the `s` alias, for the joined
+/// home-delivery reads (`task_events` shares `task_id`/`created_at`).
+const SUB_COLUMNS_QUALIFIED: &str = "s.task_id, s.platform, s.chat_id, s.thread_id, \
+    s.user_id, s.user_id_alt, s.chat_type, s.notifier_profile, s.delivery_mode, \
+    s.delivery_metadata, s.created_at, s.last_event_id, s.last_ping_event_id";
+
+/// Event columns of the joined reads, aliased so they never collide
+/// with the subscription's own column names.
+const EVENT_COLUMNS_ALIASED: &str = "e.id AS ev_id, e.task_id AS ev_task_id, \
+    e.run_id AS ev_run_id, e.kind AS ev_kind, e.payload AS ev_payload, \
+    e.created_at AS ev_created_at";
+
+/// The join every home-delivery read shares: one row per undelivered
+/// event of a plain `notify` subscription owned by profile `?1`.
+const PENDING_HOME_FROM: &str = "FROM kanban_notify_subs s \
+     JOIN task_events e ON e.task_id = s.task_id \
+     WHERE e.id > s.last_event_id \
+       AND s.delivery_mode = 'notify' \
+       AND s.notifier_profile = ?1";
+
+fn pending_pair_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(NotifySub, TaskEvent)> {
+    let sub = notify_sub_from_row(row)?;
+    let event = TaskEvent {
+        id: row.get("ev_id")?,
+        task_id: row.get("ev_task_id")?,
+        run_id: row.get("ev_run_id")?,
+        kind: row.get("ev_kind")?,
+        payload: row.get("ev_payload")?,
+        created_at: row.get("ev_created_at")?,
+    };
+    Ok((sub, event))
+}
+
+/// A caller's batch size as an SQL `LIMIT` (saturating; `usize` wider
+/// than `i64` cannot be a real request).
+fn sql_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
 
 /// One `kanban_notify_subs` row. `delivery_metadata` stays the raw
 /// stored JSON text (Python decodes it at its own call sites; this
@@ -148,6 +206,142 @@ impl crate::db::KanbanDb {
             Ok(n == 1)
         })
     }
+
+    /// The next undelivered `(subscription, event)` pairs of profile
+    /// `profile`, oldest event first (ties by the subscription key), at
+    /// most `limit` of them. Only rows whose `delivery_mode` is exactly
+    /// `notify` and whose `notifier_profile` equals `profile` exactly are
+    /// read; an unstamped row belongs to no notifier. An event at or
+    /// below a row's cursor is never returned, so a delivered or
+    /// pre-subscription event cannot replay. Stable: the same database
+    /// state yields the same batch.
+    pub fn pending_home_events(
+        &self,
+        profile: &str,
+        limit: usize,
+    ) -> KanbanResult<Vec<(NotifySub, TaskEvent)>> {
+        if limit == 0 || profile.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_connection(|conn| {
+            let sql = format!(
+                "SELECT {SUB_COLUMNS_QUALIFIED}, {EVENT_COLUMNS_ALIASED} {PENDING_HOME_FROM} \
+                 ORDER BY e.id ASC, s.task_id ASC, s.platform ASC, s.chat_id ASC, \
+                          s.thread_id ASC \
+                 LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params![profile, sql_limit(limit)])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(pending_pair_from_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// The same pairs as [`Self::pending_home_events`], grouped by
+    /// target: ordered by the subscription key, then event id, and
+    /// resumed strictly after `after` = `(row, event id)` (keyset
+    /// paging). Passing `i64::MAX` as the event id skips the rest of
+    /// that target, so a target that cannot be served right now (no
+    /// adapter, refused route, failed send) costs one row per page
+    /// instead of starving every target behind its backlog. Within a
+    /// target, events still come oldest first.
+    pub fn pending_home_events_page(
+        &self,
+        profile: &str,
+        after: Option<(&NotifySub, i64)>,
+        limit: usize,
+    ) -> KanbanResult<Vec<(NotifySub, TaskEvent)>> {
+        if limit == 0 || profile.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_connection(|conn| {
+            let order = "ORDER BY s.task_id ASC, s.platform ASC, s.chat_id ASC, \
+                         s.thread_id ASC, e.id ASC";
+            let mut out = Vec::new();
+            match after {
+                None => {
+                    let sql = format!(
+                        "SELECT {SUB_COLUMNS_QUALIFIED}, {EVENT_COLUMNS_ALIASED} \
+                         {PENDING_HOME_FROM} {order} LIMIT ?2"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params![profile, sql_limit(limit)])?;
+                    while let Some(row) = rows.next()? {
+                        out.push(pending_pair_from_row(row)?);
+                    }
+                }
+                Some((key, event_id)) => {
+                    let sql = format!(
+                        "SELECT {SUB_COLUMNS_QUALIFIED}, {EVENT_COLUMNS_ALIASED} \
+                         {PENDING_HOME_FROM} \
+                           AND (s.task_id, s.platform, s.chat_id, s.thread_id, e.id) \
+                               > (?3, ?4, ?5, ?6, ?7) \
+                         {order} LIMIT ?2"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params![
+                        profile,
+                        sql_limit(limit),
+                        key.task_id,
+                        key.platform,
+                        key.chat_id,
+                        key.thread_id,
+                        event_id,
+                    ])?;
+                    while let Some(row) = rows.next()? {
+                        out.push(pending_pair_from_row(row)?);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Move one home subscription's cursor from `prior` to `delivered`,
+    /// by compare-and-swap: the update matches only the exact primary
+    /// key of `sub`, its stamped `notifier_profile` (owner), delivery
+    /// mode `notify`, and a stored cursor still equal to `prior`, and
+    /// `delivered` must be a later event of the same task. Returns
+    /// whether the row advanced; `false` means another notifier moved
+    /// it, the row was removed or re-owned, or the arguments do not
+    /// describe a forward step — the caller must re-read, never retry
+    /// blindly. A row without an owner is never advanced.
+    pub fn advance_home_cursor(
+        &self,
+        sub: &NotifySub,
+        prior: i64,
+        delivered: i64,
+    ) -> KanbanResult<bool> {
+        let Some(owner) = sub.notifier_profile.as_deref().filter(|p| !p.is_empty()) else {
+            return Ok(false);
+        };
+        if delivered <= prior {
+            return Ok(false);
+        }
+        self.write_txn(|tx| {
+            let n = tx.execute(
+                "UPDATE kanban_notify_subs SET last_event_id = ?1 \
+                 WHERE task_id = ?2 AND platform = ?3 AND chat_id = ?4 \
+                   AND thread_id = ?5 AND notifier_profile = ?6 \
+                   AND delivery_mode = 'notify' AND last_event_id = ?7 \
+                   AND EXISTS (SELECT 1 FROM task_events \
+                               WHERE id = ?1 AND task_id = ?2)",
+                rusqlite::params![
+                    delivered,
+                    sub.task_id,
+                    sub.platform,
+                    sub.chat_id,
+                    sub.thread_id,
+                    owner,
+                    prior,
+                ],
+            )?;
+            Ok(n == 1)
+        })
+    }
 }
 
 /// Copy every parent's subscriptions onto `child_id`, with the child
@@ -221,6 +415,114 @@ mod tests {
             .last()
             .expect("at least the created event")
             .id
+    }
+
+    #[test]
+    fn home_cursor_cas_and_pages_respect_owner_and_target() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = KanbanDb::open(&dir.path().join("kanban.db")).expect("open");
+        let a = db.create_task(&spec("a"), T0).expect("a");
+        let b = db.create_task(&spec("b"), T0).expect("b");
+        for (task, chat) in [(&a.id, "c1"), (&a.id, "c2"), (&b.id, "c1")] {
+            assert!(
+                db.subscribe_home(task, "telegram", chat, "", "default", T0)
+                    .expect("subscribe")
+            );
+        }
+        db.add_comment(&a.id, "op", "one", T0 + 1).expect("a1");
+        let a_events: Vec<i64> = db
+            .list_events(&a.id)
+            .expect("events")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        db.add_comment(&b.id, "op", "bee", T0 + 2).expect("b1");
+        let b_last = max_event(&db, &b.id);
+        let a_last = *a_events.last().expect("a event");
+
+        // Batches: id order, exact profile only, nothing at/below cursor.
+        let batch = db.pending_home_events("default", 100).expect("batch");
+        let ids: Vec<i64> = batch.iter().map(|(_, e)| e.id).collect();
+        assert_eq!(ids, vec![a_last, a_last, b_last], "{batch:?}");
+        assert!(
+            db.pending_home_events("other", 100)
+                .expect("other")
+                .is_empty()
+        );
+        assert!(
+            db.pending_home_events("default", 0)
+                .expect("zero")
+                .is_empty()
+        );
+        assert_eq!(db.pending_home_events("default", 1).expect("one").len(), 1);
+
+        // Grouped pages resume strictly after the key; i64::MAX skips a
+        // whole target.
+        let first = db
+            .pending_home_events_page("default", None, 1)
+            .expect("page");
+        assert_eq!(first.len(), 1);
+        let (sub0, ev0) = &first[0];
+        let next = db
+            .pending_home_events_page("default", Some((sub0, ev0.id)), 100)
+            .expect("next");
+        assert_eq!(next.len(), 2);
+        assert!(
+            next.iter()
+                .all(|(s, _)| (s.task_id.as_str(), s.chat_id.as_str())
+                    > (sub0.task_id.as_str(), sub0.chat_id.as_str()))
+        );
+        let skipped = db
+            .pending_home_events_page("default", Some((sub0, i64::MAX)), 100)
+            .expect("skip");
+        assert_eq!(skipped, next);
+
+        // CAS: wrong prior, wrong owner, unowned, backwards, and another
+        // task's event never advance; the exact step does, once.
+        let row = only_where(&db, &a.id, "c1");
+        let prior = row.last_event_id;
+        assert!(
+            !db.advance_home_cursor(&row, prior + 1, a_last)
+                .expect("stale prior")
+        );
+        let mut foreign = row.clone();
+        foreign.notifier_profile = Some("other".to_string());
+        assert!(
+            !db.advance_home_cursor(&foreign, prior, a_last)
+                .expect("owner")
+        );
+        foreign.notifier_profile = None;
+        assert!(
+            !db.advance_home_cursor(&foreign, prior, a_last)
+                .expect("unowned")
+        );
+        assert!(
+            !db.advance_home_cursor(&row, prior, prior)
+                .expect("not forward")
+        );
+        assert!(
+            !db.advance_home_cursor(&row, prior, b_last)
+                .expect("other task's event")
+        );
+        assert!(
+            db.advance_home_cursor(&row, prior, a_last)
+                .expect("advance")
+        );
+        assert!(
+            !db.advance_home_cursor(&row, prior, a_last)
+                .expect("replayed CAS")
+        );
+        assert_eq!(only_where(&db, &a.id, "c1").last_event_id, a_last);
+        // Siblings untouched.
+        assert_eq!(only_where(&db, &a.id, "c2").last_event_id, prior);
+    }
+
+    fn only_where(db: &KanbanDb, task: &str, chat: &str) -> NotifySub {
+        db.list_notify_subs(Some(task))
+            .expect("subs")
+            .into_iter()
+            .find(|s| s.chat_id == chat)
+            .expect("row")
     }
 
     #[test]

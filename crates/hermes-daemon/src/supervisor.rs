@@ -19,6 +19,17 @@
 //!   a [`DrainReport`]. In-flight completion therefore always
 //!   precedes adapter close on the clean-drain path.
 //!
+//! - Kanban home delivery (K19b): every
+//!   `config.kanban_notify_interval` the loop starts one bounded
+//!   delivery pass (`kanban_notify_driver::deliver_kanban_home_events`)
+//!   over the serving profile's boards, in its own task, using this
+//!   supervisor's own adapter instances — only those still open. At
+//!   most one pass runs at a time; a pass longer than
+//!   [`KANBAN_NOTIFY_PASS_TIMEOUT_SECS`] is cancelled (cursors only move
+//!   after a receipt, so a cancelled send is retried next pass). On
+//!   shutdown a running pass gets `config.adapter_shutdown_timeout` to
+//!   finish before it is aborted, and always before adapters close.
+//!
 //! The integrator connects real adapters and a `SessionPort`-backed
 //! handler at merge time; this module only sees trait objects.
 //!
@@ -33,10 +44,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_gateway::{InboundMessage, PlatformAdapter};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
+use crate::kanban_notify_driver::{
+    HomeDeliveryReport, KANBAN_NOTIFY_INTERVAL_SECS, deliver_kanban_home_events,
+};
 use crate::state::{RuntimeState, STATE_DRAINING, STATE_RUNNING};
+
+/// Upper bound on one kanban home delivery pass, in seconds. Each send
+/// is bounded on its own; this caps a pass that meets many slow sends.
+pub const KANBAN_NOTIFY_PASS_TIMEOUT_SECS: u64 = 120;
 
 /// Local handler seam: consumes one normalised inbound message.
 /// The production implementation (integrator-wired) persists via
@@ -58,8 +76,11 @@ pub struct SupervisorConfig {
     pub poll_timeout: Duration,
     /// Max wait for in-flight handlers after shutdown is accepted.
     pub drain_deadline: Duration,
-    /// Bound on each adapter's `shutdown()` call.
+    /// Bound on each adapter's `shutdown()` call (and on the wait for a
+    /// running kanban delivery pass at shutdown).
     pub adapter_shutdown_timeout: Duration,
+    /// Cadence of kanban home delivery passes; `None` disables them.
+    pub kanban_notify_interval: Option<Duration>,
 }
 
 impl Default for SupervisorConfig {
@@ -69,6 +90,7 @@ impl Default for SupervisorConfig {
             poll_timeout: Duration::from_secs(2),
             drain_deadline: Duration::from_secs(10),
             adapter_shutdown_timeout: Duration::from_secs(5),
+            kanban_notify_interval: Some(Duration::from_secs(KANBAN_NOTIFY_INTERVAL_SECS)),
         }
     }
 }
@@ -140,6 +162,9 @@ impl Supervisor {
             handler,
             config,
         } = self;
+        // Shared handles, so a delivery pass task can use the same
+        // instances the poll loop owns (never a second initialization).
+        let adapters: Vec<Arc<dyn PlatformAdapter>> = adapters.into_iter().map(Arc::from).collect();
 
         let mut open: Vec<bool> = adapters.iter().map(|_| true).collect();
         let mut closed_platforms: Vec<String> = Vec::new();
@@ -158,6 +183,9 @@ impl Supervisor {
         let mut received: usize = 0;
         let mut completed: usize = 0;
         let mut handler_failures: usize = 0;
+        let mut notify_pass: Option<JoinHandle<Option<HomeDeliveryReport>>> = None;
+        let mut next_notify = Instant::now();
+        let mut last_deferred: usize = 0;
 
         'outer: loop {
             if *shutdown.borrow() {
@@ -215,6 +243,38 @@ impl Supervisor {
                 }
             }
 
+            // Kanban home delivery: settle a finished pass, then start the
+            // next one when due, over the adapters still open.
+            if let Some(interval) = config.kanban_notify_interval {
+                if notify_pass.as_ref().is_some_and(JoinHandle::is_finished)
+                    && let Some(handle) = notify_pass.take()
+                {
+                    note_notify_outcome(handle.await, &mut last_deferred);
+                }
+                if notify_pass.is_none() && Instant::now() >= next_notify {
+                    next_notify = Instant::now() + interval;
+                    let serving: Vec<Arc<dyn PlatformAdapter>> = adapters
+                        .iter()
+                        .zip(open.iter())
+                        .filter(|(_, is_open)| **is_open)
+                        .map(|(adapter, _)| Arc::clone(adapter))
+                        .collect();
+                    if !serving.is_empty() {
+                        let home = state.home().clone();
+                        notify_pass = Some(tokio::spawn(async move {
+                            let refs: Vec<&dyn PlatformAdapter> =
+                                serving.iter().map(|adapter| adapter.as_ref()).collect();
+                            tokio::time::timeout(
+                                Duration::from_secs(KANBAN_NOTIFY_PASS_TIMEOUT_SECS),
+                                deliver_kanban_home_events(&home, &refs),
+                            )
+                            .await
+                            .ok()
+                        }));
+                    }
+                }
+            }
+
             // Sleep one tick, waking immediately on shutdown.
             tokio::select! {
                 _ = tokio::time::sleep(config.tick) => {}
@@ -229,6 +289,22 @@ impl Supervisor {
         // ---- Drain: stop accepting (loop already exited), finish
         // in-flight handlers up to the deadline, then close adapters.
         state.set_gateway_state(STATE_DRAINING);
+        // A running delivery pass finishes (bounded) or is aborted
+        // before any adapter closes; an aborted send is retried at the
+        // next start because its cursor never moved.
+        if let Some(mut handle) = notify_pass.take() {
+            match tokio::time::timeout(config.adapter_shutdown_timeout, &mut handle).await {
+                Ok(outcome) => note_notify_outcome(outcome, &mut last_deferred),
+                Err(_elapsed) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    eprintln!(
+                        "hermes-agent gateway: kanban notify: delivery pass cancelled at shutdown; \
+                         undelivered events are retried at the next start"
+                    );
+                }
+            }
+        }
         let drained_platforms: Vec<String> = adapters
             .iter()
             .zip(open.iter())
@@ -295,6 +371,42 @@ impl Supervisor {
     }
 }
 
+/// Log one finished delivery pass: deliveries and failures always,
+/// pending (deferred) targets only when their count changes, so a
+/// platform without an adapter is reported without flooding the log.
+fn note_notify_outcome(
+    outcome: Result<Option<HomeDeliveryReport>, tokio::task::JoinError>,
+    last_deferred: &mut usize,
+) {
+    match outcome {
+        Ok(Some(report)) => {
+            if report.sent > 0 || report.failed > 0 || report.lost > 0 {
+                eprintln!(
+                    "hermes-agent gateway: kanban notify: {} sent, {} failed, {} changed \
+                     subscription(s), {} ignored event(s)",
+                    report.sent, report.failed, report.lost, report.ignored
+                );
+            }
+            if report.deferred != *last_deferred {
+                eprintln!(
+                    "hermes-agent gateway: kanban notify: {} subscription(s) pending \
+                     (no open adapter, not the configured home, or a thread the adapter \
+                     cannot address)",
+                    report.deferred
+                );
+                *last_deferred = report.deferred;
+            }
+        }
+        Ok(None) => eprintln!(
+            "hermes-agent gateway: kanban notify: delivery pass exceeded \
+             {KANBAN_NOTIFY_PASS_TIMEOUT_SECS}s and was cancelled; retried next pass"
+        ),
+        Err(error) => {
+            eprintln!("hermes-agent gateway: kanban notify: delivery pass failed: {error}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,7 +468,11 @@ mod tests {
         fn platform(&self) -> &str {
             &self.platform
         }
-        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            self.log
+                .lock()
+                .expect("order lock")
+                .push(format!("send:{}:{}", self.platform, msg.chat_id));
             Ok("receipt-1".to_owned())
         }
         async fn next_inbound(&self) -> Option<InboundMessage> {
@@ -408,6 +524,7 @@ mod tests {
             poll_timeout: StdDuration::from_millis(20),
             drain_deadline: StdDuration::from_secs(2),
             adapter_shutdown_timeout: StdDuration::from_millis(200),
+            kanban_notify_interval: None,
         }
     }
 
@@ -607,5 +724,102 @@ mod tests {
         assert!(report.poll_timeouts >= 1, "expected timeouts: {report:?}");
         assert!(report.ticks >= 1);
         assert_eq!(report.received, 0);
+    }
+
+    #[tokio::test]
+    async fn supervisor_delivers_kanban_home_events_through_open_adapters() {
+        use hermes_kanban::{CreateTask, KanbanDb};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "platforms:\n  live:\n    home_channel:\n      chat_id: \"111\"\n  \
+             gone:\n    home_channel:\n      chat_id: \"222\"\n",
+        )
+        .expect("write config");
+        let db = KanbanDb::open(&home.join("kanban.db")).expect("open board");
+        let task = db
+            .create_task(
+                &CreateTask {
+                    title: "Wire it".to_owned(),
+                    ..CreateTask::default()
+                },
+                1_700_000_000,
+            )
+            .expect("task")
+            .id;
+        for (platform, chat) in [("live", "111"), ("gone", "222")] {
+            assert!(
+                db.subscribe_home(&task, platform, chat, "", "default", 1_700_000_000)
+                    .expect("subscribe")
+            );
+        }
+        let start = db.list_notify_subs(Some(&task)).expect("subs")[0].last_event_id;
+        let event = db
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) \
+                     VALUES (?1, NULL, 'completed', '{\"summary\":\"ok\"}', 1700000001)",
+                    [task.as_str()],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .expect("event");
+        let cursor_of = |platform: &str| {
+            db.list_notify_subs(Some(&task))
+                .expect("subs")
+                .into_iter()
+                .find(|s| s.platform == platform)
+                .expect("row")
+                .last_event_id
+        };
+
+        let log = order_log();
+        let live: Box<dyn PlatformAdapter> = Box::new(FakeAdapter::new(
+            "live",
+            Vec::new(),
+            EmptyBehavior::Pending,
+            Arc::clone(&log),
+        ));
+        let gone: Box<dyn PlatformAdapter> = Box::new(FakeAdapter::new(
+            "gone",
+            Vec::new(),
+            EmptyBehavior::Closed,
+            Arc::clone(&log),
+        ));
+        let handler: Arc<dyn InboundHandler> = Arc::new(RecordingHandler {
+            log: Arc::clone(&log),
+            delay: StdDuration::ZERO,
+            panic_on: None,
+            hang_on: None,
+        });
+        let mut config = test_config();
+        config.kanban_notify_interval = Some(StdDuration::from_millis(10));
+        let state = Arc::new(RuntimeState::new(782, home.to_path_buf()));
+        let (shutdown_tx, shutdown_rx) = shutdown_pair();
+        let supervisor = Supervisor::new(vec![live, gone], handler, config);
+        let run = tokio::spawn(supervisor.run(Arc::clone(&state), shutdown_rx));
+
+        wait_until(|| cursor_of("live") == event, "live home delivered").await;
+        // Several more passes run; none may resend or touch the closed one.
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        let _ = shutdown_tx.send(true);
+        let report = run.await.expect("supervisor finished");
+        assert_eq!(report.closed_platforms, vec!["gone".to_owned()]);
+
+        let entries = log.lock().expect("order lock").clone();
+        let sends: Vec<&String> = entries.iter().filter(|e| e.starts_with("send:")).collect();
+        assert_eq!(sends, vec!["send:live:111"], "{entries:?}");
+        assert_eq!(cursor_of("gone"), start, "closed adapter never used");
+        let last_send = entries
+            .iter()
+            .position(|e| e.starts_with("send:"))
+            .expect("send");
+        let first_close = entries
+            .iter()
+            .position(|e| e.starts_with("adapter-shutdown:"))
+            .expect("close");
+        assert!(last_send < first_close, "delivery precedes adapter close");
     }
 }
