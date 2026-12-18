@@ -116,6 +116,23 @@ fn split_prefix(name: &str) -> Option<(&str, &str)> {
     best
 }
 
+/// Width of the ustar name field in bytes.
+const NAME_FIELD: usize = 100;
+
+/// The longest prefix of `s` that fits in `max` bytes without
+/// splitting a UTF-8 character (the header name field is measured in
+/// bytes; truncating by characters overflows it on multibyte names).
+fn truncate_to_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// One entry to write. `name` is `/`-separated, relative.
 #[derive(Debug, Clone)]
 pub struct TarEntrySpec {
@@ -148,7 +165,10 @@ fn write_entry(out: &mut Vec<u8>, e: &TarEntrySpec) -> Result<(), String> {
         out.extend_from_slice(&lh);
         out.extend_from_slice(&data);
         pad_data(out, data.len());
-        (e.name.chars().take(100).collect::<String>(), String::new())
+        (
+            truncate_to_bytes(&e.name, NAME_FIELD).to_owned(),
+            String::new(),
+        )
     };
     let header = header_block(&name_field, &prefix, e.mode, size, e.mtime, typeflag);
     out.extend_from_slice(&header);
@@ -219,6 +239,65 @@ pub fn maybe_gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut out)
         .map_err(|e| format!("gzip snapshot corrupt: {e}"))?;
     Ok(out)
+}
+
+/// Why a bounded gunzip refused its input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedGunzipError {
+    /// The decompressed output (or the plain input passed through)
+    /// would exceed `limit` bytes.
+    TooLarge { limit: usize },
+    /// The gzip stream is corrupt or truncated.
+    Corrupt(String),
+}
+
+impl std::fmt::Display for BoundedGunzipError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { limit } => {
+                write!(f, "archive expands past the {limit}-byte limit")
+            }
+            Self::Corrupt(reason) => write!(f, "gzip archive corrupt: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for BoundedGunzipError {}
+
+/// [`maybe_gunzip`] with an output cap, and a typed error so a caller
+/// can tell an oversized archive from a corrupt one.
+///
+/// The decoder reads at most `limit + 1` bytes: one byte past the cap
+/// proves the stream is too large without inflating the rest (a gzip
+/// bomb never expands further than that). Plain (non-gzip) input
+/// longer than `limit` is refused the same way, so the cap holds
+/// whichever path the bytes take.
+pub fn maybe_gunzip_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, BoundedGunzipError> {
+    use std::io::Read;
+    if data.len() < GZIP_MAGIC.len() || data[..2] != GZIP_MAGIC {
+        if data.len() > limit {
+            return Err(BoundedGunzipError::TooLarge { limit });
+        }
+        return Ok(data.to_vec());
+    }
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut decoder = flate2::read::GzDecoder::new(data).take(cap);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| BoundedGunzipError::Corrupt(e.to_string()))?;
+    if out.len() > limit {
+        return Err(BoundedGunzipError::TooLarge { limit });
+    }
+    Ok(out)
+}
+
+/// Bounded [`maybe_gunzip`]: at most `limit` output bytes, for gzip
+/// and plain input alike; the error names the cause. Callers that
+/// must distinguish "too large" from "corrupt" use
+/// [`maybe_gunzip_limited`].
+pub fn maybe_gunzip_bounded(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    maybe_gunzip_limited(data, limit).map_err(|e| e.to_string())
 }
 
 /// Walk `root` (sorted, relative `/` names) into an archive.
@@ -606,6 +685,59 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].name, "p".repeat(130));
         assert_eq!(members[0].data, b"abc");
+    }
+
+    #[test]
+    fn long_multibyte_name_round_trips_through_gnu_longname() {
+        // 150 two-byte characters: 300 bytes, no '/' so no ustar
+        // prefix split fits, and the first 100 *characters* are 200
+        // bytes — wider than the 100-byte header name field.
+        let name = format!("dir/{}", "é".repeat(150));
+        let bytes = build_archive(&[spec(&name, b"payload")]).expect("build");
+        let members = parse_archive(&bytes).expect("parse");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, name);
+        assert_eq!(members[0].data, b"payload");
+        // The real header follows the `L` header and its one data
+        // block. Its name field holds a whole-character prefix and
+        // nothing spills into the fields after it (linkname, prefix).
+        let header = &bytes[2 * BLOCK..3 * BLOCK];
+        let field = field_str(&header[..NAME_FIELD]);
+        assert!(name.starts_with(&field), "{field:?}");
+        assert!(
+            header[157..257].iter().all(|b| *b == 0),
+            "linkname must stay empty"
+        );
+        assert!(
+            header[345..500].iter().all(|b| *b == 0),
+            "prefix must stay empty"
+        );
+        assert_eq!(truncate_to_bytes("aé", 2), "a");
+        assert_eq!(truncate_to_bytes("abc", 100), "abc");
+    }
+
+    #[test]
+    fn bounded_gunzip_caps_gzip_and_plain_input() {
+        let data = vec![b'z'; 4096];
+        let gz = gzip_bytes(&data).expect("gzip");
+        assert_eq!(maybe_gunzip_limited(&gz, 4096).expect("at limit"), data);
+        assert_eq!(
+            maybe_gunzip_limited(&gz, 4095),
+            Err(BoundedGunzipError::TooLarge { limit: 4095 })
+        );
+        assert_eq!(maybe_gunzip_limited(&data, 4096).expect("plain"), data);
+        assert_eq!(
+            maybe_gunzip_limited(&data, 10),
+            Err(BoundedGunzipError::TooLarge { limit: 10 })
+        );
+        assert!(matches!(
+            maybe_gunzip_limited(&gz[..gz.len() / 2], 1 << 20),
+            Err(BoundedGunzipError::Corrupt(_))
+        ));
+        let err = maybe_gunzip_bounded(&gz, 100).expect_err("over limit");
+        assert!(err.contains("100-byte limit"), "{err}");
+        // usize::MAX must not overflow the limit+1 read.
+        assert_eq!(maybe_gunzip_limited(&gz, usize::MAX).expect("max"), data);
     }
 
     #[test]
