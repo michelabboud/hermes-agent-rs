@@ -54,6 +54,7 @@ use serde_json::{Map, Value, json};
 
 pub mod boards;
 pub mod create;
+pub mod edit;
 pub mod read;
 pub mod runs;
 pub mod wire;
@@ -320,6 +321,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(read::routes())
         .merge(boards::routes())
         .merge(create::routes())
+        .merge(edit::routes())
         .merge(runs::routes())
 }
 
