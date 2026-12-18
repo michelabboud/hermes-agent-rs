@@ -53,6 +53,7 @@ pub mod dashboard_api_targets;
 pub mod error;
 pub mod goals_watcher;
 pub mod http;
+pub mod kanban_board_lifecycle;
 pub mod kanban_boards;
 pub mod kanban_driver;
 pub mod kanban_process_inspect;

@@ -38,7 +38,9 @@
 //! (a provider call, a multipart read) captures the `BoardRef` and the
 //! board identity UUID with a first [`board_call`] and finishes with
 //! [`pinned_board_call`], which refuses a board replaced meanwhile
-//! with 409 `board was replaced`.
+//! with 409 `board was replaced`. Both hold shared board lifecycle
+//! access only for their blocking file and database work, never across
+//! the slow step in between (`crate::kanban_boards`, "Lifecycle lock").
 
 use std::path::Path;
 
@@ -62,7 +64,7 @@ pub mod runs;
 pub mod wire;
 
 use crate::dashboard_api::{DashboardState, profile_home, read_config_file};
-use crate::kanban_boards::{BoardError, BoardRef, open_board, select_board};
+use crate::kanban_boards::{BoardError, BoardRef, board_lifecycle_lock, open_board, select_board};
 
 /// Result type for kanban handlers: the error arm is a finished
 /// HTTP response (already shaped as `{"detail": ...}`).
@@ -134,12 +136,14 @@ pub async fn blocking<T: Send + 'static>(
 
 /// Response for a board that could not be selected or opened: 400 for
 /// a malformed slug (with the slug message), 404 for an unknown or
-/// archived board, and a scrubbed 500 for storage failures (already
+/// archived board, 409 `board is in use` when the board lifecycle lock
+/// stayed contended, and a scrubbed 500 for storage failures (already
 /// logged by the selector).
-fn board_error(error: BoardError) -> Response {
+pub(crate) fn board_error(error: BoardError) -> Response {
     let status = match &error {
         BoardError::Invalid(_) => StatusCode::BAD_REQUEST,
         BoardError::Missing(_) | BoardError::Archived(_) => StatusCode::NOT_FOUND,
+        BoardError::Busy => StatusCode::CONFLICT,
         BoardError::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     };
     detail(status, error.to_string())
@@ -152,6 +156,14 @@ fn board_error(error: BoardError) -> Response {
 /// active board) and the database open all run inside [`blocking`].
 /// Use `db.board_identity().map_err(storage_error)` inside `f` to
 /// capture the identity a later [`pinned_board_call`] checks.
+///
+/// Lifecycle discipline (`crate::kanban_boards`, "Lifecycle lock"):
+/// selection, open and `f` all run under **shared** lifecycle access,
+/// so a board cannot be created, re-published, archived or deleted
+/// underneath the request. `f` is synchronous file and database work:
+/// it must never call the exclusive lifecycle operations
+/// (`crate::kanban_board_lifecycle`) — they would wait on this very
+/// hold and give up as 409 `board is in use`.
 pub(crate) async fn board_call<T: Send + 'static>(
     state: DashboardState,
     board: Option<String>,
@@ -159,9 +171,14 @@ pub(crate) async fn board_call<T: Send + 'static>(
 ) -> KResult<T> {
     blocking(move || {
         let home = profile_home(&state, None)?;
-        let selected = select_board(&home, board.as_deref()).map_err(board_error)?;
-        let db = open_board(&selected).map_err(board_error)?;
-        f(selected, db)
+        let mut lifecycle = board_lifecycle_lock(&home).map_err(board_error)?;
+        lifecycle
+            .with_shared(|| {
+                let selected = select_board(&home, board.as_deref()).map_err(board_error)?;
+                let db = open_board(&selected).map_err(board_error)?;
+                f(selected, db)
+            })
+            .map_err(board_error)?
     })
     .await
 }
@@ -172,7 +189,8 @@ pub(crate) async fn board_call<T: Send + 'static>(
 /// home (so it must still be published and unarchived, and its paths
 /// still pass the symlink checks), reopens it, and requires the same
 /// identity UUID: a board deleted and re-created, or whose database
-/// was swapped, is a 409 `board was replaced`.
+/// was swapped, is a 409 `board was replaced`. Like [`board_call`],
+/// the re-selection, open and `f` run under shared lifecycle access.
 #[cfg_attr(
     not(test),
     allow(
@@ -186,24 +204,30 @@ pub(crate) async fn pinned_board_call<T: Send + 'static>(
     f: impl FnOnce(BoardRef, KanbanDb) -> KResult<T> + Send + 'static,
 ) -> KResult<T> {
     blocking(move || {
-        let current = select_board(&board.home, Some(&board.slug)).map_err(board_error)?;
-        if current != board {
-            eprintln!(
-                "hermes-agent dashboard: kanban board '{}' resolved to a different location",
-                board.slug
-            );
-            return Err(detail(StatusCode::CONFLICT, BOARD_REPLACED_DETAIL));
-        }
-        let db = open_board(&current).map_err(board_error)?;
-        let now = db.board_identity().map_err(storage_error)?;
-        if now != identity {
-            eprintln!(
-                "hermes-agent dashboard: kanban board '{}' identity changed",
-                current.slug
-            );
-            return Err(detail(StatusCode::CONFLICT, BOARD_REPLACED_DETAIL));
-        }
-        f(current, db)
+        let mut lifecycle = board_lifecycle_lock(&board.home).map_err(board_error)?;
+        lifecycle
+            .with_shared(|| {
+                let current =
+                    select_board(&board.home, Some(&board.slug)).map_err(board_error)?;
+                if current != board {
+                    eprintln!(
+                        "hermes-agent dashboard: kanban board '{}' resolved to a different location",
+                        board.slug
+                    );
+                    return Err(detail(StatusCode::CONFLICT, BOARD_REPLACED_DETAIL));
+                }
+                let db = open_board(&current).map_err(board_error)?;
+                let now = db.board_identity().map_err(storage_error)?;
+                if now != identity {
+                    eprintln!(
+                        "hermes-agent dashboard: kanban board '{}' identity changed",
+                        current.slug
+                    );
+                    return Err(detail(StatusCode::CONFLICT, BOARD_REPLACED_DETAIL));
+                }
+                f(current, db)
+            })
+            .map_err(board_error)?
     })
     .await
 }

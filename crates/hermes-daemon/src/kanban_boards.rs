@@ -41,11 +41,28 @@
 //! `read_board_metadata`). Discovery never opens a database:
 //! [`open_board_snapshot`] opens an existing live one read-only, for
 //! counts, and never creates or migrates it.
+//!
+//! Lifecycle lock (K15a): [`board_lifecycle_lock`] opens the stable
+//! `<home>/kanban/boards.lock` (`fd_lock`, one `flock` per open file
+//! description). Ordinary board requests hold **shared** access while
+//! they select, open and operate on a board; creating a board,
+//! changing its metadata or the `current` pointer, removing it and
+//! publishing an import hold **exclusive** access
+//! (`crate::kanban_board_lifecycle`). Lock ordering, everywhere: the
+//! profile lifecycle lock first, then — only when needed — the
+//! per-board dispatch lock (`kanban_driver::dispatch_lock_path`), which
+//! removal only ever *tries*. Nothing waits on the dispatch lock while
+//! holding the lifecycle lock, and no acquisition waits without bound,
+//! so the two locks cannot deadlock. No lock is held across an Axum
+//! body read, a provider call or an await: acquire, do the file and
+//! database work, release; an operation that must wait in between
+//! finishes through `pinned_board_call` with the captured identity.
 
 use std::fmt;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use hermes_kanban::KanbanDb;
 use serde::Serialize;
@@ -59,15 +76,28 @@ const BOARD_ENV: &str = "HERMES_KANBAN_BOARD";
 
 /// `<home>/kanban`: the default board's directory and the parent of
 /// every named board.
-const KANBAN_DIR: &str = "kanban";
+pub(crate) const KANBAN_DIR: &str = "kanban";
 /// `<home>/kanban/boards`: one directory per named board.
-const BOARDS_DIR: &str = "boards";
+pub(crate) const BOARDS_DIR: &str = "boards";
 /// Board database file name, in `<home>` (default) or the board dir.
-const DB_FILE: &str = "kanban.db";
+pub(crate) const DB_FILE: &str = "kanban.db";
 /// Named board metadata file.
-const METADATA_FILE: &str = "board.json";
+pub(crate) const METADATA_FILE: &str = "board.json";
 /// `<home>/kanban/current`: the active-board pointer file.
-const CURRENT_FILE: &str = "current";
+pub(crate) const CURRENT_FILE: &str = "current";
+/// `<home>/kanban/boards.lock`: the profile's board lifecycle lock.
+const LIFECYCLE_LOCK_FILE: &str = "boards.lock";
+/// Longest a lifecycle acquisition waits for a conflicting holder
+/// before reporting the board busy. Holders do only file and database
+/// work (never a body read or a provider call), so a wait this long
+/// means a stuck holder, not a slow one.
+const LIFECYCLE_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// Poll interval while waiting for the lifecycle lock.
+const LIFECYCLE_LOCK_POLL: Duration = Duration::from_millis(10);
+/// Mode of directories this module creates (owner only).
+pub(crate) const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Mode of lock and metadata files this module creates (owner only).
+pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
 /// SQLite files that live beside a database and are opened with it.
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -109,6 +139,9 @@ pub(crate) enum BoardError {
     Archived(String),
     /// Filesystem or database failure, or a refused symlink (500).
     Storage,
+    /// The board lifecycle lock, a board's dispatch lock or an active
+    /// claim is held by someone else (409).
+    Busy,
 }
 
 impl fmt::Display for BoardError {
@@ -118,6 +151,7 @@ impl fmt::Display for BoardError {
             Self::Missing(slug) => write!(f, "board '{slug}' does not exist"),
             Self::Archived(slug) => write!(f, "board '{slug}' is archived"),
             Self::Storage => f.write_str("kanban operation failed"),
+            Self::Busy => f.write_str("board is in use"),
         }
     }
 }
@@ -138,11 +172,16 @@ pub(crate) fn normalize_slug(raw: &str) -> Result<Option<String>, String> {
     if first_ok && rest_ok && slug.len() <= MAX_SLUG_LEN {
         Ok(Some(slug))
     } else {
-        Err(format!(
-            "invalid board slug '{raw}': must be 1-64 chars, lowercase alphanumerics \
-             / hyphens / underscores, not starting with '-' or '_'"
-        ))
+        Err(invalid_slug_message(raw))
     }
+}
+
+/// The client-facing message for a malformed board slug.
+pub(crate) fn invalid_slug_message(raw: &str) -> String {
+    format!(
+        "invalid board slug '{raw}': must be 1-64 chars, lowercase alphanumerics \
+         / hyphens / underscores, not starting with '-' or '_'"
+    )
 }
 
 /// Select the board for a dashboard request under the admitted
@@ -178,7 +217,7 @@ fn select_board_with_env(
 
 /// The admitted profile home must be a directory (followed: the home
 /// itself is admitted by the dashboard, not chosen by the client).
-fn check_home(home: &Path) -> Result<(), BoardError> {
+pub(crate) fn check_home(home: &Path) -> Result<(), BoardError> {
     match fs::metadata(home) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(storage("profile home is not a directory", home)),
@@ -212,7 +251,7 @@ pub(crate) fn open_board(board: &BoardRef) -> Result<KanbanDb, BoardError> {
 /// What `symlink_metadata` found at a path (a symlink is never a kind:
 /// [`entry`] refuses it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Entry {
+pub(crate) enum Entry {
     Absent,
     Dir,
     File,
@@ -220,7 +259,7 @@ enum Entry {
 }
 
 /// Classify `path` without following it. A symlink is refused.
-fn entry(path: &Path) -> Result<Entry, BoardError> {
+pub(crate) fn entry(path: &Path) -> Result<Entry, BoardError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             let kind = meta.file_type();
@@ -241,7 +280,7 @@ fn entry(path: &Path) -> Result<Entry, BoardError> {
 
 /// Log a refused or failed path and return [`BoardError::Storage`].
 /// The path goes to the daemon log only.
-fn storage(reason: &str, path: &Path) -> BoardError {
+pub(crate) fn storage(reason: &str, path: &Path) -> BoardError {
     eprintln!(
         "hermes-agent dashboard: kanban board: {reason}: {}",
         path.display()
@@ -249,7 +288,7 @@ fn storage(reason: &str, path: &Path) -> BoardError {
     BoardError::Storage
 }
 
-fn storage_io(action: &str, path: &Path, error: &std::io::Error) -> BoardError {
+pub(crate) fn storage_io(action: &str, path: &Path, error: &std::io::Error) -> BoardError {
     eprintln!(
         "hermes-agent dashboard: kanban board: {action} {} failed: {error}",
         path.display()
@@ -258,7 +297,7 @@ fn storage_io(action: &str, path: &Path, error: &std::io::Error) -> BoardError {
 }
 
 /// Refuse a symlinked or non-regular SQLite sidecar beside `db`.
-fn check_sidecars(db: &Path) -> Result<(), BoardError> {
+pub(crate) fn check_sidecars(db: &Path) -> Result<(), BoardError> {
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let mut name = db.as_os_str().to_owned();
         name.push(suffix);
@@ -297,7 +336,7 @@ fn default_board(home: &Path) -> Result<BoardRef, BoardError> {
 
 /// Board for a normalized slug: `default`, or a published, unarchived
 /// named board.
-fn board_for_slug(home: &Path, slug: &str) -> Result<BoardRef, BoardError> {
+pub(crate) fn board_for_slug(home: &Path, slug: &str) -> Result<BoardRef, BoardError> {
     if slug == DEFAULT_BOARD {
         return default_board(home);
     }
@@ -316,11 +355,15 @@ fn board_for_slug(home: &Path, slug: &str) -> Result<BoardRef, BoardError> {
     let metadata_kind = entry(&metadata)?;
     let db_kind = entry(&db)?;
     check_sidecars(&db)?;
+    // An archived board is archived whether or not it still holds a
+    // database: a removal leaves a database-less tombstone
+    // (`kanban_board_lifecycle`), which `discover_boards` lists as
+    // archived too.
+    if metadata_kind == Entry::File && read_archived(&metadata)? {
+        return Err(BoardError::Archived(slug.to_owned()));
+    }
     if metadata_kind != Entry::File || db_kind != Entry::File {
         return Err(missing());
-    }
-    if read_archived(&metadata)? {
-        return Err(BoardError::Archived(slug.to_owned()));
     }
     Ok(BoardRef {
         home: home.to_path_buf(),
@@ -341,7 +384,7 @@ fn live_pointer(home: &Path, slug: Option<String>) -> Result<Option<BoardRef>, B
     match board_for_slug(home, &slug) {
         Ok(board) => Ok(Some(board)),
         Err(BoardError::Missing(_) | BoardError::Archived(_) | BoardError::Invalid(_)) => Ok(None),
-        Err(BoardError::Storage) => Err(BoardError::Storage),
+        Err(error @ (BoardError::Storage | BoardError::Busy)) => Err(error),
     }
 }
 
@@ -354,7 +397,7 @@ fn valid_slug(raw: &str) -> Option<String> {
 /// file holding a valid slug. An absent, symlinked, oversized,
 /// non-UTF-8 or malformed pointer is ignored (a symlink is never
 /// followed); a symlinked `kanban` directory is refused.
-fn read_current_pointer(home: &Path) -> Result<Option<String>, BoardError> {
+pub(crate) fn read_current_pointer(home: &Path) -> Result<Option<String>, BoardError> {
     let kanban = home.join(KANBAN_DIR);
     if entry(&kanban)? != Entry::Dir {
         return Ok(None);
@@ -398,7 +441,7 @@ fn read_archived(path: &Path) -> Result<bool, BoardError> {
 }
 
 /// The `archived` flag of a parsed `board.json`: a boolean, else false.
-fn archived_flag(object: &Map<String, Value>) -> bool {
+pub(crate) fn archived_flag(object: &Map<String, Value>) -> bool {
     object
         .get("archived")
         .and_then(Value::as_bool)
@@ -408,7 +451,7 @@ fn archived_flag(object: &Map<String, Value>) -> bool {
 /// Parse a regular `board.json` (an optional UTF-8 BOM is stripped)
 /// into its JSON object. Oversized, unreadable, unparseable and
 /// non-object files are storage failures, logged here.
-fn read_metadata_object(path: &Path) -> Result<Map<String, Value>, BoardError> {
+pub(crate) fn read_metadata_object(path: &Path) -> Result<Map<String, Value>, BoardError> {
     let bytes = read_regular(path, MAX_METADATA_BYTES)?
         .ok_or_else(|| storage("board metadata is oversized", path))?;
     let text = bytes.strip_prefix(UTF8_BOM_BYTES).unwrap_or(&bytes);
@@ -486,9 +529,28 @@ impl BoardMeta {
     }
 }
 
+/// A board's metadata projected from a parsed `board.json` object the
+/// same way [`read_meta`] projects the file (the default board is
+/// never archived).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the board lifecycle routes (K15) are its exclusive-access callers"
+    )
+)]
+pub(crate) fn meta_from_object(slug: &str, object: &Map<String, Value>) -> BoardMeta {
+    let mut meta = BoardMeta::defaults(slug);
+    meta.overlay(object);
+    if slug == DEFAULT_BOARD {
+        meta.archived = false;
+    }
+    meta
+}
+
 /// Epoch seconds from a JSON number: an integer, or a finite float in
 /// range (truncated, as Python's `int()` would).
-fn epoch_seconds(value: &Value) -> Option<i64> {
+pub(crate) fn epoch_seconds(value: &Value) -> Option<i64> {
     if let Some(seconds) = value.as_i64() {
         return Some(seconds);
     }
@@ -501,7 +563,7 @@ fn epoch_seconds(value: &Value) -> Option<i64> {
 /// Default display name: the slug's words (split on `-` and `_`)
 /// title-cased the way Python's `str.title()` does — a letter is
 /// upper-cased after a non-letter and lower-cased after a letter.
-fn title_from_slug(slug: &str) -> String {
+pub(crate) fn title_from_slug(slug: &str) -> String {
     let mut name = String::with_capacity(slug.len());
     let mut after_letter = false;
     for c in slug.chars() {
@@ -658,6 +720,183 @@ pub(crate) fn open_board_snapshot(board: &BoardRef) -> Result<Option<KanbanDb>, 
         Entry::File => Ok(Some(db)),
         _ => Err(storage("board database changed during open", &board.db)),
     }
+}
+
+/// The profile's board lifecycle lock on `<home>/kanban/boards.lock`
+/// (module docs, "Lifecycle lock"). Open one per operation with
+/// [`board_lifecycle_lock`]; every acquisition is a separate open
+/// file description, so holders in the same process and in other
+/// processes exclude each other alike.
+pub(crate) struct BoardLifecycleLock {
+    lock: fd_lock::RwLock<File>,
+    path: PathBuf,
+}
+
+/// How an acquisition behaves when a conflicting holder is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockWait {
+    /// Poll until [`LIFECYCLE_LOCK_WAIT`] has elapsed, then report busy.
+    Bounded,
+    /// Report busy at once.
+    Never,
+}
+
+/// What an acquisition asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the board lifecycle routes (K15) are its exclusive-access callers"
+    )
+)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the board lifecycle routes (K15) are its exclusive-access callers"
+    )
+)]
+impl BoardLifecycleLock {
+    /// Run `f` holding **shared** lifecycle access: what every ordinary
+    /// board request (`board_call`, `pinned_board_call`) holds while it
+    /// selects, opens and operates on a board. Waits a bounded time for
+    /// an exclusive holder, then reports [`BoardError::Busy`].
+    pub(crate) fn with_shared<T>(&mut self, f: impl FnOnce() -> T) -> Result<T, BoardError> {
+        self.run(LockMode::Shared, LockWait::Bounded, f)
+    }
+
+    /// Run `f` holding **exclusive** lifecycle access: board creation,
+    /// metadata changes, the current pointer and import publication.
+    /// Waits a bounded time for current holders, then reports
+    /// [`BoardError::Busy`] — never indefinitely, so a caller that
+    /// wrongly nests this inside shared access fails instead of
+    /// deadlocking.
+    pub(crate) fn with_exclusive<T>(&mut self, f: impl FnOnce() -> T) -> Result<T, BoardError> {
+        self.run(LockMode::Exclusive, LockWait::Bounded, f)
+    }
+
+    /// Run `f` holding exclusive lifecycle access only if it is free
+    /// right now; any holder is [`BoardError::Busy`]. Board removal
+    /// uses this: a board with a request in flight is in use.
+    pub(crate) fn try_with_exclusive<T>(&mut self, f: impl FnOnce() -> T) -> Result<T, BoardError> {
+        self.run(LockMode::Exclusive, LockWait::Never, f)
+    }
+
+    /// Acquire in `mode` (polling, because `flock` has no timed wait),
+    /// run `f` once, release: the guard drops when `f` returns, so the
+    /// lock is never held past the closure (and never across an await,
+    /// since every caller runs inside a blocking task).
+    fn run<T>(
+        &mut self,
+        mode: LockMode,
+        wait: LockWait,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, BoardError> {
+        let deadline = Instant::now() + LIFECYCLE_LOCK_WAIT;
+        loop {
+            let contended = match mode {
+                LockMode::Shared => match self.lock.try_read() {
+                    Ok(_guard) => return Ok(f()),
+                    Err(error) => error,
+                },
+                LockMode::Exclusive => match self.lock.try_write() {
+                    Ok(_guard) => return Ok(f()),
+                    Err(error) => error,
+                },
+            };
+            if contended.kind() != ErrorKind::WouldBlock {
+                return Err(storage_io("lock", &self.path, &contended));
+            }
+            if wait == LockWait::Never || Instant::now() >= deadline {
+                eprintln!(
+                    "hermes-agent dashboard: kanban board lifecycle lock busy ({mode:?}): {}",
+                    self.path.display()
+                );
+                return Err(BoardError::Busy);
+            }
+            std::thread::sleep(LIFECYCLE_LOCK_POLL);
+        }
+    }
+}
+
+/// Open the profile's board lifecycle lock, `<home>/kanban/boards.lock`.
+/// The profile home must be a directory; `<home>/kanban` is created
+/// (mode 0700) when absent and must not be a symlink; the lock file is
+/// created (mode 0600) when absent, and an existing symlink or
+/// non-regular file there is refused, never followed.
+pub(crate) fn board_lifecycle_lock(home: &Path) -> Result<BoardLifecycleLock, BoardError> {
+    check_home(home)?;
+    let kanban = home.join(KANBAN_DIR);
+    ensure_private_dir(&kanban)?;
+    let path = kanban.join(LIFECYCLE_LOCK_FILE);
+    let file = open_lock_file(&path)?;
+    Ok(BoardLifecycleLock {
+        lock: fd_lock::RwLock::new(file),
+        path,
+    })
+}
+
+/// Make sure `path` is a real directory: an existing directory is
+/// kept, an absent one is created with mode 0700 (losing a creation
+/// race to another creator is fine), and a symlink or any other kind
+/// of entry is refused. The parent must already be confined.
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), BoardError> {
+    match entry(path)? {
+        Entry::Dir => return Ok(()),
+        Entry::Absent => {}
+        Entry::File | Entry::Other => return Err(storage("not a directory", path)),
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(PRIVATE_DIR_MODE);
+    }
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(storage_io("create", path, &error)),
+    }
+    match entry(path)? {
+        Entry::Dir => Ok(()),
+        _ => Err(storage("not a directory after create", path)),
+    }
+}
+
+/// Open (creating, mode 0600) a lock file without following a
+/// symlink: an existing symlink or non-regular entry is refused, the
+/// open itself uses `O_NOFOLLOW` on Unix, and the opened handle must be
+/// a regular file.
+pub(crate) fn open_lock_file(path: &Path) -> Result<File, BoardError> {
+    match entry(path)? {
+        Entry::Absent | Entry::File => {}
+        Entry::Dir | Entry::Other => return Err(storage("lock is not a regular file", path)),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| storage_io("open", path, &e))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| storage_io("inspect", path, &e))?;
+    if !opened.is_file() {
+        return Err(storage("lock is not a regular file", path));
+    }
+    Ok(file)
 }
 
 /// Read a regular file of at most `cap` bytes without following a
