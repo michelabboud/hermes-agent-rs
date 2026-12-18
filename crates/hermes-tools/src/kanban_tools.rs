@@ -6,10 +6,16 @@
 //! Store layout (this build): the kernel database is
 //! `<profile_home>/kanban.db` (the Rust daemon driver's convention)
 //! and attachment blobs live under
-//! `<profile_home>/kanban/attachments/<task_id>/`. Only the
+//! `<profile_home>/kanban/attachments/<task_id>/`. Unbound, only the
 //! profile-local board exists: `board` omitted or `"default"` serves
 //! it; any other slug is refused by name rather than silently
-//! re-routed.
+//! re-routed. A dispatcher-spawned worker may instead be bound to a
+//! trusted [`KanbanWorkerBoard`] grant
+//! ([`HermesToolRegistry::register_kanban_tools_for_worker_board`]):
+//! every tool then uses the grant's database and attachment root,
+//! `board` omitted/empty or the grant's exact slug serves it, and any
+//! other slug (including `"default"`) is refused by name. Tool args
+//! never carry a path, grant, lock, or profile-home override.
 //!
 //! Deviations from upstream, all forced by the registration contract
 //! (handlers take resolved config, never environment reads):
@@ -117,6 +123,23 @@ const DESC_BOARD: &str = "Kanban board slug to target. When omitted, the call re
 /// orchestrator/CLI session with no worker grant.
 pub type WorkerIdentityResolver = Arc<dyn Fn() -> Option<KanbanWorkerIdentity> + Send + Sync>;
 
+/// A trusted board grant for one worker turn (upstream
+/// `kanban_db.scoped_current_board` pinning the dispatched board).
+/// The daemon builds it from a checked board reference; it never
+/// comes from tool args, environment, or a profile-home override.
+/// While bound, every `kanban_*` tool reads and writes `db_path`,
+/// stores artifacts under `attachments_root`, and accepts `board`
+/// only when omitted, empty, or exactly `slug`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KanbanWorkerBoard {
+    /// The bound board's slug, compared exactly against tool args.
+    pub slug: String,
+    /// Absolute path of the board's existing kernel database.
+    pub db_path: PathBuf,
+    /// Absolute root of the board's per-task attachment store.
+    pub attachments_root: PathBuf,
+}
+
 /// Resolved configuration for the kanban tools: the profile home
 /// (whose `kanban.db` is the board), plus the `kanban_attach_url`
 /// fetch seams. Production wiring leaves both seams `None` (a
@@ -168,11 +191,17 @@ struct KanbanCtx {
     http: Arc<dyn HttpTransport>,
     resolver: Option<Arc<DnsResolver>>,
     worker_identity_resolver: Option<WorkerIdentityResolver>,
+    /// Trusted board grant for a bound worker turn; `None` keeps the
+    /// profile-local board.
+    board: Option<KanbanWorkerBoard>,
 }
 
 impl KanbanCtx {
     fn attachments_root(&self) -> PathBuf {
-        self.profile_home.join("kanban").join("attachments")
+        match &self.board {
+            Some(board) => board.attachments_root.clone(),
+            None => self.profile_home.join("kanban").join("attachments"),
+        }
     }
 
     fn now(&self) -> i64 {
@@ -214,15 +243,75 @@ impl HermesToolRegistry {
             resolver,
         ))
     }
+
+    /// Register for a dispatcher-spawned worker bound to a trusted
+    /// board grant: every tool targets `board.db_path` (which must
+    /// already exist — a stale grant is refused, never re-created as
+    /// an empty board) and `board.attachments_root`, never the
+    /// profile's own board. `profile_home` still supplies the
+    /// persisted identity and the profile's project registry.
+    pub fn register_kanban_tools_for_worker_board(
+        &self,
+        profile_home: &Path,
+        board: &KanbanWorkerBoard,
+        resolver: WorkerIdentityResolver,
+    ) -> ContractsResult<()> {
+        self.register_kanban_tools_bound(
+            KanbanToolConfig::with_worker_identity(profile_home, resolver),
+            Some(board),
+        )
+    }
 }
 
-/// Build the shared context: open (creating) the owned database and
-/// resolve the production fetch seams.
-fn open_ctx(config: &KanbanToolConfig) -> ContractsResult<KanbanCtx> {
-    let db_path = config.profile_home.join("kanban.db");
-    let db = KanbanDb::open(&db_path).map_err(|e| {
-        hermes_contracts::ContractsError::Backend(format!("kanban store {db_path:?}: {e}"))
-    })?;
+/// Refuse a malformed grant before anything is opened: an empty slug
+/// or a relative path would resolve against ambient process state.
+fn validate_board_grant(board: &KanbanWorkerBoard) -> ContractsResult<()> {
+    let refuse = |why: String| {
+        Err(hermes_contracts::ContractsError::Backend(format!(
+            "kanban board grant {:?} refused: {why}",
+            board.slug
+        )))
+    };
+    if board.slug.is_empty() {
+        return refuse("slug is empty".to_string());
+    }
+    if !board.db_path.is_absolute() {
+        return refuse(format!("db_path {:?} is not absolute", board.db_path));
+    }
+    if !board.attachments_root.is_absolute() {
+        return refuse(format!(
+            "attachments_root {:?} is not absolute",
+            board.attachments_root
+        ));
+    }
+    Ok(())
+}
+
+/// Build the shared context: open the board database and resolve the
+/// production fetch seams. Unbound, the profile-local
+/// `<profile_home>/kanban.db` is opened (created on first use);
+/// bound, the granted database is opened without creating anything.
+fn open_ctx(
+    config: &KanbanToolConfig,
+    board: Option<&KanbanWorkerBoard>,
+) -> ContractsResult<KanbanCtx> {
+    let db = match board {
+        None => {
+            let db_path = config.profile_home.join("kanban.db");
+            KanbanDb::open(&db_path).map_err(|e| {
+                hermes_contracts::ContractsError::Backend(format!("kanban store {db_path:?}: {e}"))
+            })?
+        }
+        Some(board) => {
+            validate_board_grant(board)?;
+            KanbanDb::open_existing(&board.db_path).map_err(|e| {
+                hermes_contracts::ContractsError::Backend(format!(
+                    "kanban board {:?} store {:?}: {e}",
+                    board.slug, board.db_path
+                ))
+            })?
+        }
+    };
     let http: Arc<dyn HttpTransport> = match &config.http_transport {
         Some(t) => t.clone(),
         None => Arc::new(ReqwestTransport::no_redirect()),
@@ -234,6 +323,7 @@ fn open_ctx(config: &KanbanToolConfig) -> ContractsResult<KanbanCtx> {
         http,
         resolver: config.dns_resolver.clone(),
         worker_identity_resolver: config.worker_identity_resolver.clone(),
+        board: board.cloned(),
     })
 }
 
@@ -427,20 +517,29 @@ fn opt_int(value: Option<&Value>, default: Option<i64>) -> Option<i64> {
     }
 }
 
-/// The board gate (upstream `_board` + wrapper): only the
-/// profile-local board exists in this build. `board` accepts
-/// omission or `"default"`; anything else is refused by name.
-fn check_board(args: &Map<String, Value>, profile_home: &Path) -> Result<(), String> {
-    match args.get("board") {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::String(s)) if s.is_empty() || s == "default" => Ok(()),
-        Some(Value::String(s)) => Err(format!(
+/// The board gate (upstream `_board` + wrapper), shared by every
+/// tool. Unbound, only the profile-local board exists: `board`
+/// accepts omission, empty, or `"default"`. Bound to a worker grant,
+/// `board` accepts omission, empty, or the grant's exact slug. Any
+/// other value is refused by name; the arg never selects a path.
+fn check_board(args: &Map<String, Value>, ctx: &KanbanCtx) -> Result<(), String> {
+    let profile_home = &ctx.profile_home;
+    match (args.get("board"), &ctx.board) {
+        (None | Some(Value::Null), _) => Ok(()),
+        (Some(Value::String(s)), Some(bound)) if s.is_empty() || *s == bound.slug => Ok(()),
+        (Some(Value::String(s)), Some(bound)) => Err(format!(
+            "kanban board {s:?} is not available to this worker: this turn is \
+             bound to board {:?}. Omit board or pass {:?}.",
+            bound.slug, bound.slug
+        )),
+        (Some(Value::String(s)), None) if s.is_empty() || s == "default" => Ok(()),
+        (Some(Value::String(s)), None) => Err(format!(
             "kanban board {s:?} is not available in this build: only the \
              profile-local board ({}/kanban.db) exists. Omit board or pass \
              \"default\".",
             profile_home.display()
         )),
-        Some(other) => Err(format!(
+        (Some(other), _) => Err(format!(
             "board must be a string, got {}",
             python_type_name(other)
         )),
@@ -1125,7 +1224,7 @@ fn show_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     ) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match arg_string(args, "task_id").map(|s| s.trim().to_string()) {
@@ -1235,7 +1334,7 @@ fn list_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_list", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let include_archived = match parse_bool_arg(args, "include_archived") {
@@ -1761,7 +1860,7 @@ fn complete_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_complete", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -1942,7 +2041,7 @@ fn block_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_block", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2346,7 +2445,7 @@ fn schedule_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_schedule", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2418,7 +2517,7 @@ fn request_review_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_request_review", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2492,7 +2591,7 @@ fn request_changes_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value 
     if let Err(m) = check_unknown("kanban_request_changes", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2528,7 +2627,7 @@ fn heartbeat_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_heartbeat", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2588,7 +2687,7 @@ fn comment_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_comment", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2735,7 +2834,7 @@ fn attach_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_attach", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -2773,7 +2872,7 @@ fn attachments_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_attachments", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -3081,6 +3180,7 @@ mod attach_url_pinning_tests {
                 )
             })),
             worker_identity_resolver: None,
+            board: None,
         }
     }
 
@@ -3186,7 +3286,7 @@ async fn attach_url_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value
     if let Err(m) = check_unknown("kanban_attach_url", args, &allowed, &valid) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match resolve_task_id(ctx, args) {
@@ -3287,7 +3387,7 @@ fn create_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_create", args, &allowed, &valid) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let title = match require_text(args, "title", "title is required") {
@@ -3488,7 +3588,7 @@ fn unblock_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_unblock", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let tid = match arg_string(args, "task_id") {
@@ -3535,7 +3635,7 @@ fn link_payload(ctx: &KanbanCtx, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_unknown("kanban_link", args, &allowed, &allowed) {
         return err(m);
     }
-    if let Err(m) = check_board(args, &ctx.profile_home) {
+    if let Err(m) = check_board(args, ctx) {
         return err(m);
     }
     let parent_id = arg_string(args, "parent_id");
@@ -3623,7 +3723,17 @@ impl HermesToolRegistry {
         &self,
         config: KanbanToolConfig,
     ) -> ContractsResult<()> {
-        let ctx = Arc::new(open_ctx(&config)?);
+        self.register_kanban_tools_bound(config, None)
+    }
+
+    /// Shared registration: `board` is the trusted worker grant, or
+    /// `None` for the profile-local board.
+    fn register_kanban_tools_bound(
+        &self,
+        config: KanbanToolConfig,
+        board: Option<&KanbanWorkerBoard>,
+    ) -> ContractsResult<()> {
+        let ctx = Arc::new(open_ctx(&config, board)?);
         // Registration order mirrors upstream `_TOOLS`.
         self.register_with_handler(kanban_show_spec(), sync_handler(ctx.clone(), show_payload))?;
         self.register_with_handler(kanban_list_spec(), sync_handler(ctx.clone(), list_payload))?;
@@ -4525,6 +4635,205 @@ mod tests {
         );
     }
 
+    /// Every path under `root` with its file length and mtime, so a
+    /// later snapshot proves nothing was created, removed, or written.
+    fn tree_snapshot(root: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read_dir") {
+                let entry = entry.expect("dir entry");
+                let meta = std::fs::symlink_metadata(entry.path()).expect("metadata");
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                }
+                out.push((entry.path(), meta.len(), meta.modified().ok()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn worker_board_grant_isolated_from_profile_default() {
+        let dir = TempDir::new().expect("tempdir");
+        // Fixture 1: the worker profile's own default board, one task.
+        let home = dir.path().join("profiles").join("worker-a");
+        std::fs::create_dir_all(&home).expect("profile home");
+        let default_tid = {
+            let registry = HermesToolRegistry::new();
+            registry
+                .register_kanban_tools(&home)
+                .expect("register default");
+            create_task(&registry, "Default card").await
+        };
+        // Fixture 2: a named board with its own DB, one task.
+        let board_dir = dir.path().join("kanban").join("boards").join("ops");
+        std::fs::create_dir_all(&board_dir).expect("board dir");
+        let ops_tid = {
+            let registry = HermesToolRegistry::new();
+            registry
+                .register_kanban_tools(&board_dir)
+                .expect("register ops");
+            create_task(&registry, "Ops card").await
+        };
+        let grant = KanbanWorkerBoard {
+            slug: "ops".to_string(),
+            db_path: board_dir.join("kanban.db"),
+            attachments_root: board_dir.join("attachments"),
+        };
+        let (run_id, claim_lock) = {
+            let db = KanbanDb::open_existing(&grant.db_path).expect("open ops board");
+            let claim = db
+                .claim_task(
+                    &ops_tid,
+                    Some("ops-lock"),
+                    900,
+                    None,
+                    hermes_kanban::now_unix(),
+                )
+                .expect("claim")
+                .expect("claimed");
+            (claim.run_id, claim.claim_lock)
+        };
+        let profile_before = tree_snapshot(&home);
+
+        // A grant naming a board DB that does not exist is refused at
+        // registration and creates nothing.
+        let missing = KanbanWorkerBoard {
+            slug: "ghost".to_string(),
+            db_path: dir
+                .path()
+                .join("kanban")
+                .join("boards")
+                .join("ghost")
+                .join("kanban.db"),
+            attachments_root: dir.path().join("ghost-attachments"),
+        };
+        let refused = HermesToolRegistry::new().register_kanban_tools_for_worker_board(
+            &home,
+            &missing,
+            Arc::new(|| None),
+        );
+        assert!(refused.is_err(), "missing board DB must refuse");
+        assert!(!missing.db_path.parent().expect("parent").exists());
+
+        let identity = KanbanWorkerIdentity {
+            task_id: ops_tid.clone(),
+            run_id: Some(run_id),
+            claim_lock: Some(claim_lock),
+        };
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_kanban_tools_for_worker_board(
+                &home,
+                &grant,
+                Arc::new(move || Some(identity.clone())),
+            )
+            .expect("register bound");
+
+        // Board omitted: the bound board's card (task defaults to the grant).
+        let shown = ok_payload(&call(&registry, "kanban_show", json!({})).await);
+        assert_eq!(shown["task"]["id"], json!(ops_tid));
+        assert_eq!(shown["task"]["title"], json!("Ops card"));
+        // Empty board is the bound board too; exact slug is allowed.
+        for board in ["", "ops"] {
+            let out = ok_payload(&call(&registry, "kanban_show", json!({"board": board})).await);
+            assert_eq!(out["task"]["id"], json!(ops_tid), "board {board:?}");
+        }
+        // The list reads the grant DB only.
+        let listed = ok_payload(&call(&registry, "kanban_list", json!({})).await);
+        let ids: Vec<&str> = listed["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![ops_tid.as_str()]);
+        // The profile default card is not reachable through the grant.
+        let foreign = call(&registry, "kanban_show", json!({"task_id": default_tid})).await;
+        assert!(err_text(&foreign).contains(&default_tid), "{foreign}");
+
+        // Stamps land on the grant board's card.
+        ok_payload(
+            &call(
+                &registry,
+                "kanban_comment",
+                json!({"task_id": ops_tid, "body": "bound note"}),
+            )
+            .await,
+        );
+        let beat = ok_payload(&call(&registry, "kanban_heartbeat", json!({"board": "ops"})).await);
+        assert_eq!(beat["task_id"], json!(ops_tid));
+        // Artifacts land under the grant's attachment root.
+        let attached = ok_payload(
+            &call(
+                &registry,
+                "kanban_attach",
+                json!({"filename": "note.txt", "content_base64": "aGVsbG8="}),
+            )
+            .await,
+        );
+        assert_eq!(attached["task_id"], json!(ops_tid));
+        let atts = ok_payload(&call(&registry, "kanban_attachments", json!({})).await);
+        let stored = atts["attachments"][0]["stored_path"]
+            .as_str()
+            .expect("stored_path")
+            .to_string();
+        assert!(
+            Path::new(&stored).starts_with(&grant.attachments_root),
+            "{stored}"
+        );
+        assert_eq!(std::fs::read(&stored).expect("blob"), b"hello");
+
+        // Any other slug — including the profile's "default" — is
+        // refused by name on every tool, with no state change.
+        for (tool, args) in [
+            ("kanban_show", json!({"board": "default"})),
+            ("kanban_show", json!({"board": "other"})),
+            ("kanban_show", json!({"board": "Ops"})),
+            ("kanban_list", json!({"board": "other"})),
+            (
+                "kanban_comment",
+                json!({"task_id": ops_tid, "body": "x", "board": "other"}),
+            ),
+            (
+                "kanban_create",
+                json!({"title": "x", "assignee": "worker-a", "board": "default"}),
+            ),
+            ("kanban_heartbeat", json!({"board": "other"})),
+            ("kanban_attachments", json!({"board": "other"})),
+        ] {
+            let refused = call(&registry, tool, args.clone()).await;
+            let text = err_text(&refused);
+            assert!(
+                text.contains("is not available") && text.contains("\"ops\""),
+                "{tool} {args}: {text}"
+            );
+        }
+
+        let ops_db = KanbanDb::open_existing(&grant.db_path).expect("reopen ops");
+        let ops_comments = ops_db.list_comments(&ops_tid).expect("ops comments");
+        assert_eq!(ops_comments.len(), 1);
+        assert_eq!(ops_comments[0].body, "bound note");
+        assert_eq!(ops_db.list_tasks(None, None).expect("ops tasks").len(), 1);
+
+        // The profile default board is untouched and no path appeared
+        // under the profile home.
+        drop(registry);
+        assert_eq!(tree_snapshot(&home), profile_before);
+        let default_db = KanbanDb::open_existing(&home.join("kanban.db")).expect("default db");
+        let default_tasks = default_db.list_tasks(None, None).expect("default tasks");
+        assert_eq!(default_tasks.len(), 1);
+        assert_eq!(default_tasks[0].id, default_tid);
+        assert!(
+            default_db
+                .list_comments(&default_tid)
+                .expect("default comments")
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn project_create_resolves_profile_projects_db() {
         let (_dir, home, registry) = setup();
@@ -4837,7 +5146,7 @@ mod tests {
     async fn handoff_copies_uncommitted_store_blob_and_reuses_committed_copy() {
         let (_dir, home, registry) = setup();
         let tid = create_task(&registry, "Race two handoffs").await;
-        let ctx = open_ctx(&KanbanToolConfig::new(&home)).unwrap();
+        let ctx = open_ctx(&KanbanToolConfig::new(&home), None).unwrap();
         let scratch = home.join("report.txt");
         std::fs::write(&scratch, b"report bytes").unwrap();
         let (first_paths, first_staged) = stage_handoff_artifacts(
