@@ -16,8 +16,13 @@ use std::time::Duration;
 
 use crate::audio::{STT_SAMPLE_RATE, downmix_to_mono, i16_to_f32, resample_linear_f32};
 use crate::error::{MediaError, Result};
+use crate::ffmpeg::{Ffmpeg, STT_M4A_ENCODE_ARGS};
+use crate::speech_audio::{
+    SUPPORTED_AUDIO_EXTENSIONS, read_audio_upload, upload_limit, validate_audio,
+};
 use crate::transport::{
-    HttpBody, HttpRequest, HttpTransport, MultipartPart, auth_header, join_url, validate_base_url,
+    HttpBody, HttpRequest, HttpResponse, HttpTransport, MultipartPart, auth_header, join_url,
+    validate_base_url,
 };
 
 /// Transcription options shared by HTTP and local paths.
@@ -152,6 +157,8 @@ const XAI_DEFAULT_STT_MODEL: &str = "grok-voice-transcribe-2.0";
 const XAI_LEGACY_STT_MODEL: &str = "grok-stt";
 /// ElevenLabs default model id.
 const ELEVENLABS_DEFAULT_STT_MODEL: &str = "scribe_v2";
+/// Most transient retries a client may configure.
+const MAX_TRANSIENT_RETRIES: u8 = 2;
 /// Fallback request timeout for REST dialects without an explicit one.
 const REST_STT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -229,6 +236,96 @@ fn capped_prompt_tail(prompt: &str) -> String {
     }
 }
 
+/// Exact upstream substrings (Python `cloud.py::_transcribe_openai`) that
+/// mark a provider's refusal of the audio container. Matched
+/// case-sensitively against the raw error body of a 400 or 5xx.
+const CONTAINER_REJECTION_MARKERS: [&str; 3] = ["unsupported", "corrupted", "invalid file"];
+/// Backoff before the first and second transient retry.
+const TRANSIENT_RETRY_DELAYS: [Duration; MAX_TRANSIENT_RETRIES as usize] =
+    [Duration::from_millis(250), Duration::from_millis(500)];
+/// File name of the converted upload inside the private workspace (and in
+/// the multipart part the provider sees).
+const CONVERTED_UPLOAD_NAME: &str = "audio.m4a";
+/// Stem of the staged original inside the private workspace.
+const STAGED_SOURCE_STEM: &str = "source";
+
+/// Whether `status` plus `body` is a container rejection: a 400 or 5xx
+/// whose body contains one of [`CONTAINER_REJECTION_MARKERS`].
+fn is_container_rejection(status: u16, body: &[u8]) -> bool {
+    if status != 400 && !(500..600).contains(&status) {
+        return false;
+    }
+    let body = String::from_utf8_lossy(body);
+    CONTAINER_REJECTION_MARKERS
+        .iter()
+        .any(|marker| body.contains(marker))
+}
+
+/// Statuses a transient retry may resend: 429 and 5xx. Never 401/403.
+fn is_transient_status(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+/// Sleep the backoff for the next transient retry and count it.
+async fn transient_backoff(used: &mut u8) {
+    let delay = TRANSIENT_RETRY_DELAYS
+        .get(usize::from(*used))
+        .or(TRANSIENT_RETRY_DELAYS.last())
+        .copied()
+        .unwrap_or_default();
+    tokio::time::sleep(delay).await;
+    *used = used.saturating_add(1);
+}
+
+/// Fresh owner-only (`0700`) temporary directory for one conversion. The
+/// S06 converter refuses inputs and outputs anywhere less private, and
+/// `tempfile::tempdir()` follows the umask (typically `0755`).
+fn private_workspace() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("hermes-stt-retry-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|e| {
+        MediaError::Io(format!(
+            "cannot create private speech workspace: {}",
+            e.kind()
+        ))
+    })
+}
+
+/// Staged name for the original upload: a fixed stem plus the upload's
+/// suffix when it is an accepted speech suffix (ffmpeg probes content, so
+/// the suffix is only a hint). The caller's file name never becomes a path.
+fn staged_source_name(filename: &str) -> String {
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .filter(|e| SUPPORTED_AUDIO_EXTENSIONS.contains(&e.as_str()));
+    match ext {
+        Some(ext) => format!("{STAGED_SOURCE_STEM}.{ext}"),
+        None => format!("{STAGED_SOURCE_STEM}.audio"),
+    }
+}
+
+/// Create `path` (owner-only, must not already exist) holding `data`.
+async fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let io_err = |what: &str, e: std::io::Error| {
+        MediaError::Io(format!("cannot {what} staged audio: {}", e.kind()))
+    };
+    let mut file = options.open(path).await.map_err(|e| io_err("create", e))?;
+    file.write_all(data).await.map_err(|e| io_err("write", e))?;
+    file.flush().await.map_err(|e| io_err("flush", e))?;
+    Ok(())
+}
+
 /// HTTP STT client (multipart `/audio/transcriptions`).
 pub struct HttpSttClient {
     name: String,
@@ -240,6 +337,8 @@ pub struct HttpSttClient {
     openai_timeout: Option<Duration>,
     rest_dialect: Option<RestSttDialect>,
     rest_timeout: Option<Duration>,
+    max_retries: u8,
+    ffmpeg: Ffmpeg,
 }
 
 impl HttpSttClient {
@@ -263,7 +362,27 @@ impl HttpSttClient {
             openai_timeout: None,
             rest_dialect: None,
             rest_timeout: None,
+            max_retries: 0,
+            ffmpeg: Ffmpeg::default(),
         })
+    }
+
+    /// Allow up to `max_retries` transient retries on the native OpenAI
+    /// dialect, capped at 2 (default zero). A transport failure, a 429, or
+    /// a 5xx that is not a container rejection is resent after 250 ms,
+    /// then 500 ms. 401 and 403 are never retried. Other dialects and the
+    /// generic client keep their one-request contract; container recovery
+    /// (see [`Self::with_openai_dialect`]) is independent of this budget.
+    pub fn with_max_retries(mut self, max_retries: u8) -> Self {
+        self.max_retries = max_retries.min(MAX_TRANSIENT_RETRIES);
+        self
+    }
+
+    /// Use `ffmpeg` (binary paths and timeout) for the OpenAI/DeepInfra
+    /// container-recovery conversion instead of [`Ffmpeg::default`].
+    pub fn with_ffmpeg(mut self, ffmpeg: Ffmpeg) -> Self {
+        self.ffmpeg = ffmpeg;
+        self
     }
 
     /// Speak the OpenAI-compatible dialect for `dialect` (OpenAI, Groq,
@@ -273,8 +392,11 @@ impl HttpSttClient {
     /// instead of `language`, nonblank prompts are capped to their
     /// last 896 Unicode characters, foreign-catalog and retired model
     /// ids are remapped to the dialect default, and responses are
-    /// read under a 1 MiB cap within `timeout`. Clients that never
-    /// call this keep the generic wire contract exactly.
+    /// read under a 1 MiB cap within `timeout`. On OpenAI and DeepInfra
+    /// a 400 or 5xx that rejects the audio container is retried once
+    /// with the upload converted to M4A (see [`Self::with_ffmpeg`]).
+    /// Clients that never call this keep the generic wire contract
+    /// exactly.
     pub fn with_openai_dialect(mut self, dialect: OpenAiSttDialect, timeout: Duration) -> Self {
         self.openai_dialect = Some(dialect);
         self.openai_timeout = Some(timeout);
@@ -580,6 +702,152 @@ impl HttpSttClient {
             std::str::from_utf8(body).map_err(|_| rejected("response is not valid UTF-8"))?;
         Ok(self.transcript(text.trim().to_string(), None, model))
     }
+
+    /// One OpenAI-dialect request under the dialect timeout and 1 MiB
+    /// response cap. A non-2xx status is returned as a response so the
+    /// caller can classify it.
+    async fn send_openai(
+        &self,
+        audio: &AudioUpload,
+        opts: &SttOptions,
+        timeout: Duration,
+    ) -> Result<HttpResponse> {
+        let http_req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&self.base_url, "/audio/transcriptions"),
+            headers: auth_header(&self.api_key),
+            body: HttpBody::Multipart(self.build_parts(audio, opts)),
+        };
+        match tokio::time::timeout(
+            timeout,
+            self.transport
+                .execute_limited(&http_req, MAX_OPENAI_STT_RESPONSE_BYTES),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(MediaError::Transport {
+                provider: self.name.clone(),
+                detail: format!("request timed out after {timeout:?}"),
+            }),
+        }
+    }
+
+    /// OpenAI-compatible transcription with upstream's two recoveries:
+    ///
+    /// - **Container recovery** (OpenAI and DeepInfra only): a 400 or 5xx
+    ///   whose body carries one of [`CONTAINER_REJECTION_MARKERS`] means the
+    ///   provider refused the audio container. The original upload is
+    ///   converted once to 16 kHz mono AAC/M4A and sent again with the same
+    ///   options and model. A converted upload that is refused again ends
+    ///   the call; nothing is converted twice and no other provider is
+    ///   tried. Without a converter, a 5xx keeps its original status error
+    ///   (the server may simply be failing) while a 400 surfaces the typed
+    ///   conversion error (the file really was refused).
+    /// - **Transient retries** (native OpenAI only, [`Self::with_max_retries`],
+    ///   default zero, at most [`MAX_TRANSIENT_RETRIES`]): a transport
+    ///   failure, a 429, or a 5xx that is not a container rejection waits
+    ///   [`TRANSIENT_RETRY_DELAYS`] and is sent again. 401 and 403 are never
+    ///   retried.
+    ///
+    /// Provider error bodies are inspected for the markers only; they never
+    /// reach the returned error.
+    async fn transcribe_openai(
+        &self,
+        dialect: OpenAiSttDialect,
+        audio: &AudioUpload,
+        opts: &SttOptions,
+    ) -> Result<Transcript> {
+        let model = self.openai_model(opts).unwrap_or_default();
+        if model.is_empty() {
+            return Err(MediaError::InvalidArgument(
+                "no STT model configured for OpenAI-compatible dialect".into(),
+            ));
+        }
+        let text_format = self.openai_text_format(&model);
+        let timeout = self.openai_timeout.unwrap_or(Duration::from_secs(60));
+        let recovers_containers = matches!(
+            dialect,
+            OpenAiSttDialect::OpenAi | OpenAiSttDialect::DeepInfra
+        );
+        let transient_budget = if dialect == OpenAiSttDialect::OpenAi {
+            self.max_retries.min(MAX_TRANSIENT_RETRIES)
+        } else {
+            0
+        };
+        let mut transient_used: u8 = 0;
+        let mut converted: Option<AudioUpload> = None;
+        loop {
+            let current = converted.as_ref().unwrap_or(audio);
+            let resp = match self.send_openai(current, opts, timeout).await {
+                Ok(resp) => resp,
+                Err(MediaError::Transport { .. }) if transient_used < transient_budget => {
+                    transient_backoff(&mut transient_used).await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if (200..300).contains(&resp.status) {
+                return self.parse_openai_response(&resp.body, &model, text_format);
+            }
+            let status_error = MediaError::HttpStatus {
+                provider: self.name.clone(),
+                status: resp.status,
+            };
+            if recovers_containers && is_container_rejection(resp.status, &resp.body) {
+                if converted.is_some() {
+                    // The converted upload was refused too: one recovery only.
+                    return Err(status_error);
+                }
+                match self.convert_for_retry(audio, &model).await {
+                    Ok(upload) => {
+                        converted = Some(upload);
+                        continue;
+                    }
+                    Err(MediaError::SidecarMissing { .. }) if resp.status >= 500 => {
+                        return Err(status_error);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if is_transient_status(resp.status) && transient_used < transient_budget {
+                transient_backoff(&mut transient_used).await;
+                continue;
+            }
+            return Err(status_error);
+        }
+    }
+
+    /// Convert `audio` to a bounded M4A upload for the container retry.
+    ///
+    /// The original bytes are staged in a fresh owner-only (`0700`)
+    /// directory, converted through the S06 speech boundary with
+    /// [`STT_M4A_ENCODE_ARGS`] and an output cap one byte over the
+    /// provider's upload limit, then validated and read back under that
+    /// limit by the S06 reader. The directory and everything in it is
+    /// removed on every exit (explicitly on success, so a failed removal is
+    /// reported; by drop on every error path).
+    async fn convert_for_retry(&self, audio: &AudioUpload, model: &str) -> Result<AudioUpload> {
+        let (max_bytes, _) = upload_limit(&self.name, model);
+        let workspace = private_workspace()?;
+        let source = workspace.path().join(staged_source_name(&audio.filename));
+        write_private_file(&source, &audio.data).await?;
+        let output = workspace.path().join(CONVERTED_UPLOAD_NAME);
+        let mut args: Vec<String> = STT_M4A_ENCODE_ARGS.iter().map(|a| a.to_string()).collect();
+        args.push(output.to_string_lossy().into_owned());
+        self.ffmpeg
+            .run_speech_ffmpeg_capped(&source, &args, (max_bytes as u64).saturating_add(1))
+            .await?;
+        validate_audio(&output).await?;
+        let upload = read_audio_upload(&output, max_bytes).await?;
+        workspace.close().map_err(|e| {
+            MediaError::Io(format!(
+                "cannot remove private speech workspace: {}",
+                e.kind()
+            ))
+        })?;
+        Ok(upload)
+    }
 }
 
 #[async_trait::async_trait]
@@ -629,38 +897,8 @@ impl SttProvider for HttpSttClient {
             resp.require_success(&self.name)?;
             return self.parse_openai_response(&resp.body, &model, false);
         }
-        if self.openai_dialect.is_some() {
-            let model = self.openai_model(opts).unwrap_or_default();
-            if model.is_empty() {
-                return Err(MediaError::InvalidArgument(
-                    "no STT model configured for OpenAI-compatible dialect".into(),
-                ));
-            }
-            let text_format = self.openai_text_format(&model);
-            let http_req = HttpRequest {
-                method: "POST".into(),
-                url: join_url(&self.base_url, "/audio/transcriptions"),
-                headers: auth_header(&self.api_key),
-                body: HttpBody::Multipart(self.build_parts(audio, opts)),
-            };
-            let timeout = self.openai_timeout.unwrap_or(Duration::from_secs(60));
-            let resp = match tokio::time::timeout(
-                timeout,
-                self.transport
-                    .execute_limited(&http_req, MAX_OPENAI_STT_RESPONSE_BYTES),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    return Err(MediaError::Transport {
-                        provider: self.name.clone(),
-                        detail: format!("request timed out after {timeout:?}"),
-                    });
-                }
-            };
-            resp.require_success(&self.name)?;
-            return self.parse_openai_response(&resp.body, &model, text_format);
+        if let Some(dialect) = self.openai_dialect {
+            return self.transcribe_openai(dialect, audio, opts).await;
         }
         let model = opts
             .model
@@ -1428,6 +1666,414 @@ mod tests {
             }
             other => panic!("expected multipart, got {other:?}"),
         }
+    }
+
+    /// True when both ffmpeg and ffprobe run on this host. Media tests that
+    /// need them say so and skip (with a note) where they are absent.
+    fn ffmpeg_present() -> bool {
+        ["ffmpeg", "ffprobe"].iter().all(|bin| {
+            std::process::Command::new(bin)
+                .arg("-version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    /// A real one-second Opus-in-Ogg voice note, made by the host ffmpeg.
+    fn ogg_fixture() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.ogg");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "32k",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture encode failed: {status:?}");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"OggS", "fixture is not an Ogg stream");
+        bytes
+    }
+
+    fn openai_client(fake: std::sync::Arc<FakeTransport>, model: &str) -> HttpSttClient {
+        HttpSttClient::new(
+            "openai",
+            "https://api.openai.com/v1",
+            Some("openai-key".into()),
+            model,
+            fake,
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::OpenAi, Duration::from_secs(30))
+    }
+
+    /// An ffmpeg runner whose binaries do not exist on any host.
+    fn missing_ffmpeg() -> Ffmpeg {
+        Ffmpeg {
+            ffmpeg_bin: "/nonexistent/hermes-test/ffmpeg".into(),
+            ffprobe_bin: "/nonexistent/hermes-test/ffprobe".into(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn file_part(req: &HttpRequest) -> MultipartPart {
+        match &req.body {
+            HttpBody::Multipart(parts) => parts
+                .iter()
+                .find(|p| p.name == "file")
+                .cloned()
+                .expect("file part"),
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    fn request_field(req: &HttpRequest, name: &str) -> Option<String> {
+        match &req.body {
+            HttpBody::Multipart(parts) => field_value(parts, name),
+            other => panic!("expected multipart, got {other:?}"),
+        }
+    }
+
+    // The 401 half runs on every host; the conversion half needs ffmpeg and
+    // ffprobe and skips with a note where they are absent.
+    #[tokio::test]
+    async fn openai_retries_rejected_container_as_m4a_once() {
+        // A plain 401 is never a container rejection, even when its body
+        // carries a marker: one request, the status surfaces as-is.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(401, b"unsupported".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1");
+        let ogg =
+            AudioUpload::new(b"OggS-not-converted".to_vec(), "note.ogg", "audio/ogg").unwrap();
+        let err = client
+            .transcribe(&ogg, &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 401, .. }),
+            "{err:?}"
+        );
+        assert_eq!(fake.captured().len(), 1);
+
+        if !ffmpeg_present() {
+            eprintln!("ffmpeg/ffprobe absent on host; container retry media half skipped");
+            return;
+        }
+        let ogg = AudioUpload::new(ogg_fixture(), "note.ogg", "audio/ogg").unwrap();
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(
+                400,
+                br#"{"error":{"message":"Audio file might be corrupted or unsupported"}}"#.to_vec(),
+            ),
+            FakeTransport::bytes_response(200, b"  hello again  ".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1");
+        let opts = SttOptions {
+            model: None,
+            language: Some("en".into()),
+            prompt: Some("names".into()),
+        };
+        let out = client.transcribe(&ogg, &opts).await.unwrap();
+        assert_eq!(out.text, "hello again");
+        assert_eq!(out.model, "whisper-1");
+
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2, "exactly one container retry");
+        let first = file_part(&captured[0]);
+        assert_eq!(first.data, ogg.data, "first upload is the original");
+        let second = file_part(&captured[1]);
+        assert!(
+            second
+                .filename
+                .as_deref()
+                .is_some_and(|f| f.ends_with(".m4a")),
+            "second upload name: {:?}",
+            second.filename
+        );
+        assert_eq!(second.content_type.as_deref(), Some("audio/mp4"));
+        assert_eq!(&second.data[4..8], b"ftyp", "second upload is an MP4/M4A");
+        assert_ne!(second.data, ogg.data);
+        // Same options on the retry: model, format, language and prompt.
+        for name in ["model", "response_format", "language", "prompt"] {
+            assert_eq!(
+                request_field(&captured[0], name),
+                request_field(&captured[1], name),
+                "field {name} changed on retry"
+            );
+        }
+        assert_eq!(
+            request_field(&captured[1], "model").as_deref(),
+            Some("whisper-1")
+        );
+
+        // A converted upload that is rejected again ends the call: no second
+        // conversion, no recursion.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(400, b"invalid file format".to_vec()),
+            FakeTransport::bytes_response(400, b"invalid file format".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1").with_max_retries(2);
+        let err = client
+            .transcribe(&ogg, &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 400, .. }),
+            "{err:?}"
+        );
+        assert_eq!(fake.captured().len(), 2);
+
+        // DeepInfra recovers too; a 5xx container rejection takes the
+        // container path, not a transient retry.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(500, b"corrupted upload".to_vec()),
+            FakeTransport::json_response(200, serde_json::json!({"text":"ok"})),
+        ]));
+        let client = HttpSttClient::new(
+            "deepinfra",
+            "https://api.deepinfra.com/v1/openai",
+            None,
+            "openai/whisper-large-v3-turbo",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::DeepInfra, Duration::from_secs(30));
+        let out = client
+            .transcribe(&ogg, &SttOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "ok");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(&file_part(&captured[1]).data[4..8], b"ftyp");
+        assert_eq!(
+            request_field(&captured[1], "model").as_deref(),
+            Some("openai/whisper-large-v3-turbo")
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_container_classification_is_narrow() {
+        // 401/403/429 with marker bodies, a 400 without a marker, a marker
+        // in another case, and a 404: none is a container rejection.
+        for (status, body) in [
+            (401u16, &b"invalid file"[..]),
+            (403, b"corrupted"),
+            (429, b"unsupported"),
+            (400, b"bad request"),
+            (400, b"Unsupported file"),
+            (404, b"unsupported"),
+        ] {
+            let fake = std::sync::Arc::new(FakeTransport::new(vec![
+                FakeTransport::bytes_response(status, body.to_vec()),
+                FakeTransport::bytes_response(200, b"never sent".to_vec()),
+            ]));
+            let client = openai_client(fake.clone(), "whisper-1").with_ffmpeg(missing_ffmpeg());
+            let err = client
+                .transcribe(&upload(), &SttOptions::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MediaError::HttpStatus { status: s, .. } if s == status),
+                "status={status}: {err:?}"
+            );
+            assert_eq!(fake.captured().len(), 1, "status={status}");
+        }
+
+        // Groq never recovers containers, and its error body stays private.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(400, b"unsupported secret detail".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = HttpSttClient::new(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            None,
+            "whisper-large-v3-turbo",
+            fake.clone(),
+        )
+        .unwrap()
+        .with_openai_dialect(OpenAiSttDialect::Groq, Duration::from_secs(30))
+        .with_max_retries(2)
+        .with_ffmpeg(missing_ffmpeg());
+        let err = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 400, .. }),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("secret detail"));
+        assert_eq!(fake.captured().len(), 1);
+    }
+
+    // ffmpeg-independent: the converter is pointed at a missing binary.
+    #[tokio::test]
+    async fn openai_missing_converter_keeps_5xx_and_types_400() {
+        // 5xx container rejection without a converter: the original status.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(502, b"corrupted".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1")
+            .with_max_retries(2)
+            .with_ffmpeg(missing_ffmpeg());
+        let err = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 502, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            fake.captured().len(),
+            1,
+            "no transient retry on 5xx container"
+        );
+
+        // 400 container rejection without a converter: a typed conversion
+        // error, and no second request.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(400, b"unsupported".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1").with_ffmpeg(missing_ffmpeg());
+        let err = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MediaError::SidecarMissing { .. }), "{err:?}");
+        assert_eq!(fake.captured().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_transient_retries_are_bounded() {
+        // 429, 429, 200 with one retry configured: two requests, the second
+        // 429 surfaces as a typed status after the 250 ms backoff.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(429, b"slow down".to_vec()),
+            FakeTransport::bytes_response(429, b"slow down".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1").with_max_retries(1);
+        let started = std::time::Instant::now();
+        let err = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 429, .. }),
+            "{err:?}"
+        );
+        assert_eq!(fake.captured().len(), 2);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+
+        // A request above the cap is held to two retries (250 ms + 500 ms).
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(503, b"busy".to_vec()),
+            FakeTransport::bytes_response(503, b"busy".to_vec()),
+            FakeTransport::bytes_response(503, b"busy".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1").with_max_retries(9);
+        let started = std::time::Instant::now();
+        let err = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MediaError::HttpStatus { status: 503, .. }),
+            "{err:?}"
+        );
+        assert_eq!(fake.captured().len(), 3);
+        assert!(started.elapsed() >= Duration::from_millis(750));
+
+        // A transient failure followed by success returns the transcript, and
+        // a transport failure counts as transient.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(429, b"slow down".to_vec()),
+            FakeTransport::bytes_response(200, b"  recovered  ".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1").with_max_retries(1);
+        let out = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "recovered");
+        assert_eq!(fake.captured().len(), 2);
+        let empty = std::sync::Arc::new(FakeTransport::new(Vec::new()));
+        let client = openai_client(empty.clone(), "whisper-1").with_max_retries(2);
+        let err = client
+            .transcribe(&upload(), &SttOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MediaError::Transport { .. }), "{err:?}");
+        assert_eq!(empty.captured().len(), 3);
+
+        // Default is zero retries, and only native OpenAI retries at all.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(429, b"slow down".to_vec()),
+            FakeTransport::bytes_response(200, b"never sent".to_vec()),
+        ]));
+        let client = openai_client(fake.clone(), "whisper-1");
+        assert!(
+            client
+                .transcribe(&upload(), &SttOptions::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(fake.captured().len(), 1);
+        for dialect in [OpenAiSttDialect::Groq, OpenAiSttDialect::DeepInfra] {
+            let fake = std::sync::Arc::new(FakeTransport::new(vec![
+                FakeTransport::bytes_response(429, b"slow down".to_vec()),
+                FakeTransport::bytes_response(200, b"never sent".to_vec()),
+            ]));
+            let client = HttpSttClient::new("compat", "https://h.test/v1", None, "m", fake.clone())
+                .unwrap()
+                .with_openai_dialect(dialect, Duration::from_secs(30))
+                .with_max_retries(2);
+            assert!(
+                client
+                    .transcribe(&upload(), &SttOptions::default())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fake.captured().len(), 1, "{dialect:?}");
+        }
+        // The generic client keeps its one-shot contract.
+        let fake = std::sync::Arc::new(FakeTransport::new(vec![
+            FakeTransport::bytes_response(429, b"slow down".to_vec()),
+            FakeTransport::bytes_response(200, br#"{"text":"never"}"#.to_vec()),
+        ]));
+        let client = HttpSttClient::new("generic", "https://h.test/v1", None, "m", fake.clone())
+            .unwrap()
+            .with_max_retries(2);
+        assert!(
+            client
+                .transcribe(&upload(), &SttOptions::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(fake.captured().len(), 1);
     }
 
     #[tokio::test]
