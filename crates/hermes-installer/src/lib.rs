@@ -40,6 +40,9 @@ pub mod manifest;
 #[cfg(unix)]
 pub mod service_files;
 pub mod service_manager;
+// systemd user units: leans on `service_files`, which is Unix-only.
+#[cfg(unix)]
+pub mod service_systemd;
 pub mod service_windows;
 pub mod transport;
 pub mod units;
