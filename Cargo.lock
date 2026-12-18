@@ -3274,6 +3274,7 @@ dependencies = [
  "hermes-security",
  "hermes-skills",
  "hermes-store",
+ "hermes-telegram",
  "hermes-tools",
  "hermes-tui-gateway",
  "hermes-update",

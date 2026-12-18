@@ -40,6 +40,8 @@ use hermes_gateway::{AdapterRegistry, PlatformAdapter, Route};
 pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
 
+pub mod telegram;
+
 /// What a factory may read for one profile.
 pub struct Boot<'a> {
     /// The profile being built.
@@ -79,7 +81,7 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 
 /// Every converted platform, keyed by its platform id. Adding a platform
 /// is one module and one tuple here; nothing else switches on platform.
-pub const FACTORIES: &[(&str, Factory)] = &[];
+pub const FACTORIES: &[(&str, Factory)] = &[("telegram", telegram::build)];
 
 /// One profile's enabled platforms, keyed by platform id, and the frozen
 /// registry holding the same adapters.
@@ -577,13 +579,15 @@ mod tests {
         assert!(!catalogs[0].registry.contains("telegram"));
         take_seen();
 
-        let empty = collect(
-            vec![profile("default", root.path())],
-            &process_env(),
-            FACTORIES,
-        )
-        .expect("collect with no factories");
+        let empty = collect(vec![profile("default", root.path())], &process_env(), &[])
+            .expect("collect with no factories");
         assert!(empty[0].bindings.is_empty());
+        let keys: Vec<&str> = FACTORIES.iter().map(|(key, _)| *key).collect();
+        assert_eq!(
+            keys,
+            ["telegram"],
+            "every converted platform is registered once"
+        );
     }
 
     #[test]
