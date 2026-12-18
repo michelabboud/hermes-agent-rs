@@ -59,6 +59,7 @@ pub mod aux;
 pub mod boards;
 pub mod create;
 pub mod edit;
+pub mod estimate;
 pub mod home;
 pub mod ops;
 pub mod options;
@@ -362,6 +363,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(options::routes())
         .merge(profiles::routes())
         .merge(orchestration::routes())
+        .merge(estimate::routes())
 }
 
 #[cfg(test)]
