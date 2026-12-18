@@ -966,27 +966,73 @@ impl crate::db::KanbanDb {
     /// `list_attachments`).
     pub fn list_attachments(&self, task_id: &str) -> KanbanResult<Vec<TaskAttachment>> {
         self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, task_id, filename, stored_path, content_type, size, \
-                    uploaded_by, created_at \
-                 FROM task_attachments WHERE task_id = ?1 \
-                 ORDER BY created_at ASC, id ASC",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {ATTACHMENT_COLUMNS} FROM task_attachments WHERE task_id = ?1 \
+                 ORDER BY created_at ASC, id ASC"
+            ))?;
             let mut rows = stmt.query([task_id])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
-                out.push(TaskAttachment {
-                    id: row.get(0)?,
-                    task_id: row.get(1)?,
-                    filename: row.get(2)?,
-                    stored_path: row.get(3)?,
-                    content_type: row.get(4)?,
-                    size: row.get(5)?,
-                    uploaded_by: row.get(6)?,
-                    created_at: row.get(7)?,
-                });
+                out.push(attachment_from_row(row)?);
             }
             Ok(out)
+        })
+    }
+
+    /// One attachment row by id, or `None` when absent (Python
+    /// `get_attachment`). Same columns and mapping as
+    /// [`Self::list_attachments`].
+    pub fn get_attachment(&self, id: i64) -> KanbanResult<Option<TaskAttachment>> {
+        self.with_connection(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {ATTACHMENT_COLUMNS} FROM task_attachments WHERE id = ?1"),
+                    [id],
+                    attachment_from_row,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Delete one attachment row and append its `attachment_removed`
+    /// event in a single transaction (the row half of Python
+    /// `delete_attachment`). Returns the removed row and whether no
+    /// other row still refers to its `stored_path` — `true` means the
+    /// caller may unlink the blob. `None` when the id is absent (no
+    /// event is written). The blob itself is never touched here:
+    /// unlinking belongs to the caller's confined file service, which
+    /// must act only after this commit.
+    pub fn remove_attachment_row(
+        &self,
+        id: i64,
+        now: i64,
+    ) -> KanbanResult<Option<(TaskAttachment, bool)>> {
+        self.write_txn(|tx| {
+            let Some(att) = tx
+                .query_row(
+                    &format!("SELECT {ATTACHMENT_COLUMNS} FROM task_attachments WHERE id = ?1"),
+                    [id],
+                    attachment_from_row,
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            tx.execute("DELETE FROM task_attachments WHERE id = ?1", [id])?;
+            let still_referenced: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_attachments WHERE stored_path = ?1)",
+                [&att.stored_path],
+                |row| row.get(0),
+            )?;
+            append_event(
+                tx,
+                &att.task_id,
+                "attachment_removed",
+                Some(json!({"filename": att.filename})),
+                None,
+                now,
+            )?;
+            Ok(Some((att, !still_referenced)))
         })
     }
 
@@ -1775,6 +1821,24 @@ fn invalidate_descendants_in(
         demoted += 1;
     }
     Ok(demoted)
+}
+
+/// `task_attachments` column list read by every attachment query, in
+/// the order [`attachment_from_row`] maps.
+const ATTACHMENT_COLUMNS: &str = "id, task_id, filename, stored_path, content_type, size, \
+     uploaded_by, created_at";
+
+fn attachment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskAttachment> {
+    Ok(TaskAttachment {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        filename: row.get(2)?,
+        stored_path: row.get(3)?,
+        content_type: row.get(4)?,
+        size: row.get(5)?,
+        uploaded_by: row.get(6)?,
+        created_at: row.get(7)?,
+    })
 }
 
 fn comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskComment> {

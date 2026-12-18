@@ -1526,16 +1526,50 @@ fn stage_and_publish_attachment(
     }
 }
 
-/// Verified per-task attachment dir under the canonical attachments
-/// root: returns `(dest_dir, canon_dir)`. The root is canonicalized
-/// first (it is the trusted anchor), then the per-task dir must
-/// resolve to exactly the root's `<task_id>` child — a symlinked
-/// per-task dir (to anywhere else) is refused instead of trusting
-/// its canonical target as the new root.
+/// The profile board's verified per-task attachment dir
+/// (`<profile_home>/kanban/attachments/<task_id>`); see
+/// [`verified_task_attachment_dir_in`].
 fn verified_task_attachment_dir(ctx: &KanbanCtx, tid: &str) -> Result<(PathBuf, PathBuf), String> {
-    let root = ctx.attachments_root();
-    std::fs::create_dir_all(&root)
+    verified_task_attachment_dir_in(&ctx.attachments_root(), tid)
+}
+
+/// Refuse a task id that is not exactly one plain path segment, so
+/// `root.join(tid)` can only name a direct child of the store.
+fn validate_attachment_task_segment(tid: &str) -> Result<(), String> {
+    let mut parts = Path::new(tid).components();
+    let single_plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(tid)
+    );
+    if !single_plain || tid.contains(['/', '\\', '\0']) {
+        return Err(format!("invalid task id {tid:?} for the attachment store"));
+    }
+    Ok(())
+}
+
+/// Verified per-task attachment dir under an attachments `root`
+/// (board-root form): returns `(dest_dir, canon_dir)`. The task id
+/// must be one plain segment and the root itself must not be a
+/// symlink; the root is then canonicalized (it is the trusted
+/// anchor), and the per-task dir must resolve to exactly the root's
+/// `<task_id>` child — a symlinked per-task dir (to anywhere else) is
+/// refused instead of trusting its canonical target as the new root.
+fn verified_task_attachment_dir_in(root: &Path, tid: &str) -> Result<(PathBuf, PathBuf), String> {
+    validate_attachment_task_segment(tid)?;
+    let refuse_root_symlink =
+        || format!("attachment store {root:?} is a symlink; refusing to follow it");
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(refuse_root_symlink());
+    }
+    std::fs::create_dir_all(root)
         .map_err(|e| format!("cannot create attachment store {root:?} ({e})"))?;
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(refuse_root_symlink());
+    }
     let canon_root = root
         .canonicalize()
         .map_err(|e| format!("attachment store {root:?} is unavailable ({e})"))?;
@@ -2602,9 +2636,66 @@ fn safe_attachment_name(raw: &str) -> Result<String, String> {
     Ok(format!("{}{extension}", &stem[..end]))
 }
 
-/// Shared attachment write path (upstream `_store_attachment`):
-/// size cap, safe basename, collision-free blob, metadata row. A
-/// blob whose row insert fails is removed before returning.
+/// Shared attachment store over a board's attachments `root` (upstream
+/// `store_attachment_bytes`); `root` must be exactly the board
+/// directory's `attachments` child. Refuses data over
+/// [`KANBAN_ATTACHMENT_MAX_BYTES`] and a filename with no safe
+/// basename before touching the filesystem, then validates `task_id`
+/// as one plain segment, refuses a symlinked root or per-task dir,
+/// stages and syncs the blob, publishes it under the first free
+/// collision name without replacing anything, and records the row
+/// (plus its `attached` event) as `uploader`. When the row insert
+/// fails only the blob this call published is removed. Returns the
+/// new attachment id; errors are client-facing text.
+#[allow(clippy::too_many_arguments)] // signature fixed by the K11 plan
+pub fn store_kanban_artifact(
+    db: &KanbanDb,
+    root: &Path,
+    task_id: &str,
+    filename: &str,
+    data: &[u8],
+    content_type: Option<&str>,
+    uploader: &str,
+    now: i64,
+) -> Result<i64, String> {
+    if data.len() > KANBAN_ATTACHMENT_MAX_BYTES {
+        return Err(format!(
+            "attachment exceeds {} MB limit",
+            KANBAN_ATTACHMENT_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let safe_name = safe_attachment_name(filename)?;
+    let (_dest_dir, canon_dir) = verified_task_attachment_dir_in(root, task_id)?;
+    let staging_dir = verified_staging_dir(&canon_dir)?;
+    let dest_path = stage_and_publish_attachment(
+        &canon_dir,
+        &staging_dir,
+        &safe_name,
+        data,
+        data.len() as u64,
+    )?;
+    let stored_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+    db.store_attachment(
+        task_id,
+        &hermes_kanban::StoreAttachment {
+            filename: &stored_name,
+            stored_path: &dest_path.to_string_lossy(),
+            content_type,
+            size: data.len() as i64,
+            uploaded_by: Some(uploader),
+        },
+        now,
+    )
+    .map_err(|e| cleanup_file(&dest_path, e.to_string()))
+}
+
+/// Tool-side attachment write path (`kanban_attach`,
+/// `kanban_attach_url`): the profile board's store, uploader `agent`,
+/// errors prefixed with the tool name.
 fn store_attachment_blob(
     ctx: &KanbanCtx,
     tool: &str,
@@ -2613,48 +2704,14 @@ fn store_attachment_blob(
     data: &[u8],
     content_type: Option<&str>,
 ) -> Value {
-    if data.len() > KANBAN_ATTACHMENT_MAX_BYTES {
-        return err(format!(
-            "{tool}: attachment exceeds {} MB limit",
-            KANBAN_ATTACHMENT_MAX_BYTES / (1024 * 1024)
-        ));
-    }
-    let safe_name = match safe_attachment_name(filename) {
-        Ok(n) => n,
-        Err(m) => return err(format!("{tool}: {m}")),
-    };
-    let (_dest_dir, canon_dir) = match verified_task_attachment_dir(ctx, tid) {
-        Ok(pair) => pair,
-        Err(m) => return err(format!("{tool}: {m}")),
-    };
-    let staging_dir = match verified_staging_dir(&canon_dir) {
-        Ok(dir) => dir,
-        Err(m) => return err(format!("{tool}: {m}")),
-    };
-    let dest_path = match stage_and_publish_attachment(
-        &canon_dir,
-        &staging_dir,
-        &safe_name,
-        data,
-        data.len() as u64,
-    ) {
-        Ok(path) => path,
-        Err(m) => return err(format!("{tool}: {m}")),
-    };
-    let stored_name = dest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&safe_name)
-        .to_string();
-    match ctx.db.store_attachment(
+    match store_kanban_artifact(
+        &ctx.db,
+        &ctx.attachments_root(),
         tid,
-        &hermes_kanban::StoreAttachment {
-            filename: &stored_name,
-            stored_path: &dest_path.to_string_lossy(),
-            content_type,
-            size: data.len() as i64,
-            uploaded_by: Some("agent"),
-        },
+        filename,
+        data,
+        content_type,
+        "agent",
         ctx.now(),
     ) {
         Ok(att_id) => json!({
@@ -2663,7 +2720,7 @@ fn store_attachment_blob(
             "attachment_id": att_id,
             "size": data.len(),
         }),
-        Err(e) => err(cleanup_file(&dest_path, format!("{tool}: {e}"))),
+        Err(m) => err(format!("{tool}: {m}")),
     }
 }
 
@@ -5217,6 +5274,116 @@ mod tests {
             .collect();
         bodies.sort();
         assert_eq!(bodies, [b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    /// The board-root store (`store_kanban_artifact`) used by the
+    /// dashboard: exact refusal texts before any filesystem change,
+    /// single-segment task ids, symlinked root/child refusal, the
+    /// caller's uploader, collision-safe publish, and cleanup of only
+    /// the new blob when the row insert fails.
+    #[test]
+    fn board_root_attachment_store_refusals_and_publish() {
+        let dir = TempDir::new().unwrap();
+        let board = dir.path().join("boards").join("proj");
+        std::fs::create_dir_all(&board).unwrap();
+        let db = KanbanDb::open(&board.join("kanban.db")).unwrap();
+        let task = db
+            .create_task(
+                &CreateTask {
+                    title: "board artifact".into(),
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+        let root = board.join("attachments");
+        let store = |root: &Path, tid: &str, name: &str, data: &[u8]| {
+            crate::store_kanban_artifact(
+                &db,
+                root,
+                tid,
+                name,
+                data,
+                Some("text/plain"),
+                "dashboard",
+                1_700_000_001,
+            )
+        };
+
+        let oversize = vec![0u8; KANBAN_ATTACHMENT_MAX_BYTES + 1];
+        assert_eq!(
+            store(&root, &task.id, "big.bin", &oversize).unwrap_err(),
+            "attachment exceeds 25 MB limit"
+        );
+        assert_eq!(
+            store(&root, &task.id, "dir/..", b"x").unwrap_err(),
+            "invalid attachment filename"
+        );
+        for bad in ["", ".", "..", "a/b", "a\\b", "x/", "nul\0id"] {
+            let refused = store(&root, bad, "ok.txt", b"x").unwrap_err();
+            assert!(refused.contains("invalid task id"), "{bad:?}: {refused}");
+        }
+        assert!(
+            !root.exists(),
+            "refusals must precede any filesystem change"
+        );
+
+        let first = store(&root, &task.id, "notes.txt", b"one").unwrap();
+        let second = store(&root, &task.id, "notes.txt", b"two").unwrap();
+        let rows = db.list_attachments(&task.id).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(rows[0].filename, "notes.txt");
+        assert_eq!(rows[1].filename, "notes (1).txt");
+        let canon_task_dir = root.canonicalize().unwrap().join(&task.id);
+        for (row, body) in rows.iter().zip([b"one", b"two"]) {
+            assert_eq!(row.uploaded_by.as_deref(), Some("dashboard"));
+            assert_eq!(row.content_type.as_deref(), Some("text/plain"));
+            assert_eq!(row.size, 3);
+            assert_eq!(Path::new(&row.stored_path).parent(), Some(&*canon_task_dir));
+            assert_eq!(std::fs::read(&row.stored_path).unwrap(), body);
+        }
+
+        // Row insert fails (unknown task): the planted file at the
+        // chosen name is preserved and the new blob is removed.
+        let orphan_dir = root.join("t_missing");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("a.txt"), b"planted").unwrap();
+        let refused = store(&root, "t_missing", "a.txt", b"new").unwrap_err();
+        assert!(refused.contains("unknown task t_missing"), "{refused}");
+        assert_eq!(std::fs::read(orphan_dir.join("a.txt")).unwrap(), b"planted");
+        let mut left: Vec<_> = std::fs::read_dir(&orphan_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".staging", "a.txt"]);
+        assert_eq!(
+            std::fs::read_dir(orphan_dir.join(".staging"))
+                .unwrap()
+                .count(),
+            0
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            // Symlinked per-task dir.
+            std::os::unix::fs::symlink(outside.path(), root.join("t_link")).unwrap();
+            let refused = store(&root, "t_link", "x.txt", b"x").unwrap_err();
+            assert!(refused.contains("symlink"), "{refused}");
+            // Symlinked board attachments root.
+            let other_board = dir.path().join("boards").join("linked");
+            std::fs::create_dir_all(&other_board).unwrap();
+            let linked_root = other_board.join("attachments");
+            std::os::unix::fs::symlink(outside.path(), &linked_root).unwrap();
+            let refused = store(&linked_root, &task.id, "x.txt", b"x").unwrap_err();
+            assert!(refused.contains("symlink"), "{refused}");
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        }
+        assert_eq!(db.list_attachments(&task.id).unwrap().len(), 2);
     }
 
     #[test]

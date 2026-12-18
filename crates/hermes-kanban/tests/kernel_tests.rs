@@ -1422,6 +1422,72 @@ fn attachment_rows_roundtrip_and_unknown_task_refused() {
 }
 
 #[test]
+fn attachment_lookup_and_last_reference() {
+    let (_dir, db, _path) = open_temp();
+    let task = db.create_task(&spec("shared blob"), T0).expect("create");
+    let row = |filename: &'static str| hermes_kanban::StoreAttachment {
+        filename,
+        stored_path: "/board/attachments/t/shared.bin",
+        content_type: Some("application/octet-stream"),
+        size: 7,
+        uploaded_by: Some("dashboard"),
+    };
+    let first = db
+        .store_attachment(&task.id, &row("first.bin"), T0 + 1)
+        .expect("store first");
+    let second = db
+        .store_attachment(&task.id, &row("second.bin"), T0 + 2)
+        .expect("store second");
+
+    let looked_up = db
+        .get_attachment(first)
+        .expect("lookup")
+        .expect("first present");
+    assert_eq!(looked_up, db.list_attachments(&task.id).expect("list")[0]);
+    assert_eq!(looked_up.filename, "first.bin");
+    assert_eq!(looked_up.uploaded_by.as_deref(), Some("dashboard"));
+    assert_eq!(db.get_attachment(second + 1000).expect("lookup"), None);
+
+    let (removed, last) = db
+        .remove_attachment_row(first, T0 + 3)
+        .expect("remove first")
+        .expect("first existed");
+    assert_eq!(removed, looked_up);
+    assert!(!last, "another row still refers to the blob");
+    assert_eq!(db.get_attachment(first).expect("lookup"), None);
+
+    let (removed, last) = db
+        .remove_attachment_row(second, T0 + 4)
+        .expect("remove second")
+        .expect("second existed");
+    assert_eq!(removed.filename, "second.bin");
+    assert!(last, "no row refers to the blob any more");
+    assert!(db.list_attachments(&task.id).expect("list").is_empty());
+
+    assert_eq!(
+        db.remove_attachment_row(second, T0 + 5).expect("absent"),
+        None
+    );
+    assert_eq!(db.remove_attachment_row(-1, T0 + 5).expect("absent"), None);
+
+    let removed_events: Vec<_> = db
+        .list_events(&task.id)
+        .expect("events")
+        .into_iter()
+        .filter(|e| e.kind == "attachment_removed")
+        .collect();
+    assert_eq!(removed_events.len(), 2, "one event per deleted row only");
+    let payloads: Vec<serde_json::Value> = removed_events
+        .iter()
+        .map(|e| serde_json::from_str(e.payload.as_deref().expect("payload")).expect("json"))
+        .collect();
+    assert_eq!(payloads[0], serde_json::json!({"filename": "first.bin"}));
+    assert_eq!(payloads[1], serde_json::json!({"filename": "second.bin"}));
+    assert_eq!(removed_events[0].created_at, T0 + 3);
+    assert_eq!(removed_events[1].created_at, T0 + 4);
+}
+
+#[test]
 fn heartbeat_task_stamps_running_only() {
     let (_dir, db, _path) = open_temp();
     let mut s = spec("runner");

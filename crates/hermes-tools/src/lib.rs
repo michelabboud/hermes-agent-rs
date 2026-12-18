@@ -123,6 +123,7 @@ pub use image_generate::{
     IMAGE_DOWNLOAD_TIMEOUT, IMAGE_GENERATE_NAME, IMPLEMENTED_IMAGE_PROVIDERS, ImageGenToolConfig,
     ProviderEndpoint, image_generate_handler, image_generate_spec, image_generate_spec_for,
 };
+pub use kanban_tools::{KANBAN_ATTACHMENT_MAX_BYTES, store_kanban_artifact};
 pub use mcp_tools::{
     DEFAULT_MCP_TOOL_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpServerConfig, mcp_prefixed_tool_name,
     sanitize_mcp_name_component,
