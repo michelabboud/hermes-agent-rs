@@ -31,6 +31,7 @@
 //! `systemd`) lives in [`systemd`]; without the feature the module
 //! is inert.
 
+pub mod chat_access;
 pub mod config;
 pub mod cron_ticker;
 pub mod curator_driver;
