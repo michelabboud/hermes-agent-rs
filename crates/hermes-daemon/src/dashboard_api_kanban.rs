@@ -55,6 +55,7 @@ use serde_json::{Map, Value, json};
 pub mod boards;
 pub mod create;
 pub mod read;
+pub mod runs;
 pub mod wire;
 
 use crate::dashboard_api::{DashboardState, profile_home, read_config_file};
@@ -319,6 +320,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(read::routes())
         .merge(boards::routes())
         .merge(create::routes())
+        .merge(runs::routes())
 }
 
 #[cfg(test)]

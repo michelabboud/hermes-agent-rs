@@ -11,9 +11,31 @@
 //! WebSocket that resumes from the returned cursor, and one committed
 //! before it is always already reflected in the cards.
 
-use crate::db::{KanbanDb, TASK_COLUMNS, map_task_err, task_from_row};
+use serde_json::{Value, json};
+
+use crate::db::{KanbanDb, TASK_COLUMNS, map_task_err, run_from_row, task_from_row};
 use crate::error::KanbanResult;
-use crate::types::Task;
+use crate::types::{Task, TaskRun};
+
+/// The `task_runs` columns [`run_from_row`] maps — the same list
+/// `KanbanDb::list_runs` selects.
+const RUN_COLUMNS: &str = "id, task_id, profile, step_key, status, claim_lock, claim_expires, \
+     worker_pid, worker_started_at, max_runtime_seconds, last_heartbeat_at, \
+     started_at, ended_at, outcome, summary, metadata, error";
+
+/// Recorded active workers (upstream `list_active_workers`): open runs
+/// with a recorded worker PID whose task is still `running`, oldest
+/// first. The run-side fields come from the run row, not the task.
+const ACTIVE_WORKERS_SQL: &str = "\
+SELECT r.id AS run_id, r.task_id AS task_id, t.title AS task_title, \
+       t.status AS task_status, t.assignee AS task_assignee, r.profile AS profile, \
+       r.worker_pid AS worker_pid, r.started_at AS started_at, \
+       r.claim_lock AS claim_lock, r.claim_expires AS claim_expires, \
+       r.last_heartbeat_at AS last_heartbeat_at, \
+       r.max_runtime_seconds AS max_runtime_seconds \
+FROM task_runs r JOIN tasks t ON t.id = r.task_id \
+WHERE r.ended_at IS NULL AND r.worker_pid IS NOT NULL AND t.status = 'running' \
+ORDER BY r.started_at ASC, r.id ASC";
 
 /// Which cards a board read returns. Every `Some` field is an exact
 /// match on the task column of the same name; `None` matches all.
@@ -156,6 +178,51 @@ impl KanbanDb {
                 })?;
             tx.commit()?;
             Ok((cards, tenants, cursor))
+        })
+    }
+
+    /// One run by id, open or closed (upstream `_require_run`'s read);
+    /// `None` when no run has that id.
+    pub fn get_run(&self, run_id: i64) -> KanbanResult<Option<TaskRun>> {
+        self.with_connection(|conn| {
+            let sql = format!("SELECT {RUN_COLUMNS} FROM task_runs WHERE id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([run_id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(run_from_row(row)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// The recorded active workers as dashboard rows with exactly the
+    /// keys `run_id, task_id, task_title, task_status, task_assignee,
+    /// profile, worker_pid, started_at, claim_lock, claim_expires,
+    /// last_heartbeat_at, max_runtime_seconds`. This is what the board
+    /// recorded, not a liveness probe: a crashed worker stays listed
+    /// until its run is closed.
+    pub fn active_worker_rows(&self) -> KanbanResult<Vec<Value>> {
+        self.with_connection(|conn| {
+            let mut stmt = conn.prepare(ACTIVE_WORKERS_SQL)?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(json!({
+                    "run_id": row.get::<_, i64>("run_id")?,
+                    "task_id": row.get::<_, String>("task_id")?,
+                    "task_title": row.get::<_, String>("task_title")?,
+                    "task_status": row.get::<_, String>("task_status")?,
+                    "task_assignee": row.get::<_, Option<String>>("task_assignee")?,
+                    "profile": row.get::<_, Option<String>>("profile")?,
+                    "worker_pid": row.get::<_, i64>("worker_pid")?,
+                    "started_at": row.get::<_, i64>("started_at")?,
+                    "claim_lock": row.get::<_, Option<String>>("claim_lock")?,
+                    "claim_expires": row.get::<_, Option<i64>>("claim_expires")?,
+                    "last_heartbeat_at": row.get::<_, Option<i64>>("last_heartbeat_at")?,
+                    "max_runtime_seconds": row.get::<_, Option<i64>>("max_runtime_seconds")?,
+                }));
+            }
+            Ok(out)
         })
     }
 }
