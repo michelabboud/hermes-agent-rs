@@ -969,7 +969,9 @@ impl WorkerFn for ProductionKanbanWorker {
         // spawn failure); nothing existing is removed. The daemon's own
         // working directory never changes: the path reaches the turn as
         // its tool registry's base directory.
-        let outcome = match crate::kanban_workspace::resolve_worker_workspace(&board_ref, &task) {
+        let (outcome, log_text) = match crate::kanban_workspace::resolve_worker_workspace(
+            &board_ref, &task,
+        ) {
             Ok(workspace) => {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -1002,19 +1004,44 @@ impl WorkerFn for ProductionKanbanWorker {
                     ),
                     Err(error) => Err(format!("cannot build worker runtime: {error}")),
                 };
-                production_worker_outcome(outcome)
+                let log_text = crate::kanban_worker_log::outcome_log_text(&outcome);
+                (production_worker_outcome(outcome), log_text)
             }
             Err(reason) => {
                 eprintln!(
                     "hermes-agent gateway: kanban: task {} run {} workspace refused before worker start: {reason}",
                     ctx.task_id, ctx.run_id
                 );
-                WorkerOutcome::Failed {
-                    error: format!("kanban worker workspace refused: {reason}"),
-                    exit_code: None,
-                }
+                let error = format!("kanban worker workspace refused: {reason}");
+                let log_text = format!("outcome: failed\nerror: {error}");
+                (
+                    WorkerOutcome::Failed {
+                        error,
+                        exit_code: None,
+                    },
+                    log_text,
+                )
             }
         };
+        // The in-process turn's log (upstream records a spawned
+        // worker's stdout/stderr here): appended once the outcome is
+        // decided, in the board's `logs/<task>.log` the dashboard
+        // reads, under the dispatch lock this tick already holds. A
+        // log failure is reported and dropped — it never changes the
+        // outcome the dispatcher books. Only the outcome text and its
+        // typed class are logged: never the prompt, tool arguments,
+        // environment or claim lock.
+        if let Err(error) = crate::kanban_worker_log::append_worker_log(
+            &board_ref,
+            &ctx.task_id,
+            ctx.run_id,
+            &log_text,
+        ) {
+            eprintln!(
+                "hermes-agent gateway: kanban: task {} run {} worker log not written (outcome unchanged): {error}",
+                ctx.task_id, ctx.run_id
+            );
+        }
         // Settled: clear the slot before the dispatcher books
         // (a panic above skips this, leaving the snapshot for
         // the driver's fenced crash booking).
