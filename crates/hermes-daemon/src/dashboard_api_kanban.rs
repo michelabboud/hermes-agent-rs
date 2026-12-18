@@ -58,6 +58,7 @@ pub mod attachments;
 pub mod aux;
 pub mod boards;
 pub mod create;
+pub mod decompose;
 pub mod describe;
 pub mod edit;
 pub mod estimate;
@@ -367,6 +368,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(orchestration::routes())
         .merge(estimate::routes())
         .merge(triage::routes())
+        .merge(decompose::routes())
 }
 
 #[cfg(test)]
