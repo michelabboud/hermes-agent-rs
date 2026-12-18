@@ -205,6 +205,34 @@ pub(crate) fn service_command(
     }
 }
 
+/// The executable a login service runs for the invoking binary `exe`.
+///
+/// Inside a managed release layout that is the prefix's stable
+/// launcher (`<prefix>/bin/hermes-agent`), validated against the
+/// current selection, so updating or rolling back changes which
+/// release the launcher starts and never the installed unit. Anywhere
+/// else (a source checkout) it is `exe` itself, so an existing
+/// checkout service keeps the path it was installed with. A managed
+/// layout that fails validation is an error, never a fallback to `exe`.
+pub(crate) fn service_executable(exe: &Path) -> Result<PathBuf, String> {
+    match hermes_installer::managed::managed_prefix(exe) {
+        Ok(None) => Ok(exe.to_path_buf()),
+        Ok(Some(prefix)) => {
+            let launcher = hermes_installer::managed::launcher_path(&prefix);
+            hermes_installer::managed::launcher_target(&launcher).map_err(|error| {
+                format!(
+                    "the managed launcher {} is not usable: {error}",
+                    launcher.display()
+                )
+            })?;
+            Ok(launcher)
+        }
+        Err(error) => Err(format!(
+            "the running executable is in a managed installation that is not usable: {error}"
+        )),
+    }
+}
+
 /// The explicit row `service-status` prints when no definition is
 /// owned in the unit directory.
 pub(crate) fn service_absent_row() -> String {
@@ -1084,5 +1112,18 @@ mod tests {
         no_start.start_time = None;
         write(&no_start);
         assert_eq!(verified_record_pid(&fixture.root, &exe), None);
+    }
+
+    #[test]
+    fn service_executable_keeps_a_checkout_binary_and_refuses_a_missing_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        let exe = dir.path().join("hermes-agent");
+        std::fs::write(&exe, b"#!/bin/sh\n").expect("write exe");
+        // Not inside `releases/<v>-<sha>/payload/bin`: a source build
+        // keeps the exact path it was started from.
+        assert_eq!(service_executable(&exe), Ok(exe.clone()));
+        // A path that cannot be resolved is an error, not a guess.
+        let error = service_executable(&dir.path().join("absent")).expect_err("absent");
+        assert!(error.contains("not usable"), "{error}");
     }
 }

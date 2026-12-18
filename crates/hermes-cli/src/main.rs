@@ -68,6 +68,7 @@ mod legacy_query;
 mod legacy_tools;
 #[allow(dead_code)]
 mod legacy_trajectories;
+mod native_install;
 mod native_service;
 mod pets;
 mod plugin_inventory;
@@ -2111,6 +2112,9 @@ enum Command {
     /// Self-update from remote checkpoint tags (`--check` reports
     /// without applying; default applies in the foreground)
     Update(UpdateArgs),
+    /// Install a verified native release bundle into a managed prefix
+    /// (`--bundle PATH --sha256 HEX [--prefix PATH]`)
+    Install(InstallArgs),
     /// Internal: post-update service restarter (spawned detached by
     /// `update` after a successful binary replace; not a user command)
     #[command(hide = true)]
@@ -3275,6 +3279,30 @@ struct UpdateArgs {
         help = "accept prompts without asking (not available in this build: refused)"
     )]
     yes: bool,
+    /// Return a managed native installation to its previous release
+    /// (no network; only valid for a managed prefix)
+    #[arg(
+        long = "rollback",
+        conflicts_with_all = ["check", "force", "background", "branch", "channel", "yes"],
+        help = "select the previous managed release again (managed native installs only)"
+    )]
+    rollback: bool,
+}
+
+/// `install`: stage a local native bundle into a managed prefix and
+/// select it. Binaries only; Hermes data under the home is untouched.
+#[derive(Args, Debug)]
+struct InstallArgs {
+    /// Local release bundle (ZIP) to install
+    #[arg(long = "bundle", value_name = "PATH")]
+    bundle: PathBuf,
+    /// Expected SHA-256 of the bundle (64 hex characters)
+    #[arg(long = "sha256", value_name = "HEX")]
+    sha256: String,
+    /// Absolute install prefix (default `$HOME/.local/share/hermes-agent-rs`,
+    /// `%LOCALAPPDATA%\HermesAgentRs` on Windows)
+    #[arg(long = "prefix", value_name = "PATH")]
+    prefix: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -14419,9 +14447,10 @@ async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
     }
 }
 
-/// One native service call for the effective root, with the running
-/// executable as the service executable (an installed release passes
-/// its stable launcher instead once releases are managed).
+/// One native service call for the effective root. The service
+/// executable is the running binary of a checkout, and the stable
+/// launcher of a managed release (so a later update changes the
+/// selection, never the installed unit).
 fn gateway_service(
     paths: &EffectivePaths,
     action: ServiceAction,
@@ -14429,6 +14458,7 @@ fn gateway_service(
 ) -> Result<bool, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate the running executable: {e}"))?;
+    let exe = native_service::service_executable(&exe)?;
     native_service::service_command(paths, &exe, action, deep)
 }
 
@@ -21926,6 +21956,7 @@ async fn main() -> ExitCode {
                 Some(Command::Mcp(_)) => "mcp",
                 Some(Command::Kanban(_)) => "kanban",
                 Some(Command::Update(_)) => "update",
+                Some(Command::Install(_)) => "install",
                 Some(Command::RestartServices(_)) => "restart-services",
                 Some(Command::Hooks(_)) => "hooks",
                 Some(Command::Verify(_)) => "verify",
@@ -22433,7 +22464,8 @@ async fn main() -> ExitCode {
         }
         Command::Tui => run_tui_subcommand(&profile, &raw_flags, &mut resolved_flags).await,
         Command::Acp(args) => run_acp(&args, &profile).await,
-        Command::Update(args) => run_update(&args, &profile),
+        Command::Update(args) => native_install::update_command(&args, &profile).await,
+        Command::Install(args) => native_install::install_command(&args, &profile),
         Command::RestartServices(args) => run_restart_services(&args),
         Command::Cron(args) => run_cron(&profile, args).await,
         Command::Import(args) => run_import(&profile, args),
@@ -24314,6 +24346,79 @@ mod tests {
                 assert_eq!(args.tui_pids.as_deref(), Some("7,8"));
             }
             other => panic!("expected RestartServices, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_and_rollback_parse() {
+        use clap::Parser as _;
+        // `install` needs both halves of the bundle/digest pair.
+        for argv in [
+            vec!["hermes-agent", "install"],
+            vec!["hermes-agent", "install", "--bundle", "/tmp/b.zip"],
+            vec!["hermes-agent", "install", "--sha256", "ab"],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_err(),
+                "{argv:?} must be refused at parse time"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "install",
+            "--bundle",
+            "/tmp/b.zip",
+            "--sha256",
+            "ab",
+            "--prefix",
+            "/opt/hermes",
+        ])
+        .expect("parse");
+        match cli.command {
+            Some(Command::Install(args)) => {
+                assert_eq!(args.bundle, PathBuf::from("/tmp/b.zip"));
+                assert_eq!(args.sha256, "ab");
+                assert_eq!(args.prefix, Some(PathBuf::from("/opt/hermes")));
+            }
+            other => panic!("expected Install, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "install",
+            "--bundle",
+            "b.zip",
+            "--sha256",
+            "ab",
+        ])
+        .expect("parse without prefix");
+        match cli.command {
+            Some(Command::Install(args)) => assert_eq!(args.prefix, None),
+            other => panic!("expected Install, got {other:?}"),
+        }
+
+        // `--rollback` stands alone: every other update flag conflicts.
+        for other in [
+            vec!["--check"],
+            vec!["--force"],
+            vec!["--background"],
+            vec!["--branch", "main"],
+            vec!["--channel", "stable"],
+            vec!["--yes"],
+        ] {
+            let mut argv = vec!["hermes-agent", "update", "--rollback"];
+            argv.extend(other.iter().copied());
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_err(),
+                "{argv:?} must conflict"
+            );
+        }
+        let cli = Cli::try_parse_from(["hermes-agent", "update", "--rollback"]).expect("parse");
+        match cli.command {
+            Some(Command::Update(args)) => {
+                assert!(args.rollback);
+                assert!(!args.check && !args.force && !args.background);
+            }
+            other => panic!("expected Update, got {other:?}"),
         }
     }
 
