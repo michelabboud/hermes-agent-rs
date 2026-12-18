@@ -45,6 +45,7 @@ pub mod media_files;
 pub mod speech_audio;
 pub mod speech_config;
 pub mod stt;
+pub mod stt_prepare;
 pub mod transport;
 pub mod tts;
 pub mod tts_cloud;
