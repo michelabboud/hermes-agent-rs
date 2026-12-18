@@ -1,27 +1,49 @@
 //! [`TelegramAdapter`]: `sendMessage` delivery plus generation-fenced
-//! `getUpdates` long-polling feeding `next_inbound`.
+//! `getUpdates` long-polling and webhook ingress feeding an
+//! acknowledged inbox (`next_event` + `settled`, or legacy
+//! `next_inbound`).
+
+mod intake;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, Limits, MediaMessage, MediaSource,
-    OutboundMessage, PlatformAdapter, ReceiptId, Route,
+    AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Limits, MediaMessage,
+    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use crate::config::{PLATFORM, TelegramConfig};
-use crate::parse::{parse_envelope_value, receipt_from_send_result, update_id, update_to_inbound};
+use crate::parse::{
+    parse_envelope_value, receipt_from_send_result, update_id, update_to_event, update_to_inbound,
+};
 use crate::webhook::handle_webhook_payload;
+use intake::{AckSlot, Identity, IdentitySnapshot, InboxItem, accept_immediately};
 
-/// Bounded channel between the polling task and `next_inbound`.
+/// Bounded channel between the ingress producers (poller, webhooks)
+/// and the consumer (`next_event` / `next_inbound`).
 const INBOX_CAPACITY: usize = 256;
+/// First step of the poll-error and rejection backoff ladders.
+const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(250);
 /// Upper bound of the poll-error backoff ladder.
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
+/// Longest a webhook submission waits for its event to be settled.
+/// Past it the webhook answers "not accepted"; the event may already
+/// be durable, and the mailbox discards Telegram's retry.
+const WEBHOOK_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on remembered update ids; the set is reset past it (the
+/// offset still prevents redelivery).
+const SEEN_UPDATES_CAP: usize = 65_536;
+/// Update kinds requested while only legacy parsing is available.
+const LEGACY_ALLOWED_UPDATES: &[&str] = &["message", "channel_post"];
+/// Update kinds requested once the rich identity is configured.
+const RICH_ALLOWED_UPDATES: &[&str] = &["message", "channel_post", "callback_query"];
 /// Telegram `sendMessage`/`editMessageText` text limit, counted in
 /// UTF-16 code units as the Bot API counts them.
 const MAX_TEXT_UTF16: usize = 4096;
@@ -360,8 +382,18 @@ struct Shared {
     generation: AtomicU64,
     closed: AtomicBool,
     offset: AtomicI64,
-    inbox_tx: mpsc::Sender<InboundMessage>,
+    inbox_tx: mpsc::Sender<InboxItem>,
     seen_updates: Mutex<HashSet<i64>>,
+    /// `(bot_id, username, require_mention, free)` for rich parsing;
+    /// `None` until ingress is started. Read as a snapshot.
+    identity: std::sync::Mutex<IdentitySnapshot>,
+    /// The single outstanding acknowledgment held by the consumer.
+    acks: AckSlot,
+    /// Woken on every generation bump (start or shutdown) so fenced
+    /// waits re-check [`Shared::is_current`].
+    stop: Notify,
+    /// Updates that failed to parse; contents are never logged.
+    malformed: AtomicU64,
 }
 
 impl Shared {
@@ -375,14 +407,46 @@ impl Shared {
     fn is_current(&self, generation: u64) -> bool {
         !self.closed.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == generation
     }
+
+    /// Snapshot of the rich-parsing identity.
+    fn identity(&self) -> IdentitySnapshot {
+        self.identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn count_malformed(&self) {
+        self.malformed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Await `fut` while `generation` stays current. Returns `None`
+    /// once the generation is fenced or the adapter shuts down; the
+    /// stop notification is armed before each check, so a bump racing
+    /// the check is never missed.
+    async fn fenced<F: Future>(&self, generation: u64, fut: F) -> Option<F::Output> {
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            let stop = self.stop.notified();
+            let mut stop = std::pin::pin!(stop);
+            stop.as_mut().enable();
+            if !self.is_current(generation) {
+                return None;
+            }
+            tokio::select! {
+                out = fut.as_mut() => return Some(out),
+                () = stop.as_mut() => {}
+            }
+        }
+    }
 }
 
 /// Telegram Bot API adapter implementing [`PlatformAdapter`].
 pub struct TelegramAdapter {
     shared: Arc<Shared>,
     /// Receiver end of the inbound channel, behind a mutex because
-    /// `next_inbound` takes `&self`.
-    inbox_rx: Mutex<mpsc::Receiver<InboundMessage>>,
+    /// `next_event`/`next_inbound` take `&self`.
+    inbox_rx: Mutex<mpsc::Receiver<InboxItem>>,
     shutdown_notify: Arc<Notify>,
     /// Per-chat outbound locks: one in-flight send per chat, parallel
     /// across chats (per-chat FIFO).
@@ -419,6 +483,10 @@ impl TelegramAdapter {
                 offset: AtomicI64::new(0),
                 inbox_tx: tx,
                 seen_updates: Mutex::new(HashSet::new()),
+                identity: std::sync::Mutex::new(None),
+                acks: AckSlot::default(),
+                stop: Notify::new(),
+                malformed: AtomicU64::new(0),
             }),
             inbox_rx: Mutex::new(rx),
             shutdown_notify: Arc::new(Notify::new()),
@@ -460,6 +528,8 @@ impl TelegramAdapter {
     pub fn start_polling(&self) {
         self.shared.closed.store(false, Ordering::SeqCst);
         let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Wake the previous poller out of any fenced wait.
+        self.shared.stop.notify_waiters();
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
             poll_loop(shared, generation).await;
@@ -491,13 +561,72 @@ impl TelegramAdapter {
         let expected = self.shared.config.webhook_secret.as_deref().unwrap_or("");
         let inbound = handle_webhook_payload(expected, presented_secret, body)?;
         if let Some(msg) = &inbound {
+            // Legacy ingress is unacknowledged: nothing waits on it,
+            // so a consumer that never settles cannot deadlock it.
+            let item = InboxItem {
+                event: Event::legacy(msg.clone()),
+                ack: None,
+            };
             self.shared
                 .inbox_tx
-                .send(msg.clone())
+                .send(item)
                 .await
                 .map_err(|_| AdapterError::Unavailable("inbound channel closed".to_owned()))?;
         }
         Ok(inbound)
+    }
+
+    /// Rich webhook ingress: parse one Bot API `Update` with the
+    /// configured identity and wait until the consumer settles it.
+    ///
+    /// Returns `Ok(true)` once the event is accepted, and for update
+    /// kinds outside the supported subset (nothing to deliver).
+    /// Returns `Ok(false)` when the inbox is full or closed, the
+    /// settlement is negative or lost, the adapter is fenced or shut
+    /// down while waiting, or no settlement arrives within
+    /// [`WEBHOOK_ACK_TIMEOUT`]. A timed-out event may already be
+    /// durable; the mailbox discards the provider's retry. The secret
+    /// header is verified by the caller.
+    ///
+    /// # Errors
+    /// [`AdapterError::Unavailable`] when the adapter is shut down or
+    /// its identity is not configured yet (fail closed before start);
+    /// [`AdapterError::Malformed`] when the update is malformed.
+    pub async fn submit_update(&self, v: Value) -> Result<bool, AdapterError> {
+        self.ensure_open()?;
+        let generation = self.shared.generation.load(Ordering::SeqCst);
+        let Some(identity) = self.shared.identity() else {
+            return Err(AdapterError::Unavailable(
+                "telegram ingress is not started".to_owned(),
+            ));
+        };
+        let event = match parse_rich(&identity, &v) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(true),
+            Err(err) => {
+                self.shared.count_malformed();
+                return Err(err);
+            }
+        };
+        let (tx, rx) = oneshot::channel();
+        let item = InboxItem {
+            event,
+            ack: Some(tx),
+        };
+        if self.shared.inbox_tx.try_send(item).is_err() {
+            return Ok(false);
+        }
+        let waited = self
+            .shared
+            .fenced(generation, tokio::time::timeout(WEBHOOK_ACK_TIMEOUT, rx))
+            .await;
+        Ok(matches!(waited, Some(Ok(Ok(true)))))
+    }
+
+    /// Updates that failed to parse since construction. Their
+    /// contents are never logged; only this count is kept.
+    pub fn malformed_updates(&self) -> u64 {
+        self.shared.malformed.load(Ordering::Relaxed)
     }
 
     async fn chat_lock(&self, chat_id: &str) -> Arc<Mutex<()>> {
@@ -918,6 +1047,9 @@ impl PlatformAdapter for TelegramAdapter {
         self.send_inner(msg, None).await
     }
 
+    /// Legacy receive: an acknowledged item is settled as accepted
+    /// immediately, so producers never wait on a consumer that has no
+    /// settlement step.
     async fn next_inbound(&self) -> Option<InboundMessage> {
         loop {
             if self.shared.closed.load(Ordering::SeqCst) {
@@ -930,9 +1062,46 @@ impl PlatformAdapter for TelegramAdapter {
                     // `notify_one` stores a permit so a shutdown that
                     // raced ahead of this call is not lost.
                 }
-                item = rx.recv() => return item,
+                item = rx.recv() => return item.map(|item| accept_immediately(item).msg),
             }
         }
+    }
+
+    /// Rich receive. The item's acknowledgment is installed as the
+    /// single outstanding one synchronously, in the same poll that
+    /// takes it off the channel, so cancelling this future can never
+    /// strand an acknowledgment. Report the outcome with
+    /// [`PlatformAdapter::settled`].
+    async fn next_event(&self) -> Option<Event> {
+        loop {
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut rx = self.inbox_rx.lock().await;
+            tokio::select! {
+                _ = self.shutdown_notify.notified() => {}
+                item = rx.recv() => {
+                    let item = item?;
+                    if self.shared.closed.load(Ordering::SeqCst) {
+                        // Shut down while queued: reject it so the
+                        // producer (if still waiting) does not count
+                        // it as delivered.
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(false);
+                        }
+                        return None;
+                    }
+                    return Some(self.shared.acks.install(item));
+                }
+            }
+        }
+    }
+
+    /// Signal the outstanding acknowledgment when `event_id` matches
+    /// it; any other id (a legacy event, a stale or repeated
+    /// settlement) changes nothing.
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.shared.acks.settle(event_id, accepted);
     }
 
     fn capabilities(&self) -> AdapterCapabilities {
@@ -1167,22 +1336,149 @@ impl PlatformAdapter for TelegramAdapter {
         self.shared.closed.store(true, Ordering::SeqCst);
         // Fence any running poller: its generation no longer matches.
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.stop.notify_waiters();
+        self.shared.acks.cancel();
         self.shutdown_notify.notify_one();
         self.shutdown_notify.notify_waiters();
     }
+}
+
+/// Rich parse of one update with an identity snapshot.
+fn parse_rich(identity: &Identity, update: &Value) -> Result<Option<Event>, AdapterError> {
+    update_to_event(
+        update,
+        &identity.bot_id,
+        &identity.username,
+        identity.require_mention,
+        &identity.free,
+    )
+}
+
+/// Parse one polled update: rich when the identity is configured,
+/// otherwise the permissive legacy parser (polling only). Legacy
+/// events take the update id as their event id so settlement and
+/// retries key on the same value as the offset.
+fn parse_polled(
+    identity: Option<&Identity>,
+    update: &Value,
+    uid: i64,
+) -> Result<Option<Event>, AdapterError> {
+    match identity {
+        Some(identity) => parse_rich(identity, update),
+        None => Ok(update_to_inbound(update)?.map(|msg| {
+            let mut event = Event::legacy(msg);
+            event.event_id = uid.to_string();
+            event
+        })),
+    }
+}
+
+/// Outcome of offering one polled update to the consumer.
+enum Delivery {
+    /// Accepted, skipped as unsupported/malformed, or already seen;
+    /// the offset is past it.
+    Done,
+    /// Settled negatively or its reply was lost: retry the batch at
+    /// the unadvanced offset.
+    Rejected,
+    /// The generation was fenced or the inbox closed: stop polling.
+    Fenced,
+}
+
+/// Record `uid` as handled and move the offset past it.
+async fn mark_done(shared: &Shared, uid: i64, next: i64) {
+    {
+        let mut seen = shared.seen_updates.lock().await;
+        if seen.insert(uid) && seen.len() > SEEN_UPDATES_CAP {
+            seen.clear();
+            seen.insert(uid);
+        }
+    }
+    shared.offset.fetch_max(next, Ordering::SeqCst);
+}
+
+/// Offer one update and wait for its settlement before moving the
+/// offset, so the offset never passes unsettled work.
+async fn deliver_update(
+    shared: &Shared,
+    generation: u64,
+    identity: Option<&Identity>,
+    update: &Value,
+) -> Delivery {
+    let Some((uid, next)) = update_id(update)
+        .filter(|uid| *uid >= 0)
+        .and_then(|uid| uid.checked_add(1).map(|next| (uid, next)))
+    else {
+        // No usable id: nothing to advance past, nothing to deliver.
+        shared.count_malformed();
+        return Delivery::Done;
+    };
+    if next <= shared.offset.load(Ordering::SeqCst) {
+        return Delivery::Done;
+    }
+    if shared.seen_updates.lock().await.contains(&uid) {
+        shared.offset.fetch_max(next, Ordering::SeqCst);
+        return Delivery::Done;
+    }
+    let event = match parse_polled(identity, update, uid) {
+        Ok(Some(event)) => event,
+        Ok(None) => {
+            mark_done(shared, uid, next).await;
+            return Delivery::Done;
+        }
+        Err(_) => {
+            // A malformed update with a valid id would be redelivered
+            // forever; count it (never log its contents) and skip it.
+            shared.count_malformed();
+            mark_done(shared, uid, next).await;
+            return Delivery::Done;
+        }
+    };
+    let (tx, rx) = oneshot::channel();
+    let item = InboxItem {
+        event,
+        ack: Some(tx),
+    };
+    match shared.fenced(generation, shared.inbox_tx.send(item)).await {
+        Some(Ok(())) => {}
+        Some(Err(_)) | None => return Delivery::Fenced,
+    }
+    let accepted = match shared.fenced(generation, rx).await {
+        // A dropped sender is a lost reply: treat it as a rejection.
+        Some(reply) => reply.unwrap_or(false),
+        None => return Delivery::Fenced,
+    };
+    if !shared.is_current(generation) {
+        return Delivery::Fenced;
+    }
+    if !accepted {
+        return Delivery::Rejected;
+    }
+    mark_done(shared, uid, next).await;
+    Delivery::Done
 }
 
 /// Long-polling loop. Exits when the generation is fenced or the
 /// adapter is closed; transient provider/network failures back off and
 /// retry instead of killing the adapter.
 async fn poll_loop(shared: Arc<Shared>, generation: u64) {
-    let mut backoff = Duration::from_millis(250);
+    let mut backoff = INITIAL_POLL_BACKOFF;
+    // Separate ladder for consumer rejections: a successful fetch
+    // resets `backoff`, so rejections would otherwise never grow.
+    let mut reject_backoff = INITIAL_POLL_BACKOFF;
     while shared.is_current(generation) {
+        // Snapshot before parsing: one batch never mixes identities.
+        let identity = shared.identity();
+        let allowed = if identity.is_some() {
+            RICH_ALLOWED_UPDATES
+        } else {
+            LEGACY_ALLOWED_UPDATES
+        };
         let offset = shared.offset.load(Ordering::SeqCst);
         let payload = json!({
             "offset": offset,
             "timeout": shared.config.poll_timeout_secs,
-            "allowed_updates": ["message", "channel_post"],
+            "allowed_updates": allowed,
         });
         let url = shared.method_url("getUpdates");
         let send_fut = shared.client.post(&url).json(&payload).send();
@@ -1227,7 +1523,7 @@ async fn poll_loop(shared: Arc<Shared>, generation: u64) {
                 continue;
             }
         };
-        backoff = Duration::from_millis(250);
+        backoff = INITIAL_POLL_BACKOFF;
         let Some(result) = envelope.result else {
             // Provider error (e.g. 429/409 conflict). Honour
             // retry_after when given, then back off and retry; a
@@ -1243,41 +1539,30 @@ async fn poll_loop(shared: Arc<Shared>, generation: u64) {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         };
+        // Provider order, one update at a time: each is settled
+        // before the offset moves past it. A rejection stops the
+        // batch and refetches from the unadvanced offset, so nothing
+        // is lost, reordered, or skipped.
+        let mut rejected = false;
         for update in updates {
-            if !shared.is_current(generation) {
+            match deliver_update(&shared, generation, identity.as_deref(), update).await {
+                Delivery::Done => reject_backoff = INITIAL_POLL_BACKOFF,
+                Delivery::Rejected => {
+                    rejected = true;
+                    break;
+                }
+                Delivery::Fenced => return,
+            }
+        }
+        if rejected {
+            if shared
+                .fenced(generation, tokio::time::sleep(reject_backoff))
+                .await
+                .is_none()
+            {
                 return;
             }
-            let Some(uid) = update_id(update) else {
-                continue;
-            };
-            // Advance the offset past every update we looked at, even
-            // ones we drop as duplicates/non-messages, so getUpdates
-            // does not redeliver them forever.
-            shared.offset.fetch_max(uid + 1, Ordering::SeqCst);
-            {
-                let mut seen = shared.seen_updates.lock().await;
-                if !seen.insert(uid) {
-                    continue;
-                }
-                // Bound memory: drop the whole set when it grows past a
-                // large cap (offset still prevents redelivery).
-                if seen.len() > 65_536 {
-                    seen.clear();
-                    seen.insert(uid);
-                }
-            }
-            match update_to_inbound(update) {
-                Ok(Some(inbound)) => {
-                    if shared.inbox_tx.send(inbound).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    // Non-message updates and individually malformed
-                    // updates are skipped, not fatal to the poller.
-                    continue;
-                }
-            }
+            reject_backoff = (reject_backoff * 2).min(MAX_POLL_BACKOFF);
         }
     }
 }
@@ -1403,6 +1688,201 @@ mod tests {
         };
         let text = provider_error(&no_desc, "123456:dummy-token-for-tests").to_string();
         assert!(text.contains("HTTP 403"), "{text}");
+    }
+
+    /// Adapter whose base URL is never contacted by these tests.
+    fn offline_adapter() -> TelegramAdapter {
+        TelegramAdapter::with_token_and_base_url(
+            "123456:dummy-token-for-tests",
+            "http://127.0.0.1:9",
+        )
+        .expect("adapter builds")
+    }
+
+    fn seed_identity(adapter: &TelegramAdapter) {
+        *adapter.shared.identity.lock().expect("identity lock") = Some(Arc::new(Identity {
+            bot_id: "999".to_owned(),
+            username: "MyBot".to_owned(),
+            require_mention: true,
+            free: Vec::new(),
+        }));
+    }
+
+    fn group_mention(update_id: i64) -> Value {
+        json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": 40, "date": 1_700_000_000,
+                "chat": {"id": -100_123, "type": "supergroup"},
+                "from": {"id": 77, "first_name": "Ann"},
+                "text": "@MyBot hello there",
+                "entities": [{"type": "mention", "offset": 0, "length": 6}]
+            }
+        })
+    }
+
+    async fn settle_after_check(
+        adapter: &Arc<TelegramAdapter>,
+        update: Value,
+        accepted: bool,
+    ) -> Result<bool, AdapterError> {
+        let submitter = {
+            let adapter = Arc::clone(adapter);
+            tokio::spawn(async move { adapter.submit_update(update).await })
+        };
+        let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("event queued")
+            .expect("adapter open");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !submitter.is_finished(),
+            "submit_update must wait for settlement"
+        );
+        adapter.settled("not-this-event", true).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!submitter.is_finished(), "another id must not settle it");
+        adapter.settled(&event.event_id, accepted).await;
+        tokio::time::timeout(Duration::from_secs(5), submitter)
+            .await
+            .expect("submitter finishes after settlement")
+            .expect("submitter joins")
+    }
+
+    #[tokio::test]
+    async fn webhook_ack_barrier() {
+        let adapter = Arc::new(offline_adapter());
+        // Before the identity exists, rich ingress fails closed.
+        let err = adapter
+            .submit_update(group_mention(5))
+            .await
+            .expect_err("no identity yet");
+        assert!(matches!(err, AdapterError::Unavailable(_)), "{err:?}");
+
+        seed_identity(&adapter);
+        // Positive only after a positive settlement of that event.
+        assert!(
+            settle_after_check(&adapter, group_mention(5), true)
+                .await
+                .expect("accepted")
+        );
+        // A negative settlement answers false; a retry of the same id
+        // is accepted afterwards, sequentially.
+        assert!(
+            !settle_after_check(&adapter, group_mention(6), false)
+                .await
+                .expect("answered")
+        );
+        assert!(
+            settle_after_check(&adapter, group_mention(6), true)
+                .await
+                .expect("retry accepted")
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_rich_event_carries_route_and_addressing() {
+        let adapter = Arc::new(offline_adapter());
+        seed_identity(&adapter);
+        let submitter = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.submit_update(group_mention(8)).await })
+        };
+        let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("event queued")
+            .expect("adapter open");
+        assert_eq!(event.event_id, "8");
+        assert_eq!(event.route.chat, "-100123");
+        assert_eq!(event.route.kind, hermes_gateway::Kind::Group);
+        assert!(event.addressed, "mention addresses the bot");
+        assert_eq!(event.msg.user_id, "77");
+        adapter.settled("8", true).await;
+        assert!(submitter.await.expect("joins").expect("accepted"));
+    }
+
+    #[tokio::test]
+    async fn webhook_unsupported_malformed_and_full_inbox() {
+        let adapter = offline_adapter();
+        seed_identity(&adapter);
+        // Unsupported kind with a valid id: nothing to deliver.
+        let edited = json!({"update_id": 9, "edited_message": {"message_id": 1}});
+        assert!(adapter.submit_update(edited).await.expect("unsupported ok"));
+        // Malformed: typed error and a count, never queued.
+        let err = adapter
+            .submit_update(json!({"message": {}}))
+            .await
+            .expect_err("malformed");
+        assert!(matches!(err, AdapterError::Malformed { .. }), "{err:?}");
+        assert_eq!(adapter.malformed_updates(), 1);
+        // Full inbox: try_send fails and the webhook answers false
+        // without waiting.
+        for i in 0..INBOX_CAPACITY {
+            adapter
+                .shared
+                .inbox_tx
+                .try_send(InboxItem {
+                    event: parse_rich(
+                        adapter.shared.identity().as_deref().expect("seeded"),
+                        &group_mention(1_000 + i as i64),
+                    )
+                    .expect("parses")
+                    .expect("event"),
+                    ack: None,
+                })
+                .expect("capacity");
+        }
+        let started = std::time::Instant::now();
+        assert!(
+            !adapter
+                .submit_update(group_mention(10))
+                .await
+                .expect("full")
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_webhook_ack() {
+        let adapter = Arc::new(offline_adapter());
+        seed_identity(&adapter);
+        let submitter = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.submit_update(group_mention(12)).await })
+        };
+        let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("event queued")
+            .expect("adapter open");
+        adapter.shutdown().await;
+        let answer = tokio::time::timeout(Duration::from_secs(2), submitter)
+            .await
+            .expect("shutdown wakes the waiter")
+            .expect("joins")
+            .expect("answered");
+        assert!(!answer, "cancelled acknowledgment is not accepted");
+        // A late settlement after shutdown is inert.
+        adapter.settled(&event.event_id, true).await;
+        assert!(matches!(
+            adapter.submit_update(group_mention(13)).await,
+            Err(AdapterError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_next_inbound_settles_immediately() {
+        let adapter = Arc::new(offline_adapter());
+        seed_identity(&adapter);
+        let submitter = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.submit_update(group_mention(14)).await })
+        };
+        let msg = tokio::time::timeout(Duration::from_secs(5), adapter.next_inbound())
+            .await
+            .expect("queued")
+            .expect("open");
+        assert_eq!(msg.chat_id, "-100123");
+        assert!(submitter.await.expect("joins").expect("accepted"));
     }
 
     #[test]
