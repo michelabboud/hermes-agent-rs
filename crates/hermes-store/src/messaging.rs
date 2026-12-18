@@ -3,8 +3,10 @@
 //! A profile-local sidecar database, so messaging claims never contend
 //! for the long `state.db` writer lock. It holds the six tables of the
 //! messaging contract (`routes`, `history`, `inbox`, `sends`, `homes`,
-//! `grants`); this module introduces the inbox and route verbs, and the
-//! delivery-claim verbs land with their owning task.
+//! `grants`); this module carries the inbox and route verbs, the
+//! delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
+//! `recover`, the route-scoped model and settings, the per-platform
+//! homes, and the compare-and-set `adopt`.
 //!
 //! Every verb opens one short connection, runs one `BEGIN IMMEDIATE`
 //! transaction and closes it; async callers wrap a call in
@@ -72,6 +74,24 @@ const STATE_WAITING: &str = "waiting";
 const STATE_RUNNING: &str = "running";
 /// States [`Mailbox::finish`] may move a running row to.
 const FINAL_STATES: [&str; 3] = ["done", "failed", "cancelled"];
+
+const STATE_UNCERTAIN: &str = "uncertain";
+
+const SEND_SENDING: &str = "sending";
+const SEND_DELIVERED: &str = "delivered";
+const SEND_FAILED: &str = "failed";
+const SEND_UNCERTAIN: &str = "uncertain";
+/// States [`Mailbox::settle`] may move a `sending` claim to.
+const SETTLE_STATES: [&str; 3] = [SEND_DELIVERED, SEND_FAILED, SEND_UNCERTAIN];
+
+/// Arity of a home key: `[platform,account]`.
+const HOME_ARITY: usize = 2;
+
+/// Largest settings or home JSON document stored per row (64 KiB).
+pub const MAX_JSON_BYTES: usize = 64 * 1024;
+
+/// Largest receipt, model name or session id accepted.
+const MAX_TOKEN_BYTES: usize = 1024;
 
 /// Settings a route carries after creation or reset.
 const DEFAULT_SETTINGS: &str = "{}";
@@ -304,6 +324,224 @@ impl Mailbox {
         })
     }
 
+    /// Claim the right to send obligation `id` (O), once.
+    ///
+    /// `true` when this call inserted the claim (state `sending`);
+    /// `false` when O already has a row in any state, so a delivered,
+    /// failed or uncertain obligation is never claimed again, across
+    /// restarts. `now` is integer UTC seconds.
+    pub fn reserve(&self, id: &str, now: i64) -> StoreResult<bool> {
+        validate_token("send id", id, MAX_KEY_BYTES)?;
+        if now < 0 {
+            return Err(invalid(format!(
+                "mailbox timestamp {now} is negative; expected UTC seconds"
+            )));
+        }
+        self.write(|tx| {
+            let inserted = tx.execute(
+                "INSERT INTO sends(id, state, ts) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, SEND_SENDING, now],
+            )?;
+            Ok(inserted == 1)
+        })
+    }
+
+    /// Settle a `sending` claim exactly once.
+    ///
+    /// `state` is `delivered` (requires a nonblank `receipt`), `failed`
+    /// (the provider definitely refused) or `uncertain` (the provider may
+    /// have acted). Only a row currently `sending` moves; every other
+    /// transition, and an unknown id, is a [`ContractsError::Conflict`]
+    /// that changes nothing. A blank receipt is refused in every state.
+    pub fn settle(&self, id: &str, state: &str, receipt: Option<&str>) -> StoreResult<()> {
+        validate_token("send id", id, MAX_KEY_BYTES)?;
+        if !SETTLE_STATES.contains(&state) {
+            return Err(invalid(format!(
+                "send settle state {state:?} is not one of {SETTLE_STATES:?}"
+            )));
+        }
+        if let Some(receipt) = receipt {
+            validate_token("send receipt", receipt, MAX_TOKEN_BYTES)?;
+        }
+        if state == SEND_DELIVERED && receipt.is_none() {
+            return Err(invalid(
+                "a delivered send requires a nonblank receipt".to_owned(),
+            ));
+        }
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE sends SET state = ?1, receipt = ?2 WHERE id = ?3 AND state = ?4",
+                params![state, receipt, id, SEND_SENDING],
+            )?;
+            if updated != 1 {
+                return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                    "send {id} is not sending ({updated} rows matched); settle requires \
+                     exactly one sending row"
+                ))));
+            }
+            Ok(())
+        })
+    }
+
+    /// The `(state, receipt)` of obligation `id`, `None` when never
+    /// reserved.
+    pub fn send_state(&self, id: &str) -> StoreResult<Option<(String, Option<String>)>> {
+        validate_token("send id", id, MAX_KEY_BYTES)?;
+        self.write(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT state, receipt FROM sends WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Startup recovery: make every interrupted row honest and return the
+    /// keys that still have work.
+    ///
+    /// Running inbox rows become `uncertain` (their bodies are kept as
+    /// evidence for the operator; a turn is never replayed), `sending`
+    /// claims become `uncertain` (a remote send may have landed before the
+    /// crash, so its receipt is unknowable; success is never synthesized
+    /// and no tool is run to repair it), waiting rows are untouched, and
+    /// terminal rows keep their ids so redelivery stays a duplicate. The
+    /// result is each K with a waiting row, ordered by its minimum `seq`.
+    ///
+    /// **Precondition, the caller's:** the daemon PID lock is held. This
+    /// verb cannot tell a crashed turn from a live one in another process.
+    pub fn recover(&self) -> StoreResult<Vec<String>> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE inbox SET state = ?1 WHERE state = ?2",
+                params![STATE_UNCERTAIN, STATE_RUNNING],
+            )?;
+            tx.execute(
+                "UPDATE sends SET state = ?1 WHERE state = ?2",
+                params![SEND_UNCERTAIN, SEND_SENDING],
+            )?;
+            let mut stmt =
+                tx.prepare("SELECT k FROM inbox WHERE state = ?1 GROUP BY k ORDER BY MIN(seq)")?;
+            let keys = stmt
+                .query_map([STATE_WAITING], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(keys)
+        })
+    }
+
+    /// The model override of route `key`; `None` when unset or when K has
+    /// no route.
+    pub fn model(&self, key: &str) -> StoreResult<Option<String>> {
+        validate_composite("key", key, KEY_ARITY)?;
+        self.write(|tx| {
+            let stored: Option<Option<String>> = tx
+                .query_row("SELECT model FROM routes WHERE k = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(stored.flatten())
+        })
+    }
+
+    /// Set (`Some`) or clear (`None`) the model of an existing route.
+    pub fn set_model(&self, key: &str, model: Option<&str>) -> StoreResult<()> {
+        validate_composite("key", key, KEY_ARITY)?;
+        if let Some(model) = model {
+            validate_token("model", model, MAX_TOKEN_BYTES)?;
+        }
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE routes SET model = ?1 WHERE k = ?2",
+                params![model, key],
+            )?;
+            require_route(key, updated)
+        })
+    }
+
+    /// The settings JSON object of route `key`; `{}` when K has no route
+    /// or none were set.
+    pub fn settings(&self, key: &str) -> StoreResult<String> {
+        validate_composite("key", key, KEY_ARITY)?;
+        self.write(|tx| {
+            let stored: Option<String> = tx
+                .query_row("SELECT settings FROM routes WHERE k = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(stored.unwrap_or_else(|| DEFAULT_SETTINGS.to_owned()))
+        })
+    }
+
+    /// Replace the settings of an existing route. `json` must be a JSON
+    /// object; it is stored in canonical `serde_json` form. A K without a
+    /// route is [`ContractsError::NotFound`]; settings never mint one.
+    pub fn set_settings(&self, key: &str, json: &str) -> StoreResult<()> {
+        validate_composite("key", key, KEY_ARITY)?;
+        let canonical = canonical_object("settings", json)?;
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE routes SET settings = ?1 WHERE k = ?2",
+                params![canonical, key],
+            )?;
+            require_route(key, updated)
+        })
+    }
+
+    /// The home route JSON of platform/account `p` (`[platform,account]`),
+    /// `None` when unset.
+    pub fn home(&self, p: &str) -> StoreResult<Option<String>> {
+        validate_composite("home", p, HOME_ARITY)?;
+        self.write(|tx| {
+            Ok(tx
+                .query_row("SELECT route FROM homes WHERE p = ?1", [p], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        })
+    }
+
+    /// Set the home route of `p` (`[platform,account]`), replacing any
+    /// previous one (UPSERT). `json` must be a JSON object.
+    pub fn set_home(&self, p: &str, json: &str) -> StoreResult<()> {
+        validate_composite("home", p, HOME_ARITY)?;
+        let canonical = canonical_object("home", json)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO homes(p, route) VALUES (?1, ?2) \
+                 ON CONFLICT(p) DO UPDATE SET route = excluded.route",
+                params![p, canonical],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Compare-and-set the session of route `key` from `old` to `new`.
+    ///
+    /// `true` when this call moved the route; `false` when the route's
+    /// session is no longer `old` (a reset, or another adopter, won) or K
+    /// has no route. Writers are serialized, so of any number of
+    /// concurrent adopters of the same `old` exactly one wins. History is
+    /// not written: only a reset retires a session into it.
+    pub fn adopt(&self, key: &str, old: &str, new: &str) -> StoreResult<bool> {
+        validate_composite("key", key, KEY_ARITY)?;
+        validate_token("session id", old, MAX_TOKEN_BYTES)?;
+        validate_token("session id", new, MAX_TOKEN_BYTES)?;
+        if old == new {
+            return Err(invalid(
+                "adopt needs a session id different from the one it replaces".to_owned(),
+            ));
+        }
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE routes SET sid = ?1 WHERE k = ?2 AND sid = ?3",
+                params![new, key, old],
+            )?;
+            Ok(updated == 1)
+        })
+    }
+
     /// A fresh verified connection to this mailbox's file, bound to the
     /// identity recorded at [`Mailbox::open`].
     pub(crate) fn connection(&self) -> StoreResult<Connection> {
@@ -342,6 +580,54 @@ fn busy_or(err: rusqlite::Error, started: Instant) -> StoreError {
     } else {
         err.into()
     }
+}
+
+/// Zero rows updated on a route verb means K has no route.
+fn require_route(key: &str, updated: usize) -> StoreResult<()> {
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Contracts(ContractsError::NotFound {
+            kind: "route",
+            id: key.to_owned(),
+        }))
+    }
+}
+
+/// Require a nonblank, bounded, control-free token (id, receipt, model).
+fn validate_token(label: &str, value: &str, max: usize) -> StoreResult<()> {
+    if value.trim().is_empty() {
+        return Err(invalid(format!("mailbox {label} must not be blank")));
+    }
+    if value.len() > max {
+        return Err(invalid(format!(
+            "mailbox {label} is {} bytes, over the {max}-byte limit",
+            value.len()
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "mailbox {label} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse `raw` as a bounded JSON object and return its canonical form.
+fn canonical_object(label: &str, raw: &str) -> StoreResult<String> {
+    if raw.len() > MAX_JSON_BYTES {
+        return Err(invalid(format!(
+            "mailbox {label} is {} bytes, over the {MAX_JSON_BYTES}-byte limit",
+            raw.len()
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|err| invalid(format!("mailbox {label} is not JSON: {err}")))?;
+    if !value.is_object() {
+        return Err(invalid(format!("mailbox {label} must be a JSON object")));
+    }
+    serde_json::to_string(&value)
+        .map_err(|err| invalid(format!("mailbox {label} cannot be re-serialized: {err}")))
 }
 
 /// Require `raw` to be the canonical `serde_json` form of an array of
@@ -803,6 +1089,326 @@ mod tests {
         // Never touches state.db.
         assert!(!home_a.path().join("state.db").exists());
         assert!(!home_b.path().join("state.db").exists());
+    }
+
+    fn o(n: &str) -> String {
+        serde_json::to_string(&serde_json::json!(["telegram", "main", "42", n])).unwrap()
+    }
+
+    fn row_state(conn: &Connection, table: &str, id: &str) -> Option<String> {
+        let sql = match table {
+            "inbox" => "SELECT state FROM inbox WHERE id = ?1",
+            _ => "SELECT state FROM sends WHERE id = ?1",
+        };
+        conn.query_row(sql, [id], |r| r.get(0)).optional().unwrap()
+    }
+
+    #[test]
+    fn send_once_after_reopen() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let obligation = o("send-1");
+        assert!(mailbox.reserve(&obligation, 100).unwrap());
+        assert!(!mailbox.reserve(&obligation, 101).unwrap());
+        assert_eq!(
+            mailbox.send_state(&obligation).unwrap(),
+            Some(("sending".to_owned(), None))
+        );
+        mailbox
+            .settle(&obligation, "delivered", Some("17"))
+            .unwrap();
+
+        let reopened = Mailbox::open(home.path()).unwrap();
+        assert_eq!(
+            reopened.send_state(&obligation).unwrap(),
+            Some(("delivered".to_owned(), Some("17".to_owned())))
+        );
+        assert!(
+            !reopened.reserve(&obligation, 200).unwrap(),
+            "a delivered obligation is never claimed again"
+        );
+        let conn = inspect(&home.path().join(MESSAGING_DB_FILE));
+        let sending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sends WHERE state = 'sending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sending, 0);
+        let (rows, ts): (i64, i64) = conn
+            .query_row("SELECT COUNT(*), MIN(ts) FROM sends", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((rows, ts), (1, 100), "the first claim's row is untouched");
+        assert_eq!(reopened.send_state(&o("never")).unwrap(), None);
+    }
+
+    #[test]
+    fn settle_rejects_invalid_transitions() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let id = o("t");
+        // Unknown obligation.
+        assert!(mailbox.settle(&id, "delivered", Some("1")).is_err());
+        assert!(mailbox.reserve(&id, 1).unwrap());
+        // Receipt required for delivered, and never blank.
+        assert!(mailbox.settle(&id, "delivered", None).is_err());
+        assert!(mailbox.settle(&id, "delivered", Some("  ")).is_err());
+        // Not a settle target.
+        assert!(mailbox.settle(&id, "sending", None).is_err());
+        assert!(mailbox.settle(&id, "bogus", None).is_err());
+        assert_eq!(
+            mailbox.send_state(&id).unwrap(),
+            Some(("sending".to_owned(), None)),
+            "refused settles change nothing"
+        );
+        mailbox.settle(&id, "uncertain", None).unwrap();
+        // A settled row is final: no flip to delivered or failed.
+        assert!(mailbox.settle(&id, "delivered", Some("9")).is_err());
+        assert!(mailbox.settle(&id, "failed", None).is_err());
+        assert!(mailbox.settle(&id, "uncertain", None).is_err());
+        assert_eq!(
+            mailbox.send_state(&id).unwrap(),
+            Some(("uncertain".to_owned(), None))
+        );
+        let failed = o("f");
+        assert!(mailbox.reserve(&failed, 2).unwrap());
+        mailbox.settle(&failed, "failed", None).unwrap();
+        assert_eq!(
+            mailbox.send_state(&failed).unwrap(),
+            Some(("failed".to_owned(), None))
+        );
+        assert!(
+            !mailbox.reserve(&failed, 3).unwrap(),
+            "a failed obligation is not silently re-claimed"
+        );
+        // Malformed ids are refused before any write.
+        assert!(mailbox.reserve("", 1).is_err());
+        assert!(mailbox.reserve(&id, -1).is_err());
+    }
+
+    #[test]
+    fn recover_only_waiting() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let (k_running, k_waiting, k_done) = (k("running"), k("waiting"), k("done"));
+        let (i_running, i_waiting, i_done) = (i("r"), i("w"), i("d"));
+
+        mailbox
+            .enqueue(&k_running, &i_running, &queued(1), 10)
+            .unwrap();
+        mailbox.take(&k_running).unwrap().expect("running row");
+        mailbox
+            .enqueue(&k_waiting, &i_waiting, &queued(2), 11)
+            .unwrap();
+        mailbox.enqueue(&k_done, &i_done, &queued(3), 12).unwrap();
+        let (done_seq, _) = mailbox.take(&k_done).unwrap().expect("done row");
+        mailbox.finish(done_seq, "done").unwrap();
+        let obligation = o("in-flight");
+        assert!(mailbox.reserve(&obligation, 13).unwrap());
+
+        let reopened = Mailbox::open(home.path()).unwrap();
+        assert_eq!(reopened.recover().unwrap(), vec![k_waiting.clone()]);
+
+        let conn = inspect(&home.path().join(MESSAGING_DB_FILE));
+        assert_eq!(
+            row_state(&conn, "inbox", &i_running).as_deref(),
+            Some("uncertain")
+        );
+        assert_eq!(
+            row_state(&conn, "inbox", &i_waiting).as_deref(),
+            Some("waiting")
+        );
+        assert_eq!(row_state(&conn, "inbox", &i_done).as_deref(), Some("done"));
+        assert_eq!(
+            row_state(&conn, "sends", &obligation).as_deref(),
+            Some("uncertain")
+        );
+        let body: Option<Vec<u8>> = conn
+            .query_row("SELECT body FROM inbox WHERE id = ?1", [&i_running], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            body,
+            Some(queued(1)),
+            "evidence of the interrupted turn is kept"
+        );
+        assert_eq!(
+            reopened.send_state(&obligation).unwrap(),
+            Some(("uncertain".to_owned(), None)),
+            "uncertain is never synthesized into success"
+        );
+
+        // No replay: the interrupted turn is not offered again, and its id
+        // and the terminal id stay claimed across the restart.
+        assert_eq!(reopened.take(&k_running).unwrap(), None);
+        assert_eq!(reopened.take(&k_done).unwrap(), None);
+        assert_eq!(
+            reopened
+                .enqueue(&k_running, &i_running, &queued(1), 20)
+                .unwrap(),
+            Claim::Duplicate
+        );
+        assert_eq!(
+            reopened.enqueue(&k_done, &i_done, &queued(3), 20).unwrap(),
+            Claim::Duplicate
+        );
+        assert!(!reopened.reserve(&obligation, 21).unwrap());
+        // The waiting row still runs normally.
+        let (_, body) = reopened.take(&k_waiting).unwrap().expect("waiting row");
+        assert_eq!(body, queued(2));
+        // A second recover has nothing left to mark.
+        assert_eq!(reopened.recover().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn recover_orders_waiting_keys_by_minimum_seq() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let (a, b, c) = (k("a"), k("b"), k("c"));
+        mailbox.enqueue(&b, &i("b1"), &queued(0), 1).unwrap();
+        mailbox.enqueue(&a, &i("a1"), &queued(0), 2).unwrap();
+        mailbox.enqueue(&b, &i("b2"), &queued(0), 3).unwrap();
+        mailbox.enqueue(&c, &i("c1"), &queued(0), 4).unwrap();
+        mailbox.enqueue(&a, &i("a2"), &queued(0), 5).unwrap();
+        assert_eq!(mailbox.recover().unwrap(), vec![b, a, c]);
+    }
+
+    #[test]
+    fn scoped_values() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let (ka, kb) = (k("a"), k("b"));
+        mailbox.route(&ka, false).unwrap();
+        mailbox.route(&kb, false).unwrap();
+
+        assert_eq!(mailbox.model(&ka).unwrap(), None);
+        assert_eq!(mailbox.settings(&ka).unwrap(), "{}");
+        mailbox.set_model(&ka, Some("gpt-x")).unwrap();
+        mailbox.set_settings(&ka, r#"{"verbose":true}"#).unwrap();
+        assert_eq!(mailbox.model(&ka).unwrap().as_deref(), Some("gpt-x"));
+        assert_eq!(mailbox.settings(&ka).unwrap(), r#"{"verbose":true}"#);
+        assert_eq!(mailbox.model(&kb).unwrap(), None, "another K sees no model");
+        assert_eq!(mailbox.settings(&kb).unwrap(), "{}");
+        // A route that was never created reads as unset.
+        assert_eq!(mailbox.model(&k("none")).unwrap(), None);
+        assert_eq!(mailbox.settings(&k("none")).unwrap(), "{}");
+
+        mailbox.set_model(&ka, None).unwrap();
+        assert_eq!(mailbox.model(&ka).unwrap(), None);
+
+        // Settings and model changes require an existing route.
+        let ghost = k("ghost");
+        assert!(mailbox.set_model(&ghost, Some("m")).is_err());
+        assert!(mailbox.set_settings(&ghost, "{}").is_err());
+        let conn = inspect(&home.path().join(MESSAGING_DB_FILE));
+        let routes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM routes WHERE k = ?1", [&ghost], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(routes, 0, "no route is minted by a settings write");
+
+        // Settings must be a JSON object; a model must be non-blank.
+        assert!(mailbox.set_settings(&ka, "not json").is_err());
+        assert!(mailbox.set_settings(&ka, "[1]").is_err());
+        assert!(mailbox.set_settings(&ka, "\"s\"").is_err());
+        assert!(mailbox.set_model(&ka, Some("  ")).is_err());
+        assert_eq!(mailbox.settings(&ka).unwrap(), r#"{"verbose":true}"#);
+
+        // A reset clears model and settings again (route verb, unchanged).
+        mailbox.set_model(&kb, Some("m")).unwrap();
+        mailbox.route(&kb, true).unwrap();
+        assert_eq!(mailbox.model(&kb).unwrap(), None);
+        assert_eq!(mailbox.settings(&kb).unwrap(), "{}");
+
+        // Homes: p is [platform, account]; UPSERT round-trip.
+        let p = serde_json::to_string(&serde_json::json!(["telegram", "main"])).unwrap();
+        let p_other = serde_json::to_string(&serde_json::json!(["telegram", "alt"])).unwrap();
+        assert_eq!(mailbox.home(&p).unwrap(), None);
+        mailbox.set_home(&p, r#"{"chat":"1"}"#).unwrap();
+        assert_eq!(
+            mailbox.home(&p).unwrap().as_deref(),
+            Some(r#"{"chat":"1"}"#)
+        );
+        mailbox.set_home(&p, r#"{"chat":"2"}"#).unwrap();
+        assert_eq!(
+            mailbox.home(&p).unwrap().as_deref(),
+            Some(r#"{"chat":"2"}"#)
+        );
+        assert_eq!(mailbox.home(&p_other).unwrap(), None);
+        assert!(mailbox.home("telegram").is_err());
+        assert!(mailbox.set_home(&p, "[1]").is_err());
+        assert!(mailbox.set_home(r#"["telegram"]"#, "{}").is_err());
+        assert_eq!(
+            mailbox.home(&p).unwrap().as_deref(),
+            Some(r#"{"chat":"2"}"#)
+        );
+        let homes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM homes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(homes, 1);
+
+        // Values survive a reopen.
+        let reopened = Mailbox::open(home.path()).unwrap();
+        assert_eq!(reopened.settings(&ka).unwrap(), r#"{"verbose":true}"#);
+        assert_eq!(
+            reopened.home(&p).unwrap().as_deref(),
+            Some(r#"{"chat":"2"}"#)
+        );
+    }
+
+    #[test]
+    fn adoption_race() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let old = mailbox.route(&key, false).unwrap();
+
+        assert!(mailbox.adopt(&key, old.as_str(), "tip-1").unwrap());
+        assert!(
+            !mailbox.adopt(&key, old.as_str(), "tip-2").unwrap(),
+            "a stale second adopter loses"
+        );
+        assert_eq!(mailbox.route(&key, false).unwrap().as_str(), "tip-1");
+
+        // A late compression tip cannot supersede a reset.
+        let reset = mailbox.route(&key, true).unwrap();
+        assert!(!mailbox.adopt(&key, "tip-1", "late-tip").unwrap());
+        assert_eq!(mailbox.route(&key, false).unwrap(), reset);
+        // An unknown route is never created by adopt.
+        assert!(!mailbox.adopt(&k("none"), "a", "b").unwrap());
+        assert!(mailbox.adopt(&key, reset.as_str(), reset.as_str()).is_err());
+        assert!(mailbox.adopt(&key, reset.as_str(), " ").is_err());
+
+        // Concurrent adopters of one sid: exactly one wins.
+        const RACERS: usize = 8;
+        let current = mailbox.route(&key, false).unwrap();
+        let barrier = Arc::new(Barrier::new(RACERS));
+        let handles: Vec<_> = (0..RACERS)
+            .map(|n| {
+                let mailbox = mailbox.clone();
+                let barrier = Arc::clone(&barrier);
+                let key = key.clone();
+                let old = current.as_str().to_owned();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let new = format!("racer-{n}");
+                    (new.clone(), mailbox.adopt(&key, &old, &new).unwrap())
+                })
+            })
+            .collect();
+        let results: Vec<(String, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<&String> = results
+            .iter()
+            .filter(|(_, won)| *won)
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(winners.len(), 1, "exactly one adopter wins: {results:?}");
+        assert_eq!(mailbox.route(&key, false).unwrap().as_str(), winners[0]);
     }
 
     fn fixture_db(dir: &Path) -> std::path::PathBuf {
