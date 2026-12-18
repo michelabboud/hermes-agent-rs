@@ -52,6 +52,8 @@ use axum::routing::get;
 use hermes_kanban::{KanbanDb, KanbanError};
 use serde_json::{Map, Value, json};
 
+pub mod wire;
+
 use crate::dashboard_api::{DashboardState, profile_home, read_config_file};
 use crate::kanban_boards::{BoardError, BoardRef, open_board, select_board};
 
