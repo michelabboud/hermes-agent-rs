@@ -277,7 +277,7 @@ fn env_path_of(home: &Path) -> PathBuf {
 }
 
 /// Raw profile config as JSON (missing file = empty object).
-fn read_config_file(home: &Path) -> ApiResult<Value> {
+pub(crate) fn read_config_file(home: &Path) -> ApiResult<Value> {
     let path = config_path_of(home);
     match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => hermes_yaml::parse_yaml_to_value(&text)

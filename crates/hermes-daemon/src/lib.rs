@@ -41,6 +41,7 @@ pub mod dashboard_api_consent;
 pub mod dashboard_api_desktop_sessions;
 pub mod dashboard_api_ext;
 pub mod dashboard_api_files;
+pub mod dashboard_api_kanban;
 pub mod dashboard_api_messaging;
 pub mod dashboard_api_migrate;
 pub mod dashboard_api_models;

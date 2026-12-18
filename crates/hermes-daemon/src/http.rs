@@ -454,9 +454,11 @@ fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
 ///    itself (verified ws-ticket or a `?token=` value matching the
 ///    dashboard token) is enforced by the chat handlers, which a
 ///    browser `Authorization` header cannot reach.
-/// 4. `GET /api/model/options` requires the dashboard token even
-///    though it is a `GET`: it drives outbound provider listing
-///    requests, which a tokenless loopback `GET` must not trigger.
+/// 4. `GET /api/model/options` (and its kanban plugin twin
+///    `GET /api/plugins/kanban/model-options`) requires the
+///    dashboard token even though it is a `GET`: it drives outbound
+///    provider listing requests, which a tokenless loopback `GET`
+///    must not trigger.
 ///    Other read-only GETs stay open on loopback, like the Python
 ///    dashboard's loopback mode.
 async fn dashboard_guard(State(state): State<HttpState>, request: Request, next: Next) -> Response {
@@ -513,8 +515,10 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
     // Model options drives outbound provider requests, so the
     // token is required here even on GET (other GETs stay open
     // on loopback).
-    if path == "/api/model/options"
-        && matches!(method, Method::GET | Method::HEAD)
+    if matches!(
+        path.as_str(),
+        "/api/model/options" | "/api/plugins/kanban/model-options"
+    ) && matches!(method, Method::GET | Method::HEAD)
         && !request_token_matches(&state, &headers)
     {
         return guard_refusal(
@@ -561,6 +565,7 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .merge(crate::dashboard_api_oauth::routes())
         .merge(crate::dashboard_api_targets::routes())
         .merge(crate::dashboard_api_stubs::routes())
+        .merge(crate::dashboard_api_kanban::routes())
         .fallback(dashboard_spa)
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, dashboard_guard))
@@ -1277,5 +1282,86 @@ mod tests {
             status_line.contains(" 403 "),
             "cross-origin WS upgrade refused at guard: {status_line}"
         );
+    }
+
+    /// K01: the kanban plugin root is mounted under the dashboard
+    /// guard. The preferences GET serves the four documented keys
+    /// with their defaults when the profile has no
+    /// `dashboard.kanban` section; a non-loopback Host is refused
+    /// (403); a tokenless write to a kanban path is refused (401);
+    /// and the kanban model-options GET carries the same token rule
+    /// as `/api/model/options`.
+    #[tokio::test]
+    async fn kanban_preferences_under_dashboard_guard() {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        let state = Arc::new(RuntimeState::new(31337, dir.path().to_path_buf()));
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+        let token = state.dashboard_session_token().to_owned();
+        let cookie = format!("{DASHBOARD_TOKEN_COOKIE}={token}");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("client");
+        let config_url = format!("{base}/api/plugins/kanban/config");
+
+        // Default preferences: read-only GET, open on loopback.
+        let resp = client
+            .get(&config_url)
+            .send()
+            .await
+            .expect("kanban config transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.expect("kanban config json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "default_tenant": "",
+                "lane_by_profile": true,
+                "include_archived_by_default": false,
+                "render_markdown": true,
+            })
+        );
+
+        // Non-loopback Host: 403 before the handler (raw request).
+        let status_line = raw_status_line(
+            addr,
+            "GET /api/plugins/kanban/config HTTP/1.1\r\n\
+             Host: outside.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            status_line.contains(" 403 "),
+            "outside Host refused: {status_line}"
+        );
+
+        // Tokenless write to a kanban path: 401 at the guard.
+        let resp = client
+            .post(&config_url)
+            .body("{}")
+            .send()
+            .await
+            .expect("tokenless kanban POST transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = resp.json().await.expect("401 json");
+        assert_eq!(body["error"], "unauthorized");
+
+        // Kanban model options drives provider listing like the
+        // core model-options route: tokenless GET is refused...
+        let resp = client
+            .get(format!("{base}/api/plugins/kanban/model-options"))
+            .send()
+            .await
+            .expect("tokenless kanban model options transport");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // ...and a tokened GET passes the guard.
+        let resp = client
+            .get(format!("{base}/api/plugins/kanban/model-options"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .expect("tokened kanban model options transport");
+        assert_ne!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
 }
