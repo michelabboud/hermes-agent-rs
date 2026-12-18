@@ -26,6 +26,11 @@
 //! - [`state_meta`]: the `hermes_goals::StateMetaStore` adapter over
 //!   the `state_meta` table (atomic raw-text CAS via `run_write`),
 //!   implemented for [`StoreHolder`], plus the cloneable [`state_meta::StateMetaHolder`] newtype for `GoalStore` call sites.
+//! - [`messaging::Mailbox`]: the profile-local `messaging.db` sidecar
+//!   (durable inbox with per-chat capacity and one running turn per
+//!   chat, plus session route rotation), opened through the same
+//!   path guard and post-open identity check as the holder, with
+//!   no-follow, owner-only creation.
 //!
 //! Deferred past Wave 1 (documented at each site): the version-gated
 //! data-migration ladder's row backfills, FTS rebuild/stale-detach and
@@ -36,6 +41,7 @@
 
 pub mod auth_store;
 pub mod holder;
+pub mod messaging;
 pub mod portability;
 pub mod read_only;
 pub mod reconcile;
