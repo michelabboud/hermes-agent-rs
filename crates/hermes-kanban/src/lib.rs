@@ -79,6 +79,7 @@
 //!   proof path is [`kernel::KanbanDb::heartbeat_claim`], which
 //!   worker-identity tool wiring uses when a grant is present.
 
+pub mod board_transfer;
 pub mod dashboard_read;
 pub mod db;
 pub mod diagnostics;
