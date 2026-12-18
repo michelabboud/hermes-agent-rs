@@ -61,6 +61,7 @@ pub mod edit;
 pub mod home;
 pub mod ops;
 pub mod options;
+pub mod profiles;
 pub mod read;
 pub mod runs;
 pub mod transfer;
@@ -357,6 +358,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(transfer::routes())
         .merge(home::routes())
         .merge(options::routes())
+        .merge(profiles::routes())
 }
 
 #[cfg(test)]

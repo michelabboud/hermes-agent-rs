@@ -521,17 +521,14 @@ pub async fn get_health_idle(State(state): State<DashboardState>) -> Response {
 
 // ---- profiles --------------------------------------------------------------
 
-fn profile_row(root: &Path, name: &str) -> Value {
-    let home = if name == "default" {
-        root.to_path_buf()
-    } else {
-        root.join("profiles").join(name)
-    };
-    let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
-    let model_section = config.get("model").cloned().unwrap_or(Value::Null);
-    let (model, provider) = match &model_section {
-        Value::String(s) => (Some(s.clone()), None),
-        Value::Object(map) => (
+/// The configured `(model, provider)` of a raw profile config: a bare
+/// `model: <id>` string carries only the model; a `model:` mapping may
+/// carry both (`default`, then `model`, then `name` for the id).
+/// Absent or mistyped fields are `None`.
+pub(crate) fn profile_model_provider(config: &Value) -> (Option<String>, Option<String>) {
+    match config.get("model") {
+        Some(Value::String(s)) => (Some(s.clone()), None),
+        Some(Value::Object(map)) => (
             map.get("default")
                 .or_else(|| map.get("model"))
                 .or_else(|| map.get("name"))
@@ -542,7 +539,17 @@ fn profile_row(root: &Path, name: &str) -> Value {
                 .map(ToOwned::to_owned),
         ),
         _ => (None, None),
+    }
+}
+
+fn profile_row(root: &Path, name: &str) -> Value {
+    let home = if name == "default" {
+        root.to_path_buf()
+    } else {
+        root.join("profiles").join(name)
     };
+    let config = read_config_file(&home).unwrap_or_else(|_| json!({}));
+    let (model, provider) = profile_model_provider(&config);
     json!({
         "name": name,
         "path": home.display().to_string(),
@@ -4554,7 +4561,7 @@ pub async fn trigger_cron_job(
 
 // ---- skills ----------------------------------------------------------------
 
-fn skill_roots(state: &DashboardState, home: &Path) -> Vec<hermes_skills::SkillRoot> {
+pub(crate) fn skill_roots(state: &DashboardState, home: &Path) -> Vec<hermes_skills::SkillRoot> {
     use hermes_skills::RootTier;
     let mut roots = vec![hermes_skills::SkillRoot::new(
         home.join("skills"),
