@@ -87,6 +87,88 @@ impl<'a> SpeechConfig<'a> {
     }
 }
 
+/// Hosts a speech endpoint may never target (cloud instance metadata),
+/// matching [`crate::transport::validate_base_url`]'s refusal list.
+#[cfg(feature = "live-http")]
+const METADATA_HOSTS: [&str; 2] = ["169.254.169.254", "metadata.google.internal"];
+
+/// Validate a speech base URL (or MiniMax's complete endpoint) and
+/// return its canonical host: lowercase, no trailing dot, IPv6 without
+/// brackets. Used by the speech resolver for region and keyless-local
+/// decisions; it sends nothing.
+///
+/// Policy: an absolute `https` URL with a host; plain `http` only for
+/// loopback hosts (operator-run local servers and test fixtures); no
+/// userinfo, no fragment, no whitespace or control characters, and no
+/// query unless `allow_query` (MiniMax's complete endpoint). Error
+/// messages never repeat the URL, so a credential pasted into it cannot
+/// reach a log through this path.
+#[cfg(feature = "live-http")]
+pub fn validated_speech_host(base: &str, allow_query: bool) -> crate::Result<String> {
+    use crate::MediaError;
+
+    let invalid = |reason: &str| MediaError::InvalidArgument(format!("speech endpoint {reason}"));
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("is empty"));
+    }
+    // The URL parser silently drops tabs and newlines; refuse them instead
+    // so the string the client joins paths onto is the string validated.
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("contains whitespace or control characters"));
+    }
+    let url =
+        reqwest::Url::parse(trimmed).map_err(|_| invalid("is not an absolute http(s) URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid("must not embed credentials (userinfo)"));
+    }
+    if url.fragment().is_some() {
+        return Err(invalid("must not carry a fragment"));
+    }
+    if url.query().is_some() && !allow_query {
+        return Err(invalid("must not carry a query string"));
+    }
+    let raw_host = url.host_str().ok_or_else(|| invalid("has no host"))?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(invalid("has no host"));
+    }
+    if METADATA_HOSTS.contains(&host.as_str()) {
+        return Err(invalid("targets a cloud metadata service"));
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&host) => {}
+        "http" => {
+            return Err(invalid(
+                "must use https (plain http is allowed only for loopback hosts)",
+            ));
+        }
+        _ => return Err(invalid("must use https")),
+    }
+    Ok(host)
+}
+
+/// `localhost` (and `*.localhost`, RFC 6761) or a loopback IP literal.
+#[cfg(feature = "live-http")]
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
 fn provider_name<'a>(config: &'a Value, surface: &str) -> Option<&'a str> {
     let section = surface_object(config, surface)?;
     nonblank_str(get_ci(section, "provider"))
@@ -221,6 +303,56 @@ mod tests {
             non_string_config.stt_language("openai", Some("en")),
             Some("en".to_string())
         );
+    }
+
+    #[cfg(feature = "live-http")]
+    #[test]
+    fn speech_host_policy_and_redaction() {
+        use super::validated_speech_host;
+
+        let host = |base: &str, query: bool| validated_speech_host(base, query);
+        assert_eq!(
+            host(" https://API.OpenAI.com/v1/ ", false).unwrap(),
+            "api.openai.com"
+        );
+        assert_eq!(
+            host("https://api.minimax.io./v1/t2a_v2", false).unwrap(),
+            "api.minimax.io"
+        );
+        assert_eq!(
+            host("http://127.0.0.1:8000/v1", false).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(host("http://localhost:9000", false).unwrap(), "localhost");
+        assert_eq!(host("http://[::1]:8080/v1", false).unwrap(), "::1");
+        assert_eq!(
+            host("https://api.minimax.io/v1/t2a_v2?GroupId=g", true).unwrap(),
+            "api.minimax.io"
+        );
+
+        for (base, query, reason) in [
+            ("http://speech.example/v1", false, "https"),
+            ("http://192.168.1.5/v1", false, "https"),
+            ("ftp://speech.example/v1", false, "https"),
+            (
+                "https://user:secret-pass@speech.example/v1",
+                false,
+                "userinfo",
+            ),
+            ("https://speech.example/v1#frag", false, "fragment"),
+            ("https://speech.example/v1?token=abc", false, "query"),
+            ("https://speech.example/v1#frag", true, "fragment"),
+            ("https://speech.example/\nv1", false, "whitespace"),
+            ("https://169.254.169.254/latest", false, "metadata"),
+            ("speech.example/v1", false, "absolute"),
+            ("   ", false, "empty"),
+        ] {
+            let message = host(base, query).unwrap_err().to_string();
+            assert!(message.contains(reason), "{base:?}: {message}");
+            assert!(!message.contains("speech.example"), "{message}");
+            assert!(!message.contains("secret-pass"), "{message}");
+            assert!(!message.contains("abc"), "{message}");
+        }
     }
 
     #[test]

@@ -30,6 +30,8 @@ use hermes_llm::{
 };
 use hermes_tools::HermesToolRegistry;
 
+pub mod speech;
+
 /// `agent.max_turns` from one home's `config.yaml` (positive only;
 /// missing/invalid keeps the chat path unbounded).
 pub fn config_max_turns_at(home: &Path) -> Option<usize> {
