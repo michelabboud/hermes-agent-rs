@@ -58,6 +58,7 @@ pub mod attachments;
 pub mod aux;
 pub mod boards;
 pub mod create;
+pub mod describe;
 pub mod edit;
 pub mod estimate;
 pub mod home;

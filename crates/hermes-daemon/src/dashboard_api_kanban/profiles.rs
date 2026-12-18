@@ -26,12 +26,32 @@
 //! YAML adapter works on values, so comments in `profile.yaml` do not
 //! survive a write; keys and values do.
 //!
+//! # Automatic descriptions (K24b)
+//!
+//! `POST /profiles/{profile_name}/describe-auto` asks the `Describer`
+//! auxiliary slot (see [`super::describe`]) to write the description from
+//! the names of the profile's skills and stores it with
+//! `description_auto: true`. Its outcome is HTTP 200
+//! `{"ok", "profile", "reason", "description"}` — a refusal is a `reason`
+//! the dashboard shows inline, not an error status.
+//!
+//! A person's text is never replaced behind their back. The manual-text
+//! check runs twice: before the model is asked (so a hand-written
+//! description costs no provider call) and again inside
+//! [`write_description`], under the config write lock, after the model
+//! has answered (so an edit that landed during the call wins). The
+//! profile's location is resolved again for that write, and no lock is
+//! held while the provider is awaited. The provider call runs on its own
+//! task, so a panic in it is a scrubbed 500 rather than a dropped
+//! connection.
+//!
 //! # Failure shape
 //!
 //! Details are fixed strings. The underlying error (a path, a parser
 //! message) is logged and never sent to the client.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
@@ -39,10 +59,13 @@ use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::aux::{AuxCompleter, production_completer};
+use super::describe::{SkillSample, build_request, parse_description, sample_skill_names};
+use super::estimate::CompleterFactory;
 use super::{KResult, detail, json_body, path_params};
 use crate::dashboard_api::{
     DashboardState, profile_home, profile_model_provider, read_config_file, root_of, skill_roots,
@@ -52,6 +75,9 @@ use crate::dashboard_api::{
 const LIST_PATH: &str = "/api/plugins/kanban/profiles";
 /// Full path of the description update.
 const PROFILE_PATH: &str = "/api/plugins/kanban/profiles/{profile_name}";
+
+/// Full path of the automatic description.
+const DESCRIBE_PATH: &str = "/api/plugins/kanban/profiles/{profile_name}/describe-auto";
 
 /// The per-profile metadata file, directly under the profile home.
 const PROFILE_META_FILE: &str = "profile.yaml";
@@ -80,6 +106,18 @@ const UPDATE_FAILED_DETAIL: &str = "failed to update profile";
 const INVALID_NAME_DETAIL: &str = "invalid profile name";
 /// Detail for a description over [`MAX_DESCRIPTION_CHARS`].
 const DESCRIPTION_TOO_LONG_DETAIL: &str = "description too long";
+/// Detail for an unexpected failure of the automatic describer.
+const DESCRIBER_CRASHED_DETAIL: &str = "describer crashed";
+
+/// Reason: no such profile (or it vanished during the call).
+const REASON_NOT_FOUND: &str = "profile not found";
+/// Reason: a person's description is in the way.
+const REASON_USER_AUTHORED: &str =
+    "profile already has a user-authored description (use --overwrite to replace)";
+/// Reason: `profile.yaml` could not be written safely.
+const REASON_WRITE_FAILED: &str = "failed to write profile.yaml";
+/// Reason: the description was generated and stored.
+const REASON_DESCRIBED: &str = "described";
 
 /// One roster entry. Field names and types are the wire contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -443,11 +481,218 @@ enum WriteOutcome {
     Declined,
 }
 
-/// Every route of this group, by exact full path.
+/// Body of `POST /profiles/{profile_name}/describe-auto`.
+#[derive(Debug, Default, Deserialize)]
+struct DescribeAutoBody {
+    #[serde(default)]
+    overwrite: bool,
+}
+
+/// How a describe request ended, short of a server error.
+enum DescribeOutcome {
+    /// Refused or failed; the reason is safe to show.
+    Refused(String),
+    /// The generated text now stored in `profile.yaml`.
+    Described(String),
+}
+
+/// What the blocking half before the provider call found.
+enum Prepared {
+    Missing,
+    UserAuthored,
+    Ready(SkillSample),
+}
+
+/// A directory at `home`? Anything else (missing, a file) is "not found".
+fn profile_dir_exists(home: &Path) -> KResult<bool> {
+    match std::fs::metadata(home) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            eprintln!(
+                "hermes-agent dashboard: kanban describe: stat profile directory failed: {e}"
+            );
+            Err(detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                DESCRIBER_CRASHED_DETAIL,
+            ))
+        }
+    }
+}
+
+/// Resolve a profile name to its home. `Ok(None)` is "no such profile";
+/// any other refusal is logged by status only (its text can carry a
+/// path) and becomes the scrubbed 500.
+fn resolve_profile_home(state: &DashboardState, name: &str) -> KResult<Option<std::path::PathBuf>> {
+    if name == CURRENT_ALIAS {
+        return Ok(None);
+    }
+    match profile_home(state, Some(name)) {
+        Ok(home) => Ok(profile_dir_exists(&home)?.then_some(home)),
+        Err(refusal) if refusal.status() == StatusCode::NOT_FOUND => Ok(None),
+        Err(refusal) => {
+            eprintln!(
+                "hermes-agent dashboard: kanban describe: profile '{name}' refused ({})",
+                refusal.status()
+            );
+            Err(detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                DESCRIBER_CRASHED_DETAIL,
+            ))
+        }
+    }
+}
+
+/// The skill names a profile's roots discover. A failed scan is logged
+/// and reads as no skills: the description then says so plainly.
+fn skill_names(state: &DashboardState, home: &Path) -> SkillSample {
+    let names: Vec<String> = match hermes_skills::discover_skills(&skill_roots(state, home)) {
+        Ok(report) => report.entries.into_iter().map(|entry| entry.name).collect(),
+        Err(e) => {
+            eprintln!("hermes-agent dashboard: kanban describe: skill scan failed: {e}");
+            Vec::new()
+        }
+    };
+    sample_skill_names(names)
+}
+
+/// Everything that happens for one describe request. No lock is held
+/// across the provider await: the config write lock lives only inside
+/// [`write_description`].
+async fn describe_flow(
+    state: &DashboardState,
+    factory: &CompleterFactory,
+    name: &str,
+    overwrite: bool,
+) -> KResult<DescribeOutcome> {
+    let refused = |reason: &str| Ok(DescribeOutcome::Refused(reason.to_owned()));
+
+    // Before the provider: is there a profile, is a person's text in the
+    // way, and what skills does it have?
+    let prepare_state = state.clone();
+    let prepare_name = name.to_owned();
+    let prepared = run_blocking(DESCRIBER_CRASHED_DETAIL, move || {
+        let Some(home) = resolve_profile_home(&prepare_state, &prepare_name)? else {
+            return Ok(Prepared::Missing);
+        };
+        if !overwrite {
+            let meta = read_profile_meta(&home);
+            if !meta.description.trim().is_empty() && !meta.description_auto {
+                return Ok(Prepared::UserAuthored);
+            }
+        }
+        Ok(Prepared::Ready(skill_names(&prepare_state, &home)))
+    })
+    .await?;
+    let sample = match prepared {
+        Prepared::Missing => return refused(REASON_NOT_FOUND),
+        Prepared::UserAuthored => return refused(REASON_USER_AUTHORED),
+        Prepared::Ready(sample) => sample,
+    };
+
+    // The provider call, on its own task so a panic is a JoinError.
+    let completer: AuxCompleter = factory(profile_home(state, None).map_err(|refusal| {
+        eprintln!(
+            "hermes-agent dashboard: kanban describe: serving profile refused ({})",
+            refusal.status()
+        );
+        detail(StatusCode::INTERNAL_SERVER_ERROR, DESCRIBER_CRASHED_DETAIL)
+    })?);
+    let request = build_request(name, &sample);
+    let reply = match tokio::spawn(async move { completer(request).await }).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(reason)) => return refused(&reason),
+        Err(join_error) => {
+            eprintln!(
+                "hermes-agent dashboard: kanban describe: completion task failed: {join_error}"
+            );
+            return Err(detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                DESCRIBER_CRASHED_DETAIL,
+            ));
+        }
+    };
+    let description = match parse_description(&reply.text) {
+        Ok(description) => description,
+        Err(reason) => return refused(reason),
+    };
+
+    // After the provider: resolve the profile again (it may have been
+    // deleted or renamed meanwhile) and let `write_description` recheck
+    // the manual text under the lock.
+    let write_state = state.clone();
+    let write_name = name.to_owned();
+    run_blocking(DESCRIBER_CRASHED_DETAIL, move || {
+        let Some(home) = resolve_profile_home(&write_state, &write_name)? else {
+            return Ok(DescribeOutcome::Refused(REASON_NOT_FOUND.to_owned()));
+        };
+        Ok(
+            match write_description(&home, &description, true, overwrite) {
+                Ok(true) => DescribeOutcome::Described(description),
+                Ok(false) => DescribeOutcome::Refused(REASON_USER_AUTHORED.to_owned()),
+                // `write_description` already logged the cause.
+                Err(_) => DescribeOutcome::Refused(REASON_WRITE_FAILED.to_owned()),
+            },
+        )
+    })
+    .await
+}
+
+/// `POST /profiles/{profile_name}/describe-auto`.
+async fn describe_auto(
+    state: DashboardState,
+    factory: CompleterFactory,
+    path: Result<AxPath<String>, PathRejection>,
+    body: Result<Json<DescribeAutoBody>, JsonRejection>,
+) -> Response {
+    let raw_name = match path_params(path) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let body = match json_body(body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let name = match normalize_profile_name(&raw_name) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    match describe_flow(&state, &factory, &name, body.overwrite).await {
+        Ok(DescribeOutcome::Described(description)) => Json(json!({
+            "ok": true, "profile": name, "reason": REASON_DESCRIBED, "description": description,
+        }))
+        .into_response(),
+        Ok(DescribeOutcome::Refused(reason)) => Json(json!({
+            "ok": false, "profile": name, "reason": reason, "description": null,
+        }))
+        .into_response(),
+        Err(response) => response,
+    }
+}
+
+/// Every route of this group, by exact full path, backed by the live
+/// auxiliary client.
 pub fn routes() -> Router<DashboardState> {
+    routes_with(Arc::new(production_completer))
+}
+
+/// Every route of this group with `factory` choosing the completer the
+/// describer uses (tests inject a mock; nothing here reaches a provider
+/// otherwise).
+pub(crate) fn routes_with(factory: CompleterFactory) -> Router<DashboardState> {
     Router::new()
         .route(LIST_PATH, get(list_profiles))
         .route(PROFILE_PATH, patch(patch_profile))
+        .route(
+            DESCRIBE_PATH,
+            post(
+                move |State(state): State<DashboardState>,
+                      path: Result<AxPath<String>, PathRejection>,
+                      body: Result<Json<DescribeAutoBody>, JsonRejection>| {
+                    describe_auto(state, factory.clone(), path, body)
+                },
+            ),
+        )
 }
 
 #[cfg(test)]
@@ -779,6 +1024,251 @@ mod tests {
             let (_, body, _) = dash.get("/profiles", true).await;
             assert_eq!(row(&body, "linked")["description"], "");
         }
+    }
+
+    /// A side effect run while the "provider call" is in flight.
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    /// What the injected completion saw, what it answers, and an optional
+    /// side effect that runs while the "provider call" is in flight.
+    #[derive(Clone)]
+    struct DescribeMock {
+        calls: Arc<std::sync::Mutex<Vec<crate::dashboard_api_kanban::aux::AuxRequest>>>,
+        answer: Arc<std::sync::Mutex<Result<String, String>>>,
+        during_call: Arc<std::sync::Mutex<Option<Hook>>>,
+    }
+
+    impl DescribeMock {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+                answer: Arc::new(std::sync::Mutex::new(Ok(String::new()))),
+                during_call: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        fn answer(&self, answer: Result<&str, &str>) {
+            *self.answer.lock().expect("answer lock") =
+                answer.map(str::to_owned).map_err(str::to_owned);
+        }
+
+        fn during_call(&self, hook: impl Fn() + Send + Sync + 'static) {
+            *self.during_call.lock().expect("hook lock") = Some(Arc::new(hook));
+        }
+
+        fn calls(&self) -> Vec<crate::dashboard_api_kanban::aux::AuxRequest> {
+            self.calls.lock().expect("calls lock").clone()
+        }
+
+        fn factory(&self) -> crate::dashboard_api_kanban::estimate::CompleterFactory {
+            let mock = self.clone();
+            Arc::new(move |_home| {
+                let mock = mock.clone();
+                Arc::new(
+                    move |request: crate::dashboard_api_kanban::aux::AuxRequest| {
+                        mock.calls.lock().expect("calls lock").push(request);
+                        let hook = mock.during_call.lock().expect("hook lock").clone();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                        let answer = mock.answer.lock().expect("answer lock").clone();
+                        Box::pin(async move {
+                            answer.map(|text| crate::dashboard_api_kanban::aux::AuxReply {
+                                text,
+                                model: Some("describer-model".to_owned()),
+                            })
+                        })
+                    },
+                )
+            })
+        }
+    }
+
+    async fn serve_describe(home: &Path, mock: &DescribeMock) -> String {
+        let state: crate::dashboard_api::DashboardState =
+            Arc::new(RuntimeState::new(31337, home.to_path_buf()));
+        let app = super::routes_with(mock.factory()).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/api/plugins/kanban")
+    }
+
+    async fn describe(base: &str, profile: &str, body: Value) -> (u16, Value) {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/profiles/{profile}/describe-auto"))
+            .json(&body)
+            .send()
+            .await
+            .expect("transport");
+        let status = response.status().as_u16();
+        (
+            status,
+            response.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    }
+
+    const MANUAL_REFUSAL: &str =
+        "profile already has a user-authored description (use --overwrite to replace)";
+
+    #[tokio::test]
+    async fn auto_profile_describe_respects_manual_race() {
+        let home = fixture();
+        let root = home.path();
+        // A skill body and a profile `.env` that must never reach the prompt.
+        write(
+            &root.join("profiles/alpha/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill\n---\nSKILL-BODY-MARKER\n",
+        );
+        let mock = DescribeMock::new();
+        let base = serve_describe(root, &mock).await;
+
+        // ---- missing profile: inline reason, no call ----------------------
+        let (status, body) = describe(&base, "ghost", json!({})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"ok": false, "profile": "ghost", "reason": "profile not found",
+                   "description": null})
+        );
+        assert!(mock.calls().is_empty());
+
+        // ---- (1) manual text preexisting, overwrite=false: skipped --------
+        let beta = root.join("profiles/beta");
+        write(
+            &beta.join("profile.yaml"),
+            "description: typed by hand\ndescription_auto: false\n",
+        );
+        mock.answer(Ok("{\"description\": \"generated\"}"));
+        let (status, body) = describe(&base, "beta", json!({})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"ok": false, "profile": "beta", "reason": MANUAL_REFUSAL,
+                   "description": null})
+        );
+        assert!(mock.calls().is_empty(), "transport reached for manual text");
+        assert_eq!(
+            read_yaml(&beta.join("profile.yaml"))["description"],
+            "typed by hand"
+        );
+
+        // ---- (2) a manual edit lands while the model call is in flight ----
+        let gamma = root.join("profiles/gamma");
+        std::fs::create_dir_all(&gamma).expect("gamma dir");
+        let racing_path = gamma.join("profile.yaml");
+        let racing = racing_path.clone();
+        mock.during_call(move || {
+            std::fs::write(
+                &racing,
+                "description: edited mid-flight\ndescription_auto: false\n",
+            )
+            .expect("simulated concurrent edit");
+        });
+        mock.answer(Ok("{\"description\": \"generated\"}"));
+        let (status, body) = describe(&base, "gamma", json!({})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"ok": false, "profile": "gamma", "reason": MANUAL_REFUSAL,
+                   "description": null})
+        );
+        assert_eq!(mock.calls().len(), 1);
+        let on_disk = read_yaml(&racing_path);
+        assert_eq!(on_disk["description"], "edited mid-flight");
+        assert_eq!(on_disk["description_auto"], false);
+        // With overwrite=true the same race is allowed to replace it.
+        let (status, body) = describe(&base, "gamma", json!({"overwrite": true})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"ok": true, "profile": "gamma", "reason": "described",
+                   "description": "generated"})
+        );
+        let on_disk = read_yaml(&racing_path);
+        assert_eq!(on_disk["description"], "generated");
+        assert_eq!(on_disk["description_auto"], true);
+        *mock.during_call.lock().expect("hook lock") = None;
+
+        // ---- (3) truncated / malformed JSON: reason, nothing persisted ----
+        let delta = root.join("profiles/delta");
+        std::fs::create_dir_all(&delta).expect("delta dir");
+        mock.answer(Ok("{\"description\": \"A profile for"));
+        let (status, body) = describe(&base, "delta", json!({})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"ok": false, "profile": "delta",
+                   "reason": "LLM returned malformed/truncated JSON response",
+                   "description": null})
+        );
+        assert!(!delta.join("profile.yaml").exists(), "nothing persisted");
+        // Aux refusals surface as their sanitized reason.
+        mock.answer(Err("auxiliary client unavailable"));
+        let (_, body) = describe(&base, "delta", json!({})).await;
+        assert_eq!(body["reason"], "auxiliary client unavailable");
+        assert_eq!(body["ok"], false);
+        assert!(!delta.join("profile.yaml").exists());
+
+        // ---- (4) valid reply: capped at 280, auto flag persisted ----------
+        let long = "w".repeat(400);
+        mock.answer(Ok(&format!("{{\"description\": \"  {long}  \"}}")));
+        let before = mock.calls().len();
+        let (status, body) = describe(&base, "alpha", json!({"overwrite": false})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["profile"], "alpha");
+        assert_eq!(body["reason"], "described");
+        let capped = "w".repeat(280);
+        assert_eq!(body["description"], capped);
+        let on_disk = read_yaml(&root.join("profiles/alpha/profile.yaml"));
+        assert_eq!(on_disk["description"], capped);
+        assert_eq!(on_disk["description_auto"], true);
+        assert_eq!(on_disk["display_name"], "Alpha", "foreign keys survive");
+
+        // The request: describer slot, fixed sampling, names only.
+        let request = mock.calls()[before].clone();
+        assert_eq!(
+            request.slot,
+            crate::dashboard_api_kanban::aux::AuxSlot::Describer
+        );
+        assert_eq!(request.temperature, 0.3);
+        assert_eq!(request.max_tokens, 400);
+        assert_eq!(request.timeout, std::time::Duration::from_secs(60));
+        assert!(request.user.contains("demo"), "{}", request.user);
+        let sent = format!("{}\n{}", request.system, request.user);
+        for forbidden in ["SKILL-BODY-MARKER", "A demo skill", FAKE_KEY] {
+            assert!(!sent.contains(forbidden), "{forbidden} reached the prompt");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_profile_describe_crash_is_scrubbed_500() {
+        let home = fixture();
+        let mock = DescribeMock::new();
+        mock.during_call(|| panic!("boom /secret/path sk-LEAK"));
+        let base = serve_describe(home.path(), &mock).await;
+        let response = reqwest::Client::new()
+            .post(format!("{base}/profiles/beta/describe-auto"))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("transport");
+        assert_eq!(response.status().as_u16(), 500);
+        let text = response.text().await.expect("body");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).expect("json"),
+            json!({"detail": "describer crashed"})
+        );
+        assert!(
+            !text.contains("boom") && !text.contains("sk-LEAK"),
+            "{text}"
+        );
+        assert!(!home.path().join("profiles/beta/profile.yaml").exists());
     }
 
     #[test]
