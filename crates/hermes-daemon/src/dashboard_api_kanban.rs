@@ -52,6 +52,7 @@ use axum::routing::get;
 use hermes_kanban::{KanbanDb, KanbanError};
 use serde_json::{Map, Value, json};
 
+pub mod attachments;
 pub mod boards;
 pub mod create;
 pub mod edit;
@@ -323,6 +324,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(create::routes())
         .merge(edit::routes())
         .merge(runs::routes())
+        .merge(attachments::routes())
 }
 
 #[cfg(test)]

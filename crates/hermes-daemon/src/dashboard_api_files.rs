@@ -610,7 +610,11 @@ fn read_regular_file(target: &Path, cap: u64) -> ApiResult<Vec<u8>> {
     })
 }
 
-fn content_disposition(filename: &str) -> String {
+/// `Content-Disposition: attachment` value with the filename in the
+/// RFC 5987 `filename*=UTF-8''` form (every byte outside
+/// `[A-Za-z0-9._-]` percent-encoded). Shared with the kanban
+/// attachment download.
+pub(crate) fn content_disposition(filename: &str) -> String {
     let mut quoted = String::with_capacity(filename.len());
     for byte in filename.bytes() {
         match byte {
@@ -621,6 +625,246 @@ fn content_disposition(filename: &str) -> String {
         }
     }
     format!("attachment; filename*=UTF-8''{quoted}")
+}
+
+// ---- Confined blob access (shared with kanban attachments) -------------------
+
+/// Why a confined blob could not be read or removed.
+#[derive(Debug)]
+pub(crate) enum ConfinedFileError {
+    /// The path is relative, lies outside the root, holds a `.`/`..`
+    /// or NUL, crosses a symlink or non-directory ancestor, or names
+    /// something other than a regular file (a symlink included).
+    Unavailable,
+    /// The path is confined but nothing exists at it (or at one of its
+    /// directories).
+    Missing,
+    /// The regular file is larger than the caller's cap.
+    TooLarge,
+    /// Any other filesystem failure.
+    Io(std::io::Error),
+}
+
+/// Split `target` into its parent directory and leaf name when it is
+/// an absolute path strictly below the absolute `root` and every
+/// component below the root is a plain name. Purely lexical: the
+/// filesystem walk that follows refuses symlinks on its own.
+fn confined_split(root: &Path, target: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    if !root.is_absolute()
+        || !target.is_absolute()
+        || target.as_os_str().as_encoded_bytes().contains(&0)
+        || root
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return None;
+    }
+    let below = target.strip_prefix(root).ok()?;
+    if below.as_os_str().is_empty()
+        || !below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let leaf = target.file_name()?.to_os_string();
+    Some((target.parent()?.to_path_buf(), leaf))
+}
+
+#[cfg(unix)]
+fn confined_walk_error(e: std::io::Error) -> ConfinedFileError {
+    match e.raw_os_error() {
+        Some(libc::ELOOP | libc::ENOTDIR) => ConfinedFileError::Unavailable,
+        Some(libc::ENOENT) => ConfinedFileError::Missing,
+        _ => ConfinedFileError::Io(e),
+    }
+}
+
+/// Pin `parent` by descriptor from `/`, one `O_NOFOLLOW` directory
+/// open per component relative to the one before (the upload
+/// service's walk, read-only: nothing is created). A symlinked or
+/// replaced ancestor can never redirect a later step.
+#[cfg(unix)]
+fn open_confined_parent(
+    _root: &Path,
+    parent: &Path,
+) -> Result<UploadsDirHandle, ConfinedFileError> {
+    use std::os::unix::{ffi::OsStrExt as _, io::AsRawFd as _};
+    let mut current = open_uploads_dir_handle(Path::new("/")).map_err(ConfinedFileError::Io)?;
+    for component in parent.components().skip(1) {
+        let Component::Normal(part) = component else {
+            return Err(ConfinedFileError::Unavailable);
+        };
+        let part =
+            std::ffi::CString::new(part.as_bytes()).map_err(|_| ConfinedFileError::Unavailable)?;
+        current = open_upload_dir_at(current.as_raw_fd(), &part).map_err(confined_walk_error)?;
+    }
+    Ok(current)
+}
+
+/// Non-Unix: the upload service's pinned-parent opener, read-only.
+#[cfg(not(unix))]
+fn open_confined_parent(root: &Path, parent: &Path) -> Result<UploadsDirHandle, ConfinedFileError> {
+    match std::fs::symlink_metadata(parent) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfinedFileError::Missing);
+        }
+        Err(e) => return Err(ConfinedFileError::Io(e)),
+        Ok(meta) if !meta.is_dir() => return Err(ConfinedFileError::Unavailable),
+        Ok(_) => {}
+    }
+    open_pinned_upload_parent(root, parent, None, |_| {}).map_err(|response| {
+        match response.status() {
+            StatusCode::FORBIDDEN => ConfinedFileError::Unavailable,
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => ConfinedFileError::Missing,
+            status => ConfinedFileError::Io(std::io::Error::other(format!(
+                "could not pin the blob directory (status {status})"
+            ))),
+        }
+    })
+}
+
+/// Leaf kind relative to the pinned parent, never following a symlink:
+/// `Ok(())` for a regular file.
+#[cfg(unix)]
+fn confined_leaf_is_regular(
+    dir: &UploadsDirHandle,
+    leaf: &std::ffi::CStr,
+) -> Result<(), ConfinedFileError> {
+    use std::os::unix::io::AsRawFd as _;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(confined_walk_error(std::io::Error::last_os_error()));
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(ConfinedFileError::Unavailable);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_confined_leaf(root: &Path, target: &Path) -> Result<std::fs::File, ConfinedFileError> {
+    use std::os::unix::{ffi::OsStrExt as _, io::AsRawFd as _, io::FromRawFd as _};
+    let (parent, leaf) = confined_split(root, target).ok_or(ConfinedFileError::Unavailable)?;
+    let dir = open_confined_parent(root, &parent)?;
+    let leaf =
+        std::ffi::CString::new(leaf.as_bytes()).map_err(|_| ConfinedFileError::Unavailable)?;
+    // Refuse a FIFO, device or socket before opening it at all.
+    confined_leaf_is_regular(&dir, &leaf)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )
+    };
+    if fd < 0 {
+        return Err(confined_walk_error(std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Non-Unix: pathname checks after pinning the parent; the leaf must
+/// not be a symlink or reparse point (`symlink_metadata`).
+#[cfg(not(unix))]
+fn open_confined_leaf(root: &Path, target: &Path) -> Result<std::fs::File, ConfinedFileError> {
+    let (parent, leaf) = confined_split(root, target).ok_or(ConfinedFileError::Unavailable)?;
+    let _dir = open_confined_parent(root, &parent)?;
+    let path = parent.join(leaf);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ConfinedFileError::Missing),
+        Err(e) => Err(ConfinedFileError::Io(e)),
+        Ok(meta) if !meta.is_file() => Err(ConfinedFileError::Unavailable),
+        Ok(_) => std::fs::File::open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ConfinedFileError::Missing,
+            _ => ConfinedFileError::Io(e),
+        }),
+    }
+}
+
+/// Read the regular file at `target`, which must lie strictly below
+/// the absolute `root`, from the handle opened through pinned
+/// ancestors (never following a symlink). The size check runs on the
+/// opened handle and again on the bytes read, so a file that grows
+/// past `cap` meanwhile is still refused.
+pub(crate) fn read_confined_file(
+    root: &Path,
+    target: &Path,
+    cap: u64,
+) -> Result<Vec<u8>, ConfinedFileError> {
+    let file = open_confined_leaf(root, target)?;
+    let meta = file.metadata().map_err(ConfinedFileError::Io)?;
+    if !meta.is_file() {
+        return Err(ConfinedFileError::Unavailable);
+    }
+    if meta.len() > cap {
+        return Err(ConfinedFileError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(ConfinedFileError::Io)?;
+    if bytes.len() as u64 > cap {
+        return Err(ConfinedFileError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Unlink the regular file at `target` (strictly below the absolute
+/// `root`) through its pinned parent. `Ok(false)` when it is already
+/// gone; a symlink or any other non-regular entry is refused, never
+/// removed.
+pub(crate) fn remove_confined_file(root: &Path, target: &Path) -> Result<bool, ConfinedFileError> {
+    let (parent, leaf) = confined_split(root, target).ok_or(ConfinedFileError::Unavailable)?;
+    let dir = match open_confined_parent(root, &parent) {
+        Err(ConfinedFileError::Missing) => return Ok(false),
+        other => other?,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::{ffi::OsStrExt as _, io::AsRawFd as _};
+        let leaf =
+            std::ffi::CString::new(leaf.as_bytes()).map_err(|_| ConfinedFileError::Unavailable)?;
+        match confined_leaf_is_regular(&dir, &leaf) {
+            Err(ConfinedFileError::Missing) => return Ok(false),
+            other => other?,
+        }
+        // `unlinkat` never follows the leaf: should it be swapped for a
+        // symlink after the check, the link itself (inside the pinned
+        // directory) is what goes.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(ConfinedFileError::Io(e));
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _pinned = dir;
+        let path = parent.join(leaf);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(ConfinedFileError::Io(e)),
+            Ok(meta) if !meta.is_file() => return Err(ConfinedFileError::Unavailable),
+            Ok(_) => {}
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(ConfinedFileError::Io(e)),
+        }
+    }
 }
 
 fn download_response(target: &Path, bytes: Vec<u8>) -> Response {
