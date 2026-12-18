@@ -27,6 +27,9 @@
 //!   under the exclusive prefix lock before it stages anything;
 //! - `--rollback` has no HTTP path at all.
 //!
+//! Uninstall (I14a): `uninstall` previews by default and mutates only
+//! with `--yes`; see [`uninstall_with`].
+//!
 //! Restarts (I13a): changing the selection alone leaves running login
 //! services on their old binaries. Under the prefix lock, before the
 //! selection changes, the owned services running this prefix's stable
@@ -47,7 +50,8 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_installer::managed::{
-    ManagedInstall, Selection, launcher_path, managed_prefix, read_selection,
+    ManagedInstall, OWNER_MARKER, Selection, launcher_path, managed_prefix, preview_remove,
+    read_selection, retained_entries,
 };
 use hermes_installer::manifest::is_sha256_hex;
 use hermes_installer::release::{ReleaseOffer, fetch_bundle, latest_release, native_target};
@@ -136,6 +140,26 @@ impl ServiceRestarts for HostServices {
 
     async fn restart(&self, snapshot: &OwnedServiceSnapshot, expected: &str) -> Result<(), String> {
         native_service::restart_owned_services(snapshot, expected).await
+    }
+}
+
+/// The owned login services an uninstall removes; a seam so the flow
+/// runs against a scripted service manager.
+trait ServiceRemoval {
+    /// The owned services of `prefix` (the group whose receipt names its
+    /// exact stable launcher), or `None` when there are none.
+    fn owned(&self, prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String>;
+    /// Uninstall exactly that group.
+    fn uninstall(&self, snapshot: &OwnedServiceSnapshot) -> Result<(), String>;
+}
+
+impl ServiceRemoval for HostServices {
+    fn owned(&self, prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String> {
+        native_service::owned_service_removal_snapshot(prefix)
+    }
+
+    fn uninstall(&self, snapshot: &OwnedServiceSnapshot) -> Result<(), String> {
+        native_service::uninstall_owned_services(snapshot)
     }
 }
 
@@ -494,6 +518,268 @@ fn run_install(
     emit(
         out,
         &format!("Add this directory to PATH: {}", bin.display()),
+    )
+}
+
+/// The line that ends an `uninstall` preview.
+const UNINSTALL_RUN_LINE: &str = "Run hermes-agent uninstall --yes to remove these files";
+
+/// Everything one `uninstall` run is asked to do.
+struct UninstallRequest<'a> {
+    /// `--prefix`, when given.
+    prefix: Option<&'a Path>,
+    /// `--yes`: without it the run only previews.
+    yes: bool,
+    /// The running executable, which names its own managed prefix.
+    exe: &'a Path,
+    /// Environment lookup for the default prefix.
+    env: &'a dyn Fn(&str) -> Option<OsString>,
+    /// The effective Hermes root (user data) of the invoking profile.
+    data_root: &'a Path,
+    /// Windows cannot delete a running executable.
+    windows: bool,
+}
+
+/// `hermes-agent uninstall [--prefix PATH] [--yes]`.
+pub(crate) fn uninstall_command(prefix: Option<&Path>, yes: bool, profile: &str) -> ExitCode {
+    let fail = |error: String| {
+        eprintln!("hermes-agent uninstall: {error}");
+        ExitCode::FAILURE
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => return fail(format!("cannot locate the running executable: {error}")),
+    };
+    let resolver = super::HomeResolver::<super::ProcessEnv>::process();
+    let paths = match super::effective_profile_paths(&resolver, profile) {
+        Ok(paths) => paths,
+        Err(error) => return fail(error),
+    };
+    let env = |key: &str| std::env::var_os(key);
+    let request = UninstallRequest {
+        prefix,
+        yes,
+        exe: &exe,
+        env: &env,
+        data_root: &paths.root,
+        windows: cfg!(windows),
+    };
+    match uninstall_with(&HostServices, &request, &mut std::io::stdout()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(error),
+    }
+}
+
+/// The prefix an uninstall acts on: `--prefix`, else the managed prefix
+/// of the running executable, else the default. A managed layout that
+/// fails validation is an error, never a fallback to the default.
+fn uninstall_prefix(request: &UninstallRequest<'_>) -> Result<PathBuf, String> {
+    if let Some(prefix) = request.prefix {
+        if !prefix.is_absolute() {
+            return Err(format!(
+                "--prefix {} must be an absolute path",
+                prefix.display()
+            ));
+        }
+        return Ok(prefix.to_path_buf());
+    }
+    match managed_prefix(request.exe) {
+        Ok(Some(prefix)) => Ok(prefix),
+        Ok(None) => default_prefix(request.windows, request.env),
+        Err(error) => Err(format!("managed installation is not usable: {error}")),
+    }
+}
+
+/// True when `prefix` carries the owner marker: only then is it ours to
+/// preview or lock. A missing prefix, a source checkout and any other
+/// directory without the marker are not, and are never touched.
+fn has_owner_marker(prefix: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(prefix.join(OWNER_MARKER)) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(format!("cannot inspect {}: {error}", prefix.display())),
+    }
+}
+
+/// Whether `exe` runs from inside `prefix`. Unresolvable paths count as
+/// inside: the caller only uses this to refuse.
+fn exe_inside_prefix(exe: &Path, prefix: &Path) -> bool {
+    match (std::fs::canonicalize(exe), std::fs::canonicalize(prefix)) {
+        (Ok(exe), Ok(prefix)) => exe.starts_with(prefix),
+        _ => true,
+    }
+}
+
+/// `uninstall`: preview, or remove with `--yes`.
+///
+/// Without `--yes` it prints what would go and changes nothing: it takes
+/// no lock and touches no registration. With `--yes`, and only for a
+/// prefix that already carries the owner marker, under the prefix lock:
+///
+/// 1. the owned service group — the units whose receipt names this
+///    prefix's exact stable launcher, identified and uninstalled with
+///    the home root recorded in that receipt — is removed first, and a
+///    manager failure stops here with the payload untouched;
+/// 2. a gateway that still holds the lock of the recorded home or of
+///    the effective root refuses the removal;
+/// 3. only then the proven-owned payload goes
+///    ([`ManagedInstall::remove`]); user data and units of other
+///    installs are never touched.
+fn uninstall_with<S: ServiceRemoval>(
+    services: &S,
+    request: &UninstallRequest<'_>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let prefix = uninstall_prefix(request)?;
+    if !has_owner_marker(&prefix)? {
+        return Err(format!(
+            "no managed Hermes Agent installation found at {}; nothing was removed (a source checkout is never touched)",
+            prefix.display()
+        ));
+    }
+    // Read-only: refuses a prefix that is not ours, a link below it, or an
+    // owned file whose bytes changed, before anything else happens.
+    let files = preview_remove(&prefix, request.data_root).map_err(|error| error.to_string())?;
+    if !request.yes {
+        return preview(services, request, &prefix, &files, out);
+    }
+    if request.windows && exe_inside_prefix(request.exe, &prefix) {
+        return Err(format!(
+            "this executable runs from inside {prefix}, and Windows cannot delete a running program; run install.ps1 -Uninstall -Prefix {prefix} from outside that directory",
+            prefix = prefix.display()
+        ));
+    }
+
+    let install =
+        ManagedInstall::lock(&prefix, request.data_root).map_err(|error| error.to_string())?;
+    let prefix = install.prefix().to_path_buf();
+    // Identified under the lock, so no update changes the answer.
+    let group = services.owned(&prefix)?;
+    let home = group
+        .as_ref()
+        .map_or(request.data_root, OwnedServiceSnapshot::home)
+        .to_path_buf();
+    let mut homes = vec![home.clone()];
+    if home != request.data_root {
+        homes.push(request.data_root.to_path_buf());
+        // The recorded home must not overlap the prefix either.
+        preview_remove(&prefix, &home).map_err(|error| error.to_string())?;
+    }
+    // Everything the removal will refuse, refused before the first side
+    // effect: the payload is checked again under the lock.
+    preview_remove(&prefix, request.data_root).map_err(|error| error.to_string())?;
+
+    // A gateway nothing of ours runs is a foreground one: refuse now,
+    // before any service is touched. A running owned service holds the
+    // lock itself and is checked after it is uninstalled.
+    if group.as_ref().is_none_or(OwnedServiceSnapshot::is_idle)
+        && let Some(busy) = active_gateway_home(&homes)
+    {
+        return Err(gateway_running(busy, false));
+    }
+    if let Some(group) = &group {
+        services.uninstall(group).map_err(|error| {
+            format!(
+                "could not uninstall the login services: {error}; the Hermes Agent files in {} were not touched",
+                prefix.display()
+            )
+        })?;
+    }
+    if let Some(busy) = active_gateway_home(&homes) {
+        return Err(gateway_running(busy, group.is_some()));
+    }
+
+    install.remove().map_err(|error| error.to_string())?;
+    for kept in retained_entries(&prefix).map_err(|error| error.to_string())? {
+        emit(
+            out,
+            &format!("Kept {} (Hermes Agent did not install it)", kept.display()),
+        )?;
+    }
+    emit(
+        out,
+        &format!(
+            "Removed Hermes Agent binaries. User data remains at {}.",
+            home.display()
+        ),
+    )
+}
+
+/// The `uninstall` preview: the files, a note when login services would
+/// go too, and the run line last. Read-only.
+fn preview<S: ServiceRemoval>(
+    services: &S,
+    request: &UninstallRequest<'_>,
+    prefix: &Path,
+    files: &[PathBuf],
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    emit(
+        out,
+        &format!(
+            "Hermes Agent files that would be removed from {}:",
+            prefix.display()
+        ),
+    )?;
+    for file in files {
+        emit(out, &format!("  {}", file.display()))?;
+    }
+    match services.owned(prefix) {
+        Ok(Some(group)) => emit(
+            out,
+            &format!(
+                "The login services installed for {} would be uninstalled first.",
+                group.home().display()
+            ),
+        )?,
+        Ok(None) => {}
+        Err(error) => emit(
+            out,
+            &format!("Login services could not be inspected: {error}"),
+        )?,
+    }
+    emit(
+        out,
+        &format!(
+            "User data under {} is not removed.",
+            request.data_root.display()
+        ),
+    )?;
+    if let Some(explicit) = request.prefix {
+        emit(
+            out,
+            &format!("Add --prefix {} to the command below.", explicit.display()),
+        )?;
+    }
+    emit(out, UNINSTALL_RUN_LINE)
+}
+
+/// The first of `homes` whose gateway lock some process holds.
+fn active_gateway_home(homes: &[PathBuf]) -> Option<&Path> {
+    homes
+        .iter()
+        .map(PathBuf::as_path)
+        .find(|home| hermes_daemon::pid_lock::is_lock_active(home))
+}
+
+/// The refusal for a gateway that still runs. `services_removed` says
+/// whether the login services were already uninstalled.
+fn gateway_running(home: &Path, services_removed: bool) -> String {
+    let state = if services_removed {
+        "the login services were uninstalled, but the Hermes Agent files are untouched"
+    } else {
+        "nothing was changed"
+    };
+    format!(
+        "a Hermes gateway is still running for {} (it holds the gateway lock); {state}. Stop it with hermes-agent gateway stop, then run uninstall again",
+        home.display()
     )
 }
 
@@ -990,7 +1276,9 @@ mod tests {
         use super::super::*;
         use crate::native_service::{self, OwnedServiceSnapshot, RestartPolicy, UnixPlatform};
         use hermes_installer::extract::{BundleEntry, write_bundle_zip};
-        use hermes_installer::managed::{SELECTION_NAME, Selection};
+        use hermes_installer::managed::{
+            SELECTION_NAME, Selection, generation_path, preview_remove,
+        };
         use hermes_installer::manifest::{BundleManifest, ManifestFile};
         use hermes_installer::service_files::ServiceFiles;
         use hermes_installer::service_manager::{Manager, ManagerOutput};
@@ -1064,6 +1352,12 @@ mod tests {
             version: String,
             faults: Faults,
             gateway_restarts: u32,
+            /// The manager verb (`stop`, `disable`, ...) that exits 1.
+            manager_fail: Option<&'static str>,
+            /// Whether the stable launcher still existed at each `stop`.
+            launcher_at_stop: Vec<bool>,
+            /// The directory the owned unit files live in.
+            units_dir: PathBuf,
             calls: Vec<String>,
             health_requests: Vec<String>,
         }
@@ -1157,6 +1451,41 @@ mod tests {
                         let code = world.restart(unit);
                         output(code, String::new())
                     }
+                    (
+                        "systemctl",
+                        [
+                            "--user",
+                            verb @ ("stop" | "disable" | "daemon-reload"),
+                            names @ ..,
+                        ],
+                    ) => {
+                        if world.manager_fail == Some(*verb) {
+                            return output(1, String::new());
+                        }
+                        match *verb {
+                            "stop" => {
+                                let present = launcher_path(&world.prefix).is_file();
+                                world.launcher_at_stop.push(present);
+                                for name in names {
+                                    if let Some(unit) = world.units.get_mut(*name) {
+                                        unit.active = "inactive".into();
+                                        unit.pid = 0;
+                                    }
+                                }
+                            }
+                            "daemon-reload" => {
+                                // A reload forgets managed units whose
+                                // file is gone.
+                                let dir = world.units_dir.clone();
+                                world.units.retain(|_, unit| {
+                                    let fragment = Path::new(&unit.fragment);
+                                    !fragment.starts_with(&dir) || fragment.exists()
+                                });
+                            }
+                            _ => {}
+                        }
+                        output(0, String::new())
+                    }
                     _ => Err(InstallerError::Io(std::io::Error::other(format!(
                         "unexpected manager command {program} {args:?}"
                     )))),
@@ -1246,6 +1575,21 @@ mod tests {
             }
         }
 
+        impl ServiceRemoval for FakeServices {
+            fn owned(&self, prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String> {
+                native_service::removal_snapshot_with(
+                    &self.manager,
+                    UnixPlatform::Systemd,
+                    &self.units,
+                    prefix,
+                )
+            }
+
+            fn uninstall(&self, snapshot: &OwnedServiceSnapshot) -> Result<(), String> {
+                native_service::uninstall_with(&self.manager, snapshot)
+            }
+        }
+
         /// A valid native bundle for this host.
         fn host_bundle(version: &str) -> Vec<u8> {
             let target = hermes_installer::release::native_target().expect("supported host");
@@ -1331,6 +1675,12 @@ mod tests {
 
         struct Scene {
             _tmp: tempfile::TempDir,
+            /// The scene's canonical root: prefix, data, units, home.
+            base: PathBuf,
+            /// The Hermes root the owned units were installed for.
+            home: PathBuf,
+            /// An executable that is not in any managed prefix.
+            checkout: PathBuf,
             prefix: PathBuf,
             data: PathBuf,
             world: Arc<Mutex<World>>,
@@ -1370,15 +1720,22 @@ mod tests {
                     version: V1.into(),
                     faults,
                     gateway_restarts: 0,
+                    manager_fail: None,
+                    launcher_at_stop: Vec::new(),
+                    units_dir: units.clone(),
                     calls: Vec::new(),
                     health_requests: Vec::new(),
                 }));
                 let health = HealthServer::start(Arc::clone(&world));
                 let tui_listener = TcpListener::bind("127.0.0.1:0").expect("bind tui");
                 let dashboard = TcpListener::bind("127.0.0.1:0").expect("bind dashboard");
+                let home = base.join("home");
+                let checkout = base.join("checkout").join(format!("hermes-agent{EXE}"));
+                fs::create_dir_all(checkout.parent().expect("parent")).expect("checkout dir");
+                fs::write(&checkout, b"\x7fELF checkout build").expect("checkout exe");
                 let spec = NativeServices {
                     exec: exec.unwrap_or_else(|| launcher_path(&prefix)),
-                    home: base.join("home"),
+                    home: home.clone(),
                     gateway: health.addr,
                     dashboard: dashboard.local_addr().expect("addr"),
                     tui: tui_listener.local_addr().expect("addr"),
@@ -1435,6 +1792,9 @@ mod tests {
                 };
                 Self {
                     _tmp: tmp,
+                    base,
+                    home,
+                    checkout,
                     prefix,
                     data,
                     world,
@@ -1674,6 +2034,383 @@ mod tests {
             );
             assert_eq!(world.units[NATIVE_GATEWAY_SERVICE].pid, GATEWAY_PID);
             assert_eq!(world.units[NATIVE_TUI_GATEWAY_SERVICE].pid, TUI_PID);
+        }
+
+        /// Every entry below `root` without following links: file
+        /// bytes, `None` for a directory.
+        fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            let mut out = BTreeMap::new();
+            let mut pending = vec![root.to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                for entry in fs::read_dir(&dir).expect("read_dir") {
+                    let path = entry.expect("entry").path();
+                    let meta = fs::symlink_metadata(&path).expect("meta");
+                    if meta.is_dir() {
+                        out.insert(path.clone(), None);
+                        pending.push(path);
+                    } else {
+                        out.insert(path.clone(), Some(fs::read(&path).expect("read")));
+                    }
+                }
+            }
+            out
+        }
+
+        /// Manager calls that change something (everything but `show`
+        /// and `id`).
+        fn mutating_calls(world: &World) -> Vec<String> {
+            world
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("systemctl --user ") && !call.contains(" show "))
+                .cloned()
+                .collect()
+        }
+
+        impl Scene {
+            /// The scene's `uninstall`, with `$HOME` pointing at a
+            /// directory that holds no install (the default prefix).
+            fn uninstall(
+                &self,
+                prefix: Option<&Path>,
+                exe: &Path,
+                yes: bool,
+                windows: bool,
+            ) -> (Result<(), String>, String) {
+                let home = self.base.join("nohome");
+                let env = |key: &str| (key == "HOME").then(|| home.clone().into_os_string());
+                let mut out = Vec::new();
+                let request = UninstallRequest {
+                    prefix,
+                    yes,
+                    exe,
+                    env: &env,
+                    data_root: &self.data,
+                    windows,
+                };
+                let result = uninstall_with(&self.services, &request, &mut out);
+                (result, String::from_utf8(out).expect("utf8 output"))
+            }
+
+            /// `<prefix>/releases/<v>-<sha>/payload/bin/hermes-agent`:
+            /// the running executable of a managed install.
+            fn managed_exe(&self) -> PathBuf {
+                generation_path(&self.prefix, &self.selection().current)
+                    .expect("generation path")
+                    .join("payload")
+                    .join("bin")
+                    .join(format!("hermes-agent{EXE}"))
+            }
+        }
+
+        const RUN_LINE: &str = "Run hermes-agent uninstall --yes to remove these files";
+
+        #[test]
+        fn uninstall_requires_yes_to_mutate() {
+            let scene = Scene::new(true, Tui::Running, None, Faults::None);
+            let managed_exe = scene.managed_exe();
+            let before = tree(&scene.base);
+            let owned = preview_remove(&scene.prefix, &scene.data).expect("owned files");
+            assert!(!owned.is_empty());
+
+            // Without --yes: the paths and the run line, for each way of
+            // choosing the prefix, and nothing changes on disk or in the
+            // manager.
+            let by_explicit = scene.uninstall(Some(&scene.prefix), &scene.checkout, false, false);
+            // No prefix argument: the running executable's own prefix.
+            let by_exe = scene.uninstall(None, &managed_exe, false, false);
+            for (label, (result, out)) in [("--prefix", by_explicit), ("exe", by_exe)] {
+                assert_eq!(result, Ok(()), "{label}: {out}");
+                for path in &owned {
+                    assert!(
+                        out.contains(&path.display().to_string()),
+                        "{label}: {path:?} missing from {out}"
+                    );
+                }
+                assert_eq!(out.lines().last(), Some(RUN_LINE), "{label}: {out}");
+                assert!(!out.contains("Removed Hermes Agent"), "{label}: {out}");
+            }
+            assert_eq!(tree(&scene.base), before, "a preview wrote something");
+            assert!(
+                !scene.base.join("nohome").exists(),
+                "a preview created the default prefix"
+            );
+            assert_eq!(mutating_calls(&scene.world()), Vec::<String>::new());
+            assert_eq!(scene.world().units.len(), 3, "registration changed");
+
+            // A preview takes no lock: it runs while another installer
+            // holds the prefix, and only --yes is turned away.
+            {
+                let _held = ManagedInstall::lock(&scene.prefix, &scene.data).expect("hold lock");
+                let (result, out) =
+                    scene.uninstall(Some(&scene.prefix), &scene.checkout, false, false);
+                assert_eq!(result, Ok(()), "{out}");
+                let (result, _) =
+                    scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+                let error = result.expect_err("the lock is held");
+                assert!(error.contains("locked by another installer"), "{error}");
+                assert_eq!(tree(&scene.base), before);
+            }
+
+            // Prefix order: explicit beats the executable's prefix, which
+            // beats the default. Each loser is never looked at.
+            let elsewhere = scene.base.join("elsewhere");
+            let (result, _) = scene.uninstall(Some(&elsewhere), &managed_exe, false, false);
+            let error = result.expect_err("explicit prefix has no install");
+            assert!(error.contains(&elsewhere.display().to_string()), "{error}");
+            let (result, _) = scene.uninstall(None, &scene.checkout, false, false);
+            let error = result.expect_err("default prefix has no install");
+            assert!(
+                error.contains(
+                    &scene
+                        .base
+                        .join("nohome/.local/share/hermes-agent-rs")
+                        .display()
+                        .to_string()
+                ),
+                "{error}"
+            );
+            let (result, _) =
+                scene.uninstall(Some(Path::new("relative")), &managed_exe, true, false);
+            assert!(result.expect_err("relative").contains("absolute"));
+            assert_eq!(tree(&scene.base), before, "a refusal wrote something");
+            assert!(!elsewhere.exists());
+
+            // A failing manager aborts before any payload is touched.
+            let prefix_before = tree(&scene.prefix);
+            let units_before = tree(&scene.base.join("units"));
+            for verb in ["stop", "disable", "daemon-reload"] {
+                scene.world().manager_fail = Some(verb);
+                let (result, out) =
+                    scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+                let error = result.expect_err("the manager failed");
+                assert!(
+                    error.contains(&format!("systemctl --user {verb}")),
+                    "{verb}: {error}"
+                );
+                assert!(error.contains("were not touched"), "{verb}: {error}");
+                assert!(!out.contains("Removed Hermes Agent"), "{verb}: {out}");
+                assert_eq!(
+                    tree(&scene.prefix),
+                    prefix_before,
+                    "{verb}: payload touched"
+                );
+                assert!(launcher_path(&scene.prefix).is_file(), "{verb}");
+                if verb != "daemon-reload" {
+                    assert_eq!(
+                        tree(&scene.base.join("units")),
+                        units_before,
+                        "{verb}: unit files removed"
+                    );
+                }
+            }
+            scene.world().manager_fail = None;
+
+            // A unit loaded from somebody else's file under our name:
+            // the backend refuses, nothing is stopped, the payload stays.
+            let foreign = Scene::new(true, Tui::Foreign, None, Faults::None);
+            let prefix_before = tree(&foreign.prefix);
+            let (result, out) =
+                foreign.uninstall(Some(&foreign.prefix), &foreign.checkout, true, false);
+            let error = result.expect_err("a foreign unit blocks the removal");
+            assert!(error.contains("belongs to another installation"), "{error}");
+            assert!(!out.contains("Removed Hermes Agent"), "{out}");
+            assert_eq!(tree(&foreign.prefix), prefix_before);
+            assert_eq!(mutating_calls(&foreign.world()), Vec::<String>::new());
+            assert_eq!(
+                foreign.world().units[NATIVE_TUI_GATEWAY_SERVICE].pid,
+                TUI_PID
+            );
+
+            // A whole unit set for another executable is not ours: it is
+            // left exactly as it is while the prefix's own files go.
+            let other = Scene::new(
+                true,
+                Tui::Running,
+                Some(PathBuf::from("/opt/checkout/target/release/hermes-agent")),
+                Faults::None,
+            );
+            let units_before = tree(&other.base.join("units"));
+            let (result, out) = other.uninstall(Some(&other.prefix), &other.checkout, true, false);
+            assert_eq!(result, Ok(()), "{out}");
+            assert_eq!(
+                out.lines().last().map(str::to_owned),
+                Some(format!(
+                    "Removed Hermes Agent binaries. User data remains at {}.",
+                    other.data.display()
+                ))
+            );
+            assert_eq!(tree(&other.base.join("units")), units_before);
+            assert_eq!(mutating_calls(&other.world()), Vec::<String>::new());
+            assert_eq!(other.world().units.len(), 3);
+            assert!(!launcher_path(&other.prefix).exists());
+        }
+
+        #[test]
+        fn uninstall_removes_owned_services_before_the_payload() {
+            let scene = Scene::new(true, Tui::Running, None, Faults::None);
+            fs::create_dir_all(&scene.data).expect("data dir");
+            let profile = scene.data.join("config.yaml");
+            fs::write(&profile, b"user data\n").expect("user data");
+            let note = scene.prefix.join("notes.txt");
+            fs::write(&note, b"mine\n").expect("note");
+            let owned = preview_remove(&scene.prefix, &scene.data).expect("owned files");
+
+            let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+            assert_eq!(result, Ok(()), "{out}");
+            let last = out.lines().last().expect("output");
+            assert_eq!(
+                last,
+                format!(
+                    "Removed Hermes Agent binaries. User data remains at {}.",
+                    scene.home.display()
+                ),
+                "{out}"
+            );
+            assert!(
+                out.contains(&note.display().to_string()),
+                "kept note: {out}"
+            );
+            for path in &owned {
+                assert!(!path.exists(), "{path:?} survived");
+            }
+            // The services went first: the launcher still existed when
+            // the manager stopped them, and their files are gone.
+            assert_eq!(scene.world().launcher_at_stop, vec![true]);
+            let calls = mutating_calls(&scene.world());
+            let position = |verb: &str| {
+                calls
+                    .iter()
+                    .position(|call| call.starts_with(&format!("systemctl --user {verb}")))
+                    .unwrap_or_else(|| panic!("no {verb} in {calls:?}"))
+            };
+            assert!(position("stop") < position("disable"), "{calls:?}");
+            assert!(position("disable") < position("daemon-reload"), "{calls:?}");
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call.contains(NATIVE_DASHBOARD_SOCKET)
+                        && !call.contains(" stop ")
+                        && !call.contains(" disable ")),
+                "{calls:?}"
+            );
+            let left: Vec<_> = fs::read_dir(scene.base.join("units"))
+                .expect("units")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            // Only the directory's own lock file may remain.
+            assert_eq!(
+                left,
+                vec![std::ffi::OsString::from(".hermes-rs-services.lock")],
+                "owned unit files survived"
+            );
+            // Data and files nobody installed stay; the marker keeps the
+            // prefix an owned (empty) install.
+            assert_eq!(fs::read(&profile).expect("user data"), b"user data\n");
+            assert_eq!(fs::read(&note).expect("note"), b"mine\n");
+            assert!(scene.prefix.join("owner.json").is_file());
+
+            // Again: nothing left to remove, still a success.
+            let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+            assert_eq!(result, Ok(()), "{out}");
+        }
+
+        #[test]
+        fn uninstall_refuses_while_a_gateway_holds_the_lock() {
+            // Services idle: the lock belongs to a foreground gateway, so
+            // nothing at all is touched.
+            let scene = Scene::new(false, Tui::Stopped, None, Faults::None);
+            fs::create_dir_all(&scene.home).expect("home");
+            let gateway =
+                hermes_daemon::pid_lock::PidLock::acquire(&scene.home).expect("gateway lock");
+            let held = tree(&scene.base);
+            let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+            let error = result.expect_err("a live gateway");
+            assert!(error.contains("hermes-agent gateway stop"), "{error}");
+            assert!(error.contains(&scene.home.display().to_string()), "{error}");
+            assert!(!out.contains("Removed Hermes Agent"), "{out}");
+            assert_eq!(tree(&scene.base), held, "the refusal changed something");
+            assert_eq!(mutating_calls(&scene.world()), Vec::<String>::new());
+            drop(gateway);
+            let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+            assert_eq!(result, Ok(()), "{out}");
+            assert!(!launcher_path(&scene.prefix).exists());
+
+            // Services running: they are uninstalled (that stops them),
+            // and a lock that is still held afterwards keeps the
+            // payload in place.
+            let scene = Scene::new(true, Tui::Running, None, Faults::None);
+            fs::create_dir_all(&scene.home).expect("home");
+            let _gateway =
+                hermes_daemon::pid_lock::PidLock::acquire(&scene.home).expect("gateway lock");
+            let prefix_before = tree(&scene.prefix);
+            let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, false);
+            let error = result.expect_err("the gateway outlived its service");
+            assert!(error.contains("hermes-agent gateway stop"), "{error}");
+            assert!(!out.contains("Removed Hermes Agent"), "{out}");
+            assert_eq!(tree(&scene.prefix), prefix_before, "payload touched");
+            assert!(
+                mutating_calls(&scene.world())
+                    .iter()
+                    .any(|c| c.contains(" stop "))
+            );
+        }
+
+        #[test]
+        fn uninstall_without_a_managed_install_changes_nothing() {
+            let scene = Scene::new(true, Tui::Running, None, Faults::None);
+            // A source checkout: files, but no owner marker.
+            let checkout = scene.base.join("src-checkout");
+            fs::create_dir_all(checkout.join("target")).expect("checkout");
+            fs::write(checkout.join("Cargo.toml"), b"[workspace]\n").expect("manifest");
+            let missing = scene.base.join("missing");
+            let before = tree(&scene.base);
+            for prefix in [&checkout, &missing] {
+                let (result, out) =
+                    scene.uninstall(Some(prefix.as_path()), &scene.checkout, true, false);
+                let error = result.expect_err("no managed install");
+                assert!(
+                    error.contains("no managed Hermes Agent installation"),
+                    "{error}"
+                );
+                assert!(error.contains(&prefix.display().to_string()), "{error}");
+                assert!(!out.contains("Removed Hermes Agent"), "{out}");
+                let (result, _) =
+                    scene.uninstall(Some(prefix.as_path()), &scene.checkout, false, false);
+                assert!(result.is_err());
+            }
+            assert_eq!(
+                tree(&scene.base),
+                before,
+                "nothing may be created or deleted"
+            );
+            assert!(!missing.exists());
+            assert!(!checkout.join(".install.lock").exists());
+            assert_eq!(mutating_calls(&scene.world()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn uninstall_refuses_on_windows_when_the_executable_is_inside_the_prefix() {
+            let scene = Scene::new(true, Tui::Running, None, Faults::None);
+            let managed_exe = scene.managed_exe();
+            let before = tree(&scene.base);
+            assert!(exe_inside_prefix(&managed_exe, &scene.prefix));
+            assert!(!exe_inside_prefix(&scene.checkout, &scene.prefix));
+            let (result, out) = scene.uninstall(None, &managed_exe, true, true);
+            let error = result.expect_err("a running executable cannot be deleted on Windows");
+            assert!(
+                error.contains(&format!(
+                    "install.ps1 -Uninstall -Prefix {}",
+                    scene.prefix.display()
+                )),
+                "{error}"
+            );
+            assert!(!out.contains("Removed Hermes Agent"), "{out}");
+            assert_eq!(tree(&scene.base), before);
+            assert_eq!(mutating_calls(&scene.world()), Vec::<String>::new());
+            // From outside the prefix the same request goes through.
+            let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, true);
+            assert_eq!(result, Ok(()), "{out}");
         }
     }
 }

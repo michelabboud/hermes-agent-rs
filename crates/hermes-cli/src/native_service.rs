@@ -775,6 +775,11 @@ impl OwnedServiceSnapshot {
     pub(crate) fn is_idle(&self) -> bool {
         self.running.is_empty()
     }
+
+    /// The Hermes root the group was installed for (its recorded home).
+    pub(crate) fn home(&self) -> &Path {
+        &self.spec.home
+    }
 }
 
 /// The owned login services that run `prefix`'s stable launcher, or
@@ -789,6 +794,23 @@ impl OwnedServiceSnapshot {
 pub(crate) fn owned_service_snapshot(
     prefix: &Path,
 ) -> Result<Option<OwnedServiceSnapshot>, String> {
+    host_snapshot(prefix, false)
+}
+
+/// [`owned_service_snapshot`] for an uninstall: the same exact
+/// identity, but a half-installed group of this prefix's launcher is
+/// returned (the backend removes what is left of it) instead of
+/// refused with advice about updating.
+pub(crate) fn owned_service_removal_snapshot(
+    prefix: &Path,
+) -> Result<Option<OwnedServiceSnapshot>, String> {
+    host_snapshot(prefix, true)
+}
+
+fn host_snapshot(
+    prefix: &Path,
+    allow_partial: bool,
+) -> Result<Option<OwnedServiceSnapshot>, String> {
     #[cfg(unix)]
     {
         let env = |key: &str| std::env::var_os(key);
@@ -797,13 +819,58 @@ pub(crate) fn owned_service_snapshot(
             Backend::Launchd => (UnixPlatform::Launchd, launch_agents_dir(&env)?),
             Backend::Windows | Backend::Unsupported => return Ok(None),
         };
-        snapshot_with(&ProcessManager, platform, &dir, prefix)
+        snapshot_inner(&ProcessManager, platform, &dir, prefix, allow_partial)
     }
     #[cfg(not(unix))]
     {
-        let _ = prefix;
+        let _ = (prefix, allow_partial);
         Ok(None)
     }
+}
+
+/// Uninstall exactly the service group `snapshot` identified, through
+/// this host's manager. Stops and disables the units, verifies them
+/// inactive, removes the owned unit files and reloads. A manager
+/// failure is the error; nothing outside the group is touched.
+pub(crate) fn uninstall_owned_services(snapshot: &OwnedServiceSnapshot) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        uninstall_with(&ProcessManager, snapshot)
+    }
+    #[cfg(not(unix))]
+    {
+        // `owned_service_removal_snapshot` never yields a snapshot here.
+        let _ = snapshot;
+        Err(UNSUPPORTED_PLATFORM.to_owned())
+    }
+}
+
+/// [`uninstall_owned_services`] over an injected manager. The backend
+/// re-locks the unit directory and requires the recorded spec (the
+/// stable launcher included) to still match before it removes a file.
+#[cfg(unix)]
+pub(crate) fn uninstall_with(
+    manager: &dyn Manager,
+    snapshot: &OwnedServiceSnapshot,
+) -> Result<(), String> {
+    match snapshot.platform {
+        UnixPlatform::Systemd => hermes_installer::service_systemd::systemd(
+            manager,
+            &snapshot.dir,
+            snapshot.uid,
+            &snapshot.spec,
+            ServiceAction::Uninstall,
+        ),
+        UnixPlatform::Launchd => hermes_installer::service_launchd::launchd(
+            manager,
+            &snapshot.dir,
+            snapshot.uid,
+            &snapshot.spec,
+            ServiceAction::Uninstall,
+        ),
+    }
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }
 
 /// Restart exactly the components running in `snapshot`, then prove
@@ -829,13 +896,39 @@ pub(crate) async fn restart_owned_services(
 }
 
 /// [`owned_service_snapshot`] over an injected manager and unit
-/// directory.
-#[cfg(unix)]
+/// directory (the test seam; production goes through `host_snapshot`).
+#[cfg(all(test, unix))]
 pub(crate) fn snapshot_with(
     manager: &dyn Manager,
     platform: UnixPlatform,
     dir: &Path,
     prefix: &Path,
+) -> Result<Option<OwnedServiceSnapshot>, String> {
+    snapshot_inner(manager, platform, dir, prefix, false)
+}
+
+/// [`owned_service_removal_snapshot`] over an injected manager and
+/// unit directory.
+#[cfg(all(test, unix))]
+pub(crate) fn removal_snapshot_with(
+    manager: &dyn Manager,
+    platform: UnixPlatform,
+    dir: &Path,
+    prefix: &Path,
+) -> Result<Option<OwnedServiceSnapshot>, String> {
+    snapshot_inner(manager, platform, dir, prefix, true)
+}
+
+/// The shared identity check behind both snapshots. `allow_partial`
+/// decides what a half-installed group of this prefix's launcher is: an
+/// update refuses it, an uninstall removes it.
+#[cfg(unix)]
+fn snapshot_inner(
+    manager: &dyn Manager,
+    platform: UnixPlatform,
+    dir: &Path,
+    prefix: &Path,
+    allow_partial: bool,
 ) -> Result<Option<OwnedServiceSnapshot>, String> {
     use hermes_installer::service_files::{ServiceFilesStatus, service_files_status};
 
@@ -858,6 +951,12 @@ pub(crate) fn snapshot_with(
         // Our launcher's services are half-installed: refuse before
         // the selection changes rather than leave them on an old
         // binary without saying so.
+        ServiceFilesStatus::Incomplete { spec, .. }
+        | ServiceFilesStatus::Interrupted { pending: spec }
+            if spec.exec == launcher && allow_partial =>
+        {
+            spec
+        }
         ServiceFilesStatus::Incomplete { spec, .. }
         | ServiceFilesStatus::Interrupted { pending: spec }
             if spec.exec == launcher =>

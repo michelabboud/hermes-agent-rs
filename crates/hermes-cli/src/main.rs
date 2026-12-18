@@ -2115,6 +2115,18 @@ enum Command {
     /// Install a verified native release bundle into a managed prefix
     /// (`--bundle PATH --sha256 HEX [--prefix PATH]`)
     Install(InstallArgs),
+    /// Remove a managed native installation: previews the files unless
+    /// `--yes` is given; Hermes data under the home is never touched
+    Uninstall {
+        /// Absolute install prefix (default: the running executable's
+        /// managed prefix, else `$HOME/.local/share/hermes-agent-rs`,
+        /// `%LOCALAPPDATA%\HermesAgentRs` on Windows)
+        #[arg(long = "prefix", value_name = "PATH")]
+        prefix: Option<PathBuf>,
+        /// Remove the files; without it only a preview is printed
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
     /// Internal: post-update service restarter (spawned detached by
     /// `update` after a successful binary replace; not a user command)
     #[command(hide = true)]
@@ -2198,7 +2210,6 @@ const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
     "peer",
     "security",
     "status",
-    "uninstall",
     "usage",
     "webapp",
     "webhook",
@@ -2358,6 +2369,8 @@ const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
     "mcp",
     "kanban",
     "update",
+    "install",
+    "uninstall",
     "restart-services",
     // Wave 11.3 tails B/C clap verbs.
     "hooks",
@@ -21957,6 +21970,7 @@ async fn main() -> ExitCode {
                 Some(Command::Kanban(_)) => "kanban",
                 Some(Command::Update(_)) => "update",
                 Some(Command::Install(_)) => "install",
+                Some(Command::Uninstall { .. }) => "uninstall",
                 Some(Command::RestartServices(_)) => "restart-services",
                 Some(Command::Hooks(_)) => "hooks",
                 Some(Command::Verify(_)) => "verify",
@@ -22466,6 +22480,9 @@ async fn main() -> ExitCode {
         Command::Acp(args) => run_acp(&args, &profile).await,
         Command::Update(args) => native_install::update_command(&args, &profile).await,
         Command::Install(args) => native_install::install_command(&args, &profile),
+        Command::Uninstall { prefix, yes } => {
+            native_install::uninstall_command(prefix.as_deref(), yes, &profile)
+        }
         Command::RestartServices(args) => run_restart_services(&args),
         Command::Cron(args) => run_cron(&profile, args).await,
         Command::Import(args) => run_import(&profile, args),
@@ -24346,6 +24363,49 @@ mod tests {
                 assert_eq!(args.tui_pids.as_deref(), Some("7,8"));
             }
             other => panic!("expected RestartServices, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uninstall_parses_and_is_a_known_command() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["hermes-agent", "uninstall"]).expect("parse");
+        match cli.command {
+            Some(Command::Uninstall { prefix, yes }) => {
+                assert_eq!(prefix, None);
+                assert!(!yes, "mutation must be opt-in");
+            }
+            other => panic!("expected Uninstall, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "uninstall",
+            "--prefix",
+            "/opt/hermes",
+            "--yes",
+        ])
+        .expect("parse");
+        match cli.command {
+            Some(Command::Uninstall { prefix, yes }) => {
+                assert_eq!(prefix, Some(PathBuf::from("/opt/hermes")));
+                assert!(yes);
+            }
+            other => panic!("expected Uninstall, got {other:?}"),
+        }
+        assert!(KNOWN_TOP_LEVEL_COMMANDS.contains(&"uninstall"));
+        assert!(KNOWN_TOP_LEVEL_COMMANDS.contains(&"install"));
+        assert!(!UNIMPLEMENTED_TOP_LEVEL_COMMANDS.contains(&"uninstall"));
+        for argv in [
+            vec!["uninstall"],
+            vec!["uninstall", "--yes", "--prefix", "/x"],
+            // `install` shares the same prescan path.
+            vec!["install", "--bundle", "/b.zip", "--sha256", "ab"],
+        ] {
+            assert_eq!(
+                prescan_unknown_command(&argv.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>()),
+                None,
+                "{argv:?} must reach clap, not the unknown-command refusal"
+            );
         }
     }
 
