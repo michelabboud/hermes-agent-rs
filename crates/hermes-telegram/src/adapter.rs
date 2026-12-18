@@ -157,6 +157,29 @@ fn route_media(voice: bool, ext: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// How a media message is uploaded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upload {
+    /// Routed by extension: photo, animation, video, voice, audio or
+    /// document.
+    Media,
+    /// Routed by extension with voice preference.
+    Voice,
+    /// Always `sendDocument`, so a photo keeps its original bytes and
+    /// name instead of being recompressed.
+    Document,
+}
+
+/// Bot API method + upload parameter for `upload` of a file with
+/// extension `ext`.
+fn route_upload(upload: Upload, ext: &str) -> (&'static str, &'static str) {
+    match upload {
+        Upload::Document => ("sendDocument", "document"),
+        Upload::Voice => route_media(true, ext),
+        Upload::Media => route_media(false, ext),
+    }
+}
+
 /// Clamp a caption to [`MAX_CAPTION_UTF16`] UTF-16 units, stopping
 /// before a scalar that would overflow so a surrogate pair is never
 /// split.
@@ -1262,13 +1285,14 @@ impl TelegramAdapter {
         }
     }
 
-    /// Shared body of `send_media`/`send_voice`: URL sources ride the
-    /// JSON Bot API (Telegram fetches them); local/in-memory sources
-    /// upload as multipart. Extension routing mirrors upstream.
+    /// Shared body of `send_media`/`send_voice`/`document_to`: URL
+    /// sources ride the JSON Bot API (Telegram fetches them);
+    /// local/in-memory sources upload as multipart. Extension routing
+    /// mirrors upstream; [`Upload::Document`] always uses `sendDocument`.
     async fn send_media_inner(
         &self,
         msg: &MediaMessage,
-        voice: bool,
+        upload: Upload,
         thread_id: Option<i64>,
     ) -> Result<ReceiptId, AdapterError> {
         let chat = chat_id_json(&msg.chat_id)?;
@@ -1285,7 +1309,7 @@ impl TelegramAdapter {
                 .file_name
                 .clone()
                 .unwrap_or_else(|| base_name(url.split(['?', '#']).next().unwrap_or(url)));
-            let (method, param) = route_media(voice, &ext_lower(&name));
+            let (method, param) = route_upload(upload, &ext_lower(&name));
             let mut payload = json!({
                 "chat_id": chat,
                 param: url,
@@ -1303,7 +1327,7 @@ impl TelegramAdapter {
             return receipt_from_send_result(&result);
         }
         let (bytes, file_name) = self.media_bytes(msg).await?;
-        let (method, param) = route_media(voice, &ext_lower(&file_name));
+        let (method, param) = route_upload(upload, &ext_lower(&file_name));
         let result = self
             .upload_media(
                 method,
@@ -1451,7 +1475,7 @@ impl PlatformAdapter for TelegramAdapter {
         chat_id_json(&msg.chat_id)?;
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
-        self.send_media_inner(msg, false, None).await
+        self.send_media_inner(msg, Upload::Media, None).await
     }
 
     async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
@@ -1459,7 +1483,7 @@ impl PlatformAdapter for TelegramAdapter {
         chat_id_json(&msg.chat_id)?;
         let lock = self.chat_lock(&msg.chat_id).await;
         let _guard = lock.lock().await;
-        self.send_media_inner(msg, true, None).await
+        self.send_media_inner(msg, Upload::Voice, None).await
     }
 
     fn limits(&self) -> Limits {
@@ -1518,9 +1542,28 @@ impl PlatformAdapter for TelegramAdapter {
         self.ensure_open()?;
         ensure_route_chat(&route.chat, &msg.chat_id)?;
         let thread_id = thread_for_send(route.thread.as_deref())?;
+        let upload = if voice { Upload::Voice } else { Upload::Media };
         let lock = self.chat_lock(&route.chat).await;
         let _guard = lock.lock().await;
-        self.send_media_inner(msg, voice, thread_id).await
+        self.send_media_inner(msg, upload, thread_id).await
+    }
+
+    /// Send `msg` to `route` as a document with `sendDocument`, even
+    /// when it is a photo, video or audio file, keeping its file name and
+    /// topic, under exactly one per-chat lock. A mismatched chat or a
+    /// bad topic is refused before any request.
+    async fn document_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        ensure_route_chat(&route.chat, &msg.chat_id)?;
+        let thread_id = thread_for_send(route.thread.as_deref())?;
+        let lock = self.chat_lock(&route.chat).await;
+        let _guard = lock.lock().await;
+        self.send_media_inner(msg, Upload::Document, thread_id)
+            .await
     }
 
     /// Typing in `route`, retaining General topic `1` (unlike sends).
@@ -2483,6 +2526,88 @@ mod tests {
         let payload = text_payload(&msg, general, None).expect("payload");
         assert!(payload.get("message_thread_id").is_none());
         assert!(payload.get("reply_markup").is_none());
+    }
+
+    /// Every Bot API call a [`recording_stub`] received, as
+    /// `(method, raw body)`.
+    type Calls = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// A local Bot API stub that records each call and answers with a
+    /// sent message.
+    async fn recording_stub() -> (TelegramAdapter, Calls) {
+        use axum::body::Bytes;
+        use axum::extract::{Path, State};
+
+        async fn record(
+            State(calls): State<Calls>,
+            Path(method): Path<String>,
+            body: Bytes,
+        ) -> axum::Json<Value> {
+            calls.lock().await.push((method, body.to_vec()));
+            axum::Json(json!({"ok": true, "result": {"message_id": 77}}))
+        }
+
+        let calls: Calls = Arc::default();
+        let token = "123456:dummy-token-for-tests";
+        let app = axum::Router::new()
+            .route(
+                &format!("/bot{token}/{{method}}"),
+                axum::routing::post(record),
+            )
+            .with_state(Arc::clone(&calls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub on port 0");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serves");
+        });
+        let adapter = TelegramAdapter::with_token_and_base_url(token, format!("http://{addr}"))
+            .expect("adapter builds");
+        (adapter, calls)
+    }
+
+    #[tokio::test]
+    async fn document_to_uploads_photos_as_documents() {
+        let (adapter, calls) = recording_stub().await;
+        let route = Route {
+            chat: "-100123".to_owned(),
+            kind: hermes_gateway::Kind::Thread,
+            thread: Some("7".to_owned()),
+            scope: None,
+        };
+        let png = b"\x89PNG\r\n\x1a\n fixture".to_vec();
+        let msg = MediaMessage {
+            chat_id: "-100123".to_owned(),
+            source: MediaSource::Bytes(png.clone()),
+            caption: Some("full resolution".to_owned()),
+            file_name: Some("chart.png".to_owned()),
+            reply_to: Some("40".to_owned()),
+        };
+        let receipt = adapter.document_to(&route, &msg).await.expect("sent");
+        assert_eq!(receipt, "77");
+        // The same photo through media_to is still a photo.
+        adapter.media_to(&route, &msg, false).await.expect("sent");
+
+        let calls = calls.lock().await;
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["sendDocument", "sendPhoto"]);
+        let body = String::from_utf8_lossy(&calls[0].1);
+        assert!(
+            body.contains("name=\"document\"; filename=\"chart.png\""),
+            "{body}"
+        );
+        assert!(!body.contains("name=\"photo\""), "{body}");
+        assert!(body.contains("full resolution"), "{body}");
+        assert!(body.contains("message_thread_id"), "{body}");
+
+        // A mismatched chat is refused before any request.
+        let other = MediaMessage {
+            chat_id: "-1".to_owned(),
+            ..msg
+        };
+        assert!(adapter.document_to(&route, &other).await.is_err());
+        assert_eq!(calls.len(), 2);
     }
 
     #[test]

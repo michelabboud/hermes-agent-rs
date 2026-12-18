@@ -33,6 +33,7 @@ use hermes_gateway::{
 use hermes_store::messaging::Mailbox;
 
 use crate::chat_access::ReplyMode;
+use crate::messaging::media::UNAVAILABLE;
 
 /// Longest a single provider call may run before its outcome is
 /// recorded as `uncertain`. Above the Telegram client's own 120 s HTTP
@@ -50,6 +51,9 @@ const MAX_RECEIPT_BYTES: usize = 1024;
 
 /// Obligation id segment between the reply id and the part index.
 const FINAL_SEGMENT: &str = "final";
+
+/// Obligation id segment between the reply id and an attachment index.
+const MEDIA_SEGMENT: &str = "media";
 
 /// Obligation id prefix of an approval prompt, before the request id.
 const APPROVAL_SEGMENT: &str = "approval";
@@ -210,6 +214,126 @@ impl Outbox {
         mode: ReplyMode,
         text: &str,
     ) -> Result<Vec<String>, String> {
+        self.reply_text(event, id, mode, text, 0).await
+    }
+
+    /// Deliver a final reply that carries attachments.
+    ///
+    /// `media` holds the parts [`crate::messaging::media::extract`]
+    /// produced: [`Part::Media`] or [`Part::Document`] with verified
+    /// bytes. Any other part, or a part that names a path or URL, is
+    /// refused before anything is reserved, so a model-supplied location
+    /// never reaches an adapter. Each attachment is obligation
+    /// `"{id}:media:{i}"`, sent in order to the event's route; the first
+    /// carries as much of `text` as fits the adapter's caption limit (in
+    /// UTF-16 units where the platform counts them, cut at a word break
+    /// when one exists) and the rest follows as normal text parts
+    /// `"{id}:final:{j}"`. An attachment the adapter cannot send is
+    /// reported as [`UNAVAILABLE`] in the text, and audio goes as plain
+    /// media where voice notes are unsupported. `mode` quotes the inbound
+    /// message from the first part sent. The reply is complete only when
+    /// every part has a receipt: the first failure stops it, and a replay
+    /// of the same `id` answers delivered parts from their rows.
+    pub async fn reply_with_media(
+        &self,
+        event: &Event,
+        id: &str,
+        mode: ReplyMode,
+        text: &str,
+        media: Vec<Part>,
+    ) -> Result<Vec<String>, String> {
+        let platform = event.msg.platform.as_str();
+        let adapter = self.adapter(platform)?;
+        let caps = adapter.capabilities();
+        let limits = adapter.limits();
+
+        let mut attachments: Vec<Part> = Vec::with_capacity(media.len());
+        for part in media {
+            let (msg, voice) = match part {
+                Part::Media(msg, voice) => (msg, Some(voice)),
+                Part::Document(msg) => (msg, None),
+                _ => {
+                    return Err("a media reply carries only media and document parts".to_owned());
+                }
+            };
+            if !matches!(msg.source, MediaSource::Bytes(_)) {
+                return Err(
+                    "a media reply carries only verified file bytes; a path or URL part was refused"
+                        .to_owned(),
+                );
+            }
+            attachments.push(match voice {
+                Some(voice) => Part::Media(msg, voice),
+                None => Part::Document(msg),
+            });
+        }
+
+        let mut text = text.to_owned();
+        let mut sendable: Vec<Part> = Vec::with_capacity(attachments.len());
+        for part in attachments {
+            let part = match part {
+                Part::Media(msg, true) if caps.voice_send => Part::Media(msg, true),
+                Part::Media(msg, _) if caps.media_send => Part::Media(msg, false),
+                Part::Document(msg) if caps.media_send => Part::Document(msg),
+                _ => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(UNAVAILABLE);
+                    continue;
+                }
+            };
+            sendable.push(part);
+        }
+
+        let mut rest = text;
+        if !sendable.is_empty() && !rest.trim().is_empty() && limits.caption > 0 {
+            let (caption, remainder) = split_caption(&rest, limits.caption, limits.utf16);
+            if !caption.is_empty()
+                && let Some(Part::Media(msg, _) | Part::Document(msg)) = sendable.first_mut()
+            {
+                msg.caption = Some(caption);
+                rest = remainder;
+            }
+        }
+
+        let route = &event.route;
+        let mut receipts = Vec::with_capacity(sendable.len() + 1);
+        let count = sendable.len();
+        for (index, mut part) in sendable.into_iter().enumerate() {
+            if let Part::Media(msg, _) | Part::Document(msg) = &mut part {
+                msg.chat_id = route.chat.clone();
+                msg.reply_to = None;
+                if index > 0 {
+                    msg.caption = None;
+                }
+            }
+            let obligation = format!("{id}:{MEDIA_SEGMENT}:{index}");
+            receipts.push(
+                self.send(
+                    platform,
+                    route,
+                    &obligation,
+                    anchor_for(event, mode, index),
+                    part,
+                )
+                .await?,
+            );
+        }
+        receipts.extend(self.reply_text(event, id, mode, &rest, count).await?);
+        Ok(receipts)
+    }
+
+    /// The text half of a reply: chunk `text` into obligations
+    /// `"{id}:final:{i}"`, quoting as if it started at part `offset`.
+    async fn reply_text(
+        &self,
+        event: &Event,
+        id: &str,
+        mode: ReplyMode,
+        text: &str,
+        offset: usize,
+    ) -> Result<Vec<String>, String> {
         let platform = event.msg.platform.as_str();
         let route = &event.route;
         let adapter = self.adapter(platform)?;
@@ -224,14 +348,6 @@ impl Outbox {
                 limits.text
             ));
         }
-        let quoted = event.msg.message_id.as_deref().filter(|m| !m.is_empty());
-        let anchor_for = |index: usize| -> Option<String> {
-            match mode {
-                ReplyMode::First if index == 0 => quoted.map(str::to_owned),
-                ReplyMode::All => quoted.map(str::to_owned),
-                ReplyMode::First | ReplyMode::Off => None,
-            }
-        };
 
         let over_cap = limits.max_parts.is_some_and(|max| parts.len() > max);
         let units: Vec<Part> = if over_cap && adapter.capabilities().media_send {
@@ -253,8 +369,14 @@ impl Outbox {
         for (index, part) in units.into_iter().enumerate() {
             let obligation = format!("{id}:{FINAL_SEGMENT}:{index}");
             receipts.push(
-                self.send(platform, route, &obligation, anchor_for(index), part)
-                    .await?,
+                self.send(
+                    platform,
+                    route,
+                    &obligation,
+                    anchor_for(event, mode, offset + index),
+                    part,
+                )
+                .await?,
             );
         }
         Ok(receipts)
@@ -403,6 +525,50 @@ impl Outbox {
         let (mailbox, id) = (self.mailbox.clone(), id.to_owned());
         blocking(move || mailbox.settle(&id, state, receipt.as_deref())).await
     }
+}
+
+/// The provider message part `index` of a reply quotes under `mode`:
+/// the inbound message for the first part, for all parts, or none.
+fn anchor_for(event: &Event, mode: ReplyMode, index: usize) -> Option<String> {
+    let quoted = event.msg.message_id.as_deref().filter(|m| !m.is_empty());
+    match mode {
+        ReplyMode::First if index == 0 => quoted.map(str::to_owned),
+        ReplyMode::All => quoted.map(str::to_owned),
+        ReplyMode::First | ReplyMode::Off => None,
+    }
+}
+
+/// Split `text` into a caption of at most `limit` units (UTF-16 code
+/// units when `utf16`, else scalars) and the remainder. The cut never
+/// splits a scalar and falls on the last whitespace before the limit
+/// when there is one; both halves are trimmed at the cut.
+fn split_caption(text: &str, limit: usize, utf16: bool) -> (String, String) {
+    let width = |ch: char| if utf16 { ch.len_utf16() } else { 1 };
+    let mut used = 0;
+    let mut cut = 0;
+    for (at, ch) in text.char_indices() {
+        if used + width(ch) > limit {
+            break;
+        }
+        used += width(ch);
+        cut = at + ch.len_utf8();
+    }
+    if cut == text.len() {
+        return (text.trim().to_owned(), String::new());
+    }
+    let at_break = text[cut..].starts_with(char::is_whitespace);
+    let split = if at_break {
+        cut
+    } else {
+        text[..cut]
+            .rfind(char::is_whitespace)
+            .filter(|&at| !text[..at].trim().is_empty())
+            .unwrap_or(cut)
+    };
+    (
+        text[..split].trim_end().to_owned(),
+        text[split..].trim_start().to_owned(),
+    )
 }
 
 /// Resolve the borrowed inputs of `part` into an owned [`Call`].
@@ -567,6 +733,8 @@ mod tests {
         text: String,
         bytes: Option<Vec<u8>>,
         file_name: Option<String>,
+        /// Caption a media or document part carried.
+        caption: Option<String>,
         /// Request id an approval prompt was tied to.
         request: Option<String>,
         /// Durable state of the obligation at the moment of the call.
@@ -696,6 +864,7 @@ mod tests {
                 reply_to: msg.reply_to.clone(),
                 bytes,
                 file_name: msg.file_name.clone(),
+                caption: msg.caption.clone(),
                 ..Seen::default()
             });
             let n = self.calls().len();
@@ -717,6 +886,7 @@ mod tests {
                 reply_to: msg.reply_to.clone(),
                 bytes,
                 file_name: msg.file_name.clone(),
+                caption: msg.caption.clone(),
                 ..Seen::default()
             });
             let n = self.calls().len();
@@ -1273,6 +1443,223 @@ mod tests {
             .unwrap();
         assert_eq!(again, "r1");
         assert_eq!(rig.stub.calls().len(), 1);
+    }
+
+    fn bytes_part(bytes: &[u8], name: &str, voice: bool) -> Part {
+        Part::Media(
+            MediaMessage {
+                chat_id: String::new(),
+                source: MediaSource::Bytes(bytes.to_vec()),
+                caption: None,
+                file_name: Some(name.to_owned()),
+                reply_to: None,
+            },
+            voice,
+        )
+    }
+
+    fn telegram_limits() -> Limits {
+        Limits {
+            text: 4096,
+            caption: 1024,
+            utf16: true,
+            max_parts: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_media_reply() {
+        // The caption is clamped to 1024 UTF-16 units (an emoji is two)
+        // and the rest goes as normal text after every media part.
+        let rig = rig(telegram_limits(), all_caps(), &[]);
+        let e = event(Some("5"));
+        let text = "😀".repeat(600);
+        expect_ids(&rig, &["r1:media:0", "r1:media:1", "r1:final:0"]);
+        let media = vec![
+            bytes_part(b"png", "chart.png", false),
+            Part::Document(MediaMessage {
+                chat_id: "ignored".to_owned(),
+                source: MediaSource::Bytes(b"pdf".to_vec()),
+                caption: Some("model caption is replaced".to_owned()),
+                file_name: Some("report.pdf".to_owned()),
+                reply_to: None,
+            }),
+        ];
+        let receipts = rig
+            .outbox
+            .reply_with_media(&e, "r1", ReplyMode::First, &text, media)
+            .await
+            .unwrap();
+        assert_eq!(receipts, ["r1", "r2", "r3"]);
+        let calls = rig.stub.calls();
+        let verbs: Vec<_> = calls.iter().map(|c| c.verb).collect();
+        assert_eq!(verbs, ["media", "document_to", "send_to"]);
+        let caption = calls[0].caption.clone().unwrap();
+        assert_eq!(caption.encode_utf16().count(), 1024);
+        assert_eq!(calls[0].bytes.as_deref(), Some(&b"png"[..]));
+        assert_eq!(calls[0].file_name.as_deref(), Some("chart.png"));
+        assert_eq!(calls[0].reply_to.as_deref(), Some("m1"));
+        assert_eq!(calls[1].caption, None);
+        assert_eq!(calls[1].reply_to, None);
+        assert_eq!(calls[2].text, "😀".repeat(88));
+        assert!(calls.iter().all(|c| c.thread.as_deref() == Some("5")));
+        assert!(calls.iter().all(|c| c.state.as_deref() == Some("sending")));
+
+        // A replay is complete from the rows, with no provider call.
+        let again = rig
+            .outbox
+            .reply_with_media(
+                &e,
+                "r1",
+                ReplyMode::First,
+                &text,
+                vec![
+                    bytes_part(b"png", "chart.png", false),
+                    bytes_part(b"pdf", "report.pdf", false),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, receipts);
+        assert_eq!(rig.stub.calls().len(), 3);
+
+        // A short reply rides entirely in the caption; words are not cut.
+        let rig = self::rig(telegram_limits(), all_caps(), &[]);
+        let receipts = rig
+            .outbox
+            .reply_with_media(
+                &e,
+                "r2",
+                ReplyMode::Off,
+                "here you go",
+                vec![bytes_part(b"ogg", "v.ogg", true)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        let calls = rig.stub.calls();
+        assert_eq!(calls[0].verb, "voice");
+        assert_eq!(calls[0].caption.as_deref(), Some("here you go"));
+        let words = format!("{} tail", "word ".repeat(250));
+        let rig = self::rig(telegram_limits(), all_caps(), &[]);
+        rig.outbox
+            .reply_with_media(
+                &e,
+                "r3",
+                ReplyMode::Off,
+                &words,
+                vec![bytes_part(b"p", "p.png", false)],
+            )
+            .await
+            .unwrap();
+        let calls = rig.stub.calls();
+        let caption = calls[0].caption.clone().unwrap();
+        assert!(caption.ends_with("word"), "{caption:?}");
+        assert_eq!(format!("{caption} {}", calls[1].text), words.trim_end());
+    }
+
+    #[tokio::test]
+    async fn delivery_media_reply_refusals_and_failures() {
+        let e = event(None);
+        // Only verified bytes are delivered: a path or URL part is
+        // refused before anything is reserved or sent.
+        for source in [
+            MediaSource::FilePath("/etc/passwd".to_owned()),
+            MediaSource::Url("https://example.com/x.png".to_owned()),
+        ] {
+            let rig = rig(telegram_limits(), all_caps(), &[]);
+            let part = Part::Media(
+                MediaMessage {
+                    chat_id: String::new(),
+                    source,
+                    caption: None,
+                    file_name: None,
+                    reply_to: None,
+                },
+                false,
+            );
+            let err = rig
+                .outbox
+                .reply_with_media(&e, "f1", ReplyMode::Off, "hi", vec![part])
+                .await
+                .unwrap_err();
+            assert!(
+                !err.contains("/etc/passwd") && !err.contains("example.com"),
+                "{err}"
+            );
+            assert!(rig.stub.calls().is_empty());
+            assert_eq!(state_of(&rig, "f1:media:0"), None);
+        }
+        let rig = rig(telegram_limits(), all_caps(), &[]);
+        let err = rig
+            .outbox
+            .reply_with_media(&e, "f2", ReplyMode::Off, "hi", vec![Part::Text("x".into())])
+            .await
+            .unwrap_err();
+        assert!(err.contains("media"), "{err}");
+        assert!(rig.stub.calls().is_empty());
+
+        // The first failed part stops the reply: the text is not sent
+        // and the reply is not complete.
+        let rig = rig_failing();
+        let err = rig
+            .outbox
+            .reply_with_media(
+                &e,
+                "f3",
+                ReplyMode::Off,
+                "caption",
+                vec![
+                    bytes_part(b"a", "a.png", false),
+                    bytes_part(b"b", "b.png", false),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("400"), "{err}");
+        assert_eq!(rig.stub.calls().len(), 2);
+        assert_eq!(state_of(&rig, "f3:media:1").unwrap().0, "failed");
+        assert_eq!(state_of(&rig, "f3:final:0"), None);
+
+        // Without media support the attachment is reported, never
+        // silently dropped; without voice support audio goes as media.
+        let rig = self::rig(telegram_limits(), AdapterCapabilities::text_only(), &[]);
+        rig.outbox
+            .reply_with_media(
+                &e,
+                "f4",
+                ReplyMode::Off,
+                "see file",
+                vec![bytes_part(b"a", "a.png", false)],
+            )
+            .await
+            .unwrap();
+        let calls = rig.stub.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].text,
+            format!("see file\n{}", crate::messaging::media::UNAVAILABLE)
+        );
+        let no_voice = AdapterCapabilities {
+            voice_send: false,
+            ..all_caps()
+        };
+        let rig = self::rig(telegram_limits(), no_voice, &[]);
+        rig.outbox
+            .reply_with_media(
+                &e,
+                "f5",
+                ReplyMode::Off,
+                "",
+                vec![bytes_part(b"o", "o.ogg", true)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rig.stub.calls()[0].verb, "media");
+    }
+
+    fn rig_failing() -> Rig {
+        rig(telegram_limits(), all_caps(), &[Step::Ok, Step::Refuse])
     }
 
     #[tokio::test]
