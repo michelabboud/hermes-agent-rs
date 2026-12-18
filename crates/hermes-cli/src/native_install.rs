@@ -26,6 +26,17 @@
 //! - a mutation re-reads the selection and repeats the comparison
 //!   under the exclusive prefix lock before it stages anything;
 //! - `--rollback` has no HTTP path at all.
+//!
+//! Restarts (I13a): changing the selection alone leaves running login
+//! services on their old binaries. Under the prefix lock, before the
+//! selection changes, the owned services running this prefix's stable
+//! launcher are snapshotted; after the switch exactly those are
+//! restarted and must prove the new release (loopback `/health` with
+//! the exact version, a live TUI socket) before success is printed. A
+//! failure reselects the exact prior selection and restarts the
+//! original running set; both reasons are kept when recovery fails
+//! too. With nothing running, the user is told to restart foreground
+//! processes.
 
 use std::cmp::Ordering;
 use std::ffi::OsString;
@@ -35,10 +46,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hermes_installer::managed::{ManagedInstall, launcher_path, managed_prefix, read_selection};
+use hermes_installer::managed::{
+    ManagedInstall, Selection, launcher_path, managed_prefix, read_selection,
+};
 use hermes_installer::manifest::is_sha256_hex;
 use hermes_installer::release::{ReleaseOffer, fetch_bundle, latest_release, native_target};
 
+use super::native_service::{self, OwnedServiceSnapshot};
 use super::{EffectivePaths, InstallArgs, UpdateArgs};
 
 /// Largest local bundle `install` reads: the same 512 MiB cap the
@@ -99,6 +113,30 @@ trait ReleaseSource {
     /// The offered bundle's bytes and their lowercase hex SHA-256,
     /// verified against the release's published checksums.
     async fn fetch(&self, offer: &ReleaseOffer) -> Result<(Vec<u8>, String), String>;
+}
+
+/// The owned login services an update restarts; a seam so the flow
+/// runs against a scripted service manager.
+trait ServiceRestarts {
+    /// The owned services of `prefix` and which of them run, captured
+    /// before the selection changes.
+    fn snapshot(&self, prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String>;
+    /// Restart the components running in `snapshot` and prove they
+    /// now run `expected`.
+    async fn restart(&self, snapshot: &OwnedServiceSnapshot, expected: &str) -> Result<(), String>;
+}
+
+/// This host's service manager through `native_service`.
+struct HostServices;
+
+impl ServiceRestarts for HostServices {
+    fn snapshot(&self, prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String> {
+        native_service::owned_service_snapshot(prefix)
+    }
+
+    async fn restart(&self, snapshot: &OwnedServiceSnapshot, expected: &str) -> Result<(), String> {
+        native_service::restart_owned_services(snapshot, expected).await
+    }
 }
 
 /// GitHub Releases through `hermes_installer::release`.
@@ -173,6 +211,7 @@ pub(crate) async fn run_managed_update(
 ) -> Result<(), String> {
     update_with(
         &GithubReleases,
+        &HostServices,
         prefix,
         &paths.root,
         args,
@@ -181,9 +220,11 @@ pub(crate) async fn run_managed_update(
     .await
 }
 
-/// The managed update flow over an injected release feed and output.
-async fn update_with<S: ReleaseSource>(
+/// The managed update flow over an injected release feed, service
+/// manager and output.
+async fn update_with<S: ReleaseSource, R: ServiceRestarts>(
     source: &S,
+    services: &R,
     prefix: &Path,
     data_root: &Path,
     args: &UpdateArgs,
@@ -205,12 +246,12 @@ async fn update_with<S: ReleaseSource>(
         return Err(BACKGROUND_UNSUPPORTED.to_owned());
     }
     if args.rollback {
-        return rollback(prefix, data_root, out);
+        return rollback(services, prefix, data_root, out).await;
     }
     if args.check {
         return check(source, prefix, out).await;
     }
-    apply(source, prefix, data_root, args.force, out).await
+    apply(source, services, prefix, data_root, args.force, out).await
 }
 
 /// `update --check`: read-only. No lock, no archive, no write.
@@ -238,8 +279,9 @@ async fn check<S: ReleaseSource>(
 }
 
 /// `update [--force]`: fetch outside the lock, decide again inside it.
-async fn apply<S: ReleaseSource>(
+async fn apply<S: ReleaseSource, R: ServiceRestarts>(
     source: &S,
+    services: &R,
     prefix: &Path,
     data_root: &Path,
     force: bool,
@@ -255,23 +297,92 @@ async fn apply<S: ReleaseSource>(
     // holds the prefix; the decision is repeated under the lock.
     let (bytes, sha256) = source.fetch(&offer).await?;
     let install = ManagedInstall::lock(prefix, data_root).map_err(|error| error.to_string())?;
-    let old = selected_version(install.prefix())?;
+    let original = selected(install.prefix())?;
+    let old = original.current.version.clone();
     if !proceed(&old, &offer.version, force, out)? {
         return Ok(());
     }
     let generation = install
         .stage(bytes, &sha256, Some(&offer.version), &target, unix_now()?)
         .map_err(|error| error.to_string())?;
+    // What runs now, captured under the lock before the switch.
+    let snapshot = services.snapshot(install.prefix())?;
     let selection = install
         .activate(&generation)
         .map_err(|error| error.to_string())?;
+    let new = selection.current.version;
+    settle(
+        services,
+        &install,
+        &original,
+        snapshot,
+        Switch {
+            new: &new,
+            done: format!("Updated Hermes Agent {old} -> {new}"),
+            failed: "Update failed",
+        },
+        out,
+    )
+    .await
+}
+
+/// The selection change [`settle`] finishes.
+struct Switch<'a> {
+    /// The version now selected.
+    new: &'a str,
+    /// Printed once the switch is complete.
+    done: String,
+    /// Prefix of the line printed after a successful recovery.
+    failed: &'a str,
+}
+
+/// After the selection changed: restart and verify the services that
+/// were running, then print success. When verification fails,
+/// reselect exactly `original`, restart the original running set, and
+/// report `<failed>; restored Hermes Agent <old>` only once that
+/// recovery has itself verified. The returned error keeps the update's
+/// failure and, when recovery fails too, the recovery's.
+async fn settle<R: ServiceRestarts>(
+    services: &R,
+    install: &ManagedInstall,
+    original: &Selection,
+    snapshot: Option<OwnedServiceSnapshot>,
+    switch: Switch<'_>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_idle()) else {
+        emit(out, &switch.done)?;
+        return emit(
+            out,
+            &format!(
+                "Restart any foreground Hermes processes to use {}",
+                switch.new
+            ),
+        );
+    };
+    let failure = match services.restart(&snapshot, switch.new).await {
+        Ok(()) => return emit(out, &switch.done),
+        Err(reason) => format!(
+            "Hermes Agent {} failed verification after it was selected: {reason}",
+            switch.new
+        ),
+    };
+    let old = &original.current.version;
+    if let Err(error) = install.restore_selection(original) {
+        return Err(format!(
+            "{failure}; recovery also failed: could not reselect Hermes Agent {old}: {error}"
+        ));
+    }
+    if let Err(error) = services.restart(&snapshot, old).await {
+        return Err(format!(
+            "{failure}; recovery also failed: Hermes Agent {old} is selected again, but its services did not verify: {error}"
+        ));
+    }
     emit(
         out,
-        &format!(
-            "Updated Hermes Agent {old} -> {}",
-            selection.current.version
-        ),
-    )
+        &format!("{}; restored Hermes Agent {old}", switch.failed),
+    )?;
+    Err(failure)
 }
 
 /// Apply the version decision for a mutating update: `Ok(true)` to go
@@ -290,18 +401,33 @@ fn proceed(current: &str, offered: &str, force: bool, out: &mut dyn Write) -> Re
     }
 }
 
-/// `update --rollback`: swap the selection back. No network.
-fn rollback(prefix: &Path, data_root: &Path, out: &mut dyn Write) -> Result<(), String> {
+/// `update --rollback`: swap the selection back, then restart and
+/// verify like an update. No network beyond the loopback health check.
+async fn rollback<R: ServiceRestarts>(
+    services: &R,
+    prefix: &Path,
+    data_root: &Path,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let install = ManagedInstall::lock(prefix, data_root).map_err(|error| error.to_string())?;
-    let old = selected_version(install.prefix())?;
+    let original = selected(install.prefix())?;
+    let old = original.current.version.clone();
+    let snapshot = services.snapshot(install.prefix())?;
     let selection = install.rollback().map_err(|error| error.to_string())?;
-    emit(
+    let new = selection.current.version;
+    settle(
+        services,
+        &install,
+        &original,
+        snapshot,
+        Switch {
+            new: &new,
+            done: format!("Rolled back Hermes Agent {old} -> {new}"),
+            failed: "Rollback failed",
+        },
         out,
-        &format!(
-            "Rolled back Hermes Agent {old} -> {}",
-            selection.current.version
-        ),
     )
+    .await
 }
 
 /// `hermes-agent install`: argument-level checks, then the install.
@@ -422,13 +548,19 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
 
 /// The selected release's version in `prefix`.
 fn selected_version(prefix: &Path) -> Result<String, String> {
-    match read_selection(prefix).map_err(|error| error.to_string())? {
-        Some(selection) => Ok(selection.current.version),
-        None => Err(format!(
-            "{} has no selected release; run hermes-agent install first",
-            prefix.display()
-        )),
-    }
+    selected(prefix).map(|selection| selection.current.version)
+}
+
+/// The whole selection in `prefix`; an error when none is selected.
+fn selected(prefix: &Path) -> Result<Selection, String> {
+    read_selection(prefix)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "{} has no selected release; run hermes-agent install first",
+                prefix.display()
+            )
+        })
 }
 
 fn unix_now() -> Result<i64, String> {
@@ -546,6 +678,24 @@ mod tests {
         }
     }
 
+    /// No login services at all: the snapshot is always empty, so a
+    /// restart can never be asked for.
+    struct NoServices;
+
+    impl ServiceRestarts for NoServices {
+        fn snapshot(&self, _prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String> {
+            Ok(None)
+        }
+
+        async fn restart(
+            &self,
+            _snapshot: &OwnedServiceSnapshot,
+            _expected: &str,
+        ) -> Result<(), String> {
+            Err("NoServices never restarts anything".to_owned())
+        }
+    }
+
     fn run_update_args(
         source: &FakeSource,
         fixture: &Fixture,
@@ -554,6 +704,7 @@ mod tests {
         let mut out = Vec::new();
         let result = futures_block(update_with(
             source,
+            &NoServices,
             fixture.prefix.path(),
             fixture.data.path(),
             args,
@@ -741,6 +892,7 @@ mod tests {
         let mut out = Vec::new();
         let error = futures_block(update_with(
             &source,
+            &NoServices,
             prefix.path(),
             data.path(),
             &UpdateArgs::default(),
@@ -827,5 +979,701 @@ mod tests {
             "{error}"
         );
         assert!(read_capped(&dir.path().join("none"), 10).is_err());
+    }
+
+    /// Update + restart against a real managed prefix (real bundles,
+    /// real selection and launcher), a scripted systemd user manager,
+    /// and a loopback fake gateway `/health`. Nothing here reaches a
+    /// real service manager or any non-loopback network.
+    #[cfg(unix)]
+    mod restarts {
+        use super::super::*;
+        use crate::native_service::{self, OwnedServiceSnapshot, RestartPolicy, UnixPlatform};
+        use hermes_installer::extract::{BundleEntry, write_bundle_zip};
+        use hermes_installer::managed::{SELECTION_NAME, Selection};
+        use hermes_installer::manifest::{BundleManifest, ManifestFile};
+        use hermes_installer::service_files::ServiceFiles;
+        use hermes_installer::service_manager::{Manager, ManagerOutput};
+        use hermes_installer::transport::sha256_hex;
+        use hermes_installer::units::{
+            NATIVE_DASHBOARD_SOCKET, NATIVE_GATEWAY_SERVICE, NATIVE_TUI_GATEWAY_SERVICE,
+            NativeServices, ServicePlatform,
+        };
+        use hermes_installer::{InstallerError, InstallerResult};
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        const V1: &str = "0.19.37";
+        const V2: &str = "0.19.38";
+        const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
+        const GATEWAY_PID: u32 = 4100;
+        const TUI_PID: u32 = 4200;
+        /// Short budgets so a failing health check gives up quickly.
+        const TEST_POLICY: RestartPolicy = RestartPolicy {
+            deadline: Duration::from_millis(900),
+            interval: Duration::from_millis(20),
+            request_timeout: Duration::from_millis(300),
+        };
+
+        /// How the first (or every) gateway restart misbehaves.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Fault {
+            /// `/health` keeps answering the old release's version.
+            StaleVersion,
+            /// `/health` answers 200 for a different product.
+            WrongOwner,
+            /// The job is left stopped by the manager.
+            StoppedJob,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Faults {
+            None,
+            /// Only the update's restart fails; recovery works.
+            Once(Fault),
+            /// Every restart fails, recovery included.
+            Always(Fault),
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Tui {
+            Running,
+            Stopped,
+            /// Running, but loaded from a unit file outside the managed
+            /// directory: someone else's unit under our name.
+            Foreign,
+        }
+
+        #[derive(Clone, Debug)]
+        struct Unit {
+            fragment: String,
+            active: String,
+            pid: u32,
+        }
+
+        /// Everything the fakes share.
+        struct World {
+            prefix: PathBuf,
+            units: BTreeMap<String, Unit>,
+            status: String,
+            platform: String,
+            version: String,
+            faults: Faults,
+            gateway_restarts: u32,
+            calls: Vec<String>,
+            health_requests: Vec<String>,
+        }
+
+        impl World {
+            fn restart(&mut self, unit: &str) -> i32 {
+                if unit == NATIVE_TUI_GATEWAY_SERVICE {
+                    let tui = self.units.get_mut(unit).expect("tui unit");
+                    tui.active = "active".into();
+                    tui.pid += 100;
+                    return 0;
+                }
+                if unit != NATIVE_GATEWAY_SERVICE {
+                    return 1;
+                }
+                self.gateway_restarts += 1;
+                // The launcher starts whatever is selected right now.
+                let selected = hermes_installer::managed::read_selection(&self.prefix)
+                    .expect("selection")
+                    .expect("selected")
+                    .current
+                    .version;
+                let fault = match self.faults {
+                    Faults::None => None,
+                    Faults::Once(fault) if self.gateway_restarts == 1 => Some(fault),
+                    Faults::Once(_) => None,
+                    Faults::Always(fault) => Some(fault),
+                };
+                let gateway = self.units.get_mut(unit).expect("gateway unit");
+                gateway.active = "active".into();
+                gateway.pid = GATEWAY_PID + 100 * self.gateway_restarts;
+                self.status = "ok".into();
+                self.platform = "hermes-agent".into();
+                match fault {
+                    None => self.version = selected,
+                    Some(Fault::StaleVersion) => {}
+                    Some(Fault::WrongOwner) => {
+                        self.platform = "hermes-dashboard".into();
+                        self.version = selected;
+                    }
+                    Some(Fault::StoppedJob) => {
+                        gateway.active = "failed".into();
+                        gateway.pid = 0;
+                    }
+                }
+                0
+            }
+
+            fn health_body(&self) -> String {
+                serde_json::json!({
+                    "status": self.status,
+                    "platform": self.platform,
+                    "version": self.version,
+                })
+                .to_string()
+            }
+
+            fn restarts_of(&self, unit: &str) -> usize {
+                let call = format!("systemctl --user restart {unit}");
+                self.calls.iter().filter(|c| **c == call).count()
+            }
+        }
+
+        /// A scripted systemd user manager over the shared world.
+        #[derive(Clone)]
+        struct FakeSystemd(Arc<Mutex<World>>);
+
+        impl Manager for FakeSystemd {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> InstallerResult<ManagerOutput> {
+                let mut world = self.0.lock().expect("world");
+                world.calls.push(format!("{program} {}", args.join(" ")));
+                let output = |code: i32, stdout: String| Ok(ManagerOutput { code, stdout });
+                match (program, args) {
+                    ("id", ["-u"]) => output(0, "1000\n".into()),
+                    ("systemctl", ["--user", "--no-pager", "show", unit, _properties]) => {
+                        let text = match world.units.get(*unit) {
+                            Some(state) => format!(
+                                "LoadState=loaded\nActiveState={}\nSubState=running\nMainPID={}\nFragmentPath={}\n",
+                                state.active, state.pid, state.fragment
+                            ),
+                            None => "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nFragmentPath=\n".into(),
+                        };
+                        output(0, text)
+                    }
+                    ("systemctl", ["--user", "restart", unit]) => {
+                        let code = world.restart(unit);
+                        output(code, String::new())
+                    }
+                    _ => Err(InstallerError::Io(std::io::Error::other(format!(
+                        "unexpected manager command {program} {args:?}"
+                    )))),
+                }
+            }
+        }
+
+        /// A blocking loopback HTTP server answering every request with
+        /// the world's current `/health` body.
+        struct HealthServer {
+            addr: SocketAddr,
+            stop: Arc<AtomicBool>,
+        }
+
+        impl HealthServer {
+            fn start(world: Arc<Mutex<World>>) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind health");
+                let addr = listener.local_addr().expect("addr");
+                let stop = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if flag.load(AtomicOrdering::SeqCst) {
+                            return;
+                        }
+                        let Ok(mut stream) = stream else { continue };
+                        let mut request = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let line = String::from_utf8_lossy(&request)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let body = {
+                            let mut world = world.lock().expect("world");
+                            world.health_requests.push(line);
+                            world.health_body()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                });
+                Self { addr, stop }
+            }
+        }
+
+        impl Drop for HealthServer {
+            fn drop(&mut self) {
+                self.stop.store(true, AtomicOrdering::SeqCst);
+                // Wake the accept loop so the thread sees the flag.
+                let _ = TcpStream::connect(self.addr);
+            }
+        }
+
+        /// The services seam backed by the real snapshot and restart
+        /// logic over the fakes.
+        struct FakeServices {
+            manager: FakeSystemd,
+            units: PathBuf,
+        }
+
+        impl ServiceRestarts for FakeServices {
+            fn snapshot(&self, prefix: &Path) -> Result<Option<OwnedServiceSnapshot>, String> {
+                native_service::snapshot_with(
+                    &self.manager,
+                    UnixPlatform::Systemd,
+                    &self.units,
+                    prefix,
+                )
+            }
+
+            async fn restart(
+                &self,
+                snapshot: &OwnedServiceSnapshot,
+                expected: &str,
+            ) -> Result<(), String> {
+                native_service::restart_with(&self.manager, snapshot, expected, &TEST_POLICY).await
+            }
+        }
+
+        /// A valid native bundle for this host.
+        fn host_bundle(version: &str) -> Vec<u8> {
+            let target = hermes_installer::release::native_target().expect("supported host");
+            let release =
+                format!("{{\"schema\":1,\"version\":\"{version}\",\"target\":\"{target}\"}}");
+            let files: Vec<(String, Vec<u8>, bool)> = vec![
+                (
+                    format!("bin/hermes-agent{EXE}"),
+                    format!("\x7fELF agent {version}").into_bytes(),
+                    true,
+                ),
+                (
+                    format!("bin/hermes-launcher{EXE}"),
+                    b"\x7fELF stable launcher".to_vec(),
+                    true,
+                ),
+                ("lib/.keep".into(), Vec::new(), false),
+                (
+                    "share/LICENSE".into(),
+                    b"MIT OR Apache-2.0\n".to_vec(),
+                    false,
+                ),
+                ("share/release.json".into(), release.into_bytes(), false),
+            ];
+            let mut manifest = BundleManifest::new();
+            for (path, data, executable) in &files {
+                manifest.files.push(ManifestFile {
+                    path: path.clone(),
+                    sha256: sha256_hex(data),
+                    size: data.len() as u64,
+                    executable: cfg!(unix) && *executable,
+                });
+            }
+            manifest.files.sort_by(|a, b| a.path.cmp(&b.path));
+            let mut entries: Vec<BundleEntry> = files
+                .into_iter()
+                .map(|(name, data, executable)| BundleEntry {
+                    name,
+                    data,
+                    executable,
+                })
+                .collect();
+            entries.push(BundleEntry {
+                name: "share/manifest.json".into(),
+                data: manifest.render_json().expect("render").into_bytes(),
+                executable: false,
+            });
+            write_bundle_zip(&entries).expect("zip")
+        }
+
+        /// Offers `V2` and serves its real bundle.
+        struct BundleSource;
+
+        impl ReleaseSource for BundleSource {
+            fn target(&self) -> Result<String, String> {
+                hermes_installer::release::native_target()
+                    .map(str::to_owned)
+                    .map_err(|error| error.to_string())
+            }
+
+            async fn latest(&self, target: &str) -> Result<ReleaseOffer, String> {
+                let asset = format!("hermes-agent-rs-{V2}-{target}.zip");
+                let url = |name: &str| {
+                    reqwest::Url::parse(&format!(
+                        "https://github.com/michelabboud/hermes-agent-rs/releases/download/checkpoint/{V2}/{name}"
+                    ))
+                    .expect("fixture url")
+                };
+                Ok(ReleaseOffer {
+                    version: V2.to_owned(),
+                    asset_name: asset.clone(),
+                    bundle_url: url(&asset),
+                    sums_url: url("SHA256SUMS"),
+                })
+            }
+
+            async fn fetch(&self, _offer: &ReleaseOffer) -> Result<(Vec<u8>, String), String> {
+                let bytes = host_bundle(V2);
+                let digest = sha256_hex(&bytes);
+                Ok((bytes, digest))
+            }
+        }
+
+        struct Scene {
+            _tmp: tempfile::TempDir,
+            prefix: PathBuf,
+            data: PathBuf,
+            world: Arc<Mutex<World>>,
+            services: FakeServices,
+            _health: HealthServer,
+            _tui: TcpListener,
+            _dashboard: TcpListener,
+        }
+
+        impl Scene {
+            /// A prefix selecting `V1`, owned units whose receipt runs
+            /// `exec` (the prefix's stable launcher unless overridden),
+            /// a listening dashboard socket, and the given job states.
+            fn new(gateway_running: bool, tui: Tui, exec: Option<PathBuf>, faults: Faults) -> Self {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let base = fs::canonicalize(tmp.path()).expect("canonical");
+                let prefix = base.join("managed");
+                let data = base.join("data");
+                let units = base.join("units");
+                fs::create_dir_all(&units).expect("units");
+                {
+                    let install = ManagedInstall::lock(&prefix, &data).expect("lock");
+                    let bytes = host_bundle(V1);
+                    let digest = sha256_hex(&bytes);
+                    let target =
+                        hermes_installer::release::native_target().expect("supported host");
+                    let generation = install
+                        .stage(bytes, &digest, Some(V1), target, 100)
+                        .expect("stage v1");
+                    install.activate(&generation).expect("activate v1");
+                }
+                let world = Arc::new(Mutex::new(World {
+                    prefix: prefix.clone(),
+                    units: BTreeMap::new(),
+                    status: "ok".into(),
+                    platform: "hermes-agent".into(),
+                    version: V1.into(),
+                    faults,
+                    gateway_restarts: 0,
+                    calls: Vec::new(),
+                    health_requests: Vec::new(),
+                }));
+                let health = HealthServer::start(Arc::clone(&world));
+                let tui_listener = TcpListener::bind("127.0.0.1:0").expect("bind tui");
+                let dashboard = TcpListener::bind("127.0.0.1:0").expect("bind dashboard");
+                let spec = NativeServices {
+                    exec: exec.unwrap_or_else(|| launcher_path(&prefix)),
+                    home: base.join("home"),
+                    gateway: health.addr,
+                    dashboard: dashboard.local_addr().expect("addr"),
+                    tui: tui_listener.local_addr().expect("addr"),
+                };
+                ServiceFiles::lock(&units, ServicePlatform::Systemd)
+                    .expect("lock units")
+                    .install(&spec, false)
+                    .expect("publish owned units");
+                {
+                    let ours = |name: &str| units.join(name).display().to_string();
+                    let mut world = world.lock().expect("world");
+                    world.units.insert(
+                        NATIVE_DASHBOARD_SOCKET.into(),
+                        Unit {
+                            fragment: ours(NATIVE_DASHBOARD_SOCKET),
+                            active: "active".into(),
+                            pid: 0,
+                        },
+                    );
+                    world.units.insert(
+                        NATIVE_GATEWAY_SERVICE.into(),
+                        Unit {
+                            fragment: ours(NATIVE_GATEWAY_SERVICE),
+                            active: if gateway_running {
+                                "active"
+                            } else {
+                                "inactive"
+                            }
+                            .into(),
+                            pid: if gateway_running { GATEWAY_PID } else { 0 },
+                        },
+                    );
+                    let (fragment, active, pid) = match tui {
+                        Tui::Running => (ours(NATIVE_TUI_GATEWAY_SERVICE), "active", TUI_PID),
+                        Tui::Stopped => (ours(NATIVE_TUI_GATEWAY_SERVICE), "inactive", 0),
+                        Tui::Foreign => (
+                            format!("/etc/xdg/systemd/user/{NATIVE_TUI_GATEWAY_SERVICE}"),
+                            "active",
+                            TUI_PID,
+                        ),
+                    };
+                    world.units.insert(
+                        NATIVE_TUI_GATEWAY_SERVICE.into(),
+                        Unit {
+                            fragment,
+                            active: active.into(),
+                            pid,
+                        },
+                    );
+                }
+                let services = FakeServices {
+                    manager: FakeSystemd(Arc::clone(&world)),
+                    units,
+                };
+                Self {
+                    _tmp: tmp,
+                    prefix,
+                    data,
+                    world,
+                    services,
+                    _health: health,
+                    _tui: tui_listener,
+                    _dashboard: dashboard,
+                }
+            }
+
+            fn update(&self, args: &UpdateArgs) -> (Result<(), String>, String) {
+                let mut out = Vec::new();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let result = runtime.block_on(update_with(
+                    &BundleSource,
+                    &self.services,
+                    &self.prefix,
+                    &self.data,
+                    args,
+                    &mut out,
+                ));
+                (result, String::from_utf8(out).expect("utf8 output"))
+            }
+
+            fn selection(&self) -> Selection {
+                hermes_installer::managed::read_selection(&self.prefix)
+                    .expect("read")
+                    .expect("selected")
+            }
+
+            fn selection_bytes(&self) -> Vec<u8> {
+                fs::read(self.prefix.join(SELECTION_NAME)).expect("selection")
+            }
+
+            fn world(&self) -> std::sync::MutexGuard<'_, World> {
+                self.world.lock().expect("world")
+            }
+
+            /// No manager call ever starts, stops, restarts or reloads
+            /// the dashboard socket: its listener stays open.
+            fn assert_socket_untouched(&self) {
+                let world = self.world();
+                for call in &world.calls {
+                    assert!(
+                        !call.contains(NATIVE_DASHBOARD_SOCKET) || call.contains(" show "),
+                        "socket was acted on: {call}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn managed_update_restarts_running_owned_units_and_checks_version() {
+            // Gateway and TUI both running: both restart, the gateway
+            // reports the new exact version over loopback /health, and
+            // the TUI comes back with a new manager pid.
+            let scene = Scene::new(true, Tui::Running, None, Faults::None);
+            let (result, out) = scene.update(&UpdateArgs::default());
+            assert_eq!(result, Ok(()), "{out}");
+            assert!(
+                out.contains(&format!("Updated Hermes Agent {V1} -> {V2}")),
+                "{out}"
+            );
+            assert!(!out.contains("Restart any foreground"), "{out}");
+            assert_eq!(scene.selection().current.version, V2);
+            {
+                let world = scene.world();
+                assert_eq!(world.restarts_of(NATIVE_GATEWAY_SERVICE), 1);
+                assert_eq!(world.restarts_of(NATIVE_TUI_GATEWAY_SERVICE), 1);
+                assert_eq!(world.version, V2, "the gateway now runs the new release");
+                assert!(
+                    world
+                        .health_requests
+                        .iter()
+                        .all(|line| line == "GET /health HTTP/1.1"),
+                    "{:?}",
+                    world.health_requests
+                );
+                assert!(!world.health_requests.is_empty());
+                let tui = &world.units[NATIVE_TUI_GATEWAY_SERVICE];
+                assert_eq!(tui.pid, TUI_PID + 100);
+            }
+            scene.assert_socket_untouched();
+
+            // An explicit rollback restarts and verifies the same way.
+            let (result, out) = scene.update(&UpdateArgs {
+                rollback: true,
+                ..UpdateArgs::default()
+            });
+            assert_eq!(result, Ok(()), "{out}");
+            assert!(
+                out.contains(&format!("Rolled back Hermes Agent {V2} -> {V1}")),
+                "{out}"
+            );
+            assert_eq!(scene.selection().current.version, V1);
+            {
+                let world = scene.world();
+                assert_eq!(world.restarts_of(NATIVE_GATEWAY_SERVICE), 2);
+                assert_eq!(world.restarts_of(NATIVE_TUI_GATEWAY_SERVICE), 2);
+                assert_eq!(world.version, V1);
+            }
+            scene.assert_socket_untouched();
+
+            // Gateway running, TUI stopped: only the gateway restarts
+            // and the TUI stays stopped.
+            let scene = Scene::new(true, Tui::Stopped, None, Faults::None);
+            let (result, out) = scene.update(&UpdateArgs::default());
+            assert_eq!(result, Ok(()), "{out}");
+            {
+                let world = scene.world();
+                assert_eq!(world.restarts_of(NATIVE_GATEWAY_SERVICE), 1);
+                assert_eq!(world.restarts_of(NATIVE_TUI_GATEWAY_SERVICE), 0);
+                let tui = &world.units[NATIVE_TUI_GATEWAY_SERVICE];
+                assert_eq!((tui.active.as_str(), tui.pid), ("inactive", 0));
+                assert_eq!(world.version, V2);
+            }
+            scene.assert_socket_untouched();
+
+            // Nothing running (a listening socket is not a running
+            // service): no restart, and the foreground hint.
+            let scene = Scene::new(false, Tui::Stopped, None, Faults::None);
+            let (result, out) = scene.update(&UpdateArgs::default());
+            assert_eq!(result, Ok(()), "{out}");
+            assert!(
+                out.contains(&format!("Updated Hermes Agent {V1} -> {V2}")),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!(
+                    "Restart any foreground Hermes processes to use {V2}"
+                )),
+                "{out}"
+            );
+            {
+                let world = scene.world();
+                assert_eq!(world.restarts_of(NATIVE_GATEWAY_SERVICE), 0);
+                assert_eq!(world.restarts_of(NATIVE_TUI_GATEWAY_SERVICE), 0);
+                assert!(world.health_requests.is_empty());
+            }
+            scene.assert_socket_untouched();
+        }
+
+        #[test]
+        fn managed_restart_failure_reselects_original_without_touching_unmanaged_service() {
+            let reasons = [
+                (Fault::StaleVersion, format!("version {V1:?}")),
+                (
+                    Fault::WrongOwner,
+                    "platform \"hermes-dashboard\"".to_owned(),
+                ),
+                (Fault::StoppedJob, "stopped".to_owned()),
+            ];
+            for (fault, reason) in &reasons {
+                // The TUI under our name is loaded from a foreign unit
+                // file: it is never in the snapshot, never restarted.
+                let scene = Scene::new(true, Tui::Foreign, None, Faults::Once(*fault));
+                let original = scene.selection();
+                let original_bytes = scene.selection_bytes();
+                let (result, out) = scene.update(&UpdateArgs::default());
+                let error = result.expect_err("a failed verification fails the update");
+                assert!(error.contains(reason.as_str()), "{fault:?}: {error}");
+                assert!(
+                    out.contains(&format!("Update failed; restored Hermes Agent {V1}")),
+                    "{fault:?}: {out}"
+                );
+                assert!(!out.contains("Updated Hermes Agent"), "{fault:?}: {out}");
+                // The exact prior selection is back, byte for byte.
+                assert_eq!(scene.selection(), original, "{fault:?}");
+                assert_eq!(scene.selection_bytes(), original_bytes, "{fault:?}");
+                let world = scene.world();
+                // Update restart + recovery restart of the original set.
+                assert_eq!(world.restarts_of(NATIVE_GATEWAY_SERVICE), 2, "{fault:?}");
+                assert_eq!(world.version, V1, "{fault:?}: old release answers again");
+                assert_eq!(world.platform, "hermes-agent", "{fault:?}");
+                assert_eq!(
+                    world.restarts_of(NATIVE_TUI_GATEWAY_SERVICE),
+                    0,
+                    "{fault:?}"
+                );
+                assert_eq!(
+                    world.units[NATIVE_TUI_GATEWAY_SERVICE].pid, TUI_PID,
+                    "{fault:?}: the foreign unit is untouched"
+                );
+                drop(world);
+                scene.assert_socket_untouched();
+            }
+
+            // Recovery fails too: both failure reasons are kept, the
+            // prior selection is still back, and nothing claims a
+            // restored release.
+            let scene = Scene::new(true, Tui::Stopped, None, Faults::Always(Fault::WrongOwner));
+            let original_bytes = scene.selection_bytes();
+            let (result, out) = scene.update(&UpdateArgs::default());
+            let error = result.expect_err("update and recovery both fail");
+            assert!(
+                error.contains(&format!("{V2} failed verification")),
+                "{error}"
+            );
+            assert!(error.contains("recovery also failed"), "{error}");
+            assert_eq!(
+                error.matches("platform \"hermes-dashboard\"").count(),
+                2,
+                "both reasons are preserved: {error}"
+            );
+            assert!(!out.contains("restored"), "{out}");
+            assert_eq!(scene.selection_bytes(), original_bytes);
+            assert_eq!(scene.world().restarts_of(NATIVE_GATEWAY_SERVICE), 2);
+
+            // A running unit set whose receipt does not run this
+            // prefix's stable launcher (a checkout install) is not
+            // ours to restart: no manager action, the foreground hint.
+            let scene = Scene::new(
+                true,
+                Tui::Running,
+                Some(PathBuf::from("/opt/checkout/target/release/hermes-agent")),
+                Faults::None,
+            );
+            let (result, out) = scene.update(&UpdateArgs::default());
+            assert_eq!(result, Ok(()), "{out}");
+            assert!(
+                out.contains(&format!(
+                    "Restart any foreground Hermes processes to use {V2}"
+                )),
+                "{out}"
+            );
+            let world = scene.world();
+            assert!(
+                world
+                    .calls
+                    .iter()
+                    .all(|call| !call.starts_with("systemctl --user restart")),
+                "{:?}",
+                world.calls
+            );
+            assert_eq!(world.units[NATIVE_GATEWAY_SERVICE].pid, GATEWAY_PID);
+            assert_eq!(world.units[NATIVE_TUI_GATEWAY_SERVICE].pid, TUI_PID);
+        }
     }
 }

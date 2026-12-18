@@ -663,6 +663,29 @@ impl ManagedInstall {
         Ok(next)
     }
 
+    /// Put back exactly `original` — current *and* previous — after a
+    /// switch whose new release failed to come up. Unlike
+    /// [`Self::rollback`] this is not a swap: the release that failed
+    /// is not recorded as the rollback target.
+    ///
+    /// Same gate as [`Self::activate`]: the existing selection must
+    /// parse, `original` must be well formed, its current release is
+    /// fully re-verified and the launcher checked, and a previous
+    /// release must still be an exact generation directory. Only then
+    /// is `selection.json` published, atomically and last. On any
+    /// refusal the selection on disk is left as it was.
+    pub fn restore_selection(&self, original: &Selection) -> InstallerResult<()> {
+        self.recheck_owned()?;
+        original.validate(&self.prefix.join(SELECTION_NAME))?;
+        read_selection(&self.prefix)?;
+        let payload = verify_installed(&self.prefix, &original.current)?;
+        self.ensure_launcher(&payload)?;
+        if let Some(previous) = &original.previous {
+            check_generation_dir(&self.prefix, previous)?;
+        }
+        self.publish_selection(original)
+    }
+
     /// Install the stable launcher from the verified `payload` when
     /// none is recorded yet; otherwise prove the installed one is the
     /// recorded one. Never replaces an installed launcher.
@@ -2344,5 +2367,85 @@ mod tests {
         .expect("foreign owner");
         assert!(managed_prefix(&agent).is_err());
         assert!(launcher_target(&launcher).is_err());
+    }
+
+    #[test]
+    fn managed_restore_selection_reselects_the_exact_prior_selection() {
+        let (_root, data, prefix) = fresh_prefix();
+        let managed = ManagedInstall::lock(&prefix, &data).expect("lock");
+        let gen1 = stage_host(&managed, V1, b"\x7fELF agent one", b"\x7fELF launcher one");
+        let gen2 = stage_host(&managed, V2, b"\x7fELF agent two", b"\x7fELF launcher two");
+        let gen3 = stage_host(
+            &managed,
+            "0.19.39",
+            b"\x7fELF agent 3",
+            b"\x7fELF launcher 3",
+        );
+        managed.activate(&gen1).expect("activate gen1");
+        let original = managed.activate(&gen2).expect("activate gen2");
+        let original_bytes = fs::read(prefix.join(SELECTION_NAME)).expect("selection");
+        let launcher = launcher_path(&prefix);
+
+        // A failed update selected gen3; restoring puts back exactly
+        // {gen2, previous gen1} — not the rollback swap {gen2, gen3}.
+        managed.activate(&gen3).expect("activate gen3");
+        managed.restore_selection(&original).expect("restore");
+        assert_eq!(
+            read_selection(&prefix).expect("read"),
+            Some(original.clone())
+        );
+        assert_eq!(
+            fs::read(prefix.join(SELECTION_NAME)).expect("selection"),
+            original_bytes
+        );
+        assert_eq!(
+            launcher_target(&launcher).expect("boots"),
+            fs::canonicalize(agent_of(&prefix, &gen2)).expect("canonical agent")
+        );
+        assert!(
+            names(&prefix).iter().all(|n| !n.ends_with(".tmp")),
+            "temp file left behind: {:?}",
+            names(&prefix)
+        );
+        // Restoring the selection already in place changes nothing.
+        managed.restore_selection(&original).expect("idempotent");
+        assert_eq!(
+            fs::read(prefix.join(SELECTION_NAME)).expect("selection"),
+            original_bytes
+        );
+
+        // The same verification as activation: a tampered current
+        // release is refused and the selection is left as it was.
+        managed.activate(&gen3).expect("activate gen3 again");
+        let after_gen3 = fs::read(prefix.join(SELECTION_NAME)).expect("selection");
+        fs::write(agent_of(&prefix, &gen2), b"\x7fELF tampered").expect("tamper");
+        assert!(managed.restore_selection(&original).is_err());
+        assert_eq!(
+            fs::read(prefix.join(SELECTION_NAME)).expect("selection"),
+            after_gen3
+        );
+
+        // A previous generation that is not installed is refused too.
+        let ghost_previous = Selection {
+            schema: SELECTION_SCHEMA,
+            current: gen1.clone(),
+            previous: Some(Generation {
+                version: "7.7.7".into(),
+                sha256: gen1.sha256.clone(),
+            }),
+        };
+        let text = err_text(managed.restore_selection(&ghost_previous));
+        assert!(text.contains("7.7.7"), "{text}");
+        // A malformed selection never reaches disk.
+        let same_twice = Selection {
+            schema: SELECTION_SCHEMA,
+            current: gen1.clone(),
+            previous: Some(gen1.clone()),
+        };
+        assert!(managed.restore_selection(&same_twice).is_err());
+        assert_eq!(
+            fs::read(prefix.join(SELECTION_NAME)).expect("selection"),
+            after_gen3
+        );
     }
 }

@@ -278,7 +278,7 @@ fn run(
 
 /// The Unix backends this module drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnixPlatform {
+pub(crate) enum UnixPlatform {
     Systemd,
     Launchd,
 }
@@ -655,6 +655,728 @@ fn verified_record_pid(root: &Path, exe: &Path) -> Option<u32> {
         return None;
     }
     (pid_lock::proc_exe(record.pid)? == exe).then_some(record.pid)
+}
+
+// ---------------------------------------------------------------------
+// Managed-update restarts
+//
+// A managed update or rollback changes only `selection.json`; login
+// services already running keep their old binary until restarted. The
+// two functions below let the update capture which *owned* services
+// were running before the switch and, after it, restart exactly those
+// and prove the new release answers. The systemd and launchd backends
+// in `hermes-installer` only act on the whole unit set, so the
+// per-unit commands live here, over the same `Manager` seam.
+// ---------------------------------------------------------------------
+
+/// How long one restarted component has to prove itself.
+#[cfg_attr(not(unix), allow(dead_code))]
+const RESTART_VERIFY_DEADLINE: Duration = Duration::from_secs(30);
+/// Pause between verification polls.
+#[cfg_attr(not(unix), allow(dead_code))]
+const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Bound on each `/health` request and each TUI socket connect.
+#[cfg_attr(not(unix), allow(dead_code))]
+const RESTART_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// Largest `/health` body read; the real one is well under 1 KiB.
+#[cfg_attr(not(unix), allow(dead_code))]
+const HEALTH_BODY_MAX_BYTES: usize = 64 * 1024;
+/// What a healthy gateway of this product answers.
+#[cfg_attr(not(unix), allow(dead_code))]
+const HEALTH_STATUS_OK: &str = "ok";
+#[cfg_attr(not(unix), allow(dead_code))]
+const HEALTH_PLATFORM: &str = "hermes-agent";
+#[cfg_attr(not(unix), allow(dead_code))]
+const HEALTH_PATH: &str = "/health";
+/// The properties a restart reads from `systemctl --user show`.
+#[cfg(unix)]
+const RESTART_SHOW_PROPERTIES: &str =
+    "--property=LoadState,ActiveState,SubState,MainPID,FragmentPath";
+#[cfg(unix)]
+const SYSTEMCTL_PROGRAM: &str = "systemctl";
+#[cfg(unix)]
+const LAUNCHCTL_PROGRAM: &str = "launchctl";
+
+/// Poll budget for [`restart_with`]; [`RESTART_POLICY`] in production.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct RestartPolicy {
+    /// Total time one component has to verify after its restart.
+    pub(crate) deadline: Duration,
+    /// Pause between polls.
+    pub(crate) interval: Duration,
+    /// Bound on each health request and each socket connect.
+    pub(crate) request_timeout: Duration,
+}
+
+/// The production budget: 30 s per component, 250 ms polls, 1 s per
+/// request.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const RESTART_POLICY: RestartPolicy = RestartPolicy {
+    deadline: RESTART_VERIFY_DEADLINE,
+    interval: RESTART_POLL_INTERVAL,
+    request_timeout: RESTART_REQUEST_TIMEOUT,
+};
+
+/// The restartable components of the native unit set. The dashboard
+/// socket is not one: its listener stays open across a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum Component {
+    Gateway,
+    Tui,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl Component {
+    const ALL: [Component; 2] = [Component::Gateway, Component::Tui];
+
+    /// The manager's name for this component on `platform`.
+    fn unit(self, platform: UnixPlatform) -> &'static str {
+        use hermes_installer::units::{
+            NATIVE_GATEWAY_LABEL, NATIVE_GATEWAY_SERVICE, NATIVE_TUI_GATEWAY_LABEL,
+            NATIVE_TUI_GATEWAY_SERVICE,
+        };
+        match (platform, self) {
+            (UnixPlatform::Systemd, Component::Gateway) => NATIVE_GATEWAY_SERVICE,
+            (UnixPlatform::Systemd, Component::Tui) => NATIVE_TUI_GATEWAY_SERVICE,
+            (UnixPlatform::Launchd, Component::Gateway) => NATIVE_GATEWAY_LABEL,
+            (UnixPlatform::Launchd, Component::Tui) => NATIVE_TUI_GATEWAY_LABEL,
+        }
+    }
+}
+
+/// One owned component that was running when the snapshot was taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct RunningUnit {
+    component: Component,
+    /// The manager's main pid at snapshot time.
+    pid: u32,
+}
+
+/// The owned login services of a managed prefix, as they stood before
+/// an update changed the selection: the receipt's spec (so the
+/// recorded home and listeners are used, whatever profile ran the
+/// update) and the components that were running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct OwnedServiceSnapshot {
+    platform: UnixPlatform,
+    /// Canonical unit directory holding the receipt.
+    dir: PathBuf,
+    uid: u32,
+    spec: NativeServices,
+    running: Vec<RunningUnit>,
+}
+
+impl OwnedServiceSnapshot {
+    /// True when no owned service was running: nothing to restart.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.running.is_empty()
+    }
+}
+
+/// The owned login services that run `prefix`'s stable launcher, or
+/// `None` when there are none (no receipt, a receipt for another
+/// executable, Windows, or a platform without a service manager).
+///
+/// Ownership is exact: the unit directory's receipt must name
+/// `<prefix>/bin/hermes-agent` itself, and a component counts as
+/// running only when the manager loaded it from the managed file and
+/// reports an active main process. A unit under our name loaded from
+/// anywhere else is never included, so it is never restarted.
+pub(crate) fn owned_service_snapshot(
+    prefix: &Path,
+) -> Result<Option<OwnedServiceSnapshot>, String> {
+    #[cfg(unix)]
+    {
+        let env = |key: &str| std::env::var_os(key);
+        let (platform, dir) = match Backend::host() {
+            Backend::Systemd => (UnixPlatform::Systemd, systemd_user_dir(&env)?),
+            Backend::Launchd => (UnixPlatform::Launchd, launch_agents_dir(&env)?),
+            Backend::Windows | Backend::Unsupported => return Ok(None),
+        };
+        snapshot_with(&ProcessManager, platform, &dir, prefix)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = prefix;
+        Ok(None)
+    }
+}
+
+/// Restart exactly the components running in `snapshot`, then prove
+/// each one is back: the gateway answers loopback `GET /health` with
+/// `status=ok`, platform `hermes-agent` and exactly `expected` as its
+/// version; the TUI gateway has a new active main pid and accepts a
+/// connection on its recorded socket. Stopped components stay stopped
+/// and the dashboard socket is never touched.
+pub(crate) async fn restart_owned_services(
+    snapshot: &OwnedServiceSnapshot,
+    expected: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        restart_with(&ProcessManager, snapshot, expected, &RESTART_POLICY).await
+    }
+    #[cfg(not(unix))]
+    {
+        // `owned_service_snapshot` never yields a snapshot here.
+        let _ = (snapshot, expected);
+        Err(UNSUPPORTED_PLATFORM.to_owned())
+    }
+}
+
+/// [`owned_service_snapshot`] over an injected manager and unit
+/// directory.
+#[cfg(unix)]
+pub(crate) fn snapshot_with(
+    manager: &dyn Manager,
+    platform: UnixPlatform,
+    dir: &Path,
+    prefix: &Path,
+) -> Result<Option<OwnedServiceSnapshot>, String> {
+    use hermes_installer::service_files::{ServiceFilesStatus, service_files_status};
+
+    let dir = match std::fs::canonicalize(dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot read service directory {}: {error}",
+                dir.display()
+            ));
+        }
+    };
+    let launcher = hermes_installer::managed::launcher_path(prefix);
+    let spec = match service_files_status(&dir, platform.service_platform())
+        .map_err(|error| error.to_string())?
+    {
+        ServiceFilesStatus::Absent => return Ok(None),
+        ServiceFilesStatus::Installed(spec) => spec,
+        // Our launcher's services are half-installed: refuse before
+        // the selection changes rather than leave them on an old
+        // binary without saying so.
+        ServiceFilesStatus::Incomplete { spec, .. }
+        | ServiceFilesStatus::Interrupted { pending: spec }
+            if spec.exec == launcher =>
+        {
+            return Err(format!(
+                "the hermes-rs gateway services in {} for {} are not completely installed; \
+                 rerun hermes-agent gateway install before updating",
+                dir.display(),
+                launcher.display()
+            ));
+        }
+        ServiceFilesStatus::Incomplete { .. } | ServiceFilesStatus::Interrupted { .. } => {
+            return Ok(None);
+        }
+    };
+    // Exact identity: units installed from a checkout or another
+    // prefix are not affected by this selection and are not ours.
+    if spec.exec != launcher {
+        return Ok(None);
+    }
+    let uid = login_uid(manager)?;
+    let mut running = Vec::new();
+    for component in Component::ALL {
+        let seen = observe(manager, platform, &dir, uid, component)?;
+        if seen.ours
+            && let Some(pid) = seen.pid
+        {
+            running.push(RunningUnit { component, pid });
+        }
+    }
+    Ok(Some(OwnedServiceSnapshot {
+        platform,
+        dir,
+        uid,
+        spec,
+        running,
+    }))
+}
+
+/// [`restart_owned_services`] over an injected manager and budget.
+#[cfg(unix)]
+pub(crate) async fn restart_with(
+    manager: &dyn Manager,
+    snapshot: &OwnedServiceSnapshot,
+    expected: &str,
+    policy: &RestartPolicy,
+) -> Result<(), String> {
+    use hermes_installer::service_files::{ServiceFiles, ServiceFilesStatus};
+
+    if snapshot.is_idle() {
+        return Ok(());
+    }
+    // Hold the unit directory so no gateway install or uninstall runs
+    // between this check and the last verification.
+    let guard = ServiceFiles::lock(&snapshot.dir, snapshot.platform.service_platform())
+        .map_err(|error| error.to_string())?;
+    match guard.status().map_err(|error| error.to_string())? {
+        ServiceFilesStatus::Installed(spec) if spec == snapshot.spec => {}
+        _ => {
+            return Err(format!(
+                "the hermes-rs gateway services in {} changed during the update; \
+                 refusing to restart them",
+                snapshot.dir.display()
+            ));
+        }
+    }
+    let client = health_client(policy.request_timeout)?;
+    for unit in &snapshot.running {
+        let name = unit.component.unit(snapshot.platform);
+        // The manager's current definition, read right before acting.
+        let seen = observe(
+            manager,
+            snapshot.platform,
+            &snapshot.dir,
+            snapshot.uid,
+            unit.component,
+        )?;
+        if !seen.ours {
+            return Err(format!(
+                "{name} is no longer loaded from {} ({}); refusing to restart it",
+                snapshot.dir.display(),
+                seen.detail
+            ));
+        }
+        restart_unit(manager, snapshot, unit.component, seen.domain.as_deref())?;
+        verify_unit(manager, snapshot, unit, expected, policy, &client).await?;
+    }
+    drop(guard);
+    Ok(())
+}
+
+impl UnixPlatform {
+    #[cfg(unix)]
+    fn service_platform(self) -> hermes_installer::units::ServicePlatform {
+        use hermes_installer::units::ServicePlatform;
+        match self {
+            UnixPlatform::Systemd => ServicePlatform::Systemd,
+            UnixPlatform::Launchd => ServicePlatform::Launchd,
+        }
+    }
+}
+
+/// One component as the manager reports it right now.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Observed {
+    /// Loaded from the managed definition in the unit directory.
+    ours: bool,
+    /// Active main process.
+    pid: Option<u32>,
+    /// Settled and not running (systemd `inactive`/`failed`; launchd
+    /// job no longer registered).
+    stopped: bool,
+    /// launchd domain target (`gui/501`) the job is registered in.
+    domain: Option<String>,
+    /// The raw state, for messages.
+    detail: String,
+}
+
+#[cfg(unix)]
+fn observe(
+    manager: &dyn Manager,
+    platform: UnixPlatform,
+    dir: &Path,
+    uid: u32,
+    component: Component,
+) -> Result<Observed, String> {
+    match platform {
+        UnixPlatform::Systemd => observe_systemd(manager, dir, component.unit(platform)),
+        UnixPlatform::Launchd => observe_launchd(manager, dir, uid, component.unit(platform)),
+    }
+}
+
+#[cfg(unix)]
+fn observe_systemd(manager: &dyn Manager, dir: &Path, unit: &str) -> Result<Observed, String> {
+    use hermes_installer::service_systemd::{SYSTEMD_BUS_UNAVAILABLE, SYSTEMD_QUERY_TIMEOUT};
+
+    let args = [
+        "--user",
+        "--no-pager",
+        "show",
+        unit,
+        RESTART_SHOW_PROPERTIES,
+    ];
+    let output = manager
+        .run(SYSTEMCTL_PROGRAM, &args, SYSTEMD_QUERY_TIMEOUT)
+        .map_err(|error| format!("{SYSTEMD_BUS_UNAVAILABLE} ({error})"))?;
+    if output.code != 0 {
+        return Err(format!(
+            "{SYSTEMD_BUS_UNAVAILABLE} (systemctl --user show {unit} exited with status {})",
+            output.code
+        ));
+    }
+    let fields = parse_systemd_show(&output.stdout).map_err(|reason| {
+        format!("systemctl --user show {unit} returned an unreadable response: {reason}")
+    })?;
+    let field = |key: &str| fields.get(key).map(String::as_str).unwrap_or_default();
+    let load = field("LoadState");
+    let active = field("ActiveState");
+    let fragment = field("FragmentPath");
+    if load.is_empty() || active.is_empty() {
+        return Err(format!(
+            "systemctl --user show {unit} returned no LoadState or ActiveState"
+        ));
+    }
+    let pid = match field("MainPID") {
+        "" => 0,
+        raw => raw.parse::<u32>().map_err(|_| {
+            format!("systemctl --user show {unit} returned MainPID {raw:?}, not a process id")
+        })?,
+    };
+    Ok(Observed {
+        ours: load == "loaded" && Path::new(fragment) == dir.join(unit),
+        pid: (active == "active" && pid > 0).then_some(pid),
+        stopped: matches!(active, "inactive" | "failed"),
+        domain: None,
+        detail: format!(
+            "LoadState={load} ActiveState={active} SubState={} MainPID={pid} FragmentPath={}",
+            field("SubState"),
+            if fragment.is_empty() { "-" } else { fragment }
+        ),
+    })
+}
+
+/// `KEY=VALUE` lines; every non-empty line must have that shape and a
+/// key may appear once.
+#[cfg(unix)]
+fn parse_systemd_show(stdout: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut fields = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| "a line is not KEY=VALUE".to_owned())?;
+        if fields.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(format!("{key} appears twice"));
+        }
+    }
+    Ok(fields)
+}
+
+#[cfg(unix)]
+fn observe_launchd(
+    manager: &dyn Manager,
+    dir: &Path,
+    uid: u32,
+    label: &str,
+) -> Result<Observed, String> {
+    use hermes_installer::service_launchd::{LAUNCHD_MISSING_EXIT, LAUNCHD_QUERY_TIMEOUT};
+
+    let plist = dir.join(format!("{label}.plist"));
+    let mut unanswered = Vec::new();
+    for domain in [format!("gui/{uid}"), format!("user/{uid}")] {
+        let service = format!("{domain}/{label}");
+        let output = manager
+            .run(
+                LAUNCHCTL_PROGRAM,
+                &["print", service.as_str()],
+                LAUNCHD_QUERY_TIMEOUT,
+            )
+            .map_err(|error| format!("cannot query launchd for {service}: {error}"))?;
+        if output.code == LAUNCHD_MISSING_EXIT {
+            continue;
+        }
+        if output.code != 0 {
+            unanswered.push(format!(
+                "launchctl print {service} exited with status {}",
+                output.code
+            ));
+            continue;
+        }
+        let (path, state, pid) = parse_launchd_print(&output.stdout).map_err(|reason| {
+            format!("launchctl print {service} returned an unreadable response: {reason}")
+        })?;
+        return Ok(Observed {
+            ours: path.as_deref().map(Path::new) == Some(plist.as_path()),
+            pid,
+            stopped: false,
+            detail: format!(
+                "registered in {domain} from {}, state = {state}",
+                path.as_deref().unwrap_or("no plist")
+            ),
+            domain: Some(domain),
+        });
+    }
+    if unanswered.len() == 2 {
+        // Neither domain answered: a guess either way could restart
+        // or skip the wrong thing.
+        return Err(format!(
+            "launchd cannot be queried for {label}: {}",
+            unanswered.join("; ")
+        ));
+    }
+    Ok(Observed {
+        ours: false,
+        pid: None,
+        stopped: true,
+        domain: None,
+        detail: "not registered with launchd".to_owned(),
+    })
+}
+
+/// The top-level `path`, `state` and `pid` of one `launchctl print`
+/// service block; nested blocks are skipped by brace depth.
+#[cfg(unix)]
+fn parse_launchd_print(stdout: &str) -> Result<(Option<String>, String, Option<u32>), String> {
+    let mut lines = stdout
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.trim().is_empty());
+    let header = lines.next().ok_or("the output is empty")?;
+    if !header.trim_end().ends_with('{') {
+        return Err("the first line does not open a service block".into());
+    }
+    let mut depth = 1usize;
+    let (mut path, mut state, mut pid) = (None, None, None);
+    for line in lines {
+        if depth == 0 {
+            return Err("text follows the service block".into());
+        }
+        let text = line.trim();
+        if text == "}" {
+            depth -= 1;
+            continue;
+        }
+        if text.ends_with('{') {
+            depth += 1;
+            continue;
+        }
+        if depth != 1 {
+            continue;
+        }
+        let Some((key, value)) = text.split_once(" = ") else {
+            continue;
+        };
+        let slot = match key {
+            "path" => &mut path,
+            "state" => &mut state,
+            "pid" => &mut pid,
+            _ => continue,
+        };
+        if slot.replace(value.trim().to_owned()).is_some() {
+            return Err(format!("{key} appears twice"));
+        }
+    }
+    if depth != 0 {
+        return Err("the service block is not closed".into());
+    }
+    let state = state.ok_or("state is missing")?;
+    let pid = match pid {
+        None => None,
+        Some(raw) => {
+            let pid = raw
+                .parse::<u32>()
+                .map_err(|_| format!("pid {raw:?} is not a process id"))?;
+            (pid > 0).then_some(pid)
+        }
+    };
+    Ok((path, state, pid))
+}
+
+/// Replace one component's process. systemd restarts the service and
+/// leaves its socket listening; launchd re-executes the job in place.
+#[cfg(unix)]
+fn restart_unit(
+    manager: &dyn Manager,
+    snapshot: &OwnedServiceSnapshot,
+    component: Component,
+    domain: Option<&str>,
+) -> Result<(), String> {
+    let name = component.unit(snapshot.platform);
+    let (program, args, timeout) = match snapshot.platform {
+        UnixPlatform::Systemd => (
+            SYSTEMCTL_PROGRAM,
+            vec!["--user".to_owned(), "restart".to_owned(), name.to_owned()],
+            hermes_installer::service_systemd::SYSTEMD_ACTION_TIMEOUT,
+        ),
+        UnixPlatform::Launchd => {
+            let domain = domain.ok_or_else(|| format!("{name} is not registered with launchd"))?;
+            (
+                LAUNCHCTL_PROGRAM,
+                vec![
+                    "kickstart".to_owned(),
+                    "-k".to_owned(),
+                    format!("{domain}/{name}"),
+                ],
+                hermes_installer::service_launchd::LAUNCHD_ACTION_TIMEOUT,
+            )
+        }
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = manager
+        .run(program, &args, timeout)
+        .map_err(|error| format!("cannot restart {name}: {error}"))?;
+    if output.code != 0 {
+        return Err(format!(
+            "{program} {} exited with status {}",
+            args.join(" "),
+            output.code
+        ));
+    }
+    Ok(())
+}
+
+/// Poll one restarted component until it proves itself or the budget
+/// runs out. A component the manager reports stopped fails at once.
+#[cfg(unix)]
+async fn verify_unit(
+    manager: &dyn Manager,
+    snapshot: &OwnedServiceSnapshot,
+    unit: &RunningUnit,
+    expected: &str,
+    policy: &RestartPolicy,
+    client: &reqwest::Client,
+) -> Result<(), String> {
+    let name = unit.component.unit(snapshot.platform);
+    let started = std::time::Instant::now();
+    loop {
+        let seen = observe(
+            manager,
+            snapshot.platform,
+            &snapshot.dir,
+            snapshot.uid,
+            unit.component,
+        )?;
+        if !seen.ours {
+            return Err(format!(
+                "{name} is no longer loaded from {} after its restart ({})",
+                snapshot.dir.display(),
+                seen.detail
+            ));
+        }
+        if seen.stopped {
+            return Err(format!(
+                "{name} stopped after its restart ({})",
+                seen.detail
+            ));
+        }
+        let attempt = match (unit.component, seen.pid) {
+            (_, None) => Err(format!("{name} has no running process ({})", seen.detail)),
+            (Component::Gateway, Some(_)) => {
+                probe_health(client, snapshot.spec.gateway, expected).await
+            }
+            (Component::Tui, Some(pid)) if pid == unit.pid => Err(format!(
+                "{name} still runs the pid {pid} it had before the restart"
+            )),
+            (Component::Tui, Some(_)) => {
+                std::net::TcpStream::connect_timeout(&snapshot.spec.tui, policy.request_timeout)
+                    .map(drop)
+                    .map_err(|error| {
+                        format!(
+                            "{name} does not accept connections on {}: {error}",
+                            snapshot.spec.tui
+                        )
+                    })
+            }
+        };
+        let last = match attempt {
+            Ok(()) => return Ok(()),
+            Err(reason) => reason,
+        };
+        if started.elapsed() + policy.interval >= policy.deadline {
+            return Err(format!(
+                "{name} did not verify within {} ms of its restart: {last}",
+                policy.deadline.as_millis()
+            ));
+        }
+        tokio::time::sleep(policy.interval).await;
+    }
+}
+
+/// A client for the loopback health check: no proxy (environment
+/// proxies never see a local request), no redirects, bounded time.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn health_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|error| format!("cannot build the health-check client: {error}"))
+}
+
+/// One `GET /health` against the loopback gateway listener. Passes
+/// only on HTTP 200 with a JSON body (at most
+/// [`HEALTH_BODY_MAX_BYTES`]) whose `status`, `platform` and `version`
+/// are exactly `ok`, `hermes-agent` and `expected`.
+#[cfg_attr(not(unix), allow(dead_code))]
+async fn probe_health(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    expected: &str,
+) -> Result<(), String> {
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "gateway listener {addr} is not loopback; refusing to probe it"
+        ));
+    }
+    let url = format!("http://{addr}{HEALTH_PATH}");
+    let mut response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| format!("gateway {HEALTH_PATH} at {addr} did not answer: {error}"))?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        return Err(format!(
+            "gateway {HEALTH_PATH} at {addr} answered HTTP {}",
+            status.as_u16()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > HEALTH_BODY_MAX_BYTES as u64)
+    {
+        return Err(format!(
+            "gateway {HEALTH_PATH} at {addr} announced a body over {HEALTH_BODY_MAX_BYTES} bytes"
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("gateway {HEALTH_PATH} at {addr} body failed: {error}"))?
+    {
+        if body.len() + chunk.len() > HEALTH_BODY_MAX_BYTES {
+            return Err(format!(
+                "gateway {HEALTH_PATH} at {addr} sent a body over {HEALTH_BODY_MAX_BYTES} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let health: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|error| format!("gateway {HEALTH_PATH} at {addr} is not JSON: {error}"))?;
+    let field = |key: &str| health.get(key).and_then(serde_json::Value::as_str);
+    for (key, want) in [
+        ("status", HEALTH_STATUS_OK),
+        ("platform", HEALTH_PLATFORM),
+        ("version", expected),
+    ] {
+        match field(key) {
+            Some(got) if got == want => {}
+            Some(got) => {
+                return Err(format!(
+                    "gateway {HEALTH_PATH} at {addr} answered {key} {got:?}, expected {want:?}"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "gateway {HEALTH_PATH} at {addr} answered no {key}, expected {want:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1125,5 +1847,243 @@ mod tests {
         // A path that cannot be resolved is an error, not a guess.
         let error = service_executable(&dir.path().join("absent")).expect_err("absent");
         assert!(error.contains("not usable"), "{error}");
+    }
+
+    /// A loopback server answering every connection with `response`.
+    fn serve_fixed(response: Vec<u8>) -> SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = stream.write_all(&response);
+            }
+        });
+        addr
+    }
+
+    fn json_response(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn probe(addr: SocketAddr, expected: &str) -> Result<(), String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let client = health_client(Duration::from_secs(2)).expect("client");
+                probe_health(&client, addr, expected).await
+            })
+    }
+
+    #[test]
+    fn managed_health_probe_requires_exact_identity_and_refuses_redirects() {
+        let good = r#"{"status":"ok","platform":"hermes-agent","version":"1.2.3"}"#;
+        assert_eq!(probe(serve_fixed(json_response(good)), "1.2.3"), Ok(()));
+
+        let cases = [
+            (
+                r#"{"status":"ok","platform":"hermes-agent","version":"1.2.2"}"#,
+                "version \"1.2.2\", expected \"1.2.3\"",
+            ),
+            (
+                r#"{"status":"ok","platform":"hermes-agent","version":"1.2.3-rc.1"}"#,
+                "version \"1.2.3-rc.1\"",
+            ),
+            (
+                r#"{"status":"degraded","platform":"hermes-agent","version":"1.2.3"}"#,
+                "status \"degraded\"",
+            ),
+            (
+                r#"{"status":"ok","platform":"hermes-dashboard","version":"1.2.3"}"#,
+                "platform \"hermes-dashboard\"",
+            ),
+            (r#"{"status":"ok","version":"1.2.3"}"#, "no platform"),
+            ("<html>ok</html>", "not JSON"),
+        ];
+        for (body, needle) in cases {
+            let error = probe(serve_fixed(json_response(body)), "1.2.3").expect_err(body);
+            assert!(error.contains(needle), "{body}: {error}");
+        }
+
+        // A redirect is reported, never followed — even to a healthy
+        // loopback listener.
+        let healthy = serve_fixed(json_response(good));
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://{healthy}/health\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        let error = probe(serve_fixed(redirect.into_bytes()), "1.2.3").expect_err("redirect");
+        assert!(error.contains("HTTP 302"), "{error}");
+        let error = probe(
+            serve_fixed(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec()),
+            "1.2.3",
+        )
+        .expect_err("503");
+        assert!(error.contains("HTTP 503"), "{error}");
+
+        // The body is bounded whether or not its length is announced.
+        let big = "x".repeat(HEALTH_BODY_MAX_BYTES + 1);
+        let error = probe(serve_fixed(json_response(&big)), "1.2.3").expect_err("announced");
+        assert!(error.contains("over"), "{error}");
+        let unannounced = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{big}").into_bytes();
+        let error = probe(serve_fixed(unannounced), "1.2.3").expect_err("streamed");
+        assert!(error.contains("over"), "{error}");
+
+        // Only loopback is ever probed.
+        let error =
+            probe("192.0.2.1:10001".parse().expect("addr"), "1.2.3").expect_err("non-loopback");
+        assert!(error.contains("not loopback"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_restart_launchd_kickstarts_only_owned_running_jobs() {
+        use hermes_installer::service_files::ServiceFiles;
+        use hermes_installer::units::{
+            NATIVE_GATEWAY_LABEL, NATIVE_TUI_GATEWAY_LABEL, ServicePlatform,
+        };
+        use std::sync::{Arc, Mutex};
+
+        /// gateway: running in gui/1000 from a foreign plist.
+        /// tui: missing from gui/1000, running in user/1000 from ours.
+        struct FakeLaunchd {
+            units: PathBuf,
+            tui_pid: Arc<Mutex<u32>>,
+            calls: RefCell<Vec<String>>,
+        }
+
+        impl Manager for FakeLaunchd {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> InstallerResult<ManagerOutput> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("{program} {}", args.join(" ")));
+                let block = |service: &str, path: String, pid: u32| ManagerOutput {
+                    code: 0,
+                    stdout: format!(
+                        "{service} = {{\n\tactive count = 1\n\tpath = {path}\n\tstate = running\n\tpid = {pid}\n\tenvironment = {{\n\t\tpid = 7\n\t}}\n}}\n"
+                    ),
+                };
+                let gateway = format!("gui/1000/{NATIVE_GATEWAY_LABEL}");
+                let tui_gui = format!("gui/1000/{NATIVE_TUI_GATEWAY_LABEL}");
+                let tui_user = format!("user/1000/{NATIVE_TUI_GATEWAY_LABEL}");
+                Ok(match (program, args) {
+                    ("id", ["-u"]) => ManagerOutput {
+                        code: 0,
+                        stdout: "1000\n".into(),
+                    },
+                    ("launchctl", ["print", service]) if *service == gateway => block(
+                        service,
+                        format!("/Library/LaunchAgents/{NATIVE_GATEWAY_LABEL}.plist"),
+                        10,
+                    ),
+                    ("launchctl", ["print", service]) if *service == tui_gui => ManagerOutput {
+                        code: hermes_installer::service_launchd::LAUNCHD_MISSING_EXIT,
+                        stdout: String::new(),
+                    },
+                    ("launchctl", ["print", service]) if *service == tui_user => block(
+                        service,
+                        self.units
+                            .join(format!("{NATIVE_TUI_GATEWAY_LABEL}.plist"))
+                            .display()
+                            .to_string(),
+                        *self.tui_pid.lock().expect("pid"),
+                    ),
+                    ("launchctl", ["kickstart", "-k", service]) if *service == tui_user => {
+                        *self.tui_pid.lock().expect("pid") += 1;
+                        ManagerOutput {
+                            code: 0,
+                            stdout: String::new(),
+                        }
+                    }
+                    _ => ManagerOutput {
+                        code: 1,
+                        stdout: String::new(),
+                    },
+                })
+            }
+        }
+
+        let fixture = fixture();
+        let prefix = fixture.root.join("managed");
+        let tui = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tui");
+        let loopback = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let spec = NativeServices {
+            exec: hermes_installer::managed::launcher_path(&prefix),
+            home: fixture.root.clone(),
+            gateway: loopback(MANAGED_DEFAULT_GATEWAY_PORT),
+            dashboard: loopback(MANAGED_DEFAULT_DASHBOARD_PORT),
+            tui: tui.local_addr().expect("addr"),
+        };
+        ServiceFiles::lock(&fixture.units, ServicePlatform::Launchd)
+            .expect("lock")
+            .install(&spec, false)
+            .expect("publish plists");
+        let manager = FakeLaunchd {
+            units: fixture.units.clone(),
+            tui_pid: Arc::new(Mutex::new(20)),
+            calls: RefCell::new(Vec::new()),
+        };
+
+        let snapshot = snapshot_with(&manager, UnixPlatform::Launchd, &fixture.units, &prefix)
+            .expect("snapshot")
+            .expect("owned services");
+        assert_eq!(
+            snapshot.running,
+            vec![RunningUnit {
+                component: Component::Tui,
+                pid: 20
+            }],
+            "the foreign gateway job is not ours"
+        );
+        let policy = RestartPolicy {
+            deadline: Duration::from_millis(500),
+            interval: Duration::from_millis(20),
+            request_timeout: Duration::from_millis(300),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(restart_with(&manager, &snapshot, "1.2.3", &policy))
+            .expect("tui restarted and verified");
+        let calls = manager.calls.borrow();
+        let kicks: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.contains("kickstart") || call.contains("bootout"))
+            .collect();
+        assert_eq!(
+            kicks,
+            [&format!(
+                "launchctl kickstart -k user/1000/{NATIVE_TUI_GATEWAY_LABEL}"
+            )]
+        );
+        assert_eq!(*manager.tui_pid.lock().expect("pid"), 21);
+
+        // Another prefix's launcher is not ours: no snapshot at all.
+        let other = fixture.root.join("other-prefix");
+        assert_eq!(
+            snapshot_with(&manager, UnixPlatform::Launchd, &fixture.units, &other)
+                .expect("snapshot"),
+            None
+        );
     }
 }
