@@ -56,6 +56,7 @@ pub mod attachments;
 pub mod boards;
 pub mod create;
 pub mod edit;
+pub mod ops;
 pub mod read;
 pub mod runs;
 pub mod wire;
@@ -325,6 +326,7 @@ pub fn routes() -> Router<DashboardState> {
         .merge(edit::routes())
         .merge(runs::routes())
         .merge(attachments::routes())
+        .merge(ops::routes())
 }
 
 #[cfg(test)]
