@@ -8,6 +8,13 @@
 //! ([`crate::speech_audio`] and the `speech_*` entry points of
 //! [`crate::ffmpeg`]):
 //!
+//! 0. Formats vendors do not take are normalized first
+//!    (`_prepare_audio_for_transcription`): CAF is converted to 16 kHz mono
+//!    WAV through the S06 converter, and Silk is decoded to WAV by the
+//!    operator's `stt.silk.decoder` program ([`SttPrepOptions::silk_decoder`])
+//!    or refused when none is configured. The WAV, uploaded as
+//!    `<stem>.wav`, is then "the original" below; a failed conversion is an
+//!    error, never an upload of the CAF or Silk bytes.
 //! 1. The source is validated by [`validate_audio`] and read once, bounded,
 //!    into memory. That in-memory copy is "the original": whenever trimming
 //!    is skipped, fails or is not worth it, exactly those bytes are uploaded
@@ -42,12 +49,14 @@
 //! hard targets, which honour the same limits and the same pre-upload checks.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{MediaError, Result};
-use crate::ffmpeg::{Ffmpeg, SPEECH_OUTPUT_MAX_BYTES, STT_M4A_ENCODE_ARGS};
+use crate::ffmpeg::{Ffmpeg, SPEECH_OUTPUT_MAX_BYTES, STT_M4A_ENCODE_ARGS, validate_argv_path};
 use crate::speech_audio::{
     MAX_SPEECH_SOURCE_BYTES, read_audio_upload, upload_limit, validate_audio,
 };
@@ -100,6 +109,10 @@ pub struct SttPrepOptions {
     pub threshold_db: i32,
     /// Silence kept at each trimmed edge, milliseconds.
     pub keep_ms: u32,
+    /// Operator-only `stt.silk.decoder`: absolute path of a program that
+    /// decodes Silk voice notes, run as `<decoder> <input> <output.wav>`.
+    /// `None` (the default) refuses Silk input.
+    pub silk_decoder: Option<PathBuf>,
 }
 
 impl Default for SttPrepOptions {
@@ -108,6 +121,7 @@ impl Default for SttPrepOptions {
             trim_silence: true,
             threshold_db: DEFAULT_TRIM_THRESHOLD_DB,
             keep_ms: DEFAULT_TRIM_KEEP_MS,
+            silk_decoder: None,
         }
     }
 }
@@ -185,25 +199,41 @@ async fn transcribe_with_limits(
 ) -> Result<Transcript> {
     let size = validate_audio(path).await?;
     let name = display_name(path);
-
-    let needs_media =
-        prep.trim_silence || limits.max_duration.is_some() || !limits.fits(size, None);
-    if !needs_media {
-        let upload = read_audio_upload(path, limits.max_bytes).await?;
-        return transcribe_clips(provider, opts, &[Clip::Memory(upload)]).await;
-    }
-
-    let original = read_audio_upload(path, MAX_SPEECH_SOURCE_BYTES).await?;
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .ok_or_else(|| {
             MediaError::InvalidArgument(format!("Unsupported format: {name} has no extension"))
         })?;
-    let workspace = Workspace::new()?;
-    let staged = workspace
-        .write_new(&format!("source.{ext}"), &original.data)
-        .await?;
+
+    // CAF and Silk are converted to WAV first; no vendor sees either.
+    let normalized = normalize_voice_input(path, &ext, prep, ffmpeg).await?;
+    let source_size = normalized
+        .as_ref()
+        .map_or(size, |input| input.upload.data.len() as u64);
+    let needs_media =
+        prep.trim_silence || limits.max_duration.is_some() || !limits.fits(source_size, None);
+
+    let (workspace, staged, original, ext) = match normalized {
+        Some(input) => {
+            if !needs_media {
+                return transcribe_clips(provider, opts, &[Clip::Memory(input.upload)]).await;
+            }
+            (input.workspace, input.wav, input.upload, "wav".to_string())
+        }
+        None => {
+            if !needs_media {
+                let upload = read_audio_upload(path, limits.max_bytes).await?;
+                return transcribe_clips(provider, opts, &[Clip::Memory(upload)]).await;
+            }
+            let original = read_audio_upload(path, MAX_SPEECH_SOURCE_BYTES).await?;
+            let workspace = Workspace::new()?;
+            let staged = workspace
+                .write_new(&format!("source.{ext}"), &original.data)
+                .await?;
+            (workspace, staged, original, ext)
+        }
+    };
     let duration = measure_duration(ffmpeg, &staged).await;
     let mut current = Prepared {
         path: staged,
@@ -286,6 +316,254 @@ impl Workspace {
         file.write_all(data).await.map_err(|e| io_err("write", e))?;
         file.flush().await.map_err(|e| io_err("flush", e))?;
         Ok(path)
+    }
+}
+
+/// A CAF or Silk source converted to WAV: the workspace that holds it, the
+/// staged WAV, and its bytes as an upload named `<original stem>.wav`.
+struct NormalizedInput {
+    workspace: Workspace,
+    wav: PathBuf,
+    upload: AudioUpload,
+}
+
+/// Convert formats that cloud vendors do not take to 16 kHz mono WAV before
+/// any trim, split or upload (upstream `_prepare_audio_for_transcription`).
+/// CAF goes through the S06 converter; Silk goes through the operator's
+/// [`SttPrepOptions::silk_decoder`] and is refused without one. Every other
+/// format passes through unchanged (`Ok(None)`). A failed conversion is an
+/// error: the original is never uploaded in its place.
+async fn normalize_voice_input(
+    path: &Path,
+    ext: &str,
+    prep: &SttPrepOptions,
+    ffmpeg: &Ffmpeg,
+) -> Result<Option<NormalizedInput>> {
+    match ext {
+        "caf" => convert_caf_to_wav(path, ffmpeg).await.map(Some),
+        "silk" => match prep.silk_decoder.as_deref() {
+            Some(decoder) => decode_silk_to_wav(path, decoder).await.map(Some),
+            None => Err(MediaError::InvalidArgument(SILK_DECODER_REQUIRED.into())),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Exact refusal for a CAF source that cannot become a WAV, whatever the
+/// cause (missing converter, failed run, invalid output).
+const CAF_CONVERSION_FAILED: &str = "CAF audio could not be converted to WAV.";
+
+/// Refusal for Silk input when no decoder is configured. Keeps upstream's
+/// `Unsupported format: .silk.` prefix and names the Rust setting.
+const SILK_DECODER_REQUIRED: &str = "Unsupported format: .silk. Silk audio needs an \
+     external decoder: set stt.silk.decoder to the absolute path of a program run as \
+     `<decoder> <input> <output.wav>`.";
+
+/// Output options for 16 kHz mono 16-bit PCM WAV through the S06 boundary
+/// (the boundary-safe form of [`Ffmpeg::extract_audio_args`] at 16 kHz, which
+/// itself carries `-y -i` and so cannot pass the speech allowlist).
+const WAV_16K_MONO_ARGS: [&str; 8] = [
+    "-ac",
+    "1",
+    "-ar",
+    "16000",
+    "-c:a",
+    "pcm_s16le",
+    "-map_metadata",
+    "-1",
+];
+
+/// Largest Silk source handed to the decoder (upstream's 25 MiB cloud cap).
+pub const SILK_MAX_SOURCE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Longest a Silk decoder may run (the sidecar timeout used everywhere).
+const SILK_DECODER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Largest WAV a Silk decoder may write: the converter cap, so the decoded
+/// audio can still be trimmed and split through S06.
+const SILK_OUTPUT_MAX_BYTES: u64 = SPEECH_OUTPUT_MAX_BYTES;
+
+/// How often the decoder's output size is checked against the cap while it
+/// runs, so a runaway decoder cannot fill the disk.
+const SILK_OUTPUT_POLL: Duration = Duration::from_millis(100);
+
+/// Name the decoder goes by in errors: the setting, never its path.
+const SILK_DECODER_NAME: &str = "stt.silk.decoder";
+
+/// `<stem of path>.wav`, the name a converted upload carries.
+fn wav_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "audio".to_string());
+    format!("{stem}.wav")
+}
+
+/// True when `data` starts with a RIFF/WAVE header.
+fn is_wav(data: &[u8]) -> bool {
+    data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE"
+}
+
+/// CAF → 16 kHz mono WAV through the S06 converter in a private workspace.
+/// Any failure is [`CAF_CONVERSION_FAILED`].
+async fn convert_caf_to_wav(path: &Path, ffmpeg: &Ffmpeg) -> Result<NormalizedInput> {
+    let failed = |_: MediaError| MediaError::InvalidArgument(CAF_CONVERSION_FAILED.into());
+    let original = read_audio_upload(path, MAX_SPEECH_SOURCE_BYTES).await?;
+    let workspace = Workspace::new()?;
+    let staged = workspace.write_new("source.caf", &original.data).await?;
+    drop(original);
+    let wav = workspace.path("converted.wav");
+    let mut args: Vec<String> = WAV_16K_MONO_ARGS.iter().map(|s| s.to_string()).collect();
+    args.push(wav.to_string_lossy().into_owned());
+    // run_speech_ffmpeg proves the output is non-empty, under the cap and
+    // probes as audio; the header check proves it is the WAV asked for.
+    ffmpeg
+        .run_speech_ffmpeg(&staged, &args)
+        .await
+        .map_err(failed)?;
+    validate_audio(&wav).await.map_err(failed)?;
+    let mut upload = read_audio_upload(&wav, MAX_SPEECH_SOURCE_BYTES)
+        .await
+        .map_err(failed)?;
+    if !is_wav(&upload.data) {
+        return Err(MediaError::InvalidArgument(CAF_CONVERSION_FAILED.into()));
+    }
+    upload.filename = wav_name(path);
+    Ok(NormalizedInput {
+        workspace,
+        wav,
+        upload,
+    })
+}
+
+/// Silk → WAV through the operator's decoder. The source is capped at
+/// [`SILK_MAX_SOURCE_BYTES`] before anything launches; the decoder runs on a
+/// private staged copy and its output is validated and capped.
+async fn decode_silk_to_wav(path: &Path, decoder: &Path) -> Result<NormalizedInput> {
+    if !decoder.is_absolute() {
+        return Err(MediaError::InvalidArgument(format!(
+            "{SILK_DECODER_NAME} must be an absolute path"
+        )));
+    }
+    let original = read_audio_upload(path, SILK_MAX_SOURCE_BYTES).await?;
+    let workspace = Workspace::new()?;
+    let staged = workspace.write_new("source.silk", &original.data).await?;
+    drop(original);
+    let wav = workspace.path("decoded.wav");
+    run_silk_decoder(
+        decoder,
+        &staged,
+        &wav,
+        workspace.dir.path(),
+        SILK_DECODER_TIMEOUT,
+        SILK_OUTPUT_MAX_BYTES,
+    )
+    .await?;
+
+    let invalid = |detail: String| MediaError::SidecarFailed {
+        program: SILK_DECODER_NAME.into(),
+        detail,
+    };
+    validate_audio(&wav)
+        .await
+        .map_err(|e| invalid(format!("output is not usable audio: {e}")))?;
+    let mut upload = read_audio_upload(&wav, SILK_OUTPUT_MAX_BYTES as usize)
+        .await
+        .map_err(|e| invalid(format!("output is not usable audio: {e}")))?;
+    if !is_wav(&upload.data) {
+        return Err(invalid("output is not a WAV file".into()));
+    }
+    upload.filename = wav_name(path);
+    Ok(NormalizedInput {
+        workspace,
+        wav,
+        upload,
+    })
+}
+
+/// Run `decoder input output` directly (no shell) with an empty environment,
+/// `workdir` as its working directory, null stdio and kill-on-drop. The run
+/// fails on a non-zero exit, on `timeout`, or as soon as `output` reaches
+/// `max_output_bytes`; the decoder is killed and reaped in the last two cases.
+async fn run_silk_decoder(
+    decoder: &Path,
+    input: &Path,
+    output: &Path,
+    workdir: &Path,
+    timeout: Duration,
+    max_output_bytes: u64,
+) -> Result<()> {
+    validate_argv_path(input, "silk input")?;
+    validate_argv_path(output, "silk output")?;
+    let failed = |detail: String| MediaError::SidecarFailed {
+        program: SILK_DECODER_NAME.into(),
+        detail,
+    };
+    let mut child = tokio::process::Command::new(decoder)
+        .arg(input)
+        .arg(output)
+        .env_clear()
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                MediaError::SidecarMissing {
+                    program: SILK_DECODER_NAME.into(),
+                }
+            } else {
+                failed(format!("spawn: {}", e.kind()))
+            }
+        })?;
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut poll = tokio::time::interval(SILK_OUTPUT_POLL);
+    let stop_reason = loop {
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.map_err(|e| failed(format!("wait: {}", e.kind())))?;
+                if !status.success() {
+                    return Err(failed(format!("exit {:?}", status.code())));
+                }
+                break None;
+            }
+            () = &mut deadline => break Some(format!("timed out after {timeout:?}")),
+            _ = poll.tick() => {
+                if output_len(output).await? >= max_output_bytes {
+                    break Some(format!("output reached the {max_output_bytes}-byte cap"));
+                }
+            }
+        }
+    };
+    if let Some(reason) = stop_reason {
+        let kill = match child.kill().await {
+            Ok(()) => String::new(),
+            Err(e) => format!("; kill failed: {}", e.kind()),
+        };
+        return Err(failed(format!("{reason}{kill}")));
+    }
+    // Checked once more after exit: a fast decoder can finish between polls.
+    if output_len(output).await? >= max_output_bytes {
+        return Err(failed(format!(
+            "output reached the {max_output_bytes}-byte cap"
+        )));
+    }
+    Ok(())
+}
+
+/// Current size of a decoder output that may not exist yet (0 when absent).
+async fn output_len(path: &Path) -> Result<u64> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(MediaError::SidecarFailed {
+            program: SILK_DECODER_NAME.into(),
+            detail: format!("cannot inspect output: {}", e.kind()),
+        }),
     }
 }
 
@@ -1116,5 +1394,379 @@ mod tests {
         assert!((0.95..=1.05).contains(&start), "{start}");
         assert!((1.55..=1.65).contains(&end), "{end}");
         assert!(find_pauses(b"RIFF\0\0\0\0WAVE", -40).is_err());
+    }
+
+    /// Small stand-in for a Silk v3 voice note: the real magic, then noise.
+    fn silk_bytes() -> Vec<u8> {
+        let mut bytes = b"\x02#!SILK_V3".to_vec();
+        bytes.extend((0u8..200).map(|i| i.wrapping_mul(37)));
+        bytes
+    }
+
+    /// CAF file produced by the host ffmpeg from a test WAV.
+    fn caf_fixture(dir: &tempfile::TempDir, name: &str, spans: &[(f64, bool)]) -> PathBuf {
+        let wav = source_file(dir, "fixture-source.wav", &wav_bytes(spans));
+        let caf = dir.path().join(name);
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&wav)
+            .args(["-c:a", "pcm_s16le"])
+            .arg(&caf)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not write the CAF fixture");
+        std::fs::remove_file(&wav).unwrap();
+        caf
+    }
+
+    // ffmpeg-dependent: needs ffmpeg and ffprobe on the host.
+    #[tokio::test]
+    async fn caf_converts_before_upload() {
+        if !ffmpeg_present() {
+            eprintln!("ffmpeg/ffprobe absent on host; CAF conversion test skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = caf_fixture(&dir, "Voice Note.caf", &[(1.0, true)]);
+        let original = std::fs::read(&src).unwrap();
+        assert_eq!(&original[0..4], b"caff", "fixture is a CAF file");
+
+        // Default preparation (trim on, duration measured).
+        let provider = FakeStt::new("openai", vec![Some("hello")]);
+        let transcript = transcribe_file(
+            &provider,
+            &src,
+            &SttOptions::default(),
+            &SttPrepOptions::default(),
+            &Ffmpeg::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(transcript.text, "hello");
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 1);
+        let upload = &calls[0].0;
+        assert_eq!(&upload.data[0..4], b"RIFF", "provider receives a WAV");
+        assert_eq!(&upload.data[8..12], b"WAVE");
+        assert_eq!(upload.filename, "Voice Note.wav");
+        assert_eq!(upload.content_type, "audio/wav");
+        let (rate, _) = mono_pcm16(&upload.data).expect("16-bit mono PCM");
+        assert_eq!(rate, 16_000);
+
+        // The no-media fast path converts too: CAF never reaches a vendor.
+        let provider = FakeStt::new("openai", vec![Some("hello")]);
+        let plain = SttPrepOptions {
+            trim_silence: false,
+            ..SttPrepOptions::default()
+        };
+        let limits = UploadLimits {
+            max_bytes: 1024 * 1024,
+            max_duration: None,
+        };
+        transcribe_with_limits(
+            &provider,
+            &src,
+            &SttOptions::default(),
+            &plain,
+            &Ffmpeg::default(),
+            limits,
+        )
+        .await
+        .unwrap();
+        let upload = &provider.calls()[0].0;
+        assert_eq!(&upload.data[0..4], b"RIFF");
+        assert_eq!(upload.filename, "Voice Note.wav");
+        assert!(std::fs::read(&src).unwrap() == original, "source untouched");
+    }
+
+    #[tokio::test]
+    async fn silk_refuses_without_opt_in_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = source_file(&dir, "voice.silk", &silk_bytes());
+        let provider = FakeStt::new("openai", vec![Some("never")]);
+        let limits = UploadLimits {
+            max_bytes: 1024 * 1024,
+            max_duration: None,
+        };
+        let plain = SttPrepOptions {
+            trim_silence: false,
+            ..SttPrepOptions::default()
+        };
+        assert_eq!(plain.silk_decoder, None, "no decoder unless configured");
+
+        for prep in [SttPrepOptions::default(), plain] {
+            let err = transcribe_with_limits(
+                &provider,
+                &src,
+                &SttOptions::default(),
+                &prep,
+                &Ffmpeg::default(),
+                limits,
+            )
+            .await
+            .unwrap_err();
+            let MediaError::InvalidArgument(message) = &err else {
+                panic!("unexpected error kind: {err}");
+            };
+            assert!(
+                message.starts_with("Unsupported format: .silk."),
+                "{message}"
+            );
+            assert!(message.contains("stt.silk.decoder"), "{message}");
+            assert!(!message.contains(&dir.path().to_string_lossy().to_string()));
+        }
+        assert!(provider.calls().is_empty(), "nothing is sent");
+    }
+
+    #[tokio::test]
+    async fn caf_conversion_failure_is_exact_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = source_file(&dir, "note.caf", b"caff\0\x01not really audio");
+        let absent = Ffmpeg {
+            ffmpeg_bin: PathBuf::from("hermes-test-no-such-ffmpeg"),
+            ffprobe_bin: PathBuf::from("hermes-test-no-such-ffprobe"),
+            ..Ffmpeg::default()
+        };
+        let mut converters = vec![absent];
+        if ffmpeg_present() {
+            // A present converter fed an invalid CAF fails the same way.
+            converters.push(Ffmpeg::default());
+        }
+        let plain = SttPrepOptions {
+            trim_silence: false,
+            ..SttPrepOptions::default()
+        };
+        let provider = FakeStt::new("openai", vec![Some("never")]);
+        for ffmpeg in &converters {
+            let err = transcribe_file(&provider, &src, &SttOptions::default(), &plain, ffmpeg)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, MediaError::InvalidArgument(m) if m == CAF_CONVERSION_FAILED),
+                "{err}"
+            );
+        }
+        assert!(provider.calls().is_empty(), "no CAF upload fallback");
+    }
+
+    /// Executable `#!/bin/sh` fake decoder named `name` in `dir`.
+    ///
+    /// A child forked by a concurrent test while the script's write handle
+    /// was open holds that handle until its own exec, and exec'ing the
+    /// script meanwhile fails with ETXTBSY. So the script answers `--probe`
+    /// with a no-op, and is probed until it executes once; after that no
+    /// write handle can exist.
+    #[cfg(unix)]
+    fn decoder_script(dir: &tempfile::TempDir, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("--probe").status() {
+                Ok(status) => {
+                    assert!(status.success(), "fake decoder probe failed");
+                    return path;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("fake decoder probe: {e}"),
+            }
+        }
+        panic!("fake decoder stayed busy");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silk_decoder_runs_with_argv_contract_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = source_file(&dir, "decoded-fixture.wav", &wav_bytes(&[(0.5, true)]));
+        let log = dir.path().join("decoder.log");
+        let env_log = dir.path().join("decoder.env");
+        // `/usr/bin/env` lists what the decoder's process exports; /bin/sh
+        // adds only PWD of its own.
+        let decoder = decoder_script(
+            &dir,
+            "fake-silk-decoder",
+            &format!(
+                "printf '%s|%s|%s|%s|%s\\n' \"$#\" \"$1\" \"$2\" \"${{HOME-unset}}\" \"$PWD\" > '{}'\n\
+                 /usr/bin/env > '{}'\n\
+                 exec /bin/cp '{}' \"$2\"",
+                log.display(),
+                env_log.display(),
+                fixture.display()
+            ),
+        );
+        let src = source_file(&dir, "Voice.silk", &silk_bytes());
+        let prep = SttPrepOptions {
+            trim_silence: false,
+            silk_decoder: Some(decoder),
+            ..SttPrepOptions::default()
+        };
+        let limits = UploadLimits {
+            max_bytes: 1024 * 1024,
+            max_duration: None,
+        };
+        let provider = FakeStt::new("openai", vec![Some("decoded")]);
+
+        let transcript = transcribe_with_limits(
+            &provider,
+            &src,
+            &SttOptions::default(),
+            &prep,
+            &Ffmpeg::default(),
+            limits,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(transcript.text, "decoded");
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.filename, "Voice.wav");
+        assert_eq!(calls[0].0.content_type, "audio/wav");
+        assert!(calls[0].0.data == std::fs::read(&fixture).unwrap());
+
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let fields: Vec<&str> = logged.trim_end().split('|').collect();
+        assert_eq!(fields.len(), 5, "{logged}");
+        assert_eq!(fields[0], "2", "argv is exactly [input, output]");
+        let (input, output) = (Path::new(fields[1]), Path::new(fields[2]));
+        assert_eq!(input.file_name().unwrap(), "source.silk");
+        assert_eq!(output.file_name().unwrap(), "decoded.wav");
+        assert_eq!(input.parent(), output.parent());
+        assert_eq!(fields[3], "unset", "clean environment: no HOME");
+        assert_eq!(
+            Path::new(fields[4]),
+            input.parent().unwrap(),
+            "runs in workspace"
+        );
+        let exported = std::fs::read_to_string(&env_log).unwrap();
+        let inherited: Vec<&str> = exported
+            .lines()
+            .filter(|line| !line.starts_with("PWD="))
+            .collect();
+        assert!(inherited.is_empty(), "clean environment: {inherited:?}");
+        assert!(!input.parent().unwrap().exists(), "temp removed on exit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silk_decoder_failures_refuse_without_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = source_file(&dir, "voice.silk", &silk_bytes());
+        let marker = dir.path().join("launched");
+        let limits = UploadLimits {
+            max_bytes: 1024 * 1024,
+            max_duration: None,
+        };
+        let provider = FakeStt::new("openai", vec![Some("never")]);
+        let run = |decoder: PathBuf, src: PathBuf| {
+            let provider = &provider;
+            async move {
+                let prep = SttPrepOptions {
+                    trim_silence: false,
+                    silk_decoder: Some(decoder),
+                    ..SttPrepOptions::default()
+                };
+                transcribe_with_limits(
+                    provider,
+                    &src,
+                    &SttOptions::default(),
+                    &prep,
+                    &Ffmpeg::default(),
+                    limits,
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+            }
+        };
+
+        let exits = decoder_script(&dir, "exits", "exit 3");
+        let err = run(exits, src.clone()).await;
+        assert!(
+            err.contains("stt.silk.decoder") && err.contains("exit Some(3)"),
+            "{err}"
+        );
+
+        let garbage = decoder_script(&dir, "garbage", "printf 'not audio' > \"$2\"");
+        let err = run(garbage, src.clone()).await;
+        assert!(err.contains("not a WAV file"), "{err}");
+
+        let silent = decoder_script(&dir, "silent", "exit 0");
+        let err = run(silent, src.clone()).await;
+        assert!(err.contains("output is not usable audio"), "{err}");
+
+        let err = run(PathBuf::from("relative-decoder"), src.clone()).await;
+        assert!(err.contains("must be an absolute path"), "{err}");
+
+        let err = run(dir.path().join("no-such-decoder"), src.clone()).await;
+        assert!(err.contains("not found: stt.silk.decoder"), "{err}");
+        assert!(!err.contains(&dir.path().to_string_lossy().to_string()));
+
+        // Over 25 MiB: refused before the decoder launches (sparse file).
+        let big = dir.path().join("big.silk");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(SILK_MAX_SOURCE_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let marks = decoder_script(&dir, "marks", &format!("printf x > '{}'", marker.display()));
+        let err = run(marks, big).await;
+        assert!(err.contains("File too large: big.silk"), "{err}");
+        assert!(!marker.exists(), "decoder never launched");
+
+        assert!(provider.calls().is_empty(), "nothing is sent");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn silk_decoder_is_killed_on_timeout_and_output_cap() {
+        let scripts = tempfile::tempdir().unwrap();
+        let work = private_dir();
+        let input = work.path().join("source.silk");
+        std::fs::write(&input, silk_bytes()).unwrap();
+        let output = work.path().join("decoded.wav");
+
+        let sleeper = decoder_script(&scripts, "sleeper", "exec /bin/sleep 30");
+        let started = std::time::Instant::now();
+        let err = run_silk_decoder(
+            &sleeper,
+            &input,
+            &output,
+            work.path(),
+            Duration::from_millis(300),
+            SILK_OUTPUT_MAX_BYTES,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "not left running"
+        );
+
+        let flood = decoder_script(
+            &scripts,
+            "flood",
+            "exec /bin/dd if=/dev/zero of=\"$2\" bs=1024 count=8192",
+        );
+        let err = run_silk_decoder(
+            &flood,
+            &input,
+            &output,
+            work.path(),
+            Duration::from_secs(60),
+            4096,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("4096-byte cap"), "{err}");
     }
 }
