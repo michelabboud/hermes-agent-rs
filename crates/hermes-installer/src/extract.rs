@@ -4,11 +4,16 @@
 //! absolute paths, drive prefixes, backslashes, `.`/`..`/empty
 //! components, control characters, and symlink entries are all
 //! rejected — then the destination is re-checked with the zip
-//! crate's `enclosed_name`. Size caps bound decompression work.
+//! crate's `enclosed_name`. Windows aliases are refused on every
+//! host (`:` streams, trailing dot/space, device stems such as
+//! `CON.txt`), as are case-insensitive duplicates and file/directory
+//! collisions; all of this runs over the whole archive before the
+//! destination is created. Size caps bound decompression work, and
+//! each entry's advertised size is enforced while streaming.
 
 use crate::error::{InstallerError, InstallerResult};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
@@ -49,6 +54,14 @@ pub fn validate_entry_name(raw: &str) -> InstallerResult<PathBuf> {
     if bad {
         return Err(InstallerError::UnsafePath(raw.to_owned()));
     }
+    // Component checks on the literal `/` split, before any join:
+    // `Path::components` silently drops interior `.` and treats
+    // Windows-only hazards as ordinary names.
+    for part in trimmed.split('/') {
+        if !component_is_portable(part) {
+            return Err(InstallerError::UnsafePath(raw.to_owned()));
+        }
+    }
     let path = PathBuf::from(trimmed);
     let mut components = 0usize;
     for component in path.components() {
@@ -62,6 +75,145 @@ pub fn validate_entry_name(raw: &str) -> InstallerResult<PathBuf> {
         return Err(InstallerError::UnsafePath(raw.to_owned()));
     }
     Ok(path)
+}
+
+/// Windows device names. Win32 maps these to devices in any
+/// directory and with any extension (`CON.txt` opens the console),
+/// so the stem before the first `.` is what counts. `COM0`/`LPT0`,
+/// the superscript-digit forms and `CONIN$`/`CONOUT$` are reserved
+/// by current Windows too and refused with the rest.
+const WINDOWS_DEVICE_STEMS: [&str; 32] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+];
+
+/// One `/`-separated name component that is safe on every platform
+/// the bundle may land on: not empty, not `.`/`..`, no `:` (NTFS
+/// alternate data streams, drive prefixes), no trailing space or dot
+/// (Win32 strips them, aliasing `tool.` to `tool`), and no Windows
+/// device stem.
+fn component_is_portable(part: &str) -> bool {
+    if part.is_empty() || part == "." || part == ".." {
+        return false;
+    }
+    if part.contains(':') || part.ends_with(' ') || part.ends_with('.') {
+        return false;
+    }
+    // Win32 also ignores spaces before the extension (`CON .txt`).
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    !WINDOWS_DEVICE_STEMS
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+}
+
+/// Unix file-type bits (`S_IFMT`) and the two types an archive entry
+/// may carry.
+const S_IFMT: u32 = 0o170000;
+const S_IFREG: u32 = 0o100000;
+const S_IFDIR: u32 = 0o040000;
+
+/// Only ordinary files and directories are extracted. A symlink by
+/// the zip crate's classification, or any special type in the raw
+/// Unix mode bits (symlink, FIFO, device, socket), refuses; so does
+/// a mode whose type contradicts the name (a `/`-terminated entry
+/// typed as a regular file, or a file typed as a directory). Archives
+/// written without type bits (`0`) are accepted.
+fn check_entry_type(
+    raw_name: &str,
+    is_symlink: bool,
+    unix_mode: Option<u32>,
+    is_dir: bool,
+) -> InstallerResult<()> {
+    let kind = unix_mode.map_or(0, |mode| mode & S_IFMT);
+    if is_symlink || kind == 0o120000 {
+        return Err(InstallerError::UnsafePath(format!(
+            "{raw_name} (symlink entry)"
+        )));
+    }
+    let ordinary = match kind {
+        0 => true,
+        S_IFREG => !is_dir,
+        S_IFDIR => is_dir,
+        _ => false,
+    };
+    if !ordinary {
+        return Err(InstallerError::UnsafePath(format!(
+            "{raw_name} (not an ordinary file or directory: type bits {kind:o})"
+        )));
+    }
+    Ok(())
+}
+
+/// Case-insensitive key for collision checks: two names that one
+/// filesystem would merge must never both appear in a bundle.
+fn fold_name(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// Refuse case-insensitive duplicates and file/directory collisions
+/// across a whole entry set. `entries` are validated names (trailing
+/// `/` already stripped) with an is-directory flag. Directories
+/// implied by a file's ancestors may coincide with explicit directory
+/// entries; nothing else may coincide.
+fn check_entry_collisions(entries: &[(String, bool)]) -> InstallerResult<()> {
+    use std::collections::{HashMap, HashSet};
+    let mut explicit: HashMap<String, &str> = HashMap::with_capacity(entries.len());
+    let mut implied_dirs: HashSet<String> = HashSet::new();
+    let mut files: Vec<(String, &str)> = Vec::new();
+    for (name, is_dir) in entries {
+        let folded = fold_name(name);
+        if let Some(previous) = explicit.insert(folded.clone(), name) {
+            return Err(InstallerError::UnsafePath(format!(
+                "{name} (duplicates {previous} case-insensitively)"
+            )));
+        }
+        let mut end = 0;
+        while let Some(pos) = folded[end..].find('/') {
+            implied_dirs.insert(folded[..end + pos].to_owned());
+            end += pos + 1;
+        }
+        if !is_dir {
+            files.push((folded, name));
+        }
+    }
+    for (folded, name) in files {
+        if implied_dirs.contains(&folded) {
+            return Err(InstallerError::UnsafePath(format!(
+                "{name} (a file where another entry needs a directory)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Pure size-cap check (unit-tested directly; also applied to zip
@@ -93,11 +245,15 @@ pub fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> InstallerResult<Vec<
     if archive.len() > MAX_ENTRIES {
         return Err(InstallerError::TooManyEntries { limit: MAX_ENTRIES });
     }
-    fs::create_dir_all(dest).map_err(InstallerError::Io)?;
+
+    // Pass 1, metadata only: every name, type, advertised size and
+    // collision is checked before `dest` is created or any byte is
+    // written, so a refused archive leaves nothing behind.
+    let mut planned: Vec<(PathBuf, bool)> = Vec::with_capacity(archive.len());
+    let mut names: Vec<(String, bool)> = Vec::with_capacity(archive.len());
     let mut total: u64 = 0;
-    let mut extracted: Vec<String> = Vec::new();
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
+        let file = archive.by_index_raw(i)?;
         let raw_name = file.name()?.into_owned();
         let rel = validate_entry_name(&raw_name)?;
         // Belt and braces: the entry must also be enclosed per the
@@ -106,44 +262,70 @@ pub fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> InstallerResult<Vec<
             Some(enclosed) if enclosed == rel => {}
             _ => return Err(InstallerError::UnsafePath(raw_name)),
         }
-        // Symlink entries are never created (zip crate's own
-        // classification plus the raw unix mode type bits).
-        let mode_is_symlink = file
-            .unix_mode()
-            .map(|mode| mode & 0o170000 == 0o120000)
-            .unwrap_or(false);
-        if file.is_symlink() || mode_is_symlink {
-            return Err(InstallerError::UnsafePath(format!(
-                "{raw_name} (symlink entry)"
-            )));
+        let is_dir = file.is_dir();
+        check_entry_type(&raw_name, file.is_symlink(), file.unix_mode(), is_dir)?;
+        if !is_dir {
+            total = check_entry_size(&raw_name, file.size(), total)?;
         }
+        names.push((raw_name.trim_end_matches('/').to_owned(), is_dir));
+        planned.push((rel, is_dir));
+    }
+    check_entry_collisions(&names)?;
+
+    // Pass 2: write, enforcing each advertised size while streaming.
+    fs::create_dir_all(dest).map_err(InstallerError::Io)?;
+    let mut extracted: Vec<String> = Vec::new();
+    for (i, (rel, is_dir)) in planned.into_iter().enumerate() {
+        let mut file = archive.by_index(i)?;
+        let raw_name = file.name()?.into_owned();
         let out_path = dest.join(&rel);
-        if file.is_dir() {
+        if is_dir {
             fs::create_dir_all(&out_path).map_err(InstallerError::Io)?;
             continue;
         }
-        total = check_entry_size(&raw_name, file.size(), total)?;
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(InstallerError::Io)?;
         }
         let mut out = fs::File::create(&out_path).map_err(InstallerError::Io)?;
-        let written = std::io::copy(&mut file, &mut out).map_err(InstallerError::Io)?;
-        if written != file.size() {
-            return Err(InstallerError::InvalidBundle(format!(
-                "entry {raw_name} truncated: header {} bytes, wrote {written}",
-                file.size()
-            )));
-        }
+        let advertised = file.size();
+        copy_exact(&mut file, &mut out, advertised, &raw_name)?;
         drop(out);
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777))
+                .map_err(InstallerError::Io)?;
         }
         extracted.push(raw_name.trim_end_matches('/').to_owned());
     }
     extracted.sort();
     Ok(extracted)
+}
+
+/// Copy exactly `advertised` bytes from `reader` to `writer`. At
+/// most `advertised + 1` bytes are ever read, so a stream that lies
+/// about its size cannot push more than one byte past the cap; a
+/// long read (more than advertised) and a short read (fewer) both
+/// refuse. Returns the byte count on success.
+pub(crate) fn copy_exact<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    advertised: u64,
+    name: &str,
+) -> InstallerResult<u64> {
+    let mut limited = reader.take(advertised.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer).map_err(InstallerError::Io)?;
+    if copied > advertised {
+        return Err(InstallerError::InvalidBundle(format!(
+            "entry {name} is longer than its advertised {advertised} bytes"
+        )));
+    }
+    if copied < advertised {
+        return Err(InstallerError::InvalidBundle(format!(
+            "entry {name} truncated: advertised {advertised} bytes, read {copied}"
+        )));
+    }
+    Ok(copied)
 }
 
 /// Write a deterministic bundle zip: entries sorted by name,
@@ -161,6 +343,10 @@ pub fn write_bundle_zip(entries: &[BundleEntry]) -> InstallerResult<Vec<u8>> {
             )));
         }
     }
+    // Never produce an archive the extractor would refuse: no names
+    // that collide case-insensitively or as file versus directory.
+    let names: Vec<(String, bool)> = sorted.iter().map(|e| (e.name.clone(), false)).collect();
+    check_entry_collisions(&names).map_err(|e| InstallerError::InvalidBundle(e.to_string()))?;
     let cursor = Cursor::new(Vec::new());
     let mut writer = zip::ZipWriter::new(cursor);
     let modified = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
@@ -331,6 +517,156 @@ mod tests {
         assert!(check_entry_size("f", MAX_FILE_BYTES + 1, 0).is_err());
         assert!(check_entry_size("f", 1, MAX_TOTAL_BYTES).is_err());
         assert_eq!(check_entry_size("f", 5, 7).expect("ok"), 12);
+    }
+
+    #[test]
+    fn archive_rejects_windows_aliases_and_duplicate_entries() {
+        // Name level: every Windows alias form refuses before any
+        // join — ADS colons, device stems with or without an
+        // extension, trailing dot/space, and dot/empty components.
+        for bad in [
+            "bin/tool:ads",
+            "bin/CON.txt",
+            "bin/tool.",
+            "bin/tool ",
+            "bin/tool. ",
+            "con",
+            "bin/nul",
+            "Aux.tar.gz",
+            "bin/com1",
+            "bin/COM9.dll",
+            "LPT1",
+            "lpt9.log",
+            "bin/PRN",
+            "bin/CON .txt",
+            "bin/COM\u{b9}",
+            "bin/CONIN$",
+            "bin/./x",
+            "bin/../x",
+            "bin//x",
+            "bin/./",
+            "./",
+            "..",
+            ".",
+        ] {
+            assert!(
+                matches!(validate_entry_name(bad), Err(InstallerError::UnsafePath(_))),
+                "{bad:?} must reject"
+            );
+        }
+        for good in [
+            "bin/console",
+            "bin/com10",
+            "bin/comx",
+            "bin/lpt",
+            "bin/contact.txt",
+            "bin/tool.sh",
+            "lib/.keep",
+            "share/LICENSE",
+            "a.b/c",
+        ] {
+            assert!(validate_entry_name(good).is_ok(), "{good:?} must pass");
+        }
+
+        // Archive level: each alias refuses and nothing is written.
+        for hostile in ["bin/tool:ads", "bin/CON.txt", "bin/tool.", "bin/tool "] {
+            let bytes = hostile_zip(&[hostile]);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dest = dir.path().join("staging");
+            let err = extract_zip_safely(&bytes, &dest).expect_err("alias must reject");
+            assert!(
+                matches!(err, InstallerError::UnsafePath(_)),
+                "{hostile}: {err:?}"
+            );
+            assert!(!dest.exists(), "{hostile}: nothing may be written");
+        }
+
+        // Case-insensitive duplicates and file/directory collisions
+        // refuse before the first byte lands, whatever the order.
+        for set in [
+            &["bin/main", "bin/Main"][..],
+            &["bin/Main", "bin/main"][..],
+            &["BIN/tool", "bin/tool"][..],
+            &["bin/main", "bin/main/x"][..],
+            &["bin/main/x", "bin/main"][..],
+            &["bin/Main/x", "bin/main"][..],
+            &["bin", "bin/x"][..],
+        ] {
+            let bytes = hostile_zip(set);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let dest = dir.path().join("staging");
+            let err = extract_zip_safely(&bytes, &dest).expect_err("collision must reject");
+            assert!(
+                matches!(err, InstallerError::UnsafePath(_)),
+                "{set:?}: {err:?}"
+            );
+            assert!(!dest.exists(), "{set:?}: nothing may be written");
+        }
+
+        // Duplicate explicit directory entries differing only in case.
+        let bytes = {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.add_directory("bin/", options).expect("dir");
+            writer.add_directory("BIN/", options).expect("dir");
+            writer.finish().expect("finish").into_inner()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(
+            extract_zip_safely(&bytes, &dir.path().join("staging")),
+            Err(InstallerError::UnsafePath(_))
+        ));
+
+        // A directory entry beside files below it is not a collision.
+        let bytes = {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.add_directory("bin/", options).expect("dir");
+            writer.start_file("bin/tool", options).expect("file");
+            writer.write_all(b"x").expect("write");
+            writer.finish().expect("finish").into_inner()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            extract_zip_safely(&bytes, dir.path()).expect("dir + file ok"),
+            ["bin/tool"]
+        );
+
+        // The writer refuses to produce what the extractor refuses.
+        assert!(
+            write_bundle_zip(&[entry("bin/main", b"1", true), entry("bin/Main", b"2", true)])
+                .is_err()
+        );
+        assert!(
+            write_bundle_zip(&[
+                entry("bin/main", b"1", true),
+                entry("bin/main/x", b"2", true)
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn streamed_copy_rejects_short_and_long_reads() {
+        let mut out = Vec::new();
+        assert_eq!(
+            copy_exact(&mut Cursor::new(b"hello"), &mut out, 5, "f").expect("exact"),
+            5
+        );
+        assert_eq!(out, b"hello");
+
+        // Long: more bytes than advertised. At most advertised + 1
+        // bytes are ever read.
+        let mut out = Vec::new();
+        let err =
+            copy_exact(&mut Cursor::new(b"hello, world"), &mut out, 5, "f").expect_err("long read");
+        assert!(matches!(err, InstallerError::InvalidBundle(_)), "{err:?}");
+        assert!(out.len() <= 6, "read past the cap: {}", out.len());
+
+        // Short: fewer bytes than advertised.
+        let mut out = Vec::new();
+        let err = copy_exact(&mut Cursor::new(b"hell"), &mut out, 5, "f").expect_err("short read");
+        assert!(matches!(err, InstallerError::InvalidBundle(_)), "{err:?}");
     }
 
     #[test]
