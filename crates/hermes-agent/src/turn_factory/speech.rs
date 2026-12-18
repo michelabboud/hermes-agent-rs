@@ -22,11 +22,18 @@
 //! model: the operator's pin, else the first `tts`/`stt`-tagged model the
 //! live catalog serves, fetched with the resolved route's own bearer.
 //!
+//! [`resolve_tts`] (plan 07 S09c) builds the one synthesis client the
+//! profile's `tts.provider` selects, from that vendor's route and its
+//! `tts.<provider>` options. Names without a built-in engine in this
+//! build (the default `edge`, the local engines, anything unknown) are
+//! refused by name rather than redirected to another engine.
+//!
 //! Errors name the missing key or the offending setting and never carry
 //! a key or URL value. [`SpeechRoute`] deliberately derives neither
 //! `Debug` nor `Serialize`, so a key cannot reach a log by formatting.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,6 +42,11 @@ use std::time::{Duration, Instant};
 
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
 use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, auth_header, join_url};
+use hermes_media::tts::{HttpTtsClient, TtsProvider};
+use hermes_media::tts_cloud::{MistralTts, XaiTts, XaiTtsOptions};
+use hermes_media::tts_elevenlabs::ElevenLabsTts;
+use hermes_media::tts_gemini::{GeminiTts, compose_gemini_prompt};
+use hermes_media::tts_minimax::{MiniMaxTts, MiniMaxTtsOptions};
 use serde_json::Value;
 
 use super::{ProfileSecrets, secret_nonempty};
@@ -480,6 +492,365 @@ fn first_tagged_model(catalog: &Value, tag: &str) -> Option<String> {
     })
 }
 
+/// One synthesis engine resolved for the active profile (plan 07 S09c).
+///
+/// No `Debug` on purpose: `provider` holds a live key.
+pub struct ResolvedTts {
+    /// The configured vendor's client; carries only that vendor's route.
+    pub provider: Arc<dyn TtsProvider>,
+    /// Default per-call speed when the caller gives none: provider speed,
+    /// else `tts.speed`, for OpenAI, DeepInfra and xAI. `None` sends the
+    /// vendor default (and always for vendors that ignore per-call speed,
+    /// including MiniMax, whose configured speed lives in its client).
+    pub speed: Option<f32>,
+    /// The vendor can return Opus itself (upstream's OpenAI, ElevenLabs,
+    /// Mistral and Gemini set); others produce compatibility output that
+    /// delivery converts.
+    pub wants_native_opus: bool,
+    /// The engine may attempt a voice-note delivery where the platform
+    /// supports one. Every built-in engine may.
+    pub voice_opt_in: bool,
+    /// Characters the engine adds around the spoken text (the Gemini
+    /// persona header), subtracted from the chunking cap.
+    pub prompt_overhead: usize,
+    /// Container a WAV-only or command engine must be asked for; `None`
+    /// for every HTTP engine (the caller picks).
+    pub preferred_format: Option<String>,
+}
+
+impl ResolvedTts {
+    /// The speed one request should carry: the caller's override when
+    /// given, else the resolved default.
+    pub fn request_speed(&self, override_speed: Option<f32>) -> Option<f32> {
+        override_speed.or(self.speed)
+    }
+}
+
+/// Default OpenAI synthesis model (plan 07 S02, upstream
+/// `DEFAULT_OPENAI_MODEL`).
+pub const OPENAI_TTS_DEFAULT_MODEL: &str = "gpt-4o-mini-tts";
+
+/// Default OpenAI synthesis voice (plan 07 S02).
+pub const OPENAI_TTS_DEFAULT_VOICE: &str = "alloy";
+
+/// Default DeepInfra synthesis voice (plan 07 S02, `tts.deepinfra.voice`).
+pub const DEEPINFRA_TTS_DEFAULT_VOICE: &str = "default";
+
+/// Largest Gemini persona file read (plan 07 S09c: 16 KiB). A larger
+/// file is refused whole rather than cut mid-instruction.
+pub const GEMINI_PERSONA_MAX_BYTES: u64 = 16 * 1024;
+
+/// Profile secret consulted for the MiniMax `GroupId` after
+/// `tts.minimax.group_id`.
+const MINIMAX_GROUP_ID_ENV: &str = "MINIMAX_GROUP_ID";
+
+/// Resolve the active profile's synthesis engine.
+///
+/// `tts.provider` is trimmed and lowercased (default `edge`); only the
+/// selected vendor's route and key are resolved, through
+/// [`resolve_speech_route`], so every other configured key stays unused.
+/// Options are read from `tts.<provider>.<option>` with case-sensitive
+/// option keys; blank or missing strings take the client's documented
+/// defaults and invalid numbers take the vendor default. No HTTP call is
+/// made, except DeepInfra's catalog lookup when `tts.deepinfra.model` is
+/// unpinned. Gemini's `tts.gemini.persona_prompt_file` is read only from
+/// inside `home`.
+///
+/// A name without a built-in HTTP engine — including the default `edge`
+/// and the local engines, until their tasks land — fails with
+/// `TTS provider '<name>' is not available`: text is never sent to a
+/// different engine than the one the operator chose.
+pub async fn resolve_tts(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<ResolvedTts, String> {
+    let speech = SpeechConfig::new(config);
+    let name = speech.tts_provider().trim().to_ascii_lowercase();
+    let section = speech.section("tts", &name);
+    let global = config
+        .get("tts")
+        .filter(|value| value.is_object())
+        .unwrap_or(&Value::Null);
+    let text = |field: &str| -> Result<String, String> {
+        Ok(config_string(section, "tts", &name, field, secrets)?.unwrap_or_default())
+    };
+    let media = |e: hermes_media::MediaError| format!("TTS provider '{name}' setup failed: {e}");
+    let http =
+        |provider: Arc<dyn TtsProvider>, speed: Option<f32>, wants_native_opus: bool| ResolvedTts {
+            provider,
+            speed,
+            wants_native_opus,
+            voice_opt_in: true,
+            prompt_overhead: 0,
+            preferred_format: None,
+        };
+    match name.as_str() {
+        "openai" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let client = HttpTtsClient::new(
+                "openai",
+                &route.base_url,
+                route.key,
+                nonblank_or(text("model")?, OPENAI_TTS_DEFAULT_MODEL),
+                Some(nonblank_or(text("voice")?, OPENAI_TTS_DEFAULT_VOICE)),
+                transport,
+            )
+            .map_err(media)?
+            .with_openai_options(
+                nonblank(text("language")?),
+                nonblank(text("consent_attestation")?),
+            );
+            Ok(http(Arc::new(client), layered_speed(section, global), true))
+        }
+        "deepinfra" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let pin = text("model")?;
+            let model = deepinfra_speech_model(
+                SpeechKind::Tts,
+                Some(pin.as_str()),
+                &route,
+                transport.as_ref(),
+            )
+            .await?;
+            let client = HttpTtsClient::new(
+                "deepinfra",
+                &route.base_url,
+                route.key,
+                model,
+                Some(nonblank_or(text("voice")?, DEEPINFRA_TTS_DEFAULT_VOICE)),
+                transport,
+            )
+            .map_err(media)?;
+            Ok(http(
+                Arc::new(client),
+                layered_speed(section, global),
+                false,
+            ))
+        }
+        "elevenlabs" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let client = ElevenLabsTts::new(
+                &route.base_url,
+                route.key.unwrap_or_default(),
+                text("model_id")?,
+                text("voice_id")?,
+                transport,
+            )
+            .map_err(media)?;
+            Ok(http(Arc::new(client), None, true))
+        }
+        "mistral" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let client = MistralTts::new(
+                &route.base_url,
+                route.key.unwrap_or_default(),
+                text("model")?,
+                text("voice_id")?,
+                transport,
+            )
+            .map_err(media)?;
+            Ok(http(Arc::new(client), None, true))
+        }
+        "xai" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let speed = layered_speed(section, global);
+            let defaults = XaiTtsOptions::default();
+            let options = XaiTtsOptions {
+                voice_id: text("voice_id")?,
+                language: text("language")?,
+                sample_rate: config_u32(section, "sample_rate").unwrap_or(defaults.sample_rate),
+                bit_rate: config_u32(section, "bit_rate").unwrap_or(defaults.bit_rate),
+                speed,
+                optimize_streaming_latency: config_integer(section, "optimize_streaming_latency")
+                    .and_then(|value| u8::try_from(value).ok())
+                    .unwrap_or(defaults.optimize_streaming_latency),
+                text_normalization: config_bool(section, "text_normalization")
+                    .unwrap_or(defaults.text_normalization),
+                auto_speech_tags: config_bool(section, "auto_speech_tags")
+                    .unwrap_or(defaults.auto_speech_tags),
+            };
+            let client = XaiTts::new(
+                &route.base_url,
+                route.key.unwrap_or_default(),
+                options,
+                transport,
+            )
+            .map_err(media)?;
+            Ok(http(Arc::new(client), speed, false))
+        }
+        "minimax" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let defaults = MiniMaxTtsOptions::default();
+            let group_id = nonblank(text("group_id")?)
+                .or_else(|| secret_nonempty(secrets, MINIMAX_GROUP_ID_ENV));
+            let options = MiniMaxTtsOptions {
+                model: text("model")?,
+                voice_id: text("voice_id")?,
+                group_id,
+                speed: config_f32(section, "speed").unwrap_or(defaults.speed),
+                vol: config_f32(section, "vol").unwrap_or(defaults.vol),
+                pitch: config_integer(section, "pitch")
+                    .and_then(|value| i32::try_from(value).ok())
+                    .unwrap_or(defaults.pitch),
+                emotion: text("emotion")?,
+                sample_rate: config_u32(section, "sample_rate").unwrap_or(defaults.sample_rate),
+                bitrate: config_u32(section, "bitrate").unwrap_or(defaults.bitrate),
+            };
+            let client = MiniMaxTts::new(
+                &route.base_url,
+                route.key.unwrap_or_default(),
+                options,
+                transport,
+            )
+            .map_err(media)?;
+            // MiniMax speaks at its own configured speed; a per-call
+            // speed is ignored, as upstream does.
+            Ok(http(Arc::new(client), None, false))
+        }
+        "gemini" => {
+            let route = resolve_speech_route(SpeechKind::Tts, &name, config, secrets)?;
+            let persona = gemini_persona(home, &text("persona_prompt_file")?);
+            let prompt_overhead = compose_gemini_prompt("", &persona).chars().count();
+            let client = GeminiTts::new(
+                &route.base_url,
+                route.key.unwrap_or_default(),
+                text("model")?,
+                text("voice")?,
+                persona,
+                // Zero selects the client's 32,000-character default; the
+                // operator's `max_text_length` is applied by chunking.
+                0,
+                transport,
+            )
+            .map_err(media)?;
+            Ok(ResolvedTts {
+                prompt_overhead,
+                ..http(Arc::new(client), None, true)
+            })
+        }
+        "nous" => Err(NOUS_GATEWAY_UNAVAILABLE.to_owned()),
+        // `edge` (S16), `piper`/command engines (S17), `neutts` and
+        // `kittentts` (S17b) have no engine in this build yet; refusing
+        // keeps speech from looking configured when it is not.
+        _ => Err(format!("TTS provider '{name}' is not available")),
+    }
+}
+
+/// Speed for engines that honor a per-call speed: the provider's own
+/// `speed` when the key is present, else the global `tts.speed`. The
+/// first layer that is present decides; an invalid value there (not a
+/// positive finite number) means the vendor default (`None`).
+fn layered_speed(section: &Value, global: &Value) -> Option<f32> {
+    let positive = |value: f32| (value > 0.0).then_some(value);
+    if section.get("speed").is_some_and(|value| !value.is_null()) {
+        config_f32(section, "speed").and_then(positive)
+    } else {
+        config_f32(global, "speed").and_then(positive)
+    }
+}
+
+/// A finite number at `section.key`: a JSON number or a numeric string
+/// (YAML may quote it). Booleans and anything else are invalid.
+fn config_number(section: &Value, key: &str) -> Option<f64> {
+    let number = match section.get(key)? {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    number.is_finite().then_some(number)
+}
+
+/// [`config_number`] narrowed to a finite `f32`.
+fn config_f32(section: &Value, key: &str) -> Option<f32> {
+    let narrowed = config_number(section, key)? as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+/// [`config_number`] when it is a whole number.
+fn config_integer(section: &Value, key: &str) -> Option<i64> {
+    let number = config_number(section, key)?;
+    if number.fract() != 0.0 || number < i64::MIN as f64 || number > i64::MAX as f64 {
+        return None;
+    }
+    Some(number as i64)
+}
+
+/// [`config_integer`] within `u32`.
+fn config_u32(section: &Value, key: &str) -> Option<u32> {
+    config_integer(section, key).and_then(|value| u32::try_from(value).ok())
+}
+
+/// A JSON boolean at `section.key`; anything else is invalid.
+fn config_bool(section: &Value, key: &str) -> Option<bool> {
+    section.get(key)?.as_bool()
+}
+
+fn nonblank(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
+fn nonblank_or(value: String, default: &str) -> String {
+    nonblank(value).unwrap_or_else(|| default.to_owned())
+}
+
+/// The operator's Gemini persona text, or empty for none.
+///
+/// `file` is resolved against the active profile `home`; an absolute
+/// path is accepted only when it lies under that same root. Both sides
+/// are canonicalized, so `..` segments and symlinks cannot leave the
+/// profile. The file must be a regular file of at most
+/// [`GEMINI_PERSONA_MAX_BYTES`] of UTF-8. Any failure warns once,
+/// without the path, and synthesizes with no persona.
+fn gemini_persona(home: &Path, file: &str) -> String {
+    let file = file.trim();
+    if file.is_empty() {
+        return String::new();
+    }
+    match read_profile_persona(home, Path::new(file)) {
+        Ok(persona) => persona,
+        Err(reason) => {
+            eprintln!(
+                "warning: tts.gemini.persona_prompt_file {reason}; synthesizing without a persona"
+            );
+            String::new()
+        }
+    }
+}
+
+/// [`gemini_persona`]'s checked read; the error is a generic reason
+/// that never names the path.
+fn read_profile_persona(home: &Path, file: &Path) -> Result<String, &'static str> {
+    use std::io::Read;
+
+    const UNREADABLE: &str = "could not be read";
+    let root = std::fs::canonicalize(home).map_err(|_| UNREADABLE)?;
+    let candidate = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        root.join(file)
+    };
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| UNREADABLE)?;
+    if !resolved.starts_with(&root) {
+        return Err("is outside the active profile");
+    }
+    let handle = std::fs::File::open(&resolved).map_err(|_| UNREADABLE)?;
+    let metadata = handle.metadata().map_err(|_| UNREADABLE)?;
+    if !metadata.is_file() {
+        return Err("is not a regular file");
+    }
+    let mut bytes = Vec::new();
+    handle
+        .take(GEMINI_PERSONA_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNREADABLE)?;
+    if bytes.len() as u64 > GEMINI_PERSONA_MAX_BYTES {
+        return Err("is larger than 16 KiB");
+    }
+    String::from_utf8(bytes).map_err(|_| "is not UTF-8 text")
+}
+
 /// State shared between a [`Deadline`] and its timer thread.
 struct DeadlineShared {
     expired: AtomicBool,
@@ -696,17 +1067,18 @@ fn is_local_or_lan_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use hermes_media::{HttpBody, HttpRequest, HttpResponse, HttpTransport};
+    use hermes_media::{HttpBody, HttpRequest, HttpResponse, HttpTransport, TtsRequest};
     use serde_json::json;
 
     use super::super::ProfileSecrets;
     use super::{
-        NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, SpeechKind, SpeechRoute,
+        NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedTts, SpeechKind, SpeechRoute,
         deepinfra_speech_model, deepinfra_speech_model_within, no_deepinfra_model,
-        resolve_speech_route,
+        resolve_speech_route, resolve_tts,
     };
 
     /// One injected profile snapshot; nothing here reads the process env.
@@ -1308,5 +1680,406 @@ mod tests {
         assert!(message.contains("openai"), "{message}");
         assert!(!message.contains("alpha-openai"), "{message}");
         assert!(transport.captured().is_empty());
+    }
+
+    // ---- S09c: HTTP synthesis factory -------------------------------
+
+    /// Every synthesis key a profile can hold, one distinct value each.
+    fn all_tts_keys() -> ProfileSecrets {
+        profile(&[
+            ("OPENAI_API_KEY", "openai-key"),
+            ("DEEPINFRA_API_KEY", "deepinfra-key"),
+            ("ELEVENLABS_API_KEY", "elevenlabs-key"),
+            ("MISTRAL_API_KEY", "mistral-key"),
+            ("XAI_API_KEY", "xai-key"),
+            ("MINIMAX_API_KEY", "minimax-key"),
+            ("GEMINI_API_KEY", "gemini-key"),
+        ])
+    }
+
+    fn audio_response() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "audio/mpeg".into())],
+            body: b"audio".to_vec(),
+        }
+    }
+
+    /// Gemini answers raw 16-bit PCM inside the first candidate.
+    fn gemini_response() -> HttpResponse {
+        json_response(
+            200,
+            &json!({"candidates": [{"content": {"parts": [
+                {"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": "AQI="}}
+            ]}}]}),
+        )
+    }
+
+    async fn resolve_ok(
+        home: &Path,
+        config: &serde_json::Value,
+        secrets: &ProfileSecrets,
+        transport: &Arc<CatalogTransport>,
+    ) -> ResolvedTts {
+        let shared: Arc<dyn HttpTransport> = transport.clone();
+        match resolve_tts(home, config, Some(secrets), shared).await {
+            Ok(resolved) => resolved,
+            Err(e) => panic!("expected a TTS provider, got error: {e}"),
+        }
+    }
+
+    async fn resolve_err(
+        home: &Path,
+        config: &serde_json::Value,
+        secrets: &ProfileSecrets,
+        transport: &Arc<CatalogTransport>,
+    ) -> String {
+        let shared: Arc<dyn HttpTransport> = transport.clone();
+        match resolve_tts(home, config, Some(secrets), shared).await {
+            Ok(resolved) => panic!(
+                "expected an error, got provider {}",
+                resolved.provider.name()
+            ),
+            Err(e) => e,
+        }
+    }
+
+    /// Synthesize `text` once and return the JSON body that went on the wire.
+    async fn wire_body(
+        resolved: &ResolvedTts,
+        transport: &CatalogTransport,
+        request: TtsRequest,
+    ) -> (HttpRequest, serde_json::Value) {
+        let before = transport.captured().len();
+        if let Err(e) = resolved.provider.synthesize(&request).await {
+            panic!("synthesis failed: {e}");
+        }
+        let captured = transport.captured();
+        assert_eq!(captured.len(), before + 1, "one synthesis request");
+        let (req, _) = captured[before].clone();
+        let body = match &req.body {
+            HttpBody::Json(value) => value.clone(),
+            _ => panic!("synthesis body must be JSON"),
+        };
+        (req, body)
+    }
+
+    fn tempdir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(e) => panic!("tempdir: {e}"),
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            panic!("mkdir {}: {e}", parent.display());
+        }
+        if let Err(e) = std::fs::write(path, bytes) {
+            panic!("write {}: {e}", path.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn tts_selects_only_configured_provider() {
+        let home = tempdir();
+        let keys = all_tts_keys();
+
+        // Every key present, xAI selected: an xAI client, and resolving
+        // makes no HTTP call at all.
+        let config = json!({"tts": {
+            "provider": " XAI ",
+            "speed": 0.9,
+            "xai": {"speed": 1.2, "voice_id": "rex"},
+            "deepinfra": {"model": ""}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![audio_response()]));
+        let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.provider.name(), "xai");
+        assert!(transport.captured().is_empty(), "no GET at resolve time");
+        assert!(!resolved.wants_native_opus);
+        assert!(resolved.voice_opt_in);
+        assert_eq!(resolved.prompt_overhead, 0);
+        assert_eq!(resolved.preferred_format, None);
+        assert_eq!(resolved.speed, Some(1.2));
+        // The client carries only the xAI route: its endpoint, its key.
+        let (req, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+        assert_eq!(req.url, "https://api.x.ai/v1/tts");
+        assert_eq!(bearer(&req), vec!["Bearer xai-key"]);
+        assert_eq!(body["voice_id"], "rex");
+        assert_eq!(body["speed"], json!(1.2));
+
+        // Each built-in HTTP provider resolves to itself, with Python's
+        // native-Opus set, and without touching the network.
+        for (name, native_opus) in [
+            ("openai", true),
+            ("elevenlabs", true),
+            ("mistral", true),
+            ("gemini", true),
+            ("minimax", false),
+        ] {
+            let config = json!({"tts": {"provider": name}});
+            let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+            let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+            assert_eq!(resolved.provider.name(), name);
+            assert_eq!(resolved.wants_native_opus, native_opus, "{name}");
+            assert!(resolved.voice_opt_in, "{name}");
+            assert_eq!(resolved.preferred_format, None, "{name}");
+            assert!(
+                transport.captured().is_empty(),
+                "{name}: no HTTP at resolve"
+            );
+        }
+
+        // DeepInfra with a pin: no catalog GET, compatibility output.
+        let pinned = json!({"tts": {
+            "provider": "deepinfra",
+            "deepinfra": {"model": " hexgrad/Kokoro-82M "}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![audio_response()]));
+        let resolved = resolve_ok(home.path(), &pinned, &keys, &transport).await;
+        assert_eq!(resolved.provider.name(), "deepinfra");
+        assert!(!resolved.wants_native_opus);
+        assert!(transport.captured().is_empty(), "a pin skips the catalog");
+        let (req, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+        assert_eq!(req.url, "https://api.deepinfra.com/v1/openai/audio/speech");
+        assert_eq!(bearer(&req), vec!["Bearer deepinfra-key"]);
+        assert_eq!(body["model"], "hexgrad/Kokoro-82M");
+        assert_eq!(body["voice"], "default");
+
+        // DeepInfra without a pin asks the live catalog exactly once.
+        let unpinned = json!({"tts": {"provider": "deepinfra"}});
+        let transport = Arc::new(CatalogTransport::answering(vec![
+            json_response(200, &catalog_fixture()),
+            audio_response(),
+        ]));
+        let resolved = resolve_ok(home.path(), &unpinned, &keys, &transport).await;
+        let captured = transport.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0.method, "GET");
+        let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+        assert_eq!(body["model"], "acme/first-tts");
+
+        // Explicit unknown, not-yet-built local engines and the default
+        // Edge engine get the same honest refusal and never fall back.
+        for (selection, name) in [
+            (json!({"tts": {"provider": "Festival"}}), "festival"),
+            (json!({"tts": {"provider": "piper"}}), "piper"),
+            (json!({"tts": {"provider": "neutts"}}), "neutts"),
+            (json!({"tts": {"provider": "kittentts"}}), "kittentts"),
+            (json!({"tts": {"provider": "edge"}}), "edge"),
+            (json!({}), "edge"),
+            (json!({"tts": {"provider": "   "}}), "edge"),
+        ] {
+            let transport = Arc::new(CatalogTransport::answering(vec![audio_response()]));
+            let message = resolve_err(home.path(), &selection, &keys, &transport).await;
+            assert_eq!(message, format!("TTS provider '{name}' is not available"));
+            assert!(transport.captured().is_empty());
+        }
+
+        // A selected provider without its key is a named error, never
+        // another vendor's client.
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let message = resolve_err(
+            home.path(),
+            &json!({"tts": {"provider": "xai"}}),
+            &profile(&[("OPENAI_API_KEY", "openai-key")]),
+            &transport,
+        )
+        .await;
+        assert!(message.contains("XAI_API_KEY"), "{message}");
+        assert!(!message.contains("openai-key"), "{message}");
+        let message = resolve_err(
+            home.path(),
+            &json!({"tts": {"provider": "nous"}}),
+            &keys,
+            &transport,
+        )
+        .await;
+        assert_eq!(message, NOUS_GATEWAY_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn tts_vendor_speed_and_persona_defaults() {
+        let home = tempdir();
+        let keys = profile(&[
+            ("OPENAI_API_KEY", "openai-key"),
+            ("MINIMAX_API_KEY", "minimax-key"),
+            ("MINIMAX_GROUP_ID", "g-42"),
+            ("GEMINI_API_KEY", "gemini-key"),
+        ]);
+
+        // OpenAI: provider speed beats the global speed; a per-call
+        // override beats both. language/consent ride as extra fields.
+        let config = json!({"tts": {
+            "provider": "openai",
+            "speed": 0.8,
+            "openai": {"speed": 1.25, "language": "fr", "consent_attestation": "attested"}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![
+            audio_response(),
+            audio_response(),
+        ]));
+        let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.speed, Some(1.25));
+        assert_eq!(resolved.request_speed(None), Some(1.25));
+        assert_eq!(resolved.request_speed(Some(2.0)), Some(2.0));
+        let mut request = TtsRequest::new("Hello");
+        request.speed = resolved.request_speed(None);
+        let (_, body) = wire_body(&resolved, &transport, request).await;
+        assert_eq!(body["speed"], json!(1.25));
+        assert_eq!(body["model"], "gpt-4o-mini-tts");
+        assert_eq!(body["voice"], "alloy");
+        assert_eq!(body["lang_code"], "fr");
+        assert_eq!(body["consent_attestation"], "attested");
+        let mut request = TtsRequest::new("Hello");
+        request.speed = resolved.request_speed(Some(2.0));
+        let (_, body) = wire_body(&resolved, &transport, request).await;
+        assert_eq!(body["speed"], json!(2.0));
+
+        // The global speed applies when the provider sets none; invalid
+        // numbers fall back to the vendor default rather than erroring.
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let global = json!({"tts": {"provider": "openai", "speed": "0.8"}});
+        let resolved = resolve_ok(home.path(), &global, &keys, &transport).await;
+        assert_eq!(resolved.speed, Some(0.8));
+        for invalid in [json!("fast"), json!(-1.0), json!(0), json!(true)] {
+            let config = json!({"tts": {
+                "provider": "openai", "speed": 0.8, "openai": {"speed": invalid}
+            }});
+            let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+            assert_eq!(resolved.speed, None, "{config}");
+        }
+
+        // MiniMax uses its own configured speed, never the global or a
+        // per-call one; invalid numbers take vendor defaults; the group
+        // id comes from config, else the profile secret.
+        let config = json!({"tts": {
+            "provider": "minimax",
+            "speed": 0.8,
+            "minimax": {"speed": 1.5, "vol": "loud", "pitch": 2, "sample_rate": -5}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![json_response(
+            200,
+            &json!({"base_resp": {"status_code": 0}, "data": {"audio": "616263"}}),
+        )]));
+        let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.speed, None);
+        let mut request = TtsRequest::new("Hello");
+        request.speed = Some(3.0);
+        let (req, body) = wire_body(&resolved, &transport, request).await;
+        assert_eq!(body["voice_setting"]["speed"], json!(1.5));
+        assert_eq!(body["voice_setting"]["vol"], json!(1.0));
+        assert_eq!(body["voice_setting"]["pitch"], json!(2));
+        assert_eq!(body["audio_setting"]["sample_rate"], json!(32000));
+        assert!(req.url.contains("GroupId=g-42"), "{}", req.url);
+        let configured_group = json!({"tts": {
+            "provider": "minimax", "minimax": {"group_id": "cfg-7"}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![json_response(
+            200,
+            &json!({"base_resp": {"status_code": 0}, "data": {"audio": "616263"}}),
+        )]));
+        let resolved = resolve_ok(home.path(), &configured_group, &keys, &transport).await;
+        let (req, _) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+        assert!(req.url.contains("GroupId=cfg-7"), "{}", req.url);
+        assert!(!req.url.contains("g-42"), "{}", req.url);
+
+        // Gemini persona from a fixture under the profile root.
+        write(
+            &home.path().join("voice/persona.md"),
+            b"  Speak warmly.  \n",
+        );
+        let config = json!({"tts": {
+            "provider": "gemini",
+            "gemini": {"persona_prompt_file": "voice/persona.md"}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![gemini_response()]));
+        let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+        assert!(resolved.wants_native_opus);
+        assert_eq!(resolved.speed, None);
+        assert_eq!(
+            resolved.prompt_overhead,
+            hermes_media::tts_gemini::compose_gemini_prompt("", "Speak warmly.")
+                .chars()
+                .count()
+        );
+        assert_eq!(resolved.prompt_overhead, "Speak warmly.\n\n".len());
+        let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+        assert_eq!(
+            body["contents"][0]["parts"][0]["text"],
+            "Speak warmly.\n\nHello"
+        );
+
+        // An absolute path inside the same profile root is allowed.
+        let absolute = home.path().join("voice/persona.md");
+        let config = json!({"tts": {
+            "provider": "gemini",
+            "gemini": {"persona_prompt_file": absolute.to_string_lossy()}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.prompt_overhead, "Speak warmly.\n\n".len());
+
+        // A missing persona file means no persona: empty overhead and
+        // the text goes out verbatim.
+        let config = json!({"tts": {
+            "provider": "gemini",
+            "gemini": {"persona_prompt_file": "voice/absent.md"}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(vec![gemini_response()]));
+        let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+        assert_eq!(resolved.prompt_overhead, 0);
+        let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "Hello");
+    }
+
+    #[tokio::test]
+    async fn gemini_persona_never_leaves_the_profile() {
+        let home = tempdir();
+        let outside = tempdir();
+        let keys = profile(&[("GEMINI_API_KEY", "gemini-key")]);
+        let secret_file = outside.path().join("secret.md");
+        write(&secret_file, b"Outside the profile.");
+        write(&home.path().join("big.md"), &vec![b'a'; 16 * 1024 + 1]);
+        write(&home.path().join("binary.md"), &[0xff, 0xfe, 0x00, 0x41]);
+        write(&home.path().join("blank.md"), b"   \n");
+        let escape = format!(
+            "../{}/secret.md",
+            outside
+                .path()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        let mut cases = vec![
+            secret_file.to_string_lossy().into_owned(),
+            escape,
+            "big.md".to_owned(),
+            "binary.md".to_owned(),
+            "blank.md".to_owned(),
+            ".".to_owned(),
+        ];
+        #[cfg(unix)]
+        {
+            let link = home.path().join("link.md");
+            if let Err(e) = std::os::unix::fs::symlink(&secret_file, &link) {
+                panic!("symlink: {e}");
+            }
+            cases.push("link.md".to_owned());
+        }
+        for file in cases {
+            let config = json!({"tts": {
+                "provider": "gemini",
+                "gemini": {"persona_prompt_file": file}
+            }});
+            let transport = Arc::new(CatalogTransport::answering(vec![gemini_response()]));
+            let resolved = resolve_ok(home.path(), &config, &keys, &transport).await;
+            assert_eq!(resolved.prompt_overhead, 0, "{file}");
+            let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
+            assert_eq!(body["contents"][0]["parts"][0]["text"], "Hello", "{file}");
+        }
     }
 }
