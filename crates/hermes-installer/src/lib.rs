@@ -39,6 +39,9 @@ pub mod manifest;
 // inode identity to refuse symlinks and swapped files.
 #[cfg(unix)]
 pub mod service_files;
+// launchd LaunchAgents: leans on `service_files`, which is Unix-only.
+#[cfg(unix)]
+pub mod service_launchd;
 pub mod service_manager;
 // systemd user units: leans on `service_files`, which is Unix-only.
 #[cfg(unix)]
