@@ -13371,7 +13371,8 @@ fn doctor_port_check(
 /// optional pieces SKIP (a fresh profile is not a failure);
 /// present-but-broken pieces FAIL. Creates nothing except the
 /// transient writable-probe file inside an existing profile home
-/// (removed before returning).
+/// (removed before returning). Appends one read-only `native_install`
+/// row (SKIP for a source build; see `native_install::doctor_native_install`).
 fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
     let home = &paths.profile_home;
     let mut checks: Vec<DoctorCheck> = Vec::new();
@@ -13633,6 +13634,17 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
             hermes_daemon::config::resolve_port(key),
         ));
     }
+
+    // Managed native install (read-only, no network): SKIP for a source
+    // build, FAIL for an owned install that is unusable or half removed.
+    checks.push(match std::env::current_exe() {
+        Ok(exe) => native_install::doctor_native_install(&exe),
+        Err(e) => check(
+            "native_install",
+            DoctorVerdict::Skip,
+            format!("cannot locate the running executable: {e}; skipped"),
+        ),
+    });
 
     checks
 }

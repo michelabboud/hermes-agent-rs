@@ -49,15 +49,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hermes_installer::install::InstallReceipt;
 use hermes_installer::managed::{
-    ManagedInstall, OWNER_MARKER, Selection, launcher_path, managed_prefix, preview_remove,
-    read_selection, retained_entries,
+    Generation, LAUNCHER_DIGEST_NAME, ManagedInstall, OWNER_MARKER, PAYLOAD_NAME, RECEIPT_NAME,
+    RELEASES_DIR, REMOVE_JOURNAL_NAME, Selection, generation_path, launcher_path, launcher_target,
+    managed_prefix, preview_remove, read_selection, retained_entries,
 };
 use hermes_installer::manifest::is_sha256_hex;
+use hermes_installer::native_bundle::verify_native_bundle;
 use hermes_installer::release::{ReleaseOffer, fetch_bundle, latest_release, native_target};
+use hermes_installer::transport::sha256_hex_io;
 
 use super::native_service::{self, OwnedServiceSnapshot};
-use super::{EffectivePaths, InstallArgs, UpdateArgs};
+use super::{DoctorCheck, DoctorVerdict, EffectivePaths, InstallArgs, REPO_VERSION, UpdateArgs};
 
 /// Largest local bundle `install` reads: the same 512 MiB cap the
 /// release fetch applies to a downloaded archive.
@@ -801,6 +805,247 @@ fn default_prefix(
             format!("{var} is not an absolute path; pass --prefix to choose the install location")
         })?;
     Ok(base.join(tail))
+}
+
+/// The `doctor` row this module owns.
+const DOCTOR_CHECK_NAME: &str = "native_install";
+
+/// What `doctor` says when a removal journal is still on disk.
+const DOCTOR_INCOMPLETE_UNINSTALL: &str =
+    "uninstall incomplete; rerun hermes-agent uninstall --yes";
+
+/// The only receipt schema `hermes_installer::managed` writes and accepts;
+/// that module keeps the constant private.
+const DOCTOR_RECEIPT_SCHEMA: u32 = 1;
+
+/// Receipts hold a handful of fields; the installer reads them with the
+/// same bound.
+const DOCTOR_RECEIPT_MAX_BYTES: u64 = 64 * 1024;
+
+/// `launcher.sha256` is 64 hex characters and a newline.
+const DOCTOR_DIGEST_MAX_BYTES: u64 = 128;
+
+/// `doctor`'s managed-install row for the running executable `exe`.
+///
+/// SKIP when `exe` is not inside a managed prefix (a source build), FAIL
+/// when the owned install is unusable or an uninstall was interrupted,
+/// PASS with the current and rollback versions otherwise. Read-only: it
+/// takes no lock, writes nothing and never touches the network.
+pub(crate) fn doctor_native_install(exe: &Path) -> DoctorCheck {
+    doctor_native_install_with(exe, REPO_VERSION.trim())
+}
+
+/// [`doctor_native_install`] with the running version supplied.
+fn doctor_native_install_with(exe: &Path, running: &str) -> DoctorCheck {
+    let (verdict, detail) = match inspect_native_install(exe, running) {
+        Ok(None) => (
+            DoctorVerdict::Skip,
+            format!(
+                "{} is not inside a managed native install; skipped",
+                exe.display()
+            ),
+        ),
+        Ok(Some(detail)) => (DoctorVerdict::Pass, detail),
+        Err(detail) => (DoctorVerdict::Fail, detail),
+    };
+    DoctorCheck {
+        name: DOCTOR_CHECK_NAME,
+        verdict,
+        detail,
+    }
+}
+
+/// `Ok(None)` for a source build, `Ok(Some(detail))` for a usable install,
+/// `Err(detail)` for an owned install that is not usable.
+fn inspect_native_install(exe: &Path, running: &str) -> Result<Option<String>, String> {
+    // A removal that stopped half way may have deleted the very files the
+    // checks below need, so its journal is looked for first and by layout.
+    let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let layout = layout_prefix(&resolved);
+    if let Some(prefix) = &layout
+        && uninstall_interrupted(prefix)?
+    {
+        return Err(DOCTOR_INCOMPLETE_UNINSTALL.to_owned());
+    }
+    let prefix = match managed_prefix(exe) {
+        Ok(Some(prefix)) => prefix,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            let missing = matches!(
+                std::fs::symlink_metadata(exe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            return Err(if missing && layout.is_some() {
+                format!(
+                    "the running executable {} is missing from its managed installation",
+                    exe.display()
+                )
+            } else {
+                format!("managed installation is not usable: {error}")
+            });
+        }
+    };
+    let selection = read_selection(&prefix)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{} has no selected release", prefix.display()))?;
+    check_launcher(&prefix)?;
+    let target = native_target().map_err(|error| error.to_string())?;
+
+    // The selected generation: owner marker, selection, receipt and an
+    // ordinary executable agent, then every payload file against its manifest.
+    launcher_target(&launcher_path(&prefix)).map_err(|error| {
+        format!(
+            "selected release {} is not usable: {error}",
+            selection.current.version
+        )
+    })?;
+    check_generation(&prefix, &selection.current, target).map_err(|error| {
+        format!(
+            "selected release {} is not usable: {error}",
+            selection.current.version
+        )
+    })?;
+    let previous = match &selection.previous {
+        Some(previous) => {
+            check_generation(&prefix, previous, target).map_err(|error| {
+                format!(
+                    "rollback release {} is not usable: {error}",
+                    previous.version
+                )
+            })?;
+            previous.version.as_str()
+        }
+        None => "none",
+    };
+    let mut detail = format!(
+        "managed install at {}: current {}, previous {previous}",
+        prefix.display(),
+        selection.current.version
+    );
+    if selection.current.version != running {
+        detail.push_str(&format!(
+            "; this process runs {running} but {} is selected: restart hermes-agent to use it",
+            selection.current.version
+        ));
+    }
+    Ok(Some(detail))
+}
+
+/// The prefix `exe` would belong to by its path alone:
+/// `<prefix>/releases/<generation>/payload/bin/<file>`.
+fn layout_prefix(exe: &Path) -> Option<PathBuf> {
+    let named = |path: &Path, name: &str| path.file_name().is_some_and(|n| n == name);
+    let bin = exe.parent()?;
+    let payload = bin.parent()?;
+    let generation = payload.parent()?;
+    let releases = generation.parent()?;
+    let prefix = releases.parent()?;
+    (named(bin, "bin") && named(payload, PAYLOAD_NAME) && named(releases, RELEASES_DIR))
+        .then(|| prefix.to_path_buf())
+}
+
+/// Whether an owned `prefix` still holds a removal journal. A prefix
+/// without the owner marker is not ours and never reported.
+fn uninstall_interrupted(prefix: &Path) -> Result<bool, String> {
+    if !has_owner_marker(prefix)? {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(prefix.join(REMOVE_JOURNAL_NAME)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot inspect {} in {}: {error}",
+            REMOVE_JOURNAL_NAME,
+            prefix.display()
+        )),
+    }
+}
+
+/// An ordinary file at `path`, never a link.
+fn doctor_regular_file(path: &Path, what: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(format!("{what} {} is not a regular file", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{what} {} is missing", path.display()))
+        }
+        Err(error) => Err(format!("cannot inspect {what} {}: {error}", path.display())),
+    }
+}
+
+/// The stable launcher is the one `launcher.sha256` recorded.
+fn check_launcher(prefix: &Path) -> Result<(), String> {
+    let digest_path = prefix.join(LAUNCHER_DIGEST_NAME);
+    doctor_regular_file(&digest_path, LAUNCHER_DIGEST_NAME)?;
+    let bytes = read_capped(&digest_path, DOCTOR_DIGEST_MAX_BYTES)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let recorded = text.strip_suffix('\n').unwrap_or(&text);
+    if !is_sha256_hex(recorded) || recorded != recorded.to_ascii_lowercase() {
+        return Err(format!(
+            "{LAUNCHER_DIGEST_NAME} in {} is malformed",
+            prefix.display()
+        ));
+    }
+    let launcher = launcher_path(prefix);
+    doctor_regular_file(&launcher, "launcher")?;
+    let mut file = File::open(&launcher)
+        .map_err(|error| format!("cannot open launcher {}: {error}", launcher.display()))?;
+    let actual = sha256_hex_io(&mut file)
+        .map_err(|error| format!("cannot read launcher {}: {error}", launcher.display()))?;
+    if actual != recorded {
+        return Err(format!(
+            "launcher {} has digest {actual} but {LAUNCHER_DIGEST_NAME} records {recorded}",
+            launcher.display()
+        ));
+    }
+    Ok(())
+}
+
+/// One installed generation: a plain directory whose receipt records its
+/// digest, and a payload that verifies against its own manifest for this
+/// host and exactly this version.
+fn check_generation(prefix: &Path, generation: &Generation, target: &str) -> Result<(), String> {
+    let dest = generation_path(prefix, generation).map_err(|error| error.to_string())?;
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a plain directory", dest.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{} is not installed", dest.display()));
+        }
+        Err(error) => return Err(format!("cannot inspect {}: {error}", dest.display())),
+    }
+    let receipt_path = dest.join(RECEIPT_NAME);
+    doctor_regular_file(&receipt_path, RECEIPT_NAME)?;
+    let bytes = read_capped(&receipt_path, DOCTOR_RECEIPT_MAX_BYTES)?;
+    let receipt: InstallReceipt = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{RECEIPT_NAME} in {} is malformed: {error}", dest.display()))?;
+    if receipt.schema_version != DOCTOR_RECEIPT_SCHEMA {
+        return Err(format!(
+            "{RECEIPT_NAME} in {} has unsupported schema {}",
+            dest.display(),
+            receipt.schema_version
+        ));
+    }
+    if receipt.sha256 != generation.sha256 {
+        return Err(format!(
+            "{RECEIPT_NAME} in {} records digest {} but the generation is {}",
+            dest.display(),
+            receipt.sha256,
+            generation.sha256
+        ));
+    }
+    let payload = dest.join(PAYLOAD_NAME);
+    match std::fs::symlink_metadata(&payload) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a plain directory", payload.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("payload {} is missing", payload.display()));
+        }
+        Err(error) => return Err(format!("cannot inspect {}: {error}", payload.display())),
+    }
+    verify_native_bundle(&payload, Some(&generation.version), target)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Read a regular file once, refusing anything over `cap` bytes both by
@@ -1591,7 +1836,7 @@ mod tests {
         }
 
         /// A valid native bundle for this host.
-        fn host_bundle(version: &str) -> Vec<u8> {
+        pub(super) fn host_bundle(version: &str) -> Vec<u8> {
             let target = hermes_installer::release::native_target().expect("supported host");
             let release =
                 format!("{{\"schema\":1,\"version\":\"{version}\",\"target\":\"{target}\"}}");
@@ -2411,6 +2656,200 @@ mod tests {
             // From outside the prefix the same request goes through.
             let (result, out) = scene.uninstall(Some(&scene.prefix), &scene.checkout, true, true);
             assert_eq!(result, Ok(()), "{out}");
+        }
+    }
+    /// `doctor_native_install`: the read-only managed-install check.
+    mod doctor {
+        use super::super::*;
+        use super::restarts::host_bundle;
+        use hermes_installer::managed::{
+            Generation, LAUNCHER_DIGEST_NAME, REMOVE_JOURNAL_NAME, generation_path,
+        };
+        use hermes_installer::transport::sha256_hex;
+        use std::fs;
+
+        const V1: &str = "0.19.37";
+        const V2: &str = "0.19.38";
+        const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
+
+        /// An owned prefix with `V1` rolled forward to `V2`.
+        struct Installed {
+            _tmp: tempfile::TempDir,
+            prefix: PathBuf,
+            old: Generation,
+            new: Generation,
+        }
+
+        impl Installed {
+            fn new() -> Self {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let base = fs::canonicalize(tmp.path()).expect("canonical");
+                let prefix = base.join("managed");
+                let target = native_target().expect("supported host");
+                let install = ManagedInstall::lock(&prefix, &base.join("data")).expect("lock");
+                let stage = |version: &str| {
+                    let bytes = host_bundle(version);
+                    let digest = sha256_hex(&bytes);
+                    install
+                        .stage(bytes, &digest, Some(version), target, 100)
+                        .expect("stage")
+                };
+                let old = stage(V1);
+                let new = stage(V2);
+                install.activate(&old).expect("activate old");
+                install.activate(&new).expect("activate new");
+                drop(install);
+                Self {
+                    _tmp: tmp,
+                    prefix,
+                    old,
+                    new,
+                }
+            }
+
+            fn dir(&self, generation: &Generation) -> PathBuf {
+                generation_path(&self.prefix, generation).expect("generation path")
+            }
+
+            fn agent(&self, generation: &Generation) -> PathBuf {
+                self.dir(generation)
+                    .join("payload")
+                    .join("bin")
+                    .join(format!("hermes-agent{EXE}"))
+            }
+
+            /// Every entry under the prefix with its size, to prove the
+            /// check wrote nothing.
+            fn tree(&self) -> Vec<(PathBuf, u64)> {
+                fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+                    for entry in fs::read_dir(dir).expect("read dir") {
+                        let entry = entry.expect("entry");
+                        let meta = fs::symlink_metadata(entry.path()).expect("metadata");
+                        out.push((entry.path(), meta.len()));
+                        if meta.is_dir() {
+                            walk(&entry.path(), out);
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                walk(&self.prefix, &mut out);
+                out.sort();
+                out
+            }
+        }
+
+        #[test]
+        fn doctor_native_install_detects_missing_payload_and_rollback() {
+            // Valid selection: PASS, naming the current and rollback versions.
+            let valid = Installed::new();
+            let check = doctor_native_install_with(&valid.agent(&valid.new), V2);
+            assert_eq!(check.name, "native_install");
+            assert_eq!(check.verdict, DoctorVerdict::Pass, "{}", check.detail);
+            assert!(check.detail.contains(V2), "{}", check.detail);
+            assert!(check.detail.contains(V1), "{}", check.detail);
+
+            // Absent executable: FAIL.
+            let absent = Installed::new();
+            let agent = absent.agent(&absent.new);
+            fs::remove_file(&agent).expect("remove agent");
+            let check = doctor_native_install_with(&agent, V2);
+            assert_eq!(check.verdict, DoctorVerdict::Fail, "{}", check.detail);
+
+            // Bad receipt: FAIL.
+            let bad = Installed::new();
+            fs::write(bad.dir(&bad.new).join("receipt.json"), b"{}").expect("corrupt receipt");
+            let check = doctor_native_install_with(&bad.agent(&bad.new), V2);
+            assert_eq!(check.verdict, DoctorVerdict::Fail, "{}", check.detail);
+            assert!(check.detail.contains("receipt"), "{}", check.detail);
+
+            // A source-style path is not a managed install: SKIP.
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let source = tmp.path().join("target").join("debug").join("hermes-agent");
+            fs::create_dir_all(source.parent().expect("parent")).expect("dirs");
+            fs::write(&source, b"\x7fELF source build").expect("source exe");
+            let check = doctor_native_install_with(&source, V2);
+            assert_eq!(check.verdict, DoctorVerdict::Skip, "{}", check.detail);
+        }
+
+        #[test]
+        fn native_doctor_reports_a_restart_only_when_the_running_version_differs() {
+            let scene = Installed::new();
+            let agent = scene.agent(&scene.new);
+            let same = doctor_native_install_with(&agent, V2);
+            assert_eq!(same.verdict, DoctorVerdict::Pass, "{}", same.detail);
+            assert!(!same.detail.contains("restart"), "{}", same.detail);
+            // Running the previous release while V2 is selected.
+            let behind = doctor_native_install_with(&scene.agent(&scene.old), V1);
+            assert_eq!(behind.verdict, DoctorVerdict::Pass, "{}", behind.detail);
+            assert!(behind.detail.contains("restart"), "{}", behind.detail);
+        }
+
+        #[test]
+        fn native_doctor_fails_on_a_selected_payload_that_is_gone_and_on_a_broken_rollback() {
+            let gone = Installed::new();
+            fs::remove_file(gone.agent(&gone.new)).expect("remove selected agent");
+            // Even when the process runs the previous release.
+            let check = doctor_native_install_with(&gone.agent(&gone.old), V1);
+            assert_eq!(check.verdict, DoctorVerdict::Fail, "{}", check.detail);
+
+            let tampered = Installed::new();
+            let lib = tampered.dir(&tampered.old).join("payload/share/LICENSE");
+            fs::write(&lib, b"changed\n").expect("tamper previous payload");
+            let check = doctor_native_install_with(&tampered.agent(&tampered.new), V2);
+            assert_eq!(check.verdict, DoctorVerdict::Fail, "{}", check.detail);
+            assert!(check.detail.contains(V1), "{}", check.detail);
+        }
+
+        #[test]
+        fn native_doctor_fails_on_a_launcher_that_differs_from_its_recorded_digest() {
+            let scene = Installed::new();
+            fs::write(launcher_path(&scene.prefix), b"\x7fELF replaced launcher")
+                .expect("replace launcher");
+            let check = doctor_native_install_with(&scene.agent(&scene.new), V2);
+            assert_eq!(check.verdict, DoctorVerdict::Fail, "{}", check.detail);
+            assert!(check.detail.contains("launcher"), "{}", check.detail);
+
+            let missing = Installed::new();
+            fs::remove_file(missing.prefix.join(LAUNCHER_DIGEST_NAME)).expect("remove digest");
+            let check = doctor_native_install_with(&missing.agent(&missing.new), V2);
+            assert_eq!(check.verdict, DoctorVerdict::Fail, "{}", check.detail);
+            assert!(
+                check.detail.contains(LAUNCHER_DIGEST_NAME),
+                "{}",
+                check.detail
+            );
+        }
+
+        #[test]
+        fn native_doctor_names_an_interrupted_uninstall_exactly() {
+            let scene = Installed::new();
+            fs::write(
+                scene.prefix.join(REMOVE_JOURNAL_NAME),
+                br#"{"schema":1,"entries":[]}"#,
+            )
+            .expect("journal");
+            let check = doctor_native_install_with(&scene.agent(&scene.new), V2);
+            assert_eq!(check.verdict, DoctorVerdict::Fail);
+            assert_eq!(
+                check.detail,
+                "uninstall incomplete; rerun hermes-agent uninstall --yes"
+            );
+            // Still named when the payload the journal was removing is gone.
+            fs::remove_file(scene.agent(&scene.new)).expect("remove agent");
+            let check = doctor_native_install_with(&scene.agent(&scene.new), V2);
+            assert_eq!(
+                check.detail,
+                "uninstall incomplete; rerun hermes-agent uninstall --yes"
+            );
+        }
+
+        #[test]
+        fn native_doctor_is_read_only() {
+            let scene = Installed::new();
+            let before = scene.tree();
+            let check = doctor_native_install_with(&scene.agent(&scene.new), V2);
+            assert_eq!(check.verdict, DoctorVerdict::Pass, "{}", check.detail);
+            assert_eq!(scene.tree(), before);
         }
     }
 }
