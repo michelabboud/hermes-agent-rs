@@ -191,21 +191,80 @@ pub fn record_pid_is_live(record: &PidRecord) -> bool {
     true
 }
 
-/// True when `arg0` names the `hermes-agent` executable (path
-/// basename match; the serving argv0 may be a relative or absolute
-/// invocation path).
+/// Executable basenames that name hermes by themselves: the crate
+/// binary (`hermes-agent`), the native-install name (`hermes`), and
+/// their Windows `.exe` forms. Matched exactly, ASCII
+/// case-insensitively (Windows shells and installers vary the case
+/// of `.EXE`); a prefix, suffix, or lookalike never matches. Any
+/// other basename can only prove identity through the kernel's
+/// executable path (see [`renamed_service_proven`]).
+const HERMES_EXECUTABLE_NAMES: [&str; 4] =
+    ["hermes-agent", "hermes", "hermes-agent.exe", "hermes.exe"];
+
+/// True when `arg0`'s basename is one of [`HERMES_EXECUTABLE_NAMES`]
+/// (the serving argv0 may be a relative or absolute invocation
+/// path). Pure: no filesystem access.
 fn argv0_is_hermes(arg0: &str) -> bool {
     Path::new(arg0)
         .file_name()
-        .is_some_and(|name| name == "hermes-agent")
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            HERMES_EXECUTABLE_NAMES
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        })
 }
 
-/// Exact service-argv predicate: `argv[0]` is the `hermes-agent`
-/// executable and `argv[1]` is one of `services`. Position-exact on
-/// purpose — a `gateway` word anywhere else in argv (a chat prompt,
-/// a path component, a flag value) never proves daemon identity.
+/// True when argv slot 1 — and only slot 1 — is one of `services`.
+fn argv_names_service_verb(argv: &[String], services: &[&str]) -> bool {
+    argv.get(1)
+        .is_some_and(|verb| services.contains(&verb.as_str()))
+}
+
+/// Exact service-argv predicate: `argv[0]` names a hermes
+/// executable (see [`HERMES_EXECUTABLE_NAMES`]) and `argv[1]` is one
+/// of `services`. Position-exact on purpose — a `gateway` word
+/// anywhere else in argv (a chat prompt, a path component, a flag
+/// value) never proves daemon identity. Name-based and pure: a
+/// renamed executable is recognised only by
+/// [`ProcIdentity::is_service`], which can consult the kernel.
 pub fn argv_is_service(argv: &[String], services: &[&str]) -> bool {
-    argv.len() >= 2 && argv0_is_hermes(&argv[0]) && services.contains(&argv[1].as_str())
+    argv.first().is_some_and(|arg0| argv0_is_hermes(arg0))
+        && argv_names_service_verb(argv, services)
+}
+
+/// Renamed-executable proof for an argv whose basename is not a
+/// known hermes name: argv slot 1 is one of `services` AND the
+/// kernel-captured executable of that process equals the canonical
+/// executable of THIS process. An unknown side (`None`, e.g. the
+/// current executable failed to canonicalise) refuses: argv[0] is
+/// caller-controlled text and is never proof on its own.
+fn renamed_service_proven(
+    argv: &[String],
+    services: &[&str],
+    live_exe: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> bool {
+    argv_names_service_verb(argv, services)
+        && matches!((live_exe, current_exe), (Some(live), Some(current)) if live == current)
+}
+
+/// The kernel's executable path with Linux's ` (deleted)` marker
+/// removed (an upgraded binary replaced on disk keeps running from
+/// the unlinked inode and reports `<path> (deleted)`). Lossy for
+/// non-UTF-8 paths; a mangled path then fails to canonicalise.
+fn without_deleted_marker(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    PathBuf::from(text.strip_suffix(" (deleted)").unwrap_or(&text))
+}
+
+/// Canonical path of the executable THIS process runs, normalised
+/// the same way [`proc_exe`] normalises another process's, so the
+/// two compare directly. `None` when it cannot be resolved or
+/// canonicalised — callers then refuse a renamed alias.
+fn canonical_current_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    without_deleted_marker(&exe).canonicalize().ok()
 }
 
 /// Live `/proc/<pid>/cmdline` split on NUL into argv (the trailing
@@ -228,9 +287,8 @@ pub fn read_proc_argv(pid: u32) -> Option<Vec<String>> {
 /// stripped before canonicalising). `None` when unreadable.
 pub fn proc_exe(pid: u32) -> Option<PathBuf> {
     let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let text = target.to_string_lossy();
-    let path = Path::new(text.strip_suffix(" (deleted)").unwrap_or(&text));
-    Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+    let path = without_deleted_marker(&target);
+    Some(path.canonicalize().unwrap_or(path))
 }
 
 /// Identity tuple for one process: `(pid, canonical exe, argv[1],
@@ -274,10 +332,20 @@ impl ProcIdentity {
             && current.start_time == self.start_time
     }
 
-    /// True when this identity is a serving daemon argv
-    /// (`argv[1]` in `services` with a `hermes-agent` argv0).
+    /// True when this identity is a serving daemon: `argv[1]` in
+    /// `services`, and either argv0 is a known hermes executable
+    /// name ([`argv_is_service`]) or — for any other basename — the
+    /// captured kernel executable equals this process's canonical
+    /// executable (a renamed copy of ourselves). Canonicalisation
+    /// failure refuses the renamed path.
     pub fn is_service(&self, services: &[&str]) -> bool {
         argv_is_service(&self.argv, services)
+            || renamed_service_proven(
+                &self.argv,
+                services,
+                Some(&self.exe),
+                canonical_current_exe().as_deref(),
+            )
     }
 
     /// Settled capture for SIGNALING paths: [`Self::capture`]
@@ -494,34 +562,45 @@ pub const SERVICE_ARGV1: [&str; 3] = ["gateway", "dashboard", "serve"];
 /// True when `existing` is a live winner's record that a new
 /// publisher must not overwrite: a different pid than the
 /// publisher's, live under the starttime guard, and the live
-/// process's argv exactly proves a serving daemon. A live pid
+/// process's argv exactly proves a serving daemon (a known hermes
+/// executable name, or an unrecognised name whose kernel
+/// executable is this process's canonical executable). A live pid
 /// whose argv does not prove service (PID-reuse stranger, legacy
 /// bare record) does NOT block: the publisher holds the flock,
 /// so no real daemon can be displaced by overwriting it.
 fn live_record_wins(existing: &PidRecord, own_pid: u32) -> bool {
     let argv = read_proc_argv(existing.pid);
+    let live_exe = proc_exe(existing.pid);
     live_record_wins_with(
         existing,
         own_pid,
         record_pid_is_live(existing),
         argv.as_deref(),
+        live_exe.as_deref(),
+        canonical_current_exe().as_deref(),
     )
 }
 
-/// Pure core of [`live_record_wins`] (live argv supplied by the
-/// caller so tests script the evidence instead of needing a
-/// `hermes-agent gateway` process).
+/// Pure core of [`live_record_wins`] (live argv, the live
+/// process's kernel executable, and this process's canonical
+/// executable supplied by the caller so tests script the evidence
+/// instead of needing a `hermes-agent gateway` process).
 fn live_record_wins_with(
     existing: &PidRecord,
     own_pid: u32,
     live: bool,
     live_argv: Option<&[String]>,
+    live_exe: Option<&Path>,
+    current_exe: Option<&Path>,
 ) -> bool {
     if existing.pid == own_pid || !live {
         return false;
     }
     match live_argv {
-        Some(argv) => argv_is_service(argv, &SERVICE_ARGV1),
+        Some(argv) => {
+            argv_is_service(argv, &SERVICE_ARGV1)
+                || renamed_service_proven(argv, &SERVICE_ARGV1, live_exe, current_exe)
+        }
         None => existing.start_time.is_some(),
     }
 }
@@ -1007,6 +1086,111 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn argv_service_accepts_native_aliases() {
+        let svc = &SERVICE_ARGV1;
+        // Native installs name the executable `hermes`; Windows
+        // installs carry `.exe`, in whatever case the shell used.
+        for name in [
+            "/tmp/hermes",
+            "hermes",
+            "hermes-agent",
+            "/opt/bin/hermes-agent",
+            "hermes-agent.exe",
+            "hermes.exe",
+            "HERMES.EXE",
+            "Hermes-Agent.Exe",
+        ] {
+            assert!(
+                argv_is_service(&argv_of(&[name, "gateway"]), svc),
+                "{name} gateway must identify the service"
+            );
+        }
+        // The verb must sit in slot 1: a later mention (chat
+        // prompt, flag value) never identifies a service.
+        assert!(!argv_is_service(
+            &argv_of(&["/tmp/hermes", "chat", "gateway"]),
+            svc
+        ));
+        assert!(!argv_is_service(
+            &argv_of(&["hermes-agent.exe", "--profile", "gateway"]),
+            svc
+        ));
+        // Exact basename only: prefixes, suffixes and lookalikes
+        // never pass the name-based path.
+        for name in [
+            "hermeschat",
+            "myhermes",
+            "/tmp/hermeschat",
+            "hermes-agent-old",
+            "hermes.exe.bak",
+            "hermes.com",
+            "hermes-agent.exe2",
+            "",
+        ] {
+            assert!(
+                !argv_is_service(&argv_of(&[name, "gateway"]), svc),
+                "{name:?} gateway must not identify the service"
+            );
+        }
+    }
+
+    /// The canonical path of the running test binary: the
+    /// "current executable" a renamed daemon would share.
+    fn canonical_test_exe() -> PathBuf {
+        std::env::current_exe()
+            .expect("test binary path")
+            .canonicalize()
+            .expect("test binary canonicalizes")
+    }
+
+    fn identity_with(exe: PathBuf, argv: &[&str]) -> ProcIdentity {
+        let argv = argv_of(argv);
+        ProcIdentity {
+            pid: 424_242,
+            exe,
+            argv1: argv.get(1).cloned().unwrap_or_default(),
+            argv,
+            start_time: Some(1),
+        }
+    }
+
+    #[test]
+    fn service_identity_accepts_only_own_renamed_executable() {
+        let svc = &SERVICE_ARGV1;
+        // A basename the name-based path does not know: only the
+        // kernel's executable path can prove it is ours.
+        let argv = ["/srv/bin/hermes-gw-renamed", "gateway"];
+        let own = identity_with(canonical_test_exe(), &argv);
+        assert!(
+            own.is_service(svc),
+            "renamed copy of the current executable serving `gateway`"
+        );
+
+        // Identical argv, but the kernel says a different binary:
+        // argv[0] alone is never proof.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stranger_path = dir.path().join("hermes-gw-renamed");
+        std::fs::write(&stranger_path, b"not hermes").expect("write stranger");
+        let stranger = identity_with(
+            stranger_path.canonicalize().expect("stranger canonical"),
+            &argv,
+        );
+        assert!(
+            !stranger.is_service(svc),
+            "unrelated executable with the same argv must be refused"
+        );
+
+        // Own executable still needs the verb in slot 1.
+        let chatty = identity_with(
+            canonical_test_exe(),
+            &["/srv/bin/hermes-gw-renamed", "chat", "gateway"],
+        );
+        assert!(!chatty.is_service(svc));
+        let wrong_verb = identity_with(canonical_test_exe(), &argv);
+        assert!(!wrong_verb.is_service(&["dashboard"]));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn proc_identity_captures_tuple_and_detects_exit() {
@@ -1055,16 +1239,44 @@ mod tests {
         };
         let svc = argv_of(&["/x/hermes-agent", "gateway"]);
         // Different live pid + exact service argv: winner blocks.
-        assert!(live_record_wins_with(&winner, 1111, true, Some(&svc)));
+        assert!(live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&svc),
+            None,
+            None
+        ));
         // Prompt-shaped argv (service word at argv[2]) never blocks.
         let chatty = argv_of(&["/x/hermes-agent", "chat", "gateway"]);
-        assert!(!live_record_wins_with(&winner, 1111, true, Some(&chatty)));
+        assert!(!live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&chatty),
+            None,
+            None
+        ));
         // Dead record never blocks; own pid never blocks.
-        assert!(!live_record_wins_with(&winner, 1111, false, Some(&svc)));
-        assert!(!live_record_wins_with(&winner, 424242, true, Some(&svc)));
+        assert!(!live_record_wins_with(
+            &winner,
+            1111,
+            false,
+            Some(&svc),
+            None,
+            None
+        ));
+        assert!(!live_record_wins_with(
+            &winner,
+            424242,
+            true,
+            Some(&svc),
+            None,
+            None
+        ));
         // Unreadable argv: only a starttime-fingerprinted record
         // counts as a winner (legacy bare records do not).
-        assert!(live_record_wins_with(&winner, 1111, true, None));
+        assert!(live_record_wins_with(&winner, 1111, true, None, None, None));
         let legacy = PidRecord {
             pid: 424242,
             kind: GATEWAY_KIND.to_owned(),
@@ -1072,7 +1284,114 @@ mod tests {
             hermes_home: String::new(),
             argv: Vec::new(),
         };
-        assert!(!live_record_wins_with(&legacy, 1111, true, None));
+        assert!(!live_record_wins_with(
+            &legacy, 1111, true, None, None, None
+        ));
+    }
+
+    #[test]
+    fn live_record_winner_accepts_only_own_renamed_executable() {
+        let winner = PidRecord {
+            pid: 424242,
+            kind: GATEWAY_KIND.to_owned(),
+            start_time: Some(123),
+            hermes_home: "/h".to_owned(),
+            argv: argv_of(&["/srv/hermes-gw-renamed", "gateway"]),
+        };
+        let renamed = argv_of(&["/srv/hermes-gw-renamed", "gateway"]);
+        let own = Path::new("/srv/hermes-gw-renamed");
+        let other = Path::new("/srv/other-binary");
+        // Native alias needs no executable evidence.
+        assert!(live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&argv_of(&["/usr/local/bin/hermes", "gateway"])),
+            None,
+            None
+        ));
+        // Renamed: the live process's kernel exe must equal ours.
+        assert!(live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&renamed),
+            Some(own),
+            Some(own)
+        ));
+        assert!(!live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&renamed),
+            Some(other),
+            Some(own)
+        ));
+        // Either side unknown (our exe failed to canonicalise, or
+        // the live exe is unreadable) refuses the renamed alias.
+        assert!(!live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&renamed),
+            Some(own),
+            None
+        ));
+        assert!(!live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&renamed),
+            None,
+            Some(own)
+        ));
+        // Own executable, verb not in slot 1: never a winner.
+        assert!(!live_record_wins_with(
+            &winner,
+            1111,
+            true,
+            Some(&argv_of(&["/srv/hermes-gw-renamed", "chat", "gateway"])),
+            Some(own),
+            Some(own)
+        ));
+    }
+
+    #[test]
+    fn renamed_alias_refused_when_current_exe_unknown() {
+        let argv = argv_of(&["/srv/hermes-gw-renamed", "gateway"]);
+        let exe = canonical_test_exe();
+        assert!(renamed_service_proven(
+            &argv,
+            &SERVICE_ARGV1,
+            Some(&exe),
+            Some(&exe)
+        ));
+        assert!(!renamed_service_proven(
+            &argv,
+            &SERVICE_ARGV1,
+            Some(&exe),
+            None
+        ));
+        assert!(!renamed_service_proven(&argv, &SERVICE_ARGV1, None, None));
+        // The process's own executable resolves and canonicalises
+        // to the same path the identity comparison uses.
+        assert_eq!(canonical_current_exe(), Some(exe));
+    }
+
+    #[test]
+    fn deleted_marker_is_stripped_only_as_suffix() {
+        assert_eq!(
+            without_deleted_marker(Path::new("/opt/hermes (deleted)")),
+            PathBuf::from("/opt/hermes")
+        );
+        assert_eq!(
+            without_deleted_marker(Path::new("/opt/hermes")),
+            PathBuf::from("/opt/hermes")
+        );
+        assert_eq!(
+            without_deleted_marker(Path::new("/opt (deleted)/hermes")),
+            PathBuf::from("/opt (deleted)/hermes")
+        );
     }
 
     #[test]
