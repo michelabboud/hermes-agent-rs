@@ -249,6 +249,8 @@ impl AutoThreadState {
     }
 
     /// Thread id to parent channel id pairs, sorted (D7 scan scope).
+    /// Used only by the live-gated scanner.
+    #[cfg_attr(not(feature = "live-gateway"), allow(dead_code))]
     pub(crate) fn snapshot(&self) -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = self
             .threads
@@ -261,7 +263,8 @@ impl AutoThreadState {
     }
 
     /// Parent channel for a known thread id, resolving projected
-    /// seeds to the thread created for them.
+    /// seeds to the thread created for them. Used only by live-gated code.
+    #[cfg_attr(not(feature = "live-gateway"), allow(dead_code))]
     pub(crate) fn thread_parent(&self, channel_id: &str) -> Option<String> {
         if let Some(parent) = self.threads.get(channel_id) {
             return Some(parent.to_owned());
@@ -934,10 +937,7 @@ impl DiscordAdapter {
             .filter(|id| !id.is_empty())
             .ok_or_else(thread_failure)?;
         parse_snowflake(thread, "id").map_err(|_| thread_failure())?;
-        let is_thread = matches!(
-            value.get("type").and_then(Value::as_i64),
-            Some(10 | 11 | 12)
-        );
+        let is_thread = matches!(value.get("type").and_then(Value::as_i64), Some(10..=12));
         let parent_ok = value
             .get("parent_id")
             .and_then(Value::as_str)

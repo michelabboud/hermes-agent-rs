@@ -179,10 +179,10 @@ fn collect_string_options(options: &Value, out: &mut Vec<String>) {
             collect_string_options(nested, out);
             continue;
         }
-        if let Some(text) = option.get("value").and_then(Value::as_str) {
-            if !text.is_empty() {
-                out.push(text.to_owned());
-            }
+        if let Some(text) = option.get("value").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            out.push(text.to_owned());
         }
     }
 }
@@ -236,10 +236,10 @@ pub fn decode_interaction(
                 .ok_or_else(|| malformed("slash interaction has no data"))?;
             // Only chat-input commands (type 1) render as slash text;
             // user/message commands have no text form here.
-            if let Some(command_type) = data.get("type").and_then(Value::as_u64) {
-                if command_type != 1 {
-                    return Ok(None);
-                }
+            if let Some(command_type) = data.get("type").and_then(Value::as_u64)
+                && command_type != 1
+            {
+                return Ok(None);
             }
             let name = data
                 .get("name")
@@ -726,10 +726,9 @@ impl InteractionRegistry {
         let posted = self.noauth_request("POST", &path, &body).await;
         let outcome = match posted {
             Ok(done) if (200..300).contains(&done.status) => {
-                if deferring {
-                    if let Some(entry) = self.lock_state().entries.get_mut(interaction_id) {
-                        entry.defer_sent = true;
-                    }
+                if deferring && let Some(entry) = self.lock_state().entries.get_mut(interaction_id)
+                {
+                    entry.defer_sent = true;
                 }
                 if deferring {
                     AckOutcome::Acked
@@ -758,18 +757,17 @@ impl InteractionRegistry {
         if outcome != AckOutcome::Expired
             && claim.verdict == Some(true)
             && claim.kind == InteractionKind::Button
+            && let Some(receipt) = claim.receipt.as_deref()
         {
-            if let Some(receipt) = claim.receipt.as_deref() {
-                let retire_path = format!("channels/{}/messages/{}", claim.channel_id, receipt);
-                let _ = request_paced(
-                    self.bot.as_ref(),
-                    &self.bot_pacer,
-                    "PATCH",
-                    &retire_path,
-                    &retire_prompt_body(),
-                )
-                .await;
-            }
+            let retire_path = format!("channels/{}/messages/{}", claim.channel_id, receipt);
+            let _ = request_paced(
+                self.bot.as_ref(),
+                &self.bot_pacer,
+                "PATCH",
+                &retire_path,
+                &retire_prompt_body(),
+            )
+            .await;
         }
         outcome
     }

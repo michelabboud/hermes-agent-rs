@@ -430,7 +430,7 @@ impl SlackAdapter {
     /// Where the live connection is. `None` for standalone adapters
     /// without a live configuration.
     pub fn live_state(&self) -> Option<LiveState> {
-        self.inner.live_state.lock().expect("state lock").clone()
+        *self.inner.live_state.lock().expect("state lock")
     }
 
     fn set_state(&self, state: LiveState) {
@@ -1429,10 +1429,9 @@ impl SlackAdapter {
         let mut prompts = self.inner.prompt_texts.lock().expect("prompts lock");
         if prompts.len() >= PENDING_CAP
             && !prompts.contains_key(&(channel.to_owned(), prompt_ts.to_owned()))
+            && let Some(victim) = prompts.keys().next().cloned()
         {
-            if let Some(victim) = prompts.keys().next().cloned() {
-                prompts.remove(&victim);
-            }
+            prompts.remove(&victim);
         }
         prompts.insert((channel.to_owned(), prompt_ts.to_owned()), text.to_owned());
     }
@@ -1550,15 +1549,15 @@ fn bound_workspace(payload: &Value, live_team: &str) -> Option<bool> {
     if let Some(team) = team_str(payload, "team_id").or_else(|| team_str(payload, "team")) {
         candidates.push(team);
     }
-    if let Some(event) = payload.get("event") {
-        if let Some(team) = team_str(event, "team_id").or_else(|| team_str(event, "team")) {
-            candidates.push(team);
-        }
+    if let Some(event) = payload.get("event")
+        && let Some(team) = team_str(event, "team_id").or_else(|| team_str(event, "team"))
+    {
+        candidates.push(team);
     }
     if candidates.is_empty() {
         return None;
     }
-    Some(candidates.iter().any(|team| *team == live_team))
+    Some(candidates.contains(&live_team))
 }
 
 fn to_adapter_error(error: TransportError) -> AdapterError {

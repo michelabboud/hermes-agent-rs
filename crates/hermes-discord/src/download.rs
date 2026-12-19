@@ -394,21 +394,21 @@ pub(crate) async fn fetch(
         &lookup_attachment_url(transport, pacer, &channel_id, &message_id, &attachment_id).await?,
     )?;
     match attempt_cdn(client, &url, limit).await {
-        Attempt::Bytes(bytes, mime) => return Ok(finish(file, bytes, mime)),
+        Attempt::Bytes(bytes, mime) => Ok(finish(file, bytes, mime)),
         // An expired CDN signature answers 401/403/404/410: one fresh
         // metadata lookup is enough, then one retry, then the fixed
         // error either way.
-        Attempt::Refused(status) if matches!(status, 401 | 403 | 404 | 410) => {
+        Attempt::Refused(401 | 403 | 404 | 410) => {
             let url = check_cdn_url(
                 &lookup_attachment_url(transport, pacer, &channel_id, &message_id, &attachment_id)
                     .await?,
             )?;
             match attempt_cdn(client, &url, limit).await {
-                Attempt::Bytes(bytes, mime) => return Ok(finish(file, bytes, mime)),
-                _ => return Err(unavailable()),
+                Attempt::Bytes(bytes, mime) => Ok(finish(file, bytes, mime)),
+                _ => Err(unavailable()),
             }
         }
-        _ => return Err(unavailable()),
+        _ => Err(unavailable()),
     }
 }
 

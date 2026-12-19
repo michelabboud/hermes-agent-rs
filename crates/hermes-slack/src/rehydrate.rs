@@ -205,6 +205,9 @@ fn atomic_write_0600(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A missed message keyed by its parsed numeric `ts`.
+type Stamped<'a> = ((i64, i64), &'a (String, String));
+
 /// Messages strictly between the watermark and the incoming `ts`,
 /// sorted by numeric `ts`. `(message ts, text)` pairs with an
 /// unparseable `ts` or empty text never qualify; an unparseable
@@ -219,7 +222,7 @@ pub fn select_missed_context(
         return Vec::new();
     };
     let lower = watermark_ts.and_then(parse_slack_ts);
-    let mut missed: Vec<((i64, i64), &(String, String))> = messages
+    let mut missed: Vec<Stamped<'_>> = messages
         .iter()
         .filter_map(|pair| {
             if pair.1.is_empty() {
@@ -544,11 +547,11 @@ mod tests {
                 {"type": "message", "user": "U1", "text": "current", "ts": "4.000001"},
             ],
         })));
-        let mut root_cache = Mutex::new(RootLookupCache::new());
+        let root_cache = Mutex::new(RootLookupCache::new());
         let watermark = watermarks.watermark("C1", "1.000001");
         let outcome = hydrate_thread_text(
             fake.as_ref() as &dyn SlackTransport,
-            &mut root_cache,
+            &root_cache,
             "C1",
             "1.000001",
             watermark.as_deref(),
@@ -603,10 +606,10 @@ mod tests {
         // through verbatim with one fixed diagnostic.
         let fake = Arc::new(FakeTransport::new());
         fake.queue_api_result(Err(TransportError::Api("missing_scope".to_owned())));
-        let mut root_cache = Mutex::new(RootLookupCache::new());
+        let root_cache = Mutex::new(RootLookupCache::new());
         let outcome = hydrate_thread_text(
             fake.as_ref() as &dyn SlackTransport,
-            &mut root_cache,
+            &root_cache,
             "C1",
             "1.000001",
             Some("2.000001"),
@@ -635,10 +638,10 @@ mod tests {
             ],
         })));
         fake.queue_api_result(Err(TransportError::Api("thread_not_found".to_owned())));
-        let mut root_cache = Mutex::new(RootLookupCache::new());
+        let root_cache = Mutex::new(RootLookupCache::new());
         let outcome = hydrate_thread_text(
             fake.as_ref() as &dyn SlackTransport,
-            &mut root_cache,
+            &root_cache,
             "C1",
             "1.000001",
             None,
@@ -660,7 +663,7 @@ mod tests {
         // cache: three calls total, no second history fetch.
         let outcome = hydrate_thread_text(
             fake.as_ref() as &dyn SlackTransport,
-            &mut root_cache,
+            &root_cache,
             "C1",
             "1.000001",
             None,

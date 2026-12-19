@@ -609,12 +609,11 @@ async fn slash_hermes_maps_command_and_free_text() {
         "capability URL must not persist in the event: {serialized}"
     );
     adapter.settled(&event.event_id, true).await;
-    assert_eq!(
+    assert!(
         tokio::time::timeout(Duration::from_secs(5), settled)
             .await
             .expect("settlement within timeout")
-            .expect("settlement channel open"),
-        true
+            .expect("settlement channel open")
     );
     fake.queue_api_result(Ok(serde_json::json!({
         "ok": true,
@@ -640,12 +639,11 @@ async fn slash_hermes_maps_command_and_free_text() {
     );
     assert!(!adapter.private_reply(&event));
     adapter.settled(&event.event_id, true).await;
-    assert_eq!(
+    assert!(
         tokio::time::timeout(Duration::from_secs(5), settled)
             .await
             .expect("settlement within timeout")
-            .expect("settlement channel open"),
-        true
+            .expect("settlement channel open")
     );
     adapter
         .send_for(&event, &outbound("C1", "public answer", None))
@@ -716,12 +714,11 @@ async fn block_action_preserves_actor_and_receipt() {
         "capability URL must not persist in the event: {serialized}"
     );
     adapter.settled(&event.event_id, true).await;
-    assert_eq!(
+    assert!(
         tokio::time::timeout(Duration::from_secs(5), settled)
             .await
             .expect("settlement within timeout")
-            .expect("settlement channel open"),
-        true
+            .expect("settlement channel open")
     );
     adapter.shutdown().await;
 }
