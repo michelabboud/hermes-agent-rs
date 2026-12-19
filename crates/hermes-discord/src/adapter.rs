@@ -366,7 +366,7 @@ impl DiscordAdapter {
                         || raw_content.contains(&format!("<@!{bot}>"))
                 });
                 let addressed = if known_thread && self.routing.thread_require_mention {
-                    explicit_tag || free
+                    !self.routing.require_mention || explicit_tag || free
                 } else if known_thread {
                     true
                 } else {
@@ -1955,6 +1955,32 @@ mod tests {
             gated.is_none(),
             "reply ping / quoted tag alone must not address the bot"
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_mention_gate_exempts_known_threads() {
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting {
+            require_mention: false,
+            thread_require_mention: true,
+            ..DiscordRouting::default()
+        });
+        let value = json!({
+            "id": "43",
+            "channel_id": "20",
+            "guild_id": "7",
+            "author": {"id": "30", "username": "someone", "bot": false},
+            "content": "no tag here",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "type": 0,
+        });
+        let event = adapter
+            .ingest_message(&value, Some("10"), true)
+            .await
+            .expect("ingest ok")
+            .expect("disabled mention gate still addresses known threads");
+        assert!(event.addressed);
+        assert_eq!(event.route.thread.as_deref(), Some("20"));
     }
 
     #[tokio::test]
