@@ -45,6 +45,17 @@
 //! "do not ask me again" for a command is kept under its own scope, which
 //! no tool approval reads or writes ([`remember_slash`]).
 //!
+//! A change of the profile's memory or skills ([`WriteArea`]) is a kind of
+//! its own too. It waits in the same list and is bound the same way, but
+//! only its own commands answer it, by id: [`Requests::writes`] lists an
+//! actor's and [`Requests::settle_writes`] answers them. A plain `/approve`,
+//! a `/deny` and every button pass it by, because none of them says that a
+//! lasting change is meant. An approval covers the one waiting call: no grant
+//! is read or stored for a write, and an answer carries no path or content,
+//! so the call that runs is the one the gate held. What people see is built
+//! from that call's arguments alone, redacted and cut to length; no file of
+//! the profile is read for it.
+//!
 //! The prompt shows the tool name, the action with secrets redacted, the
 //! classifier's reason and the reply choices. An action that cannot be
 //! shown in full and as it is (unknown tool, invisible or control
@@ -66,7 +77,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::commands;
-use crate::delivery::Outbox;
+use crate::delivery::{Outbox, Part};
 
 /// Grant scope of `/approve always`; a session grant uses the session id.
 pub const ALWAYS_SCOPE: &str = "always";
@@ -96,6 +107,22 @@ const CODE_FENCE: &str = "```";
 pub const UNSHOWABLE_LABEL: &str = "the action cannot be shown safely in chat for approval";
 /// Denial label when the approval prompt could not be delivered.
 pub const UNDELIVERED_LABEL: &str = "the approval prompt could not be delivered to the chat";
+/// The tool that changes the profile's memory.
+const MEMORY_TOOL: &str = "memory";
+/// Longest change to a skill a review shows, in characters.
+const SKILL_DIFF_MAX_CHARS: usize = SUMMARY_MAX_CHARS;
+/// Longest change to the memory a review shows, in characters. A whole
+/// memory file would fit in [`SUMMARY_MAX_CHARS`], and a review may be read
+/// by a group.
+const MEMORY_DIFF_MAX_CHARS: usize = 600;
+/// Longest one-line account of a write.
+const GIST_MAX_CHARS: usize = 200;
+/// Longest name or path in such an account.
+const GIST_NAME_MAX_CHARS: usize = 64;
+/// Length of a write's id, which people type.
+const WRITE_ID_CHARS: usize = 8;
+/// First segment of the obligation a write's prompt is delivered as.
+const WRITE_SEGMENT: &str = "write";
 /// Longest tool name echoed into a log line.
 const LOG_NAME_MAX_CHARS: usize = 64;
 
@@ -226,11 +253,70 @@ enum Answer {
     Deny(Option<String>),
 }
 
+/// What a write that needs a review changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteArea {
+    /// The profile's memory, reviewed with `/memory`.
+    Memory,
+    /// The profile's skills, reviewed with `/skills`.
+    Skills,
+}
+
+impl WriteArea {
+    /// The command that reviews it, which is also its settings section.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Skills => "skills",
+        }
+    }
+
+    /// The area `tool` writes to, if it is one that does.
+    fn of(tool: &str) -> Option<Self> {
+        match tool {
+            MEMORY_TOOL => Some(Self::Memory),
+            hermes_tools::SKILL_MANAGE_NAME => Some(Self::Skills),
+            _ => None,
+        }
+    }
+}
+
+/// A write waiting for its actor's review, as it may be shown in a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWrite {
+    /// The id the review commands take.
+    pub id: String,
+    /// What it does, on one line and without markup.
+    pub summary: String,
+    /// The change, redacted and cut to length. It holds no code fence, so it
+    /// can be shown inside one.
+    pub diff: String,
+}
+
+/// What [`Requests::settle_writes`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Writes whose waiting call received the answer.
+    pub count: usize,
+    /// Writes whose call had stopped waiting. Nothing became of those.
+    pub stale: usize,
+}
+
+/// The reviewable side of a write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Review {
+    area: WriteArea,
+    summary: String,
+    diff: String,
+}
+
 /// One pending request: where it was asked, the exact call it is for,
 /// and the channel to the waiting call.
 struct Binding {
     at: Snapshot,
     fingerprint: String,
+    /// Set for a write, which only its review commands may answer.
+    review: Option<Review>,
     /// The provider's id of the delivered prompt, once known. A button
     /// press is accepted only on this message.
     message: Option<String>,
@@ -474,7 +560,12 @@ impl Requests {
             return Slash::Absent;
         };
         let fresh = slash[index].fresh(at, now);
-        let contested = shared && self.lock().iter().any(|(_, b)| b.at.matches(at));
+        // A write is not answered by anything that answers a confirmation.
+        let contested = shared
+            && self
+                .lock()
+                .iter()
+                .any(|(_, b)| b.review.is_none() && b.at.matches(at));
         match (fresh, contested) {
             (true, true) => Slash::Ambiguous,
             (true, false) => Slash::Taken(slash.remove(index)),
@@ -490,7 +581,8 @@ impl Requests {
     ///
     /// Under one lock: select the actor's requests whose K, session,
     /// generation and actor all equal `at` (the oldest, or all of them
-    /// with `all`), remove them, and hand each its answer. A request
+    /// with `all`), remove them, and hand each its answer. A write is not
+    /// among them ([`Self::settle_writes`]). A request
     /// whose waiting call is already gone is stale: the answer is spent
     /// on it, never moved to another request, and nothing is granted.
     /// After the lock is released, a session or always approval is
@@ -573,7 +665,8 @@ impl Requests {
             let mut index = 0;
             while index < bindings.len() {
                 let (id, binding) = &bindings[index];
-                let hit = binding.at.matches(at)
+                let hit = binding.review.is_none()
+                    & binding.at.matches(at)
                     & target.is_none_or(|target| {
                         let id = ct_eq(id, target.id);
                         let message = binding
@@ -637,6 +730,94 @@ impl Requests {
         }
     }
 
+    /// The writes to `area` the user at `at` may review, oldest first.
+    pub fn writes(&self, at: &Snapshot, area: WriteArea) -> Vec<PendingWrite> {
+        self.lock()
+            .iter()
+            .filter(|(_, binding)| binding.at.matches(at) && !binding.reply.is_closed())
+            .filter_map(|(id, binding)| {
+                let review = binding.review.as_ref().filter(|r| r.area == area)?;
+                Some(PendingWrite {
+                    id: id.clone(),
+                    summary: review.summary.clone(),
+                    diff: review.diff.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Let the writes to `area` of the user at `at` go ahead, or refuse
+    /// them: the one named `id`, or all of them.
+    ///
+    /// As in [`Self::resolve`], everything is checked and answered under one
+    /// lock, and an answered write is gone from the list, so each waiting
+    /// call hears at most one answer. Nothing is granted for later. Whether
+    /// the user may approve a write at all is for the caller to check.
+    pub fn settle_writes(
+        &self,
+        at: &Snapshot,
+        area: WriteArea,
+        id: Option<&str>,
+        approve: bool,
+    ) -> Settled {
+        let mut settled = Settled::default();
+        let mut bindings = self.lock();
+        let (chosen, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *bindings)
+            .into_iter()
+            .partition(|(candidate, binding)| {
+                binding.review.as_ref().is_some_and(|r| r.area == area)
+                    && binding.at.matches(at)
+                    && id.is_none_or(|id| ct_eq(candidate, id))
+            });
+        *bindings = kept;
+        for (_, binding) in chosen {
+            let answer = if approve {
+                Answer::Approve
+            } else {
+                Answer::Deny(None)
+            };
+            match binding.reply.send(answer) {
+                Ok(()) => settled.count += 1,
+                Err(_) => settled.stale += 1,
+            }
+        }
+        settled
+    }
+
+    /// Register a write for `at`; returns an id short enough to type, which
+    /// no other pending request has, and the receiving end of its answer
+    /// channel.
+    fn register_write(
+        &self,
+        at: Snapshot,
+        fingerprint: String,
+        review: Review,
+    ) -> (String, oneshot::Receiver<Answer>) {
+        let (reply, answer) = oneshot::channel();
+        let mut bindings = self.lock();
+        let id = loop {
+            let id: String = SessionId::fresh()
+                .as_str()
+                .chars()
+                .take(WRITE_ID_CHARS)
+                .collect();
+            if bindings.iter().all(|(taken, _)| *taken != id) {
+                break id;
+            }
+        };
+        bindings.push((
+            id.clone(),
+            Binding {
+                at,
+                fingerprint,
+                review: Some(review),
+                message: None,
+                reply,
+            },
+        ));
+        (id, answer)
+    }
+
     /// Register a request for `at` and the call `fingerprint`; returns
     /// its fresh id and the receiving end of its answer channel.
     fn register(&self, at: Snapshot, fingerprint: String) -> (String, oneshot::Receiver<Answer>) {
@@ -647,6 +828,7 @@ impl Requests {
             Binding {
                 at,
                 fingerprint,
+                review: None,
                 message: None,
                 reply,
             },
@@ -853,6 +1035,51 @@ impl PromptGate {
         }
     }
 
+    /// Hold `call`, a write to the profile's memory or skills, until its
+    /// actor reviews it. The chat is told that it waits, as plain text: a
+    /// button would be answered by [`Requests::press`], which no write is.
+    async fn review(&self, call: &ToolCall, review: Review) -> bool {
+        let (id, answer) =
+            self.requests
+                .register_write(self.at.clone(), fingerprint(call), review.clone());
+        let _registered = Registered {
+            requests: &self.requests,
+            id: id.clone(),
+        };
+        let text = review_text(&id, &review);
+        // The short id may have been used before; an obligation may not.
+        let obligation = format!("{WRITE_SEGMENT}:{}", SessionId::fresh());
+        let sent = self
+            .outbox
+            .send(
+                &self.platform,
+                &self.route,
+                &obligation,
+                None,
+                Part::Text(text),
+            )
+            .await;
+        if let Err(error) = sent {
+            eprintln!(
+                "hermes-daemon approvals: the review prompt was not delivered ({error}); denied"
+            );
+            self.denial().refusal = Some(UNDELIVERED_LABEL);
+            return false;
+        }
+        // A dropped sender (stopped, reset, drained) is a refusal as well.
+        matches!(answer.await, Ok(Answer::Approve))
+    }
+
+    /// The refusal of a call that cannot be shown.
+    fn unshowable(&self, call: &ToolCall) -> bool {
+        eprintln!(
+            "hermes-daemon approvals: a '{}' call cannot be shown safely; denied without a prompt",
+            log_name(&call.name)
+        );
+        self.denial().refusal = Some(UNSHOWABLE_LABEL);
+        false
+    }
+
     /// Same recovery as [`Requests::lock`]: the state is two plain
     /// fields, always written whole.
     fn denial(&self) -> MutexGuard<'_, Denial> {
@@ -864,14 +1091,14 @@ impl PromptGate {
 impl ChatGate for PromptGate {
     async fn ask(&self, call: &ToolCall, reason: &str) -> bool {
         *self.denial() = Denial::default();
+        if let Some(area) = WriteArea::of(&call.name) {
+            return match describe_write(area, &call.arguments, &self.scanner) {
+                Some(review) => self.review(call, review).await,
+                None => self.unshowable(call),
+            };
+        }
         let Some(action) = describe(call, &self.scanner) else {
-            eprintln!(
-                "hermes-daemon approvals: a '{}' call cannot be shown safely; denied without a \
-                 prompt",
-                log_name(&call.name)
-            );
-            self.denial().refusal = Some(UNSHOWABLE_LABEL);
-            return false;
+            return self.unshowable(call);
         };
         let fingerprint = fingerprint(call);
         if self.already_granted(&fingerprint).await {
@@ -1018,6 +1245,258 @@ fn describe(call: &ToolCall, scanner: &RegexSecretScanner) -> Option<String> {
     Some(body)
 }
 
+/// The text arguments of one write, read as the tool reads them: `null` is
+/// absent, and anything else that is not text makes the call unusable.
+struct Fields<'a>(&'a serde_json::Map<String, Value>);
+
+impl<'a> Fields<'a> {
+    /// `object`, unless it carries something other than `known` fields or
+    /// text where text belongs (`flag` is the one that is a boolean).
+    fn new(object: &'a Value, known: &[&str], flag: &str) -> Option<Self> {
+        let map = object.as_object()?;
+        let usable = map.iter().all(|(key, value)| {
+            known.contains(&key.as_str())
+                && (value.is_null()
+                    || if key == flag {
+                        value.is_boolean()
+                    } else {
+                        value.is_string()
+                    })
+        });
+        usable.then_some(Self(map))
+    }
+
+    fn text(&self, key: &str) -> Option<&'a str> {
+        self.0.get(key).and_then(Value::as_str)
+    }
+
+    /// The text of a field the action cannot do without.
+    fn filled(&self, key: &str) -> Option<&'a str> {
+        self.text(key).filter(|text| !text.trim().is_empty())
+    }
+}
+
+/// What a reviewer sees of a write: one line and a diff, or `None` when the
+/// call is not one the tool would carry out, so that nobody is asked about a
+/// change other than the one that would be made.
+fn describe_write(area: WriteArea, args: &Value, scanner: &RegexSecretScanner) -> Option<Review> {
+    let (changes, limit) = match area {
+        WriteArea::Memory => (vec![memory_change(args, scanner)?], MEMORY_DIFF_MAX_CHARS),
+        WriteArea::Skills => (skill_changes(args, scanner)?, SKILL_DIFF_MAX_CHARS),
+    };
+    let gists: Vec<&str> = changes.iter().map(|(gist, _)| gist.as_str()).collect();
+    let mut diff: Vec<&str> = changes.iter().map(|(_, diff)| diff.as_str()).collect();
+    let summary = match gists.as_slice() {
+        [] => return None,
+        [only] => (*only).to_owned(),
+        several => {
+            // All of them come before the text of any, so that a long first
+            // change does not push a later one out of sight.
+            diff.splice(0..0, several.iter().copied().chain([""]));
+            format!("{} changes: {}", several.len(), several.join("; "))
+        }
+    };
+    Some(Review {
+        area,
+        summary: cut(&summary, GIST_MAX_CHARS),
+        diff: cut_diff(&diff.join("\n"), limit),
+    })
+}
+
+/// The gist and the diff of a `memory` call.
+fn memory_change(args: &Value, scanner: &RegexSecretScanner) -> Option<(String, String)> {
+    let fields = Fields::new(args, &["action", "target", "content", "old_text"], "")?;
+    let about = match fields.text("target") {
+        None | Some("memory") => "the notes",
+        Some("user") => "the user profile",
+        Some(_) => return None,
+    };
+    let (verb, old, new) = match fields.text("action")? {
+        "add" => ("add to", None, Some(fields.filled("content")?)),
+        "remove" => ("remove from", Some(fields.filled("old_text")?), None),
+        "patch" => (
+            "change in",
+            Some(fields.filled("old_text")?),
+            Some(fields.filled("content")?),
+        ),
+        _ => return None,
+    };
+    let excerpt = gist(new.or(old)?, GIST_NAME_MAX_CHARS, scanner);
+    Some((
+        format!("{verb} {about}: {excerpt}"),
+        diff_text(old, new, scanner),
+    ))
+}
+
+/// The gist and the diff of each operation of a `skill_manage` call.
+fn skill_changes(args: &Value, scanner: &RegexSecretScanner) -> Option<Vec<(String, String)>> {
+    match args.get("operations") {
+        None => Some(vec![skill_change(args, None, scanner)?]),
+        Some(Value::Array(operations)) => operations
+            .iter()
+            .map(|operation| {
+                let inherited = args.get("name").and_then(Value::as_str);
+                skill_change(operation, inherited, scanner)
+            })
+            .collect(),
+        Some(_) => None,
+    }
+}
+
+fn skill_change(
+    operation: &Value,
+    inherited: Option<&str>,
+    scanner: &RegexSecretScanner,
+) -> Option<(String, String)> {
+    const KNOWN: [&str; 10] = [
+        "action",
+        "name",
+        "content",
+        "category",
+        "file_path",
+        "file_content",
+        "old_string",
+        "new_string",
+        "replace_all",
+        "absorbed_into",
+    ];
+    let fields = Fields::new(operation, &KNOWN, "replace_all")?;
+    let short = |text: &str| gist(text, GIST_NAME_MAX_CHARS, scanner);
+    let name = short(
+        fields
+            .filled("name")
+            .or(inherited.filter(|name| !name.trim().is_empty()))?,
+    );
+    let into = |key: &str, what: &str| {
+        fields
+            .filled(key)
+            .map(|text| format!(" {what} '{}'", short(text)))
+            .unwrap_or_default()
+    };
+    let (gist, old, new) = match fields.text("action")? {
+        verb @ ("create" | "edit") => {
+            let content = fields.filled("content")?;
+            let verb = if verb == "create" {
+                "create"
+            } else {
+                "rewrite"
+            };
+            let size = content.chars().count();
+            let place = into("category", "in category");
+            let gist = format!("{verb} '{name}'{place} ({size} characters)");
+            (gist, None, Some(content))
+        }
+        "patch" => {
+            let (old, new) = (fields.filled("old_string")?, fields.text("new_string")?);
+            let file = fields
+                .filled("file_path")
+                .map_or_else(|| "SKILL.md".to_owned(), short);
+            let every = match operation.get("replace_all") {
+                Some(Value::Bool(true)) => ", every occurrence",
+                _ => "",
+            };
+            let (added, removed) = (new.lines().count(), old.lines().count());
+            let gist = format!("patch '{name}' {file} (+{added}/-{removed} lines{every})");
+            (gist, Some(old), Some(new))
+        }
+        "write_file" => {
+            let file = short(fields.filled("file_path")?);
+            let content = fields.text("file_content")?;
+            let size = content.chars().count();
+            let gist = format!("write {file} in '{name}' ({size} characters)");
+            (gist, None, Some(content))
+        }
+        "remove_file" => {
+            let file = short(fields.filled("file_path")?);
+            (format!("remove {file} from '{name}'"), None, None)
+        }
+        "delete" => {
+            let into = into("absorbed_into", "absorbed into");
+            (format!("delete skill '{name}'{into}"), None, None)
+        }
+        _ => return None,
+    };
+    let body = diff_text(old, new, scanner);
+    let diff = if body.is_empty() {
+        gist.clone()
+    } else {
+        format!("{gist}\n{body}")
+    };
+    Some((gist, diff))
+}
+
+/// `old` as removed lines and `new` as added ones. Secrets are redacted
+/// before anything else, so that no later step can cut one in two.
+fn diff_text(old: Option<&str>, new: Option<&str>, scanner: &RegexSecretScanner) -> String {
+    let mut lines = Vec::new();
+    for (sign, text) in [('-', old), ('+', new)] {
+        let text = visible(&scanner.redact_text(text.unwrap_or_default()));
+        lines.extend(text.lines().map(|line| format!("{sign} {line}")));
+    }
+    lines.join("\n")
+}
+
+/// `text` with nothing in it that hides, reorders or closes a code fence:
+/// such characters are spelled out, and a fence is loosened.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        if is_invisible(c) || (c.is_control() && c != '\n' && c != '\t') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out.replace(CODE_FENCE, "` ` `")
+}
+
+/// Model-supplied text on one line of at most `max` characters, redacted
+/// and without the characters that would make it markup.
+fn gist(text: &str, max: usize, scanner: &RegexSecretScanner) -> String {
+    let text: String = visible(&scanner.redact_text(text))
+        .chars()
+        .filter_map(|c| match c {
+            '`' => Some('\''),
+            '[' => Some('('),
+            ']' => Some(')'),
+            '*' => None,
+            c => Some(c),
+        })
+        .collect();
+    cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+/// At most `max` characters of `text`, marked when it is longer.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// At most `max` characters of a diff, saying how much is left out.
+fn cut_diff(diff: &str, max: usize) -> String {
+    match diff.char_indices().nth(max) {
+        Some((end, _)) => format!(
+            "{}\n… {} more characters are not shown",
+            &diff[..end],
+            diff[end..].chars().count()
+        ),
+        None => diff.to_owned(),
+    }
+}
+
+/// What a chat is told when write `id` waits.
+fn review_text(id: &str, review: &Review) -> String {
+    let area = review.area.name();
+    format!(
+        "📝 Hermes wants to change its {area} and needs your OK\n\
+         • `{id}` — {}\n\n\
+         `/{area} diff {id}` · `/{area} approve {id}` (operators only) · `/{area} reject {id}`",
+        review.summary
+    )
+}
+
 /// `text` as a prompt can show it: nonblank, within
 /// [`SUMMARY_MAX_CHARS`], no code fence, no invisible characters, and no
 /// control characters but newline and tab (CRLF is folded to LF).
@@ -1146,6 +1625,7 @@ mod tests {
         OutboundMessage, PlatformAdapter, ReceiptId, Route,
     };
     use hermes_store::messaging::Mailbox;
+    use serde_json::json;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -1862,6 +2342,202 @@ mod tests {
     }
 
     /// A callback event from `actor` on bot message `message`.
+    fn write(tool: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            name: tool.to_owned(),
+            arguments,
+        }
+    }
+
+    /// A write is answered by its own commands alone, once, and an approval
+    /// of it covers nothing else.
+    #[tokio::test]
+    async fn approval_writes_are_their_own_kind() {
+        let rig = rig();
+        let here = at(&key("7"), "s1", 1, "42");
+        let gate = gate(&rig, "7", &here);
+        let fact = write("memory", json!({ "action": "add", "content": "likes tea" }));
+        // A grant from before the review existed, or for anything else,
+        // does not let a write through.
+        for scope in [ALWAYS_SCOPE, "s1"] {
+            rig.mailbox
+                .grant(&here.k, "42", &fingerprint(&fact), scope)
+                .unwrap();
+        }
+        let waiting = ask(&gate, fact.clone());
+        pending(&rig, 1).await;
+        sent(&rig, 1).await;
+        assert!(
+            rig.stub.approvals.lock().unwrap().is_empty(),
+            "no buttons on a write"
+        );
+
+        let writes = rig.requests.writes(&here, WriteArea::Memory);
+        assert_eq!(writes.len(), 1);
+        let id = writes[0].id.clone();
+        assert!(prompts(&rig)[0].1.contains(&id), "{:?}", prompts(&rig));
+        assert_eq!(rig.requests.writes(&here, WriteArea::Skills), []);
+
+        for text in ["/approve", "/approve all always", "/deny", "/deny all"] {
+            assert_eq!(say(&rig, &here, text).await.count, 0, "{text}");
+        }
+        let data = callback_data(Choice::Once, &id).unwrap();
+        let event = press_event(Some("r1"), "42", "q1", &data);
+        let pressed = press(&rig, &here, &event).await.unwrap();
+        assert_eq!(pressed.resolution.count, 0);
+
+        // Every part of the snapshot counts, and so does the area.
+        let settle =
+            |at: &Snapshot, area, id: Option<&str>| rig.requests.settle_writes(at, area, id, true);
+        for other in [
+            at(&key("8"), "s1", 1, "42"),
+            at(&key("7"), "s2", 1, "42"),
+            at(&key("7"), "s1", 2, "42"),
+            at(&key("7"), "s1", 1, "43"),
+        ] {
+            assert_eq!(rig.requests.writes(&other, WriteArea::Memory), []);
+            assert_eq!(settle(&other, WriteArea::Memory, None), Settled::default());
+        }
+        assert_eq!(settle(&here, WriteArea::Skills, None), Settled::default());
+        assert_eq!(
+            settle(&here, WriteArea::Memory, Some("0")),
+            Settled::default()
+        );
+        assert_eq!(rig.requests.pending(), 1);
+
+        // A slash confirmation is not held up by it.
+        rig.requests.ask_slash(confirmation(&here, 0));
+        let taken = rig.requests.take_slash(&here, 0, true, |_| true);
+        assert!(matches!(taken, Slash::Taken(_)), "{taken:?}");
+
+        let one = Settled { count: 1, stale: 0 };
+        assert_eq!(settle(&here, WriteArea::Memory, Some(&id)), one);
+        assert_eq!(
+            settle(&here, WriteArea::Memory, Some(&id)),
+            Settled::default()
+        );
+        assert!(outcome(waiting).await);
+
+        // A shell call beside it is not answered by the write's command, and
+        // a reset ends both.
+        let shell = ask(&gate, terminal("rm -rf /tmp/x"));
+        pending(&rig, 1).await;
+        assert_eq!(settle(&here, WriteArea::Memory, None), Settled::default());
+        let gate = self::gate(&rig, "7", &here);
+        let again = ask(&gate, fact);
+        pending(&rig, 2).await;
+        assert_eq!(rig.requests.reset(&here.k), 2);
+        assert!(!outcome(shell).await);
+        assert!(!outcome(again).await);
+    }
+
+    #[tokio::test]
+    async fn approval_write_that_stopped_waiting_is_stale() {
+        let rig = rig();
+        let here = at(&key("7"), "s1", 1, "42");
+        let review = Review {
+            area: WriteArea::Memory,
+            summary: "add".to_owned(),
+            diff: "+ x".to_owned(),
+        };
+        let (id, answer) = rig
+            .requests
+            .register_write(here.clone(), "f".to_owned(), review);
+        assert_eq!(id.chars().count(), WRITE_ID_CHARS);
+        drop(answer);
+        assert_eq!(rig.requests.writes(&here, WriteArea::Memory), []);
+        let settled = rig
+            .requests
+            .settle_writes(&here, WriteArea::Memory, Some(&id), true);
+        assert_eq!(settled, Settled { count: 0, stale: 1 });
+
+        // A prompt nobody got is a refusal.
+        rig.stub.refuse.store(true, Ordering::SeqCst);
+        let gate = gate(&rig, "7", &here);
+        let fact = write("memory", json!({ "action": "add", "content": "x" }));
+        assert!(!outcome(ask(&gate, fact)).await);
+        assert_eq!(gate.denial_reason().as_deref(), Some(UNDELIVERED_LABEL));
+        assert_eq!(rig.requests.pending(), 0);
+    }
+
+    #[test]
+    fn approval_write_descriptions() {
+        let scanner = RegexSecretScanner::new();
+        let skills = |args: Value| describe_write(WriteArea::Skills, &args, &scanner);
+        let memory = |args: Value| describe_write(WriteArea::Memory, &args, &scanner);
+
+        let patch = skills(json!({
+            "action": "patch", "name": "tea", "old_string": "two\nthree", "new_string": "five",
+            "replace_all": true, "category": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            patch.summary,
+            "patch 'tea' SKILL.md (+1/-2 lines, every occurrence)"
+        );
+        assert_eq!(
+            patch.diff,
+            format!("{}\n- two\n- three\n+ five", patch.summary)
+        );
+        let batch = skills(json!({ "name": "tea", "operations": [
+            { "action": "write_file", "file_path": "scripts/a.sh", "file_content": "ls\u{202e}" },
+            { "action": "remove_file", "file_path": "scripts/b.sh" },
+            { "action": "delete", "name": "old`[x](y)*", "absorbed_into": "tea" },
+        ] }))
+        .unwrap();
+        assert_eq!(
+            batch.summary,
+            "3 changes: write scripts/a.sh in 'tea' (3 characters); remove scripts/b.sh from \
+             'tea'; delete skill 'old'(x)(y)' absorbed into 'tea'"
+        );
+        assert!(batch.diff.contains("+ ls\\u{202e}\n"), "{}", batch.diff);
+        // A long first change does not hide the one after it.
+        let hiding = skills(json!({ "operations": [
+            { "action": "create", "name": "a", "content": "y".repeat(SKILL_DIFF_MAX_CHARS) },
+            { "action": "delete", "name": "precious" },
+        ] }))
+        .unwrap();
+        assert!(hiding.diff.contains("delete skill 'precious'"));
+        let change = memory(json!({
+            "action": "patch", "target": "user", "old_text": "tea", "content": "coffee",
+        }))
+        .unwrap();
+        assert_eq!(change.summary, "change in the user profile: coffee");
+        assert_eq!(change.diff, "- tea\n+ coffee");
+        let long = skills(json!({
+            "action": "create", "name": "x", "content": "y".repeat(SKILL_DIFF_MAX_CHARS + 50),
+        }))
+        .unwrap();
+        assert!(long.diff.ends_with("more characters are not shown"));
+        assert!(long.diff.chars().count() < SKILL_DIFF_MAX_CHARS + 60);
+
+        // Nobody is asked about a call the tool would not carry out, or one
+        // that holds something the review does not show.
+        for args in [
+            json!({}),
+            json!("delete"),
+            json!({ "action": "erase", "name": "tea" }),
+            json!({ "action": "delete" }),
+            json!({ "action": "delete", "name": 7 }),
+            json!({ "action": "delete", "name": "tea", "force": true }),
+            json!({ "action": "create", "name": "tea" }),
+            json!({ "operations": [] }),
+            json!({ "operations": "delete" }),
+            json!({ "operations": [{ "action": "delete", "name": "a" }, { "action": "x" }] }),
+        ] {
+            assert_eq!(skills(args.clone()), None, "{args}");
+        }
+        for args in [
+            json!({ "action": "add" }),
+            json!({ "action": "add", "content": " " }),
+            json!({ "action": "add", "content": "x", "target": "other" }),
+            json!({ "action": "patch", "content": "x" }),
+            json!({ "action": "add", "content": "x", "path": "/etc/passwd" }),
+        ] {
+            assert_eq!(memory(args.clone()), None, "{args}");
+        }
+    }
+
     fn press_event(message: Option<&str>, actor: &str, query: &str, data: &str) -> Event {
         Event {
             msg: InboundMessage {
