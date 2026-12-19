@@ -8,7 +8,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::messaging::{Download, Event, Kind, Limits, RemoteFile, Route};
+use crate::messaging::{
+    Choice, Download, Event, Kind, Limits, LiveState, RemoteFile, Route, approval_choices,
+};
 
 /// Provider acknowledgement for one delivered message.
 pub type ReceiptId = String;
@@ -322,16 +324,30 @@ pub trait PlatformAdapter: Send + Sync {
 
     /// Send an approval prompt for request `id` to `route`. The prompt
     /// carries `msg.text` and, where the platform has them, one action
-    /// control per choice, each tied to `id`. Default: no controls, the
-    /// same as [`Self::send_to`], so the human answers with the text
-    /// command.
+    /// control per choice, each tied to `id`. Default: the controls of
+    /// [`approval_choices`] through [`Self::send_choices`], which takes no
+    /// message to reply to. Only where that is unsupported, and so nothing
+    /// was sent, the text alone goes out with [`Self::send_to`] and the
+    /// human answers with the text command.
     async fn approval_to(
         &self,
         route: &Route,
         msg: &OutboundMessage,
-        _id: &str,
+        id: &str,
     ) -> Result<ReceiptId, AdapterError> {
-        self.send_to(route, msg).await
+        if route.chat != msg.chat_id {
+            return Err(AdapterError::unsupported(self.platform(), "approval_to"));
+        }
+        let Some(choices) = approval_choices(id) else {
+            return Err(AdapterError::Malformed {
+                platform: self.platform().to_owned(),
+                detail: "the approval request id cannot ride in a control".to_owned(),
+            });
+        };
+        match self.send_choices(route, &msg.text, &choices).await {
+            Err(AdapterError::Unsupported { .. }) => self.send_to(route, msg).await,
+            sent => sent,
+        }
     }
 
     /// Send `msg` to `route` as a document, never as a photo, video or
@@ -403,6 +419,62 @@ pub trait PlatformAdapter: Send + Sync {
     /// Default: inert, for transports without a provider
     /// acknowledgment. [`Self::shutdown`] remains unchanged.
     async fn settled(&self, _event_id: &str, _accepted: bool) {}
+
+    /// Choose the conversation an admitted event belongs to, before it is
+    /// stored. Only `event.route` may change, and of it neither the chat nor
+    /// whether it is a direct message: the sender was admitted to that chat,
+    /// and an event that changes otherwise is dropped. Called while intake
+    /// waits, so it must return at once, without any I/O; what the choice
+    /// needs from the provider belongs in [`Self::prepare_route`]. An event
+    /// that is delivered again is planned again. Default: the event stays
+    /// where it arrived.
+    ///
+    /// [`AdapterError::Malformed`] drops the event. Any other error leaves
+    /// it unacknowledged, to be delivered again.
+    fn plan_route(&self, _event: &mut Event) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    /// Make the planned route of a stored event real, for example by
+    /// creating its thread, before anything is run for it or sent to it. It
+    /// may add to the text. The route is already committed and must stay as
+    /// it is. It can be called more than once for an event, also after a
+    /// restart. On an error nothing is sent to the route. Default: there is
+    /// nothing to prepare.
+    async fn prepare_route(&self, _event: &mut Event) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    /// Learn what the core decided about a command or a button press, for
+    /// transports that must answer the provider. For a command,
+    /// `authorized` says whether its sender may give it, and `true` comes
+    /// only once the event is durably claimed. For a press it says whether
+    /// exactly this press resolved its prompt.
+    ///
+    /// It is independent of [`Self::settled`] and may come before or after
+    /// it; an event that is not accepted may have no verdict. Must return
+    /// at once, without network I/O. Default: inert.
+    fn report_verdict(&self, _event: &Event, _authorized: bool) {}
+
+    /// Where the live connection is, when the adapter owns one. Default:
+    /// unknown.
+    fn live_state(&self) -> Option<LiveState> {
+        None
+    }
+
+    /// Send `text` to `route` with one control per choice; returns the
+    /// receipt of the message that carries them, which is the message id a
+    /// callback on them must arrive with. Default: named refusal.
+    ///
+    /// [`AdapterError::Unsupported`] promises that nothing was sent.
+    async fn send_choices(
+        &self,
+        _route: &Route,
+        _text: &str,
+        _choices: &[Choice],
+    ) -> Result<ReceiptId, AdapterError> {
+        Err(AdapterError::unsupported(self.platform(), "send_choices"))
+    }
 }
 
 /// Refuse a route the default forwarding verbs cannot honour: a chat
@@ -684,6 +756,137 @@ mod tests {
                 .expect_err("a threaded document is refused by name"),
             "media_to",
         );
+    }
+
+    /// What [`Chooser`] does with `send_choices`.
+    enum Controls {
+        Shown,
+        Unsupported,
+        Rejected,
+    }
+
+    /// An adapter with (or without) native controls.
+    struct Chooser {
+        controls: Controls,
+        shown: Mutex<Vec<(Route, String, Vec<Choice>)>>,
+        texts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for Chooser {
+        fn platform(&self) -> &str {
+            "fake"
+        }
+        async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            self.texts.lock().expect("lock").push(msg.text.clone());
+            Ok("text-1".to_owned())
+        }
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+        async fn send_choices(
+            &self,
+            route: &Route,
+            text: &str,
+            choices: &[Choice],
+        ) -> Result<ReceiptId, AdapterError> {
+            match self.controls {
+                Controls::Shown => {
+                    let shown = (route.clone(), text.to_owned(), choices.to_vec());
+                    self.shown.lock().expect("lock").push(shown);
+                    Ok("card-1".to_owned())
+                }
+                Controls::Unsupported => Err(AdapterError::unsupported("fake", "send_choices")),
+                Controls::Rejected => Err(AdapterError::Platform {
+                    platform: "fake".to_owned(),
+                    message: "HTTP 500".to_owned(),
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_default_offers_choices_and_falls_back_to_text() {
+        let chooser = |controls| Chooser {
+            controls,
+            shown: Mutex::default(),
+            texts: Mutex::default(),
+        };
+        let route = Route {
+            chat: "c1".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let prompt = OutboundMessage {
+            chat_id: "c1".to_owned(),
+            text: "run it?".to_owned(),
+            reply_to: None,
+        };
+
+        let native = chooser(Controls::Shown);
+        let receipt = native.approval_to(&route, &prompt, "req-1").await;
+        assert_eq!(receipt.expect("the card is sent"), "card-1");
+        assert!(native.texts.lock().expect("lock").is_empty());
+        let shown = native.shown.lock().expect("lock").clone();
+        assert_eq!(shown.len(), 1);
+        let (at, text, choices) = &shown[0];
+        assert_eq!((at, text.as_str()), (&route, "run it?"));
+        let actions: Vec<&str> = choices.iter().map(|c| c.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                "ea:once:req-1",
+                "ea:session:req-1",
+                "ea:always:req-1",
+                "ea:deny:req-1"
+            ]
+        );
+
+        // A route or an id the controls cannot stand for sends nothing.
+        let elsewhere = OutboundMessage {
+            chat_id: "c2".to_owned(),
+            ..prompt.clone()
+        };
+        assert!(
+            native
+                .approval_to(&route, &elsewhere, "req-1")
+                .await
+                .is_err()
+        );
+        for id in ["", "a:b", "a b", &"a".repeat(54)] {
+            let refused = native.approval_to(&route, &prompt, id).await;
+            assert!(
+                matches!(refused, Err(AdapterError::Malformed { .. })),
+                "{id:?}"
+            );
+        }
+        assert_eq!(native.shown.lock().expect("lock").len(), 1);
+
+        let plain = chooser(Controls::Unsupported);
+        let receipt = plain.approval_to(&route, &prompt, "req-1").await;
+        assert_eq!(receipt.expect("the text is sent"), "text-1");
+        assert_eq!(*plain.texts.lock().expect("lock"), ["run it?"]);
+
+        // After any other failure the card may be there: no second prompt.
+        let broken = chooser(Controls::Rejected);
+        let failed = broken.approval_to(&route, &prompt, "req-1").await;
+        assert!(matches!(failed, Err(AdapterError::Platform { .. })));
+        assert!(broken.texts.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn route_and_verdict_hooks_default_to_nothing() {
+        let adapter: Box<dyn PlatformAdapter> = Box::new(Fake::new(vec![]));
+        let arrived = Event::legacy(sample_inbound());
+        let mut event = arrived.clone();
+        adapter.plan_route(&mut event).expect("planned");
+        adapter.prepare_route(&mut event).await.expect("prepared");
+        adapter.report_verdict(&event, true);
+        assert_eq!(event, arrived);
+        assert_eq!(adapter.live_state(), None);
+        let refused = adapter.send_choices(&event.route, "?", &[]).await;
+        assert_unsupported(refused.expect_err("refused"), "send_choices");
     }
 
     #[test]

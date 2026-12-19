@@ -125,6 +125,68 @@ impl Default for Limits {
     }
 }
 
+/// Where the live connection of an adapter is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveState {
+    /// Connecting for the first time.
+    Starting,
+    /// Connected and receiving.
+    Running,
+    /// The connection was lost and is being made again.
+    Reconnecting,
+    /// Given up; nothing is tried again without the operator.
+    Failed,
+    /// Shut down on purpose.
+    Closed,
+}
+
+/// One control offered beside a prompt, such as a button or a reaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Choice {
+    /// What the control shows.
+    pub label: String,
+    /// What comes back as the action of [`Event::callback`] when somebody
+    /// uses it, unchanged. It is no authorization: whoever handles the
+    /// callback checks the actor and the prompt it came from.
+    pub action: String,
+}
+
+/// First field of an approval action.
+const APPROVAL_ACTION_PREFIX: &str = "ea";
+/// Longest request id an approval action may carry, in bytes. With the
+/// longest prefix (`ea:session:`) it stays within 64 bytes, the smallest
+/// limit any platform puts on a control's data.
+const APPROVAL_ID_MAX_BYTES: usize = 53;
+/// The answers to an approval prompt in display order: the label, then the
+/// word the action carries.
+const APPROVAL_ANSWERS: [(&str, &str); 4] = [
+    ("✅ Once", "once"),
+    ("✅ Session", "session"),
+    ("✅ Always", "always"),
+    ("❌ Deny", "deny"),
+];
+
+/// The controls of an approval prompt for request `id`, each with the action
+/// `ea:<once|session|always|deny>:<id>`. `None` when the id is not made of
+/// ASCII letters, digits, `-` and `_`, or is too long: it could then add a
+/// field to the action or be cut off.
+pub fn approval_choices(id: &str) -> Option<Vec<Choice>> {
+    let plain = !id.is_empty()
+        && id.len() <= APPROVAL_ID_MAX_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    plain.then(|| {
+        APPROVAL_ANSWERS
+            .iter()
+            .map(|(label, answer)| Choice {
+                label: (*label).to_owned(),
+                action: format!("{APPROVAL_ACTION_PREFIX}:{answer}:{id}"),
+            })
+            .collect()
+    })
+}
+
 /// Downloaded remote file bytes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
