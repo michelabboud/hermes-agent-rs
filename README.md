@@ -8,6 +8,9 @@
   A Rust port of <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a>, built wave by wave from a fully researched migration plan.
 </p>
 
+> **Warning:** this project is in alpha and is not fully tested. Expect bugs, breaking changes, and incomplete features.
+> Do not run it anywhere you would not run an experiment.
+
 ## Goal
 
 Port Hermes Agent from Python to Rust without losing behavior. Every workflow, building block, and test owner in the
@@ -17,7 +20,7 @@ swarm of agents against frozen contracts and gated by ported tests. Two hard con
 
 - **Never use a database that is not yours.** Each component owns its own DB files in its own profile home. Migration from
   Python means import into the Rust-owned DB. Tests use throwaway temp DBs. No component opens another component's live DB.
-- **Troll for all port mapping and leasing.** Permanent ports come from a `troll app reserve` reservation and are consumed
+- **[Troll](https://github.com/michelabboud/troll) for all port mapping and leasing.** Permanent ports come from a `troll app reserve` reservation and are consumed
   as `PORT_<COMPONENT>` env vars. Temporary dev and test stacks use `troll with` leases. Tests bind port 0. No hardcoded ports.
 
 ## Credits
@@ -67,7 +70,7 @@ Remaining upstream breadth is refused by name with nothing changed — never fak
 
 Known open items are tracked in [unresolved gaps](docs/04-unresolved-gaps.md). Highlights: the YAML engine pick is a
 Wave-0 coordinator decision (serde-saphyr behind an adapter is the plan recommendation), a few crate checks are marked
-UNVERIFIED-429 pending re-verification; the troll reservation (`hermes-agent-rs`: gateway/dashboard/tui-ws/a2a) was executed at Wave 3 start and verified clean by `troll doctor`. Live-browser/Discord/Matrix/voice hardware paths sit behind Cargo features (see docs/12).
+UNVERIFIED-429 pending re-verification; the [troll](https://github.com/michelabboud/troll) reservation (`hermes-agent-rs`: gateway/dashboard/tui-ws/a2a) was executed at Wave 3 start and verified clean by `troll doctor`. Live-browser/Discord/Matrix/voice hardware paths sit behind Cargo features (see docs/12).
 
 ## References
 
@@ -78,7 +81,7 @@ UNVERIFIED-429 pending re-verification; the troll reservation (`hermes-agent-rs`
 - Port planning in this repo: [workflow catalogue](docs/01-workflow-catalogue.md) ·
   [building blocks and Rust map](docs/02-building-blocks-and-rust-map.md) ·
   [crate matrix](docs/05-crate-matrix.md) · [swarm port plan](docs/06-rust-swarm-port-plan.md)
-- Port tooling: [troll](https://crates.io/crates/troll) (`troll --llm-guide`) for port claims and leases;
+- Port tooling: [troll](https://github.com/michelabboud/troll) ([crates.io](https://crates.io/crates/troll), `troll --llm-guide`) for port claims and leases;
   [crates.io](https://crates.io/) for latest-stable crate versions
 
 ## Repository guide
