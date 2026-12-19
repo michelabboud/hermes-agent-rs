@@ -39,11 +39,16 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use hermes_agent::turn_factory::{MESSAGING_ENV_KEYS, ProcessEnvSnapshot, ProfileSecrets};
+use hermes_gateway::admission::parse_allowlist;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::chat_access::DmRule;
+use crate::cron_ticker::{ProfileInfo, enumerate_profiles};
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
 use crate::dashboard_api_models::lock_profile_config;
+use crate::platforms::{Binding, Boot, isolated_secrets, telegram};
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -1846,8 +1851,7 @@ fn save_home_with(
     let _lock = hermes_config::ConfigWriteLock::acquire(home)
         .map_err(|e| failed("lock", &e, ERR_HOME_LOCK))?;
 
-    let config_path = config_path_of(home);
-    let config_before = read_profile_text(&config_path)
+    let config_before = read_profile_text(&config_path_of(home))
         .map_err(|e| failed("read config.yaml", &e, ERR_HOME_READ))?;
     let env_before = read_profile_text(&env_path_of(home))
         .map_err(|e| failed("read .env", &e, ERR_HOME_READ))?
@@ -1855,22 +1859,12 @@ fn save_home_with(
 
     let mut config = settings_object(config_before.as_deref())
         .map_err(|cause| failed("config.yaml", &cause, ERR_HOME_CONFIG))?;
-    let mut section = &mut config;
-    for key in ["platforms", platform] {
-        let entry = section.entry(key.to_owned()).or_insert(Value::Null);
-        if entry.is_null() {
-            *entry = Value::Object(Map::new());
-        }
-        section = match entry {
-            Value::Object(map) => map,
-            _ => return Err(failed(key, &"is not a mapping", ERR_HOME_CONFIG)),
-        };
-    }
-    let mut channel = json!({"platform": platform, "chat_id": chat, "name": name});
-    if let Some(thread) = thread {
-        channel["thread_id"] = json!(thread);
-    }
-    section.insert("home_channel".to_owned(), channel);
+    let section = mapping_at(&mut config, &["platforms", platform])
+        .map_err(|key| failed(key, &"is not a mapping", ERR_HOME_CONFIG))?;
+    section.insert(
+        "home_channel".to_owned(),
+        home_channel_entry(platform, chat, thread, name),
+    );
 
     let thread_var = format!("{chat_var}{HOME_ENV_THREAD_SUFFIX}");
     let name_var = format!("{chat_var}{HOME_ENV_NAME_SUFFIX}");
@@ -1883,11 +1877,61 @@ fn save_home_with(
         removes,
     );
 
-    write_config_object_locked(home, &config)
+    write_both_locked(
+        home,
+        &config,
+        config_before.as_deref(),
+        || write_env(&env),
+        failed,
+    )
+}
+
+/// The mapping at `path` in `config`, made where nothing is authored. An
+/// error is the key that holds something else.
+fn mapping_at<'a, 'k>(
+    config: &'a mut Map<String, Value>,
+    path: &[&'k str],
+) -> Result<&'a mut Map<String, Value>, &'k str> {
+    let mut section = config;
+    for key in path {
+        let entry = section.entry((*key).to_owned()).or_insert(Value::Null);
+        if entry.is_null() {
+            *entry = Value::Object(Map::new());
+        }
+        section = match entry {
+            Value::Object(map) => map,
+            _ => return Err(key),
+        };
+    }
+    Ok(section)
+}
+
+/// The value of `platforms.<platform>.home_channel`.
+fn home_channel_entry(platform: &str, chat: &str, thread: Option<&str>, name: &str) -> Value {
+    let mut channel = json!({"platform": platform, "chat_id": chat, "name": name});
+    if let Some(thread) = thread {
+        channel["thread_id"] = json!(thread);
+    }
+    channel
+}
+
+/// Write `config.yaml`, then `.env` through `write_env`, for callers already
+/// holding the config write lock. If `.env` cannot be written `config.yaml`
+/// is put back to `config_before`. `failed` logs a cause and returns the
+/// reason to report.
+fn write_both_locked(
+    home: &Path,
+    config: &Map<String, Value>,
+    config_before: Option<&str>,
+    write_env: impl FnOnce() -> Result<(), hermes_config::ConfigError>,
+    failed: impl Fn(&str, &dyn std::fmt::Display, &'static str) -> &'static str,
+) -> Result<(), &'static str> {
+    let config_path = config_path_of(home);
+    write_config_object_locked(home, config)
         .map_err(|e| failed("write config.yaml", &e, ERR_HOME_WRITE))?;
-    write_env(&env).map_err(|e| {
+    write_env().map_err(|e| {
         let reason = failed("write .env", &e, ERR_HOME_WRITE);
-        let restored = match &config_before {
+        let restored = match config_before {
             Some(text) => hermes_config::atomic_write_config_file(&config_path, text.as_bytes())
                 .map_err(|e| e.to_string()),
             // This call created it.
@@ -1978,6 +2022,10 @@ const ONBOARDING_TTL_SECONDS: u64 = 600;
 
 const TELEGRAM_SESSION_NOT_FOUND: &str = "Telegram setup session was not found. Start a new setup.";
 const TELEGRAM_DEFAULT_API_BASE: &str = "https://api.telegram.org";
+/// Longest the bot check may take, connecting included.
+const TELEGRAM_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Longest part of a Bot API refusal that is passed on.
+const TELEGRAM_REFUSAL_CHARS: usize = 200;
 
 fn telegram_onboarding_path(home: &Path) -> PathBuf {
     pairing_dir(home).join("telegram-onboarding.json")
@@ -2004,6 +2052,447 @@ fn telegram_ready_payload(record: &Value) -> Value {
         "owner_user_id": record.get("owner_user_id").cloned().unwrap_or(Value::Null),
         "expires_at": record.get("expires_at").cloned().unwrap_or(Value::Null),
     })
+}
+
+/// The Bot API server to check tokens against: `TELEGRAM_BOT_API_BASE_URL`
+/// or Telegram's own.
+pub fn telegram_api_base() -> String {
+    std::env::var("TELEGRAM_BOT_API_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| TELEGRAM_DEFAULT_API_BASE.to_owned())
+}
+
+/// Ask the Bot API at `api_base` whose `token` this is (`getMe`): the bot's
+/// username, empty when it reports none.
+///
+/// The token is part of the request URL, so redirects are not followed and
+/// no error names the URL.
+pub async fn validate_bot(token: &str, api_base: &str) -> Result<String, String> {
+    let base = api_base.trim().trim_end_matches('/');
+    let failed = |e: reqwest::Error| {
+        let cause = if e.is_timeout() {
+            format!(
+                "no answer within {} seconds",
+                TELEGRAM_CHECK_TIMEOUT.as_secs()
+            )
+        } else if e.is_connect() {
+            "could not connect".to_owned()
+        } else {
+            e.without_url().to_string()
+        };
+        format!("Telegram Bot API getMe failed: {cause}")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(TELEGRAM_CHECK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(failed)?;
+    let response = client
+        .get(format!("{base}/bot{token}/getMe"))
+        .send()
+        .await
+        .map_err(failed)?;
+    if response.status().is_redirection() {
+        return Err(
+            "Telegram Bot API getMe failed: the server answered with a redirect, \
+             which is not followed"
+                .to_owned(),
+        );
+    }
+    let parsed: Value = response.json().await.map_err(|e| {
+        if e.is_decode() {
+            "Telegram Bot API returned an invalid response".to_owned()
+        } else {
+            failed(e)
+        }
+    })?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let said = parsed.get("description").and_then(Value::as_str);
+        return Err(match said {
+            Some(said) => said
+                .replace(token, "[token]")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(TELEGRAM_REFUSAL_CHARS)
+                .collect(),
+            None => "Telegram Bot API rejected the bot token.".to_owned(),
+        });
+    }
+    Ok(parsed["result"]["username"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
+}
+
+const TELEGRAM_TOKEN_VAR: &str = "TELEGRAM_BOT_TOKEN";
+const TELEGRAM_USERS_VAR: &str = "TELEGRAM_ALLOWED_USERS";
+const TELEGRAM_ALLOW_ALL_VAR: &str = "TELEGRAM_ALLOW_ALL_USERS";
+const TELEGRAM_WEBHOOK_URL_VAR: &str = "TELEGRAM_WEBHOOK_URL";
+const TELEGRAM_WEBHOOK_SECRET_VAR: &str = "TELEGRAM_WEBHOOK_SECRET";
+const TELEGRAM_HOME_VAR: &str = "TELEGRAM_HOME_CHANNEL";
+/// Name of a home chat that was given without one.
+const DEFAULT_HOME_NAME: &str = "Home";
+
+/// An allowed user is not a positive number.
+pub const ERR_TELEGRAM_USERS: &str = "Allowed Telegram user IDs must be numeric.";
+const ERR_TELEGRAM_ADMIN: &str = "The admin must be one of the allowed Telegram user IDs.";
+const ERR_TELEGRAM_VALUE: &str =
+    "one of the values holds a character that the settings file cannot keep";
+
+/// How a Telegram bot gets its updates.
+pub enum TelegramUpdates {
+    /// The gateway asks Telegram.
+    Polling,
+    /// Telegram calls the gateway at `url`, presenting `secret`.
+    Webhook { url: String, secret: String },
+}
+
+/// The answers of a Telegram setup, for [`save_telegram`]. It holds secrets,
+/// so it has no `Debug`.
+pub struct TelegramSettings {
+    /// The bot token. One equal to the saved token is not written again.
+    pub token: String,
+    /// The only users admitted without pairing; none means private pairing.
+    pub users: Vec<String>,
+    /// One of `users` to add to the admins of direct messages.
+    pub admin: Option<String>,
+    /// The home chat and the topic in it; `None` keeps what is configured.
+    pub home: Option<(String, Option<String>)>,
+    /// Polling or webhook.
+    pub updates: TelegramUpdates,
+}
+
+/// What a profile's files already hold for Telegram. It holds secrets, so it
+/// has no `Debug`.
+pub struct SavedTelegram {
+    pub token: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_secret: Option<String>,
+    /// Whether a home chat is configured.
+    pub has_home: bool,
+}
+
+/// The settings a profile's files give it, without the process environment.
+fn file_secrets(profile: &ProfileInfo) -> ProfileSecrets {
+    isolated_secrets(profile, &ProcessEnvSnapshot::default())
+}
+
+/// Read the Telegram settings `profile` has saved.
+pub fn saved_telegram(profile: &ProfileInfo) -> Result<SavedTelegram, &'static str> {
+    let config = crate::serve::read_profile_doc_checked(&profile.home)?;
+    let secrets = file_secrets(profile);
+    let get = |key: &str| {
+        secrets
+            .get(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(SavedTelegram {
+        token: get(TELEGRAM_TOKEN_VAR),
+        webhook_url: get(TELEGRAM_WEBHOOK_URL_VAR),
+        webhook_secret: get(TELEGRAM_WEBHOOK_SECRET_VAR),
+        has_home: get(TELEGRAM_HOME_VAR).is_some()
+            || !config["platforms"]["telegram"]["home_channel"].is_null(),
+    })
+}
+
+/// Configure and enable Telegram in `profile`: `platforms.telegram` in its
+/// `config.yaml` and the `TELEGRAM_*` variables in its `.env`.
+///
+/// The result is built with the gateway's own Telegram factory before
+/// anything is written, under the environment `env` the gateway would see.
+/// Refused are settings the factory refuses, a bot another profile already
+/// runs, a setting in `env` that would override an answer, and one that
+/// admits everybody in spite of the answers. Both files are read before
+/// either is written and stay locked until both are, so on an error they are
+/// as they were, except for [`ERR_HOME_PARTIAL`], which says otherwise. No
+/// error carries a value.
+///
+/// A setting that goes is set blank rather than removed: a blank one also
+/// hides the value in the Python home's `.env`. Webhook settings go only
+/// when the profile changes from webhook to polling.
+pub fn save_telegram(
+    profile: &ProfileInfo,
+    env: &ProcessEnvSnapshot,
+    settings: &TelegramSettings,
+) -> Result<(), String> {
+    let failed = |what: &str, cause: &dyn std::fmt::Display, reason: &'static str| {
+        eprintln!("hermes-daemon messaging: telegram setup: {what}: {cause}");
+        reason
+    };
+    let is_user = |id: &String| {
+        id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|n| n > 0)
+    };
+    if !settings.users.iter().all(is_user) {
+        return Err(ERR_TELEGRAM_USERS.to_owned());
+    }
+    if let Some(admin) = &settings.admin
+        && !settings.users.contains(admin)
+    {
+        return Err(ERR_TELEGRAM_ADMIN.to_owned());
+    }
+
+    let home = profile.home.as_path();
+    let _lock = hermes_config::ConfigWriteLock::acquire(home)
+        .map_err(|e| failed("lock", &e, ERR_HOME_LOCK))?;
+    let config_before = read_profile_text(&config_path_of(home))
+        .map_err(|e| failed("read config.yaml", &e, ERR_HOME_READ))?;
+    let env_before = read_profile_text(&env_path_of(home))
+        .map_err(|e| failed("read .env", &e, ERR_HOME_READ))?
+        .unwrap_or_default();
+    let original = settings_object(config_before.as_deref())
+        .map_err(|cause| failed("config.yaml", &cause, ERR_HOME_CONFIG))?;
+    let saved = file_secrets(profile);
+    let saved = |key: &str| saved.get(key).map(str::trim).unwrap_or_default().to_owned();
+
+    // `.env`: what every answer comes to.
+    let thread_var = format!("{TELEGRAM_HOME_VAR}{HOME_ENV_THREAD_SUFFIX}");
+    let name_var = format!("{TELEGRAM_HOME_VAR}{HOME_ENV_NAME_SUFFIX}");
+    let users = settings.users.join(",");
+    let mut wanted = vec![
+        (TELEGRAM_TOKEN_VAR, settings.token.as_str()),
+        (TELEGRAM_USERS_VAR, users.as_str()),
+    ];
+    let mut cleared: Vec<&str> = Vec::new();
+    match &settings.updates {
+        TelegramUpdates::Polling => {
+            wanted.push((TELEGRAM_WEBHOOK_URL_VAR, ""));
+            if !saved(TELEGRAM_WEBHOOK_URL_VAR).is_empty() {
+                cleared.push(TELEGRAM_WEBHOOK_SECRET_VAR);
+            }
+        }
+        TelegramUpdates::Webhook { url, secret } => {
+            wanted.push((TELEGRAM_WEBHOOK_URL_VAR, url));
+            wanted.push((TELEGRAM_WEBHOOK_SECRET_VAR, secret));
+        }
+    }
+    let mut removes: Vec<&str> = Vec::new();
+    if let Some((chat, thread)) = &settings.home {
+        wanted.push((TELEGRAM_HOME_VAR, chat));
+        wanted.push((&thread_var, thread.as_deref().unwrap_or_default()));
+        // A title given to the previous chat does not fit another one.
+        if saved(TELEGRAM_HOME_VAR) != *chat {
+            removes.push(&name_var);
+        }
+    }
+    let shell = |key: &str| {
+        env.get(key)
+            .filter(|_| profile.name == hermes_home::DEFAULT_PROFILE)
+    };
+    if let Some((key, _)) = wanted
+        .iter()
+        .find(|(key, value)| shell(key).is_some_and(|set| set.trim() != *value))
+    {
+        return Err(format!(
+            "{key} is set in the environment of this command, where it overrides the profile's \
+             settings. Unset it, then run the setup again."
+        ));
+    }
+    let updates: Vec<(&str, &str)> = wanted
+        .into_iter()
+        .chain(cleared.into_iter().map(|key| (key, "")))
+        .filter(|(key, value)| saved(key) != *value)
+        .collect();
+    if !updates
+        .iter()
+        .all(|(_, value)| value.is_empty() || is_plain_id(value))
+    {
+        return Err(ERR_TELEGRAM_VALUE.to_owned());
+    }
+
+    // `config.yaml`.
+    let mut config = original.clone();
+    let not_settings = |key: &str| failed(key, &"is not a mapping", ERR_HOME_CONFIG);
+    let section = mapping_at(&mut config, &["platforms", "telegram"]).map_err(not_settings)?;
+    section.insert("enabled".to_owned(), json!(true));
+    if let Some((chat, thread)) = &settings.home {
+        let before = section.get("home_channel").unwrap_or(&Value::Null);
+        let same_chat = match &before["chat_id"] {
+            Value::String(id) => id == chat,
+            Value::Number(id) => id.to_string() == *chat,
+            _ => false,
+        };
+        let name = before["name"]
+            .as_str()
+            .filter(|_| same_chat)
+            .unwrap_or(DEFAULT_HOME_NAME)
+            .to_owned();
+        let entry = home_channel_entry("telegram", chat, thread.as_deref(), &name);
+        section.insert("home_channel".to_owned(), entry);
+    }
+    if let Some(admin) = &settings.admin {
+        let extra = mapping_at(section, &["extra"]).map_err(not_settings)?;
+        add_admin(extra, admin).map_err(|cause| failed("config.yaml", &cause, ERR_HOME_CONFIG))?;
+    }
+
+    // What the gateway would make of both. Every variable the factory reads
+    // is given here, blank where unset, so none comes from the old `.env`.
+    let next = ProcessEnvSnapshot::from_vars(MESSAGING_ENV_KEYS.iter().map(|key| {
+        let update = updates.iter().find(|(name, _)| name == key);
+        let value = match (shell(key), update) {
+            (Some(set), _) => set.to_owned(),
+            (None, Some((_, value))) => (*value).to_owned(),
+            (None, None) => saved(key),
+        };
+        (*key, value)
+    }));
+    let secrets = ProfileSecrets::load(&next, home, None);
+    let build = |config: &Map<String, Value>| -> Result<Binding, &'static str> {
+        telegram::build(&Boot {
+            profile,
+            config: &Value::Object(config.clone()),
+            secrets: &secrets,
+        })?
+        .ok_or(telegram::ERR_NO_TOKEN)
+    };
+    let mut binding = build(&config)?;
+    if settings.users.is_empty() && binding.dm != DmRule::Pair {
+        // Another grant or an earlier choice suppresses pairing, which was
+        // asked for here. The platform's own choice wins over both.
+        mapping_at(&mut config, &["platforms", "telegram", "extra"])
+            .map_err(not_settings)?
+            .insert("unauthorized_dm_behavior".to_owned(), json!("pair"));
+        binding = build(&config)?;
+    }
+    if let Some(key) = open_access(&binding, &secrets) {
+        return Err(format!(
+            "{key} lets anyone use the bot, which conflicts with {}. Remove that setting, then \
+             run the setup again.",
+            if settings.users.is_empty() {
+                "private pairing"
+            } else {
+                "a list of allowed users"
+            }
+        ));
+    }
+    if let Some(owner) = profile_running(&binding.account, profile, env) {
+        return Err(format!(
+            "this bot is already configured in profile '{owner}', and one bot can serve only one \
+             profile. Create another bot for this one."
+        ));
+    }
+
+    let text = edited_env(&env_before, &updates, &removes);
+    let write_env = || write_credentials_locked(home, &text);
+    if config == original {
+        // Writing it would only lose its comments.
+        return write_env().map_err(|e| failed("write .env", &e, ERR_HOME_WRITE).to_owned());
+    }
+    write_both_locked(home, &config, config_before.as_deref(), write_env, failed)
+        .map_err(str::to_owned)
+}
+
+/// Add `id` to `allow_admin_from`, which may be a list, one id, or ids
+/// separated by commas.
+fn add_admin(extra: &mut Map<String, Value>, id: &str) -> Result<(), &'static str> {
+    let admins = extra
+        .entry("allow_admin_from".to_owned())
+        .or_insert(Value::Null);
+    let listed = match admins.take() {
+        Value::Null => Vec::new(),
+        Value::Array(ids) => ids,
+        Value::String(ids) => parse_list(&ids),
+        one @ Value::Number(_) => vec![one],
+        _ => return Err("allow_admin_from is not a list"),
+    };
+    let names_id = |value: &Value| match value {
+        Value::String(text) => text.trim() == id,
+        Value::Number(number) => number.to_string() == id,
+        _ => false,
+    };
+    let known = listed.iter().any(names_id);
+    let added = (!known).then(|| json!(id));
+    *admins = Value::Array(listed.into_iter().chain(added).collect());
+    Ok(())
+}
+
+/// The nonblank parts of a comma separated list, in order.
+fn parse_list(text: &str) -> Vec<Value> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| json!(part))
+        .collect()
+}
+
+/// The setting that admits people the operator did not name, if one does.
+/// With a list of allowed users, what is open to a group is left to the
+/// operator; without one nobody may get in unpaired.
+fn open_access(binding: &Binding, secrets: &ProfileSecrets) -> Option<&'static str> {
+    let wildcard = |key: &str| {
+        secrets
+            .get(key)
+            .is_some_and(|raw| parse_allowlist(raw).contains("*"))
+    };
+    let switched_on = |key: &str| {
+        secrets.get(key).is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    };
+    if binding.admission.allow_all_users {
+        return Some(TELEGRAM_ALLOW_ALL_VAR);
+    }
+    if wildcard("GATEWAY_ALLOWED_USERS") {
+        return Some("GATEWAY_ALLOWED_USERS");
+    }
+    if !binding.admission.allowed_users.is_empty() {
+        return None;
+    }
+    // The global switch loses against a list of users.
+    let global_users = secrets.get("GATEWAY_ALLOWED_USERS").map(parse_allowlist);
+    if switched_on("GATEWAY_ALLOW_ALL_USERS") && global_users.is_none_or(|ids| ids.is_empty()) {
+        return Some("GATEWAY_ALLOW_ALL_USERS");
+    }
+    [
+        "TELEGRAM_GROUP_ALLOWED_USERS",
+        "TELEGRAM_GROUP_ALLOWED_CHATS",
+    ]
+    .into_iter()
+    .find(|key| wildcard(key))
+}
+
+/// The other profile whose Telegram bot is `account`. The gateway starts no
+/// bot at all while two profiles share one. A profile whose own settings are
+/// broken runs none.
+fn profile_running(
+    account: &str,
+    profile: &ProfileInfo,
+    env: &ProcessEnvSnapshot,
+) -> Option<String> {
+    enumerate_profiles(&profile.root, profile.python_root.as_deref())
+        .into_iter()
+        .filter(|other| other.name != profile.name)
+        .find(|other| {
+            let Ok(config) = crate::serve::read_profile_doc_checked(&other.home) else {
+                return false;
+            };
+            let boot = Boot {
+                profile: other,
+                config: &config,
+                secrets: &isolated_secrets(other, env),
+            };
+            matches!(telegram::build(&boot), Ok(Some(binding)) if binding.account == account)
+        })
+        .map(|other| other.name)
+}
+
+/// `.env` write that also takes the file away from other users: a new one is
+/// the owner's alone, and an existing one keeps only what it gives its group.
+fn write_credentials_locked(home: &Path, text: &str) -> Result<(), hermes_config::ConfigError> {
+    let path = env_path_of(home);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(&path).map_or(0o600, |meta| meta.permissions().mode() & 0o770)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    hermes_config::atomic_write_with_mode(&path, text.as_bytes(), mode)
 }
 
 /// `POST /api/messaging/telegram/onboarding/start` `{bot_name?, profile?}`.
@@ -2041,64 +2530,11 @@ pub async fn start_telegram_onboarding(
     }
     let base = body_str_field(&body, "api_base_url")
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("TELEGRAM_BOT_API_BASE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| TELEGRAM_DEFAULT_API_BASE.to_owned());
-    let base = base.trim().trim_end_matches('/');
-    let url = format!("{base}/bot{token}/getMe");
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => return server_err(format!("http client: {e}")),
+        .unwrap_or_else(telegram_api_base);
+    let username = match validate_bot(&token, &base).await {
+        Ok(username) => username,
+        Err(detail) => return err(StatusCode::BAD_GATEWAY, detail),
     };
-    let response = match client.get(&url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "detail": format!("Telegram Bot API getMe failed: {e}"),
-                    "error": "api_error",
-                })),
-            )
-                .into_response();
-        }
-    };
-    let parsed: Value = match response.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "detail": format!("Telegram Bot API returned an invalid response: {e}"),
-                    "error": "api_error",
-                })),
-            )
-                .into_response();
-        }
-    };
-    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
-        let detail = parsed
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("Telegram Bot API rejected the token in this profile's .env.");
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "detail": detail, "error": "api_error" })),
-        )
-            .into_response();
-    }
-    let username = parsed
-        .get("result")
-        .and_then(|r| r.get("username"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
     let pairing_id = random_id();
     let mut records = telegram_records(&home);
     records.insert(
@@ -2179,7 +2615,7 @@ pub async fn apply_telegram_onboarding(
     for raw in raw_ids {
         let text = raw.as_str().unwrap_or_default().trim();
         if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-            return bad("Allowed Telegram user IDs must be numeric.");
+            return bad(ERR_TELEGRAM_USERS);
         }
         if !ids.contains(&text.to_owned()) {
             ids.push(text.to_owned());
@@ -3298,6 +3734,95 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A Bot API stub that gives every request the same raw HTTP answer,
+    /// and counts the requests.
+    async fn raw_stub(answer: &'static str) -> (String, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let base = format!("http://{}", listener.local_addr().expect("stub addr"));
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 2048];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base, hits)
+    }
+
+    #[tokio::test]
+    async fn telegram_onboarding_check_never_shows_the_token() {
+        const TOKEN: &str = "123456:private-part";
+        // The token is in the URL: a redirect would hand it to another host.
+        let (base, hits) =
+            raw_stub("HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        let refused = validate_bot(TOKEN, &base).await.expect_err("redirect");
+        assert!(refused.contains("redirect"), "{refused}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let (garbage, _) = raw_stub("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\noops").await;
+        let (echo, _) = raw_stub(
+            "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n\
+             {\"ok\":false,\"description\":\"no bot 123456:private-part\"}",
+        )
+        .await;
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("addr"))
+        };
+        for base in [garbage.as_str(), &echo, &closed, "not a url"] {
+            let refused = validate_bot(TOKEN, base).await.expect_err("refused");
+            assert!(!refused.is_empty(), "{base}");
+            assert!(!refused.contains("private-part"), "{base}: {refused}");
+            assert!(!refused.contains("/bot"), "{base}: {refused}");
+        }
+        let refused = validate_bot(TOKEN, &echo).await.expect_err("refused");
+        assert_eq!(refused, "no bot [token]");
+
+        // The dashboard reports the same text.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            format!("TELEGRAM_BOT_TOKEN={TOKEN}\n"),
+        )
+        .expect("env");
+        let (status, body) = body_status(
+            start_telegram_onboarding(
+                State(test_state(dir.path())),
+                uri("/api/messaging/telegram/onboarding/start"),
+                Json(json!({ "api_base_url": closed })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!body.to_string().contains("private-part"), "{body}");
+    }
+
+    #[test]
+    fn telegram_onboarding_admins_are_added() {
+        for (before, after) in [
+            (json!({}), json!(["7"])),
+            (json!({"allow_admin_from": [5, "6"]}), json!([5, "6", "7"])),
+            (json!({"allow_admin_from": "5, 6"}), json!(["5", "6", "7"])),
+            (json!({"allow_admin_from": 7}), json!([7])),
+            (json!({"allow_admin_from": [7]}), json!([7])),
+        ] {
+            let mut extra = before.as_object().expect("object").clone();
+            add_admin(&mut extra, "7").expect("added");
+            assert_eq!(extra["allow_admin_from"], after, "{before}");
+        }
+        let mut extra = json!({"allow_admin_from": {"a": 1}});
+        assert!(add_admin(extra.as_object_mut().expect("object"), "7").is_err());
     }
 
     #[tokio::test]
