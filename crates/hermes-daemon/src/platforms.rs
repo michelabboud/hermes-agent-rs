@@ -56,6 +56,7 @@ pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
 use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
+pub mod options;
 pub mod telegram;
 
 /// What a factory may read for one profile.

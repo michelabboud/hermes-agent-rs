@@ -296,6 +296,106 @@ pub const MESSAGING_ENV_KEYS: [&str; 16] = [
     TELEGRAM_FOLLOWUP_GRACE_KEY,
 ];
 
+/// Discord settings the daemon's platform factories read, captured in
+/// the same startup snapshot as [`CAPTURED_ENV_KEYS`] (separate slices
+/// so those lists keep their order and length). Names follow the plan
+/// 02 Configuration convention: the uppercase option name prefixed by
+/// `DISCORD_`. They reach only the default profile: the daemon gives
+/// named profiles an isolated snapshot, so a shell bot token can never
+/// start a second bot.
+pub const DISCORD_ENV_KEYS: [&str; 26] = [
+    "DISCORD_BOT_TOKEN",
+    "DISCORD_ACCOUNT_ID",
+    "DISCORD_REQUIRE_MENTION",
+    "DISCORD_AUTO_THREAD",
+    "DISCORD_THREAD_REQUIRE_MENTION",
+    "DISCORD_DISABLE_DMS",
+    "DISCORD_FREE_RESPONSE_AUTO_THREAD",
+    "DISCORD_ALLOWED_CHANNELS",
+    "DISCORD_IGNORED_CHANNELS",
+    "DISCORD_FREE_RESPONSE_CHANNELS",
+    "DISCORD_NO_THREAD_CHANNELS",
+    "DISCORD_MAX_ATTACHMENT_BYTES",
+    "DISCORD_COMMAND_SYNC_POLICY",
+    "DISCORD_MISSED_MESSAGE_BACKFILL",
+    "DISCORD_MISSED_MESSAGE_BACKFILL_CHANNELS",
+    "DISCORD_MISSED_MESSAGE_BACKFILL_WINDOW_SECONDS",
+    "DISCORD_MISSED_MESSAGE_BACKFILL_LIMIT",
+    "DISCORD_MISSED_MESSAGE_BACKFILL_MAX_DISPATCHES",
+    "DISCORD_HOME_CHANNEL",
+    "DISCORD_HOME_CHANNEL_THREAD_ID",
+    "DISCORD_HOME_CHANNEL_NAME",
+    "DISCORD_ALLOWED_USERS",
+    "DISCORD_ALLOW_ALL_USERS",
+    "DISCORD_ALLOW_BOTS",
+    "DISCORD_REPLY_TO_MODE",
+    "DISCORD_UNAUTHORIZED_DM_BEHAVIOR",
+];
+
+/// Slack settings, same layering and convention as
+/// [`DISCORD_ENV_KEYS`] with the `SLACK_` prefix.
+pub const SLACK_ENV_KEYS: [&str; 24] = [
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "SLACK_ACCOUNT_ID",
+    "SLACK_REQUIRE_MENTION",
+    "SLACK_REPLY_IN_THREAD",
+    "SLACK_DM_TOP_LEVEL_THREADS_AS_SESSIONS",
+    "SLACK_THREAD_REQUIRE_MENTION",
+    "SLACK_STRICT_MENTION",
+    "SLACK_IGNORE_OTHER_USER_MENTIONS",
+    "SLACK_THREAD_FOLLOWUP_SILENCE",
+    "SLACK_DISABLE_DMS",
+    "SLACK_ALLOWED_CHANNELS",
+    "SLACK_IGNORED_CHANNELS",
+    "SLACK_FREE_RESPONSE_CHANNELS",
+    "SLACK_REQUIRE_MENTION_CHANNELS",
+    "SLACK_HOME_CHANNEL",
+    "SLACK_HOME_CHANNEL_THREAD_ID",
+    "SLACK_HOME_CHANNEL_NAME",
+    "SLACK_ALLOWED_USERS",
+    "SLACK_ALLOW_ALL_USERS",
+    "SLACK_ALLOW_BOTS",
+    "SLACK_REPLY_TO_MODE",
+    "SLACK_UNAUTHORIZED_DM_BEHAVIOR",
+];
+
+/// Matrix settings, same layering and convention as
+/// [`DISCORD_ENV_KEYS`] with the `MATRIX_` prefix (`MATRIX_HOME_ROOM`
+/// for the home room, `MATRIX_HOMESERVER_URL` as the alternate
+/// homeserver name, `MATRIX_ENCRYPTION` as the legacy e2ee alias).
+pub const MATRIX_ENV_KEYS: [&str; 28] = [
+    "MATRIX_ACCESS_TOKEN",
+    "MATRIX_PASSWORD",
+    "MATRIX_DEVICE_ID",
+    "MATRIX_HOMESERVER",
+    "MATRIX_HOMESERVER_URL",
+    "MATRIX_USER_ID",
+    "MATRIX_ALLOW_GROUP_ROOMS",
+    "MATRIX_ALLOWED_ROOMS",
+    "MATRIX_PROCESS_NOTICES",
+    "MATRIX_MAX_MESSAGE_LENGTH",
+    "MATRIX_REQUIRE_MENTION",
+    "MATRIX_AUTO_THREAD",
+    "MATRIX_THREAD_REQUIRE_MENTION",
+    "MATRIX_DM_AUTO_THREAD",
+    "MATRIX_DM_MENTION_THREADS",
+    "MATRIX_FREE_RESPONSE_ROOMS",
+    "MATRIX_SESSION_SCOPE",
+    "MATRIX_CATCH_UP_WINDOW_SECONDS",
+    "MATRIX_REACTIONS",
+    "MATRIX_MAX_MEDIA_BYTES",
+    "MATRIX_E2EE_MODE",
+    "MATRIX_ENCRYPTION",
+    "MATRIX_HOME_ROOM",
+    "MATRIX_ALLOWED_USERS",
+    "MATRIX_ALLOW_ALL_USERS",
+    "MATRIX_ALLOW_BOTS",
+    "MATRIX_REPLY_TO_MODE",
+    "MATRIX_UNAUTHORIZED_DM_BEHAVIOR",
+];
+
 /// Captured value for one key: `Some(value)` when readable UTF-8,
 /// `Some("")` when the variable is present but not UTF-8, `None`
 /// when unset. The empty sentinel preserves the pre-snapshot
@@ -329,8 +429,9 @@ pub struct ProcessEnvSnapshot {
 }
 
 impl ProcessEnvSnapshot {
-    /// Capture the [`CAPTURED_ENV_KEYS`] and [`MESSAGING_ENV_KEYS`]
-    /// currently set in the process environment. A
+    /// Capture the [`CAPTURED_ENV_KEYS`], [`MESSAGING_ENV_KEYS`],
+    /// [`DISCORD_ENV_KEYS`], [`SLACK_ENV_KEYS`] and
+    /// [`MATRIX_ENV_KEYS`] currently set in the process environment. A
     /// present-but-non-UTF8 value captures as set-but-empty (see
     /// `captured_value`), never as unset.
     pub fn capture() -> Self {
@@ -343,6 +444,9 @@ impl ProcessEnvSnapshot {
         let vars = CAPTURED_ENV_KEYS
             .iter()
             .chain(MESSAGING_ENV_KEYS.iter())
+            .chain(DISCORD_ENV_KEYS.iter())
+            .chain(SLACK_ENV_KEYS.iter())
+            .chain(MATRIX_ENV_KEYS.iter())
             .filter_map(|key| lookup(key).map(|v| ((*key).to_owned(), v)))
             .collect();
         Self { vars }
@@ -16172,9 +16276,26 @@ fallback_providers:
     fn snapshot_captures_messaging_keys_beside_the_resolution_keys() {
         // Every messaging name is captured once at startup, alongside
         // (never instead of) the resolution keys; nothing else is.
-        for key in MESSAGING_ENV_KEYS {
+        // Plan 02 G0 extends the snapshot with the Discord/Slack/Matrix
+        // option names, which likewise must not overlap the older lists.
+        for key in MESSAGING_ENV_KEYS
+            .iter()
+            .chain(DISCORD_ENV_KEYS.iter())
+            .chain(SLACK_ENV_KEYS.iter())
+            .chain(MATRIX_ENV_KEYS.iter())
+        {
             assert!(
                 !CAPTURED_ENV_KEYS.contains(&key),
+                "{key} listed in both slices"
+            );
+        }
+        for key in DISCORD_ENV_KEYS
+            .iter()
+            .chain(SLACK_ENV_KEYS.iter())
+            .chain(MATRIX_ENV_KEYS.iter())
+        {
+            assert!(
+                !MESSAGING_ENV_KEYS.contains(key),
                 "{key} listed in both slices"
             );
         }
@@ -16182,7 +16303,10 @@ fallback_providers:
             "TELEGRAM_BOT_TOKEN" => Some("1:t".to_owned()),
             "HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS" => Some("2.5".to_owned()),
             "OPENAI_API_KEY" => Some("sk".to_owned()),
-            "TELEGRAM_WEBHOOK_PORT" | "SLACK_BOT_TOKEN" => Some("uncaptured".to_owned()),
+            "TELEGRAM_WEBHOOK_PORT" => Some("uncaptured".to_owned()),
+            "SLACK_BOT_TOKEN" | "DISCORD_BOT_TOKEN" | "MATRIX_ACCESS_TOKEN" => {
+                Some("captured".to_owned())
+            }
             _ => None,
         });
         assert_eq!(snapshot.get("TELEGRAM_BOT_TOKEN"), Some("1:t"));
@@ -16192,10 +16316,12 @@ fallback_providers:
         );
         assert_eq!(snapshot.get("OPENAI_API_KEY"), Some("sk"));
         assert_eq!(snapshot.get("TELEGRAM_WEBHOOK_PORT"), None);
-        assert_eq!(snapshot.get("SLACK_BOT_TOKEN"), None);
+        assert_eq!(snapshot.get("SLACK_BOT_TOKEN"), Some("captured"));
+        assert_eq!(snapshot.get("DISCORD_BOT_TOKEN"), Some("captured"));
+        assert_eq!(snapshot.get("MATRIX_ACCESS_TOKEN"), Some("captured"));
         assert_eq!(
             snapshot.vars.len(),
-            3,
+            6,
             "only listed names enter the snapshot"
         );
     }
