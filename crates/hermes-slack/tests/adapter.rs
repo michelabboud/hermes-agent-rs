@@ -864,6 +864,190 @@ async fn adapter_is_object_safe() {
     boxed.shutdown().await;
 }
 
+/// S5: inbound files map to durable refs carrying only the workspace
+/// team and the file id — never a URL — with forwarded (shared-message)
+/// files merged in order and deduped by id. `slack_audio` subtypes and
+/// `audio_message*` names classify as Voice even when Slack mislabels
+/// the mimetype as video.
+fn managed_file_frame(envelope_id: &str, ts: &str) -> String {
+    serde_json::json!({
+        "envelope_id": envelope_id,
+        "type": "events_api",
+        "accepts_response_payload": false,
+        "payload": {
+            "type": "event_callback",
+            "team_id": "T1",
+            "event_id": "Ev1",
+            "event": {
+                "type": "app_mention", "user": "U1", "channel": "C1",
+                "text": "<@UBOT> see these", "ts": ts, "channel_type": "channel",
+                "files": [
+                    {"id": "F1", "name": "pic.png", "mimetype": "image/png",
+                     "size": 1234,
+                     "url_private": "https://files.slack.com/files-pri/T1-F1/pic.png"},
+                    {"id": "F2", "name": "audio_message_1.m4a",
+                     "mimetype": "video/mp4", "size": 99,
+                     "url_private": "https://files.slack.com/files-pri/T1-F2/a.m4a"},
+                    {"id": "F1", "name": "pic.png", "mimetype": "image/png",
+                     "size": 1234},
+                ],
+                "attachments": [
+                    {"is_share": true, "files": [
+                        {"id": "F3", "name": "doc.pdf",
+                         "mimetype": "application/pdf", "size": 55,
+                         "url_private_download": "https://files.slack.com/files-pri/T1-F3/d.pdf"},
+                        {"id": "F2", "name": "dup", "mimetype": "video/mp4",
+                         "size": 1},
+                    ]},
+                    {"is_msg_unfurl": true, "files": [
+                        {"id": "F9", "name": "unfurl.png", "mimetype": "image/png",
+                         "size": 7,
+                         "url_private": "https://files.slack.com/files-pri/T1-F9/u.png"},
+                    ]},
+                ],
+            },
+        },
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn slack_file_ref_uses_workspace_and_file_id() {
+    use hermes_gateway::messaging::FileKind;
+
+    let fake = Arc::new(FakeTransport::new());
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true, "team_id": "T1", "user_id": "UBOT",
+        "team": "t1", "user": "bot",
+    })));
+    let adapter =
+        SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(managed_live("T1"));
+    adapter.set_bot_user_id("UBOT");
+    fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
+    adapter.start().await.expect("managed start ok");
+    fake.push_socket_frame(managed_file_frame("efile-1", "3.000003"));
+
+    let event = next_event(&adapter).await;
+    assert_eq!(event.event_id, "3.000003");
+    assert_eq!(event.files.len(), 3, "got: {:?}", event.files);
+
+    let ids: Vec<serde_json::Value> = event
+        .files
+        .iter()
+        .map(|file| serde_json::from_str::<serde_json::Value>(&file.id).expect("ref is JSON"))
+        .collect();
+    assert_eq!(ids[0], serde_json::json!(["T1", "F1"]));
+    assert_eq!(ids[1], serde_json::json!(["T1", "F2"]));
+    assert_eq!(ids[2], serde_json::json!(["T1", "F3"]));
+    assert_eq!(event.files[0].kind, FileKind::Image);
+    assert_eq!(event.files[1].kind, FileKind::Voice);
+    assert_eq!(event.files[2].kind, FileKind::Document);
+
+    // The durable event persists no URL anywhere.
+    let serialized = serde_json::to_string(&event).expect("event serializes");
+    for needle in ["http", "url_private", "files.slack.com", "slack-files.com"] {
+        assert!(
+            !serialized.contains(needle),
+            "event leaks {needle}: {serialized}"
+        );
+    }
+    adapter.shutdown().await;
+}
+
+/// S5: `download` resolves the ref through `files.info` on the same
+/// workspace bot, refuses a foreign team before any API call, requires
+/// a known size for documents, and surfaces the fixed notice — never a
+/// URL — on every failure.
+#[tokio::test]
+async fn slack_private_download_uses_files_info_and_caps_bytes() {
+    use hermes_gateway::PlatformAdapter;
+    use hermes_gateway::messaging::{FileKind, RemoteFile};
+
+    let fake = Arc::new(FakeTransport::new());
+    let adapter =
+        SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(managed_live("T1"));
+    adapter.set_bot_user_id("UBOT");
+
+    let file = RemoteFile {
+        id: serde_json::json!(["T1", "F1"]).to_string(),
+        kind: FileKind::Image,
+        name: Some("pic.png".to_owned()),
+        mime: Some("image/png".to_owned()),
+        size: Some(5),
+    };
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "file": {"id": "F1", "name": "pic.png", "mimetype": "image/png",
+                 "size": 5,
+                 "url_private": "https://files.slack.com/files-pri/T1-F1/pic.png"},
+    })));
+    fake.set_private_fetch_result(Ok(b"PNGDATA".to_vec()));
+    let download = adapter.download(&file, 1024).await.expect("download ok");
+    assert_eq!(download.bytes, b"PNGDATA");
+    assert_eq!(download.mime, "image/png");
+
+    let calls = fake.api_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "files.info");
+    assert_eq!(calls[0].1["file"], "F1");
+    let fetched = fake.private_fetch_calls();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(
+        fetched[0].0,
+        "https://files.slack.com/files-pri/T1-F1/pic.png"
+    );
+    assert_eq!(fetched[0].1, 1024);
+
+    // Foreign team refused before any API call; the fixed notice names
+    // the scope but never the URL.
+    let foreign = RemoteFile {
+        id: serde_json::json!(["T2", "F1"]).to_string(),
+        kind: FileKind::Image,
+        name: None,
+        mime: None,
+        size: None,
+    };
+    let err = adapter
+        .download(&foreign, 1024)
+        .await
+        .expect_err("foreign team refused");
+    match &err {
+        hermes_gateway::AdapterError::Platform { platform, message } => {
+            assert_eq!(platform, "slack");
+            assert_eq!(message, hermes_slack::adapter::FILE_UNAVAILABLE);
+            assert!(!message.contains("http"), "notice leaks URL: {message}");
+        }
+        other => panic!("expected Platform error, got {other:?}"),
+    }
+    assert_eq!(fake.api_calls().len(), 1, "refused before files.info");
+
+    // A document with unknown size is refused without fetching bytes.
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "file": {"id": "F9", "mimetype": "application/pdf",
+                 "url_private": "https://files.slack.com/files-pri/T1-F9/d.pdf"},
+    })));
+    let unsized_doc = RemoteFile {
+        id: serde_json::json!(["T1", "F9"]).to_string(),
+        kind: FileKind::Document,
+        name: None,
+        mime: None,
+        size: None,
+    };
+    let err = adapter
+        .download(&unsized_doc, 1024)
+        .await
+        .expect_err("unsized document refused");
+    match &err {
+        hermes_gateway::AdapterError::Platform { message, .. } => {
+            assert_eq!(message, hermes_slack::adapter::FILE_UNAVAILABLE);
+        }
+        other => panic!("expected Platform error, got {other:?}"),
+    }
+    assert_eq!(fake.private_fetch_calls().len(), 1, "no bytes fetched");
+    adapter.shutdown().await;
+}
+
 #[test]
 fn config_requires_both_tokens() {
     // from_vars is the from_env core; exercise every missing-token branch

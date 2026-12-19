@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use hermes_gateway::{AdapterError, Event, InboundMessage, Kind, Route};
+use hermes_gateway::{AdapterError, Event, FileKind, InboundMessage, Kind, RemoteFile, Route};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -476,6 +476,7 @@ pub(crate) fn normalize_rich_message(
         let thread = live.reply_in_thread.then(|| ts.clone());
         (Kind::Channel, thread)
     };
+    let files = message_files(msg, &live.team);
     Ok(Some(Event {
         msg: InboundMessage {
             platform: PLATFORM.to_owned(),
@@ -492,11 +493,144 @@ pub(crate) fn normalize_rich_message(
             scope: Some(live.team.clone()),
         },
         event_id: ts,
-        files: Vec::new(),
+        files,
         addressed,
         callback: None,
         bot: is_bot,
     }))
+}
+
+/// Build the persisted ref for one inbound file: a JSON array of the
+/// authenticated workspace team and the file id. Never a URL.
+pub(crate) fn file_ref(team: &str, file_id: &str) -> String {
+    Value::Array(vec![
+        Value::String(team.to_owned()),
+        Value::String(file_id.to_owned()),
+    ])
+    .to_string()
+}
+
+/// True for audio-only voice clips (`slack_audio` subtype or an
+/// `audio_message*` name, mirroring the Python upstream). `slack_video`
+/// clips carry a real video track and are deliberately not matched.
+fn is_voice_clip(entry: &Value) -> bool {
+    let subtype = entry
+        .get("subtype")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if subtype == "slack_video" {
+        return false;
+    }
+    if subtype == "slack_audio" {
+        return true;
+    }
+    entry
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("audio_message")
+}
+
+/// [`FileKind`] from the descriptor MIME type and voice-clip heuristics.
+/// Anything that is not image, voice, audio or video (including an
+/// absent or untyped descriptor) defaults to [`FileKind::Document`].
+fn file_kind(mimetype: Option<&str>, entry: &Value) -> FileKind {
+    if is_voice_clip(entry) {
+        return FileKind::Voice;
+    }
+    let lower = mimetype.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.starts_with("image/") {
+        FileKind::Image
+    } else if lower.starts_with("audio/") {
+        FileKind::Audio
+    } else if lower.starts_with("video/") {
+        FileKind::Video
+    } else {
+        FileKind::Document
+    }
+}
+
+/// Map one file descriptor to a [`RemoteFile`] under `team`.
+/// Descriptors without an id are skipped; `url_private[_download]`
+/// fields are never read, so no URL can enter the durable event.
+fn file_descriptor(entry: &Value, team: &str) -> Option<RemoteFile> {
+    let descriptor = entry.as_object()?;
+    let file_id = descriptor
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let mime = descriptor
+        .get("mimetype")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty());
+    let name = descriptor
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            descriptor
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+        })
+        .map(ToOwned::to_owned);
+    Some(RemoteFile {
+        id: file_ref(team, file_id),
+        kind: file_kind(mime, entry),
+        name,
+        mime: mime.map(ToOwned::to_owned),
+        size: descriptor.get("size").and_then(Value::as_u64),
+    })
+}
+
+/// Map a message's own `files` plus the files of forwarded
+/// (`is_share`) attachments to [`RemoteFile`] descriptors under the
+/// authenticated `team`, deduped by file id with the first copy kept.
+/// Anything else (permalink unfurls, descriptors without ids) is
+/// skipped; a single bad descriptor never drops the message.
+pub(crate) fn message_files(msg: &Value, team: &str) -> Vec<RemoteFile> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |entry: &Value| {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let Some(id) = id else { return };
+        if !seen.insert(id.to_owned()) {
+            return;
+        }
+        if let Some(file) = file_descriptor(entry, team) {
+            out.push(file);
+        }
+    };
+    if let Some(files) = msg.get("files").and_then(Value::as_array) {
+        for entry in files {
+            push(entry);
+        }
+    }
+    if let Some(attachments) = msg.get("attachments").and_then(Value::as_array) {
+        for attachment in attachments {
+            let shared = attachment
+                .get("is_share")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !shared {
+                continue;
+            }
+            if let Some(files) = attachment.get("files").and_then(Value::as_array) {
+                for entry in files {
+                    push(entry);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn normalize_slash_command(payload: &Value) -> Result<InboundMessage, AdapterError> {
