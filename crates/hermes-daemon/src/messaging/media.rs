@@ -52,6 +52,9 @@ pub const MAX_EVENT_BYTES: usize = 20 * 1024 * 1024;
 /// The only words a refused outbound attachment produces.
 pub const UNAVAILABLE: &str = "Attachment unavailable.";
 
+/// The only file name an exported conversation is delivered under.
+pub const TRANSCRIPT_FILE_NAME: &str = "conversation.md";
+
 /// Profile cache directory, relative to the profile home.
 const CACHE_DIR: &str = "cache";
 
@@ -338,6 +341,23 @@ pub fn extract(
         out.push_str(UNAVAILABLE);
     }
     Ok((out, parts))
+}
+
+/// An exported conversation as a document for `chat`, to be sent as
+/// [`Part::Document`].
+///
+/// It carries the UTF-8 bytes of `markdown` themselves, so nothing is
+/// written to disk and no path is involved, and its name is always
+/// [`TRANSCRIPT_FILE_NAME`]. `None` when it is larger than
+/// [`MAX_FILE_BYTES`].
+pub fn transcript(chat: &str, markdown: String) -> Option<MediaMessage> {
+    (markdown.len() <= MAX_FILE_BYTES).then(|| MediaMessage {
+        chat_id: chat.to_owned(),
+        source: MediaSource::Bytes(markdown.into_bytes()),
+        caption: None,
+        file_name: Some(TRANSCRIPT_FILE_NAME.to_owned()),
+        reply_to: None,
+    })
 }
 
 /// One `MEDIA:` tag found outside protected text.
@@ -941,6 +961,20 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR fixture";
     const OGG: &[u8] = b"OggS\0\x02 voice fixture";
     const PDF: &[u8] = b"%PDF-1.7 fixture";
+
+    #[test]
+    fn transcript_attachment_is_named_bytes_with_a_cap() {
+        let document = transcript("A", "# Grüße\n".to_owned()).expect("small enough");
+        assert_eq!(document.chat_id, "A");
+        assert_eq!(document.file_name.as_deref(), Some("conversation.md"));
+        let MediaSource::Bytes(bytes) = document.source else {
+            panic!("a path was sent");
+        };
+        assert_eq!(bytes, "# Grüße\n".as_bytes());
+
+        assert!(transcript("A", "x".repeat(MAX_FILE_BYTES)).is_some());
+        assert!(transcript("A", "x".repeat(MAX_FILE_BYTES + 1)).is_none());
+    }
 
     /// Adapter that serves fixture bytes by file id and records every
     /// download it was asked for, with the cap it was given.
