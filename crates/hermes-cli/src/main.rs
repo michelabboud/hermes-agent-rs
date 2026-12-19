@@ -6065,12 +6065,12 @@ fn format_date_string(days: i64) -> String {
 /// command (chat, doctor, gateway, dashboard, update), so bare
 /// `hermes …` with no environment set just works on a Python
 /// machine. `python_root` is set exactly when the fallback applied.
-struct EffectivePaths {
-    root: PathBuf,
-    profile_home: PathBuf,
-    config: PathBuf,
-    state_db: PathBuf,
-    python_root: Option<PathBuf>,
+pub(crate) struct EffectivePaths {
+    pub(crate) root: PathBuf,
+    pub(crate) profile_home: PathBuf,
+    pub(crate) config: PathBuf,
+    pub(crate) state_db: PathBuf,
+    pub(crate) python_root: Option<PathBuf>,
 }
 
 fn effective_profile_paths<E: hermes_home::EnvSource>(
