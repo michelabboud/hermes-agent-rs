@@ -32,6 +32,7 @@
 //! is inert.
 
 pub mod chat_access;
+pub mod chat_cron;
 pub mod commands;
 pub mod config;
 pub mod cron_ticker;
