@@ -2,3 +2,6 @@
 /generated_images/
 /.muse/worktrees/
 /docs/security/backlog.local.md
+# hermes-slack test exhaust: integration tests settle addressed events
+# against a relative checkpoint path, regenerating this on every run.
+/crates/hermes-slack/slack-*.json

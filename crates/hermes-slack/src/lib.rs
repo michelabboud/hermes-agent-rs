@@ -27,6 +27,7 @@
 pub mod adapter;
 pub mod block_kit;
 pub mod normalize;
+pub mod rehydrate;
 pub mod ssrf;
 pub mod transport;
 pub mod watermark;
