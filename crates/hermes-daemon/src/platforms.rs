@@ -57,6 +57,7 @@ use crate::cron_ticker::ProfileInfo;
 use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
 pub mod discord;
+pub mod matrix;
 pub mod options;
 pub mod slack;
 pub mod telegram;
@@ -102,6 +103,7 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 /// is one module and one tuple here; nothing else switches on platform.
 pub const FACTORIES: &[(&str, Factory)] = &[
     ("discord", discord::build),
+    ("matrix", matrix::build),
     ("slack", slack::build),
     ("telegram", telegram::build),
 ];
@@ -794,7 +796,7 @@ mod tests {
         let keys: Vec<&str> = FACTORIES.iter().map(|(key, _)| *key).collect();
         assert_eq!(
             keys,
-            ["discord", "slack", "telegram"],
+            ["discord", "matrix", "slack", "telegram"],
             "every converted platform is registered once"
         );
         assert!(keys.into_iter().all(registered));
