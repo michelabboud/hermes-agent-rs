@@ -52,7 +52,7 @@ use twilight_model::gateway::CloseCode;
 use twilight_model::gateway::event::Event;
 use twilight_model::gateway::payload::incoming::{GuildCreate, MessageCreate, ThreadListSync};
 
-use crate::adapter::{DiscordAdapter, DiscordRouting};
+use crate::adapter::{AutoThreadKind, AutoThreadState, DiscordAdapter, DiscordRouting};
 use crate::pacing::BucketPacer;
 use crate::payload::{SlashCommandSpec, parse_snowflake, strip_self_mentions};
 use crate::transport::{RestTransport, request_paced};
@@ -371,6 +371,7 @@ pub(crate) struct GatewayRuntime {
     lookup_pacer: StdMutex<BucketPacer>,
     bot_user_id: Option<String>,
     routing: Arc<StdMutex<DiscordRouting>>,
+    auto_threads: Arc<StdMutex<AutoThreadState>>,
     inbox_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<InboundMessage>>>>,
     event_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<GatewayEvent>>>>,
     /// The single event sender, cloned lazily on first dispatch.
@@ -415,6 +416,7 @@ impl GatewayRuntime {
         transport: Arc<dyn RestTransport>,
         bot_user_id: Option<String>,
         routing: Arc<StdMutex<DiscordRouting>>,
+        auto_threads: Arc<StdMutex<AutoThreadState>>,
         inbox_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<InboundMessage>>>>,
         event_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<GatewayEvent>>>>,
         state_tx: watch::Sender<LiveState>,
@@ -427,6 +429,7 @@ impl GatewayRuntime {
             lookup_pacer: StdMutex::new(BucketPacer::new()),
             bot_user_id,
             routing,
+            auto_threads,
             inbox_tx,
             event_tx,
             sender_slot: StdMutex::new(None),
@@ -581,6 +584,15 @@ impl GatewayRuntime {
             .and_then(|cache| cache.get(channel_id).cloned())
     }
 
+    /// Parent channel for a known auto-thread id from the shared
+    /// state (recorded by route preparation under the same lock).
+    fn auto_thread_parent(&self, channel_id: &str) -> Option<String> {
+        self.auto_threads
+            .lock()
+            .ok()
+            .and_then(|state| state.thread_parent(channel_id))
+    }
+
     fn cache_parent(&self, channel_id: String, parent: Option<String>) {
         if let Ok(mut cache) = self.thread_parents.lock() {
             cache.insert(channel_id, parent);
@@ -676,12 +688,18 @@ impl GatewayRuntime {
             (None, false)
         } else {
             let channel_id = body.channel_id.to_string();
-            let parent = match self.resolve_parent(&channel_id).await {
-                Ok(parent) => parent,
-                Err(()) => return DispatchOutcome::Settled,
-            };
-            let known_thread = parent.is_some();
-            (parent, known_thread)
+            // Auto-thread state first, under the same lock preparation
+            // records created threads under (no channel lookup needed).
+            if let Some(parent) = self.auto_thread_parent(&channel_id) {
+                (Some(parent), true)
+            } else {
+                let parent = match self.resolve_parent(&channel_id).await {
+                    Ok(parent) => parent,
+                    Err(()) => return DispatchOutcome::Settled,
+                };
+                let known_thread = parent.is_some();
+                (parent, known_thread)
+            }
         };
         let routing = match self.routing.lock() {
             Ok(guard) => guard.clone(),
@@ -710,6 +728,22 @@ impl GatewayRuntime {
             Ok(Some(event)) => event,
             Ok(None) | Err(_) => return DispatchOutcome::Settled,
         };
+        // Track the gateway kind for plan_route and mark admitted
+        // thread activity as participation, under the same lock
+        // preparation records created threads under.
+        {
+            let kind = match type_number {
+                19 => AutoThreadKind::Reply,
+                _ => AutoThreadKind::TopLevel,
+            };
+            if let Ok(mut state) = self.auto_threads.lock() {
+                state.record_kind(&event.event_id, kind);
+                if let Some(thread) = event.route.thread.clone() {
+                    let chat = event.route.chat.clone();
+                    state.mark_thread(&thread, &chat);
+                }
+            }
+        }
         let Some(sender) = self.event_sender().await else {
             return DispatchOutcome::Settled;
         };

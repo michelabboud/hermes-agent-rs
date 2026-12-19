@@ -10,9 +10,11 @@
 //! never a panic, and replayed message ids are dropped by the
 //! bounded dedup claim in [`PlatformAdapter::next_inbound`].
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_gateway::{
@@ -30,7 +32,8 @@ use crate::payload::{
     create_thread_payload, parse_snowflake, split_message_text, strip_self_mentions,
 };
 use crate::transport::{
-    MultipartPart, ReqwestTransport, RestTransport, request_paced, request_paced_multipart,
+    MultipartPart, ReqwestTransport, RestOutcome, RestTransport, request_paced,
+    request_paced_multipart,
 };
 
 /// Maximum application commands accepted in one bulk registration.
@@ -121,12 +124,163 @@ impl Default for DiscordRouting {
     }
 }
 
+/// Fixed user-visible notice when auto-thread creation fails. The text
+/// comes from `locales/en.yaml`
+/// (`platform.discord.thread.auto_create_failed`); it is one literal
+/// line so a failed turn stops with exactly this message and never
+/// falls back to a parent-channel delivery.
+pub const AUTO_THREAD_FAILURE_NOTICE: &str = "⚠️ Hermes could not create a Discord thread for this message, so the request was not processed. Please retry.";
+/// Bound on remembered auto-thread ids (participation).
+pub const MAX_KNOWN_THREADS: usize = 5000;
+/// Bound on pending per-message kinds feeding
+/// [`PlatformAdapter::plan_route`].
+const MAX_PENDING_KINDS: usize = 1024;
+/// Thread archive duration for seeded auto-threads, in minutes.
+const AUTO_THREAD_ARCHIVE_MINUTES: u64 = 1440;
+/// Delay before retrying a thread creation that definitely never
+/// reached Discord.
+const AUTO_THREAD_RETRY_DELAY: Duration = Duration::from_millis(750);
+
+/// Gateway message kind tracked for auto-thread planning: only
+/// top-level messages (type 0) may seed threads; native replies
+/// (type 19) never do. Recorded at admission and consulted by
+/// [`PlatformAdapter::plan_route`], which only sees the normalised
+/// event where the raw type is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoThreadKind {
+    TopLevel,
+    Reply,
+}
+
+/// FIFO-bounded string-to-string map: re-inserts update the value in
+/// place, and the oldest key is evicted past capacity.
+#[derive(Debug)]
+struct BoundedMap {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl BoundedMap {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.map.get(key).map(String::as_str)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn insert(&mut self, key: String, value: String) {
+        if self.map.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > self.capacity {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+/// Shared auto-thread state behind one lock: known thread
+/// participation, seed-to-thread resolutions, in-flight seeds, and
+/// pending message kinds. Cloned into the live gateway runtime so
+/// dispatch filtering and route preparation observe and record under
+/// the same lock.
+#[derive(Debug)]
+pub(crate) struct AutoThreadState {
+    /// Thread id to parent channel id (admitted thread activity or a
+    /// successful thread send marks participation).
+    threads: BoundedMap,
+    /// Projected seed (original message id) to created thread id.
+    seeds: BoundedMap,
+    /// Seeds with a creation in flight right now.
+    inflight: HashSet<String>,
+    /// Message id to gateway kind (pending until planned).
+    kinds: BoundedMap,
+}
+
+impl AutoThreadState {
+    pub(crate) fn new() -> Self {
+        Self {
+            threads: BoundedMap::new(MAX_KNOWN_THREADS),
+            seeds: BoundedMap::new(MAX_KNOWN_THREADS),
+            inflight: HashSet::new(),
+            kinds: BoundedMap::new(MAX_PENDING_KINDS),
+        }
+    }
+
+    pub(crate) fn record_kind(&mut self, message_id: &str, kind: AutoThreadKind) {
+        let value = match kind {
+            AutoThreadKind::TopLevel => "top",
+            AutoThreadKind::Reply => "reply",
+        };
+        self.kinds.insert(message_id.to_owned(), value.to_owned());
+    }
+
+    pub(crate) fn message_kind(&self, message_id: &str) -> Option<AutoThreadKind> {
+        match self.kinds.get(message_id) {
+            Some("reply") => Some(AutoThreadKind::Reply),
+            Some(_) => Some(AutoThreadKind::TopLevel),
+            None => None,
+        }
+    }
+
+    /// Mark thread participation (admitted thread activity or a
+    /// successful thread send).
+    pub(crate) fn mark_thread(&mut self, thread_id: &str, parent_id: &str) {
+        if !thread_id.is_empty() && !parent_id.is_empty() {
+            self.threads
+                .insert(thread_id.to_owned(), parent_id.to_owned());
+        }
+    }
+
+    /// Parent channel for a known thread id, resolving projected
+    /// seeds to the thread created for them.
+    pub(crate) fn thread_parent(&self, channel_id: &str) -> Option<String> {
+        if let Some(parent) = self.threads.get(channel_id) {
+            return Some(parent.to_owned());
+        }
+        let resolved = self.seeds.get(channel_id)?;
+        self.threads.get(resolved).map(str::to_owned)
+    }
+
+    /// Send target for a thread slot: the created thread when the
+    /// slot is a resolved seed, otherwise the slot itself.
+    pub(crate) fn resolve_target(&self, thread: &str) -> String {
+        self.seeds.get(thread).unwrap_or(thread).to_owned()
+    }
+
+    /// Thread already created (or verified) for a seed.
+    pub(crate) fn created_for(&self, seed: &str) -> Option<String> {
+        self.seeds.get(seed).map(str::to_owned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known_count(&self) -> usize {
+        self.threads.len()
+    }
+}
+
 /// Discord implementation of the F3a contract.
 pub struct DiscordAdapter {
     config: DiscordConfig,
     // Shared with the live-gateway task so routing edits apply to
     // in-flight dispatch without restarting the shard.
     routing: Arc<StdMutex<DiscordRouting>>,
+    // Shared with the live-gateway task so dispatch filtering and
+    // route preparation observe and record known threads under one
+    // lock.
+    auto_threads: Arc<StdMutex<AutoThreadState>>,
     transport: Arc<dyn RestTransport>,
     // std mutex: only ever held for synchronous bucket bookkeeping,
     // never across an await (see transport::request_paced).
@@ -153,6 +307,7 @@ impl DiscordAdapter {
         Self {
             config,
             routing: Arc::new(StdMutex::new(DiscordRouting::default())),
+            auto_threads: Arc::new(StdMutex::new(AutoThreadState::new())),
             transport,
             pacer: StdMutex::new(BucketPacer::new()),
             dedup: Mutex::new(dedup),
@@ -230,6 +385,7 @@ impl DiscordAdapter {
             Arc::clone(&self.transport),
             self.config.bot_user_id.clone(),
             Arc::clone(&self.routing),
+            Arc::clone(&self.auto_threads),
             Arc::clone(&self.inbox_tx),
             Arc::clone(&self.event_tx),
             state_tx,
@@ -387,14 +543,47 @@ impl DiscordAdapter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        Self::ingest_with(
+        let admitted = Self::ingest_with(
             &routing,
             self.config.bot_user_id.as_deref(),
             value,
             parent,
             known_thread,
         )
-        .await
+        .await?;
+        let Some(event) = admitted else {
+            return Ok(None);
+        };
+        // Track the gateway kind for plan_route (the normalised event
+        // no longer carries it) and mark admitted thread activity as
+        // participation.
+        let kind = match value.get("type").and_then(Value::as_u64) {
+            Some(19) => AutoThreadKind::Reply,
+            _ => AutoThreadKind::TopLevel,
+        };
+        {
+            let mut state = self.lock_threads();
+            state.record_kind(&event.event_id, kind);
+            if let Some(thread) = event.route.thread.clone() {
+                let chat = event.route.chat.clone();
+                state.mark_thread(&thread, &chat);
+            }
+        }
+        Ok(Some(event))
+    }
+
+    /// Lock the shared auto-thread state (poison-tolerant: a
+    /// poisoned mutex still yields its guarded state).
+    fn lock_threads(&self) -> std::sync::MutexGuard<'_, AutoThreadState> {
+        self.auto_threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Threads this adapter currently participates in (tests).
+    #[cfg(test)]
+    fn auto_thread_known_count(&self) -> usize {
+        self.lock_threads().known_count()
     }
 
     /// Admission and normalization core behind [`DiscordAdapter::ingest_message`],
@@ -574,6 +763,169 @@ impl DiscordAdapter {
         )
         .await?;
         outcome_id(&outcome, "thread creation")
+    }
+
+    /// POST the thread-from-message seed, with one retry after a
+    /// definite transient pre-send failure and a lookup for ambiguous
+    /// outcomes. Never posts a seed message (unlike the upstream
+    /// fallback): a failed lookup surfaces the fixed notice instead.
+    async fn create_seed_thread(
+        &self,
+        chat: &str,
+        seed: &str,
+        title: &str,
+    ) -> Result<(), AdapterError> {
+        let payload = create_thread_payload(title, AUTO_THREAD_ARCHIVE_MINUTES)
+            .map_err(|_| thread_failure())?;
+        let path = format!("channels/{chat}/messages/{seed}/threads");
+        match request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "POST",
+            &path,
+            &payload,
+        )
+        .await
+        {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                self.record_created_thread(chat, seed, &outcome).await
+            }
+            Ok(_) => Err(thread_failure()),
+            Err(error) => match seed_failure_kind(&error) {
+                SeedFailure::Retryable => {
+                    tokio::time::sleep(AUTO_THREAD_RETRY_DELAY).await;
+                    match request_paced(
+                        self.transport.as_ref(),
+                        &self.pacer,
+                        "POST",
+                        &path,
+                        &payload,
+                    )
+                    .await
+                    {
+                        Ok(outcome) if (200..300).contains(&outcome.status) => {
+                            self.record_created_thread(chat, seed, &outcome).await
+                        }
+                        Ok(_) => Err(thread_failure()),
+                        Err(retry_error) => match seed_failure_kind(&retry_error) {
+                            SeedFailure::Ambiguous => self.verify_seed_thread(chat, seed).await,
+                            _ => Err(thread_failure()),
+                        },
+                    }
+                }
+                SeedFailure::Ambiguous => self.verify_seed_thread(chat, seed).await,
+                SeedFailure::Definite => Err(thread_failure()),
+            },
+        }
+    }
+
+    /// Record a created thread under the same lock as the filter's
+    /// known-thread state. The returned thread must root in the
+    /// committed chat; any other outcome stops the turn.
+    async fn record_created_thread(
+        &self,
+        chat: &str,
+        seed: &str,
+        outcome: &RestOutcome,
+    ) -> Result<(), AdapterError> {
+        let value: Value = serde_json::from_slice(&outcome.body).map_err(|_| thread_failure())?;
+        let thread = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(thread_failure)?;
+        let thread = parse_snowflake(thread, "thread")
+            .map_err(|_| thread_failure())?
+            .to_string();
+        if let Some(parent) = value.get("parent_id").and_then(Value::as_str)
+            && parent != chat
+        {
+            return Err(thread_failure());
+        }
+        {
+            let mut state = self.lock_threads();
+            state.threads.insert(thread.clone(), chat.to_owned());
+            state.seeds.insert(seed.to_owned(), thread.clone());
+        }
+        {
+            let mut dedup = self.dedup.lock().await;
+            dedup.claim(&thread);
+        }
+        Ok(())
+    }
+
+    /// Resolve an ambiguous creation: look the seed channel up and
+    /// accept it only when it is a thread parented in the committed
+    /// chat. A failed lookup surfaces the fixed notice (no extra seed
+    /// is ever posted).
+    async fn verify_seed_thread(&self, chat: &str, seed: &str) -> Result<(), AdapterError> {
+        let path = format!("channels/{seed}");
+        let outcome = request_paced(
+            self.transport.as_ref(),
+            &self.pacer,
+            "GET",
+            &path,
+            &Value::Null,
+        )
+        .await
+        .map_err(|_| thread_failure())?;
+        if !(200..300).contains(&outcome.status) {
+            return Err(thread_failure());
+        }
+        let value: Value = serde_json::from_slice(&outcome.body).map_err(|_| thread_failure())?;
+        let thread = value
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(thread_failure)?;
+        parse_snowflake(thread, "id").map_err(|_| thread_failure())?;
+        let is_thread = matches!(
+            value.get("type").and_then(Value::as_i64),
+            Some(10 | 11 | 12)
+        );
+        let parent_ok = value
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .is_some_and(|parent| parent == chat);
+        if !is_thread || !parent_ok {
+            return Err(thread_failure());
+        }
+        {
+            let mut state = self.lock_threads();
+            state.threads.insert(thread.to_owned(), chat.to_owned());
+            state.seeds.insert(seed.to_owned(), thread.to_owned());
+        }
+        {
+            let mut dedup = self.dedup.lock().await;
+            dedup.claim(thread);
+        }
+        Ok(())
+    }
+
+    /// Bounded wait for another task's creation of the same seed
+    /// (normally zero iterations: callers run sequentially).
+    async fn wait_seed_inflight(&self, seed: &str) {
+        for _ in 0..200 {
+            let pending = self.lock_threads().inflight.contains(seed);
+            if !pending {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Native REST channel for `route`: the created thread when the
+    /// route's thread slot is a resolved auto-thread seed, otherwise
+    /// the thread slot itself (Discord threads are channels of their
+    /// own) or the route chat. Both are validated snowflakes.
+    fn thread_send_target(&self, route: &Route) -> Result<String, AdapterError> {
+        match route.thread.as_deref().filter(|thread| !thread.is_empty()) {
+            Some(thread) => {
+                let resolved = self.lock_threads().resolve_target(thread);
+                Ok(parse_snowflake(&resolved, "route.thread")?.to_string())
+            }
+            None => resolve_channel_id(&route.chat),
+        }
     }
 
     /// Bulk-register application (slash) commands for the bot's
@@ -853,6 +1205,122 @@ impl PlatformAdapter for DiscordAdapter {
         }
     }
 
+    /// Choose the auto-thread for an admitted top-level eligible guild
+    /// event when auto-threading is on. Only `route` may change, and
+    /// of it only the thread slot and the channel/thread kind: the
+    /// chat and the event identity stay exactly as admitted. Runs
+    /// synchronously with no I/O; anything the choice needs from the
+    /// provider belongs in [`Self::prepare_route`].
+    fn plan_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+        let routing = self
+            .routing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if !routing.auto_thread {
+            return Ok(());
+        }
+        // Admitted top-level guild events only: DMs have no guild
+        // scope, existing threads already carry a thread slot, and
+        // slash/callback events never seed threads.
+        if event.route.kind != Kind::Channel {
+            return Ok(());
+        }
+        if event
+            .route
+            .thread
+            .as_deref()
+            .is_some_and(|thread| !thread.is_empty())
+        {
+            return Ok(());
+        }
+        if event
+            .route
+            .scope
+            .as_deref()
+            .filter(|scope| !scope.is_empty())
+            .is_none()
+        {
+            return Ok(());
+        }
+        if event.callback.is_some() {
+            return Ok(());
+        }
+        // Native replies never seed threads; the raw kind lives only
+        // in the bounded pending metadata (the normalised event no
+        // longer carries it), so an unknown kind proves nothing and is
+        // excluded too.
+        if !matches!(
+            self.lock_threads().message_kind(&event.event_id),
+            Some(AutoThreadKind::TopLevel)
+        ) {
+            return Ok(());
+        }
+        let keys = [event.route.chat.clone()];
+        if channel_list_matches(&routing.no_thread_channels, &keys) {
+            return Ok(());
+        }
+        if channel_list_matches(&routing.free_response_channels, &keys)
+            && !routing.free_response_auto_thread
+        {
+            return Ok(());
+        }
+        let seed = match event.msg.message_id.clone().filter(|id| !id.is_empty()) {
+            Some(seed) => seed,
+            None if !event.event_id.is_empty() => event.event_id.clone(),
+            None => return Ok(()),
+        };
+        // Discord's thread-from-message endpoint seeds from this same
+        // id; the message and its identity stay stable.
+        event.route.thread = Some(seed);
+        event.route.kind = Kind::Thread;
+        Ok(())
+    }
+
+    /// Seed the committed auto-thread from the validated original
+    /// message. The committed route already carries the projected seed
+    /// and is never mutated here (the core re-checks it afterwards):
+    /// creation only has side effects. Anything other than a recorded
+    /// thread stops the turn with the fixed notice.
+    async fn prepare_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+        let Some((seed, chat)) = projected_seed(event) else {
+            // Existing threads bypass creation except on a projected
+            // seed id; anything else is not ours to prepare.
+            return Ok(());
+        };
+        // Idempotent: intake ready() and worker prepared() both run
+        // this for one event, and a retry re-uses the recorded thread
+        // without more I/O.
+        if self.lock_threads().created_for(&seed).is_some() {
+            return Ok(());
+        }
+        self.wait_seed_inflight(&seed).await;
+        if self.lock_threads().created_for(&seed).is_some() {
+            return Ok(());
+        }
+        // Mark the seed before creating: the starter echo (or a replay
+        // of the original message id) then drops at poll and cannot
+        // start a second turn.
+        {
+            let mut dedup = self.dedup.lock().await;
+            dedup.claim(&seed);
+        }
+        {
+            let mut state = self.lock_threads();
+            if state.created_for(&seed).is_some() {
+                return Ok(());
+            }
+            state.inflight.insert(seed.clone());
+        }
+        let title = derive_auto_thread_name(&event.msg.text);
+        let outcome = self.create_seed_thread(&chat, &seed, &title).await;
+        {
+            let mut state = self.lock_threads();
+            state.inflight.remove(&seed);
+        }
+        outcome
+    }
+
     /// Send text to `route`: a threaded route posts to the native
     /// thread channel with a cloned message and skips the reply
     /// reference (which points at a parent-channel message) instead
@@ -866,15 +1334,21 @@ impl PlatformAdapter for DiscordAdapter {
             return Err(malformed("route chat does not match message chat"));
         }
         let mut effective = msg.clone();
-        effective.chat_id = native_target(route)?;
-        if route
+        effective.chat_id = self.thread_send_target(route)?;
+        let threaded = route
             .thread
             .as_deref()
-            .is_some_and(|thread| !thread.is_empty())
-        {
+            .is_some_and(|thread| !thread.is_empty());
+        if threaded {
             effective.reply_to = None;
         }
-        self.send(&effective).await
+        let receipt = self.send(&effective).await?;
+        if threaded {
+            // A successful thread send marks participation.
+            let chat = route.chat.clone();
+            self.lock_threads().mark_thread(&effective.chat_id, &chat);
+        }
+        Ok(receipt)
     }
 
     /// Send media or voice to `route` with the same native thread
@@ -889,25 +1363,31 @@ impl PlatformAdapter for DiscordAdapter {
             return Err(malformed("route chat does not match message chat"));
         }
         let mut effective = msg.clone();
-        effective.chat_id = native_target(route)?;
-        if route
+        effective.chat_id = self.thread_send_target(route)?;
+        let threaded = route
             .thread
             .as_deref()
-            .is_some_and(|thread| !thread.is_empty())
-        {
+            .is_some_and(|thread| !thread.is_empty());
+        if threaded {
             effective.reply_to = None;
         }
-        if voice {
+        let receipt = if voice {
             self.send_voice(&effective).await
         } else {
             self.send_media(&effective).await
+        }?;
+        if threaded {
+            // A successful thread send marks participation.
+            let chat = route.chat.clone();
+            self.lock_threads().mark_thread(&effective.chat_id, &chat);
         }
+        Ok(receipt)
     }
 
     /// Typing in `route` targets the native thread channel when the
     /// route carries a thread.
     async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
-        let target = native_target(route)?;
+        let target = self.thread_send_target(route)?;
         self.send_typing(&target).await
     }
 
@@ -1222,13 +1702,128 @@ fn resolve_channel_id(chat_id: &str) -> Result<String, AdapterError> {
     Ok(numeric.to_string())
 }
 
-/// Native REST channel for a rich `route`: the thread snowflake when
-/// the route carries one (Discord threads are channels of their
-/// own), otherwise the route chat. Both are validated snowflakes.
-fn native_target(route: &Route) -> Result<String, AdapterError> {
-    match route.thread.as_deref().filter(|thread| !thread.is_empty()) {
-        Some(thread) => Ok(parse_snowflake(thread, "route.thread")?.to_string()),
-        None => resolve_channel_id(&route.chat),
+/// Fixed auto-thread failure: the turn stops with this notice and no
+/// parent-channel delivery.
+fn thread_failure() -> AdapterError {
+    AdapterError::Platform {
+        platform: "discord".to_owned(),
+        message: AUTO_THREAD_FAILURE_NOTICE.to_owned(),
+    }
+}
+
+/// How a thread-seed creation attempt failed. Retryable means the
+/// request definitely never reached Discord (safe to POST again after
+/// a short backoff); ambiguous means it may have created the thread
+/// (verify with a lookup instead); definite means Discord answered
+/// and the turn stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedFailure {
+    Retryable,
+    Ambiguous,
+    Definite,
+}
+
+/// Classify a creation failure from the transport's fixed messages
+/// (see `transport::transport_failure`): a refused connection never
+/// reached Discord, a timeout or an unreadable body may have, and a
+/// server answer (or anything else) is definite.
+fn seed_failure_kind(error: &AdapterError) -> SeedFailure {
+    match error {
+        AdapterError::Platform { message, .. } => {
+            let haystack = message.to_lowercase();
+            if haystack.contains("connection failed") {
+                SeedFailure::Retryable
+            } else if haystack.contains("timed out")
+                || haystack.contains("timeout")
+                || haystack.contains("could not be read")
+            {
+                SeedFailure::Ambiguous
+            } else {
+                SeedFailure::Definite
+            }
+        }
+        _ => SeedFailure::Definite,
+    }
+}
+
+/// The projected auto-thread seed of a planned event: Thread kind
+/// with route.thread equal to the original message snowflake.
+/// Anything else (existing threads, DMs, channels) bypasses creation.
+fn projected_seed(event: &Event) -> Option<(String, String)> {
+    if event.route.kind != Kind::Thread {
+        return None;
+    }
+    let thread = event
+        .route
+        .thread
+        .as_deref()
+        .filter(|thread| !thread.is_empty())?;
+    let message = event
+        .msg
+        .message_id
+        .as_deref()
+        .filter(|message| !message.is_empty())?;
+    if thread != message {
+        return None;
+    }
+    Some((thread.to_owned(), event.route.chat.clone()))
+}
+
+/// Whether a channel list names one of `keys` (entries match a
+/// channel id or `"*"`; ignored channels always win upstream of this
+/// check at admission time).
+fn channel_list_matches(list: &[String], keys: &[String]) -> bool {
+    list.iter()
+        .any(|entry| entry == "*" || keys.iter().any(|key| key == entry))
+}
+
+/// Derive the placeholder auto-thread title from message text,
+/// matching the upstream `_derive_auto_thread_name`: strip mention
+/// tokens (`<@id>`, `<@!id>`, `<@&id>`, `<#id>`), collapse whitespace,
+/// `Hermes` when nothing remains, truncate past 80 characters to 77
+/// plus three periods.
+fn derive_auto_thread_name(text: &str) -> String {
+    let mut stripped = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let is_mention = bytes[index] == b'<'
+            && index + 1 < bytes.len()
+            && (bytes[index + 1] == b'@' || bytes[index + 1] == b'#');
+        if is_mention {
+            let mut cursor = index + 2;
+            if bytes[index + 1] == b'@'
+                && cursor < bytes.len()
+                && (bytes[cursor] == b'!' || bytes[cursor] == b'&')
+            {
+                cursor += 1;
+            }
+            let digits = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > digits && cursor < bytes.len() && bytes[cursor] == b'>' {
+                index = cursor + 1;
+                continue;
+            }
+        }
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("byte index stays on a char boundary");
+        stripped.push(ch);
+        index += ch.len_utf8();
+    }
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "Hermes".to_owned();
+    }
+    if collapsed.chars().count() > 80 {
+        let mut title: String = collapsed.chars().take(77).collect();
+        title.push_str("...");
+        title
+    } else {
+        collapsed
     }
 }
 
@@ -1460,15 +2055,18 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     struct FakeTransport {
-        scripted: StdMutex<VecDeque<RestOutcome>>,
+        scripted: StdMutex<VecDeque<Result<RestOutcome, AdapterError>>>,
         calls: StdMutex<Vec<(String, String, Value)>>,
         multipart_calls: StdMutex<Vec<(String, String, Vec<MultipartPart>)>>,
     }
 
     impl FakeTransport {
         fn new(outcomes: Vec<RestOutcome>) -> Self {
+            Self::new_mixed(outcomes.into_iter().map(Ok).collect())
+        }
+        fn new_mixed(script: Vec<Result<RestOutcome, AdapterError>>) -> Self {
             Self {
-                scripted: StdMutex::new(outcomes.into()),
+                scripted: StdMutex::new(script.into()),
                 calls: StdMutex::new(Vec::new()),
                 multipart_calls: StdMutex::new(Vec::new()),
             }
@@ -1494,11 +2092,10 @@ mod tests {
                 path.to_owned(),
                 body.clone(),
             ));
-            self.scripted
-                .lock()
-                .expect("lock")
-                .pop_front()
-                .ok_or_else(|| AdapterError::Unavailable("script exhausted".to_owned()))
+            match self.scripted.lock().expect("lock").pop_front() {
+                Some(result) => result,
+                None => Err(AdapterError::Unavailable("script exhausted".to_owned())),
+            }
         }
 
         async fn request_multipart(
@@ -1512,11 +2109,10 @@ mod tests {
                 path.to_owned(),
                 parts.to_vec(),
             ));
-            self.scripted
-                .lock()
-                .expect("lock")
-                .pop_front()
-                .ok_or_else(|| AdapterError::Unavailable("script exhausted".to_owned()))
+            match self.scripted.lock().expect("lock").pop_front() {
+                Some(result) => result,
+                None => Err(AdapterError::Unavailable("script exhausted".to_owned())),
+            }
         }
     }
 
@@ -2236,5 +2832,400 @@ mod tests {
             adapter.next_event().await.is_none(),
             "settled replay dropped, then closed"
         );
+    }
+
+    fn guild_message(id: &str, channel: &str, author: &str, content: &str, ty: u64) -> Value {
+        json!({
+            "id": id,
+            "channel_id": channel,
+            "guild_id": "7",
+            "author": {"id": author, "username": "someone", "bot": false},
+            "content": content,
+            "timestamp": "2024-01-01T00:00:00Z",
+            "type": ty,
+        })
+    }
+
+    async fn admitted_and_planned(
+        adapter: &DiscordAdapter,
+        id: &str,
+        channel: &str,
+        content: &str,
+        ty: u64,
+    ) -> Event {
+        let value = guild_message(id, channel, "30", content, ty);
+        let mut event = adapter
+            .ingest_message(&value, None, false)
+            .await
+            .expect("ingest ok")
+            .expect("admitted");
+        adapter.plan_route(&mut event).expect("plan ok");
+        event
+    }
+
+    fn transport_timeout() -> AdapterError {
+        AdapterError::Platform {
+            platform: "discord".to_owned(),
+            message: "Discord API request timed out.".to_owned(),
+        }
+    }
+
+    fn transport_connection_failed() -> AdapterError {
+        AdapterError::Platform {
+            platform: "discord".to_owned(),
+            message: "Discord API connection failed.".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_thread_plan_projects_seed_for_eligible_top_level() {
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+        assert_eq!(event.route.kind, Kind::Thread);
+        assert_eq!(event.route.thread.as_deref(), Some("40"));
+        assert_eq!(event.route.chat, "20");
+        assert_eq!(event.msg.chat_id, "20");
+        assert_eq!(event.msg.message_id.as_deref(), Some("40"));
+        assert_eq!(event.event_id, "40");
+        assert_eq!(event.route.scope.as_deref(), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn auto_thread_plan_excludes_ineligible() {
+        // DM: no guild scope, never threaded.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let mut dm = guild_message("50", "60", "30", "hello", 0);
+        dm.as_object_mut().expect("object").remove("guild_id");
+        let mut event = adapter
+            .ingest_message(&dm, None, false)
+            .await
+            .expect("ingest ok")
+            .expect("dm admitted");
+        adapter.plan_route(&mut event).expect("plan ok");
+        assert_eq!(event.route.kind, Kind::Dm);
+        assert!(event.route.thread.is_none());
+
+        // Existing thread: route already carries a thread.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let value = guild_message("51", "20", "30", "<@99> follow up", 0);
+        let mut event = adapter
+            .ingest_message(&value, Some("10"), true)
+            .await
+            .expect("ingest ok")
+            .expect("known thread admitted");
+        assert_eq!(event.route.kind, Kind::Thread);
+        adapter.plan_route(&mut event).expect("plan ok");
+        assert_eq!(event.route.thread.as_deref(), Some("20"));
+
+        // Native reply: admitted by mention but never seeds a thread.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let event = admitted_and_planned(&adapter, "52", "20", "<@99> replying", 19).await;
+        assert_eq!(event.route.kind, Kind::Channel);
+        assert!(event.route.thread.is_none());
+
+        // Slash/callback event: never seeds a thread. The callback is set
+        // before the single plan pass, matching the intake flow.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let value = guild_message("53", "20", "30", "<@99> hi", 0);
+        let mut event = adapter
+            .ingest_message(&value, None, false)
+            .await
+            .expect("ingest ok")
+            .expect("admitted");
+        event.callback = Some(("query".to_owned(), "action".to_owned()));
+        adapter.plan_route(&mut event).expect("plan ok");
+        assert_eq!(event.route.kind, Kind::Channel);
+        assert!(event.route.thread.is_none());
+
+        // No-thread channel: stays in the parent channel.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting {
+            no_thread_channels: vec!["20".to_owned()],
+            ..DiscordRouting::default()
+        });
+        let event = admitted_and_planned(&adapter, "54", "20", "<@99> hi", 0).await;
+        assert_eq!(event.route.kind, Kind::Channel);
+        assert!(event.route.thread.is_none());
+
+        // Free channel without opt-in: responds inline, no thread.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting {
+            free_response_channels: vec!["20".to_owned()],
+            ..DiscordRouting::default()
+        });
+        let event = admitted_and_planned(&adapter, "55", "20", "free hello", 0).await;
+        assert!(event.route.thread.is_none());
+
+        // Free channel with opt-in: threads like a mention.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting {
+            free_response_channels: vec!["20".to_owned()],
+            free_response_auto_thread: true,
+            ..DiscordRouting::default()
+        });
+        let event = admitted_and_planned(&adapter, "56", "20", "free hello", 0).await;
+        assert_eq!(event.route.thread.as_deref(), Some("56"));
+
+        // Auto-threading disabled: admission without projection.
+        let (adapter, _fake) = adapter_with_bot("99", vec![]);
+        let adapter = adapter.with_routing(DiscordRouting {
+            auto_thread: false,
+            ..DiscordRouting::default()
+        });
+        let event = admitted_and_planned(&adapter, "57", "20", "<@99> hi", 0).await;
+        assert_eq!(event.route.kind, Kind::Channel);
+        assert!(event.route.thread.is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_thread_prepare_creates_thread_from_seed() {
+        let fake = Arc::new(FakeTransport::new(vec![outcome(
+            201,
+            r#"{"id":"9000","type":11,"parent_id":"20"}"#,
+        )]));
+        let config = DiscordConfig {
+            bot_user_id: Some("99".to_owned()),
+            dedup_capacity: 100,
+        };
+        let adapter = DiscordAdapter::new(config, fake.clone());
+        let mut event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+        assert_eq!(event.route.thread.as_deref(), Some("40"));
+        adapter.prepare_route(&mut event).await.expect("prepare ok");
+        // The committed route is untouched: still the projected seed.
+        assert_eq!(event.route.thread.as_deref(), Some("40"));
+        assert_eq!(event.route.kind, Kind::Thread);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "channels/20/messages/40/threads");
+        assert_eq!(calls[0].2["name"], "hello");
+        assert_eq!(calls[0].2["auto_archive_duration"], 1440);
+        // Preparing again re-uses the recorded thread: no second POST.
+        adapter
+            .prepare_route(&mut event)
+            .await
+            .expect("re-prepare ok");
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_thread_failure_has_no_parent_delivery() {
+        let (adapter, fake) = adapter_with_bot(
+            "99",
+            vec![outcome(403, r#"{"message":"Missing Access","code":50001}"#)],
+        );
+        let mut event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+        let err = adapter
+            .prepare_route(&mut event)
+            .await
+            .expect_err("403 must stop the turn");
+        assert!(
+            err.to_string().contains(
+                "⚠️ Hermes could not create a Discord thread for this message, so the request was not processed. Please retry."
+            ),
+            "notice: {err}"
+        );
+        // Only the failed thread creation ran: no parent-channel send,
+        // no retry, no seed fallback.
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "channels/20/messages/40/threads");
+        // The committed route is not prepared.
+        assert_eq!(event.route.thread.as_deref(), Some("40"));
+        assert_eq!(event.route.kind, Kind::Thread);
+    }
+
+    #[tokio::test]
+    async fn replayed_thread_seed_uses_existing_thread() {
+        let fake = Arc::new(FakeTransport::new_mixed(vec![
+            Err(transport_timeout()),
+            Ok(RestOutcome {
+                status: 200,
+                headers: RateLimitHeaders::default(),
+                body: br#"{"id":"40","type":11,"parent_id":"20"}"#.to_vec(),
+            }),
+        ]));
+        let config = DiscordConfig {
+            bot_user_id: Some("99".to_owned()),
+            dedup_capacity: 100,
+        };
+        let adapter = DiscordAdapter::new(config, fake.clone());
+        let mut event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+        adapter
+            .prepare_route(&mut event)
+            .await
+            .expect("verified thread re-used");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "channels/20/messages/40/threads");
+        assert_eq!(calls[1].0, "GET");
+        assert_eq!(calls[1].1, "channels/40");
+        // No duplicate starter: exactly one creation attempt, no seed message.
+        assert!(
+            !calls
+                .iter()
+                .any(|(method, path, _)| method == "POST" && path == "channels/20/messages"),
+            "no seed message may be posted"
+        );
+        // Preparing again re-uses the verified thread without more I/O.
+        adapter
+            .prepare_route(&mut event)
+            .await
+            .expect("re-prepare ok");
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_thread_prepare_retries_definite_transient_once() {
+        let fake = Arc::new(FakeTransport::new_mixed(vec![
+            Err(transport_connection_failed()),
+            Ok(RestOutcome {
+                status: 201,
+                headers: RateLimitHeaders::default(),
+                body: br#"{"id":"9001","type":11,"parent_id":"20"}"#.to_vec(),
+            }),
+        ]));
+        let config = DiscordConfig {
+            bot_user_id: Some("99".to_owned()),
+            dedup_capacity: 100,
+        };
+        let adapter = DiscordAdapter::new(config, fake.clone());
+        let mut event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+        adapter.prepare_route(&mut event).await.expect("retry ok");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|(method, path, _)| method == "POST"
+                    && path == "channels/20/messages/40/threads")
+        );
+    }
+
+    #[test]
+    fn auto_thread_name_derivation_matches_upstream() {
+        assert_eq!(derive_auto_thread_name("<@123> hello"), "hello");
+        assert_eq!(derive_auto_thread_name("<@!123> hey <@&456> <#789>"), "hey");
+        assert_eq!(
+            derive_auto_thread_name("  lots   of\nspace\t here "),
+            "lots of space here"
+        );
+        assert_eq!(derive_auto_thread_name(""), "Hermes");
+        assert_eq!(derive_auto_thread_name("   "), "Hermes");
+        assert_eq!(derive_auto_thread_name("<@123>"), "Hermes");
+        assert_eq!(derive_auto_thread_name("a<@1>b"), "ab");
+        assert_eq!(
+            derive_auto_thread_name("not a <mention> here"),
+            "not a <mention> here"
+        );
+        let eighty = "x".repeat(80);
+        assert_eq!(derive_auto_thread_name(&eighty), eighty);
+        let long = "x".repeat(81);
+        let derived = derive_auto_thread_name(&long);
+        assert_eq!(derived, format!("{}...", "x".repeat(77)));
+        assert_eq!(derived.chars().count(), 80);
+        let wide = "é".repeat(81);
+        assert_eq!(
+            derive_auto_thread_name(&wide).chars().count(),
+            80,
+            "truncation counts characters, not bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_thread_send_uses_created_thread() {
+        let fake = Arc::new(FakeTransport::new(vec![
+            outcome(201, r#"{"id":"9000","type":11,"parent_id":"20"}"#),
+            outcome(200, r#"{"id":"9001"}"#),
+        ]));
+        let config = DiscordConfig {
+            bot_user_id: Some("99".to_owned()),
+            dedup_capacity: 100,
+        };
+        let adapter = DiscordAdapter::new(config, fake.clone());
+        let mut event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+        adapter.prepare_route(&mut event).await.expect("prepare ok");
+        let receipt = adapter
+            .send_to(
+                &event.route,
+                &OutboundMessage {
+                    chat_id: "20".to_owned(),
+                    text: "reply".to_owned(),
+                    reply_to: Some("40".to_owned()),
+                },
+            )
+            .await
+            .expect("send_to ok");
+        assert_eq!(receipt, "9001");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1, "channels/9000/messages");
+        assert!(
+            calls[1].2.get("message_reference").is_none(),
+            "no parent reply reference in the thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_thread_known_threads_bounded() {
+        let script = vec![outcome(200, r#"{"id":"1"}"#); MAX_KNOWN_THREADS + 1];
+        let (adapter, _fake) = adapter_with(script);
+        for index in 0..=MAX_KNOWN_THREADS {
+            let thread = (1000 + index).to_string();
+            let route = Route {
+                chat: "20".to_owned(),
+                kind: Kind::Thread,
+                thread: Some(thread),
+                scope: Some("7".to_owned()),
+            };
+            adapter
+                .send_to(
+                    &route,
+                    &OutboundMessage {
+                        chat_id: "20".to_owned(),
+                        text: "hi".to_owned(),
+                        reply_to: None,
+                    },
+                )
+                .await
+                .expect("send ok");
+        }
+        assert_eq!(adapter.auto_thread_known_count(), MAX_KNOWN_THREADS);
+    }
+
+    #[tokio::test]
+    async fn auto_thread_prepare_verify_rejects_wrong_parent() {
+        for body in [
+            br#"{"id":"40","type":11,"parent_id":"21"}"#.as_slice(),
+            br#"{"id":"40","type":0}"#.as_slice(),
+        ] {
+            let fake = Arc::new(FakeTransport::new_mixed(vec![
+                Err(transport_timeout()),
+                Ok(RestOutcome {
+                    status: 200,
+                    headers: RateLimitHeaders::default(),
+                    body: body.to_vec(),
+                }),
+            ]));
+            let config = DiscordConfig {
+                bot_user_id: Some("99".to_owned()),
+                dedup_capacity: 100,
+            };
+            let adapter = DiscordAdapter::new(config, fake.clone());
+            let mut event = admitted_and_planned(&adapter, "40", "20", "<@99> hello", 0).await;
+            let err = adapter
+                .prepare_route(&mut event)
+                .await
+                .expect_err("mismatched lookup must stop the turn");
+            assert!(
+                err.to_string().contains(
+                    "⚠️ Hermes could not create a Discord thread for this message, so the request was not processed. Please retry."
+                ),
+                "notice: {err}"
+            );
+            assert_eq!(fake.calls().len(), 2);
+        }
     }
 }
