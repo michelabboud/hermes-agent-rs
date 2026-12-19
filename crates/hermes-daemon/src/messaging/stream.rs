@@ -1052,7 +1052,6 @@ impl<'a> Run<'a> {
             Outcome::Delivered(receipt) => {
                 // The preview is now the first part of the reply.
                 self.message = None;
-                let platform = self.event.msg.platform.as_str();
                 let mut receipts = vec![receipt];
                 for (index, part) in parts.into_iter().enumerate().skip(1) {
                     self.still_wanted()?;
@@ -1060,13 +1059,7 @@ impl<'a> Run<'a> {
                     let anchor = self.anchor_for(index);
                     let sent = self
                         .outbox
-                        .send(
-                            platform,
-                            &self.event.route,
-                            &obligation,
-                            anchor,
-                            Part::Text(part),
-                        )
+                        .send_final(self.event, &obligation, anchor, Part::Text(part))
                         .await?;
                     receipts.push(sent);
                 }
