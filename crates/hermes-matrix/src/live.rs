@@ -37,12 +37,14 @@
 //! callers and never gates on room state.
 
 use crate::adapter::MatrixAdapter;
+use crate::adapter::routing::parse_mxc_uri;
 use crate::client::{
     MatrixClient, MatrixClientError, SendRequest, SyncLoopOutcome, SyncLoopStatus,
 };
 use crate::config::validate_homeserver_url;
 use crate::ids::UserId;
 use async_trait::async_trait;
+use hermes_gateway::{Download, MediaMessage, MediaSource, Route};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +55,12 @@ pub mod catch_up;
 pub mod sync;
 
 pub use sync::ENCRYPTED_ROOM_DIAGNOSTIC;
+
+/// Default inbound/outbound media cap (Python `MATRIX_MAX_MEDIA_BYTES`):
+/// 100 MiB. Downloads enforce `min(caller max, client cap, this)` on
+/// both the declared and the streamed size; uploads refuse more than
+/// `min(client cap, this)` before POSTing.
+pub const DEFAULT_MAX_MEDIA_BYTES: usize = 100 * 1024 * 1024;
 
 /// Errcodes that permanently require re-authentication (Python
 /// `_MATRIX_PERMANENT_ERRCODES` in `adapter_sync.py`).
@@ -108,7 +116,7 @@ impl Default for MatrixLive {
             checkpoint: PathBuf::new(),
             profile_home: PathBuf::new(),
             catch_up_window_seconds: 0,
-            max_media_bytes: 100 * 1024 * 1024,
+            max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
             reactions: true,
         }
     }
@@ -146,6 +154,10 @@ pub struct LiveMatrixClient {
     /// When false, [`MatrixClient::send_reaction`] refuses so choice
     /// prompts fall back to text.
     reactions_enabled: bool,
+    /// Inbound media cap in bytes (M4; minimum 1). Outbound uploads
+    /// enforce `min(this, 100 MiB)`; downloads enforce
+    /// `min(caller max, this, 100 MiB)`.
+    max_media_bytes: usize,
 }
 
 impl std::fmt::Debug for LiveMatrixClient {
@@ -172,6 +184,10 @@ impl LiveMatrixClient {
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            // Never follow redirects: API calls stay on the
+            // configured homeserver origin (media downloads must not
+            // be bounced to the mxc hostname or anywhere else).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| LiveConnectError::Transport(e.to_string()))?;
 
@@ -218,6 +234,7 @@ impl LiveMatrixClient {
             profile_home: PathBuf::new(),
             catch_up_window_seconds: 0,
             reactions_enabled: true,
+            max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
         })
     }
 
@@ -258,6 +275,7 @@ impl LiveMatrixClient {
             profile_home: opts.profile_home,
             catch_up_window_seconds: catch_up::clamp_catch_up_window(opts.catch_up_window_seconds),
             reactions_enabled: opts.reactions,
+            max_media_bytes: opts.max_media_bytes.max(1),
         })
     }
 
@@ -506,6 +524,256 @@ impl MatrixClient for LiveMatrixClient {
         .map(|_| ())
     }
 
+    /// Download one validated `mxc://` id through the configured
+    /// homeserver's authenticated media endpoint (`GET
+    /// /_matrix/client/v1/media/download/{server}/{media}`), never
+    /// connecting to the mxc hostname directly. Bearer auth is only
+    /// ever sent to the homeserver origin, redirects are refused by
+    /// the shared transport, and `min(max, client cap, 100 MiB)` is
+    /// enforced on both the declared `Content-Length` and the
+    /// streamed body (Python `download_mxc_capped` /
+    /// `read_body_capped`).
+    async fn download_mxc(&self, id: &str, max: usize) -> Result<Download, MatrixClientError> {
+        let (server, media) = parse_mxc_uri(id).ok_or_else(|| {
+            MatrixClientError::Transport(format!("invalid mxc uri: {}", truncate(id, 120)))
+        })?;
+        let cap = max.min(self.max_media_bytes).min(DEFAULT_MAX_MEDIA_BYTES);
+        let url = format!(
+            "{}/_matrix/client/v1/media/download/{}/{}",
+            self.homeserver_url,
+            percent_encode_path_segment(&server),
+            percent_encode_path_segment(&media)
+        );
+        let mut response = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.access_token)
+            .send()
+            .await
+            .map_err(|e| {
+                MatrixClientError::Transport(redact(&e.to_string(), &self.access_token))
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body_text = response.text().await.unwrap_or_default();
+            let errcode = parse_errcode(&body_text);
+            if status.as_u16() == 404 && errcode.as_deref() == Some("M_UNRECOGNIZED") {
+                return Err(MatrixClientError::Transport(
+                    "authenticated media endpoint is not supported by this homeserver \
+                     (requires Matrix v1.11 support)"
+                        .to_owned(),
+                ));
+            }
+            if is_permanent_auth(status.as_u16(), errcode.as_deref()) {
+                return Err(MatrixClientError::Unavailable(format!(
+                    "permanent authentication failure (HTTP {status}): {}",
+                    errcode.as_deref().unwrap_or("no errcode")
+                )));
+            }
+            return Err(MatrixClientError::Transport(format!(
+                "media download failed (HTTP {status}): {}",
+                truncate(&redact(&body_text, &self.access_token), 300)
+            )));
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|content_type| content_type.split(';').next())
+            .map(str::trim)
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        if let Some(declared) = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|length| length.parse::<usize>().ok())
+            && declared > cap
+        {
+            return Err(media_too_large(declared, cap));
+        }
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = response.chunk().await.map_err(|e| {
+                MatrixClientError::Transport(redact(&e.to_string(), &self.access_token))
+            })?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if bytes.len() + chunk.len() > cap {
+                return Err(media_too_large(bytes.len() + chunk.len(), cap));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Download { bytes, mime })
+    }
+
+    /// Upload `msg` (bytes or a bounded local-file read; external
+    /// URLs are refused because the file host is untrusted) via
+    /// `POST /_matrix/media/v3/upload?filename=<encoded>`, validate
+    /// the returned `content_uri`, and send it as `m.file` (or the
+    /// image/audio/video equivalent) with M1 thread relations. Known
+    /// plaintext room state is verified before the upload and again
+    /// before the send. Voice (`m.audio`) carries the MSC3245 marker
+    /// only for a validated voice format (Ogg/Opus audio).
+    async fn send_room_media(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<String, MatrixClientError> {
+        if route.chat.is_empty() || route.chat != msg.chat_id {
+            return Err(MatrixClientError::Transport(
+                "route chat does not match message chat".to_owned(),
+            ));
+        }
+        crate::ids::RoomId::parse_room_id(&route.chat)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid room id: {e}")))?;
+        if let Some(thread) = route.thread.as_deref().filter(|t| !t.is_empty()) {
+            crate::ids::EventId::parse(thread).map_err(|e| {
+                MatrixClientError::Transport(format!("invalid thread root id: {e}"))
+            })?;
+        }
+        if let Some(reply_to) = msg.reply_to.as_deref() {
+            crate::ids::EventId::parse(reply_to).map_err(|e| {
+                MatrixClientError::Transport(format!("invalid reply anchor id: {e}"))
+            })?;
+        }
+        self.check_strict_room(&route.chat)?;
+        let cap = self.max_media_bytes.min(DEFAULT_MAX_MEDIA_BYTES);
+        let filename = msg
+            .file_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| match &msg.source {
+                MediaSource::FilePath(path) => base_name(path),
+                _ => "file.bin".to_owned(),
+            });
+        let bytes = match &msg.source {
+            MediaSource::Url(_) => {
+                return Err(MatrixClientError::Transport(
+                    "refusing to fetch external media URL: the file host is untrusted".to_owned(),
+                ));
+            }
+            MediaSource::Bytes(data) => {
+                if data.len() > cap {
+                    return Err(media_too_large(data.len(), cap));
+                }
+                data.clone()
+            }
+            MediaSource::FilePath(path) => {
+                let owned = path.clone();
+                tokio::task::spawn_blocking(move || bounded_read(&owned, cap))
+                    .await
+                    .map_err(|_| {
+                        MatrixClientError::Transport("media file read was cancelled".to_owned())
+                    })??
+            }
+        };
+        let size = bytes.len();
+        let mime = guess_mime(&filename);
+        let msgtype = if voice {
+            "m.audio"
+        } else if mime.starts_with("image/") {
+            "m.image"
+        } else if mime.starts_with("video/") {
+            "m.video"
+        } else if mime.starts_with("audio/") {
+            "m.audio"
+        } else {
+            "m.file"
+        };
+        // Native voice metadata only with a validated voice format;
+        // anything else rides plain m.audio (no transcode here).
+        let native_voice = voice && is_validated_voice_format(&filename, &mime);
+        let upload_url = format!(
+            "{}/_matrix/media/v3/upload?filename={}",
+            self.homeserver_url,
+            percent_encode_path_segment(&filename)
+        );
+        let response = self
+            .http
+            .post(&upload_url)
+            .bearer_auth(&self.access_token)
+            .header(reqwest::header::CONTENT_TYPE, mime.clone())
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                MatrixClientError::Transport(redact(&e.to_string(), &self.access_token))
+            })?;
+        let status = response.status();
+        let body_text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let errcode = parse_errcode(&body_text);
+            if is_permanent_auth(status.as_u16(), errcode.as_deref()) {
+                return Err(MatrixClientError::Unavailable(format!(
+                    "permanent authentication failure (HTTP {status}): {}",
+                    errcode.as_deref().unwrap_or("no errcode")
+                )));
+            }
+            return Err(MatrixClientError::Transport(format!(
+                "media upload failed (HTTP {status}): {}",
+                truncate(&redact(&body_text, &self.access_token), 300)
+            )));
+        }
+        let content_uri = serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|body| {
+                body.get("content_uri")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| {
+                MatrixClientError::Transport(
+                    "malformed upload response: missing content_uri".to_owned(),
+                )
+            })?;
+        let (mxc_server, mxc_media) = parse_mxc_uri(&content_uri).ok_or_else(|| {
+            MatrixClientError::Transport(format!(
+                "malformed upload response: invalid content_uri {}",
+                truncate(&content_uri, 120)
+            ))
+        })?;
+        // Proven plaintext is rechecked after the upload: room state
+        // may have changed while the bytes were in flight.
+        self.check_strict_room(&route.chat)?;
+        let display = msg
+            .caption
+            .clone()
+            .filter(|caption| !caption.is_empty())
+            .unwrap_or_else(|| filename.clone());
+        let mut content = serde_json::json!({
+            "msgtype": msgtype,
+            "body": display,
+            "url": format!("mxc://{mxc_server}/{mxc_media}"),
+            "info": {"mimetype": mime, "size": size},
+        });
+        if native_voice {
+            content["org.matrix.msc3245.voice"] = serde_json::json!({});
+        }
+        match route.thread.as_deref().filter(|t| !t.is_empty()) {
+            Some(root) => {
+                let anchor = msg.reply_to.as_deref().unwrap_or(root);
+                content["m.relates_to"] = serde_json::json!({
+                    "rel_type": "m.thread",
+                    "event_id": root,
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": anchor},
+                });
+            }
+            None => {
+                if let Some(reply_to) = msg.reply_to.as_deref() {
+                    content["m.relates_to"] = serde_json::json!({
+                        "m.in_reply_to": {"event_id": reply_to},
+                    });
+                }
+            }
+        }
+        self.send_message_content(&route.chat, content).await
+    }
+
     fn sync_status(&self) -> SyncLoopStatus {
         self.sync_status
             .lock()
@@ -634,6 +902,84 @@ fn parse_whoami_user_id(body: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Refusal for bytes over the caller's effective media cap, with
+/// the offending sizes in the message (sizes are not secrets).
+fn media_too_large(size: usize, cap: usize) -> MatrixClientError {
+    MatrixClientError::Transport(format!("media exceeds Matrix limit ({size} > {cap} bytes)"))
+}
+
+/// Final path segment of a local file path (either separator flavor),
+/// defaulting to `file.bin` when nothing usable remains.
+fn base_name(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|base| !base.is_empty())
+        .unwrap_or("file.bin")
+        .to_owned()
+}
+
+/// Read at most `cap + 1` bytes of the local file at `path`: one byte
+/// past the cap proves overflow without buffering an unbounded file.
+/// Runs on a blocking thread (the caller's `spawn_blocking`); the
+/// `+ 1` keeps the whole bound in one syscall-shaped read.
+fn bounded_read(path: &str, cap: usize) -> Result<Vec<u8>, MatrixClientError> {
+    use std::io::Read as _;
+    let name = base_name(path);
+    let file = std::fs::File::open(path).map_err(|e| {
+        MatrixClientError::Transport(format!("cannot read media file {name}: {}", e.kind()))
+    })?;
+    let mut data = Vec::new();
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| MatrixClientError::Transport(format!("cannot read media file {name}: {e}")))?;
+    if data.len() > cap {
+        return Err(media_too_large(data.len(), cap));
+    }
+    Ok(data)
+}
+
+/// Best-effort MIME type from a filename extension (no new
+/// dependencies), defaulting to `application/octet-stream`.
+fn guess_mime(filename: &str) -> String {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+    .to_owned()
+}
+
+/// Whether `filename`/`mime` is a validated voice format (Ogg/Opus
+/// audio): only then may the MSC3245 voice marker ride the send.
+fn is_validated_voice_format(filename: &str, mime: &str) -> bool {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "ogg" | "oga" | "opus") && mime.starts_with("audio/")
 }
 
 /// Percent-encode one URL path segment (everything except RFC 3986
@@ -832,5 +1178,265 @@ mod tests {
             "a [redacted] b [redacted]"
         );
         assert_eq!(redact("clean", ""), "clean");
+    }
+
+    /// Raw-socket loopback media fixture: records `(method, target)`
+    /// per request and answers queued canned responses, closing each
+    /// connection so bodies without a `Content-Length` terminate.
+    struct MediaFixture {
+        base: String,
+        requests: Arc<StdMutex<Vec<(String, String)>>>,
+    }
+
+    impl MediaFixture {
+        fn serve(script: Vec<Vec<u8>>) -> Self {
+            use std::collections::VecDeque;
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let base = format!("http://{}", listener.local_addr().expect("addr"));
+            let requests: Arc<StdMutex<Vec<(String, String)>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let log = Arc::clone(&requests);
+            let queue = Arc::new(StdMutex::new(VecDeque::from(script)));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(0) => break,
+                            Ok(_) => head.push(byte[0]),
+                            Err(_) => break,
+                        }
+                        if head.len() > 65_536 {
+                            break;
+                        }
+                    }
+                    let head_text = String::from_utf8_lossy(&head).into_owned();
+                    let mut parts = head_text.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let target = parts.next().unwrap_or("").to_owned();
+                    let scripted = queue.lock().expect("queue").pop_front();
+                    log.lock().expect("log").push((method, target));
+                    if let Some(response) = scripted {
+                        let _ = stream.write_all(&response);
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            });
+            Self { base, requests }
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.requests.lock().expect("log").clone()
+        }
+    }
+
+    fn media_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut raw = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for (name, value) in headers {
+            raw.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"Connection: close\r\n\r\n");
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    fn live_opts_for_media(max_media_bytes: usize) -> MatrixLive {
+        MatrixLive {
+            checkpoint: PathBuf::new(),
+            profile_home: PathBuf::new(),
+            catch_up_window_seconds: 0,
+            max_media_bytes,
+            reactions: false,
+        }
+    }
+
+    /// Seed joined plaintext state for `room`: `configured` clients
+    /// refuse rooms without proven plaintext (M2), so media-send
+    /// tests mark the fixture room explicitly.
+    fn mark_plaintext(client: &LiveMatrixClient, room: &str) {
+        client.room_state.lock().expect("room state").insert(
+            room.to_owned(),
+            sync::RoomState {
+                joined_member_count: Some(2),
+                encryption: sync::RoomEncryption::Plaintext,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_media_uses_homeserver_and_bounds_bytes() {
+        // The mxc names a different host than the homeserver; the
+        // download must still go to the configured fixture origin and
+        // never to the mxc hostname directly.
+        let big_body = vec![0xABu8; 64];
+        let fixture = MediaFixture::serve(vec![media_response(
+            "200 OK",
+            &[("Content-Type", "audio/ogg")],
+            &big_body,
+        )]);
+        let client = LiveMatrixClient::configured(
+            &fixture.base,
+            "test-token",
+            "@bot:hs.example",
+            live_opts_for_media(16),
+        )
+        .expect("setup validation");
+        let err = client
+            .download_mxc("mxc://other.example.invalid/media123", 1024)
+            .await
+            .expect_err("64 streamed bytes must exceed the 16-byte cap");
+        assert!(
+            matches!(err, MatrixClientError::Transport(_)),
+            "cap failure is a transport error, got {err:?}"
+        );
+        let log = fixture.requests();
+        assert_eq!(log.len(), 1, "only the homeserver is contacted: {log:?}");
+        assert_eq!(log[0].0, "GET");
+        assert_eq!(
+            log[0].1,
+            "/_matrix/client/v1/media/download/other.example.invalid/media123"
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_media_download_rejects_declared_overflow() {
+        let fixture = MediaFixture::serve(vec![media_response(
+            "200 OK",
+            &[("Content-Type", "image/png"), ("Content-Length", "9999")],
+            b"tiny",
+        )]);
+        let client = LiveMatrixClient::configured(
+            &fixture.base,
+            "test-token",
+            "@bot:hs.example",
+            live_opts_for_media(16),
+        )
+        .expect("setup validation");
+        let err = client
+            .download_mxc("mxc://hs.example/media1", 1024)
+            .await
+            .expect_err("declared 9999 bytes must exceed the 16-byte cap");
+        assert!(
+            matches!(err, MatrixClientError::Transport(_)),
+            "got {err:?}"
+        );
+        assert_eq!(fixture.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn matrix_media_download_small_body_succeeds() {
+        let fixture = MediaFixture::serve(vec![media_response(
+            "200 OK",
+            &[("Content-Type", "image/png"), ("Content-Length", "4")],
+            &[1, 2, 3, 4],
+        )]);
+        let client = LiveMatrixClient::configured(
+            &fixture.base,
+            "test-token",
+            "@bot:hs.example",
+            live_opts_for_media(1024),
+        )
+        .expect("setup validation");
+        let got = client
+            .download_mxc("mxc://hs.example/media1", 1024)
+            .await
+            .expect("small body downloads");
+        assert_eq!(got.bytes, vec![1, 2, 3, 4]);
+        assert_eq!(got.mime, "image/png");
+    }
+
+    #[tokio::test]
+    async fn matrix_media_send_uploads_then_sends_with_thread() {
+        use hermes_gateway::{MediaMessage, MediaSource, Route};
+        let fixture = MediaFixture::serve(vec![
+            media_response(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"content_uri":"mxc://hs.example/media9"}"#,
+            ),
+            media_response(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"event_id":"$sent:hs.example"}"#,
+            ),
+        ]);
+        let client = LiveMatrixClient::configured(
+            &fixture.base,
+            "test-token",
+            "@bot:hs.example",
+            live_opts_for_media(1024),
+        )
+        .expect("setup validation");
+        mark_plaintext(&client, "!room:hs.example");
+        // Thread roots and reply anchors are validated as event ids.
+        let route = Route {
+            chat: "!room:hs.example".to_owned(),
+            kind: hermes_gateway::Kind::Group,
+            thread: Some("$root:hs.example".to_owned()),
+            scope: None,
+        };
+        let msg = MediaMessage {
+            chat_id: "!room:hs.example".to_owned(),
+            source: MediaSource::Bytes(vec![7, 8, 9]),
+            caption: Some("hello".to_owned()),
+            file_name: Some("clip.mp4".to_owned()),
+            reply_to: None,
+        };
+        let receipt = client
+            .send_room_media(&route, &msg, false)
+            .await
+            .expect("upload then send");
+        assert_eq!(receipt, "$sent:hs.example");
+        let log = fixture.requests();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0].0, "POST");
+        assert!(
+            log[0]
+                .1
+                .starts_with("/_matrix/media/v3/upload?filename=clip.mp4"),
+            "upload target: {}",
+            log[0].1
+        );
+        assert_eq!(log[1].0, "PUT");
+        assert!(
+            log[1].1.contains("/send/m.room.message/"),
+            "send target: {}",
+            log[1].1
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_media_send_refuses_url_sources() {
+        use hermes_gateway::{MediaMessage, MediaSource, Route};
+        let fixture = MediaFixture::serve(vec![]);
+        let client = LiveMatrixClient::configured(
+            &fixture.base,
+            "test-token",
+            "@bot:hs.example",
+            live_opts_for_media(1024),
+        )
+        .expect("setup validation");
+        let route = Route {
+            chat: "!room:hs.example".to_owned(),
+            kind: hermes_gateway::Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let msg = MediaMessage {
+            chat_id: "!room:hs.example".to_owned(),
+            source: MediaSource::Url("https://cdn.example/file.png".to_owned()),
+            caption: None,
+            file_name: None,
+            reply_to: None,
+        };
+        assert!(client.send_room_media(&route, &msg, false).await.is_err());
+        assert!(
+            fixture.requests().is_empty(),
+            "untrusted file hosts are never fetched"
+        );
     }
 }
