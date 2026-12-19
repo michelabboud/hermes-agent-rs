@@ -11,8 +11,19 @@
 //! dispatch. Permanent auth failures (HTTP 401/403 or the token errcodes)
 //! stop the loop; 429 honors `retry_after_ms` (capped at 60 s); anything
 //! else transient retries after 5 s with the cursor kept.
+//!
+//! M5 checkpointing: after a restart the loop resumes from the last
+//! settled `next_batch` cursor (see [`super::catch_up`]) and replays the
+//! bounded offline window through M1 routing. The cursor advances only
+//! after every admitted event in a batch settles (policy drops count),
+//! checkpoint I/O runs off the event loop, and no lock is held across
+//! awaits.
 
-use super::{LiveMatrixClient, is_permanent_auth, parse_errcode};
+use super::{
+    LiveMatrixClient,
+    catch_up::{self, BatchGate},
+    is_permanent_auth, parse_errcode,
+};
 use crate::adapter::MatrixAdapter;
 use crate::adapter::routing::RoutingError;
 use crate::client::{SyncLoopOutcome, SyncLoopStatus};
@@ -39,6 +50,9 @@ const TRANSIENT_RETRY_MS: u64 = 5000;
 const MAX_429_WAIT_MS: u64 = 60_000;
 /// Fresh starts ignore events older than start minus this skew.
 const FRESH_START_SKEW_MS: u64 = 5000;
+/// Structured errcodes meaning the resume cursor is unusable: retry once
+/// with a full-state sync without `since` (Python parity).
+const UNKNOWN_POS_ERRCODES: &[&str] = &["M_UNKNOWN_POS", "M_INVALID_PARAM"];
 
 /// What the sync loop knows about one joined room's encryption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +102,48 @@ pub(crate) async fn run_sync_loop(
     outcome
 }
 
+/// Mutable cursor and resume context for one sync-loop run.
+struct LoopState {
+    /// Cursor for the next `/sync` request.
+    since: Option<String>,
+    /// Last cursor durably written to the checkpoint file.
+    saved_since: Option<String>,
+    /// Checkpoint resume still owed its catch-up replay batch.
+    resume: Option<ResumePlan>,
+    /// The one full-state fallback without `since` is consumed.
+    fallback_done: bool,
+    /// Clean start: no cursor anywhere (fresh seed + old-event cutoff).
+    fresh: bool,
+    /// Events older than this never route (fresh or checkpoint resume).
+    cutoff_ms: Option<u64>,
+    /// The next batch carries complete room state (fresh seed, resume
+    /// or fallback), so joined rooms prove plaintext.
+    prove_plaintext: bool,
+    /// Loop start in ms: the catch-up window's `startup` edge.
+    startup_ms: u64,
+}
+
+impl LoopState {
+    fn fresh(startup_ms: u64) -> Self {
+        Self {
+            since: None,
+            saved_since: None,
+            resume: None,
+            fallback_done: false,
+            fresh: true,
+            cutoff_ms: Some(startup_ms.saturating_sub(FRESH_START_SKEW_MS)),
+            prove_plaintext: true,
+            startup_ms,
+        }
+    }
+}
+
+/// Catch-up replay owed on the first sync after a checkpoint resume.
+struct ResumePlan {
+    window_secs: u32,
+    saved_at_secs: f64,
+}
+
 async fn run_inner(
     client: &LiveMatrixClient,
     adapter: &MatrixAdapter<LiveMatrixClient>,
@@ -112,32 +168,62 @@ async fn run_inner(
         }
     }
 
-    // M2 has no checkpoint resume (M5): `None` always means a fresh
-    // start that seeds current room state and ignores events older than
-    // start minus the skew. A carried cursor is used as-is.
-    let mut since = initial_since;
-    let fresh = since.is_none();
-    let fresh_cutoff_ms = fresh.then(|| now_ms().saturating_sub(FRESH_START_SKEW_MS));
-    let mut prove_plaintext = fresh;
+    // M5: resolve the starting cursor. An explicit cursor (live
+    // reconnect) wins and resumes plainly; otherwise the last settled
+    // checkpoint resumes with its catch-up replay. An absent, expired,
+    // invalid or wrong-user checkpoint starts clean (fresh seed).
+    // Checkpoint I/O runs off the event loop.
+    let startup_ms = now_ms();
+    let window_secs = client.catch_up_window_seconds;
+    let mut state = if let Some(cursor) = initial_since {
+        LoopState {
+            since: Some(cursor),
+            saved_since: None,
+            resume: None,
+            fallback_done: false,
+            fresh: false,
+            cutoff_ms: None,
+            prove_plaintext: false,
+            startup_ms,
+        }
+    } else if !client.checkpoint.as_os_str().is_empty() {
+        match catch_up::read_checkpoint(
+            client.checkpoint.clone(),
+            client.profile_home.clone(),
+            client.own_user_id.clone(),
+        )
+        .await
+        {
+            Some(checkpoint) => {
+                // With a zero window old events are still skipped on
+                // startup, while the loop resumes from the last
+                // settled cursor.
+                LoopState {
+                    since: Some(checkpoint.since.clone()),
+                    saved_since: Some(checkpoint.since),
+                    resume: Some(ResumePlan {
+                        window_secs,
+                        saved_at_secs: checkpoint.saved_at_secs,
+                    }),
+                    fallback_done: false,
+                    fresh: false,
+                    cutoff_ms: Some(startup_ms.saturating_sub(FRESH_START_SKEW_MS)),
+                    prove_plaintext: true,
+                    startup_ms,
+                }
+            }
+            None => LoopState::fresh(startup_ms),
+        }
+    } else {
+        LoopState::fresh(startup_ms)
+    };
     loop {
         if shutdown.load(Ordering::SeqCst) {
             return SyncLoopOutcome::Shutdown;
         }
-        let full_state = fresh && since.is_none();
-        let step = poll_once(
-            client,
-            adapter,
-            since.as_deref(),
-            full_state,
-            prove_plaintext,
-            fresh_cutoff_ms,
-            shutdown,
-        )
-        .await;
-        match step {
-            Step::Next(next) => {
-                since = next;
-                prove_plaintext = false;
+        match poll_once(client, adapter, &mut state, shutdown).await {
+            Step::Next => {
+                state.prove_plaintext = false;
             }
             Step::Retry => {}
             Step::Permanent => return SyncLoopOutcome::AuthFailed,
@@ -147,24 +233,39 @@ async fn run_inner(
 }
 
 /// One sync request plus absorb-and-route. The cursor only advances past
-/// a fully absorbed batch; every error path keeps it.
+/// a fully settled batch; every error path keeps it.
 enum Step {
-    Next(Option<String>),
+    Next,
     Retry,
     Permanent,
     Stop,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn poll_once(
+/// One fetched `/sync` response, classified.
+enum Fetched {
+    /// A 2xx sync body to absorb and settle.
+    Body(Value),
+    /// Structured cursor rejection on a resume sync (`M_UNKNOWN_POS` /
+    /// `M_INVALID_PARAM`): the saved cursor is unusable.
+    UnknownPos,
+    /// Transient failure (timeouts, 429, 5xx, garbled bodies): keep the
+    /// cursor and retry after the carried backoff in ms.
+    Retry(u64),
+    /// Permanent auth failure (HTTP 401/403 or the token errcodes).
+    Permanent,
+    /// Shutdown won while fetching.
+    Stop,
+}
+
+/// Fetch one `/sync` response and classify it. Structured signals only
+/// (Python `adapter_sync.py` rationale): a 5xx HTML error page may
+/// contain 403-like digits.
+async fn fetch_sync(
     client: &LiveMatrixClient,
-    adapter: &MatrixAdapter<LiveMatrixClient>,
     since: Option<&str>,
     full_state: bool,
-    prove_plaintext: bool,
-    fresh_cutoff_ms: Option<u64>,
     shutdown: &AtomicBool,
-) -> Step {
+) -> Fetched {
     let mut url = format!(
         "{}/_matrix/client/v3/sync?timeout={SYNC_POLL_TIMEOUT_SECS}",
         client.homeserver_url
@@ -180,65 +281,174 @@ async fn poll_once(
     let response =
         match tokio::time::timeout(Duration::from_secs(SYNC_HARD_CAP_SECS), request.send()).await {
             Ok(Ok(response)) => response,
-            _ => {
-                return after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await;
-            }
+            _ => return Fetched::Retry(TRANSIENT_RETRY_MS),
         };
+    if shutdown.load(Ordering::SeqCst) {
+        return Fetched::Stop;
+    }
     let (status, body) = match read_capped(response, SYNC_BODY_CAP_BYTES).await {
         Ok(ok) => ok,
-        Err(_) => return after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await,
+        Err(_) => return Fetched::Retry(TRANSIENT_RETRY_MS),
     };
     if status == 429 {
-        let wait = retry_delay_ms(std::str::from_utf8(&body).unwrap_or(""));
-        return after_sleep(Step::Retry, wait, shutdown).await;
+        return Fetched::Retry(retry_delay_ms(std::str::from_utf8(&body).unwrap_or("")));
     }
     if status == 401 || status == 403 {
-        return Step::Permanent;
+        return Fetched::Permanent;
     }
     if !(200..300).contains(&status) {
-        // Structured signals only (Python `adapter_sync.py` rationale):
-        // a 5xx HTML error page may contain 403-like digits.
         let errcode = parse_errcode(std::str::from_utf8(&body).unwrap_or(""));
         if is_permanent_auth(status, errcode.as_deref()) {
-            return Step::Permanent;
+            return Fetched::Permanent;
         }
-        return after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await;
+        if is_unknown_pos(errcode.as_deref()) {
+            return Fetched::UnknownPos;
+        }
+        return Fetched::Retry(TRANSIENT_RETRY_MS);
     }
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(parsed) => parsed,
-        Err(_) => return after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await,
-    };
-    let next = parsed
+    match serde_json::from_slice(&body) {
+        Ok(parsed) => Fetched::Body(parsed),
+        Err(_) => Fetched::Retry(TRANSIENT_RETRY_MS),
+    }
+}
+
+/// Whether the structured errcode rejects the resume cursor.
+fn is_unknown_pos(errcode: Option<&str>) -> bool {
+    errcode.is_some_and(|code| {
+        UNKNOWN_POS_ERRCODES
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(code))
+    })
+}
+
+async fn poll_once(
+    client: &LiveMatrixClient,
+    adapter: &MatrixAdapter<LiveMatrixClient>,
+    state: &mut LoopState,
+    shutdown: &AtomicBool,
+) -> Step {
+    // The resume batch (like the fresh seed) carries complete room
+    // state so joined rooms prove plaintext.
+    let full_state = (state.fresh && state.since.is_none()) || state.resume.is_some();
+    match fetch_sync(client, state.since.as_deref(), full_state, shutdown).await {
+        Fetched::Stop => Step::Stop,
+        Fetched::Permanent => Step::Permanent,
+        Fetched::Retry(ms) => after_sleep(Step::Retry, ms, shutdown).await,
+        Fetched::UnknownPos if state.resume.is_some() && !state.fallback_done => {
+            // The saved cursor is rejected: try one full-state sync
+            // without `since`, keeping the old checkpoint file until
+            // the first replacement batch settles.
+            state.fallback_done = true;
+            state.resume = None;
+            state.fresh = true;
+            state.prove_plaintext = true;
+            state.since = None;
+            match fetch_sync(client, None, true, shutdown).await {
+                Fetched::Body(parsed) => {
+                    settle_parsed(client, adapter, state, &parsed, shutdown).await
+                }
+                Fetched::Stop => Step::Stop,
+                Fetched::Permanent => Step::Permanent,
+                Fetched::Retry(ms) => after_sleep(Step::Retry, ms, shutdown).await,
+                Fetched::UnknownPos => after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await,
+            }
+        }
+        Fetched::UnknownPos => after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await,
+        Fetched::Body(parsed) => settle_parsed(client, adapter, state, &parsed, shutdown).await,
+    }
+}
+
+/// Absorb one sync body, settle every admitted event, and advance the
+/// cursor only when the whole batch settles. Policy drops count as
+/// settled; an offer failure or a negative result retries the old
+/// cursor. Checkpoint I/O runs off the event loop with no lock held
+/// across awaits; a failed write keeps the previous token.
+async fn settle_parsed(
+    client: &LiveMatrixClient,
+    adapter: &MatrixAdapter<LiveMatrixClient>,
+    state: &mut LoopState,
+    body: &Value,
+    shutdown: &AtomicBool,
+) -> Step {
+    let next = body
         .get("next_batch")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let absorb = absorb_batch(client, adapter, &parsed, prove_plaintext, fresh_cutoff_ms);
+    let absorb = absorb_batch(client, adapter, body, state);
     if absorb.closed {
         return Step::Stop;
     }
-    if absorb.stalled {
-        // Bounded-queue backpressure: keep the old cursor so the batch
-        // retries; already-queued events are deduped by the adapter.
-        return after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await;
+    let mut gate = BatchGate::new(state.since.clone(), next.clone(), absorb.settled.len());
+    for settled in &absorb.settled {
+        gate.settle(*settled);
     }
-    Step::Next(next.or_else(|| since.map(str::to_owned)))
+    // Bounded-queue backpressure fails the gate: keep the old cursor
+    // so the batch retries; already-queued events are deduped.
+    let Some(next_batch) = gate.advance_to() else {
+        return after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await;
+    };
+    let effective = next_batch.or_else(|| state.since.clone());
+    if effective == state.saved_since {
+        // Cursor already durable (or nothing new): advance in memory
+        // without touching the file.
+        state.since = effective;
+        state.resume = None;
+        return Step::Next;
+    }
+    let Some(next) = effective else {
+        // No cursor anywhere (cursor-less body on a clean start):
+        // nothing to persist, keep polling clean.
+        state.resume = None;
+        return Step::Next;
+    };
+    if client.checkpoint.as_os_str().is_empty() {
+        // Checkpointing unconfigured (M2 behavior): advance in memory.
+        state.since = Some(next);
+        state.resume = None;
+        return Step::Next;
+    }
+    // Clone everything the write needs: no lock is held across the
+    // await below (room-state guards stay scoped inside absorb).
+    let persisted = catch_up::persist_checkpoint(
+        client.checkpoint.clone(),
+        client.profile_home.clone(),
+        client.own_user_id.clone(),
+        next.clone(),
+        now_secs(),
+    )
+    .await;
+    match persisted {
+        Ok(()) => {
+            state.since = Some(next.clone());
+            state.saved_since = Some(next);
+            state.resume = None;
+            Step::Next
+        }
+        Err(_) => {
+            // Keep the previous token; the batch retries and core
+            // dedup makes replay safe.
+            after_sleep(Step::Retry, TRANSIENT_RETRY_MS, shutdown).await
+        }
+    }
 }
 
-/// Outcome of absorbing one sync body: whether routing stalled on queue
-/// backpressure (retry the batch) or the adapter closed (stop the loop).
+/// Outcome of absorbing one sync body: per-message-event settlement
+/// (`true` = settled, `false` = offer failure) and whether the adapter
+/// closed (stop the loop). A failed gate retries the old cursor.
 struct Absorb {
-    stalled: bool,
+    settled: Vec<bool>,
     closed: bool,
 }
 
 /// Absorb joined-room state and counts *before* routing any message in
-/// the batch. Returns whether the batch stalled or the adapter closed.
+/// the batch. On a checkpoint resume the bounded catch-up window
+/// selects which old events replay; anything older routes only past
+/// the cutoff. Returns per-event settlement plus adapter closure.
 fn absorb_batch(
     client: &LiveMatrixClient,
     adapter: &MatrixAdapter<LiveMatrixClient>,
     body: &Value,
-    prove_plaintext: bool,
-    fresh_cutoff_ms: Option<u64>,
+    state: &LoopState,
 ) -> Absorb {
     let join = body
         .get("rooms")
@@ -246,21 +456,21 @@ fn absorb_batch(
         .and_then(Value::as_object);
     // Phase 1: room state, encryption and member counts.
     {
-        let mut state = client.room_state.lock().expect("room state lock");
+        let mut room_state = client.room_state.lock().expect("room state lock");
         if let Some(leave) = body
             .get("rooms")
             .and_then(|rooms| rooms.get("leave"))
             .and_then(Value::as_object)
         {
             for room_id in leave.keys() {
-                state.remove(room_id);
+                room_state.remove(room_id);
             }
         }
         if let Some(join) = join {
             for (room_id, room) in join {
-                let entry = state.entry(room_id.clone()).or_insert(RoomState {
+                let entry = room_state.entry(room_id.clone()).or_insert(RoomState {
                     joined_member_count: None,
-                    encryption: if prove_plaintext {
+                    encryption: if state.prove_plaintext {
                         RoomEncryption::Plaintext
                     } else {
                         RoomEncryption::Unknown
@@ -280,18 +490,32 @@ fn absorb_batch(
             }
         }
     }
+    // The resume batch selects the bounded catch-up window up front;
+    // limited timelines surface a local gap diagnostic (the server
+    // reports a gap catch-up does not recover).
+    let exempt: Option<std::collections::HashSet<String>> = state.resume.as_ref().map(|plan| {
+        let selection = catch_up::select_catch_up(
+            body,
+            state.startup_ms,
+            plan.window_secs,
+            plan.saved_at_secs,
+            &client.own_user_id,
+        );
+        client.set_catch_up_gaps(selection.limited.clone());
+        selection.ids
+    });
     // Phase 2: route plaintext timeline messages; invites, raw encrypted
     // events and unresolved-encryption rooms never dispatch.
     let mut absorb = Absorb {
-        stalled: false,
+        settled: Vec::new(),
         closed: false,
     };
     if let Some(join) = join {
         for (room_id, room) in join {
             let (plaintext, joined_member_count) = {
-                let state = client.room_state.lock().expect("room state lock");
-                match state.get(room_id) {
-                    Some(room_state) => (room_state.is_plaintext(), room_state.joined_member_count),
+                let room_state = client.room_state.lock().expect("room state lock");
+                match room_state.get(room_id) {
+                    Some(known) => (known.is_plaintext(), known.joined_member_count),
                     None => continue,
                 }
             };
@@ -309,7 +533,24 @@ fn absorb_batch(
                 if event.get("type").and_then(Value::as_str) != Some("m.room.message") {
                     continue;
                 }
-                if let Some(cutoff) = fresh_cutoff_ms {
+                if let Some(allowed) = exempt.as_ref() {
+                    // Catch-up replay: only selected old events and
+                    // live events past the cutoff route. Never
+                    // synthesize from unrelated history.
+                    let selected = event
+                        .get("event_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| allowed.contains(id));
+                    if !selected {
+                        let ts = event
+                            .get("origin_server_ts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if state.cutoff_ms.is_some_and(|cutoff| ts < cutoff) {
+                            continue;
+                        }
+                    }
+                } else if let Some(cutoff) = state.cutoff_ms {
                     let ts = event
                         .get("origin_server_ts")
                         .and_then(Value::as_u64)
@@ -319,16 +560,19 @@ fn absorb_batch(
                     }
                 }
                 match adapter.ingest_room_event(room_id, joined_member_count, event) {
-                    Ok(_) => {}
+                    // Admitted events and policy drops settle alike.
+                    Ok(_) => absorb.settled.push(true),
                     Err(RoutingError::QueueFull) => {
-                        absorb.stalled = true;
+                        absorb.settled.push(false);
                         return absorb;
                     }
                     Err(RoutingError::Closed) => {
                         absorb.closed = true;
                         return absorb;
                     }
-                    Err(_) => {}
+                    // Permanent per-event drops (invalid ids,
+                    // malformed shapes) settle like policy drops.
+                    Err(_) => absorb.settled.push(true),
                 }
             }
         }
@@ -449,6 +693,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0) as u64
 }
 
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 /// Sleep `ms`, polling for shutdown; returns true when shutdown won.
 async fn sleep_cancelable(ms: u64, shutdown: &AtomicBool) -> bool {
     for _ in 0..ms.div_ceil(50) {
@@ -561,7 +812,10 @@ mod tests {
 
     fn live_opts() -> MatrixLive {
         MatrixLive {
-            checkpoint: PathBuf::from("matrix-sync.json"),
+            // Empty checkpoint: persistence unconfigured, so these M2
+            // loop tests never touch the filesystem.
+            checkpoint: PathBuf::new(),
+            profile_home: PathBuf::new(),
             catch_up_window_seconds: 0,
             max_media_bytes: 1024,
             reactions: false,
