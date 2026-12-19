@@ -38,6 +38,7 @@ use crate::state::RuntimeState;
 
 pub mod history;
 pub mod info;
+pub mod jobs;
 pub mod preferences;
 pub mod session;
 pub mod settings;
