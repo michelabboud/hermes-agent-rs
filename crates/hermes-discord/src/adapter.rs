@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hermes_gateway::messaging::Choice;
 use hermes_gateway::{
     AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Kind, Limits, MediaMessage,
     MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
@@ -26,6 +27,9 @@ use tokio::sync::{Mutex, mpsc};
 use twilight_model::channel::message::Message as TwilightMessage;
 
 use crate::dedup::{DEFAULT_DEDUP_CAPACITY, DedupSet};
+use crate::interactions::{
+    InteractionRegistry, NoAuthTransport, choices_payload, original_message_path,
+};
 use crate::pacing::BucketPacer;
 use crate::payload::{
     MAX_MESSAGE_LENGTH, SlashCommandSpec, application_command_payload, create_message_payload,
@@ -293,6 +297,9 @@ pub struct DiscordAdapter {
     // route preparation observe and record known threads under one
     // lock.
     auto_threads: Arc<StdMutex<AutoThreadState>>,
+    // Shared with the live-gateway task so interaction tokens and
+    // the settlement/verdict rendezvous live in one table.
+    interactions: Arc<InteractionRegistry>,
     transport: Arc<dyn RestTransport>,
     // std mutex: only ever held for synchronous bucket bookkeeping,
     // never across an await (see transport::request_paced).
@@ -312,14 +319,22 @@ pub struct DiscordAdapter {
 
 impl DiscordAdapter {
     /// Build an adapter over an arbitrary transport (tests, proxies).
+    /// Interaction callbacks use a dedicated no-auth client pinned to
+    /// the fixed Discord origin; tests replace it with
+    /// [`Self::with_interaction_transport`].
     pub fn new(config: DiscordConfig, transport: Arc<dyn RestTransport>) -> Self {
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(INBOUND_QUEUE_CAPACITY);
         let dedup = DedupSet::new(config.dedup_capacity);
+        let interactions = Arc::new(InteractionRegistry::new(
+            Arc::clone(&transport),
+            Arc::new(NoAuthTransport::discord()),
+        ));
         Self {
             config,
             routing: Arc::new(StdMutex::new(DiscordRouting::default())),
             auto_threads: Arc::new(StdMutex::new(AutoThreadState::new())),
+            interactions,
             transport,
             pacer: StdMutex::new(BucketPacer::new()),
             dedup: Mutex::new(dedup),
@@ -341,6 +356,14 @@ impl DiscordAdapter {
             .routing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = routing;
+        self
+    }
+
+    /// Replace the no-auth interaction client (tests inject a fake).
+    /// Production callbacks and `@original` cleanup never carry bot
+    /// credentials, so they never reuse the bot transport.
+    pub fn with_interaction_transport(self, transport: Arc<dyn RestTransport>) -> Self {
+        self.interactions.set_noauth(transport);
         self
     }
 
@@ -398,6 +421,7 @@ impl DiscordAdapter {
             self.config.bot_user_id.clone(),
             Arc::clone(&self.routing),
             Arc::clone(&self.auto_threads),
+            Arc::clone(&self.interactions),
             Arc::clone(&self.inbox_tx),
             Arc::clone(&self.event_tx),
             state_tx,
@@ -1409,7 +1433,13 @@ impl PlatformAdapter for DiscordAdapter {
     /// claimable so a redelivery can be polled again. Nothing is
     /// recorded on enqueue. Accepted ids also advance the live
     /// gateway's recovery cursor, retained across reconnects for D7.
+    /// Interaction events additionally feed the ACK rendezvous: when
+    /// both settlement and the verdict are present, the one callback
+    /// ACK is sent from a background task (never inline, never twice).
     async fn settled(&self, event_id: &str, accepted: bool) {
+        if self.interactions.note_settled(event_id, accepted) {
+            spawn_interaction_ack(&self.interactions, event_id);
+        }
         if accepted && !event_id.is_empty() {
             let mut dedup = self.dedup.lock().await;
             dedup.claim(event_id);
@@ -1420,6 +1450,75 @@ impl PlatformAdapter for DiscordAdapter {
                 }
             }
         }
+    }
+
+    /// Learn what the core decided about a slash command or button
+    /// press. The verdict only records; the ACK (and, when authorized,
+    /// the prompt-button retirement) runs in a background task once
+    /// both signals are present, so this returns at once with no
+    /// network I/O.
+    fn report_verdict(&self, event: &Event, authorized: bool) {
+        if self.interactions.note_verdict(&event.event_id, authorized) {
+            spawn_interaction_ack(&self.interactions, &event.event_id);
+        }
+    }
+
+    /// Slash interactions render privately: their replies go through
+    /// [`Self::send_for`], never the public send path. Button presses
+    /// answer on the prompt's own route.
+    fn private_reply(&self, event: &Event) -> bool {
+        event
+            .callback
+            .as_ref()
+            .is_some_and(|(_, action)| action.is_empty())
+    }
+
+    /// Deliver one reply chunk for an interaction event. Slash replies
+    /// post normally (the interaction id is not a message, so no reply
+    /// anchor may reference it) and the first one cleans up the
+    /// deferred `@original` indicator through the no-auth client.
+    /// Button replies use the prompt's route unchanged.
+    async fn send_for(
+        &self,
+        event: &Event,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        if !self.private_reply(event) {
+            return self.send_to(&event.route, msg).await;
+        }
+        let mut effective = msg.clone();
+        effective.reply_to = None;
+        let receipt = self.send_to(&event.route, &effective).await?;
+        if let Some((application_id, token)) = self.interactions.claim_original(&event.event_id) {
+            // Token-bearing path: built, used, never logged.
+            let path = original_message_path(&application_id, &token);
+            // Best-effort cleanup: the reply is already delivered, so
+            // a failed delete must not fail the turn.
+            let _ = self
+                .interactions
+                .noauth_request("DELETE", &path, &Value::Null)
+                .await;
+        }
+        Ok(receipt)
+    }
+
+    /// Send `text` with one action row of `hermes:<action>` buttons;
+    /// returns the prompt message id a button press arrives with.
+    /// Posts through the paced bot-auth transport to the route's
+    /// native thread target with all mentions suppressed.
+    async fn send_choices(
+        &self,
+        route: &Route,
+        text: &str,
+        choices: &[Choice],
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        let body = choices_payload(text, choices)?;
+        let target = self.thread_send_target(route)?;
+        let path = format!("channels/{target}/messages");
+        let outcome =
+            request_paced(self.transport.as_ref(), &self.pacer, "POST", &path, &body).await?;
+        outcome_id(&outcome, "choices send")
     }
 
     fn capabilities(&self) -> AdapterCapabilities {
@@ -1649,6 +1748,19 @@ impl PlatformAdapter for DiscordAdapter {
         *guard = None;
         let mut event_guard = self.event_tx.lock().await;
         *event_guard = None;
+    }
+}
+
+/// Send the one callback ACK from a background task. `note_*` returns
+/// true only for the first signal completion, and the registry claims
+/// exactly-once, so at most one ACK task ever runs per id.
+fn spawn_interaction_ack(registry: &Arc<InteractionRegistry>, interaction_id: &str) {
+    let registry = Arc::clone(registry);
+    let interaction_id = interaction_id.to_owned();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = registry.acknowledge(&interaction_id).await;
+        });
     }
 }
 

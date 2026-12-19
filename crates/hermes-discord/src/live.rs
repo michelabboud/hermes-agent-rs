@@ -46,6 +46,7 @@ use twilight_gateway::{
     EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _,
     error::ReceiveMessageErrorType,
 };
+use twilight_model::application::interaction::Interaction;
 use twilight_model::channel::Channel;
 use twilight_model::channel::message::MessageType;
 use twilight_model::gateway::CloseCode;
@@ -53,6 +54,7 @@ use twilight_model::gateway::event::Event;
 use twilight_model::gateway::payload::incoming::{GuildCreate, MessageCreate, ThreadListSync};
 
 use crate::adapter::{AutoThreadKind, AutoThreadState, DiscordAdapter, DiscordRouting};
+use crate::interactions::{ACK_WAIT, InteractionRegistry, channel_and_guild, decode_interaction};
 use crate::pacing::BucketPacer;
 use crate::payload::{SlashCommandSpec, parse_snowflake, strip_self_mentions};
 use crate::recovery::{
@@ -60,7 +62,7 @@ use crate::recovery::{
     clamp_window_seconds, fetch_history_page, is_numeric_id, load_checkpoint, parent_allowed,
     resolve_scan_channels, save_checkpoint, select_offerable,
 };
-use crate::transport::{RestTransport, request_paced};
+use crate::transport::{RestTransport, now_seconds, request_paced};
 
 /// Decide whether the privileged Server Members intent is needed:
 /// true when any allowlist entry is a non-numeric username or any
@@ -129,9 +131,10 @@ pub fn inbound_from_twilight(
 }
 
 /// Events the runner subscribes to on every shard: message creates
-/// for dispatch, READY/Resumed for lifecycle, and the thread/guild
-/// state the thread-parent cache is built from.
+/// and interaction creates for dispatch, READY/Resumed for lifecycle,
+/// and the thread/guild state the thread-parent cache is built from.
 const WANTED_EVENTS: EventTypeFlags = EventTypeFlags::MESSAGE_CREATE
+    .union(EventTypeFlags::INTERACTION_CREATE)
     .union(EventTypeFlags::READY)
     .union(EventTypeFlags::RESUMED)
     .union(EventTypeFlags::THREAD_CREATE)
@@ -399,6 +402,7 @@ pub(crate) struct GatewayRuntime {
     bot_user_id: Option<String>,
     routing: Arc<StdMutex<DiscordRouting>>,
     auto_threads: Arc<StdMutex<AutoThreadState>>,
+    interactions: Arc<InteractionRegistry>,
     inbox_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<InboundMessage>>>>,
     event_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<GatewayEvent>>>>,
     /// The single event sender, cloned lazily on first dispatch.
@@ -457,6 +461,7 @@ impl GatewayRuntime {
         bot_user_id: Option<String>,
         routing: Arc<StdMutex<DiscordRouting>>,
         auto_threads: Arc<StdMutex<AutoThreadState>>,
+        interactions: Arc<InteractionRegistry>,
         inbox_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<InboundMessage>>>>,
         event_tx: Arc<tokio::sync::Mutex<Option<mpsc::Sender<GatewayEvent>>>>,
         state_tx: watch::Sender<LiveState>,
@@ -470,6 +475,7 @@ impl GatewayRuntime {
             bot_user_id,
             routing,
             auto_threads,
+            interactions,
             inbox_tx,
             event_tx,
             sender_slot: StdMutex::new(None),
@@ -1242,6 +1248,105 @@ impl GatewayRuntime {
             Err(mpsc::error::TrySendError::Closed(_)) => DispatchOutcome::Settled,
         }
     }
+
+    /// Dispatch one `INTERACTION_CREATE` through the D3 decoder into
+    /// the bounded intake without ever awaiting it. Only the READY
+    /// application's own commands and `hermes:` buttons are admitted;
+    /// everything else settles silently with no event and no ACK. The
+    /// token lands in the shared registry (memory only) and a timeout
+    /// waiter guarantees the interaction is answered within the ACK
+    /// window even when the core stays quiet.
+    async fn dispatch_interaction(&self, interaction: &Interaction) -> DispatchOutcome {
+        // The typed interaction carries the secret token: serialize
+        // for the shared decoder without ever logging the value.
+        let value = match serde_json::to_value(interaction) {
+            Ok(value) => value,
+            Err(_) => return DispatchOutcome::Settled,
+        };
+        let ready_application = self
+            .ready_identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .map(|(_, application_id)| application_id);
+        let Some(ready_application) = ready_application else {
+            return DispatchOutcome::Settled;
+        };
+        let (channel_id, guild_id) = match channel_and_guild(&value) {
+            Ok(pair) => pair,
+            Err(_) => return DispatchOutcome::Settled,
+        };
+        let (parent, _known_thread) = if guild_id.is_none() {
+            (None, false)
+        } else if let Some(parent) = self.auto_thread_parent(&channel_id) {
+            (Some(parent), true)
+        } else {
+            match self.resolve_parent(&channel_id).await {
+                Ok(parent) => {
+                    let known_thread = parent.is_some();
+                    (parent, known_thread)
+                }
+                Err(()) => return DispatchOutcome::Settled,
+            }
+        };
+        if self.is_recovering(&channel_id, parent.as_deref()) {
+            return DispatchOutcome::Settled;
+        }
+        let routing = match self.routing.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let decoded = match decode_interaction(
+            &value,
+            &ready_application,
+            &routing,
+            parent.as_deref(),
+            now_seconds(),
+        )
+        .unwrap_or(None)
+        {
+            Some(decoded) => {
+                if self
+                    .bot_user_id
+                    .as_deref()
+                    .is_some_and(|bot| bot == decoded.event.msg.user_id)
+                {
+                    return DispatchOutcome::Settled;
+                }
+                decoded
+            }
+            None => return DispatchOutcome::Settled,
+        };
+        // Track the gateway kind for plan_route (interactions are
+        // replies for planning purposes: they never seed threads)
+        // under the same lock preparation uses.
+        if let Ok(mut state) = self.auto_threads.lock() {
+            state.record_kind(&decoded.event.event_id, AutoThreadKind::Reply);
+            if let Some(thread) = decoded.event.route.thread.clone() {
+                let chat = decoded.event.route.chat.clone();
+                state.mark_thread(&thread, &chat);
+            }
+        }
+        let event_id = decoded.event.event_id.clone();
+        let event = decoded.event.clone();
+        self.interactions.insert(decoded);
+        // Timeout waiter: if settlement and verdict have not both
+        // arrived (and been answered) within the ACK window, answer
+        // with the refusal so the interaction never hangs.
+        let registry = Arc::clone(&self.interactions);
+        tokio::spawn(async move {
+            tokio::time::sleep(ACK_WAIT).await;
+            let _ = registry.acknowledge(&event_id).await;
+        });
+        let Some(sender) = self.event_sender().await else {
+            return DispatchOutcome::Settled;
+        };
+        match sender.try_send(event) {
+            Ok(()) => DispatchOutcome::Settled,
+            Err(mpsc::error::TrySendError::Full(_)) => DispatchOutcome::Saturated,
+            Err(mpsc::error::TrySendError::Closed(_)) => DispatchOutcome::Settled,
+        }
+    }
 }
 
 /// Public handle to a running gateway: state transitions, the fixed
@@ -1383,6 +1488,15 @@ async fn handle_event(runtime: &GatewayRuntime, event: Event) -> EventAction {
                 EventAction::Saturated
             }
         },
+        Event::InteractionCreate(interaction) => {
+            match runtime.dispatch_interaction(&interaction.0).await {
+                DispatchOutcome::Settled => EventAction::Continue,
+                DispatchOutcome::Saturated => {
+                    runtime.set_state(LiveState::Reconnecting);
+                    EventAction::Saturated
+                }
+            }
+        }
         Event::ThreadCreate(thread) => {
             runtime.cache_channel(&thread.0);
             EventAction::Continue

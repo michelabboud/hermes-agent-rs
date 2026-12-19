@@ -22,6 +22,7 @@
 
 pub mod adapter;
 pub mod dedup;
+pub mod interactions;
 pub mod pacing;
 pub mod payload;
 pub mod transport;
@@ -35,6 +36,13 @@ pub use adapter::{
     normalize_inbound_value, parse_rfc3339_to_epoch, parse_twilight_message,
 };
 pub use dedup::{DEFAULT_DEDUP_CAPACITY, DedupSet};
+pub use interactions::{
+    ACK_WAIT, AckOutcome, DecodedInteraction, HERMES_CUSTOM_ID_PREFIX, INTERACTION_TOKEN_TTL,
+    InteractionKind, InteractionRegistry, MAX_CHOICES_PER_MESSAGE, MAX_INTERACTION_TOKENS,
+    NoAuthTransport, REFUSAL_CONTENT, button_ack_body, callback_path, channel_and_guild,
+    choices_payload, decode_interaction, is_unknown_interaction, original_message_path,
+    refusal_body, render_slash_text, retire_prompt_body, slash_ack_body,
+};
 pub use pacing::{
     BucketPacer, FALLBACK_WAIT_SECONDS, MAX_RATE_LIMIT_RETRIES, MAX_WAIT_SECONDS, RetryDecision,
     clamp_wait_seconds, parse_header_wait, retry_after_from_body, retry_decision, wait_for_429,
