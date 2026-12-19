@@ -10,6 +10,9 @@
 //! - Gateway listener: `GET /health`, `GET /health/detailed`,
 //!   and `GET /api/status` (the daemon component rollup). Unmatched
 //!   paths return a JSON 404; wrong methods return axum's 405.
+//!   The webhook of a messaging platform rides this listener only, at
+//!   its one literal path ([`webhook_router`]), and authenticates every
+//!   request itself.
 //! - Dashboard listener: the operations console at `GET /` with its
 //!   CSS/JS/favicon assets, plus `GET /health`, `GET /api/health`,
 //!   and `GET /api/status` (component rollup from [`RuntimeState`]).
@@ -21,6 +24,7 @@
 //! fallback `127.0.0.1:0`) and returns component counts/states plus
 //! the daemon's own profile home — no message bodies or secrets.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
@@ -29,7 +33,7 @@ use axum::http::Uri;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any_service, get};
 use serde::Serialize;
 
 use crate::state::RuntimeState;
@@ -112,6 +116,70 @@ pub fn gateway_router_with_api_server(state: HttpState, api: Option<Router>) -> 
             .with_state(state)
             .merge(api),
     }
+}
+
+/// One platform's webhook, as its binding brought it.
+pub struct Webhook {
+    /// Platform id.
+    pub platform: String,
+    /// Name of the profile the platform runs in.
+    pub profile: String,
+    /// The router of the binding, which answers the route below.
+    pub router: Router,
+}
+
+/// Two bindings answer one webhook route.
+pub const ERR_DUPLICATE_WEBHOOK: &str = "webhooks: two bindings share one route";
+/// A platform id or profile name would not be a literal path segment.
+pub const ERR_WEBHOOK_SEGMENT: &str = "webhooks: platform or profile is not a plain path segment";
+
+/// The webhook routes of the gateway listener: for each binding exactly
+/// `/webhooks/{platform}/{profile}`. Whatever else a binding's router would
+/// answer, its fallback included, is never asked, so none can become a
+/// public catch-all or collide with a route of the gateway.
+///
+/// Two bindings on one route are refused here, before axum would panic on
+/// them. Once `closing` is set every route answers 503, which makes the
+/// provider deliver again later.
+pub fn webhook_router(
+    hooks: Vec<Webhook>,
+    closing: crate::ShutdownReceiver,
+) -> Result<Router, &'static str> {
+    let literal = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let mut taken = BTreeSet::new();
+    let mut routes = Router::new();
+    for hook in hooks {
+        if !literal(&hook.platform) || !literal(&hook.profile) {
+            return Err(ERR_WEBHOOK_SEGMENT);
+        }
+        let path = format!("/webhooks/{}/{}", hook.platform, hook.profile);
+        if !taken.insert(path.clone()) {
+            return Err(ERR_DUPLICATE_WEBHOOK);
+        }
+        routes = routes.route(&path, any_service(hook.router));
+    }
+    if taken.is_empty() {
+        return Ok(routes);
+    }
+    Ok(routes.route_layer(middleware::from_fn_with_state(closing, refuse_when_closing)))
+}
+
+/// Answer 503 instead of taking in a webhook while the daemon stops.
+async fn refuse_when_closing(
+    State(closing): State<crate::ShutdownReceiver>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if *closing.borrow() {
+        let refusal = axum::Json(serde_json::json!({"ok": false}));
+        return (StatusCode::SERVICE_UNAVAILABLE, refusal).into_response();
+    }
+    next.run(request).await
 }
 
 // ---- Dashboard listener ----------------------------------------------
@@ -602,6 +670,75 @@ mod tests {
         state.set_gateway_state(STATE_RUNNING);
         state.set_platform_state("telegram", "running");
         state
+    }
+
+    fn webhook(platform: &str, profile: &str) -> Webhook {
+        let path = format!("/webhooks/{platform}/{profile}");
+        let says = profile.to_owned();
+        Webhook {
+            platform: platform.to_owned(),
+            profile: profile.to_owned(),
+            router: Router::new()
+                .route(&path, axum::routing::post(|| async move { says }))
+                .route("/api/status", get(|| async { "borrowed" }))
+                .fallback(|| async { "catch-all" }),
+        }
+    }
+
+    #[tokio::test]
+    async fn webhooks_open_their_literal_route_until_the_daemon_stops() {
+        let (stop, closing) = crate::shutdown_pair();
+        let hooks = vec![webhook("telegram", "default"), webhook("telegram", "work")];
+        let hooks = webhook_router(hooks, closing).expect("two routes");
+        let gateway = gateway_router_with_api_server(test_state(), None).merge(hooks);
+        let base = serve_on_ephemeral(gateway).await;
+        let client = reqwest::Client::new();
+        let send = |method: reqwest::Method, path: &str| {
+            let request = client.request(method, format!("{base}{path}"));
+            async move {
+                let answer = request.send().await.expect("an answer");
+                (answer.status().as_u16(), answer.text().await.expect("text"))
+            }
+        };
+        use reqwest::Method;
+
+        for profile in ["default", "work"] {
+            let path = format!("/webhooks/telegram/{profile}");
+            let taken = send(Method::POST, &path).await;
+            assert_eq!(taken, (200, profile.to_owned()));
+            assert_eq!(send(Method::GET, &path).await.0, 405);
+        }
+        for path in ["/webhooks/telegram/other", "/webhooks/telegram", "/other"] {
+            let (status, body) = send(Method::POST, path).await;
+            assert_eq!(status, 404, "{path}");
+            assert!(body.contains("not_found"), "{path}: {body}");
+        }
+        let (status, body) = send(Method::GET, "/api/status").await;
+        assert!(status == 200 && body != "borrowed", "{body}");
+
+        stop.send_replace(true);
+        let refused = send(Method::POST, "/webhooks/telegram/default").await;
+        assert_eq!(refused, (503, r#"{"ok":false}"#.to_owned()));
+        assert_eq!(send(Method::GET, "/health").await.0, 200);
+    }
+
+    #[test]
+    fn webhooks_are_refused_before_axum_would_panic() {
+        let refusal = |hooks| {
+            let (_stop, closing) = crate::shutdown_pair();
+            webhook_router(hooks, closing).err()
+        };
+        let twice = vec![webhook("telegram", "work"), webhook("telegram", "work")];
+        assert_eq!(refusal(twice), Some(ERR_DUPLICATE_WEBHOOK));
+        for (platform, profile) in [("telegram", ""), ("{*any}", "x"), ("a", "b/c")] {
+            let hook = Webhook {
+                platform: platform.to_owned(),
+                profile: profile.to_owned(),
+                router: Router::new(),
+            };
+            assert_eq!(refusal(vec![hook]), Some(ERR_WEBHOOK_SEGMENT));
+        }
+        assert_eq!(refusal(Vec::new()), None);
     }
 
     #[tokio::test]

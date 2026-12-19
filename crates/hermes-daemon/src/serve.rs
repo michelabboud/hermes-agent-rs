@@ -12,59 +12,68 @@
 //!    lock, so a refused config starts nothing at all.
 //! 3. Take the per-home PID lock — a second instance fails fast here,
 //!    before touching any port.
-//! 4. Bind both listeners, serve gateway + dashboard routers, and
-//!    run the tick supervisor over the adapter registry.
-//! 5. On SIGINT/SIGTERM: flip the shutdown flag — listeners stop
-//!    accepting, the supervisor stops polling, in-flight handlers
-//!    drain to their deadline, adapters close, PID lock releases.
-//!    A restart or an update that an operator confirmed in a chat takes
-//!    the same way out, and only then is its command run, from this
-//!    executable ([`run_operator_action`]).
+//! 4. Bind both listeners. Nothing above this line has started a bot or
+//!    written to a store, so a refusal leaves no trace.
+//! 5. Read the messaging platforms of every profile once
+//!    ([`prepare_chats`]), serve the gateway and dashboard routers, and
+//!    publish the PID record: the routes answer and a stop is heeded.
+//! 6. Only now connect the bots ([`crate::platforms::start_all`]). One
+//!    that cannot connect is shown as `degraded` and the rest go on. Each
+//!    profile with a bot that came up gets one supervisor over its own
+//!    chats ([`open_chats`]); scheduled jobs start once these have taken up
+//!    what the previous process left.
 //!
-//! Seam (honest): [`LoggingHandler`] logs/drops inbound messages;
-//! no database is opened here (constraint 1 — sessions flow through
-//! the gateway core's `SessionPort` trait, not this supervisor loop).
-//! Wave 11.3 registers the configured WhatsApp / WhatsApp Cloud /
-//! Google Chat adapters with the supervisor (see
-//! [`register_wave113_platforms`]) and mounts the OpenAI-compatible
-//! api_server surface on the gateway listener behind the upstream
-//! config gate (see [`api_server_router`]); both are absent-by-name
-//! in the boot log when unconfigured.
+//! Shutdown has one order too, whoever asks for it: SIGINT or SIGTERM, an
+//! operator in a chat, or a part of the daemon that ended on its own
+//! ([`drain_chats`]). Webhooks answer 503 and the bots take nothing more
+//! in; no cron message is sent any more; approvals still open are denied;
+//! running turns and accepted cron sends end within one common deadline,
+//! and what is left is cancelled. Then every bot is closed, once, the HTTP
+//! servers are joined and the PID lock is released. Messages that wait
+//! stay stored for the next start. A restart or an update that an operator
+//! confirmed in a chat takes the same way out, and only after a clean
+//! drain and the release of the lock is its command run, from this
+//! executable ([`run_operator_action`]).
+//!
+//! A home whose place is refused (it would open the Python database) is
+//! served for the dashboard alone: no bot, no scheduled job, no store.
+//!
+//! The Wave 11.3 adapters (WhatsApp, WhatsApp Cloud, Google Chat) are not
+//! platform factories yet. [`register_wave113_platforms`] builds them for
+//! the default profile and [`adopt_legacy`] puts them beside its other
+//! bots. The OpenAI-compatible api_server surface is mounted on the gateway
+//! listener behind the upstream config gate (see [`api_server_router`]).
+//! Both are absent-by-name in the boot log when unconfigured.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
 use std::path::Path;
 use std::process::{ExitCode, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hermes_gateway::InboundMessage;
+use hermes_cron::{CronDelivery, CronDeliveryRegistry, WEBHOOK_PLATFORM};
+use hermes_gateway::AdapterRegistry;
+use hermes_gateway::admission::{PlatformAdmission, parse_allowlist};
 use hermes_home::HomeResolver;
-use tokio::sync::{mpsc, watch};
+use hermes_store::messaging::Mailbox;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
+use crate::chat_access::{DmRule, ReplyMode};
 use crate::commands::OperatorAction;
 use crate::commands::operator::host_refusal;
+use crate::cron_ticker::{ProfileInfo, enumerate_profiles};
+use crate::delivery::Outbox;
+use crate::messaging::ChatHandler;
+use crate::messaging::approvals::Requests;
+use crate::platforms::{Binding, Catalog, Factory, PLATFORM_DEGRADED, Seat, close_all, start_all};
+use crate::supervisor::{Supervised, watchdog_tick};
 use crate::{
-    BindConfig, DaemonError, InboundHandler, PidLock, RuntimeState, Supervisor, SupervisorConfig,
-    dashboard_router,
+    BindConfig, DaemonError, DrainReport, PidLock, RuntimeState, ShutdownReceiver, ShutdownSender,
+    Supervisor, SupervisorConfig, dashboard_router,
 };
-
-/// Logging inbound handler: counts/ids only, never message bodies
-/// (logs could otherwise leak user content).
-struct LoggingHandler;
-
-#[async_trait]
-impl InboundHandler for LoggingHandler {
-    async fn handle(&self, msg: InboundMessage) {
-        eprintln!(
-            "hermes-agent gateway: inbound platform={} chat={} user={} text_len={}",
-            msg.platform,
-            msg.chat_id,
-            msg.user_id,
-            msg.text.len()
-        );
-    }
-}
 
 /// Map a daemon error to the CLI process exit code.
 pub fn exit_code_for(err: &DaemonError) -> ExitCode {
@@ -693,7 +702,7 @@ fn named_refusal_for(platform: &str) -> Option<&'static str> {
 /// Construct the Wave 11.3 platform adapters whose configuration is
 /// present in the default profile's `config.yaml`
 /// (`platforms.<id>.*`, upstream YAML shape) or profile secrets
-/// (upstream env names), for `Supervisor::new`. Missing config =
+/// (upstream env names), for [`adopt_legacy`]. Missing config =
 /// platform absent, named on exactly one boot line per platform —
 /// never an error, never silent. Named ingestion limits stay on the
 /// registered lines: WhatsApp Cloud and Google Chat inbound arrive
@@ -937,6 +946,678 @@ fn register_wave113_platforms(
     }
 
     adapters
+}
+
+/// Account id of a Wave 11.3 adapter in the mailbox. These adapters do not
+/// say which account they serve, and the default profile has one of each.
+const LEGACY_ACCOUNT: &str = "legacy";
+
+/// Who the operator admitted on the Wave 11.3 platform `platform`, by name:
+/// `platforms.<id>.extra.allow_from` (a list or text), otherwise
+/// `<ID>_ALLOW_FROM` or `<ID>_ALLOWED_USERS`, and `<ID>_ALLOW_ALL_USERS`.
+/// `None` without any of these: a grant for every platform, such as
+/// `GATEWAY_ALLOW_ALL_USERS`, opens none of these adapters, which answered
+/// nobody before.
+fn legacy_admission(
+    platform: &str,
+    config: &serde_json::Value,
+    secrets: &hermes_agent::turn_factory::ProfileSecrets,
+) -> Option<PlatformAdmission> {
+    let extra = config
+        .get("platforms")
+        .and_then(|platforms| platforms.get(platform))
+        .and_then(|section| section.get("extra"));
+    let authored = extra.and_then(|extra| extra.get("allow_from").or(extra.get("allowFrom")));
+    let secret = |suffix: &str| {
+        let value = secrets.get(&format!("{}_{suffix}", platform.to_uppercase()));
+        value.map(str::trim).filter(|value| !value.is_empty())
+    };
+    let listed = match authored {
+        // An empty list in the settings admits nobody, as upstream.
+        Some(serde_json::Value::Array(ids)) => ids
+            .iter()
+            .filter_map(|id| match id {
+                serde_json::Value::String(id) => Some(id.trim().to_owned()),
+                serde_json::Value::Number(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .filter(|id| !id.is_empty())
+            .collect(),
+        Some(serde_json::Value::String(ids)) => parse_allowlist(ids),
+        Some(serde_json::Value::Number(id)) => [id.to_string()].into(),
+        Some(_) => Default::default(),
+        None => secret("ALLOW_FROM")
+            .or_else(|| secret("ALLOWED_USERS"))
+            .map(parse_allowlist)
+            .unwrap_or_default(),
+    };
+    let mut admission = PlatformAdmission::allow_users(listed);
+    if platform == hermes_platforms::whatsapp::PLATFORM {
+        // Settings name a phone number, the bridge its address.
+        let addresses = admission.allowed_users.iter();
+        let addresses: Vec<String> = addresses
+            .map(|id| hermes_platforms::whatsapp::to_whatsapp_jid(id))
+            .collect();
+        admission.allowed_users.extend(addresses);
+    }
+    admission.allow_all_users = secret("ALLOW_ALL_USERS")
+        .is_some_and(|on| matches!(on.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    (admission.allow_all_users || !admission.allowed_users.is_empty()).then_some(admission)
+}
+
+/// Put the Wave 11.3 `adapters` of the default profile beside the bots of
+/// its `catalog`, in one registry.
+///
+/// Each of them is started, polled and can send. It becomes a binding, and
+/// so can talk to the agent, only with a grant of its own
+/// ([`legacy_admission`]); without one its messages are dropped. Nobody else
+/// is ever offered a pairing code.
+fn adopt_legacy(
+    catalog: &mut Catalog,
+    adapters: Vec<Box<dyn hermes_gateway::PlatformAdapter>>,
+    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
+) -> Result<(), &'static str> {
+    if adapters.is_empty() {
+        return Ok(());
+    }
+    let config = read_profile_doc_checked(&catalog.profile.home)?;
+    let secrets = crate::platforms::isolated_secrets(&catalog.profile, env);
+    let mut registry = registry_of(catalog.bindings.values().map(|binding| &binding.adapter))?;
+    for adapter in adapters {
+        let adapter: Arc<dyn hermes_gateway::PlatformAdapter> = Arc::from(adapter);
+        let platform = adapter.platform().to_owned();
+        registry
+            .register_shared(Arc::clone(&adapter))
+            .map_err(|_| crate::platforms::ERR_REGISTRY)?;
+        let Some(admission) = legacy_admission(&platform, &config, &secrets) else {
+            eprintln!(
+                "hermes-agent gateway: {platform}: messages are ignored until senders are \
+                 admitted by name ({}_ALLOWED_USERS in the profile .env)",
+                platform.to_uppercase()
+            );
+            continue;
+        };
+        let binding = Binding {
+            adapter,
+            account: LEGACY_ACCOUNT.to_owned(),
+            webhook: None,
+            admission,
+            home: None,
+            require_mention: false,
+            group_users: Default::default(),
+            dm: DmRule::Ignore,
+            reply: ReplyMode::Off,
+        };
+        catalog.bindings.insert(platform, binding);
+    }
+    catalog.registry = Arc::new(registry);
+    Ok(())
+}
+
+fn registry_of<'a>(
+    adapters: impl Iterator<Item = &'a Arc<dyn hermes_gateway::PlatformAdapter>>,
+) -> Result<AdapterRegistry, &'static str> {
+    let mut registry = AdapterRegistry::new();
+    for adapter in adapters {
+        registry
+            .register_shared(Arc::clone(adapter))
+            .map_err(|_| crate::platforms::ERR_REGISTRY)?;
+    }
+    Ok(registry)
+}
+
+// ---- cron messages: not before the bot is ready, not after the stop ----
+
+/// Longest wait of a finished cron job for its bot: the bots have
+/// [`CONNECT_LIMIT`] to connect and then take up what was left.
+const LANE_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Whether a lane sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// The bot is connecting, or the mailbox is being recovered.
+    Waiting,
+    Open,
+    /// The bot did not come up.
+    Down,
+    /// The daemon stops.
+    Closed,
+}
+
+/// A cron delivery lane under the daemon's control. The scheduler and the
+/// dashboard send through the same one, so [`Lane::idle`] covers both.
+///
+/// A send before the mailbox was recovered would be mistaken by the recovery
+/// for one a crash had cut short; one after the stop would race the bot's
+/// shutdown.
+struct Lane {
+    inner: Arc<dyn CronDelivery>,
+    /// The gate and how many sends are under way, changed together.
+    traffic: watch::Sender<(Gate, usize)>,
+}
+
+/// One send under way.
+struct Sending<'a>(&'a watch::Sender<(Gate, usize)>);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|(_, sending)| *sending -= 1);
+    }
+}
+
+impl Lane {
+    fn new(inner: Arc<dyn CronDelivery>, gate: Gate) -> Arc<Self> {
+        let traffic = watch::Sender::new((gate, 0));
+        Arc::new(Self { inner, traffic })
+    }
+
+    /// Open or take down a lane that waits for its bot.
+    fn decide(&self, gate: Gate) {
+        self.traffic.send_if_modified(|(now, _)| {
+            let waiting = *now == Gate::Waiting;
+            if waiting {
+                *now = gate;
+            }
+            waiting
+        });
+    }
+
+    /// Start no send any more.
+    fn close(&self) {
+        self.traffic.send_modify(|(now, _)| *now = Gate::Closed);
+    }
+
+    fn sending(&self) -> usize {
+        self.traffic.borrow().1
+    }
+
+    /// Until no send is under way.
+    async fn idle(&self) {
+        let mut traffic = self.traffic.subscribe();
+        // The sender lives as long as `self`.
+        let _ = traffic.wait_for(|(_, sending)| *sending == 0).await;
+    }
+}
+
+#[async_trait]
+impl CronDelivery for Lane {
+    fn platform(&self) -> &str {
+        self.inner.platform()
+    }
+
+    async fn deliver(
+        &self,
+        job: &hermes_cron::Job,
+        text: &str,
+        attempt_id: &str,
+    ) -> Result<String, String> {
+        let mut traffic = self.traffic.subscribe();
+        let decided = traffic.wait_for(|(gate, _)| *gate != Gate::Waiting);
+        // Whatever it is then, the gate is looked at again below.
+        let _ = tokio::time::timeout(LANE_PATIENCE, decided).await;
+        let mut gate = Gate::Waiting;
+        self.traffic.send_if_modified(|(now, sending)| {
+            gate = *now;
+            *sending += usize::from(gate == Gate::Open);
+            gate == Gate::Open
+        });
+        let refusal = match gate {
+            Gate::Open => {
+                let _sending = Sending(&self.traffic);
+                return self.inner.deliver(job, text, attempt_id).await;
+            }
+            Gate::Waiting => "is not ready yet",
+            Gate::Down => "did not connect when the gateway started",
+            Gate::Closed => "is closing because the gateway stops",
+        };
+        let platform = self.platform();
+        Err(format!("the {platform} lane {refusal}; nothing was sent"))
+    }
+}
+
+// ---- the bots of every profile ----
+
+/// Longest wait for one account to connect at boot.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
+/// The bots of one profile, not started yet.
+struct Crew {
+    catalog: Catalog,
+    seats: Vec<Seat>,
+    /// The lane of each chat platform, by platform id.
+    lanes: BTreeMap<String, Arc<Lane>>,
+}
+
+/// What the messaging settings of all profiles come to.
+#[derive(Default)]
+struct Chats {
+    crews: Vec<Crew>,
+    /// The cron lanes of every profile, with and without bots, by home.
+    deliveries: BTreeMap<std::path::PathBuf, Arc<CronDeliveryRegistry>>,
+    /// Every lane in `deliveries`.
+    lanes: Vec<Arc<Lane>>,
+    /// The webhooks of the bots that take one.
+    webhooks: axum::Router,
+}
+
+/// Read the messaging platforms of every profile under `home`, once, and
+/// build their bots without starting any. Opens and prepares the mailbox of
+/// each profile that has one.
+///
+/// Settings that contradict each other start no bot in any profile, because
+/// one of them may be another's; the rest of the daemon goes on, so that
+/// they can be corrected on the dashboard. A mailbox that cannot be opened
+/// concerns its own profile only. Either way the bots are shown as
+/// `degraded`.
+fn prepare_chats(
+    home: &Path,
+    python_root: Option<&Path>,
+    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
+    factories: &[(&str, Factory)],
+    state: &RuntimeState,
+    closing: ShutdownReceiver,
+) -> Chats {
+    let profiles = enumerate_profiles(home, python_root);
+    let mut chats = Chats::default();
+    for profile in &profiles {
+        state.mark_served_profile(&profile.home);
+        chats.serve_lanes(
+            &profile.home,
+            &CronDeliveryRegistry::with_default_webhook(),
+            &[],
+        );
+    }
+    let collected =
+        crate::platforms::collect(profiles.clone(), env, factories).and_then(|mut catalogs| {
+            let default = catalogs
+                .iter_mut()
+                .find(|catalog| catalog.profile.name == hermes_home::DEFAULT_PROFILE);
+            if let Some(catalog) = default {
+                let legacy = register_wave113_platforms(home, python_root, env);
+                adopt_legacy(catalog, legacy, env)?;
+            }
+            let hooks = catalogs.iter_mut().flat_map(|catalog| {
+                let profile = catalog.profile.name.clone();
+                catalog
+                    .bindings
+                    .iter_mut()
+                    .filter_map(move |(id, binding)| {
+                        Some(crate::http::Webhook {
+                            platform: id.clone(),
+                            profile: profile.clone(),
+                            router: binding.webhook.take()?,
+                        })
+                    })
+            });
+            let webhooks = crate::http::webhook_router(hooks.collect(), closing)?;
+            Ok((catalogs, webhooks))
+        });
+    let catalogs = match collected {
+        Ok((catalogs, webhooks)) => {
+            chats.webhooks = webhooks;
+            catalogs
+        }
+        Err(why) => {
+            eprintln!(
+                "hermes-agent gateway: no messaging platform is started in any profile: {why}"
+            );
+            show_degraded(&profiles, env, factories, state);
+            return chats;
+        }
+    };
+    for catalog in catalogs {
+        if catalog.registry.is_empty() {
+            continue;
+        }
+        let seats: Vec<Seat> = catalog
+            .registry
+            .platforms()
+            .iter()
+            .filter_map(|platform| catalog.registry.shared(platform))
+            .map(|adapter| Seat {
+                profile: catalog.profile.name.clone(),
+                home: catalog.profile.home.clone(),
+                adapter,
+            })
+            .collect();
+        let mailbox = Mailbox::open(&catalog.profile.home)
+            .map_err(|error| error.to_string())
+            .and_then(|mailbox| {
+                crate::platforms::refresh_home_channels(&catalog, &mailbox)?;
+                Ok(mailbox)
+            });
+        match mailbox {
+            Ok(mailbox) => {
+                let out = Outbox::new(Arc::clone(&catalog.registry), mailbox);
+                let registry = crate::chat_cron::registry_for(&catalog, out);
+                let platforms: Vec<&str> = catalog.bindings.keys().map(String::as_str).collect();
+                let lanes = chats.serve_lanes(&catalog.profile.home, &registry, &platforms);
+                chats.crews.push(Crew {
+                    catalog,
+                    seats,
+                    lanes,
+                });
+            }
+            Err(error) => {
+                eprintln!(
+                    "hermes-agent gateway: profile '{}': its bots are not started, because its \
+                     mailbox cannot be used: {error}",
+                    catalog.profile.name
+                );
+                degrade(&seats, state);
+            }
+        }
+    }
+    chats
+}
+
+impl Chats {
+    /// Make the webhook lane and the lanes of `platforms` in `registry` the
+    /// ones of the profile at `home`, under the daemon's control. Returns
+    /// those of `platforms`, which wait for their bots.
+    fn serve_lanes(
+        &mut self,
+        home: &Path,
+        registry: &CronDeliveryRegistry,
+        platforms: &[&str],
+    ) -> BTreeMap<String, Arc<Lane>> {
+        let mut served = CronDeliveryRegistry::new();
+        if let Some(webhook) = registry.adapter_for(WEBHOOK_PLATFORM) {
+            let lane = Lane::new(webhook, Gate::Open);
+            served.register(lane.clone());
+            self.lanes.push(lane);
+        }
+        let mut waiting = BTreeMap::new();
+        for platform in platforms {
+            if let Some(chat) = registry.adapter_for(platform) {
+                let lane = Lane::new(chat, Gate::Waiting);
+                served.register(lane.clone());
+                self.lanes.push(Arc::clone(&lane));
+                waiting.insert((*platform).to_owned(), lane);
+            }
+        }
+        self.deliveries.insert(home.to_path_buf(), Arc::new(served));
+        waiting
+    }
+}
+
+fn degrade(seats: &[Seat], state: &RuntimeState) {
+    for seat in seats {
+        state.set_profile_platform(&seat.home, seat.adapter.platform(), PLATFORM_DEGRADED);
+    }
+}
+
+/// Show every platform that a profile enables, or whose settings cannot be
+/// read, as configured but not connected.
+fn show_degraded(
+    profiles: &[ProfileInfo],
+    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
+    factories: &[(&str, Factory)],
+    state: &RuntimeState,
+) {
+    for profile in profiles {
+        for (platform, factory) in factories {
+            let alone =
+                crate::platforms::collect(vec![profile.clone()], env, &[(*platform, *factory)]);
+            let disabled =
+                alone.is_ok_and(|catalogs| catalogs.iter().all(|one| one.bindings.is_empty()));
+            if !disabled {
+                state.set_profile_platform(&profile.home, platform, PLATFORM_DEGRADED);
+            }
+        }
+    }
+}
+
+/// The running chats of one profile.
+struct Running {
+    profile: String,
+    requests: Arc<Requests>,
+    /// Opens the profile's cron lanes after the recovery; ends in any case.
+    opening: tokio::task::JoinHandle<()>,
+    quiesced: oneshot::Receiver<()>,
+    supervisor: tokio::task::JoinHandle<DrainReport>,
+}
+
+/// What the chats of all profiles have in common.
+struct Common {
+    state: Arc<RuntimeState>,
+    env: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    shutdown: ShutdownSender,
+    actions: mpsc::Sender<OperatorAction>,
+    /// When draining ends; set when it begins.
+    deadline: Arc<OnceLock<Instant>>,
+}
+
+/// Connect the bots of one profile and open its chats. Returns these and the
+/// bots that came up, or `None` without any.
+async fn start_crew(crew: Crew, common: &Common) -> Option<(Running, Vec<Seat>)> {
+    let up = start_all(
+        crew.seats.clone(),
+        &common.state,
+        CONNECT_LIMIT,
+        SupervisorConfig::default().adapter_shutdown_timeout,
+        &common.shutdown.subscribe(),
+    )
+    .await;
+    let running = open_chats(crew, &up, common).await?;
+    Some((running, up))
+}
+
+/// Open the chats of one profile over those of its bots that came up, `up`,
+/// and supervise them. `None` when there are none, or when the chats cannot
+/// be opened: the bots are closed again then, and shown as `degraded`.
+///
+/// A bot that did not come up is left out, so that messages waiting for it
+/// stay stored and are not run only to be lost.
+async fn open_chats(crew: Crew, up: &[Seat], common: &Common) -> Option<Running> {
+    let Crew {
+        mut catalog, lanes, ..
+    } = crew;
+    let ids: BTreeSet<&str> = up.iter().map(|seat| seat.adapter.platform()).collect();
+    for (platform, lane) in &lanes {
+        if !ids.contains(platform.as_str()) {
+            lane.decide(Gate::Down);
+        }
+    }
+    if up.is_empty() {
+        return None;
+    }
+    let profile = catalog.profile.name.clone();
+    let home = catalog.profile.home.clone();
+    catalog
+        .bindings
+        .retain(|platform, _| ids.contains(platform.as_str()));
+    let (state, env) = (Arc::clone(&common.state), Arc::clone(&common.env));
+    let (shutdown, actions) = (common.shutdown.subscribe(), common.actions.clone());
+    let adapters: Vec<_> = up.iter().map(|seat| Arc::clone(&seat.adapter)).collect();
+    let bots = adapters.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        catalog.registry = Arc::new(registry_of(bots.iter())?);
+        ChatHandler::new(Arc::new(catalog), env, state, shutdown, actions)
+    });
+    let opened = opened
+        .await
+        .unwrap_or_else(|join| Err(format!("opening them failed: {join}")));
+    let chats = match opened {
+        Ok(chats) => chats,
+        Err(error) => {
+            eprintln!("hermes-agent gateway: profile '{profile}': no chats: {error}");
+            for lane in lanes.values() {
+                lane.decide(Gate::Down);
+            }
+            let limit = SupervisorConfig::default().adapter_shutdown_timeout;
+            close_all(up, &common.state, limit).await;
+            degrade(up, &common.state);
+            return None;
+        }
+    };
+    let mut config = SupervisorConfig::default();
+    if profile != hermes_home::DEFAULT_PROFILE {
+        // The notifier serves the boards of the daemon's own profile.
+        config.kanban_notify_interval = None;
+    }
+    let requests = Arc::clone(&chats.requests);
+    let (recovered, is_recovered) = oneshot::channel();
+    let (quiesced, is_quiesced) = oneshot::channel();
+    let link = Supervised {
+        home,
+        deadline: Arc::clone(&common.deadline),
+        recovered,
+        quiesced,
+    };
+    let opening = tokio::spawn(async move {
+        if is_recovered.await.is_ok() {
+            for lane in lanes.values() {
+                lane.decide(Gate::Open);
+            }
+        }
+    });
+    let supervisor = Supervisor::shared(adapters, Arc::new(chats), config);
+    let run =
+        supervisor.run_supervised(Arc::clone(&common.state), common.shutdown.subscribe(), link);
+    let ends = StopOnEnd(common.shutdown.clone());
+    let supervisor = tokio::spawn(async move {
+        let _ends = ends;
+        run.await
+    });
+    Some(Running {
+        profile,
+        requests,
+        opening,
+        quiesced: is_quiesced,
+        supervisor,
+    })
+}
+
+/// Stops the daemon when dropped: held by a part it cannot go on without,
+/// which may end by an error or a panic.
+struct StopOnEnd(ShutdownSender);
+
+impl Drop for StopOnEnd {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// The cron ticker, with a stop of its own: it drops what it does when told
+/// to stop, which must not happen to a message on its way.
+struct Ticker {
+    stop: ShutdownSender,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// How often approvals are denied while the last turns end: a running turn
+/// may ask for another one, which nobody can answer any more.
+const REQUEST_SWEEP: Duration = Duration::from_millis(100);
+
+/// Let the chats and the scheduled jobs of a stopping daemon end.
+///
+/// In this order: every supervisor takes nothing more in; no cron message
+/// is started; open approvals are denied; running turns and cron sends end
+/// by `deadline`, or are cancelled; the ticker settles its claims. The bots
+/// still work when this returns, and nothing uses them any more.
+///
+/// `Err` names a part that failed, beside the report of all others.
+async fn drain_chats(
+    mut running: Vec<Running>,
+    lanes: &[Arc<Lane>],
+    ticker: Option<Ticker>,
+    deadline: Instant,
+) -> (DrainReport, Result<(), DaemonError>) {
+    let bound = SupervisorConfig::default().adapter_shutdown_timeout;
+    let intake_over = deadline.min(Instant::now() + bound);
+    for chats in &mut running {
+        // It is also over when the supervisor is gone.
+        let over = tokio::time::timeout_at(intake_over, &mut chats.quiesced).await;
+        if over.is_err() {
+            let profile = &chats.profile;
+            eprintln!("hermes-agent gateway: profile '{profile}': its bots are slow to stop");
+        }
+    }
+    for lane in lanes {
+        lane.close();
+    }
+    let requests: Vec<Arc<Requests>> = running
+        .iter()
+        .map(|chats| Arc::clone(&chats.requests))
+        .collect();
+    let deny = async {
+        loop {
+            for requests in &requests {
+                requests.drain();
+            }
+            tokio::time::sleep(REQUEST_SWEEP).await;
+        }
+    };
+    let turns = async {
+        let mut report = DrainReport::default();
+        let mut failed = Ok(());
+        for chats in running {
+            match chats.supervisor.await {
+                Ok(part) => report.absorb(&chats.profile, part),
+                Err(join) => {
+                    report.drained_clean = false;
+                    let name = format!("supervisor of profile '{}'", chats.profile);
+                    failed = failed.and(Err(ended(name, join)));
+                }
+            }
+            // Over with its supervisor, which holds the other end. The boot
+            // may have waited for it already, and then it cannot be again.
+            if !chats.opening.is_finished() {
+                let _ = chats.opening.await;
+            }
+        }
+        (report, failed)
+    };
+    let cron = async {
+        let idle = futures::future::join_all(lanes.iter().map(|lane| lane.idle()));
+        let cut = match tokio::time::timeout_at(deadline, idle).await {
+            Ok(_) => 0,
+            Err(_elapsed) => lanes.iter().map(|lane| lane.sending()).sum(),
+        };
+        let mut settled = true;
+        if let Some(Ticker { stop, mut task }) = ticker {
+            // It settles its own claimed attempts as failed ("daemon
+            // shutting down"). Abort only bounds a pathological hang; any
+            // residue is settled by the next startup's expired-claim
+            // recovery, never fake-delivered.
+            stop.send_replace(true);
+            match tokio::time::timeout(bound, &mut task).await {
+                Ok(joined) => settled = joined.is_ok(),
+                Err(_elapsed) => {
+                    settled = false;
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+        }
+        (cut, settled)
+    };
+    let ((mut report, failed), (cut, settled)) = tokio::select! {
+        biased;
+        done = async { tokio::join!(turns, cron) } => done,
+        () = deny => unreachable!("it never ends"),
+    };
+    if cut > 0 {
+        eprintln!(
+            "hermes-agent gateway: {cut} cron message(s) cancelled at the drain deadline; \
+             whether they arrived is uncertain"
+        );
+    }
+    if !settled {
+        eprintln!("hermes-agent gateway: the cron ticker did not settle its claims in time");
+    }
+    report.abandoned += cut;
+    report.drained_clean &= cut == 0 && settled;
+    (report, failed)
+}
+
+/// The error for a part of the daemon that panicked.
+fn ended(name: String, join: tokio::task::JoinError) -> DaemonError {
+    DaemonError::Serve {
+        listener: name,
+        source: std::io::Error::other(format!("task ended: {join}")),
+    }
 }
 
 /// CLI entry for `hermes-agent gateway`: serve until SIGINT/SIGTERM,
@@ -1322,9 +2003,9 @@ pub(crate) fn spawn_kanban_driver(
 
 /// One action at a time: the first one ends this process.
 const OPERATOR_QUEUE: usize = 1;
-/// Wait for open dashboard connections before an operator action. A signal
-/// needs no limit, because the service manager has its own.
-const OPERATOR_HTTP_GRACE: Duration = Duration::from_secs(10);
+/// Wait for open dashboard connections when no signal asked for the stop. A
+/// signal needs no limit, because the service manager has its own.
+const HTTP_GRACE: Duration = Duration::from_secs(10);
 /// Longest run of the restart command. The service manager's own steps are
 /// limited to 90 s each.
 const OPERATOR_RESTART_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -1519,6 +2200,165 @@ pub async fn serve_daemon_with(
                 source: std::io::Error::new(std::io::ErrorKind::NotFound, source.to_string()),
             })?,
     };
+    let binds = match binds_override {
+        Some(binds) => binds,
+        None => BindConfig::from_env()?,
+    };
+    // Loud at startup, not on first chat connect: without a valid
+    // tui upstream the dashboard chat socket can only 503. The
+    // lease default counts (same resolution as the chat socket).
+    let tui_ws_raw = crate::config::env_or_troll(crate::dashboard_api_chat::PORT_TUI_WS_ENV);
+    let (shutdown, _) = crate::shutdown_pair();
+    // Set by a signal only, before the flag above: a daemon that is told
+    // to stop does not start itself again.
+    let (signal, signalled) = watch::channel(false);
+    let watcher = tokio::spawn(watch_signals(shutdown.clone(), signal));
+    let host = Host {
+        env: Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+        factories: crate::platforms::FACTORIES,
+        shutdown,
+        signalled,
+        // Located now: an update replaces the file under a running process.
+        executable: std::env::current_exe(),
+        tui_warning: tui_ws_startup_warning(tui_ws_raw.as_deref()),
+        ready: Box::new(|ready| {
+            eprintln!(
+                "hermes-agent gateway: home={} gateway={} dashboard=http://{}/",
+                ready.state.home().display(),
+                ready.gateway,
+                ready.dashboard,
+            );
+            #[cfg(all(target_os = "linux", feature = "systemd"))]
+            if let Err(err) = crate::systemd::notify_ready() {
+                eprintln!("hermes-agent gateway: systemd was not told of readiness: {err}");
+            }
+        }),
+    };
+    let served = serve_home(resolved_home, binds, host).await;
+    watcher.abort();
+    served
+}
+
+/// SIGINT or SIGTERM flips `signal`, then the shared shutdown flag.
+async fn watch_signals(shutdown: watch::Sender<bool>, signal: watch::Sender<bool>) {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler registration");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    #[cfg(all(target_os = "linux", feature = "systemd"))]
+    if let Err(err) = crate::systemd::notify_stopping() {
+        eprintln!("hermes-agent gateway: systemd was not told of the stop: {err}");
+    }
+    signal.send_replace(true);
+    shutdown.send_replace(true);
+}
+
+/// What [`serve_home`] takes from the process it runs in.
+struct Host {
+    /// The process environment, captured exactly once. The cron ticker,
+    /// the other drivers, the chats and the dashboard all resolve against
+    /// it in memory; process env is never mutated, so no profile can
+    /// inherit another profile's keys or endpoint.
+    env: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+    /// The messaging platforms a profile may enable.
+    factories: &'static [(&'static str, Factory)],
+    /// The one flag every part of the daemon stops on.
+    shutdown: ShutdownSender,
+    /// Set when a signal, and nothing else, asked for the stop.
+    signalled: watch::Receiver<bool>,
+    /// This executable, for a host action an operator confirmed.
+    executable: std::io::Result<std::path::PathBuf>,
+    /// Printed once this process owns the home.
+    tui_warning: Option<String>,
+    /// Called once, when the routes are served and a stop is heeded.
+    ready: Box<dyn FnOnce(Ready) + Send>,
+}
+
+/// What a daemon that became ready serves.
+struct Ready {
+    state: Arc<RuntimeState>,
+    gateway: std::net::SocketAddr,
+    dashboard: std::net::SocketAddr,
+}
+
+/// An HTTP server as a task. The daemon stops when it ends on its own.
+async fn serve_http(
+    name: &'static str,
+    server: impl Future<Output = std::io::Result<()>>,
+    shutdown: ShutdownSender,
+) -> Result<(), DaemonError> {
+    let stop = StopOnEnd(shutdown);
+    let served = server.await;
+    let served = match served {
+        Ok(()) if !*stop.0.borrow() => Err(std::io::Error::other("it stopped on its own")),
+        served => served,
+    };
+    served.map_err(|source| DaemonError::Serve {
+        listener: name.to_owned(),
+        source,
+    })
+}
+
+/// Wait for a server that stops, closing what is still open after `grace`.
+async fn join_http(
+    name: &str,
+    mut task: tokio::task::JoinHandle<Result<(), DaemonError>>,
+    grace: Option<Duration>,
+) -> Result<(), DaemonError> {
+    let joined = match grace {
+        None => (&mut task).await,
+        Some(grace) => match tokio::time::timeout(grace, &mut task).await {
+            Ok(joined) => joined,
+            Err(_elapsed) => {
+                eprintln!("hermes-agent gateway: {name}: closing with connections still open");
+                task.abort();
+                let _ = task.await;
+                return Ok(());
+            }
+        },
+    };
+    joined.unwrap_or_else(|join| Err(ended(name.to_owned(), join)))
+}
+
+/// Tell the service manager that this process lives until it is told to
+/// stop, whether or not a profile has a bot. Returns how often it did.
+async fn keep_alive(mut stopping: ShutdownReceiver) -> u64 {
+    let mut tick = tokio::time::interval(SupervisorConfig::default().tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = 0;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stop| *stop) => return ticks,
+            _ = tick.tick() => {
+                ticks += 1;
+                watchdog_tick();
+            }
+        }
+    }
+}
+
+/// Longest wait, once the bots are connected, for the chats to take up what
+/// was left before scheduled jobs start. A chat that takes longer holds back
+/// only the messages of its own jobs.
+const RECOVERY_GRACE: Duration = Duration::from_secs(5);
+
+/// Serve `resolved_home` on `binds` until `host.shutdown` flips. The module
+/// docs give the order.
+async fn serve_home(
+    resolved_home: std::path::PathBuf,
+    binds: BindConfig,
+    host: Host,
+) -> Result<DrainReport, DaemonError> {
     // Python-live diversion BEFORE anything opens a database
     // (the cron ticker opens cron.db/state.db per profile): a
     // home resolving onto `~/.hermes` diverts to `~/.hermes-rs`;
@@ -1547,52 +2387,34 @@ pub async fn serve_daemon_with(
         }
     };
 
-    // Binds before ownership: a non-loopback env/config bind is
-    // refused here (loopback-only build; neither listener has
-    // remote authentication), before the PID lock is taken and
-    // before anything binds. `from_env` already rejects
-    // non-loopback values while parsing; `validate_loopback` is
-    // the startup-boundary check for every resolved address.
-    let binds = match binds_override {
-        Some(binds) => binds,
-        None => BindConfig::from_env()?,
-    };
+    // Before ownership: a non-loopback bind is refused here
+    // (loopback-only build; neither listener has remote
+    // authentication), before the PID lock is taken and before
+    // anything binds. `from_env` already rejects non-loopback
+    // values while parsing; this is the startup-boundary check for
+    // every resolved address.
     binds.validate_loopback()?;
 
     // Ownership: refuse a second instance before binding. The
-    // PID record itself publishes only after both binds succeed
-    // (below), so `gateway.pid` is a post-bind readiness signal
-    // and never names a process that failed to start serving.
+    // PID record itself publishes only once the routes are served
+    // (below), so `gateway.pid` is a readiness signal and never
+    // names a process that failed to start serving.
     let pid_lock = PidLock::acquire_locked(&home)?;
-    // Loud at startup, not on first chat connect: without a valid
-    // tui upstream the dashboard chat socket can only 503. The
-    // lease default counts (same resolution as the chat socket).
-    let tui_ws_raw = crate::config::env_or_troll(crate::dashboard_api_chat::PORT_TUI_WS_ENV);
-    if let Some(warning) = tui_ws_startup_warning(tui_ws_raw.as_deref()) {
+    let Host {
+        env,
+        factories,
+        shutdown,
+        signalled,
+        executable,
+        tui_warning,
+        ready,
+    } = host;
+    if let Some(warning) = tui_warning {
         eprintln!("{warning}");
     }
-    // The cron ticker spawns below alongside the supervisor; when
-    // diversion was refused it stays off and the dashboard keeps
-    // reporting `scheduler_active: false` (already warned above).
-    // Profiles without a configured provider key are skipped per
-    // cycle by the ticker's preflight (warned once per profile).
     let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
     state.set_python_root(python_root.clone());
-    // Process env for transport resolution is captured exactly
-    // once, here at daemon startup, and the same snapshot is
-    // shared by the cron ticker, kanban driver, goals watcher,
-    // and the dashboard trigger path. Per-profile `.env` layering
-    // resolves against it in memory; process env is never
-    // mutated, so no profile can inherit another profile's keys
-    // or endpoint.
-    let env_snapshot = Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture());
-    state.set_env_snapshot(env_snapshot.clone());
-    let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
-    // Set by a signal only, before the flag above: a daemon that is told
-    // to stop does not start itself again.
-    let (signal_tx, signalled) = watch::channel(false);
-    // Located now: an update replaces the file under a running process.
-    let executable = std::env::current_exe();
+    state.set_env_snapshot(env.clone());
 
     let gateway_listener =
         tokio::net::TcpListener::bind(binds.gateway)
@@ -1605,125 +2427,117 @@ pub async fn serve_daemon_with(
     // Adopted from systemd when socket-activated for this process
     // (I06a), else bound here; either way before PID publication.
     let dashboard_listener = dashboard_listener(binds.dashboard).await?;
-    // Both listeners are bound: only now publish the PID record
-    // that `gateway start`/`status` poll for readiness.
-    pid_lock.publish_record()?;
-    eprintln!(
-        "hermes-agent gateway: home={} gateway={} dashboard=http://{}/",
-        home.display(),
-        gateway_listener
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| binds.gateway.to_string()),
-        dashboard_listener
-            .local_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| binds.dashboard.to_string()),
-    );
+    let bound = |listener: &tokio::net::TcpListener, addr, name: &str| {
+        listener.local_addr().map_err(|source| DaemonError::Bind {
+            addr,
+            listener: name.to_owned(),
+            source,
+        })
+    };
+    let gateway_addr = bound(&gateway_listener, binds.gateway, "gateway")?;
+    let dashboard_addr = bound(&dashboard_listener, binds.dashboard, DASHBOARD_LISTENER)?;
 
-    #[cfg(all(target_os = "linux", feature = "systemd"))]
-    {
-        let _ = crate::systemd::notify_ready();
+    // The bots of every profile, built but not started. When the
+    // diversion was refused there are none and no store is opened.
+    let chats = if ticker_refused {
+        Chats::default()
+    } else {
+        let (home, python_root) = (home.clone(), python_root.clone());
+        let (env, state) = (Arc::clone(&env), Arc::clone(&state));
+        let closing = shutdown.subscribe();
+        tokio::task::spawn_blocking(move || {
+            prepare_chats(
+                &home,
+                python_root.as_deref(),
+                &env,
+                factories,
+                &state,
+                closing,
+            )
+        })
+        .await
+        .map_err(|join| ended("messaging platforms".to_owned(), join))?
+    };
+    let Chats {
+        crews,
+        deliveries,
+        lanes,
+        webhooks,
+    } = chats;
+    // The ticker gets these same lanes below.
+    for (home, registry) in &deliveries {
+        state.set_deliveries(home, Arc::clone(registry));
     }
 
-    // Signal watcher: SIGINT/SIGTERM flip the shared shutdown flag.
-    {
-        let tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("SIGTERM handler registration");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-            #[cfg(all(target_os = "linux", feature = "systemd"))]
-            {
-                let _ = crate::systemd::notify_stopping();
-            }
-            signal_tx.send_replace(true);
-            let _ = tx.send(true);
-        });
-    }
-
-    // Restarts and updates confirmed in a chat. The chat handler submits
-    // them through `operator_actions` (`commands::operator`); no platform
-    // here runs chat commands yet, so it has no other holder.
+    // HTTP servers stop accepting on the same flag the supervisors
+    // drain on, so one signal drives the whole shutdown ordering.
+    // The api_server surface mounts on the gateway listener only
+    // behind the upstream config gate (named absence otherwise);
+    // db-touching turns additionally require the unattended
+    // drivers to be enabled (ticker_refused gate).
+    let api_router = api_server_router(&home, python_root.as_deref(), env.clone(), ticker_refused);
+    let gateway_router =
+        crate::http::gateway_router_with_api_server(Arc::clone(&state), api_router).merge(webhooks);
+    let until_stopped = || {
+        let mut stopping = shutdown.subscribe();
+        async move {
+            let _ = stopping.wait_for(|stop| *stop).await;
+        }
+    };
+    let gateway_task = tokio::spawn(serve_http(
+        "gateway",
+        axum::serve(gateway_listener, gateway_router)
+            .with_graceful_shutdown(until_stopped())
+            .into_future(),
+        shutdown.clone(),
+    ));
+    let dashboard_task = tokio::spawn(serve_http(
+        DASHBOARD_LISTENER,
+        axum::serve(dashboard_listener, dashboard_router(Arc::clone(&state)))
+            .with_graceful_shutdown(until_stopped())
+            .into_future(),
+        shutdown.clone(),
+    ));
+    // Restarts and updates confirmed in a chat. The chats submit
+    // them through `operator_actions` (`commands::operator`), after
+    // the answer to the operator is in the ledger.
     let (operator_actions, requested) = mpsc::channel::<OperatorAction>(OPERATOR_QUEUE);
     let operator_task = {
         let root = home.clone();
         tokio::spawn(receive_operator_action(
             requested,
-            shutdown_tx.clone(),
+            shutdown.clone(),
             move |action| operator_refusal(root.clone(), action),
         ))
     };
 
-    // HTTP servers stop accepting on the same flag the supervisor
-    // drains on, so one signal drives the whole shutdown ordering.
-    // Wave 11.3: the api_server surface mounts on the gateway
-    // listener only behind the upstream config gate (named absence
-    // otherwise); db-touching turns additionally require the
-    // unattended drivers to be enabled (ticker_refused gate).
-    let api_router = api_server_router(
-        &home,
-        python_root.as_deref(),
-        env_snapshot.clone(),
-        ticker_refused,
-    );
-    let mut gw_rx = shutdown_tx.subscribe();
-    let gateway_server = axum::serve(
-        gateway_listener,
-        crate::http::gateway_router_with_api_server(Arc::clone(&state), api_router),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = gw_rx.wait_for(|v| *v).await;
+    // The routes are served and a stop is heeded: only now publish
+    // the PID record that `gateway start`/`status` poll for
+    // readiness. No bot has connected yet, so a refusal here has
+    // none to close.
+    if let Err(refused) = pid_lock.publish_record() {
+        shutdown.send_replace(true);
+        for (name, task) in [
+            ("gateway", gateway_task),
+            (DASHBOARD_LISTENER, dashboard_task),
+        ] {
+            if let Err(err) = join_http(name, task, Some(HTTP_GRACE)).await {
+                eprintln!("hermes-agent gateway: {err}");
+            }
+        }
+        drop(operator_actions);
+        if let Err(join) = operator_task.await {
+            eprintln!("hermes-agent gateway: operator action receiver ended: {join}");
+        }
+        return Err(refused);
+    }
+    ready(Ready {
+        state: Arc::clone(&state),
+        gateway: gateway_addr,
+        dashboard: dashboard_addr,
     });
-    let mut dash_rx = shutdown_tx.subscribe();
-    let dashboard_server = axum::serve(dashboard_listener, dashboard_router(Arc::clone(&state)))
-        .with_graceful_shutdown(async move {
-            let _ = dash_rx.wait_for(|v| *v).await;
-        });
+    let alive = tokio::spawn(keep_alive(shutdown.subscribe()));
 
-    // Wave 11.3: configured platform adapters register here (one
-    // named boot line per platform; absent when unconfigured).
-    let platform_adapters =
-        register_wave113_platforms(&home, python_root.as_deref(), &env_snapshot);
-    let supervisor = Supervisor::new(
-        platform_adapters,
-        Arc::new(LoggingHandler),
-        SupervisorConfig::default(),
-    );
-
-    let supervisor_task = tokio::spawn(supervisor.run(Arc::clone(&state), shutdown_rx));
-    // Cron ticker: real agent turns per profile on the 60 s
-    // cadence. `scheduler_active` flips true only after the task
-    // is actually spawned (never when diversion refused ticking).
-    let ticker_task = if ticker_refused {
-        None
-    } else {
-        let task = tokio::spawn(
-            crate::cron_ticker::CronTicker::production_with_env_snapshot(
-                home.clone(),
-                python_root.clone(),
-                env_snapshot.clone(),
-            )
-            .run(shutdown_tx.subscribe()),
-        );
-        state.set_scheduler_active(true);
-        eprintln!(
-            "hermes-agent gateway: cron ticker active: scheduled jobs run real agent turns every {}s per profile",
-            hermes_cron::TICK_INTERVAL_SECS
-        );
-        Some(task)
-    };
     // Kanban dispatcher: real agent-turn workers per profile
     // board on the 60 s cadence, per-board flock +
     // `skipped_locked` skip, per-profile cap from config
@@ -1739,10 +2553,10 @@ pub async fn serve_daemon_with(
             crate::kanban_driver::KanbanDriver::production_with_env_snapshot(
                 home.clone(),
                 python_root.clone(),
-                env_snapshot.clone(),
+                env.clone(),
             )
         },
-        shutdown_tx.subscribe(),
+        shutdown.subscribe(),
     );
     // Goals/loop watcher: idle goals and due loops continue via
     // real unattended turns every 5 s. Honest surface gap: this
@@ -1757,9 +2571,9 @@ pub async fn serve_daemon_with(
             crate::goals_watcher::GoalsWatcher::production_with_env_snapshot(
                 home.clone(),
                 python_root.clone(),
-                env_snapshot.clone(),
+                env.clone(),
             )
-            .run(shutdown_tx.subscribe()),
+            .run(shutdown.subscribe()),
         );
         eprintln!(
             "hermes-agent gateway: goals watcher active: idle goals/loops continue every {}s per profile via real turns; note: no synthetic gateway-message surface in this daemon (continuations run unattended in-session, verdicts log here)",
@@ -1782,9 +2596,9 @@ pub async fn serve_daemon_with(
             crate::curator_driver::CuratorDriver::production_with_env_snapshot(
                 home.clone(),
                 python_root.clone(),
-                env_snapshot.clone(),
+                env.clone(),
             )
-            .run(shutdown_tx.subscribe()),
+            .run(shutdown.subscribe()),
         );
         eprintln!(
             "hermes-agent gateway: curator driver active: idle skill-maintenance prune pass plus optional LLM consolidation fork every {}s per profile (gates from curator config: interval_hours/min_idle_hours, .curator_state paused + last_run_at)",
@@ -1792,37 +2606,88 @@ pub async fn serve_daemon_with(
         );
         Some(task)
     };
-    let mut gateway_task = tokio::spawn(gateway_server.into_future());
-    let mut dashboard_task = tokio::spawn(dashboard_server.into_future());
 
-    let report = supervisor_task.await.map_err(|join| DaemonError::Serve {
-        listener: "supervisor".to_owned(),
-        source: std::io::Error::other(format!("supervisor task ended: {join}")),
-    })?;
+    // Connect the bots and open the chats of every profile, each on its
+    // own: an account that takes long holds up no other profile. A stop
+    // meanwhile is heeded.
+    let limits = SupervisorConfig::default();
+    let mut stopping = shutdown.subscribe();
+    let deadline = Arc::new(OnceLock::new());
+    let common = Common {
+        state: Arc::clone(&state),
+        env: env.clone(),
+        shutdown: shutdown.clone(),
+        actions: operator_actions,
+        deadline: Arc::clone(&deadline),
+    };
+    let opened = crews.into_iter().map(|crew| start_crew(crew, &common));
+    let opened = futures::future::join_all(opened).await;
+    // Only the chats may ask for a host action.
+    drop(common);
+    // `bots` are those that came up and have to be closed.
+    let (mut running, bots): (Vec<_>, Vec<_>) = opened.into_iter().flatten().unzip();
+    let bots: Vec<Seat> = bots.into_iter().flatten().collect();
+    if !*stopping.borrow() {
+        state.set_gateway_state(crate::state::STATE_RUNNING);
+    }
+
+    // Cron ticker: real agent turns per profile on the 60 s
+    // cadence, started when the chats have taken up what was left.
+    // `scheduler_active` flips true only after the task is actually
+    // spawned (never when diversion refused ticking). Profiles
+    // without a configured provider key are skipped per cycle by the
+    // ticker's preflight (warned once per profile).
+    let taken_up = futures::future::join_all(running.iter_mut().map(|chats| &mut chats.opening));
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stop| *stop) => {}
+        _ = tokio::time::timeout(RECOVERY_GRACE, taken_up) => {}
+    }
+    let ticker = if ticker_refused || *stopping.borrow() {
+        None
+    } else {
+        let (stop, stopped) = crate::shutdown_pair();
+        let ticker = crate::cron_ticker::CronTicker::production_with_env_snapshot(
+            home.clone(),
+            python_root.clone(),
+            env.clone(),
+        )
+        .with_profile_registries(deliveries);
+        let task = tokio::spawn(ticker.run(stopped));
+        state.set_scheduler_active(true);
+        eprintln!(
+            "hermes-agent gateway: cron ticker active: scheduled jobs run real agent turns every {}s per profile",
+            hermes_cron::TICK_INTERVAL_SECS
+        );
+        Some(Ticker { stop, task })
+    };
+
+    // ---- Until a signal, an operator or a part that ended.
+    let _ = stopping.wait_for(|stop| *stop).await;
+    // At once: the dashboard starts no cron run from here on.
+    state.set_gateway_state(crate::state::STATE_DRAINING);
+    let deadline = *deadline.get_or_init(|| Instant::now() + limits.drain_deadline);
+    let (mut report, drained) = drain_chats(running, &lanes, ticker, deadline).await;
+    state.set_scheduler_active(false);
+    // Nothing sends any more.
+    close_all(&bots, &state, limits.adapter_shutdown_timeout).await;
+    let alive = match alive.await {
+        Ok(ticks) => {
+            report.ticks += ticks;
+            Ok(())
+        }
+        Err(join) => Err(ended("watchdog".to_owned(), join)),
+    };
     // Ends with the shutdown flag, whoever set it.
     let operator_action = operator_task.await.unwrap_or_else(|join| {
         eprintln!("hermes-agent gateway: operator action receiver ended: {join}");
         None
     });
-    drop(operator_actions);
-    if operator_action.is_some() {
-        let servers = [
-            ("gateway", &mut gateway_task),
-            ("dashboard", &mut dashboard_task),
-        ];
-        for (name, task) in servers {
-            if tokio::time::timeout(OPERATOR_HTTP_GRACE, &mut *task)
-                .await
-                .is_err()
-            {
-                eprintln!("hermes-agent gateway: {name}: closing with connections still open");
-                task.abort();
-            }
-        }
-    } else {
-        let _ = gateway_task.await;
-        let _ = dashboard_task.await;
-    }
+    let grace = (!*signalled.borrow()).then_some(HTTP_GRACE);
+    let (gateway, dashboard) = tokio::join!(
+        join_http("gateway", gateway_task, grace),
+        join_http(DASHBOARD_LISTENER, dashboard_task, grace),
+    );
     if let Some(task) = kanban_task {
         // Shutdown already flipped: aborting the driver task
         // bounds the wait, but a dispatch cycle already running
@@ -1847,23 +2712,6 @@ pub async fn serve_daemon_with(
         // curator_driver::run docs).
         task.abort();
     }
-    if let Some(mut task) = ticker_task {
-        // Shutdown already flipped: the ticker races its cycle
-        // against shutdown and drain-settles its own claimed
-        // attempts as failed ("daemon shutting down") before
-        // exiting. Give it a bounded grace to finish that drain;
-        // abort only bounds a pathological hang — any residue is
-        // settled by the next startup's expired-claim recovery,
-        // never fake-delivered.
-        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-        state.set_scheduler_active(false);
-    }
 
     state.set_gateway_state(crate::state::STATE_STOPPED);
     if let Some(action) = operator_action {
@@ -1878,6 +2726,7 @@ pub async fn serve_daemon_with(
         .await?;
     }
     // Otherwise pid_lock drops here: pid file removed, flock released last.
+    drained.and(gateway).and(dashboard).and(alive)?;
     Ok(report)
 }
 
@@ -2436,5 +3285,833 @@ mod tests {
         let err = inherited_dashboard_listener(&activation_for_self(), own, expected, closed)
             .expect_err("closed fd refused");
         assert!(matches!(err, DaemonError::Bind { .. }), "{err:?}");
+    }
+}
+
+/// The whole daemon on a temporary home: loopback listeners, a scripted
+/// model and fake bots behind the factory seam.
+#[cfg(test)]
+mod boot_tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use axum::response::IntoResponse;
+    use hermes_agent::turn_factory::ProcessEnvSnapshot;
+    use hermes_cron::{CronStore, NewJob, Schedule};
+    use hermes_gateway::admission::PlatformAdmission;
+    use hermes_gateway::{
+        AdapterError, Event, InboundMessage, Kind, OutboundMessage, PlatformAdapter, ReceiptId,
+        Route,
+    };
+    use hermes_store::messaging::Mailbox;
+    use serde_json::{Value, json};
+    use tokio::sync::{Notify, oneshot};
+
+    use super::*;
+    use crate::chat_access::{DmRule, ReplyMode};
+    use crate::platforms::{Binding, Boot};
+
+    const PLATFORM: &str = "telegram";
+    const USER: &str = "71";
+    const API_KEY: &str = "0123456789abcdef0123";
+    /// Longest a test waits for something that must happen.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    // ------------------------------------------------------------- model
+
+    /// Answers every request with `re: <the last user text>`, or with the
+    /// report when a scheduled job asks.
+    async fn answer(body: String) -> axum::response::Response {
+        let request: Value = serde_json::from_str(&body).unwrap();
+        let rows = request["messages"].as_array().unwrap();
+        let asked = rows.iter().rfind(|row| row["role"] == "user").unwrap();
+        let asked = asked["content"].as_str().unwrap_or_default();
+        let text = if asked.contains("write the report") {
+            "the daily report".to_owned()
+        } else {
+            format!("re: {asked}")
+        };
+        if request["stream"] != true {
+            let message = json!({"role": "assistant", "content": text});
+            let body = json!({"choices": [{"message": message, "finish_reason": "stop"}]});
+            return axum::Json(body).into_response();
+        }
+        let delta = json!({"choices": [{"delta": {"content": text}}]});
+        let finish = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+        let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        let header = [(axum::http::header::CONTENT_TYPE, "text/event-stream")];
+        (header, body).into_response()
+    }
+
+    async fn model() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    // -------------------------------------------------------------- bots
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Start {
+        Connects,
+        Refused,
+        Hangs,
+        Panics,
+    }
+
+    /// One bot account. Everything that happens to it is in `log`.
+    struct Bot {
+        account: &'static str,
+        start: Start,
+        /// Comes with an authenticated webhook route.
+        hooked: bool,
+        feed: mpsc::UnboundedSender<Event>,
+        inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
+        acks: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+        log: Mutex<Vec<String>>,
+        /// Sends are announced in the log and wait for `release`.
+        hold: AtomicBool,
+        release: Notify,
+        built: AtomicUsize,
+        /// Looked at when the adapter is shut down.
+        at_shutdown: Mutex<Option<Box<dyn Fn() -> String + Send>>>,
+    }
+
+    /// The bots of every running test, by profile home: a factory is a plain
+    /// function and finds its bot here.
+    static BOTS: Mutex<BTreeMap<PathBuf, Arc<Bot>>> = Mutex::new(BTreeMap::new());
+
+    fn bot_of(home: &Path) -> Option<Arc<Bot>> {
+        let home = home.canonicalize().ok()?;
+        BOTS.lock().unwrap().get(&home).cloned()
+    }
+
+    fn fake_telegram(boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        let Some(bot) = bot_of(&boot.profile.home) else {
+            return Ok(None);
+        };
+        bot.built.fetch_add(1, Ordering::SeqCst);
+        let path = format!("/webhooks/{PLATFORM}/{}", boot.profile.name);
+        let webhook = bot.hooked.then(|| {
+            axum::Router::new()
+                .route(&path, axum::routing::post(hook))
+                .fallback(|| async { "a catch-all of the platform" })
+                .with_state(Arc::clone(&bot))
+        });
+        Ok(Some(Binding {
+            account: bot.account.to_owned(),
+            adapter: bot,
+            webhook,
+            admission: PlatformAdmission::allow_users([USER]),
+            home: None,
+            require_mention: false,
+            group_users: Default::default(),
+            dm: DmRule::Ignore,
+            reply: ReplyMode::Off,
+        }))
+    }
+
+    const BOOT_FACTORIES: &[(&str, Factory)] = &[(PLATFORM, fake_telegram)];
+
+    /// A webhook delivery: acknowledged once the event is settled.
+    async fn hook(
+        axum::extract::State(bot): axum::extract::State<Arc<Bot>>,
+        id: String,
+    ) -> axum::http::StatusCode {
+        let (ack, acked) = oneshot::channel();
+        bot.acks.lock().unwrap().insert(id.clone(), ack);
+        bot.feed.send(dm(&id, "by webhook")).unwrap();
+        match acked.await {
+            Ok(true) => axum::http::StatusCode::OK,
+            _ => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    impl Bot {
+        fn new(account: &'static str, start: Start, hooked: bool) -> Arc<Self> {
+            let (feed, inbox) = mpsc::unbounded_channel();
+            Arc::new(Self {
+                account,
+                start,
+                hooked,
+                feed,
+                inbox: tokio::sync::Mutex::new(inbox),
+                acks: Mutex::default(),
+                log: Mutex::default(),
+                hold: AtomicBool::new(false),
+                release: Notify::new(),
+                built: AtomicUsize::new(0),
+                at_shutdown: Mutex::default(),
+            })
+        }
+
+        fn note(&self, entry: impl Into<String>) {
+            self.log.lock().unwrap().push(entry.into());
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn count(&self, entry: &str) -> usize {
+            self.log().iter().filter(|seen| *seen == entry).count()
+        }
+
+        fn position(&self, entry: &str) -> usize {
+            let log = self.log();
+            let at = log.iter().position(|seen| seen == entry);
+            at.unwrap_or_else(|| panic!("no {entry:?} in {log:?}"))
+        }
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for Bot {
+        fn platform(&self) -> &str {
+            PLATFORM
+        }
+        async fn start(&self) -> Result<(), AdapterError> {
+            self.note("start");
+            match self.start {
+                Start::Connects => Ok(()),
+                Start::Refused => Err(AdapterError::Unavailable("secret provider text".into())),
+                Start::Hangs => std::future::pending().await,
+                Start::Panics => panic!("start boom"),
+            }
+        }
+        async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            self.note(format!("sending {}", msg.text));
+            if self.hold.load(Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.note(format!("receipt {}", msg.text));
+            Ok(format!("{}-{}", self.account, self.log().len()))
+        }
+        async fn send_to(
+            &self,
+            _route: &Route,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            self.send(msg).await
+        }
+        fn parse_target(&self, target: &str) -> Result<Route, AdapterError> {
+            Ok(Route {
+                chat: target.to_owned(),
+                kind: Kind::Dm,
+                thread: None,
+                scope: None,
+            })
+        }
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+        async fn next_event(&self) -> Option<Event> {
+            self.inbox.lock().await.recv().await
+        }
+        async fn settled(&self, event_id: &str, accepted: bool) {
+            self.note(format!("settled {event_id} {accepted}"));
+            if let Some(ack) = self.acks.lock().unwrap().remove(event_id) {
+                let _ = ack.send(accepted);
+            }
+        }
+        async fn quiesce(&self) -> Result<(), AdapterError> {
+            self.note("quiesce");
+            Ok(())
+        }
+        async fn shutdown(&self) {
+            if let Some(look) = &*self.at_shutdown.lock().unwrap() {
+                self.note(look());
+            }
+            self.note("shutdown");
+        }
+    }
+
+    /// A direct message of [`USER`] in chat A.
+    fn dm(id: &str, text: &str) -> Event {
+        let mut event = Event::legacy(InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id: "A".to_owned(),
+            user_id: USER.to_owned(),
+            text: text.to_owned(),
+            message_id: Some(id.to_owned()),
+            timestamp: 1_000.0,
+        });
+        event.route.kind = Kind::Dm;
+        event
+    }
+
+    // ------------------------------------------------------------ daemon
+
+    /// A daemon root whose profiles share one model server.
+    struct Root {
+        dir: tempfile::TempDir,
+        model: String,
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let Ok(root) = self.dir.path().canonicalize() else {
+                return;
+            };
+            let mut bots = BOTS.lock().unwrap_or_else(|lock| lock.into_inner());
+            bots.retain(|home, _| !home.starts_with(&root));
+        }
+    }
+
+    impl Root {
+        async fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                model: model().await,
+            }
+        }
+
+        fn home(&self, profile: &str) -> PathBuf {
+            match profile {
+                "default" => self.dir.path().join("root"),
+                _ => self.dir.path().join("root").join("profiles").join(profile),
+            }
+        }
+
+        /// Create `profile` with working model credentials and `more` in
+        /// its `.env`.
+        fn profile(&self, profile: &str, more: &str) -> PathBuf {
+            let home = self.home(profile);
+            std::fs::create_dir_all(&home).unwrap();
+            let dotenv = format!(
+                "OPENAI_API_KEY=boot-test-key\nHERMES_LLM_BASE_URL={}\n{more}",
+                self.model
+            );
+            std::fs::write(home.join(".env"), dotenv).unwrap();
+            home
+        }
+
+        fn bot(&self, profile: &str, bot: &Arc<Bot>) {
+            let home = self.home(profile).canonicalize().unwrap();
+            BOTS.lock().unwrap().insert(home, Arc::clone(bot));
+        }
+
+        /// Store a job of `profile` that has been due for a minute and
+        /// reports to chat C of its bot.
+        fn due_job(&self, profile: &str) -> String {
+            let every = Schedule::interval(60).unwrap();
+            let mut job = NewJob::prompt(every, "write the report");
+            job.platform = PLATFORM.to_owned();
+            job.target = "C".to_owned();
+            let created = jiff::ZonedDateTime::now()
+                .checked_sub(jiff::SignedDuration::from_mins(61))
+                .unwrap();
+            let store = CronStore::open(&self.home(profile).join("cron.db")).unwrap();
+            store.create_job(&job, &created).unwrap().id
+        }
+    }
+
+    /// How every attempt of `job` ended.
+    fn attempts(home: &Path, job: &str) -> Vec<String> {
+        let store = CronStore::open(&home.join("cron.db")).unwrap();
+        let attempts = store.list_attempts(job).unwrap();
+        attempts.into_iter().map(|attempt| attempt.status).collect()
+    }
+
+    struct Daemon {
+        stop: crate::ShutdownSender,
+        state: Arc<RuntimeState>,
+        gateway: SocketAddr,
+        dashboard: SocketAddr,
+        served: tokio::task::JoinHandle<Result<crate::DrainReport, DaemonError>>,
+    }
+
+    fn host(
+        factories: &'static [(&'static str, Factory)],
+    ) -> (Host, crate::ShutdownSender, oneshot::Receiver<Ready>) {
+        let (stop, _) = crate::shutdown_pair();
+        let (ready, is_ready) = oneshot::channel();
+        let nothing = std::iter::empty::<(&str, &str)>();
+        let host = Host {
+            env: Arc::new(ProcessEnvSnapshot::from_vars(nothing)),
+            factories,
+            shutdown: stop.clone(),
+            signalled: watch::channel(false).1,
+            executable: Err(std::io::Error::other("no executable in a test")),
+            tui_warning: None,
+            ready: Box::new(move |now| {
+                let _ = ready.send(now);
+            }),
+        };
+        (host, stop, is_ready)
+    }
+
+    impl Daemon {
+        async fn boot(home: PathBuf) -> Self {
+            let (host, stop, is_ready) = host(BOOT_FACTORIES);
+            let served = tokio::spawn(serve_home(home, BindConfig::ephemeral(), host));
+            let ready = tokio::time::timeout(PATIENCE, is_ready).await;
+            let ready = ready.expect("ready in time").expect("the daemon is ready");
+            Self {
+                stop,
+                state: ready.state,
+                gateway: ready.gateway,
+                dashboard: ready.dashboard,
+                served,
+            }
+        }
+
+        async fn ended(self) -> Result<crate::DrainReport, DaemonError> {
+            let ended = tokio::time::timeout(PATIENCE, self.served).await;
+            ended.expect("the daemon stops").expect("it does not panic")
+        }
+
+        async fn stop(self) -> crate::DrainReport {
+            self.stop.send_replace(true);
+            self.ended().await.expect("a clean stop")
+        }
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(PATIENCE, async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let waited = waited.await;
+        waited.unwrap_or_else(|_| panic!("waited too long for {what}"));
+    }
+
+    // ------------------------------------------------------------- tests
+
+    #[tokio::test]
+    async fn boot_shared_bot() {
+        let root = Root::new().await;
+        let home = root.profile("default", "");
+        let work = root.profile("work", "");
+        let (main_bot, work_bot) = (
+            Bot::new("111", Start::Connects, false),
+            Bot::new("222", Start::Connects, false),
+        );
+        root.bot("default", &main_bot);
+        root.bot("work", &work_bot);
+        let job = root.due_job("default");
+
+        let daemon = Daemon::boot(home.clone()).await;
+        main_bot.feed.send(dm("1", "hello")).unwrap();
+        work_bot.feed.send(dm("1", "hi")).unwrap();
+        // One instance is polled, answers and carries the scheduled report.
+        until("both answers and the report", || {
+            main_bot.count("receipt re: hello") == 1
+                && main_bot.count("receipt the daily report") == 1
+                && work_bot.count("receipt re: hi") == 1
+        })
+        .await;
+        until("the report is booked", || {
+            attempts(&home, &job) == ["delivered"]
+        })
+        .await;
+        let state = &daemon.state;
+        assert!(state.scheduler_active());
+        assert_eq!(state.gateway_state(), crate::state::STATE_RUNNING);
+        for profile in [&home, &work] {
+            let running = BTreeMap::from([(PLATFORM.to_owned(), "running".to_owned())]);
+            assert_eq!(state.profile_platforms(profile), running);
+            let lanes = state.deliveries(profile).expect("the profile's lanes");
+            assert!(lanes.has_adapter(PLATFORM), "{lanes:?}");
+            assert!(lanes.has_adapter("webhook"), "{lanes:?}");
+        }
+
+        let report = daemon.stop().await;
+        assert!(report.drained_clean);
+        assert_eq!((report.received, report.completed), (2, 2));
+        let drained = ["telegram", "work/telegram"];
+        assert_eq!(
+            report.drained_platforms, drained,
+            "named keys are qualified"
+        );
+        for bot in [&main_bot, &work_bot] {
+            assert_eq!(bot.built.load(Ordering::SeqCst), 1);
+            assert_eq!(bot.count("start"), 1);
+            assert_eq!(bot.count("shutdown"), 1);
+        }
+        assert_eq!(work_bot.count("sending the daily report"), 0);
+    }
+
+    #[tokio::test]
+    async fn boot_webhook_mount() {
+        let root = Root::new().await;
+        let home = root.profile("default", &format!("API_SERVER_KEY={API_KEY}\n"));
+        let bot = Bot::new("111", Start::Connects, true);
+        root.bot("default", &bot);
+        let daemon = Daemon::boot(home).await;
+        let gateway = format!("http://{}", daemon.gateway);
+        let dashboard = format!("http://{}", daemon.dashboard);
+        let client = reqwest::Client::new();
+        let post = |base: &str, path: &str| {
+            let request = client.post(format!("{base}{path}")).body("u1");
+            async move { request.send().await.unwrap() }
+        };
+
+        let route = "/webhooks/telegram/default";
+        assert_eq!(post(&gateway, route).await.status(), 200);
+        until("the answer", || bot.count("receipt re: by webhook") == 1).await;
+
+        // Nothing but the literal route is open, and not on the dashboard.
+        for path in ["/webhooks/telegram/other", "/webhooks", "/anything"] {
+            let other = post(&gateway, path).await;
+            assert_eq!(other.status(), 404, "{path}");
+            assert!(!other.text().await.unwrap().contains("catch-all"));
+        }
+        // There it is one more unknown path, which gets the console page.
+        let page = post(&dashboard, route).await.text().await.unwrap();
+        assert!(page.contains("<html"), "{page}");
+        assert_eq!(bot.count("settled u1 true"), 1);
+        assert_eq!(bot.count("sending re: by webhook"), 1);
+
+        // The API stays behind its key beside the webhook.
+        let models = format!("{gateway}/v1/models");
+        let denied = client.get(&models).send().await.unwrap();
+        assert_eq!(denied.status(), 401);
+        let allowed = client.get(&models).bearer_auth(API_KEY).send().await;
+        assert_eq!(allowed.unwrap().status(), 200);
+
+        assert!(daemon.stop().await.drained_clean);
+    }
+
+    #[tokio::test]
+    async fn boot_refused_home() {
+        // The sibling this home would be diverted to is the home itself.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".hermes/state.db/.hermes-rs");
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(crate::cron_ticker::effective_home(&home).is_err());
+        std::fs::write(
+            home.join(".env"),
+            "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1\nWHATSAPP_CLOUD_ACCESS_TOKEN=test\n",
+        )
+        .unwrap();
+        let bot = Bot::new("111", Start::Connects, true);
+        let key = home.canonicalize().unwrap();
+        BOTS.lock().unwrap().insert(key.clone(), Arc::clone(&bot));
+        let no_client = |when: &str| {
+            assert_eq!(bot.built.load(Ordering::SeqCst), 0, "{when}");
+            assert_eq!(bot.log(), [""; 0], "{when}");
+            for store in ["messaging.db", "cron.db", "state.db"] {
+                assert!(!home.join(store).exists(), "{when}: {store}");
+            }
+        };
+
+        // Served for the dashboard only, until it is told to stop.
+        let daemon = Daemon::boot(home.clone()).await;
+        assert!(daemon.state.platforms().is_empty());
+        assert!(!daemon.state.scheduler_active());
+        let health = reqwest::get(format!("http://{}/health", daemon.dashboard)).await;
+        assert_eq!(health.unwrap().status(), 200);
+        let hook = format!("http://{}/webhooks/telegram/default", daemon.gateway);
+        let hook = reqwest::Client::new().post(hook).send().await.unwrap();
+        assert_eq!(hook.status(), 404);
+        no_client("a refused home");
+
+        // Another daemon of the home is refused by the lock.
+        let (second, _stop, ready) = host(BOOT_FACTORIES);
+        let refused = serve_home(home.clone(), BindConfig::ephemeral(), second).await;
+        assert!(refused.is_err());
+        assert!(ready.await.is_err(), "it never became ready");
+        no_client("a home in use");
+        assert!(daemon.stop().await.drained_clean);
+
+        // A public bind is refused before anything else is done.
+        let open = dir.path().join("open");
+        let public = BindConfig::with_addrs(
+            "0.0.0.0:0".parse().unwrap(),
+            BindConfig::ephemeral().dashboard,
+        );
+        let (exposed, _stop, ready) = host(BOOT_FACTORIES);
+        let refused = serve_home(open.clone(), public, exposed).await;
+        assert!(matches!(refused, Err(DaemonError::InvalidBind { .. })));
+        assert!(ready.await.is_err());
+        assert!(!open.exists());
+        BOTS.lock().unwrap().remove(&key);
+    }
+
+    #[tokio::test]
+    async fn boot_drain_order() {
+        let root = Root::new().await;
+        let home = root.profile("default", "");
+        let bot = Bot::new("111", Start::Connects, false);
+        bot.hold.store(true, Ordering::SeqCst);
+        root.bot("default", &bot);
+        let job = root.due_job("default");
+        {
+            let (home, job) = (home.clone(), job.clone());
+            let look = move || format!("ticker settled {:?}", attempts(&home, &job));
+            *bot.at_shutdown.lock().unwrap() = Some(Box::new(look));
+        }
+
+        let daemon = Daemon::boot(home.clone()).await;
+        bot.feed.send(dm("1", "last words")).unwrap();
+        let (answer, report) = ("re: last words", "the daily report");
+        let sending = |text: &str| bot.count(&format!("sending {text}")) == 1;
+        until("both sends", || sending(answer) && sending(report)).await;
+        // It waits behind the running turn and is for the next start.
+        bot.feed.send(dm("2", "too late")).unwrap();
+        until("the second message", || bot.count("settled 2 true") == 1).await;
+
+        daemon.stop.send_replace(true);
+        until("quiesce", || bot.count("quiesce") == 1).await;
+        assert_eq!(daemon.state.gateway_state(), crate::state::STATE_DRAINING);
+        assert_eq!(attempts(&home, &job), ["claimed"]);
+        assert_eq!(bot.count("shutdown"), 0, "accepted sends come first");
+        let state = Arc::clone(&daemon.state);
+        bot.release.notify_waiters();
+
+        let drained = daemon.ended().await.unwrap();
+        assert!(drained.drained_clean);
+        assert_eq!(drained.abandoned, 0);
+        let settled = r#"ticker settled ["delivered"]"#;
+        let order = [
+            bot.position("quiesce"),
+            bot.position(&format!("receipt {answer}")),
+            bot.position(settled),
+            bot.position("shutdown"),
+        ];
+        assert!(order.is_sorted(), "{:?}", bot.log());
+        assert!(bot.position(&format!("receipt {report}")) < bot.position(settled));
+        assert_eq!(bot.count("shutdown"), 1);
+        assert_eq!(bot.log().last().unwrap(), "shutdown");
+        assert_eq!(bot.count("sending re: too late"), 0);
+        assert!(!state.scheduler_active());
+        assert_eq!(state.gateway_state(), crate::state::STATE_STOPPED);
+        assert_eq!(state.platforms()[PLATFORM], "closed");
+        // What waited is still there, and so is the lock for another start.
+        let waiting = Mailbox::open(&home).unwrap().recover().unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        drop(PidLock::acquire_locked(&home).unwrap());
+    }
+
+    #[tokio::test]
+    async fn boot_drain_deadline_cancels_stragglers() {
+        let root = Root::new().await;
+        let home = root.profile("default", "");
+        let bot = Bot::new("111", Start::Connects, false);
+        bot.hold.store(true, Ordering::SeqCst);
+        root.bot("default", &bot);
+        let job = root.due_job("default");
+        let daemon = Daemon::boot(home.clone()).await;
+        bot.feed.send(dm("1", "hello")).unwrap();
+        until("both sends", || {
+            bot.count("sending re: hello") == 1 && bot.count("sending the daily report") == 1
+        })
+        .await;
+
+        // Neither send ever returns.
+        let stopped = Instant::now();
+        let drained = daemon.stop().await;
+        let took = stopped.elapsed();
+        let limits = SupervisorConfig::default();
+        assert!(took >= limits.drain_deadline, "{took:?}");
+        // One deadline for both, not one after the other.
+        assert!(took < limits.drain_deadline * 2, "{took:?}");
+        assert_eq!((drained.abandoned, drained.drained_clean), (2, false));
+        assert_eq!(bot.count("shutdown"), 1);
+        assert_eq!(bot.log().last().unwrap(), "shutdown");
+        // Nobody claims that the report arrived, or still holds it.
+        assert_eq!(attempts(&home, &job), ["failed"]);
+        drop(PidLock::acquire_locked(&home).unwrap());
+    }
+
+    #[tokio::test]
+    async fn boot_failed_account_stays_alone() {
+        let root = Root::new().await;
+        let starts = [
+            ("default", "111", Start::Refused),
+            ("broken", "222", Start::Panics),
+            ("slow", "333", Start::Hangs),
+            ("work", "444", Start::Connects),
+        ];
+        let mut bots = BTreeMap::new();
+        for (profile, account, start) in starts {
+            root.profile(profile, "");
+            let bot = Bot::new(account, start, false);
+            root.bot(profile, &bot);
+            bots.insert(profile, bot);
+        }
+        let daemon = Daemon::boot(root.home("default")).await;
+        let shown = |profile: &str| {
+            let platforms = daemon.state.profile_platforms(&root.home(profile));
+            platforms.get(PLATFORM).cloned().unwrap_or_default()
+        };
+        // The slow account is still connecting when another one answers.
+        bots["work"].feed.send(dm("1", "hi")).unwrap();
+        until("the answer", || bots["work"].count("receipt re: hi") == 1).await;
+        until("the failures", || {
+            shown("default") == PLATFORM_DEGRADED && shown("broken") == PLATFORM_DEGRADED
+        })
+        .await;
+        assert_eq!(shown("work"), "running");
+        assert_eq!(shown("slow"), "starting");
+        // A report for a bot that is off says so and is not sent.
+        let job = root.due_job("default");
+        let store = CronStore::open(&root.home("default").join("cron.db")).unwrap();
+        let job = store.get_job(&job).unwrap().expect("the job");
+        let lanes = daemon.state.deliveries(&root.home("default")).unwrap();
+        let lane = lanes.adapter_for(PLATFORM).expect("the lane");
+        let refused = lane.deliver(&job, "report", "attempt").await.unwrap_err();
+        assert!(refused.contains("did not connect"), "{refused}");
+
+        let state = Arc::clone(&daemon.state);
+        assert!(daemon.stop().await.drained_clean);
+        for (profile, bot) in &bots {
+            assert_eq!(bot.count("start"), 1, "{profile}");
+            assert_eq!(bot.count("shutdown"), 1, "{profile}");
+            assert_eq!(bot.count("sending report"), 0, "{profile}");
+        }
+        assert_eq!(state.gateway_state(), crate::state::STATE_STOPPED);
+    }
+
+    #[tokio::test]
+    async fn boot_contradicting_settings_start_no_bot() {
+        let root = Root::new().await;
+        let home = root.profile("default", "");
+        let work = root.profile("work", "");
+        // One account in two profiles.
+        let bots = [(); 2].map(|()| Bot::new("111", Start::Connects, true));
+        root.bot("default", &bots[0]);
+        root.bot("work", &bots[1]);
+
+        let daemon = Daemon::boot(home.clone()).await;
+        for profile in [&home, &work] {
+            let shown = daemon.state.profile_platforms(profile);
+            assert_eq!(shown[PLATFORM], PLATFORM_DEGRADED);
+            assert!(!profile.join("messaging.db").exists());
+            let lanes = daemon.state.deliveries(profile).unwrap();
+            assert!(!lanes.has_adapter(PLATFORM));
+            assert!(lanes.has_adapter("webhook"));
+        }
+        let hook = format!("http://{}/webhooks/telegram/default", daemon.gateway);
+        let hook = reqwest::Client::new().post(hook).send().await.unwrap();
+        assert_eq!(hook.status(), 404);
+        // Everything else runs.
+        until("the scheduler", || daemon.state.scheduler_active()).await;
+        assert!(daemon.stop().await.drained_clean);
+        assert!(bots.iter().all(|bot| bot.log().is_empty()));
+    }
+
+    #[test]
+    fn boot_legacy_adapter_needs_a_grant_of_its_own() {
+        let cloud = "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1\nWHATSAPP_CLOUD_ACCESS_TOKEN=test\n";
+        let admitted = |dotenv: &str, config: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(".env"), format!("{cloud}{dotenv}")).unwrap();
+            std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+            let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+            let profiles = enumerate_profiles(dir.path(), None);
+            let catalogs = crate::platforms::collect(profiles, &env, &[]).unwrap();
+            let mut catalog = catalogs.into_iter().next().unwrap();
+            let legacy = register_wave113_platforms(dir.path(), None, &env);
+            assert_eq!(legacy.len(), 1);
+            adopt_legacy(&mut catalog, legacy, &env).unwrap();
+            // It runs and sends in any case.
+            assert!(catalog.registry.contains("whatsapp_cloud"));
+            let binding = catalog.bindings.remove("whatsapp_cloud")?;
+            assert_eq!(binding.dm, DmRule::Ignore);
+            assert!(binding.webhook.is_none());
+            Some(binding.admission)
+        };
+        let listed = |ids: &[&str]| Some(PlatformAdmission::allow_users(ids.iter().copied()));
+        let extra = |allow: &str| {
+            format!("platforms:\n  whatsapp_cloud:\n    extra:\n      allow_from: {allow}\n")
+        };
+
+        // No grant, and no grant that names this platform.
+        assert_eq!(admitted("", ""), None);
+        for global in ["GATEWAY_ALLOW_ALL_USERS=true", "GATEWAY_ALLOWED_USERS=5"] {
+            assert_eq!(admitted(global, ""), None, "{global}");
+        }
+        assert_eq!(admitted("WHATSAPP_CLOUD_ALLOWED_USERS=", ""), None);
+        assert_eq!(admitted("WHATSAPP_CLOUD_ALLOW_ALL_USERS=no", ""), None);
+
+        let users = "WHATSAPP_CLOUD_ALLOWED_USERS='5, 6'";
+        assert_eq!(admitted(users, ""), listed(&["5", "6"]));
+        assert_eq!(admitted("", &extra("[7, '8']")), listed(&["7", "8"]));
+        // The settings win, also when they admit nobody.
+        assert_eq!(admitted(users, &extra("'9'")), listed(&["9"]));
+        assert_eq!(admitted(users, &extra("[]")), None);
+        let everyone = admitted("WHATSAPP_CLOUD_ALLOW_ALL_USERS=true", "").unwrap();
+        assert!(everyone.allow_all_users && everyone.allowed_users.is_empty());
+    }
+
+    #[tokio::test]
+    async fn boot_part_that_ends_early_stops_the_daemon() {
+        let (stop, stopping) = crate::shutdown_pair();
+        let served = serve_http("gateway", async { Ok(()) }, stop).await;
+        assert!(matches!(served, Err(DaemonError::Serve { .. })));
+        assert!(*stopping.borrow());
+
+        let (stop, stopping) = crate::shutdown_pair();
+        let failing = async { panic!("server boom") };
+        let task = tokio::spawn(serve_http("gateway", failing, stop));
+        let joined = join_http("gateway", task, None).await;
+        assert!(matches!(joined, Err(DaemonError::Serve { .. })));
+        assert!(*stopping.borrow());
+
+        // Ending after the stop is what it should do.
+        let (stop, _stopping) = crate::shutdown_pair();
+        stop.send_replace(true);
+        assert!(serve_http("gateway", async { Ok(()) }, stop).await.is_ok());
+    }
+
+    /// Announces a send and ends it when told to.
+    struct SlowLane(mpsc::UnboundedSender<()>, Notify);
+
+    #[async_trait]
+    impl CronDelivery for SlowLane {
+        fn platform(&self) -> &str {
+            PLATFORM
+        }
+        async fn deliver(
+            &self,
+            _job: &hermes_cron::Job,
+            text: &str,
+            _attempt_id: &str,
+        ) -> Result<String, String> {
+            self.0.send(()).unwrap();
+            self.1.notified().await;
+            Ok(text.to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_cron_lane_follows_its_bot() {
+        let root = Root::new().await;
+        root.profile("default", "");
+        let job = root.due_job("default");
+        let store = CronStore::open(&root.home("default").join("cron.db")).unwrap();
+        let job = store.get_job(&job).unwrap().expect("the job");
+        let (announce, mut sends) = mpsc::unbounded_channel();
+        let inner = Arc::new(SlowLane(announce, Notify::new()));
+        let lane = Lane::new(inner.clone(), Gate::Waiting);
+
+        // A message waits for the bot, and the stop for the message.
+        let sending = {
+            let (lane, job) = (Arc::clone(&lane), job.clone());
+            tokio::spawn(async move { lane.deliver(&job, "first", "a1").await })
+        };
+        tokio::task::yield_now().await;
+        assert!(sends.try_recv().is_err(), "the bot is not ready");
+        lane.decide(Gate::Open);
+        sends.recv().await.unwrap();
+        lane.close();
+        assert_eq!(lane.sending(), 1);
+        let refused = lane.deliver(&job, "second", "a2").await.unwrap_err();
+        assert!(refused.contains("gateway stops"), "{refused}");
+        assert!(sends.try_recv().is_err());
+        inner.1.notify_one();
+        tokio::time::timeout(PATIENCE, lane.idle()).await.unwrap();
+        assert_eq!(sending.await.unwrap().unwrap(), "first");
+
+        // A closed lane stays closed.
+        lane.decide(Gate::Open);
+        assert!(lane.deliver(&job, "third", "a3").await.is_err());
     }
 }

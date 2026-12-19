@@ -32,20 +32,29 @@
 //! [`effective_home_channel`] answers where a delivery goes now. A home
 //! channel is a destination only: it admits nobody.
 //!
+//! **Starting and closing.** [`collect`] starts nothing. [`start_all`]
+//! connects the adapters once the listeners are bound, and [`close_all`]
+//! closes those that came up, once each. An account that cannot connect is
+//! closed again and shown as `degraded`; the others are not affected.
+//!
 //! `Ok(None)` from a factory means the platform is disabled for that
 //! profile and is simply omitted. Adapters not yet converted to a
 //! factory keep their Wave 11.3 registration in `serve.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hermes_agent::turn_factory::{ProcessEnvSnapshot, ProfileSecrets};
 use hermes_gateway::admission::PlatformAdmission;
 use hermes_gateway::{AdapterRegistry, PlatformAdapter, Route};
 use hermes_store::messaging::Mailbox;
 
+use crate::ShutdownReceiver;
 pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
+use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
 pub mod telegram;
 
@@ -368,6 +377,125 @@ pub fn refresh_home_channels(catalog: &Catalog, mailbox: &Mailbox) -> Result<(),
         set_live_home(mailbox, platform, &binding.account, binding.home.as_ref())?;
     }
     Ok(())
+}
+
+/// Platform state of an account that is configured but not connected.
+pub(crate) const PLATFORM_DEGRADED: &str = "degraded";
+/// Platform state of an adapter that was shut down.
+const PLATFORM_CLOSED: &str = "closed";
+
+/// One adapter of one profile, as boot starts and closes it.
+#[derive(Clone)]
+pub struct Seat {
+    /// Name of the profile, for the log.
+    pub profile: String,
+    /// Home of the profile, under which the platform's state is recorded.
+    pub home: PathBuf,
+    /// The live instance that receives, answers and carries cron jobs.
+    pub adapter: Arc<dyn PlatformAdapter>,
+}
+
+impl Seat {
+    fn report(&self, state: &RuntimeState, platform_state: &str) {
+        state.set_profile_platform(&self.home, self.adapter.platform(), platform_state);
+    }
+
+    fn log(&self, what: &str) {
+        eprintln!(
+            "{LOG}: profile '{}': {}: {what}",
+            self.profile,
+            self.adapter.platform()
+        );
+    }
+
+    /// Shut the adapter down, in `limit` at most, and record `after`. A
+    /// panic of the adapter ends here.
+    async fn close(&self, state: &RuntimeState, limit: Duration, after: &str) {
+        let adapter = Arc::clone(&self.adapter);
+        let mut closing = tokio::spawn(async move { adapter.shutdown().await });
+        match tokio::time::timeout(limit, &mut closing).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_panicked)) => self.log("adapter shutdown panicked"),
+            Err(_elapsed) => {
+                closing.abort();
+                self.log("adapter shutdown exceeded its bound");
+            }
+        }
+        self.report(state, after);
+    }
+}
+
+/// How one adapter's start ended.
+enum Connected {
+    Yes,
+    No(&'static str),
+    Stopped,
+}
+
+/// Connect every adapter of `seats`, all at once, and return those that came
+/// up, in the same order.
+///
+/// Only an adapter whose `start()` succeeded within `limit` is `running`.
+/// One that fails, panics or takes longer is shut down (bounded by
+/// `close_limit`) and stays `degraded`. When `shutdown` is set meanwhile,
+/// adapters that are still connecting are closed instead of waited for.
+/// Adapter errors may carry provider text, so the log only says that and
+/// where a start failed.
+pub async fn start_all(
+    seats: Vec<Seat>,
+    state: &RuntimeState,
+    limit: Duration,
+    close_limit: Duration,
+    shutdown: &ShutdownReceiver,
+) -> Vec<Seat> {
+    let connect = |seat: Seat| {
+        let mut shutdown = shutdown.clone();
+        async move {
+            seat.report(state, STATE_STARTING);
+            let adapter = Arc::clone(&seat.adapter);
+            let mut starting = tokio::spawn(async move { adapter.start().await });
+            let connected = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => Connected::Stopped,
+                started = tokio::time::timeout(limit, &mut starting) => match started {
+                    Ok(Ok(Ok(()))) => Connected::Yes,
+                    Ok(Ok(Err(_provider_text))) => Connected::No("cannot connect"),
+                    Ok(Err(_panicked)) => Connected::No("its start panicked"),
+                    Err(_elapsed) => Connected::No("did not connect in time"),
+                },
+            };
+            let after = match connected {
+                Connected::Yes => {
+                    seat.report(state, STATE_RUNNING);
+                    seat.log("connected");
+                    return Some(seat);
+                }
+                Connected::No(why) => {
+                    seat.log(&format!("{why}; this account stays off until a restart"));
+                    PLATFORM_DEGRADED
+                }
+                Connected::Stopped => PLATFORM_CLOSED,
+            };
+            // It must be gone before the adapter is shut down.
+            if !starting.is_finished() {
+                starting.abort();
+                let _ = starting.await;
+            }
+            seat.close(state, close_limit, after).await;
+            None
+        }
+    };
+    let started = futures::future::join_all(seats.into_iter().map(connect)).await;
+    started.into_iter().flatten().collect()
+}
+
+/// Shut down every adapter of `seats`, all at once and each in `limit` at
+/// most. Call it once, when nothing sends any more.
+pub async fn close_all(seats: &[Seat], state: &RuntimeState, limit: Duration) {
+    let closing = seats
+        .iter()
+        .map(|seat| seat.close(state, limit, PLATFORM_CLOSED));
+    futures::future::join_all(closing).await;
 }
 
 #[cfg(test)]
@@ -868,5 +996,112 @@ mod tests {
             .expect("set");
         let broken = effective_home_channel(&mailbox, "telegram", "111", Some(&configured));
         assert!(broken.is_err(), "no fallback to another chat");
+    }
+
+    /// An adapter whose start ends as told; it logs every call.
+    struct Connecting {
+        platform: &'static str,
+        start: &'static str,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl Connecting {
+        fn seat(home: &Path, platform: &'static str, start: &'static str) -> (Arc<Self>, Seat) {
+            let adapter = Arc::new(Self {
+                platform,
+                start,
+                calls: Default::default(),
+            });
+            let seat = Seat {
+                profile: "default".to_owned(),
+                home: home.to_path_buf(),
+                adapter: adapter.clone(),
+            };
+            (adapter, seat)
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for Connecting {
+        fn platform(&self) -> &str {
+            self.platform
+        }
+        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            Err(AdapterError::unsupported(self.platform, "send"))
+        }
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+        async fn start(&self) -> Result<(), AdapterError> {
+            self.calls.lock().expect("calls").push("start");
+            match self.start {
+                "connects" => Ok(()),
+                "fails" => Err(AdapterError::Unavailable("provider text".to_owned())),
+                "panics" => panic!("start boom"),
+                _ => std::future::pending().await,
+            }
+        }
+        async fn shutdown(&self) {
+            self.calls.lock().expect("calls").push("shutdown");
+            if self.start == "panics" {
+                panic!("shutdown boom");
+            }
+        }
+    }
+
+    const CLOSE: Duration = Duration::from_secs(1);
+
+    #[tokio::test]
+    async fn start_isolates_every_account_that_does_not_connect() {
+        let home = tempfile::tempdir().expect("home");
+        let state = RuntimeState::new(1, home.path().to_path_buf());
+        let (_stop, shutdown) = crate::shutdown_pair();
+        let (bots, seats): (Vec<_>, Vec<_>) = ["fails", "connects", "panics", "hangs"]
+            .map(|start| Connecting::seat(home.path(), start, start))
+            .into_iter()
+            .unzip();
+        let limit = Duration::from_millis(50);
+        let started = start_all(seats, &state, limit, CLOSE, &shutdown).await;
+
+        let names: Vec<&str> = started.iter().map(|seat| seat.adapter.platform()).collect();
+        assert_eq!(names, ["connects"]);
+        for bot in &bots {
+            let (shown, calls): (_, &[&str]) = match bot.start {
+                "connects" => ("running", &["start"]),
+                _ => ("degraded", &["start", "shutdown"]),
+            };
+            assert_eq!(state.platforms()[bot.platform], shown);
+            assert_eq!(bot.calls(), calls, "{}", bot.start);
+        }
+        assert_eq!(state.all_platform_counts(), (4, 1));
+
+        close_all(&started, &state, CLOSE).await;
+        assert_eq!(bots[1].calls(), ["start", "shutdown"]);
+        assert_eq!(state.platforms()["connects"], "closed");
+        assert_eq!(state.platforms()["fails"], "degraded");
+    }
+
+    #[tokio::test]
+    async fn start_gives_way_to_a_shutdown() {
+        let home = tempfile::tempdir().expect("home");
+        let state = RuntimeState::new(1, home.path().to_path_buf());
+        let (stop, shutdown) = crate::shutdown_pair();
+        let (bot, seat) = Connecting::seat(home.path(), "telegram", "hangs");
+        let forever = Duration::from_secs(3600);
+        let starting = start_all(vec![seat], &state, forever, CLOSE, &shutdown);
+        let stopping = async {
+            while bot.calls().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            stop.send_replace(true);
+        };
+        let (started, ()) = tokio::join!(starting, stopping);
+        assert!(started.is_empty());
+        assert_eq!(bot.calls(), ["start", "shutdown"]);
+        assert_eq!(state.platforms()["telegram"], "closed");
     }
 }
