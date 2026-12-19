@@ -978,26 +978,13 @@ impl DiscordAdapter {
                 "discord adapter is shut down".to_owned(),
             ));
         }
-        let application_id = parse_snowflake(application_id, "application_id")?;
-        if commands.len() > MAX_APPLICATION_COMMANDS {
-            return Err(malformed(format!(
-                "bulk registration with {} commands exceeds Discord's {MAX_APPLICATION_COMMANDS} cap",
-                commands.len()
-            )));
-        }
-        let mut payloads = Vec::with_capacity(commands.len());
-        for spec in commands {
-            payloads.push(application_command_payload(spec)?);
-        }
-        let body = Value::Array(payloads);
-        let path = format!("applications/{application_id}/commands");
-        let outcome =
-            request_paced(self.transport.as_ref(), &self.pacer, "PUT", &path, &body).await?;
-        if (200..300).contains(&outcome.status) {
-            Ok(())
-        } else {
-            Err(outcome_error(&outcome, "command registration"))
-        }
+        put_application_commands(
+            self.transport.as_ref(),
+            &self.pacer,
+            application_id,
+            commands,
+        )
+        .await
     }
 
     /// Shared legacy poll behind `next_inbound` and the legacy
@@ -1748,6 +1735,36 @@ impl PlatformAdapter for DiscordAdapter {
         *guard = None;
         let mut event_guard = self.event_tx.lock().await;
         *event_guard = None;
+    }
+}
+
+/// Shared bulk-PUT behind [`DiscordAdapter::register_application_commands`]
+/// and the D6 Bulk sync path: validates the 100-command cap and every
+/// spec, then replaces the whole remote set with one paced PUT.
+pub(crate) async fn put_application_commands(
+    transport: &dyn RestTransport,
+    pacer: &StdMutex<BucketPacer>,
+    application_id: &str,
+    commands: &[SlashCommandSpec],
+) -> Result<(), AdapterError> {
+    let application_id = parse_snowflake(application_id, "application_id")?;
+    if commands.len() > MAX_APPLICATION_COMMANDS {
+        return Err(malformed(format!(
+            "bulk registration with {} commands exceeds Discord's {MAX_APPLICATION_COMMANDS} cap",
+            commands.len()
+        )));
+    }
+    let mut payloads = Vec::with_capacity(commands.len());
+    for spec in commands {
+        payloads.push(application_command_payload(spec)?);
+    }
+    let body = Value::Array(payloads);
+    let path = format!("applications/{application_id}/commands");
+    let outcome = request_paced(transport, pacer, "PUT", &path, &body).await?;
+    if (200..300).contains(&outcome.status) {
+        Ok(())
+    } else {
+        Err(outcome_error(&outcome, "command registration"))
     }
 }
 

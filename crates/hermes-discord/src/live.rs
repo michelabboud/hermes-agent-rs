@@ -147,6 +147,18 @@ const WANTED_EVENTS: EventTypeFlags = EventTypeFlags::MESSAGE_CREATE
 const DEFAULT_RETRY_DELAYS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 /// How long a fresh connection may take to yield READY.
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on one post-READY command-sync job. Rate-limit waits
+/// inside are paced by [`request_paced`](crate::transport::request_paced);
+/// the timeout only caps the whole job so a saturated bucket cannot
+/// pin the task forever.
+const COMMAND_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Fixed command-sync outcome strings (paths, ids and tokens never
+/// enter diagnostics).
+const SYNC_STATUS_OFF: &str = "command sync is off by policy; no requests were made";
+const SYNC_STATUS_OK: &str = "command sync completed";
+const SYNC_STATUS_NO_IDENTITY: &str = "command sync skipped: no authenticated application id";
+const SYNC_STATUS_FAILED: &str = "command sync failed; will not retry on this connection";
 
 /// Fixed diagnostic when READY names another account.
 const DIAG_WRONG_IDENTITY: &str = "Discord gateway READY reported a different bot user id than the configured account id; intake closed.";
@@ -186,16 +198,10 @@ pub struct DiscordRecovery {
     pub max_dispatches: u16,
 }
 
-/// Slash-command sync mode (owned by D6; carried here for setup).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandSync {
-    /// Sync only commands missing remotely.
-    Safe,
-    /// Replace the remote command set wholesale.
-    Bulk,
-    /// Never sync.
-    Off,
-}
+/// Slash-command sync mode (owned by D6; defined in
+/// [`crate::interactions`] beside the sync worker and re-exported
+/// here so gateway setup keeps its existing path).
+pub use crate::interactions::CommandSync;
 
 /// Live-gateway configuration for one Discord account.
 pub struct DiscordGateway {
@@ -432,6 +438,10 @@ pub(crate) struct GatewayRuntime {
     setup_error: StdMutex<Option<String>>,
     /// READY identity and application id from the latest READY.
     ready_identity: StdMutex<Option<(String, String)>>,
+    /// Latest command-sync outcome as a fixed status string (D6).
+    command_sync_status: StdMutex<Option<String>>,
+    /// Sync-job guard: at most one bounded job per connection.
+    command_sync_running: AtomicBool,
     readers_now: AtomicUsize,
     readers_max: AtomicUsize,
 }
@@ -491,6 +501,8 @@ impl GatewayRuntime {
             recovery_scan_running: AtomicBool::new(false),
             setup_error: StdMutex::new(None),
             ready_identity: StdMutex::new(None),
+            command_sync_status: StdMutex::new(None),
+            command_sync_running: AtomicBool::new(false),
             readers_now: AtomicUsize::new(0),
             readers_max: AtomicUsize::new(0),
         }
@@ -671,6 +683,78 @@ impl GatewayRuntime {
             &cursors,
             &threads,
         );
+    }
+
+    /// Launch one bounded D6 command-sync job after an authenticated
+    /// READY. Runs in its own task, never in the frame loop. Off
+    /// performs zero requests; Safe diffs with one GET when the
+    /// registry is unchanged; Bulk replaces through the shared bulk
+    /// PUT. Every request goes through `request_paced` (429s honored,
+    /// no retry storms) and a permanent failure only records the
+    /// fixed failed status for this connection.
+    pub(crate) fn start_command_sync(self: &Arc<Self>) {
+        if self
+            .command_sync_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            runtime.run_command_sync().await;
+            runtime.command_sync_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// One bounded sync run; records a fixed status string.
+    async fn run_command_sync(&self) {
+        if self.config.command_sync == CommandSync::Off {
+            self.set_sync_status(SYNC_STATUS_OFF.to_owned());
+            return;
+        }
+        let application_id = self
+            .ready_identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .map(|(_, application)| application);
+        let Some(application_id) = application_id else {
+            self.set_sync_status(SYNC_STATUS_NO_IDENTITY.to_owned());
+            return;
+        };
+        let outcome = tokio::time::timeout(
+            COMMAND_SYNC_TIMEOUT,
+            crate::interactions::sync_slash_commands(
+                self.transport.as_ref(),
+                &self.lookup_pacer,
+                &application_id,
+                &self.config.commands,
+                self.config.command_sync,
+            ),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(summary)) if summary.at_capacity() => {
+                self.set_sync_status(crate::interactions::COMMAND_SYNC_CAP_WARNING.to_owned())
+            }
+            Ok(Ok(_)) => self.set_sync_status(SYNC_STATUS_OK.to_owned()),
+            _ => self.set_sync_status(SYNC_STATUS_FAILED.to_owned()),
+        }
+    }
+
+    fn set_sync_status(&self, status: String) {
+        if let Ok(mut slot) = self.command_sync_status.lock() {
+            *slot = Some(status);
+        }
+    }
+
+    /// Latest command-sync outcome, if a sync job has finished one.
+    pub(crate) fn command_sync_status_text(&self) -> Option<String> {
+        self.command_sync_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Launch one bounded D7 scanner job after a fresh READY. Skipped
@@ -1396,6 +1480,11 @@ impl GatewayHandle {
     pub fn recovery_cursor(&self) -> Option<String> {
         self.runtime.recovery_cursor()
     }
+
+    /// Latest command-sync outcome, if a sync job has finished one.
+    pub fn command_sync_status(&self) -> Option<String> {
+        self.runtime.command_sync_status_text()
+    }
 }
 
 /// Outcome of waiting for the first READY on a fresh connection.
@@ -1556,6 +1645,7 @@ pub(crate) async fn run_gateway(runtime: Arc<GatewayRuntime>) {
             ReadyOutcome::Accepted => {
                 failures = 0;
                 runtime.start_recovery_scan();
+                runtime.start_command_sync();
             }
             ReadyOutcome::Mismatch => {
                 runtime.enter_failed(DIAG_WRONG_IDENTITY.to_owned()).await;
