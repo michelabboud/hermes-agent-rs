@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 
-use hermes_gateway::admission::{PlatformAdmission, parse_allowlist};
+use hermes_gateway::admission::PlatformAdmission;
 use serde_json::Value;
 
 use super::Boot;
