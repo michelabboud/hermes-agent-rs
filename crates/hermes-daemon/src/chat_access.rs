@@ -36,10 +36,14 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use hermes_gateway::admission::{AdmissionConfig, AdmissionDecision, admit};
+use hermes_agent::turn_factory::ProfileSecrets;
+use hermes_gateway::admission::{AdmissionConfig, AdmissionDecision, admit, parse_allowlist};
 use hermes_gateway::{Event, Kind};
+use serde_json::Value;
 
+use crate::cron_ticker::ProfileInfo;
 use crate::dashboard_api_messaging::pairing::{self, Offer};
+use crate::platforms::Binding;
 
 /// What an unknown direct-message sender gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,47 @@ pub struct Policy {
     pub decline_message: Option<String>,
 }
 
+impl Policy {
+    /// The policy of one `binding` of `profile`, under the credentials and
+    /// the configuration the profile has now.
+    ///
+    /// Everything starts denied. The binding adds its own grants, and the
+    /// profile's `GATEWAY_ALLOWED_USERS` and `GATEWAY_ALLOW_ALL_USERS` the
+    /// ones for every platform. A decline message that is missing, blank or
+    /// no text is left to the built-in one.
+    pub fn of(
+        binding: &Binding,
+        profile: &ProfileInfo,
+        secrets: &ProfileSecrets,
+        config: &Value,
+    ) -> Self {
+        let platform = binding.adapter.platform();
+        let mut grants =
+            AdmissionConfig::deny_all().with_platform(platform, binding.admission.clone());
+        grants.global_allowed_users = secrets
+            .get(GLOBAL_USERS_KEY)
+            .map(parse_allowlist)
+            .unwrap_or_default();
+        grants.allow_all_users = secrets.get(ALLOW_ALL_KEY).is_some_and(|raw| {
+            let raw = raw.trim().to_lowercase();
+            matches!(raw.as_str(), "1" | "true" | "yes" | "on")
+        });
+        let message = config.get(DECLINE_MESSAGE_KEY).and_then(Value::as_str);
+        Self {
+            grants,
+            group_users: binding.group_users.clone(),
+            dm: binding.dm,
+            profile: profile.name.clone(),
+            home: profile.home.clone(),
+            platform: platform.to_owned(),
+            decline_message: message
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .map(str::to_owned),
+        }
+    }
+}
+
 /// What the caller does with an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -94,6 +139,13 @@ pub enum Verdict {
     /// Denied, with this text to send back to the sender.
     Notice(String),
 }
+
+/// Users admitted on every platform.
+const GLOBAL_USERS_KEY: &str = "GATEWAY_ALLOWED_USERS";
+/// Admit everybody; loses against any allowlist.
+const ALLOW_ALL_KEY: &str = "GATEWAY_ALLOW_ALL_USERS";
+/// The configuration key of [`Policy::decline_message`].
+const DECLINE_MESSAGE_KEY: &str = "unauthorized_dm_decline_message";
 
 /// Validity shown in a pairing offer; equals [`pairing::CODE_TTL_SECONDS`].
 const PAIRING_VALIDITY: &str = "1 hour";
@@ -361,6 +413,79 @@ mod tests {
             platform: P.to_owned(),
             decline_message: None,
         }
+    }
+
+    #[tokio::test]
+    async fn access_policy_of_a_binding() {
+        struct Bot;
+        #[async_trait::async_trait]
+        impl hermes_gateway::PlatformAdapter for Bot {
+            fn platform(&self) -> &str {
+                P
+            }
+            async fn send(
+                &self,
+                _: &hermes_gateway::OutboundMessage,
+            ) -> Result<String, hermes_gateway::AdapterError> {
+                Err(hermes_gateway::AdapterError::unsupported(P, "send"))
+            }
+            async fn next_inbound(&self) -> Option<InboundMessage> {
+                None
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let profile = ProfileInfo {
+            name: "work".to_owned(),
+            home: home.path().to_path_buf(),
+            root: home.path().to_path_buf(),
+            python_root: None,
+        };
+        let binding = |admission| Binding {
+            adapter: std::sync::Arc::new(Bot),
+            account: "main".to_owned(),
+            webhook: None,
+            admission,
+            home: None,
+            require_mention: false,
+            group_users: HashSet::from(["3".to_owned()]),
+            dm: DmRule::Decline,
+            reply: ReplyMode::Off,
+        };
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::default();
+        let secrets = |dotenv: &str| {
+            std::fs::write(home.path().join(".env"), dotenv).unwrap();
+            ProfileSecrets::load(&env, home.path(), None)
+        };
+        let none = secrets("");
+        let of = |binding: &Binding, secrets: &ProfileSecrets, config: &str| {
+            let config = hermes_yaml::parse_yaml_to_value(config).unwrap();
+            Policy::of(binding, &profile, secrets, &config)
+        };
+
+        // Nothing granted admits nobody, and the profile's words are used.
+        let closed = binding(PlatformAdmission::default());
+        let policy = of(
+            &closed,
+            &none,
+            "unauthorized_dm_decline_message: ' Go away. '",
+        );
+        assert_eq!(notice(verdict(&policy, &dm("1")).await), "Go away.");
+        assert_eq!(verdict(&policy, &group("-5", "1")).await, Verdict::Ignore);
+        assert_eq!(verdict(&policy, &group("-5", "3")).await, Verdict::Allow);
+        for config in ["unauthorized_dm_decline_message: '  '", "{}"] {
+            assert_eq!(of(&closed, &none, config).decline_message, None);
+        }
+
+        let listed = secrets("GATEWAY_ALLOWED_USERS=\"1, 2\"\nGATEWAY_ALLOW_ALL_USERS=true\n");
+        let policy = of(&closed, &listed, "{}");
+        assert_eq!(verdict(&policy, &dm("2")).await, Verdict::Allow);
+        assert_ne!(verdict(&policy, &dm("4")).await, Verdict::Allow);
+        let open = secrets("GATEWAY_ALLOW_ALL_USERS= Yes\n");
+        let policy = of(&closed, &open, "{}");
+        assert_eq!(verdict(&policy, &dm("4")).await, Verdict::Allow);
+        let own = binding(PlatformAdmission::allow_users(["5"]));
+        let policy = of(&own, &none, "{}");
+        assert_eq!(verdict(&policy, &dm("5")).await, Verdict::Allow);
     }
 
     fn telegram(adm: PlatformAdmission) -> AdmissionConfig {
