@@ -8,13 +8,14 @@
 //! reconnect loop respawn underneath us. `next_inbound` yields `None`
 //! once the inbound channel closes at shutdown.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use hermes_gateway::messaging::LiveState;
 use hermes_gateway::{
     AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Limits, MediaMessage,
     MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
@@ -25,11 +26,11 @@ use tokio::task::JoinHandle;
 
 use crate::block_kit::{MAX_MESSAGE_LENGTH, chunk_text, post_message_payload};
 use crate::normalize::{
-    ack_payload, event_callback_payload, extract_envelope_id, normalize_envelope,
-    normalize_rich_message, thread_ts_of,
+    ack_payload, event_callback_payload, extract_envelope_id, is_disconnect_frame, is_hello_frame,
+    is_ping_frame, is_pong_frame, normalize_envelope, normalize_rich_message, thread_ts_of,
 };
 use crate::ssrf;
-use crate::transport::{SlackTransport, SocketStream, TransportError};
+use crate::transport::{SlackTransport, SocketStream, TransportError, validate_socket_url};
 use crate::watermark::ThreadWatermarks;
 
 pub const PLATFORM: &str = "slack";
@@ -41,6 +42,21 @@ pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
 pub const STALE_AFTER: Duration = Duration::from_secs(60);
 /// Bound on awaiting loop cancellation during shutdown before aborting.
 pub const SHUTDOWN_WATCHDOG: Duration = Duration::from_secs(15);
+/// How long the managed socket waits for `hello` after dialing.
+const HELLO_WAIT: Duration = Duration::from_secs(30);
+/// Settlement window for an accepted rich envelope: `settled(true)`
+/// arriving later leaves the envelope unacknowledged for Slack retry.
+const ACK_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Redial delays after `disconnect`/EOF/stale/close, capped at 30 s.
+const REDIAL_DELAYS: &[u64] = &[1, 2, 4, 8, 16, 30];
+/// Bound on tracked-but-unsettled rich envelopes (full → the new
+/// envelope stays unacknowledged for Slack retry).
+const PENDING_CAP: usize = 256;
+/// Bound on envelope ids remembered per normalized event.
+const MAX_ENVELOPES_PER_EVENT: usize = 16;
+/// Bound on remembered normalized event ids (reconnect replays share
+/// one durable event instead of re-queueing).
+const SEEN_CAP: usize = 2_048;
 
 const INBOUND_CAPACITY: usize = 256;
 const RICH_CAPACITY: usize = 256;
@@ -111,10 +127,21 @@ impl TouchedThreads {
 
 /// Adapter configuration. Tokens come from the environment
 /// (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`) via [`SlackConfig::from_env`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` never renders token material: both fields print redacted.
+#[derive(Clone)]
 pub struct SlackConfig {
     pub bot_token: String,
     pub app_token: String,
+}
+
+impl std::fmt::Debug for SlackConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackConfig")
+            .field("bot_token", &"[REDACTED]")
+            .field("app_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl SlackConfig {
@@ -157,6 +184,50 @@ impl SlackConfig {
     }
 }
 
+/// One tracked-but-unsettled rich event: every envelope id Slack may
+/// retry, plus when the event was first admitted (settlements past
+/// [`ACK_TIMEOUT`] no longer acknowledge).
+struct PendingEntry {
+    envelopes: Vec<String>,
+    first_seen: Instant,
+}
+
+/// Bounded FIFO of normalized event ids already delivered. Reconnect
+/// replays share one durable event instead of re-queueing.
+#[derive(Default)]
+struct SeenIds {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenIds {
+    /// Remember `event_id`, evicting oldest past the cap. Returns
+    /// `true` when the id was already known (a duplicate delivery).
+    fn insert(&mut self, event_id: &str) -> bool {
+        if self.set.contains(event_id) {
+            return true;
+        }
+        self.set.insert(event_id.to_owned());
+        self.order.push_back(event_id.to_owned());
+        while self.order.len() > SEEN_CAP {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.set.remove(&old);
+                }
+                None => break,
+            }
+        }
+        false
+    }
+
+    /// Forget `event_id` (admission withdrawn: full queue or full
+    /// pending map leaves the envelope for Slack retry).
+    fn remove(&mut self, event_id: &str) {
+        self.set.remove(event_id);
+        self.order.retain(|id| id != event_id);
+    }
+}
+
 struct Inner {
     config: SlackConfig,
     transport: Arc<dyn SlackTransport>,
@@ -165,6 +236,20 @@ struct Inner {
     inbound_tx: Mutex<Option<mpsc::Sender<InboundMessage>>>,
     socket: Mutex<Option<Arc<dyn SocketStream>>>,
     loop_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Serializes the managed lifecycle: start, redial and shutdown
+    /// never interleave a connection swap.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// Connection generation: fencing token so exactly one reader owns
+    /// the current connection. Bumped before every close and every
+    /// spawn; a reader whose generation mismatches exits quietly.
+    generation: AtomicU64,
+    /// Connection state for live installations; `None` for standalone
+    /// adapters without a live configuration.
+    live_state: Mutex<Option<LiveState>>,
+    /// `event_id` → envelopes awaiting durable settlement.
+    pending: Mutex<HashMap<String, PendingEntry>>,
+    /// Normalized event ids already delivered (bounded dedup).
+    seen: Mutex<SeenIds>,
     /// Persistent cancel flag (`watch` state survives missed wakeups,
     /// unlike a bare `Notify`): `true` asks the receive loop to exit.
     cancel: watch::Sender<bool>,
@@ -208,6 +293,11 @@ impl SlackAdapter {
                 inbound_tx: Mutex::new(Some(tx)),
                 rich_rx: tokio::sync::Mutex::new(Some(rich_rx)),
                 rich_tx: Mutex::new(Some(rich_tx)),
+                lifecycle: tokio::sync::Mutex::new(()),
+                generation: AtomicU64::new(0),
+                live_state: Mutex::new(None),
+                pending: Mutex::new(HashMap::new()),
+                seen: Mutex::new(SeenIds::default()),
                 live: Mutex::new(None),
                 bot_user_id: Mutex::new(None),
                 touched: Mutex::new(TouchedThreads::default()),
@@ -244,7 +334,20 @@ impl SlackAdapter {
     /// bounded rich queue instead of the legacy inbound queue.
     pub fn with_live(self, live: SlackLive) -> Self {
         *self.inner.live.lock().expect("live lock") = Some(live);
+        *self.inner.live_state.lock().expect("state lock") = Some(LiveState::Starting);
         self
+    }
+
+    /// Where the live connection is. `None` for standalone adapters
+    /// without a live configuration.
+    pub fn live_state(&self) -> Option<LiveState> {
+        self.inner.live_state.lock().expect("state lock").clone()
+    }
+
+    fn set_state(&self, state: LiveState) {
+        if self.inner.live.lock().expect("live lock").is_some() {
+            *self.inner.live_state.lock().expect("state lock") = Some(state);
+        }
     }
 
     /// Record the bot's own user id (resolved by `auth.test` at rich
@@ -287,10 +390,15 @@ impl SlackAdapter {
     }
 
     /// Open the Socket Mode connection and spawn the receive/ack loop.
-    /// Idempotent while running.
+    /// Idempotent while running. Live installations take the managed
+    /// path (`auth.test` → pinned-URL dial → `hello` → settlement
+    /// ACKs); standalone callers keep the legacy ack-first loop.
     pub async fn start(&self) -> Result<(), AdapterError> {
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(AdapterError::Unavailable("adapter shut down".to_owned()));
+        }
+        if self.inner.live.lock().expect("live lock").is_some() {
+            return self.start_managed().await;
         }
         if self.inner.socket.lock().expect("socket lock").is_some() {
             return Ok(());
@@ -311,6 +419,111 @@ impl SlackAdapter {
         Ok(())
     }
 
+    /// Managed rich startup: confirm `auth.test` binds the configured
+    /// team and a usable bot identity, then (Socket mode) open a fresh
+    /// app-token URL, accept `wss` only on the pinned hosts, and wait
+    /// up to 30 s for `hello`. Events mode starts intake without
+    /// dialing. Auth rejection fails without retry; raw provider
+    /// errors never surface (fixed messages only).
+    async fn start_managed(&self) -> Result<(), AdapterError> {
+        let _guard = self.inner.lifecycle.lock().await;
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AdapterError::Unavailable("adapter shut down".to_owned()));
+        }
+        if self.inner.socket.lock().expect("socket lock").is_some() {
+            return Ok(());
+        }
+        let live = self
+            .inner
+            .live
+            .lock()
+            .expect("live lock")
+            .clone()
+            .expect("managed start needs a live configuration");
+        self.set_state(LiveState::Starting);
+        let bot_user_id = match self.authenticate(&live).await {
+            Ok(user_id) => user_id,
+            Err(e) => {
+                self.set_state(LiveState::Failed);
+                return Err(e);
+            }
+        };
+        *self.inner.bot_user_id.lock().expect("bot id lock") = Some(bot_user_id);
+        if matches!(live.mode, SlackMode::Events) {
+            self.set_state(LiveState::Running);
+            return Ok(());
+        }
+        let socket = match self.open_and_hello().await {
+            Ok(socket) => socket,
+            Err(fatal) => {
+                self.set_state(LiveState::Failed);
+                return Err(fatal);
+            }
+        };
+        let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.spawn_managed_loop(socket, generation);
+        self.set_state(LiveState::Running);
+        Ok(())
+    }
+
+    /// `auth.test` over the bot token: require `team_id` equal to the
+    /// configured team and a usable non-empty `user_id`. Fixed errors
+    /// only — no raw provider detail, no token material.
+    async fn authenticate(&self, live: &SlackLive) -> Result<String, AdapterError> {
+        let body = self
+            .inner
+            .transport
+            .api_call("auth.test", &json!({}))
+            .await
+            .map_err(|e| match &e {
+                TransportError::Api(code) if is_fatal_auth(code) => {
+                    AdapterError::Unavailable("slack auth rejected".to_owned())
+                }
+                _ => AdapterError::Unavailable("slack auth unavailable".to_owned()),
+            })?;
+        let team_id = body.get("team_id").and_then(Value::as_str).unwrap_or("");
+        if team_id != live.team {
+            return Err(AdapterError::Unavailable("slack team mismatch".to_owned()));
+        }
+        let user_id = body.get("user_id").and_then(Value::as_str).unwrap_or("");
+        if user_id.is_empty() {
+            return Err(AdapterError::Unavailable(
+                "slack identity unavailable".to_owned(),
+            ));
+        }
+        Ok(user_id.to_owned())
+    }
+
+    /// One fresh `apps.connections.open` → pinned-host dial → `hello`
+    /// wait. `Ok` is a live socket; `Err` is a fixed adapter error
+    /// (fatal auth-shaped rejections never arise here: this path opens
+    /// with the app token and only reports transport outcomes).
+    async fn open_and_hello(&self) -> Result<Arc<dyn SocketStream>, AdapterError> {
+        let url = self
+            .inner
+            .transport
+            .open_socket_url()
+            .await
+            .map_err(to_adapter_error)?;
+        if validate_socket_url(&url).is_err() {
+            return Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "socket url rejected".to_owned(),
+            });
+        }
+        let socket = self
+            .inner
+            .transport
+            .dial_socket(&url)
+            .await
+            .map_err(to_adapter_error)?;
+        if let Err(e) = wait_for_hello(&socket).await {
+            let _ = socket.close().await;
+            return Err(to_adapter_error(e));
+        }
+        Ok(socket)
+    }
+
     fn spawn_loop(&self, socket: Arc<dyn SocketStream>) {
         let _ = self.inner.cancel.send(false);
         *self.inner.socket.lock().expect("socket lock") = Some(Arc::clone(&socket));
@@ -320,6 +533,103 @@ impl SlackAdapter {
             receive_loop(inner, socket).await;
         });
         *self.inner.loop_handle.lock().expect("loop handle lock") = Some(handle);
+    }
+
+    /// Spawn the settlement-driven reader for `socket`: cancel cleared
+    /// first, old-socket close already happened in the caller, so the
+    /// new reader is never concurrent with the old socket. Caller
+    /// holds the lifecycle lock.
+    fn spawn_managed_loop(&self, socket: Arc<dyn SocketStream>, generation: u64) {
+        let _ = self.inner.cancel.send(false);
+        *self.inner.socket.lock().expect("socket lock") = Some(Arc::clone(&socket));
+        *self.inner.last_activity.lock().expect("activity lock") = Instant::now();
+        let owned = self.clone();
+        let handle = tokio::spawn(async move {
+            owned.receive_managed_loop(socket, generation).await;
+        });
+        *self.inner.loop_handle.lock().expect("loop handle lock") = Some(handle);
+    }
+
+    /// Claim the single redial for `generation`: only the winner
+    /// reconnects, losers exit quietly. Exactly one reader per
+    /// connection, and the old socket closes before the new reader.
+    fn claim_reconnect(&self, generation: u64) -> bool {
+        self.inner
+            .generation
+            .compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Redial after `disconnect`, EOF, stale traffic or close: cancel
+    /// before closing, then a fresh `apps.connections.open` per
+    /// attempt after 1, 2, 4, 8, 16, 30 s (capped). Drives the
+    /// existing 15 s watchdog's stale signal to the same path.
+    /// Holds the lifecycle lock; never runs under shutdown.
+    async fn reconnect_inner(&self) {
+        let _guard = self.inner.lifecycle.lock().await;
+        if self.inner.closed.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if !matches!(
+            self.inner
+                .live
+                .lock()
+                .expect("live lock")
+                .as_ref()
+                .map(|l| l.mode),
+            Some(SlackMode::Socket)
+        ) {
+            return;
+        }
+        self.set_state(LiveState::Reconnecting);
+        let _ = self.inner.cancel.send(true);
+        let old = self.inner.socket.lock().expect("socket lock").take();
+        if let Some(old) = old {
+            let _ = old.close().await;
+        }
+        // Fresh `apps.connections.open` per attempt after 1, 2, 4, 8,
+        // 16, 30 s, then every 30 s until shutdown.
+        let mut attempt: usize = 0;
+        loop {
+            if self.inner.closed.load(Ordering::SeqCst)
+                || self.inner.shutting_down.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            match self.open_and_hello().await {
+                Ok(socket) => {
+                    if self.inner.closed.load(Ordering::SeqCst)
+                        || self.inner.shutting_down.load(Ordering::SeqCst)
+                    {
+                        let _ = socket.close().await;
+                        return;
+                    }
+                    let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.spawn_managed_loop(socket, generation);
+                    self.set_state(LiveState::Running);
+                    return;
+                }
+                Err(e) if is_terminal_redial(&e) => {
+                    self.set_state(LiveState::Failed);
+                    return;
+                }
+                Err(_) => {
+                    let delay = REDIAL_DELAYS
+                        .get(attempt)
+                        .copied()
+                        .unwrap_or(*REDIAL_DELAYS.last().expect("redial delays"));
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                }
+            }
+        }
     }
 
     /// Watchdog evaluation: stale when no frame arrived within
@@ -332,9 +642,17 @@ impl SlackAdapter {
 
     /// One watchdog tick. Returns `true` when the socket was stale and a
     /// redial was performed. Cancel-before-close applies to the old loop.
+    /// Live installations redial through the managed reconnect path.
     pub async fn tick_watchdog(&self, now: Instant) -> bool {
         if self.inner.closed.load(Ordering::SeqCst) || !self.watchdog_stale(now) {
             return false;
+        }
+        if self.inner.live.lock().expect("live lock").is_some() {
+            let generation = self.inner.generation.load(Ordering::SeqCst);
+            if self.claim_reconnect(generation) {
+                self.reconnect_inner().await;
+            }
+            return self.live_state() == Some(LiveState::Running);
         }
         self.stop_loop().await;
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -343,6 +661,198 @@ impl SlackAdapter {
         match self.start().await {
             Ok(()) => true,
             Err(_) => false,
+        }
+    }
+
+    /// Settlement-driven reader for one managed connection. Ignored
+    /// envelopes (unknown types, policy drops, malformed frames) are
+    /// ACKed immediately; accepted rich candidates register bounded
+    /// pending envelope ids and are ACKed only by `settled(true)`
+    /// within [`ACK_TIMEOUT`]. The reader performs no network await
+    /// for settled-tracked events: intake uses `try_send`, and the ACK
+    /// goes through the current connection from `settled`. `ping`
+    /// frames are answered without touching the app lifecycle; every
+    /// frame (ping/pong included) refreshes activity for the watchdog.
+    async fn receive_managed_loop(&self, socket: Arc<dyn SocketStream>, generation: u64) {
+        let live = match self.inner.live.lock().expect("live lock").clone() {
+            Some(live) => live,
+            None => return,
+        };
+        let mut cancel_rx = self.inner.cancel.subscribe();
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+            if self.inner.generation.load(Ordering::SeqCst) != generation {
+                break;
+            }
+            let frame = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|flag| *flag) => break,
+                frame = socket.recv_text() => frame,
+            };
+            let Some(frame) = frame else {
+                // EOF: the server closed the socket. Only the owning
+                // generation redials; fenced readers exit quietly.
+                if self.claim_reconnect(generation) {
+                    self.reconnect_inner().await;
+                }
+                break;
+            };
+            *self.inner.last_activity.lock().expect("activity lock") = Instant::now();
+            if is_ping_frame(&frame) {
+                let _ = socket.send_text("{\"type\":\"pong\"}").await;
+                continue;
+            }
+            if is_pong_frame(&frame) || is_hello_frame(&frame) {
+                continue;
+            }
+            if is_disconnect_frame(&frame) {
+                if self.claim_reconnect(generation) {
+                    self.reconnect_inner().await;
+                }
+                break;
+            }
+            if self.inner.generation.load(Ordering::SeqCst) != generation {
+                break;
+            }
+            let envelope_id = extract_envelope_id(&frame);
+            match event_callback_payload(&frame) {
+                Ok(Some(payload)) => {
+                    let bot_id = self.inner.bot_user_id.lock().expect("bot id lock").clone();
+                    let touched = self.inner.touched.lock().expect("touched lock").snapshot();
+                    match normalize_rich_message(&payload, &live, bot_id.as_deref(), &touched) {
+                        Ok(Some(event)) => {
+                            self.admit_managed_envelope(
+                                &socket,
+                                generation,
+                                envelope_id.as_deref(),
+                                event,
+                            )
+                            .await;
+                        }
+                        Ok(None) => {
+                            if let Some(id) = envelope_id {
+                                let _ = socket.send_text(&ack_payload(&id)).await;
+                            }
+                        }
+                        Err(_) => {
+                            self.inner.malformed_count.fetch_add(1, Ordering::SeqCst);
+                            if let Some(id) = envelope_id {
+                                let _ = socket.send_text(&ack_payload(&id)).await;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Unknown envelope types still carry ids Slack
+                    // expects back; without one there is nothing to do.
+                    if let Some(id) = envelope_id {
+                        let _ = socket.send_text(&ack_payload(&id)).await;
+                    }
+                }
+                Err(_) => {
+                    self.inner.malformed_count.fetch_add(1, Ordering::SeqCst);
+                    if let Some(id) = envelope_id {
+                        let _ = socket.send_text(&ack_payload(&id)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Admit one accepted rich candidate: duplicates share the one
+    /// durable event (their envelope joins the pending entry, or is
+    /// ACKed at once when the original already settled); new events
+    /// enqueue through the bounded rich queue and register pending
+    /// envelopes. A full pending map or a full queue leaves the
+    /// envelope unacknowledged for Slack retry — no side effects
+    /// (watermarks, touched roots, dedup beyond the pending entry)
+    /// happen on a dropped event.
+    async fn admit_managed_envelope(
+        &self,
+        socket: &Arc<dyn SocketStream>,
+        generation: u64,
+        envelope_id: Option<&str>,
+        event: Event,
+    ) {
+        if self.inner.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let event_id = event.event_id.clone();
+        let duplicate = self.inner.seen.lock().expect("seen lock").insert(&event_id);
+        if duplicate {
+            if let Some(envelope) = envelope_id {
+                // Settle the bookkeeping first (sync lock), then ACK
+                // (network await) with no guard held: guards are not
+                // `Send`, and the spawned reader must stay `Send`.
+                let retry: Option<String> = {
+                    let mut pending = self.inner.pending.lock().expect("pending lock");
+                    match pending.get_mut(&event_id) {
+                        Some(entry) => {
+                            if entry.envelopes.len() < MAX_ENVELOPES_PER_EVENT
+                                && !entry.envelopes.iter().any(|e| e == envelope)
+                            {
+                                entry.envelopes.push(envelope.to_owned());
+                            }
+                            None
+                        }
+                        None => Some(envelope.to_owned()),
+                    }
+                };
+                // The original already settled: durable acceptance is
+                // recorded, so ACK the retry at once on this socket.
+                if let Some(envelope) = retry {
+                    let _ = socket.send_text(&ack_payload(&envelope)).await;
+                }
+            }
+            return;
+        }
+        {
+            let pending = self.inner.pending.lock().expect("pending lock");
+            if pending.len() >= PENDING_CAP && !pending.contains_key(&event_id) {
+                self.inner.seen.lock().expect("seen lock").remove(&event_id);
+                return;
+            }
+        }
+        if let Some(envelope) = envelope_id {
+            self.inner.pending.lock().expect("pending lock").insert(
+                event_id.clone(),
+                PendingEntry {
+                    envelopes: vec![envelope.to_owned()],
+                    first_seen: Instant::now(),
+                },
+            );
+        }
+        let root = event
+            .route
+            .thread
+            .clone()
+            .unwrap_or_else(|| event.event_id.clone());
+        let chat = event.route.chat.clone();
+        let addressed = event.addressed;
+        let rich_tx = self.inner.rich_tx.lock().expect("rich tx lock").clone();
+        match rich_tx {
+            Some(tx) if tx.try_send(event).is_ok() => {
+                self.inner.watermarks.observe(&chat, &root, &event_id);
+                if addressed {
+                    self.inner
+                        .touched
+                        .lock()
+                        .expect("touched lock")
+                        .mark(&chat, &root);
+                }
+            }
+            _ => {
+                // Full or closed queue: withdraw tracking so Slack's
+                // retry re-admits a fresh pending entry.
+                self.inner
+                    .pending
+                    .lock()
+                    .expect("pending lock")
+                    .remove(&event_id);
+                self.inner.seen.lock().expect("seen lock").remove(&event_id);
+            }
         }
     }
 
@@ -576,6 +1086,50 @@ fn to_adapter_error(error: TransportError) -> AdapterError {
     }
 }
 
+/// `auth.test` codes that fail without retry: the credential itself is
+/// rejected (Slack names `invalid_auth`; revoked tokens surface with a
+/// `revok` fragment). Anything else is a transient transport outcome.
+fn is_fatal_auth(code: &str) -> bool {
+    code == "invalid_auth" || code == "account_inactive" || code.contains("revok")
+}
+
+/// Redial errors that end the lifecycle instead of backing off: the
+/// server URL itself was rejected (fixed configuration/protocol
+/// error, not a transient transport outcome).
+fn is_terminal_redial(error: &AdapterError) -> bool {
+    matches!(
+        error,
+        AdapterError::Malformed { detail, .. } if detail == "socket url rejected"
+    )
+}
+
+/// Wait up to [`HELLO_WAIT`] for the Socket Mode `hello` frame after
+/// dialing. `disconnect` while waiting is a closure; anything else is
+/// ignored until `hello` or the deadline. Timeouts and closures stay
+/// distinct so the lifecycle can back off instead of failing.
+async fn wait_for_hello(socket: &Arc<dyn SocketStream>) -> Result<(), TransportError> {
+    let deadline = Instant::now() + HELLO_WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::Io("socket hello timeout".to_owned()));
+        }
+        match tokio::time::timeout(remaining, socket.recv_text()).await {
+            Err(_) => return Err(TransportError::Io("socket hello timeout".to_owned())),
+            Ok(None) => return Err(TransportError::Closed),
+            Ok(Some(frame)) => {
+                if is_hello_frame(&frame) {
+                    return Ok(());
+                }
+                if is_disconnect_frame(&frame) {
+                    return Err(TransportError::Closed);
+                }
+                continue;
+            }
+        }
+    }
+}
+
 /// Receive loop: ack every envelope first, then normalize and forward.
 /// Cancellation (shutdown/watchdog) wins over a pending receive via the
 /// biased select, which is what makes cancel-before-close prompt.
@@ -749,6 +1303,42 @@ impl PlatformAdapter for SlackAdapter {
             utf16: false,
             max_parts: None,
         }
+    }
+
+    /// Durable settlement for one managed rich event. `accepted`
+    /// within [`ACK_TIMEOUT`] ACKs every pending envelope of the
+    /// event on the *current* connection; a full queue, timeout, or
+    /// negative settlement leaves the envelopes unacknowledged for
+    /// Slack retry. Unknown ids (legacy events, stale or repeated
+    /// settlements) change nothing. Standalone adapters already
+    /// acked at intake, so this is a no-op for them.
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        if self.inner.live.lock().expect("live lock").is_none() {
+            return;
+        }
+        let entry = self
+            .inner
+            .pending
+            .lock()
+            .expect("pending lock")
+            .remove(event_id);
+        let Some(entry) = entry else { return };
+        if !accepted || entry.first_seen.elapsed() > ACK_TIMEOUT || entry.envelopes.is_empty() {
+            return;
+        }
+        let socket = self.inner.socket.lock().expect("socket lock").clone();
+        let Some(socket) = socket else { return };
+        let remaining = ACK_TIMEOUT
+            .checked_sub(entry.first_seen.elapsed())
+            .unwrap_or(Duration::ZERO);
+        for envelope in &entry.envelopes {
+            let payload = ack_payload(envelope);
+            let _ = tokio::time::timeout(remaining, socket.send_text(&payload)).await;
+        }
+    }
+
+    fn live_state(&self) -> Option<LiveState> {
+        self.live_state()
     }
 
     /// Send text to `route`: a threaded route rewrites `reply_to`
@@ -967,18 +1557,26 @@ impl PlatformAdapter for SlackAdapter {
     }
 
     /// Cancel-before-close: signal the ack loop, await it under the
-    /// 15 s watchdog, then close the socket, then close the inbound
-    /// channel. Idempotent.
+    /// 15 s watchdog, then close the socket, then drain the channels.
+    /// Serialized with the managed lifecycle so a redial cannot store
+    /// a new socket underneath shutdown. Idempotent.
     async fn shutdown(&self) {
         if self.inner.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
         self.inner.closed.store(true, Ordering::SeqCst);
+        let _guard = self.inner.lifecycle.lock().await;
+        // Fence every reader (a late redial success closes its fresh
+        // socket instead of spawning under shutdown).
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
         self.stop_loop().await;
         // Loop task has exited and dropped its sender clone; dropping
-        // ours closes the channel so next_inbound yields None.
+        // ours closes the channels so receivers yield None. Pending
+        // envelopes stay unacknowledged so Slack redelivers them.
         *self.inner.inbound_tx.lock().expect("inbound tx lock") = None;
         *self.inner.rich_tx.lock().expect("rich tx lock") = None;
+        self.inner.pending.lock().expect("pending lock").clear();
+        self.set_state(LiveState::Closed);
     }
 }
 
@@ -1023,10 +1621,13 @@ mod tests {
     #[tokio::test]
     async fn bot_touched_thread_keeps_root_with_flat_replies() {
         let fake = Arc::new(FakeTransport::new());
+        fake.queue_api_result(Ok(serde_json::json!({
+            "ok": true, "team_id": "T1", "user_id": "UBOT",
+        })));
         let mut live = live_default();
         live.reply_in_thread = false;
         let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(live);
-        adapter.set_bot_user_id("UBOT");
+        fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
         adapter.start().await.expect("start ok");
 
         fake.push_socket_frame(rich_frame(
