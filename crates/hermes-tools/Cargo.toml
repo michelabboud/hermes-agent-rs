@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 hermes-contracts = { path = "../hermes-contracts" }
+hermes-discord = { path = "../hermes-discord" }
 hermes-media = { path = "../hermes-media", features = ["live-http"] }
 hermes-kanban = { path = "../hermes-kanban" }
 hermes-llm = { path = "../hermes-llm" }

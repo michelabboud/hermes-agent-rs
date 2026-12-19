@@ -54,6 +54,7 @@ mod clarify;
 mod coerce;
 pub mod computer_use;
 mod connections;
+mod discord;
 mod execute_code;
 mod executor;
 mod file_read;
@@ -102,6 +103,7 @@ pub use connections::{
     MANAGE_CONNECTIONS_NAME, manage_catalog_spec, manage_connections_spec,
     parse_connection_request, validate_manage_catalog,
 };
+pub use discord::{DiscordScope, DiscordTool, DiscordTools};
 pub use execute_code::{
     EXECUTE_CODE_MAX_OUTPUT_CHARS, EXECUTE_CODE_TIMEOUT_SECS, ExecuteCodeConfig, ExecuteCodeKernel,
     cap_output, execute_code_handler, execute_code_spec, execute_code_tool_error,
