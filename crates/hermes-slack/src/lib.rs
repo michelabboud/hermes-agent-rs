@@ -1,8 +1,9 @@
 //! Hermes Slack adapter (Wave 3, W3-D): Socket Mode only.
 //!
 //! Implements `hermes_gateway::PlatformAdapter` for Slack over a
-//! Socket Mode websocket — there is deliberately **no HTTP webhook
-//! listener**, so this crate binds no port and consumes no `PORT_*`
+//! Socket Mode websocket, plus the signed Events API HTTP ingress
+//! ([`events_api`], mounted by the gateway at the profile webhook
+//! path). The router binds no port itself and consumes no `PORT_*`
 //! variable (permanent ports belong to gateway/dashboard/tui-ws/a2a).
 //! Outbound sends use `chat.postMessage`-shaped payloads and return the
 //! provider `ts` as the receipt id.
@@ -26,6 +27,7 @@
 
 pub mod adapter;
 pub mod block_kit;
+pub mod events_api;
 pub mod normalize;
 pub mod rehydrate;
 pub mod ssrf;
