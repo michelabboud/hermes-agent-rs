@@ -46,6 +46,9 @@ hermes-telegram = { version = "0.1.0", path = "../hermes-telegram" }
 # Plan-02 task G1: the Discord factory (platforms/discord.rs).
 # Acyclic: discord -> gateway only.
 hermes-discord = { version = "0.1.0", path = "../hermes-discord", features = ["live-gateway"] }
+# Plan-02 task G3: the Slack factory (platforms/slack.rs).
+# Acyclic: slack -> gateway only.
+hermes-slack = { version = "0.1.0", path = "../hermes-slack" }
 hermes-home = { path = "../hermes-home" }
 # Managed-release custody + published-release offer for the dashboard
 # update check (I13b). Daemon -> installer; installer has no daemon edge.
