@@ -36,6 +36,8 @@ use crate::messaging::approvals::Requests;
 use crate::messaging::busy::Live;
 use crate::state::RuntimeState;
 
+pub mod session;
+
 /// A slash command taken from a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
