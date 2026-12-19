@@ -142,6 +142,10 @@ pub struct LiveMatrixClient {
     profile_home: PathBuf,
     /// Catch-up window in seconds, clamped to 0–86400 (M5).
     catch_up_window_seconds: u32,
+    /// Whether reaction controls may be seeded and resolved (M3).
+    /// When false, [`MatrixClient::send_reaction`] refuses so choice
+    /// prompts fall back to text.
+    reactions_enabled: bool,
 }
 
 impl std::fmt::Debug for LiveMatrixClient {
@@ -213,6 +217,7 @@ impl LiveMatrixClient {
             checkpoint: PathBuf::new(),
             profile_home: PathBuf::new(),
             catch_up_window_seconds: 0,
+            reactions_enabled: true,
         })
     }
 
@@ -252,6 +257,7 @@ impl LiveMatrixClient {
             checkpoint: opts.checkpoint,
             profile_home: opts.profile_home,
             catch_up_window_seconds: catch_up::clamp_catch_up_window(opts.catch_up_window_seconds),
+            reactions_enabled: opts.reactions,
         })
     }
 
@@ -432,6 +438,74 @@ impl MatrixClient for LiveMatrixClient {
             .await
     }
 
+    async fn send_reaction(
+        &self,
+        room: &str,
+        target: &str,
+        key: &str,
+    ) -> Result<String, MatrixClientError> {
+        crate::ids::RoomId::parse_room_id(room)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid room id: {e}")))?;
+        crate::ids::EventId::parse(target)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid target event id: {e}")))?;
+        if key.is_empty() {
+            return Err(MatrixClientError::Transport(
+                "empty reaction key".to_owned(),
+            ));
+        }
+        if !self.reactions_enabled {
+            return Err(MatrixClientError::Unavailable(
+                "matrix reactions are disabled".to_owned(),
+            ));
+        }
+        self.check_strict_room(room)?;
+        let content = serde_json::json!({
+            "m.relates_to": {
+                "rel_type": "m.annotation",
+                "event_id": target,
+                "key": key,
+            },
+        });
+        let body = self
+            .put_body(
+                format!(
+                    "/rooms/{}/send/m.reaction/{}",
+                    percent_encode_path_segment(room),
+                    percent_encode_path_segment(&self.next_txn_id())
+                ),
+                &content,
+                room,
+            )
+            .await?;
+        body.get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                MatrixClientError::Transport("reaction response missing event_id".to_owned())
+            })
+    }
+
+    async fn redact_reaction(&self, room: &str, event: &str) -> Result<(), MatrixClientError> {
+        crate::ids::RoomId::parse_room_id(room)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid room id: {e}")))?;
+        crate::ids::EventId::parse(event)
+            .map_err(|e| MatrixClientError::Transport(format!("invalid event id: {e}")))?;
+        self.check_strict_room(room)?;
+        self.put_body(
+            format!(
+                "/rooms/{}/redact/{}/{}",
+                percent_encode_path_segment(room),
+                percent_encode_path_segment(event),
+                percent_encode_path_segment(&self.next_txn_id())
+            ),
+            &serde_json::json!({}),
+            room,
+        )
+        .await
+        .map(|_| ())
+    }
+
     fn sync_status(&self) -> SyncLoopStatus {
         self.sync_status
             .lock()
@@ -455,17 +529,42 @@ impl LiveMatrixClient {
         room_id: &str,
         content: serde_json::Value,
     ) -> Result<String, MatrixClientError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-            self.homeserver_url,
-            percent_encode_path_segment(room_id),
-            percent_encode_path_segment(&self.next_txn_id())
-        );
+        let body = self
+            .put_body(
+                format!(
+                    "/rooms/{}/send/m.room.message/{}",
+                    percent_encode_path_segment(room_id),
+                    percent_encode_path_segment(&self.next_txn_id())
+                ),
+                &content,
+                room_id,
+            )
+            .await?;
+        body.get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                MatrixClientError::Transport("send response missing event_id".to_owned())
+            })
+    }
+
+    /// PUT one JSON body under `/_matrix/client/v3` and return the
+    /// parsed response. Room, event and transaction path segments are
+    /// encoded independently by the caller; the room id is never split
+    /// on colons.
+    async fn put_body(
+        &self,
+        path: String,
+        content: &serde_json::Value,
+        room_id: &str,
+    ) -> Result<serde_json::Value, MatrixClientError> {
+        let url = format!("{}/_matrix/client/v3{path}", self.homeserver_url);
         let response = self
             .http
             .put(&url)
             .bearer_auth(&self.access_token)
-            .json(&content)
+            .json(content)
             .send()
             .await
             .map_err(|e| {
@@ -481,15 +580,8 @@ impl LiveMatrixClient {
                 &self.access_token,
             ));
         }
-        let body: serde_json::Value = serde_json::from_str(&body_text)
-            .map_err(|e| MatrixClientError::Transport(format!("malformed send response: {e}")))?;
-        body.get("event_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| {
-                MatrixClientError::Transport("send response missing event_id".to_owned())
-            })
+        serde_json::from_str(&body_text)
+            .map_err(|e| MatrixClientError::Transport(format!("malformed send response: {e}")))
     }
 }
 
@@ -711,6 +803,26 @@ mod tests {
         let plain = room_message_content(&thread_request(None));
         assert!(plain.get("m.relates_to").is_none());
         assert!(plain.get("m.mentions").is_none());
+    }
+
+    #[tokio::test]
+    async fn reactions_flag_gates_reaction_sends() {
+        let disabled = LiveMatrixClient::configured(
+            "https://hs.example",
+            "tok",
+            "@bot:hs.example",
+            MatrixLive {
+                reactions: false,
+                ..MatrixLive::default()
+            },
+        )
+        .expect("setup validation");
+        assert!(matches!(
+            disabled
+                .send_reaction("!r:hs.example", "$m:hs.example", "✅")
+                .await,
+            Err(MatrixClientError::Unavailable(_))
+        ));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use super::{
 };
 use crate::adapter::MatrixAdapter;
 use crate::adapter::routing::RoutingError;
-use crate::client::{SyncLoopOutcome, SyncLoopStatus};
+use crate::client::{MatrixClient, SyncLoopOutcome, SyncLoopStatus};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -378,6 +378,15 @@ async fn settle_parsed(
     if absorb.closed {
         return Step::Stop;
     }
+    // M3: redact bot seeds retired by accepted reaction callbacks.
+    // Best-effort with bounded retry: a failed redaction requeues for
+    // a later batch, and the already-queued decision event never waits
+    // on cleanup.
+    for (room, seed) in adapter.take_pending_redactions() {
+        if client.redact_reaction(&room, &seed).await.is_err() {
+            adapter.requeue_redaction(room, seed);
+        }
+    }
     let mut gate = BatchGate::new(state.since.clone(), next.clone(), absorb.settled.len());
     for settled in &absorb.settled {
         gate.settle(*settled);
@@ -530,6 +539,26 @@ fn absorb_batch(
                 continue;
             };
             for event in events {
+                // M3: trusted timeline reactions resolve prompts the
+                // adapter seeded; anything else settles as a drop.
+                if event.get("type").and_then(Value::as_str) == Some("m.reaction") {
+                    if !reaction_in_scope(state, exempt.as_ref(), event) {
+                        continue;
+                    }
+                    match adapter.ingest_reaction_event(room_id, event) {
+                        Ok(_) => absorb.settled.push(true),
+                        Err(RoutingError::QueueFull) => {
+                            absorb.settled.push(false);
+                            return absorb;
+                        }
+                        Err(RoutingError::Closed) => {
+                            absorb.closed = true;
+                            return absorb;
+                        }
+                        Err(_) => absorb.settled.push(true),
+                    }
+                    continue;
+                }
                 if event.get("type").and_then(Value::as_str) != Some("m.room.message") {
                     continue;
                 }
@@ -578,6 +607,35 @@ fn absorb_batch(
         }
     }
     absorb
+}
+
+/// Whether a timeline `m.reaction` event is in scope: the same cutoff
+/// and catch-up selection as room messages, so stale reactions from
+/// before the session never resolve prompts this session did not seed.
+fn reaction_in_scope(
+    state: &LoopState,
+    exempt: Option<&std::collections::HashSet<String>>,
+    event: &Value,
+) -> bool {
+    if let Some(allowed) = exempt {
+        let selected = event
+            .get("event_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| allowed.contains(id));
+        if selected {
+            return true;
+        }
+    }
+    match state.cutoff_ms {
+        None => true,
+        Some(cutoff) => {
+            let ts = event
+                .get("origin_server_ts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            ts >= cutoff
+        }
+    }
 }
 
 /// Explicit `m.room.encryption` state or any `m.room.encrypted` timeline
@@ -1075,6 +1133,142 @@ mod tests {
         assert!(
             LiveMatrixClient::configured("https://hs.example", "tok", "not-a-user", live_opts())
                 .is_err()
+        );
+    }
+
+    /// M3: only an exact known (room, receipt, emoji) reaction resolves.
+    /// A wrong-room reaction and an unknown emoji settle without a
+    /// callback; the matching event yields exactly one callback with
+    /// (reaction event id, action), the prompt receipt as message id,
+    /// and the reactor as actor — and retires the bot seed ids.
+    #[tokio::test]
+    async fn reaction_requires_known_prompt_room_and_key() {
+        use hermes_gateway::{Kind, PlatformAdapter as _, Route, messaging::Choice};
+        // Seed one two-choice prompt through the real send path: the
+        // fixture answers whoami, the text PUT with the prompt receipt
+        // and the two reaction PUTs with the bot seed ids. `connect`
+        // (not `configured`) so sends do not gate on joined room state.
+        let fixture = Fixture::serve(vec![
+            json_200(br#"{"user_id":"@bot:hs.example"}"#),
+            json_200(br#"{"event_id":"$prompt1:hs.example"}"#),
+            json_200(br#"{"event_id":"$seed1:hs.example"}"#),
+            json_200(br#"{"event_id":"$seed2:hs.example"}"#),
+        ]);
+        let client = Arc::new(
+            LiveMatrixClient::connect(&fixture.base, "test-token")
+                .await
+                .expect("loopback connect"),
+        );
+        let adapter = Arc::new(MatrixAdapter::with_client(
+            test_config(),
+            Arc::clone(&client),
+        ));
+        let route = Route {
+            chat: "!room:hs.example".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        // send_choices reads MATRIX_REACTIONS: serialize with the
+        // env-mutating adapter test through the shared lock.
+        let receipt = {
+            let _guard = crate::adapter::TEST_ENV_SERIAL.lock().expect("env lock");
+            adapter
+                .send_choices(
+                    &route,
+                    "pick one",
+                    &[
+                        Choice {
+                            label: "Alpha".to_owned(),
+                            action: "act:a".to_owned(),
+                        },
+                        Choice {
+                            label: "Beta".to_owned(),
+                            action: "act:b".to_owned(),
+                        },
+                    ],
+                )
+                .await
+                .expect("choices send")
+        };
+        assert_eq!(receipt, "$prompt1:hs.example");
+
+        let ts = now_ms();
+        let reaction = |id: &str, sender: &str, target: &str, key: &str| {
+            serde_json::json!({
+                "type": "m.reaction",
+                "event_id": id,
+                "sender": sender,
+                "origin_server_ts": ts,
+                "content": {"m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": target,
+                    "key": key,
+                }},
+            })
+        };
+        let room_timeline = |events: Vec<Value>| {
+            serde_json::json!({
+                "state": {"events": []},
+                "summary": {"m.joined_member_count": 3},
+                "timeline": {"events": events, "limited": false},
+            })
+        };
+        let body = serde_json::json!({
+            "next_batch": "s1",
+            "rooms": {"join": {
+                "!room:hs.example": room_timeline(vec![
+                    // Unknown emoji: settles, no callback.
+                    reaction("$rx-emoji:hs.example", "@alice:example.org", "$prompt1:hs.example", "9\u{fe0f}\u{20e3}"),
+                    // Self reaction: settles, no callback.
+                    reaction("$rx-self:hs.example", "@bot:hs.example", "$prompt1:hs.example", "1\u{fe0f}\u{20e3}"),
+                    // Exact match: the only callback.
+                    reaction("$rx-match:hs.example", "@alice:example.org", "$prompt1:hs.example", "1\u{fe0f}\u{20e3}"),
+                ]),
+                "!other:hs.example": room_timeline(vec![
+                    // Right target and emoji, wrong room: settles, no callback.
+                    reaction("$rx-room:hs.example", "@alice:example.org", "$prompt1:hs.example", "1\u{fe0f}\u{20e3}"),
+                ]),
+            }},
+        });
+        let state = LoopState::fresh(now_ms());
+        let absorb = absorb_batch(&client, &adapter, &body, &state);
+        assert!(!absorb.closed);
+        assert_eq!(absorb.settled, vec![true; 4]);
+
+        let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("callback event arrives")
+            .expect("event");
+        assert_eq!(
+            event.callback,
+            Some(("$rx-match:hs.example".to_owned(), "act:a".to_owned()))
+        );
+        assert_eq!(event.msg.message_id.as_deref(), Some("$prompt1:hs.example"));
+        assert_eq!(event.msg.user_id, "@alice:example.org");
+        assert_eq!(event.route.chat, "!room:hs.example");
+        // No other reaction resolved: the queue stays empty.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), adapter.next_event())
+                .await
+                .is_err(),
+            "only the exact match may yield a callback"
+        );
+        // The accepted decision retires the bot seed ids for redaction.
+        let mut retired = adapter.take_pending_redactions();
+        retired.sort();
+        assert_eq!(
+            retired,
+            vec![
+                (
+                    "!room:hs.example".to_owned(),
+                    "$seed1:hs.example".to_owned()
+                ),
+                (
+                    "!room:hs.example".to_owned(),
+                    "$seed2:hs.example".to_owned()
+                ),
+            ]
         );
     }
 

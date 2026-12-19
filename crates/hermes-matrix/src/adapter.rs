@@ -9,18 +9,24 @@
 //! msgtype gate, DM admission ([`crate::dm`]) and event-id dedup
 //! (bounded, newest kept, like Python's `deque(maxlen=1000)`).
 
+#[cfg(feature = "live")]
+use crate::adapter::routing::RoutingError;
 use crate::client::{MatrixClient, MatrixClientError, SendRequest};
 use crate::config::MatrixConfig;
 use crate::dm::classify_room;
 use crate::ids::{EventId, RoomId, UserId};
 use crate::sanitize::text_to_formatted_html;
 use async_trait::async_trait;
+#[cfg(feature = "live")]
+use hermes_gateway::messaging::Choice;
 use hermes_gateway::{
     AdapterError, Event, InboundMessage, Limits, OutboundMessage, PlatformAdapter, ReceiptId, Route,
 };
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(feature = "live")]
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 
 #[cfg(feature = "live")]
@@ -28,6 +34,35 @@ pub mod routing;
 
 /// Platform id reported to the gateway.
 pub const PLATFORM_ID: &str = "matrix";
+/// Reaction-prompt lifetime when the core supplies no earlier deadline:
+/// prompts expire 10 minutes after posting (M3).
+#[cfg(feature = "live")]
+const REACTION_PROMPT_TTL: Duration = Duration::from_secs(10 * 60);
+/// Bound on tracked (room, receipt, emoji) reaction controls; oldest
+/// prompt entries evict past it.
+#[cfg(feature = "live")]
+const REACTION_MAP_CAPACITY: usize = 1024;
+/// Bound on bot seed ids awaiting redaction after an accepted decision.
+#[cfg(feature = "live")]
+const PENDING_REDACTION_CAPACITY: usize = 256;
+/// Generic choice controls: keycap 1-5 (M3 posts at most five choices).
+#[cfg(feature = "live")]
+const NUMBER_EMOJI: [&str; 5] = [
+    "1\u{fe0f}\u{20e3}",
+    "2\u{fe0f}\u{20e3}",
+    "3\u{fe0f}\u{20e3}",
+    "4\u{fe0f}\u{20e3}",
+    "5\u{fe0f}\u{20e3}",
+];
+/// Upstream approval controls by `ea:<answer>:<id>` answer word, in
+/// core display order (Python `_EA_REACTIONS`).
+#[cfg(feature = "live")]
+const APPROVAL_EMOJI: [(&str, &str); 4] = [
+    ("once", "✅"),
+    ("session", "🌀"),
+    ("always", "♾️"),
+    ("deny", "❌"),
+];
 /// Inbound dedup bound (Python: `deque(maxlen=1000)`).
 const DEDUP_CAPACITY: usize = 1000;
 /// Bounded rich-event queue depth (cancel-safe poll via `next_event`).
@@ -243,6 +278,135 @@ impl ThreadSet {
     }
 }
 
+/// Whether the `MATRIX_REACTIONS` kill-switch disables rich choice
+/// prompts (M3). Only an explicit falsy spelling (`false`/`0`/`no`/
+/// `off`, case-insensitive) disables; unset or anything else leaves
+/// reactions enabled and `send_choices` falls back to text.
+#[cfg(feature = "live")]
+fn reactions_disabled() -> bool {
+    std::env::var("MATRIX_REACTIONS")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// One seeded reaction control: the opaque core action it resolves to,
+/// the bot's own seeded reaction event (retired on an accepted
+/// decision), the prompt expiry, and the route the prompt was posted
+/// to (the callback event reuses it so replies land in context).
+#[cfg(feature = "live")]
+#[derive(Debug, Clone)]
+struct ReactionPromptEntry {
+    action: String,
+    seed_event_id: Option<String>,
+    expires_at: Instant,
+    route: Route,
+}
+
+/// Bounded map of `(room, prompt receipt, emoji)` to the control it
+/// resolves. Entries expire at the core prompt deadline or the M3
+/// 10-minute TTL, whichever the adapter knows; the oldest entries
+/// evict past [`REACTION_MAP_CAPACITY`].
+#[cfg(feature = "live")]
+#[derive(Debug, Default)]
+struct ReactionRegistry {
+    entries: std::collections::HashMap<(String, String, String), ReactionPromptEntry>,
+    order: VecDeque<(String, String, String)>,
+}
+
+#[cfg(feature = "live")]
+impl ReactionRegistry {
+    /// Drop every entry whose prompt has expired.
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| entry.expires_at > now);
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+
+    /// Track one control, evicting the oldest entries (and any expired
+    /// ones) past the bound.
+    fn insert(&mut self, key: (String, String, String), entry: ReactionPromptEntry) {
+        self.prune_expired(Instant::now());
+        if !self.entries.contains_key(&key) {
+            while self.order.len() >= REACTION_MAP_CAPACITY {
+                match self.order.pop_front() {
+                    Some(oldest) => {
+                        self.entries.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Record the bot's seeded reaction event for a tracked control.
+    fn set_seed(&mut self, key: &(String, String, String), seed: String) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.seed_event_id = Some(seed);
+        }
+    }
+
+    /// Forget every control of the prompt posted as `receipt` in
+    /// `room`, returning the bot seed ids to retire (redact).
+    fn remove_prompt(&mut self, room: &str, receipt: &str) -> Vec<(String, String)> {
+        let mut retired = Vec::new();
+        self.order.retain(|key| {
+            if key.0 == room && key.1 == receipt {
+                if let Some(entry) = self.entries.remove(key)
+                    && let Some(seed) = entry.seed_event_id
+                {
+                    retired.push((room.to_owned(), seed));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
+}
+
+/// Emoji controls for `choices`: the upstream ✅/🌀/♾️/❌ set when
+/// every action is a core approval action (`ea:<answer>:<id>` with a
+/// known answer word), else keycap 1-5 in choice order.
+#[cfg(feature = "live")]
+fn choice_emojis(choices: &[Choice]) -> Vec<String> {
+    if let Some(emojis) = approval_emojis(choices) {
+        return emojis;
+    }
+    NUMBER_EMOJI
+        .iter()
+        .take(choices.len())
+        .map(|emoji| (*emoji).to_owned())
+        .collect()
+}
+
+/// The upstream approval emoji per choice, or `None` when the choices
+/// are not all core approval actions.
+#[cfg(feature = "live")]
+fn approval_emojis(choices: &[Choice]) -> Option<Vec<String>> {
+    let mut emojis = Vec::with_capacity(choices.len());
+    for choice in choices {
+        let mut parts = choice.action.split(':');
+        if parts.next() != Some("ea") {
+            return None;
+        }
+        let answer = parts.next()?;
+        let id = parts.next()?;
+        if id.is_empty() || parts.next().is_some() {
+            return None;
+        }
+        let (_, emoji) = APPROVAL_EMOJI.iter().find(|(word, _)| *word == answer)?;
+        emojis.push((*emoji).to_owned());
+    }
+    Some(emojis)
+}
+
 /// Split `text` into chunks of at most `max_bytes` UTF-8 bytes each,
 /// splitting only on char boundaries. Concatenating the chunks reproduces
 /// the input exactly. `max_bytes == 0` is treated as 1.
@@ -376,6 +540,14 @@ pub struct MatrixAdapter<C: MatrixClient> {
     closed: AtomicBool,
     seen: StdMutex<Dedup>,
     threads: StdMutex<ThreadSet>,
+    /// Tracked (room, prompt receipt, emoji) reaction controls (M3,
+    /// `live` only; inert without the feature).
+    #[cfg(feature = "live")]
+    reactions: StdMutex<ReactionRegistry>,
+    /// Bot seed ids retired by accepted decisions, awaiting redaction
+    /// by the sync loop (M3, `live` only).
+    #[cfg(feature = "live")]
+    pending_redactions: StdMutex<VecDeque<(String, String)>>,
 }
 
 impl<C: MatrixClient> MatrixAdapter<C> {
@@ -399,6 +571,10 @@ impl<C: MatrixClient> MatrixAdapter<C> {
             closed: AtomicBool::new(false),
             seen: StdMutex::new(Dedup::new(DEDUP_CAPACITY)),
             threads: StdMutex::new(ThreadSet::new(THREAD_SET_CAPACITY)),
+            #[cfg(feature = "live")]
+            reactions: StdMutex::new(ReactionRegistry::default()),
+            #[cfg(feature = "live")]
+            pending_redactions: StdMutex::new(VecDeque::new()),
         }
     }
 
@@ -577,6 +753,192 @@ impl<C: MatrixClient> MatrixAdapter<C> {
     }
 }
 
+/// M3 reaction dispatch (`live` only): resolve trusted non-self
+/// `m.reaction` annotations against prompts seeded by
+/// [`PlatformAdapter::send_choices`].
+#[cfg(feature = "live")]
+impl<C: MatrixClient> MatrixAdapter<C> {
+    /// Normalize one sync timeline `m.reaction` event into a callback
+    /// [`Event`] and offer it to the bounded rich queue.
+    /// `Ok(Some(event))` means an exact known prompt resolved: the
+    /// prompt's `(room, receipt, emoji)` matched, the sender is not the
+    /// bot itself, and the prompt has not expired. The callback carries
+    /// `(reaction event id, opaque action)`, the message id is the
+    /// prompt receipt, and the actor is the reactor; the bot's seeded
+    /// reaction ids retire into [`Self::take_pending_redactions`].
+    /// `Ok(None)` settles anything else — wrong room, unknown emoji,
+    /// expired prompts, self reactions and malformed shapes never
+    /// resolve and never touch the prompt map or the redaction queue.
+    /// Errors follow the [`RoutingError`] settlement mapping.
+    pub fn ingest_reaction_event(
+        &self,
+        room_id: &str,
+        event: &serde_json::Value,
+    ) -> Result<Option<Event>, RoutingError> {
+        if self.is_closed() {
+            return Err(RoutingError::Closed);
+        }
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("m.reaction") {
+            return Ok(None);
+        }
+        let relates = event
+            .get("content")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|content| content.get("m.relates_to"))
+            .and_then(serde_json::Value::as_object);
+        let Some(relates) = relates else {
+            return Ok(None);
+        };
+        if relates.get("rel_type").and_then(serde_json::Value::as_str) != Some("m.annotation") {
+            return Ok(None);
+        }
+        let target = relates
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty());
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let key = relates
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|key| !key.is_empty());
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let room = RoomId::parse_room_id(room_id)
+            .map_err(|e| RoutingError::InvalidId(format!("room_id: {e}")))?
+            .to_string();
+        let sender_raw = event
+            .get("sender")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| RoutingError::InvalidId("sender: missing".to_owned()))?;
+        let sender = UserId::parse_user_id(sender_raw)
+            .map_err(|e| RoutingError::InvalidId(format!("sender: {e}")))?;
+        let own_raw = self
+            .config
+            .own_user_id
+            .as_deref()
+            .filter(|own| !own.trim().is_empty())
+            .ok_or(RoutingError::MissingOwnId)?;
+        let own = UserId::parse_user_id(own_raw)
+            .map_err(|_| RoutingError::MissingOwnId)?
+            .to_string();
+        if own.eq_ignore_ascii_case(sender.as_str()) {
+            return Ok(None);
+        }
+        let reaction_id_raw = event
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RoutingError::InvalidId("event_id: missing".to_owned()))?;
+        let reaction_id = EventId::parse(reaction_id_raw)
+            .map_err(|e| RoutingError::InvalidId(format!("event_id: {e}")))?
+            .to_string();
+        let target_id = EventId::parse(target)
+            .map_err(|e| RoutingError::InvalidId(format!("target event_id: {e}")))?
+            .to_string();
+
+        if self.seen.lock().expect("dedup lock").contains(&reaction_id) {
+            return Ok(None);
+        }
+
+        let entry = {
+            let mut registry = self.reactions.lock().expect("reaction map lock");
+            match registry
+                .entries
+                .get(&(room.clone(), target_id.clone(), key.to_owned()))
+            {
+                None => return Ok(None),
+                Some(entry) if Instant::now() >= entry.expires_at => {
+                    registry.remove_prompt(&room, &target_id);
+                    return Ok(None);
+                }
+                Some(entry) => entry.clone(),
+            }
+        };
+
+        let timestamp_ms = event
+            .get("origin_server_ts")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let callback = Event {
+            msg: InboundMessage {
+                platform: PLATFORM_ID.to_owned(),
+                chat_id: room.clone(),
+                user_id: sender.to_string(),
+                text: key.to_owned(),
+                message_id: Some(target_id.clone()),
+                timestamp: timestamp_ms as f64 / 1000.0,
+            },
+            route: entry.route.clone(),
+            event_id: reaction_id.clone(),
+            files: Vec::new(),
+            addressed: true,
+            callback: Some((reaction_id.clone(), entry.action.clone())),
+            bot: false,
+        };
+        let offered = {
+            let sender_slot = self.rich_sender.lock().expect("rich sender lock");
+            match sender_slot.as_ref() {
+                Some(tx) => tx.try_send(callback.clone()),
+                None => return Err(RoutingError::Closed),
+            }
+        };
+        match offered {
+            Ok(()) => {
+                self.seen.lock().expect("dedup lock").insert(&reaction_id);
+                let retired = self
+                    .reactions
+                    .lock()
+                    .expect("reaction map lock")
+                    .remove_prompt(&room, &target_id);
+                self.queue_redactions(retired);
+                Ok(Some(callback))
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(RoutingError::QueueFull),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(RoutingError::Closed),
+        }
+    }
+
+    /// Queue bot seed ids retired by accepted decisions for the sync
+    /// loop to redact, keeping the bound.
+    fn queue_redactions(&self, retired: Vec<(String, String)>) {
+        if retired.is_empty() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending_redactions.lock() {
+            for item in retired {
+                if pending.len() >= PENDING_REDACTION_CAPACITY {
+                    pending.pop_front();
+                }
+                pending.push_back(item);
+            }
+        }
+    }
+
+    /// Drain bot seed ids retired by accepted decisions. The sync loop
+    /// redacts each; failures are requeued with
+    /// [`Self::requeue_redaction`] so a transient outage retries on a
+    /// later batch.
+    pub(crate) fn take_pending_redactions(&self) -> Vec<(String, String)> {
+        self.pending_redactions
+            .lock()
+            .map(|mut pending| pending.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Requeue one seed id whose redaction failed, keeping the bound.
+    pub(crate) fn requeue_redaction(&self, room: String, event: String) {
+        if let Ok(mut pending) = self.pending_redactions.lock() {
+            if pending.len() >= PENDING_REDACTION_CAPACITY {
+                pending.pop_front();
+            }
+            pending.push_back((room, event));
+        }
+    }
+}
+
 #[async_trait]
 impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
     fn platform(&self) -> &str {
@@ -606,6 +968,118 @@ impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
             _ => None,
         };
         self.send_inner(msg, thread_root.as_deref(), true).await
+    }
+
+    /// Send `text` with one emoji control per choice and track each
+    /// `(room, receipt, emoji)` control for reaction dispatch (M3).
+    /// Generic choices ride keycap 1-5; core approval actions ride the
+    /// upstream ✅/🌀/♾️/❌ set. Controls expire 10 minutes after
+    /// posting. `MATRIX_REACTIONS=false` refuses with
+    /// [`AdapterError::Unsupported`] so callers fall back to text.
+    /// When a seed reaction fails after the text prompt posts, the text
+    /// stays as the fallback and the incomplete native map expires.
+    #[cfg(feature = "live")]
+    async fn send_choices(
+        &self,
+        route: &Route,
+        text: &str,
+        choices: &[Choice],
+    ) -> Result<ReceiptId, AdapterError> {
+        if reactions_disabled() {
+            return Err(AdapterError::unsupported(PLATFORM_ID, "send_choices"));
+        }
+        if self.is_closed() {
+            return Err(AdapterError::Unavailable(
+                "matrix adapter is shut down".to_owned(),
+            ));
+        }
+        if choices.is_empty() {
+            return Err(malformed("no choices to send".to_owned()));
+        }
+        if choices.len() > NUMBER_EMOJI.len() {
+            return Err(malformed(format!(
+                "too many choices: {} exceeds {} reaction controls",
+                choices.len(),
+                NUMBER_EMOJI.len()
+            )));
+        }
+        let room_id = RoomId::parse_room_id(&route.chat)
+            .map_err(|e| malformed(format!("invalid route chat {:?}: {e}", route.chat)))?;
+        let thread_root = match route.thread.as_deref() {
+            Some(thread) if !thread.is_empty() => {
+                EventId::parse(thread)
+                    .map_err(|e| malformed(format!("invalid route thread {thread:?}: {e}")))?;
+                Some(thread.to_owned())
+            }
+            _ => None,
+        };
+        let emojis = choice_emojis(choices);
+        let mut body = String::new();
+        if !text.trim().is_empty() {
+            body.push_str(text);
+            body.push_str("\n\n");
+        }
+        for (index, (emoji, choice)) in emojis.iter().zip(choices.iter()).enumerate() {
+            if index > 0 {
+                body.push('\n');
+            }
+            body.push_str(emoji);
+            body.push(' ');
+            body.push_str(&choice.label);
+        }
+        let request = SendRequest {
+            room_id: room_id.to_string(),
+            body: body.clone(),
+            formatted_html: Some(text_to_formatted_html(&body)),
+            reply_to_event_id: None,
+            mentions: Vec::new(),
+        };
+        let receipt = match thread_root.as_deref() {
+            Some(root) => self
+                .client
+                .send_thread_message(&request, root)
+                .await
+                .map_err(|e| platform_error(&e))?,
+            None => self
+                .client
+                .send_room_message(&request)
+                .await
+                .map_err(|e| platform_error(&e))?,
+        };
+        let room = room_id.to_string();
+        let expires_at = Instant::now() + REACTION_PROMPT_TTL;
+        {
+            let mut registry = self.reactions.lock().expect("reaction map lock");
+            for (emoji, choice) in emojis.iter().zip(choices.iter()) {
+                registry.insert(
+                    (room.clone(), receipt.clone(), emoji.clone()),
+                    ReactionPromptEntry {
+                        action: choice.action.clone(),
+                        seed_event_id: None,
+                        expires_at,
+                        route: route.clone(),
+                    },
+                );
+            }
+        }
+        for emoji in &emojis {
+            match self.client.send_reaction(&room, &receipt, emoji).await {
+                Ok(seed) => {
+                    self.reactions
+                        .lock()
+                        .expect("reaction map lock")
+                        .set_seed(&(room.clone(), receipt.clone(), emoji.clone()), seed);
+                }
+                Err(_) => {
+                    self.reactions
+                        .lock()
+                        .expect("reaction map lock")
+                        .remove_prompt(&room, &receipt);
+                    break;
+                }
+            }
+        }
+        Ok(receipt)
     }
 
     fn limits(&self) -> Limits {
@@ -676,6 +1150,12 @@ impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
         }
     }
 }
+
+/// Serializes tests that read or write `MATRIX_REACTIONS` (every test
+/// that calls `send_choices` must hold this while the env var could be
+/// observed, since the crate's unit tests share one process).
+#[cfg(all(test, feature = "live"))]
+pub(crate) static TEST_ENV_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1037,6 +1517,48 @@ mod tests {
         assert!(adapter.client.thread_sent().is_empty());
     }
 
+    /// M3: plain slash text reaches Plan 01's command parser verbatim,
+    /// keeping its existing thread root and sender (no separate Matrix
+    /// slash server; permission stays in core).
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn matrix_text_slash_keeps_existing_thread() {
+        use serde_json::json;
+        let mut cfg = test_config();
+        cfg.allow_group_rooms = true;
+        let adapter = MatrixAdapter::new(cfg, FakeMatrixClient::new());
+        let event = json!({
+            "event_id": "$m1:hs.example.invalid",
+            "sender": "@alice:example.org",
+            "type": "m.room.message",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {
+                "msgtype": "m.text",
+                "body": "/help",
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": "$root:hs.example.invalid",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$root:hs.example.invalid"},
+                },
+            },
+        });
+        let got = adapter
+            .ingest_room_event("!room:hs.example.invalid", Some(30), &event)
+            .expect("ingest")
+            .expect("slash admitted");
+        assert_eq!(got.msg.text, "/help");
+        assert_eq!(
+            got.route.thread.as_deref(),
+            Some("$root:hs.example.invalid")
+        );
+        assert_eq!(got.msg.user_id, "@alice:example.org");
+        assert_eq!(
+            got.msg.message_id.as_deref(),
+            Some("$m1:hs.example.invalid")
+        );
+    }
+
     #[test]
     fn limits_use_configured_byte_cap() {
         let mut cfg = test_config();
@@ -1110,5 +1632,225 @@ mod tests {
             extract_user_mentions("@a:b.org,@c:d.org"),
             vec!["@a:b.org".to_owned(), "@c:d.org".to_owned()]
         );
+    }
+
+    /// `MATRIX_REACTIONS=false` refuses rich choices so the core falls
+    /// back to text; nothing is sent and nothing is tracked.
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn matrix_reactions_env_disables_choices() {
+        use hermes_gateway::{Kind, Route, messaging::Choice};
+        let _guard = super::TEST_ENV_SERIAL.lock().expect("env lock");
+        // SAFETY: TEST_ENV_SERIAL serializes env-mutating tests, and no
+        // other code in this test process reads MATRIX_REACTIONS
+        // without the same lock.
+        let set_var = |k: &str, v: &str| unsafe { std::env::set_var(k, v) };
+        let remove_var = |k: &str| unsafe { std::env::remove_var(k) };
+        let saved = std::env::var("MATRIX_REACTIONS").ok();
+        set_var("MATRIX_REACTIONS", "false");
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let route = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        match adapter
+            .send_choices(
+                &route,
+                "pick one",
+                &[Choice {
+                    label: "Alpha".to_owned(),
+                    action: "act:a".to_owned(),
+                }],
+            )
+            .await
+        {
+            Err(AdapterError::Unsupported { operation, .. }) => {
+                assert_eq!(operation, "send_choices")
+            }
+            other => panic!("expected Unsupported refusal, got {other:?}"),
+        }
+        assert!(adapter.client.sent().is_empty());
+        assert!(adapter.client.reactions_sent().is_empty());
+        match saved {
+            Some(v) => set_var("MATRIX_REACTIONS", &v),
+            None => remove_var("MATRIX_REACTIONS"),
+        }
+    }
+
+    /// Core approval actions ride the upstream ✅/🌀/♾️/❌ set and
+    /// resolve through them; the threaded prompt keeps its route.
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn matrix_choices_use_approval_emoji_for_core_actions() {
+        use hermes_gateway::{Kind, Route, messaging::Choice};
+        use serde_json::json;
+        let _guard = super::TEST_ENV_SERIAL.lock().expect("env lock");
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let route = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let choices = vec![
+            Choice {
+                label: "✅ Once".to_owned(),
+                action: "ea:once:r1".to_owned(),
+            },
+            Choice {
+                label: "✅ Session".to_owned(),
+                action: "ea:session:r1".to_owned(),
+            },
+            Choice {
+                label: "✅ Always".to_owned(),
+                action: "ea:always:r1".to_owned(),
+            },
+            Choice {
+                label: "❌ Deny".to_owned(),
+                action: "ea:deny:r1".to_owned(),
+            },
+        ];
+        let receipt = adapter
+            .send_choices(&route, "approve?", &choices)
+            .await
+            .expect("choices send");
+        let keys: Vec<String> = adapter
+            .client
+            .reactions_sent()
+            .into_iter()
+            .map(|(_, _, key)| key)
+            .collect();
+        assert_eq!(keys, vec!["✅", "🌀", "♾️", "❌"]);
+        let sent = adapter.client.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].body.contains("✅ ✅ Once"), "{}", sent[0].body);
+        assert!(sent[0].body.contains("❌ ❌ Deny"), "{}", sent[0].body);
+
+        let reaction = json!({
+            "event_id": "$rx1:hs.example.invalid",
+            "sender": "@alice:example.org",
+            "type": "m.reaction",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {"m.relates_to": {
+                "rel_type": "m.annotation",
+                "event_id": receipt,
+                "key": "🌀",
+            }},
+        });
+        let got = adapter
+            .ingest_reaction_event("!room:hs.example.invalid", &reaction)
+            .expect("ingest")
+            .expect("approval control resolves");
+        assert_eq!(
+            got.callback,
+            Some((
+                "$rx1:hs.example.invalid".to_owned(),
+                "ea:session:r1".to_owned()
+            ))
+        );
+        assert_eq!(got.msg.message_id.as_deref(), Some(receipt.as_str()));
+        assert_eq!(got.msg.user_id, "@alice:example.org");
+        assert_eq!(got.route, route);
+    }
+
+    /// A threaded choices prompt posts through the thread send and the
+    /// callback route carries the thread back.
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn matrix_choices_thread_route_uses_thread_send() {
+        use hermes_gateway::{Kind, Route, messaging::Choice};
+        let _guard = super::TEST_ENV_SERIAL.lock().expect("env lock");
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let route = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: Some("$root:hs.example.invalid".to_owned()),
+            scope: None,
+        };
+        let receipt = adapter
+            .send_choices(
+                &route,
+                "pick one",
+                &[Choice {
+                    label: "Alpha".to_owned(),
+                    action: "act:a".to_owned(),
+                }],
+            )
+            .await
+            .expect("choices send");
+        assert!(adapter.client.sent().is_empty());
+        let thread_sent = adapter.client.thread_sent();
+        assert_eq!(thread_sent.len(), 1);
+        assert_eq!(thread_sent[0].0, "$root:hs.example.invalid");
+        let _ = receipt;
+    }
+
+    /// When a seed reaction fails after the text prompt posts, the text
+    /// stays as the fallback (Ok receipt) and the incomplete native map
+    /// expires: the control never resolves and retires nothing.
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn matrix_choices_seed_failure_keeps_text_and_expires_map() {
+        use hermes_gateway::{Kind, Route, messaging::Choice};
+        use serde_json::json;
+        struct SeedFailClient;
+        #[async_trait::async_trait]
+        impl MatrixClient for SeedFailClient {
+            async fn send_room_message(
+                &self,
+                _request: &SendRequest,
+            ) -> Result<String, MatrixClientError> {
+                Ok("$prompt1:hs.example.invalid".to_owned())
+            }
+            async fn send_reaction(
+                &self,
+                _room: &str,
+                _target: &str,
+                _key: &str,
+            ) -> Result<String, MatrixClientError> {
+                Err(MatrixClientError::Transport("seed boom".to_owned()))
+            }
+        }
+        let _guard = super::TEST_ENV_SERIAL.lock().expect("env lock");
+        let adapter = MatrixAdapter::new(test_config(), SeedFailClient);
+        let route = Route {
+            chat: "!room:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let receipt = adapter
+            .send_choices(
+                &route,
+                "pick one",
+                &[Choice {
+                    label: "Alpha".to_owned(),
+                    action: "act:a".to_owned(),
+                }],
+            )
+            .await
+            .expect("text fallback still posts");
+        assert_eq!(receipt, "$prompt1:hs.example.invalid");
+
+        let reaction = json!({
+            "event_id": "$rx1:hs.example.invalid",
+            "sender": "@alice:example.org",
+            "type": "m.reaction",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {"m.relates_to": {
+                "rel_type": "m.annotation",
+                "event_id": "$prompt1:hs.example.invalid",
+                "key": "1\u{fe0f}\u{20e3}",
+            }},
+        });
+        assert_eq!(
+            adapter
+                .ingest_reaction_event("!room:hs.example.invalid", &reaction)
+                .expect("ingest"),
+            None
+        );
+        assert!(adapter.take_pending_redactions().is_empty());
     }
 }

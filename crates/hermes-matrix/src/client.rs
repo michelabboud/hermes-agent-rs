@@ -101,6 +101,32 @@ pub trait MatrixClient: Send + Sync {
         ))
     }
 
+    /// Send `key` as an `m.reaction` annotation onto the `target`
+    /// event in `room`; returns the reaction event id. Default:
+    /// explicit [`MatrixClientError::Unavailable`] refusal — a client
+    /// without reaction support must say so, never silently drop the
+    /// control.
+    async fn send_reaction(
+        &self,
+        _room: &str,
+        _target: &str,
+        _key: &str,
+    ) -> Result<String, MatrixClientError> {
+        Err(MatrixClientError::Unavailable(
+            "reaction sending is not supported by this client".to_owned(),
+        ))
+    }
+
+    /// Redact the `event` (a reaction this client seeded) in `room`.
+    /// Default: explicit [`MatrixClientError::Unavailable`] refusal —
+    /// a client without redaction support must say so, never pretend
+    /// the seed is gone.
+    async fn redact_reaction(&self, _room: &str, _event: &str) -> Result<(), MatrixClientError> {
+        Err(MatrixClientError::Unavailable(
+            "reaction redaction is not supported by this client".to_owned(),
+        ))
+    }
+
     /// Current status of this client's sync loop. Default:
     /// [`SyncLoopStatus::Unsupported`] — only sync-owning clients
     /// (the live client) implement this.
@@ -138,6 +164,8 @@ pub trait MatrixClient: Send + Sync {
 pub struct FakeMatrixClient {
     sent: Mutex<Vec<SendRequest>>,
     thread_sent: Mutex<Vec<(String, SendRequest)>>,
+    reactions: Mutex<Vec<(String, String, String)>>,
+    redactions: Mutex<Vec<(String, String)>>,
     fail_next: Mutex<Vec<MatrixClientError>>,
     counter: Mutex<u64>,
 }
@@ -162,6 +190,16 @@ impl FakeMatrixClient {
     /// Every `(root, request)` thread send received so far, in order.
     pub fn thread_sent(&self) -> Vec<(String, SendRequest)> {
         self.thread_sent.lock().expect("fake client lock").clone()
+    }
+
+    /// Every `(room, target, key)` reaction send received so far.
+    pub fn reactions_sent(&self) -> Vec<(String, String, String)> {
+        self.reactions.lock().expect("fake client lock").clone()
+    }
+
+    /// Every `(room, event)` redaction received so far, in order.
+    pub fn redactions(&self) -> Vec<(String, String)> {
+        self.redactions.lock().expect("fake client lock").clone()
     }
 
     fn take_failure(&self) -> Option<MatrixClientError> {
@@ -207,6 +245,34 @@ impl MatrixClient for FakeMatrixClient {
             return Err(error);
         }
         Ok(self.mint_event_id())
+    }
+
+    async fn send_reaction(
+        &self,
+        room: &str,
+        target: &str,
+        key: &str,
+    ) -> Result<String, MatrixClientError> {
+        self.reactions.lock().expect("fake client lock").push((
+            room.to_owned(),
+            target.to_owned(),
+            key.to_owned(),
+        ));
+        if let Some(error) = self.take_failure() {
+            return Err(error);
+        }
+        Ok(self.mint_event_id())
+    }
+
+    async fn redact_reaction(&self, room: &str, event: &str) -> Result<(), MatrixClientError> {
+        self.redactions
+            .lock()
+            .expect("fake client lock")
+            .push((room.to_owned(), event.to_owned()));
+        if let Some(error) = self.take_failure() {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -258,6 +324,50 @@ mod tests {
             RoomOnly.send_thread_message(&req, "$root:x").await,
             Err(MatrixClientError::Unavailable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn default_reaction_verbs_are_explicit_unavailable() {
+        struct RoomOnly;
+        #[async_trait]
+        impl MatrixClient for RoomOnly {
+            async fn send_room_message(
+                &self,
+                _request: &SendRequest,
+            ) -> Result<String, MatrixClientError> {
+                Ok("$room-only:x".to_owned())
+            }
+        }
+        assert!(matches!(
+            RoomOnly
+                .send_reaction("!r:x", "$m:x", "1\u{fe0f}\u{20e3}")
+                .await,
+            Err(MatrixClientError::Unavailable(_))
+        ));
+        assert!(matches!(
+            RoomOnly.redact_reaction("!r:x", "$m:x").await,
+            Err(MatrixClientError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_records_reactions_and_redactions() {
+        let fake = FakeMatrixClient::new();
+        let seed = fake
+            .send_reaction("!r:x", "$m:x", "1\u{fe0f}\u{20e3}")
+            .await
+            .unwrap();
+        assert_eq!(seed, "$fake-event-1:example.invalid");
+        assert_eq!(
+            fake.reactions_sent(),
+            vec![(
+                "!r:x".to_owned(),
+                "$m:x".to_owned(),
+                "1\u{fe0f}\u{20e3}".to_owned()
+            )]
+        );
+        fake.redact_reaction("!r:x", &seed).await.unwrap();
+        assert_eq!(fake.redactions(), vec![("!r:x".to_owned(), seed)]);
     }
 
     #[tokio::test]
