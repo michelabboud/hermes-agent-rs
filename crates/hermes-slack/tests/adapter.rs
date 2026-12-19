@@ -494,6 +494,363 @@ async fn ssrf_guard_blocks_fetch_before_transport() {
     assert_eq!(fake.fetch_calls().len(), 2);
 }
 
+fn slash_live() -> hermes_slack::SlackLive {
+    hermes_slack::SlackLive {
+        mode: hermes_slack::SlackMode::Events,
+        team: "T1".to_owned(),
+        checkpoint: std::path::PathBuf::from("slack-T1.json"),
+        require_mention: true,
+        thread_require_mention: false,
+        strict_mention: false,
+        ignore_other_user_mentions: false,
+        thread_followup_silence: false,
+        disable_dms: false,
+        reply_in_thread: true,
+        dm_top_level_threads_as_sessions: true,
+        allowed_channels: Vec::new(),
+        ignored_channels: Vec::new(),
+        free_response_channels: Vec::new(),
+        require_mention_channels: Vec::new(),
+        commands: vec!["model".to_owned(), "compress".to_owned(), "help".to_owned()],
+    }
+}
+
+/// Minimal `application/x-www-form-urlencoded` encoder for the test
+/// fixtures below (unreserved chars pass through, space becomes `+`).
+fn form_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn slash_form(command: &str, text: &str, trigger_id: &str) -> String {
+    format!(
+        "team_id=T1&channel_id=C1&user_id=U1&command={}&text={}&trigger_id={}",
+        form_encode(command),
+        form_encode(text),
+        form_encode(trigger_id),
+    )
+}
+
+fn sha_hex(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn block_actions_form(trigger_id: &str, action_value: &str, prompt_ts: &str) -> String {
+    let payload = serde_json::json!({
+        "type": "block_actions",
+        "team": {"id": "T1"},
+        "user": {"id": "U1", "name": "alice"},
+        "channel": {"id": "C1", "name": "general"},
+        "trigger_id": trigger_id,
+        "message": {"ts": prompt_ts, "text": "pick one"},
+        "container": {"message_ts": prompt_ts},
+        "actions": [{"action_id": "hermes_choice", "value": action_value}],
+    });
+    format!("payload={}", form_encode(&payload.to_string()))
+}
+
+async fn next_event(adapter: &hermes_slack::SlackAdapter) -> hermes_gateway::messaging::Event {
+    tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+        .await
+        .expect("event within timeout")
+        .expect("one event")
+}
+
+/// S4: `/hermes <subcommand>` maps to its slash (private), while other
+/// text after `/hermes` is an ordinary public question. Private command
+/// replies leave through `chat.postEphemeral`; public answers through
+/// the public `chat.postMessage` path.
+#[tokio::test]
+async fn slash_hermes_maps_command_and_free_text() {
+    let fake = Arc::new(FakeTransport::new());
+    let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(slash_live());
+    adapter.set_bot_user_id("UBOT");
+
+    // `/hermes model x` is the `/model x` command: private.
+    let body = slash_form("/hermes", "model x", "trig-command-1");
+    let settled = adapter
+        .offer_form(&body)
+        .expect("slash admitted")
+        .expect("slash enqueued");
+    let event = next_event(&adapter).await;
+    assert_eq!(event.msg.text, "/model x");
+    assert_eq!(event.msg.user_id, "U1");
+    assert_eq!(event.msg.chat_id, "C1");
+    assert_eq!(
+        event.event_id,
+        format!("slash:{}", sha_hex("trig-command-1"))
+    );
+    assert!(event.addressed);
+    assert!(adapter.private_reply(&event));
+    let serialized = serde_json::to_string(&event).expect("event serializes");
+    assert!(
+        !serialized.contains("trig-command-1"),
+        "trigger id must not persist in the event: {serialized}"
+    );
+    assert!(
+        !serialized.contains("response_url"),
+        "capability URL must not persist in the event: {serialized}"
+    );
+    adapter.settled(&event.event_id, true).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), settled)
+            .await
+            .expect("settlement within timeout")
+            .expect("settlement channel open"),
+        true
+    );
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true,
+        "message_ts": "1.000100",
+    })));
+    let receipt = adapter
+        .send_for(&event, &outbound("C1", "model answer", None))
+        .await
+        .expect("private reply ok");
+    assert_eq!(receipt, "1.000100");
+
+    // `/hermes explain the code` is a free-form question: public.
+    let body = slash_form("/hermes", "explain the code", "trig-question-2");
+    let settled = adapter
+        .offer_form(&body)
+        .expect("question admitted")
+        .expect("question enqueued");
+    let event = next_event(&adapter).await;
+    assert_eq!(event.msg.text, "explain the code");
+    assert_eq!(
+        event.event_id,
+        format!("ask:{}", sha_hex("trig-question-2"))
+    );
+    assert!(!adapter.private_reply(&event));
+    adapter.settled(&event.event_id, true).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), settled)
+            .await
+            .expect("settlement within timeout")
+            .expect("settlement channel open"),
+        true
+    );
+    adapter
+        .send_for(&event, &outbound("C1", "public answer", None))
+        .await
+        .expect("public reply ok");
+
+    // Private versus public API calls: the command reply left through
+    // chat.postEphemeral scoped to the channel and the invoking actor,
+    // the question through the public post path — never the reverse.
+    let calls = fake.api_calls();
+    let ephemeral = calls
+        .iter()
+        .find(|(method, _)| method == "chat.postEphemeral")
+        .expect("one ephemeral reply");
+    assert_eq!(ephemeral.1["channel"], "C1");
+    assert_eq!(ephemeral.1["user"], "U1");
+    assert_eq!(ephemeral.1["text"], "model answer");
+    let posted = fake.posted_payloads();
+    assert!(
+        posted
+            .iter()
+            .any(|payload| payload["channel"] == "C1" && payload["text"] == "public answer"),
+        "public answer must use the public post path, got: {posted:?}"
+    );
+    assert!(
+        posted
+            .iter()
+            .all(|payload| payload["text"] != "model answer"),
+        "private command reply must never touch the public path, got: {posted:?}"
+    );
+    adapter.shutdown().await;
+}
+
+/// S4: a button click preserves the actor and the prompt receipt, and
+/// carries the opaque action token — with no trigger id or response
+/// URL stored in the event.
+#[tokio::test]
+async fn block_action_preserves_actor_and_receipt() {
+    let fake = Arc::new(FakeTransport::new());
+    let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(slash_live());
+    adapter.set_bot_user_id("UBOT");
+
+    let body = block_actions_form("trig-click-9", "ea:once:req-1", "1.000001");
+    let settled = adapter
+        .offer_form(&body)
+        .expect("click admitted")
+        .expect("click enqueued");
+    let event = next_event(&adapter).await;
+    assert_eq!(event.msg.user_id, "U1");
+    assert_eq!(event.msg.chat_id, "C1");
+    assert_eq!(event.msg.message_id.as_deref(), Some("1.000001"));
+    assert_eq!(
+        event.callback,
+        Some(("1.000001".to_owned(), "ea:once:req-1".to_owned()))
+    );
+    assert_eq!(
+        event.event_id,
+        format!("button:{}", sha_hex("trig-click-9"))
+    );
+    assert!(event.addressed);
+    let serialized = serde_json::to_string(&event).expect("event serializes");
+    assert!(
+        !serialized.contains("trig-click-9"),
+        "trigger id must not persist in the event: {serialized}"
+    );
+    assert!(
+        !serialized.contains("response_url") && !serialized.contains("response-url"),
+        "capability URL must not persist in the event: {serialized}"
+    );
+    adapter.settled(&event.event_id, true).await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), settled)
+            .await
+            .expect("settlement within timeout")
+            .expect("settlement channel open"),
+        true
+    );
+    adapter.shutdown().await;
+}
+
+fn prompt_route() -> hermes_gateway::messaging::Route {
+    hermes_gateway::messaging::Route {
+        chat: "C1".to_owned(),
+        kind: hermes_gateway::messaging::Kind::Group,
+        thread: None,
+        scope: Some("T1".to_owned()),
+    }
+}
+
+async fn wait_for_api_call(fake: &FakeTransport, method: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some((_, payload)) = fake.api_calls().into_iter().find(|(m, _)| m == method) {
+            return payload;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {method} call within timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// S4: `send_choices` posts a section plus one `hermes_choice` actions
+/// row through the sanitized block path; an authorized verdict retires
+/// the prompt with empty blocks (repeat verdicts are no-ops), while an
+/// unauthorized click gets a private refusal without a prompt mutation.
+#[tokio::test]
+async fn send_choices_posts_block_kit_and_verdict_retires() {
+    use hermes_gateway::messaging::Choice;
+
+    let fake = Arc::new(FakeTransport::new());
+    let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(slash_live());
+    adapter.set_bot_user_id("UBOT");
+
+    let choices = vec![
+        Choice {
+            label: "Approve".to_owned(),
+            action: "ea:once:req-7".to_owned(),
+        },
+        Choice {
+            label: "Deny".to_owned(),
+            action: "ea:deny:req-7".to_owned(),
+        },
+    ];
+    let receipt = adapter
+        .send_choices(&prompt_route(), "Ship it?", &choices)
+        .await
+        .expect("choices send ok");
+
+    let posted = fake.posted_payloads();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["channel"], "C1");
+    assert_eq!(posted[0]["text"], "Ship it?");
+    assert_eq!(posted[0]["blocks"][0]["type"], "section");
+    assert_eq!(posted[0]["blocks"][0]["text"]["text"], "Ship it?");
+    let elements = posted[0]["blocks"][1]["elements"]
+        .as_array()
+        .expect("actions elements");
+    assert_eq!(elements.len(), 2);
+    assert!(elements.iter().all(|e| e["action_id"] == "hermes_choice"));
+    assert_eq!(elements[0]["text"]["text"], "Approve");
+    assert_eq!(elements[0]["value"], "ea:once:req-7");
+    assert_eq!(elements[1]["value"], "ea:deny:req-7");
+
+    // An authorized click retires the prompt with empty blocks.
+    let body = block_actions_form("trig-pick-1", "ea:once:req-7", &receipt);
+    adapter
+        .offer_form(&body)
+        .expect("click admitted")
+        .expect("click enqueued");
+    let event = next_event(&adapter).await;
+    assert_eq!(event.msg.message_id.as_deref(), Some(receipt.as_str()));
+    adapter.report_verdict(&event, true);
+    let update = wait_for_api_call(&fake, "chat.update").await;
+    assert_eq!(update["channel"], "C1");
+    assert_eq!(update["ts"], receipt);
+    assert_eq!(update["blocks"], serde_json::json!([]));
+
+    // A repeat verdict for the retired prompt changes nothing.
+    let updates_before = fake
+        .api_calls()
+        .iter()
+        .filter(|(m, _)| m == "chat.update")
+        .count();
+    adapter.report_verdict(&event, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fake.api_calls()
+            .iter()
+            .filter(|(m, _)| m == "chat.update")
+            .count(),
+        updates_before,
+        "retired prompt stays retired"
+    );
+
+    // An unauthorized click gets a private refusal; the prompt keeps
+    // its controls (no chat.update for the new prompt).
+    let receipt2 = adapter
+        .send_choices(&prompt_route(), "Ship this too?", &choices)
+        .await
+        .expect("second choices send ok");
+    let body = block_actions_form("trig-pick-2", "ea:deny:req-7", &receipt2);
+    adapter
+        .offer_form(&body)
+        .expect("second click admitted")
+        .expect("second click enqueued");
+    let event2 = next_event(&adapter).await;
+    adapter.report_verdict(&event2, false);
+    let refusal = wait_for_api_call(&fake, "chat.postEphemeral").await;
+    assert_eq!(refusal["channel"], "C1");
+    assert_eq!(refusal["user"], "U1");
+    assert!(
+        !refusal["text"].as_str().unwrap_or_default().is_empty(),
+        "refusal must say something"
+    );
+    assert!(
+        fake.api_calls()
+            .iter()
+            .all(|(m, p)| m != "chat.update" || p["ts"] != receipt2),
+        "unauthorized clicks never mutate the prompt"
+    );
+    adapter.shutdown().await;
+}
+
 #[tokio::test]
 async fn adapter_is_object_safe() {
     let (adapter, _fake) = fake_adapter();
