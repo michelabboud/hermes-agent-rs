@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, Download, Event, InboundMessage, Limits,
+    AdapterCapabilities, AdapterError, ChatInfo, Download, Event, InboundMessage, Kind, Limits,
     MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, RemoteFile, Route,
 };
 use serde_json::{Value, json};
@@ -473,8 +473,82 @@ fn provider_error(env: &crate::parse::Envelope, token: &str) -> AdapterError {
     }
 }
 
-/// Shortest and longest public `@username` body Telegram issues.
-const USERNAME_LEN: std::ops::RangeInclusive<usize> = 5..=32;
+/// Shortest and longest public `@username` body: 5 to 32 characters as
+/// issued now, and the legacy handles of 4.
+const USERNAME_LEN: std::ops::RangeInclusive<usize> = 4..=32;
+
+/// Whether `chat` is a public `@username`: `@` and [`USERNAME_LEN`] ASCII
+/// letters, digits or underscores.
+fn is_username(chat: &str) -> bool {
+    chat.strip_prefix('@').is_some_and(|name| {
+        USERNAME_LEN.contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Whether `text` is written as a decimal integer: ASCII digits after an
+/// optional minus sign. It may still be out of range.
+fn is_decimal(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Read a stored delivery target: `<chat id>`, `<chat id>:<topic id>` or
+/// `@username`. Ids come out in canonical decimal form. An error never
+/// repeats the target.
+///
+/// A topic may only be given by its number. Telegram has no lookup from a
+/// topic's name to its id and this adapter keeps no such binding, so a name
+/// is refused; the chat without it would be another conversation.
+fn parse_delivery_target(target: &str) -> Result<Route, AdapterError> {
+    let target = target.trim();
+    let (chat, topic) = match target.split_once(':') {
+        Some((chat, topic)) => (chat, Some(topic)),
+        None => (target, None),
+    };
+    let route = |chat: String, kind: Kind, thread: Option<String>| Route {
+        chat,
+        kind,
+        thread,
+        scope: None,
+    };
+    if is_username(chat) {
+        return match topic {
+            None => Ok(route(chat.to_owned(), Kind::Group, None)),
+            Some(_) => Err(malformed("a delivery target @username takes no topic")),
+        };
+    }
+    let id = Some(chat)
+        .filter(|chat| is_decimal(chat))
+        .and_then(|chat| chat.parse::<i64>().ok())
+        .filter(|id| *id != 0)
+        .ok_or_else(|| {
+            malformed("the delivery target is neither a non-zero integer chat id nor an @username")
+        })?;
+    // Private chats are the only positive ids. A topic keeps its chat's
+    // kind, as in the route of an inbound message.
+    let kind = if id > 0 { Kind::Dm } else { Kind::Group };
+    let Some(topic) = topic else {
+        return Ok(route(id.to_string(), kind, None));
+    };
+    if topic.trim().is_empty() {
+        return Err(malformed("the delivery target names no topic after ':'"));
+    }
+    if topic.contains(':') {
+        return Err(malformed("the delivery target has more than one ':'"));
+    }
+    if !is_decimal(topic) {
+        return Err(malformed(
+            "the topic name of the delivery target is not bound to a topic; use the topic's number",
+        ));
+    }
+    let topic = topic
+        .parse::<i64>()
+        .ok()
+        .filter(|topic| *topic > 0)
+        .ok_or_else(|| malformed("the delivery target topic is not a positive integer"))?;
+    Ok(route(id.to_string(), kind, Some(topic.to_string())))
+}
 
 fn malformed(detail: &str) -> AdapterError {
     AdapterError::Malformed {
@@ -495,16 +569,12 @@ fn chat_id_json(chat_id: &str) -> Result<Value, AdapterError> {
             Ok(json!(n))
         };
     }
-    match chat_id.strip_prefix('@') {
-        Some(name)
-            if USERNAME_LEN.contains(&name.len())
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
-        {
-            Ok(json!(chat_id))
-        }
-        _ => Err(malformed(
+    if is_username(chat_id) {
+        Ok(json!(chat_id))
+    } else {
+        Err(malformed(
             "chat_id is neither a non-zero integer nor an @username",
-        )),
+        ))
     }
 }
 
@@ -1587,6 +1657,11 @@ impl PlatformAdapter for TelegramAdapter {
         download::fetch(self, file, max).await
     }
 
+    /// Read a stored delivery target (see [`parse_delivery_target`]).
+    fn parse_target(&self, target: &str) -> Result<Route, AdapterError> {
+        parse_delivery_target(target)
+    }
+
     /// Answer a callback query via `answerCallbackQuery`, honouring
     /// the shared flood budget through `call_with_flood`.
     async fn answer_callback(&self, id: &str, text: &str) -> Result<(), AdapterError> {
@@ -2608,6 +2683,100 @@ mod tests {
         };
         assert!(adapter.document_to(&route, &other).await.is_err());
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn cron_target_matrix() {
+        let adapter = offline_adapter();
+        for (target, chat, kind, thread) in [
+            ("-8", "-8", Kind::Group, None),
+            ("42", "42", Kind::Dm, None),
+            ("-8:7", "-8", Kind::Group, Some("7")),
+            ("42:7", "42", Kind::Dm, Some("7")),
+            (
+                " -1001234567890:1 ",
+                "-1001234567890",
+                Kind::Group,
+                Some("1"),
+            ),
+            (
+                "-9223372036854775808",
+                "-9223372036854775808",
+                Kind::Group,
+                None,
+            ),
+            ("-008:07", "-8", Kind::Group, Some("7")),
+            ("@testchannel", "@testchannel", Kind::Group, None),
+            ("@Test_9", "@Test_9", Kind::Group, None),
+            ("@1234", "@1234", Kind::Group, None),
+        ] {
+            let route = adapter.parse_target(target).expect(target);
+            assert_eq!(
+                route,
+                Route {
+                    chat: chat.to_owned(),
+                    kind,
+                    thread: thread.map(str::to_owned),
+                    scope: None,
+                },
+                "{target:?}"
+            );
+            // What is accepted here is also accepted by a send.
+            ensure_route_chat(&route.chat, chat).expect(target);
+            parse_thread_id(route.thread.as_deref()).expect(target);
+        }
+
+        let longest = format!("@{}", "a".repeat(32));
+        assert_eq!(adapter.parse_target(&longest).expect("32").chat, longest);
+        let too_long = format!("@{}", "a".repeat(33));
+        for refused in [
+            "",
+            "  ",
+            "telegram",
+            "telegram:-8",
+            "local",
+            "origin",
+            "!room:example.org",
+            "0",
+            "-0",
+            "+8",
+            "--8",
+            "-",
+            "1.5",
+            "8 9",
+            "\u{0663}",
+            "9223372036854775808",
+            "-9223372036854775809",
+            ":7",
+            "0:7",
+            "-8:",
+            "-8: ",
+            "-8:0",
+            "-8:-7",
+            "-8:+7",
+            "-8:9223372036854775808",
+            "-8:7:9",
+            "-8:7:",
+            "-8::7",
+            "@",
+            "@abc",
+            "@test-channel",
+            "@t\u{e9}stchannel",
+            "@testchannel:7",
+            "testchannel",
+            too_long.as_str(),
+        ] {
+            let result = adapter.parse_target(refused);
+            assert!(
+                matches!(result, Err(AdapterError::Malformed { .. })),
+                "{refused:?}: {result:?}"
+            );
+        }
+        // A topic label is refused by name, never dropped for its parent.
+        for label in ["42:Reports", "-8:Daily news", "42:7th"] {
+            let err = adapter.parse_target(label).expect_err(label).to_string();
+            assert!(err.contains("topic name"), "{label:?}: {err}");
+        }
     }
 
     #[test]
