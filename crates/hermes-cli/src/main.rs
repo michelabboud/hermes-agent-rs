@@ -4401,7 +4401,7 @@ struct ChatArgs {
 /// store cannot honor (`--script`, `--workdir`, `--model`, …)
 /// are deliberately not defined: clap's exit 2 on an unknown
 /// flag is the honest v1 answer. `run` fires a job now through
-/// a real agent turn (local-delivery jobs only); `edit` patches
+/// a real agent turn (local and chat delivery); `edit` patches
 /// fields through the shared update core.
 #[derive(Args, Debug)]
 struct CronArgs {
@@ -4423,7 +4423,7 @@ enum CronCommand {
     /// Delete a job
     #[command(visible_alias = "remove", alias = "rm")]
     Delete(CronIdArgs),
-    /// Fire a job now (local-delivery jobs run a real agent turn)
+    /// Fire a job now as a real agent turn (local or chat delivery)
     Run(CronRunArgs),
     /// Edit a job's fields (prompt, schedule, skills, …)
     Edit(CronEditArgs),
@@ -17860,11 +17860,11 @@ async fn run_cron(profile: &str, args: CronArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let home = paths.profile_home;
     let command = match args.command {
-        Some(CronCommand::Run(run)) => return run_cron_run(profile, &home, run).await,
+        Some(CronCommand::Run(run)) => return run_cron_run(profile, &paths, run).await,
         command => command,
     };
+    let home = paths.profile_home;
     match tokio::task::spawn_blocking(move || run_cron_command(&home, command)).await {
         Ok(code) => code,
         Err(error) => {
@@ -18157,12 +18157,16 @@ fn flatten_skill_args(values: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// `hermes cron run <id> [prompt...]`: fire a local-delivery job
-/// now through a real agent turn (approvals fail closed through
-/// the DenyPrompt gate, like oneshot). Exit 0 iff the turn
-/// succeeded; a skipped (paused/already-running) or failed run
-/// exits 1 with the job's ledger row telling the story.
-async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode {
+/// `hermes cron run <id> [prompt...]`: fire a job now through a
+/// real agent turn (approvals fail closed through the DenyPrompt
+/// gate, like oneshot). A job that reports to a chat platform runs
+/// through [`run_chat_cron_now`], every other one through the local
+/// [`execute_manual_cron_run`]; never one after the other. Exit 0
+/// iff the run succeeded, delivery included; a skipped
+/// (paused/already-running) or failed run exits 1 with the job's
+/// ledger row telling the story.
+async fn run_cron_run(profile: &str, paths: &EffectivePaths, args: CronRunArgs) -> ExitCode {
+    let home = paths.profile_home.as_path();
     let db_path = home.join("cron.db");
     if !db_path.is_file() {
         eprintln!("No scheduled jobs yet. Nothing was changed.");
@@ -18175,7 +18179,15 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
             return ExitCode::FAILURE;
         }
     };
-    let short: String = job.id.chars().take(8).collect();
+    let extra = args.prompt.join(" ");
+    let extra = if extra.trim().is_empty() {
+        None
+    } else {
+        Some(extra.as_str())
+    };
+    if hermes_daemon::platforms::registered(&job.platform) {
+        return report_cron_run(&job, run_chat_cron_now(paths, &job, extra).await);
+    }
     let resolver = HomeResolver::<ProcessEnv>::process();
     // Manual run executes one turn immediately (R6): preflight
     // credentials before the state DB opens, as the unattended
@@ -18199,13 +18211,7 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
     // interactive-child posture (unattended=false).
     let runner = cron_turn_runner_for(&ctx, 0, &ChatOverrides::default(), false)
         .expect("depth 0 always has a runner");
-    let extra = args.prompt.join(" ");
-    let extra = if extra.trim().is_empty() {
-        None
-    } else {
-        Some(extra.as_str())
-    };
-    match execute_manual_cron_run(
+    let result = execute_manual_cron_run(
         home,
         &ctx.skills_roots,
         &job,
@@ -18213,8 +18219,66 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
         "cli:cron-run",
         runner.as_ref(),
     )
-    .await
-    {
+    .await;
+    report_cron_run(&job, result)
+}
+
+/// Fire a job that reports to a chat platform, with the bot of the
+/// selected profile. The daemon's runner owns the whole run —
+/// preflight, pins, monitors, delivery and the attempt row — and
+/// this process only sends, so a gateway running beside it is not
+/// disturbed. Answers like [`execute_manual_cron_run`].
+async fn run_chat_cron_now(
+    paths: &EffectivePaths,
+    job: &hermes_cron::Job,
+    extra_prompt: Option<&str>,
+) -> Result<CronRunReport, String> {
+    use hermes_cron::ManualRunRefusal;
+    let run = hermes_daemon::chat_cron::run_manual_chat(
+        &paths.root,
+        paths.python_root.as_deref(),
+        Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture()),
+        &paths.profile_home,
+        job,
+        extra_prompt,
+        &jiff::ZonedDateTime::now(),
+    )
+    .await;
+    match run {
+        Ok(outcome) => Ok(CronRunReport {
+            job: outcome.job,
+            executed: true,
+            execution_success: outcome.success,
+            output: outcome.output.filter(|output| !output.is_empty()),
+            error: outcome.error,
+            skip_reason: None,
+        }),
+        Err(ManualRunRefusal::NotRunnable(reason)) => Ok(CronRunReport {
+            job: job.clone(),
+            executed: false,
+            execution_success: false,
+            output: None,
+            error: None,
+            skip_reason: Some(reason),
+        }),
+        Err(ManualRunRefusal::NotWired(why)) => Err(why),
+        Err(
+            ManualRunRefusal::Preflight(why)
+            | ManualRunRefusal::Blocked(why)
+            | ManualRunRefusal::Estop(why),
+        ) => Err(format!("{}. Job not run.", why.trim_end_matches('.'))),
+        // The store can also fail after the turn, so this claims neither.
+        Err(ManualRunRefusal::Store(why)) => Err(format!(
+            "The run could not be completed or recorded: {why}. \
+             Check the job's history before running it again."
+        )),
+    }
+}
+
+/// Print the result of `hermes cron run` for `job`.
+fn report_cron_run(job: &hermes_cron::Job, result: Result<CronRunReport, String>) -> ExitCode {
+    let short: String = job.id.chars().take(8).collect();
+    match result {
         Ok(report) if !report.executed => {
             eprintln!(
                 "Job {short} not run: {}. Nothing was run.",
@@ -18232,6 +18296,10 @@ async fn run_cron_run(profile: &str, home: &Path, args: CronRunArgs) -> ExitCode
             ExitCode::SUCCESS
         }
         Ok(report) => {
+            // Output that could not be delivered is still the answer.
+            if let Some(output) = &report.output {
+                println!("{output}");
+            }
             eprintln!(
                 "Job {short} run failed: {}",
                 report.error.as_deref().unwrap_or("unknown error")
@@ -32815,6 +32883,106 @@ mod tests {
             "{:?}",
             report.skip_reason
         );
+    }
+
+    /// Effective paths and a stored Telegram job of the profile `work`
+    /// under `root`. A named profile reads only its own `.env`, so the
+    /// shell running the tests cannot configure it.
+    fn work_chat_job(
+        root: &Path,
+        env: &str,
+        new: hermes_cron::NewJob,
+    ) -> (EffectivePaths, hermes_cron::Job) {
+        let home = root.join("profiles").join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".env"), env).unwrap();
+        let mut new = new;
+        new.platform = "telegram".to_owned();
+        new.target = "-9".to_owned();
+        let job = hermes_cron::CronStore::open(&home.join("cron.db"))
+            .unwrap()
+            .create_job(&new, &jiff::ZonedDateTime::now())
+            .unwrap();
+        let paths = EffectivePaths {
+            root: root.to_path_buf(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            profile_home: home,
+            python_root: None,
+        };
+        (paths, job)
+    }
+
+    fn work_attempts(paths: &EffectivePaths, job: &hermes_cron::Job) -> Vec<hermes_cron::Attempt> {
+        hermes_cron::CronStore::open(&paths.profile_home.join("cron.db"))
+            .unwrap()
+            .list_attempts(&job.id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_cron_chat_refusals_claim_nothing() {
+        let hourly = || {
+            hermes_cron::NewJob::prompt(hermes_cron::Schedule::interval(60).unwrap(), "summarize")
+        };
+        for (env, reason) in [
+            ("", "telegram is not set up for profile 'work'; job not run"),
+            ("TELEGRAM_BOT_TOKEN=222:work-bot\n", ". Job not run."),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (paths, job) = work_chat_job(dir.path(), env, hourly());
+            let refused = run_chat_cron_now(&paths, &job, None)
+                .await
+                .err()
+                .expect("refused");
+            assert!(refused.contains(reason), "{refused}");
+            assert!(work_attempts(&paths, &job).is_empty());
+        }
+
+        // A paused job is skipped, as a local one is.
+        let dir = tempfile::tempdir().unwrap();
+        let env = "TELEGRAM_BOT_TOKEN=222:work-bot\nOPENAI_API_KEY=fixture\n";
+        let (paths, job) = work_chat_job(dir.path(), env, hourly());
+        hermes_cron::CronStore::open(&paths.profile_home.join("cron.db"))
+            .unwrap()
+            .pause_job(&job.id, &jiff::ZonedDateTime::now())
+            .unwrap();
+        let report = run_chat_cron_now(&paths, &job, None).await.unwrap();
+        assert!(!report.executed);
+        assert_eq!(report.skip_reason.as_deref(), Some("job is paused"));
+        assert!(work_attempts(&paths, &job).is_empty());
+    }
+
+    /// The command takes the chat path for a chat job, and only that one:
+    /// a script with nothing to report books a single attempt, sends
+    /// nothing and leaves no local output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_cron_chat_job_runs_once_outside_the_local_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, job) = work_chat_job(
+            dir.path(),
+            "TELEGRAM_BOT_TOKEN=222:work-bot\n",
+            hermes_cron::NewJob::script_only(
+                hermes_cron::Schedule::interval(60).unwrap(),
+                "quiet.sh",
+            ),
+        );
+        let scripts = paths.profile_home.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("quiet.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let args = CronRunArgs {
+            id: job.id.clone(),
+            prompt: Vec::new(),
+        };
+
+        assert_eq!(run_cron_run("work", &paths, args).await, ExitCode::SUCCESS);
+
+        let attempts = work_attempts(&paths, &job);
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        assert_eq!(attempts[0].error, None);
+        assert!(!paths.profile_home.join("cron").join("output").exists());
+        assert!(!paths.state_db.exists(), "no local chat context is built");
     }
 
     #[test]

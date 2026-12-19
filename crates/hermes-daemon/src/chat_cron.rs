@@ -13,19 +13,28 @@
 //! goes on after them; a part that may have arrived is never sent again.
 //! The output is sent as it is: it quotes no message, shows no typing and
 //! starts no turn.
+//!
+//! [`run_manual_chat`] fires one such job from a process that is not the
+//! daemon (`hermes cron run`), through lanes it builds for itself and only
+//! sends with. A daemon running beside it keeps receiving undisturbed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hermes_agent::turn_factory::ProcessEnvSnapshot;
 use hermes_cron::{
-    CronDelivery, CronDeliveryRegistry, CronReader, Job, cron_failure_evidence, is_silent_response,
+    AgentCronRunner, CronDelivery, CronDeliveryRegistry, CronReader, CronTurnPort, Job,
+    ManualRunOutcome, ManualRunRefusal, cron_failure_evidence, is_silent_response,
 };
 use hermes_gateway::messaging::chunks;
 use hermes_gateway::{MediaMessage, MediaSource, PlatformAdapter, Route};
+use hermes_store::messaging::Mailbox;
+use jiff::ZonedDateTime;
 
+use crate::cron_ticker::{enumerate_profiles, production_port};
 use crate::delivery::{Outbox, Part};
-use crate::platforms::{Binding, Catalog, effective_home_channel};
+use crate::platforms::{Binding, Catalog, FACTORIES, Factory, collect, effective_home_channel};
 
 /// First element of the obligation id of a cron message part.
 const OBLIGATION_KIND: &str = "cron";
@@ -33,6 +42,9 @@ const OBLIGATION_KIND: &str = "cron";
 /// File name of the upload that replaces an output over a platform's part
 /// cap, as chat replies name it.
 const OUTPUT_FILE_NAME: &str = "response.md";
+
+/// Claim owner recorded for a run the operator fires by hand.
+const MANUAL_OWNER: &str = "cli:cron-run";
 
 /// The cron lane of one chat platform of one profile.
 pub struct ChatDelivery {
@@ -66,6 +78,91 @@ pub fn registry_for(c: &Catalog, out: Outbox) -> Arc<CronDeliveryRegistry> {
         )));
     }
     Arc::new(registry)
+}
+
+/// Run `job` of the profile at `home` now and deliver its output to its
+/// chat, as [`AgentCronRunner::run_manual`] does: the same preflight,
+/// model pins, monitors, receipts and attempt record as a scheduled run.
+///
+/// `home` must be one of the profiles under `root`, and that profile must
+/// run the job's platform. Otherwise the answer is
+/// [`ManualRunRefusal::NotWired`] before any model call or claim; no other
+/// profile's bot stands in.
+pub async fn run_manual_chat(
+    root: &Path,
+    python_root: Option<&Path>,
+    env: Arc<ProcessEnvSnapshot>,
+    home: &Path,
+    job: &Job,
+    extra_prompt: Option<&str>,
+    now: &ZonedDateTime,
+) -> Result<ManualRunOutcome, ManualRunRefusal> {
+    let lanes = send_only_lanes(root, python_root, &env, home, &job.platform, FACTORIES).await?;
+    let port = production_port(root, python_root, env);
+    run_through(port, lanes, home, job, extra_prompt, now).await
+}
+
+/// One manual run of `job` through `port`, reporting through `lanes`.
+async fn run_through(
+    port: Arc<dyn CronTurnPort>,
+    lanes: Arc<CronDeliveryRegistry>,
+    home: &Path,
+    job: &Job,
+    extra_prompt: Option<&str>,
+    now: &ZonedDateTime,
+) -> Result<ManualRunOutcome, ManualRunRefusal> {
+    AgentCronRunner::new(port, MANUAL_OWNER)
+        .with_delivery_registry(lanes)
+        .run_manual(home, job, extra_prompt, now)
+        .await
+}
+
+/// The delivery lanes of the profile at `home`, for a process that only
+/// sends. The bots are built by the daemon's own factories but never
+/// started, so nothing here polls or touches a webhook.
+///
+/// The mailbox is shared with a daemon that may be running, so it is
+/// neither recovered nor given the configured home channels: both belong
+/// to the process that holds the daemon lock.
+async fn send_only_lanes(
+    root: &Path,
+    python_root: Option<&Path>,
+    env: &ProcessEnvSnapshot,
+    home: &Path,
+    platform: &str,
+    factories: &'static [(&'static str, Factory)],
+) -> Result<Arc<CronDeliveryRegistry>, ManualRunRefusal> {
+    let (root, python_root) = (root.to_path_buf(), python_root.map(Path::to_path_buf));
+    let (home, env, platform) = (home.to_path_buf(), env.clone(), platform.to_owned());
+    blocking(move || {
+        let build = || {
+            let profile = enumerate_profiles(&root, python_root.as_deref())
+                .into_iter()
+                .find(|profile| profile.home == home)
+                .ok_or_else(|| not_wired(&format!("{} is not a profile home", home.display())))?;
+            let name = profile.name.clone();
+            let catalog = collect(vec![profile], &env, factories)
+                .map_err(|err| not_wired(&format!("profile '{name}' cannot send: {err}")))?
+                .into_iter()
+                .find(|catalog| catalog.bindings.contains_key(&platform))
+                .ok_or_else(|| {
+                    not_wired(&format!("{platform} is not set up for profile '{name}'"))
+                })?;
+            // Only now: a refused run leaves no mailbox behind.
+            let mailbox = Mailbox::open(&home)
+                .map_err(|err| ManualRunRefusal::Store(format!("messaging store: {err}")))?;
+            let out = Outbox::new(catalog.registry.clone(), mailbox);
+            Ok(registry_for(&catalog, out))
+        };
+        Ok(build())
+    })
+    .await
+    .map_err(ManualRunRefusal::Store)?
+}
+
+/// Refusal of a run whose output would have nowhere to go.
+fn not_wired(why: &str) -> ManualRunRefusal {
+    ManualRunRefusal::NotWired(format!("{why}; job not run, nothing changed"))
 }
 
 impl ChatDelivery {
@@ -230,27 +327,20 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use async_trait::async_trait;
-    use hermes_agent::turn_factory::ProcessEnvSnapshot;
-    use hermes_cron::{
-        Attempt, CronStore, CronTurnOverrides, CronTurnPort, Job, NewJob, Schedule,
-        WEBHOOK_PLATFORM,
-    };
+    use hermes_cron::{Attempt, CronStore, CronTurnOverrides, NewJob, Schedule, WEBHOOK_PLATFORM};
     use hermes_gateway::admission::PlatformAdmission;
     use hermes_gateway::{
         AdapterCapabilities, AdapterError, AdapterRegistry, InboundMessage, Kind, Limits,
-        MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+        OutboundMessage, ReceiptId,
     };
-    use hermes_store::messaging::Mailbox;
-    use hermes_telegram::TelegramAdapter;
-    use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+    use hermes_telegram::{TelegramAdapter, TelegramConfig};
+    use jiff::{Timestamp, tz::TimeZone};
 
     use super::*;
     use crate::cron_ticker::{CronTicker, DaemonCronTurnPort, ProfileInfo};
-    use crate::platforms::{Binding, DmRule, ReplyMode, set_live_home};
+    use crate::platforms::{Boot, DmRule, ReplyMode, set_live_home};
 
     const PLATFORM: &str = "telegram";
     const T0: i64 = 1_767_225_600;
@@ -923,6 +1013,349 @@ mod tests {
             port.preflight_with_overrides(&work, pins)
                 .await
                 .expect("its own file still serves a named profile");
+        }
+    }
+
+    /// Token of the `work` bot in the manual-run tests.
+    const WORK_TOKEN: &str = "222:work-bot";
+    /// Config key through which a test profile names its Bot API stub.
+    const STUB_API: &str = "stub_api";
+
+    /// The real Telegram factory, with its adapter aimed at the stub Bot
+    /// API the profile's config names, in the same intake mode.
+    fn stub_telegram(boot: &Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        let Some(mut binding) = crate::platforms::telegram::build(boot)? else {
+            return Ok(None);
+        };
+        let secret = |key: &str| boot.secrets.get(key).map(str::to_owned);
+        let mut config = TelegramConfig::new(secret("TELEGRAM_BOT_TOKEN").unwrap())
+            .with_base_url(boot.config[STUB_API].as_str().expect("a stub API"))
+            .with_intake(secret("TELEGRAM_WEBHOOK_URL"), false, Vec::new());
+        if let Some(hook) = secret("TELEGRAM_WEBHOOK_SECRET") {
+            config = config.with_webhook_secret(hook);
+        }
+        binding.adapter = Arc::new(TelegramAdapter::new(config).unwrap());
+        Ok(Some(binding))
+    }
+
+    const STUB_FACTORIES: &[(&str, Factory)] = &[(PLATFORM, stub_telegram)];
+
+    /// A Bot API that answers every call with `answer` and records its
+    /// path and body.
+    struct Api {
+        url: String,
+        calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+
+    impl Api {
+        async fn answering(answer: serde_json::Value) -> Self {
+            let calls: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
+            let seen = calls.clone();
+            let app = axum::Router::new().fallback(
+                move |uri: axum::http::Uri, axum::Json(body): axum::Json<serde_json::Value>| {
+                    seen.lock().unwrap().push((uri.path().to_owned(), body));
+                    std::future::ready(axum::Json(answer.clone()))
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { url, calls }
+        }
+
+        async fn ok() -> Self {
+            Self::answering(serde_json::json!({"ok": true, "result": {"message_id": 7}})).await
+        }
+
+        fn calls(&self) -> Vec<(String, serde_json::Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.calls().into_iter().map(|(path, _)| path).collect()
+        }
+    }
+
+    /// Port that records the prompt of every turn it runs.
+    #[derive(Default)]
+    struct Turns(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl CronTurnPort for Turns {
+        async fn assemble(
+            &self,
+            _home: &Path,
+            job: &Job,
+            extra: Option<&str>,
+        ) -> Result<String, String> {
+            Ok(format!("{}|{}", job.payload, extra.unwrap_or("-")))
+        }
+        async fn run_turn(
+            &self,
+            _home: &Path,
+            _session_id: &str,
+            prompt: &str,
+        ) -> Result<String, String> {
+            self.0.lock().unwrap().push(prompt.to_owned());
+            Ok("the report".to_owned())
+        }
+    }
+
+    impl Root {
+        /// Write the `.env` of profile `name` and point its config at `api`.
+        fn configure(&self, name: &str, api: &str, env: &str) {
+            let home = self.home(name);
+            std::fs::write(home.join(".env"), env).unwrap();
+            std::fs::write(home.join("config.yaml"), format!("{STUB_API}: {api}\n")).unwrap();
+        }
+
+        fn attempts(&self, name: &str, job: &Job) -> Vec<Attempt> {
+            CronStore::open(&self.home(name).join("cron.db"))
+                .unwrap()
+                .list_attempts(&job.id)
+                .unwrap()
+        }
+
+        /// A manual run of `job` from the profile at `home`, over the stub
+        /// Bot API and `turns`.
+        async fn run(
+            &self,
+            home: &Path,
+            job: &Job,
+            extra: Option<&str>,
+            turns: &Arc<Turns>,
+        ) -> Result<ManualRunOutcome, ManualRunRefusal> {
+            let env = ProcessEnvSnapshot::default();
+            let root = self.home("default");
+            let lanes =
+                send_only_lanes(&root, None, &env, home, &job.platform, STUB_FACTORIES).await?;
+            run_through(turns.clone(), lanes, home, job, extra, &at(T0 + 5)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_chat() {
+        let root = Root::new();
+        let api = Api::ok().await;
+        root.configure(
+            "default",
+            &api.url,
+            "TELEGRAM_BOT_TOKEN=111:main-bot\nTELEGRAM_HOME_CHANNEL=-1\n",
+        );
+        root.configure(
+            "work",
+            &api.url,
+            &format!(
+                "TELEGRAM_BOT_TOKEN={WORK_TOKEN}\nTELEGRAM_HOME_CHANNEL=-2\n\
+                 TELEGRAM_HOME_CHANNEL_THREAD_ID=9\n"
+            ),
+        );
+        let job = root.job("work", PLATFORM, "");
+        let turns = Arc::new(Turns::default());
+
+        let outcome = root
+            .run(&root.home("work"), &job, Some("be brief"), &turns)
+            .await
+            .unwrap();
+
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(outcome.output.as_deref(), Some("the report"));
+        assert_eq!(outcome.delivery_file, None, "nothing is filed locally");
+        assert_eq!(*turns.0.lock().unwrap(), ["due job|be brief"]);
+        let calls = api.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let (path, body) = &calls[0];
+        assert_eq!(path, &format!("/bot{WORK_TOKEN}/sendMessage"));
+        assert_eq!(body["text"], "the report");
+        assert_eq!(body["message_thread_id"], 9);
+        assert_eq!(
+            body["chat_id"].to_string().trim_matches('"'),
+            "-2",
+            "{body}"
+        );
+        let attempt = root.only_attempt("work", &job);
+        assert_eq!(attempt.status, "delivered", "{:?}", attempt.error);
+        assert_eq!(attempt.receipt_id.as_deref(), Some(r#"["7"]"#));
+        assert_eq!(attempt.id, outcome.attempt_id);
+    }
+
+    /// A delivery the provider refuses is the result of the one run.
+    #[tokio::test]
+    async fn manual_chat_failed_delivery_runs_once() {
+        let root = Root::new();
+        let api = Api::answering(serde_json::json!({
+            "ok": false, "error_code": 403, "description": "Forbidden: bot was kicked"
+        }))
+        .await;
+        root.configure(
+            "work",
+            &api.url,
+            &format!("TELEGRAM_BOT_TOKEN={WORK_TOKEN}\n"),
+        );
+        let job = root.job("work", PLATFORM, "-9");
+        let turns = Arc::new(Turns::default());
+
+        let outcome = root
+            .run(&root.home("work"), &job, None, &turns)
+            .await
+            .unwrap();
+
+        assert!(!outcome.success);
+        let error = outcome.error.expect("the reason is returned");
+        assert!(error.contains("bot was kicked"), "{error}");
+        assert!(!error.contains(WORK_TOKEN), "{error}");
+        assert_eq!(turns.0.lock().unwrap().len(), 1);
+        assert_eq!(api.calls().len(), 1);
+        assert_eq!(root.only_attempt("work", &job).status, "failed");
+        assert!(!root.home("work").join("cron").join("output").exists());
+    }
+
+    #[tokio::test]
+    async fn manual_chat_unconfigured() {
+        let root = Root::new();
+        let api = Api::ok().await;
+        let main_env = "TELEGRAM_BOT_TOKEN=111:main-bot\nTELEGRAM_HOME_CHANNEL=-1\n";
+        root.configure("default", &api.url, main_env);
+        let work = root.home("work");
+        let job = root.job("work", PLATFORM, "-9");
+        let turns = Arc::new(Turns::default());
+        let token = format!("TELEGRAM_BOT_TOKEN={WORK_TOKEN}\n");
+
+        for (case, env, config) in [
+            ("no bot", "", String::new()),
+            (
+                "disabled",
+                token.as_str(),
+                "platforms:\n  telegram:\n    enabled: false\n".to_owned(),
+            ),
+            (
+                "a malformed token",
+                "TELEGRAM_BOT_TOKEN=s3cret\n",
+                String::new(),
+            ),
+            ("an unreadable config", token.as_str(), "a: [".to_owned()),
+        ] {
+            std::fs::write(work.join(".env"), env).unwrap();
+            std::fs::write(work.join("config.yaml"), config).unwrap();
+            let refusal = root.run(&work, &job, None, &turns).await.unwrap_err();
+            let ManualRunRefusal::NotWired(why) = refusal else {
+                panic!("{case}: {refusal:?}");
+            };
+            assert!(why.contains("'work'"), "{case}: {why}");
+            assert!(!why.contains("s3cret"), "{case}: {why}");
+        }
+
+        // A home that is no profile here never borrows the default bot.
+        let gone = root.home("gone");
+        let stranger = tempfile::tempdir().unwrap();
+        for home in [gone.as_path(), stranger.path()] {
+            let refusal = root.run(home, &job, None, &turns).await.unwrap_err();
+            assert!(
+                matches!(refusal, ManualRunRefusal::NotWired(_)),
+                "{refusal:?}"
+            );
+        }
+        assert!(!gone.exists());
+
+        // Other lanes are not this one's to run.
+        root.configure("work", &api.url, &token);
+        for platform in ["local", WEBHOOK_PLATFORM] {
+            let other = root.job("work", platform, "");
+            let refusal = root.run(&work, &other, None, &turns).await.unwrap_err();
+            assert!(
+                matches!(refusal, ManualRunRefusal::NotWired(_)),
+                "{refusal:?}"
+            );
+            assert!(root.attempts("work", &other).is_empty());
+        }
+
+        assert!(turns.0.lock().unwrap().is_empty(), "no model call");
+        assert!(api.calls().is_empty(), "{:?}", api.paths());
+        assert!(root.attempts("work", &job).is_empty(), "nothing is claimed");
+        assert!(!work.join("messaging.db").exists(), "nothing is created");
+    }
+
+    /// The production entry point: the bot is checked before the provider
+    /// key, and neither comes from the default profile's environment.
+    #[tokio::test]
+    async fn manual_chat_production_refusals_claim_nothing() {
+        let root = Root::new();
+        let work = root.home("work");
+        let job = root.job("work", PLATFORM, "-9");
+        let env = Arc::new(ProcessEnvSnapshot::from_vars([
+            ("TELEGRAM_BOT_TOKEN", "111:main-bot"),
+            ("OPENAI_API_KEY", "default-only-process-key"),
+        ]));
+        let now = at(T0 + 5);
+        let run = || run_manual_chat(root.dir.path(), None, env.clone(), &work, &job, None, &now);
+
+        let refusal = run().await.unwrap_err();
+        assert!(
+            matches!(refusal, ManualRunRefusal::NotWired(_)),
+            "{refusal:?}"
+        );
+
+        std::fs::write(
+            work.join(".env"),
+            format!("TELEGRAM_BOT_TOKEN={WORK_TOKEN}\n"),
+        )
+        .unwrap();
+        let refusal = run().await.unwrap_err();
+        let ManualRunRefusal::Preflight(why) = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert!(why.contains("OPENAI_API_KEY"), "{why}");
+        assert!(root.attempts("work", &job).is_empty());
+    }
+
+    /// Beside a running daemon a manual run only sends: how the bot takes
+    /// updates and what the mailbox holds stay as the daemon left them.
+    #[tokio::test]
+    async fn manual_chat_no_poll() {
+        for intake in [
+            "",
+            "TELEGRAM_WEBHOOK_URL=https://hooks.example/webhooks/telegram/work\n\
+             TELEGRAM_WEBHOOK_SECRET=hook-secret\n",
+        ] {
+            let root = Root::new();
+            let api = Api::ok().await;
+            let work = root.home("work");
+            root.configure(
+                "work",
+                &api.url,
+                &format!("TELEGRAM_BOT_TOKEN={WORK_TOKEN}\nTELEGRAM_HOME_CHANNEL=-2\n{intake}"),
+            );
+            // The daemon is sending something, and `/sethome` moved the home.
+            let mailbox = Mailbox::open(&work).unwrap();
+            assert!(mailbox.reserve("in flight", T0).unwrap());
+            set_live_home(&mailbox, PLATFORM, "222", Some(&route("-5", None))).unwrap();
+            let job = root.job("work", PLATFORM, "");
+
+            let outcome = root
+                .run(&work, &job, None, &Arc::new(Turns::default()))
+                .await
+                .unwrap();
+            assert!(outcome.success, "{:?}", outcome.error);
+
+            // Neither getUpdates, setWebhook, deleteWebhook nor getMe.
+            assert_eq!(
+                api.paths(),
+                [format!("/bot{WORK_TOKEN}/sendMessage")],
+                "{intake:?}"
+            );
+            assert_eq!(
+                api.calls()[0].1["chat_id"].to_string().trim_matches('"'),
+                "-5"
+            );
+            assert_eq!(
+                mailbox.send_state("in flight").unwrap(),
+                Some(("sending".to_owned(), None)),
+                "the daemon's own send is not recovered under it"
+            );
+            assert_eq!(
+                effective_home_channel(&mailbox, PLATFORM, "222", None).unwrap(),
+                Some(route("-5", None))
+            );
         }
     }
 }
