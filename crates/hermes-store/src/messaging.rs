@@ -4,7 +4,8 @@
 //! for the long `state.db` writer lock. It holds the six tables of the
 //! messaging contract (`routes`, `history`, `inbox`, `sends`, `homes`,
 //! `grants`); this module carries the inbox and route verbs, the
-//! delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
+//! steering verbs (`mark_steering`, `defer`), the once-only control
+//! claim (`claim_control`), the delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
 //! `recover`, the route-scoped model and settings, the per-platform
 //! homes, the compare-and-set `adopt`, and the exact-call approval
 //! grants (`grant`, `granted`), keyed by a call fingerprint, never the
@@ -74,8 +75,11 @@ const ID_ARITY: usize = 4;
 
 const STATE_WAITING: &str = "waiting";
 const STATE_RUNNING: &str = "running";
-/// States [`Mailbox::finish`] may move a running row to.
-const FINAL_STATES: [&str; 3] = ["done", "failed", "cancelled"];
+/// An input handed to the turn already running, not yet settled.
+const STATE_STEERING: &str = "steering";
+const STATE_DONE: &str = "done";
+/// States [`Mailbox::finish`] may move a running or steering row to.
+const FINAL_STATES: [&str; 3] = [STATE_DONE, "failed", "cancelled"];
 
 const STATE_UNCERTAIN: &str = "uncertain";
 
@@ -187,11 +191,7 @@ impl Mailbox {
                 body.len()
             )));
         }
-        if now < 0 {
-            return Err(invalid(format!(
-                "mailbox timestamp {now} is negative; expected UTC seconds"
-            )));
-        }
+        validate_now(now)?;
         self.write(|tx| {
             let seen = tx
                 .query_row("SELECT 1 FROM inbox WHERE id = ?1", [id], |_| Ok(()))
@@ -263,8 +263,67 @@ impl Mailbox {
         })
     }
 
-    /// Settle a running row as `done`, `failed` or `cancelled`, dropping
-    /// its body. Exactly one running row must match `seq`.
+    /// Claim the one right to act on control event `id` (I) of K, such as
+    /// `/stop`.
+    ///
+    /// `true` when this call inserted the claim, a row that is terminal
+    /// from the start and has no body; `false` when I was already accepted,
+    /// as a control or as a message, so a redelivered control never acts
+    /// twice, across restarts. It ignores capacity: a full queue must not
+    /// block a stop. `now` is integer UTC seconds.
+    pub fn claim_control(&self, k: &str, id: &str, now: i64) -> StoreResult<bool> {
+        validate_composite("key", k, KEY_ARITY)?;
+        validate_composite("id", id, ID_ARITY)?;
+        validate_now(now)?;
+        self.write(|tx| {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO inbox(id, k, body, state, ts) \
+                 VALUES (?1, ?2, NULL, ?3, ?4)",
+                params![id, k, STATE_DONE, now],
+            )?;
+            Ok(inserted == 1)
+        })
+    }
+
+    /// Move exactly the waiting row `seq` to steering, before its text is
+    /// handed to the running turn.
+    ///
+    /// A steering row is never taken as a turn of its own. It ends by
+    /// [`Mailbox::finish`] (the turn consumed it) or [`Mailbox::defer`] (it
+    /// did not); after a crash [`Mailbox::recover`] makes it uncertain. A
+    /// row that is not waiting is a [`ContractsError::Conflict`].
+    pub fn mark_steering(&self, seq: i64) -> StoreResult<()> {
+        self.transition(seq, STATE_WAITING, STATE_STEERING)
+    }
+
+    /// Return an unconsumed steering row to waiting. It keeps its `seq`,
+    /// so it runs ahead of everything that arrived after it. A row that is
+    /// not steering is a [`ContractsError::Conflict`]. Capacity is not
+    /// rechecked: an accepted message is never dropped.
+    pub fn defer(&self, seq: i64) -> StoreResult<()> {
+        self.transition(seq, STATE_STEERING, STATE_WAITING)
+    }
+
+    /// Move row `seq` from state `from` to `to`, keeping its body.
+    fn transition(&self, seq: i64, from: &str, to: &str) -> StoreResult<()> {
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE inbox SET state = ?1 WHERE seq = ?2 AND state = ?3",
+                params![to, seq, from],
+            )?;
+            if updated != 1 {
+                return Err(StoreError::Contracts(ContractsError::Conflict(format!(
+                    "mailbox row {seq} is not {from} ({updated} rows matched); \
+                     it cannot move to {to}"
+                ))));
+            }
+            Ok(())
+        })
+    }
+
+    /// Settle a running or steering row as `done`, `failed` or
+    /// `cancelled`, dropping its body. Exactly one such row must match
+    /// `seq`.
     pub fn finish(&self, seq: i64, state: &str) -> StoreResult<()> {
         if !FINAL_STATES.contains(&state) {
             return Err(invalid(format!(
@@ -273,13 +332,14 @@ impl Mailbox {
         }
         self.write(|tx| {
             let updated = tx.execute(
-                "UPDATE inbox SET state = ?1, body = NULL WHERE seq = ?2 AND state = ?3",
-                params![state, seq, STATE_RUNNING],
+                "UPDATE inbox SET state = ?1, body = NULL \
+                 WHERE seq = ?2 AND state IN (?3, ?4)",
+                params![state, seq, STATE_RUNNING, STATE_STEERING],
             )?;
             if updated != 1 {
                 return Err(StoreError::Contracts(ContractsError::Conflict(format!(
-                    "mailbox row {seq} is not running ({updated} rows matched); \
-                     finish requires exactly one running row"
+                    "mailbox row {seq} is not running or steering ({updated} rows \
+                     matched); finish requires exactly one such row"
                 ))));
             }
             Ok(())
@@ -337,11 +397,7 @@ impl Mailbox {
     /// restarts. `now` is integer UTC seconds.
     pub fn reserve(&self, id: &str, now: i64) -> StoreResult<bool> {
         validate_token("send id", id, MAX_KEY_BYTES)?;
-        if now < 0 {
-            return Err(invalid(format!(
-                "mailbox timestamp {now} is negative; expected UTC seconds"
-            )));
-        }
+        validate_now(now)?;
         self.write(|tx| {
             let inserted = tx.execute(
                 "INSERT INTO sends(id, state, ts) VALUES (?1, ?2, ?3) \
@@ -407,8 +463,9 @@ impl Mailbox {
     /// Startup recovery: make every interrupted row honest and return the
     /// keys that still have work.
     ///
-    /// Running inbox rows become `uncertain` (their bodies are kept as
-    /// evidence for the operator; a turn is never replayed), `sending`
+    /// Running and steering inbox rows become `uncertain` (their bodies are
+    /// kept as evidence for the operator; a turn is never replayed, nor an
+    /// input a turn may already have read), `sending`
     /// claims become `uncertain` (a remote send may have landed before the
     /// crash, so its receipt is unknowable; success is never synthesized
     /// and no tool is run to repair it), waiting rows are untouched, and
@@ -420,8 +477,8 @@ impl Mailbox {
     pub fn recover(&self) -> StoreResult<Vec<String>> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE inbox SET state = ?1 WHERE state = ?2",
-                params![STATE_UNCERTAIN, STATE_RUNNING],
+                "UPDATE inbox SET state = ?1 WHERE state IN (?2, ?3)",
+                params![STATE_UNCERTAIN, STATE_RUNNING, STATE_STEERING],
             )?;
             tx.execute(
                 "UPDATE sends SET state = ?1 WHERE state = ?2",
@@ -649,6 +706,16 @@ fn validate_token(label: &str, value: &str, max: usize) -> StoreResult<()> {
     if value.chars().any(char::is_control) {
         return Err(invalid(format!(
             "mailbox {label} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Require `now` to be UTC seconds at or after the epoch.
+fn validate_now(now: i64) -> StoreResult<()> {
+    if now < 0 {
+        return Err(invalid(format!(
+            "mailbox timestamp {now} is negative; expected UTC seconds"
         )));
     }
     Ok(())
@@ -1600,5 +1667,159 @@ mod tests {
         let missing = home.path().join("no-such-profile");
         assert!(Mailbox::open(&missing).is_err());
         assert!(!missing.exists());
+    }
+
+    fn states(mailbox: &Mailbox) -> Vec<(i64, String, bool)> {
+        inspect(mailbox.path())
+            .prepare("SELECT seq, state, body IS NULL FROM inbox ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn admitted(mailbox: &Mailbox, key: &str, event: &str) -> i64 {
+        match mailbox.enqueue(key, &i(event), &queued(1), 100).unwrap() {
+            Claim::New(seq) => seq,
+            other => panic!("{event}: expected New, got {other:?}"),
+        }
+    }
+
+    fn is_conflict<T: std::fmt::Debug>(result: StoreResult<T>) -> bool {
+        matches!(
+            result,
+            Err(StoreError::Contracts(ContractsError::Conflict(_)))
+        )
+    }
+
+    #[test]
+    fn claim_control_acts_once_across_racers_and_reopen() {
+        const RACERS: usize = 8;
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let barrier = Arc::new(Barrier::new(RACERS));
+        let handles: Vec<_> = (0..RACERS)
+            .map(|_| {
+                let (mailbox, barrier) = (mailbox.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    mailbox.claim_control(&k("42"), &i("stop"), 100).unwrap()
+                })
+            })
+            .collect();
+        let won = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(won, 1, "one delivery of a control event may act");
+        let reopened = Mailbox::open(home.path()).unwrap();
+        assert!(!reopened.claim_control(&k("42"), &i("stop"), 200).unwrap());
+
+        // The row is terminal and bodiless: never taken, never recovered.
+        let rows = states(&mailbox);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].1.as_str(), rows[0].2), ("done", true));
+        assert_eq!(mailbox.take(&k("42")).unwrap(), None);
+        assert!(mailbox.recover().unwrap().is_empty());
+        assert_eq!(states(&mailbox), rows);
+    }
+
+    #[test]
+    fn claim_control_shares_ids_with_messages_and_checks_inputs() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        admitted(&mailbox, &k("42"), "e1");
+        // An id accepted as a message is never also a control, and back.
+        assert!(!mailbox.claim_control(&k("42"), &i("e1"), 100).unwrap());
+        assert!(mailbox.claim_control(&k("42"), &i("stop"), 100).unwrap());
+        assert_eq!(
+            mailbox
+                .enqueue(&k("42"), &i("stop"), &queued(1), 101)
+                .unwrap(),
+            Claim::Duplicate
+        );
+        let before = states(&mailbox);
+        assert!(mailbox.claim_control("[]", &i("x"), 1).is_err());
+        assert!(mailbox.claim_control(&k("42"), "x", 1).is_err());
+        assert!(mailbox.claim_control(&k("42"), &i("x"), -1).is_err());
+        assert_eq!(states(&mailbox), before, "refused claims write nothing");
+
+        // A full queue never blocks a control.
+        for n in 0..MAILBOX_CAPACITY {
+            admitted(&mailbox, &k("7"), &format!("f{n}"));
+        }
+        assert!(mailbox.claim_control(&k("7"), &i("stop7"), 100).unwrap());
+    }
+
+    #[test]
+    fn steering_moves_only_a_waiting_row_and_defers_in_order() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let running = admitted(&mailbox, &key, "e1");
+        let steer = admitted(&mailbox, &key, "e2");
+        let later = admitted(&mailbox, &key, "e3");
+        assert_eq!(mailbox.take(&key).unwrap().unwrap().0, running);
+
+        assert!(is_conflict(mailbox.mark_steering(running)), "not waiting");
+        assert!(is_conflict(mailbox.mark_steering(9_999)));
+        assert!(is_conflict(mailbox.defer(steer)), "not steering");
+        mailbox.mark_steering(steer).unwrap();
+        assert!(is_conflict(mailbox.mark_steering(steer)), "moves once");
+        assert_eq!(
+            states(&mailbox),
+            vec![
+                (running, "running".to_owned(), false),
+                (steer, "steering".to_owned(), false),
+                (later, "waiting".to_owned(), false),
+            ],
+            "only its own seq moved"
+        );
+
+        // Unconsumed: back in its original place, ahead of later arrivals.
+        mailbox.defer(steer).unwrap();
+        assert!(is_conflict(mailbox.defer(steer)));
+        assert!(is_conflict(mailbox.defer(running)));
+        mailbox.finish(running, "done").unwrap();
+        let (seq, body) = mailbox.take(&key).unwrap().unwrap();
+        assert_eq!((seq, body), (steer, queued(1)));
+    }
+
+    #[test]
+    fn steering_finishes_once_and_drops_its_body() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let steer = admitted(&mailbox, &k("42"), "e1");
+        assert!(is_conflict(mailbox.finish(steer, "done")), "still waiting");
+        mailbox.mark_steering(steer).unwrap();
+        mailbox.finish(steer, "done").unwrap();
+        assert_eq!(states(&mailbox), vec![(steer, "done".to_owned(), true)]);
+        assert!(is_conflict(mailbox.finish(steer, "done")));
+        assert!(is_conflict(mailbox.defer(steer)), "consumed is final");
+    }
+
+    #[test]
+    fn recover_makes_steering_uncertain_never_waiting() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let steer = admitted(&mailbox, &k("42"), "e1");
+        mailbox.mark_steering(steer).unwrap();
+        let reopened = Mailbox::open(home.path()).unwrap();
+        assert!(reopened.recover().unwrap().is_empty(), "nothing to replay");
+        assert_eq!(
+            states(&reopened),
+            vec![(steer, "uncertain".to_owned(), false)],
+            "the body stays as evidence"
+        );
+        assert_eq!(reopened.take(&k("42")).unwrap(), None);
+        assert!(is_conflict(reopened.defer(steer)));
+        assert_eq!(
+            reopened
+                .enqueue(&k("42"), &i("e1"), &queued(1), 200)
+                .unwrap(),
+            Claim::Duplicate
+        );
     }
 }
