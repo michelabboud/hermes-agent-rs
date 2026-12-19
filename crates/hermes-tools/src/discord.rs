@@ -1,7 +1,8 @@
-//! `discord` and `discord_admin` read tools: Discord server introspection
-//! over the REST transport, ported from Python `tools/discord_tool.py`.
+//! `discord` and `discord_admin` tools: Discord server introspection,
+//! moderation and management over the REST transport, ported from Python
+//! `tools/discord_tool.py`.
 //!
-//! T1 covers the read actions only (mutations arrive in T2): each row of
+//! T1 covers the nine read actions and T2 the six mutations: each row of
 //! the Interfaces action table becomes a manifest entry with its required
 //! parameters and description, and the JSON schema exposes the `action`
 //! enum filtered by tool membership, the `members_intent` capability and
@@ -11,34 +12,42 @@
 //! Dispatch repeats every validation before forming a request path: tool
 //! membership, the explicit allowlist, the members intent, required
 //! parameters in manifest order, snowflake shape, and the operator guild
-//! / channel scope. Denied calls never touch the transport. Successful
-//! reads return the projected narrow shapes from [`results`] with the
-//! scope filter applied first.
+//! / channel scope (plus the role scope and thread field checks for
+//! mutations). Denied calls never touch the transport. Successful reads
+//! return the projected narrow shapes from [`results`] with the scope
+//! filter applied first; mutations shape their own fixed success
+//! envelopes in this module and never route provider JSON through
+//! [`results::project`].
 //!
 //! Security: invalid id values are never echoed, provider error bodies
 //! are never surfaced (403s map to the fixed Python guidance without the
 //! raw body), and no credential or URL input exists — the transport owns
-//! auth. Reads are parallel-safe like upstream's read-only web tools.
+//! auth. Both tools register sequential (`parallel_safe=false`) because
+//! mixed reads and writes share a single tool name.
 
 pub mod results;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use hermes_contracts::{ContractsResult, ToolSpec};
+use hermes_contracts::{ContractsResult, ToolCall, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::registry::{HermesToolRegistry, RegistrationOptions, handler_fn, register_many_atomic};
 use hermes_discord::transport::encode_query;
-use hermes_discord::{BucketPacer, ReqwestTransport, RestOutcome, RestTransport, request_paced};
+use hermes_discord::{
+    BucketPacer, ReqwestTransport, RestOutcome, RestTransport, VALID_THREAD_AUTO_ARCHIVE_MINUTES,
+    create_thread_payload, request_paced,
+};
 
-/// Which model tool a call targets: `discord` (core participation reads)
-/// or `discord_admin` (server management reads).
+/// Which model tool a call targets: `discord` (core participation) or
+/// `discord_admin` (server management).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiscordTool {
-    /// Core read tool: `fetch_messages`, `search_members`.
+    /// Core tool: message/member reads plus thread creation.
     Core,
-    /// Admin read tool: guild/server/channel/role/member reads.
+    /// Admin tool: guild/server/channel/role/member reads plus pins,
+    /// message deletion and role management.
     Admin,
 }
 
@@ -51,8 +60,8 @@ impl DiscordTool {
         }
     }
 
-    /// Whether `action` belongs to this tool's read set.
-    fn owns(self, action: &ReadAction) -> bool {
+    /// Whether `action` belongs to this tool's read or mutation set.
+    fn owns(self, action: &Action) -> bool {
         action.core == (self == DiscordTool::Core)
     }
 }
@@ -75,8 +84,8 @@ pub struct DiscordScope {
     pub members_intent: bool,
 }
 
-/// One row of the Interfaces read-action table.
-struct ReadAction {
+/// One row of the Interfaces action table, shared by reads and mutations.
+struct Action {
     /// Action name as it appears in the schema enum.
     name: &'static str,
     /// Required parameters, in manifest (error-message) order.
@@ -93,8 +102,8 @@ struct ReadAction {
 
 /// Read actions in Interfaces table order (single source of truth for
 /// schema order, dispatch membership and required-parameter order).
-const READ_ACTIONS: &[ReadAction] = &[
-    ReadAction {
+const READ_ACTIONS: &[Action] = &[
+    Action {
         name: "list_guilds",
         required: &[],
         signature: "()",
@@ -102,7 +111,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: false,
         members_intent: false,
     },
-    ReadAction {
+    Action {
         name: "server_info",
         required: &["guild_id"],
         signature: "(guild_id)",
@@ -110,7 +119,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: false,
         members_intent: false,
     },
-    ReadAction {
+    Action {
         name: "list_channels",
         required: &["guild_id"],
         signature: "(guild_id)",
@@ -118,7 +127,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: false,
         members_intent: false,
     },
-    ReadAction {
+    Action {
         name: "channel_info",
         required: &["channel_id"],
         signature: "(channel_id)",
@@ -126,7 +135,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: false,
         members_intent: false,
     },
-    ReadAction {
+    Action {
         name: "list_roles",
         required: &["guild_id"],
         signature: "(guild_id)",
@@ -134,7 +143,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: false,
         members_intent: false,
     },
-    ReadAction {
+    Action {
         name: "member_info",
         required: &["guild_id", "user_id"],
         signature: "(guild_id, user_id)",
@@ -142,7 +151,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: false,
         members_intent: true,
     },
-    ReadAction {
+    Action {
         name: "search_members",
         required: &["guild_id", "query"],
         signature: "(guild_id, query)",
@@ -150,7 +159,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: true,
         members_intent: true,
     },
-    ReadAction {
+    Action {
         name: "fetch_messages",
         required: &["channel_id"],
         signature: "(channel_id)",
@@ -158,7 +167,7 @@ const READ_ACTIONS: &[ReadAction] = &[
         core: true,
         members_intent: false,
     },
-    ReadAction {
+    Action {
         name: "list_pins",
         required: &["channel_id"],
         signature: "(channel_id)",
@@ -167,6 +176,67 @@ const READ_ACTIONS: &[ReadAction] = &[
         members_intent: false,
     },
 ];
+
+/// Mutation actions in Interfaces table order, appended after the reads
+/// in the schema enum exactly like Python's `_ACTION_MANIFEST`.
+/// `create_thread` is the core participation write; the pin/delete/role
+/// actions belong to the admin tool. None is members-intent gated.
+const MUT_ACTIONS: &[Action] = &[
+    Action {
+        name: "pin_message",
+        required: &["channel_id", "message_id"],
+        signature: "(channel_id, message_id)",
+        description: "pin a message",
+        core: false,
+        members_intent: false,
+    },
+    Action {
+        name: "unpin_message",
+        required: &["channel_id", "message_id"],
+        signature: "(channel_id, message_id)",
+        description: "unpin a message",
+        core: false,
+        members_intent: false,
+    },
+    Action {
+        name: "delete_message",
+        required: &["channel_id", "message_id"],
+        signature: "(channel_id, message_id)",
+        description: "delete a message",
+        core: false,
+        members_intent: false,
+    },
+    Action {
+        name: "create_thread",
+        required: &["channel_id", "name"],
+        signature: "(channel_id, name)",
+        description: "create a public thread; optional message_id anchor",
+        core: true,
+        members_intent: false,
+    },
+    Action {
+        name: "add_role",
+        required: &["guild_id", "user_id", "role_id"],
+        signature: "(guild_id, user_id, role_id)",
+        description: "assign a role",
+        core: false,
+        members_intent: false,
+    },
+    Action {
+        name: "remove_role",
+        required: &["guild_id", "user_id", "role_id"],
+        signature: "(guild_id, user_id, role_id)",
+        description: "remove a role",
+        core: false,
+        members_intent: false,
+    },
+];
+
+/// Whether `action` is a T2 mutation (fixed success envelopes) rather
+/// than a T1/T5 read (projected through [`results::project`]).
+fn is_mutation(action: &str) -> bool {
+    MUT_ACTIONS.iter().any(|item| item.name == action)
+}
 
 /// Parameters every Discord id travels in; all are strings of 1-20
 /// ASCII digits naming a nonzero snowflake.
@@ -193,6 +263,22 @@ fn forbidden_hint(action: &str) -> Option<&'static str> {
         ),
         "member_info" => Some(
             "Bot cannot see this guild member (missing Server Members intent or insufficient permissions).",
+        ),
+        "pin_message" => Some(
+            "Bot lacks MANAGE_MESSAGES permission in this channel. Ask the server admin to grant the bot a role that has MANAGE_MESSAGES, or a per-channel overwrite.",
+        ),
+        "unpin_message" => Some("Bot lacks MANAGE_MESSAGES permission in this channel."),
+        "delete_message" => Some(
+            "Bot lacks MANAGE_MESSAGES permission in this channel, or cannot view the channel/message.",
+        ),
+        "create_thread" => {
+            Some("Bot lacks CREATE_PUBLIC_THREADS in this channel, or cannot view it.")
+        }
+        "add_role" => Some(
+            "Either the bot lacks MANAGE_ROLES, or the target role sits higher than the bot's highest role. Roles can only be assigned below the bot's own position in the role hierarchy.",
+        ),
+        "remove_role" => Some(
+            "Either the bot lacks MANAGE_ROLES, or the target role sits higher than the bot's highest role.",
         ),
         _ => None,
     }
@@ -222,9 +308,10 @@ impl DiscordTools {
 
     /// Actions visible to `tool` after tool membership, members-intent
     /// and allowlist filtering, in manifest order.
-    fn visible_actions(&self, tool: DiscordTool) -> Vec<&'static ReadAction> {
+    fn visible_actions(&self, tool: DiscordTool) -> Vec<&'static Action> {
         READ_ACTIONS
             .iter()
+            .chain(MUT_ACTIONS.iter())
             .filter(|action| tool.owns(action))
             .filter(|action| self.scope.members_intent || !action.members_intent)
             .filter(|action| {
@@ -277,7 +364,15 @@ impl DiscordTools {
                     "guild_id": {"type": "string", "description": "Discord server (guild) ID."},
                     "channel_id": {"type": "string", "description": "Discord channel ID."},
                     "user_id": {"type": "string", "description": "Discord user ID."},
+                    "role_id": {"type": "string", "description": "Discord role ID."},
+                    "message_id": {"type": "string", "description": "Discord message ID."},
                     "query": {"type": "string", "description": "Member name prefix to search for (search_members)."},
+                    "name": {"type": "string", "description": "New thread name (create_thread)."},
+                    "auto_archive_duration": {
+                        "type": "integer",
+                        "enum": [60, 1440, 4320, 10080],
+                        "description": "Thread archive duration in minutes (create_thread, default 1440)."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -292,15 +387,17 @@ impl DiscordTools {
         })
     }
 
-    /// Shared read dispatch for both tools: tool membership, the
-    /// explicit allowlist, the members intent, required parameters in
-    /// manifest order, id shape, then operator scope — all before any
-    /// request is formed. Denied and invalid calls return before the
-    /// transport is touched.
+    /// Shared dispatch for both tools: tool membership, the explicit
+    /// allowlist, the members intent, required parameters in manifest
+    /// order, id shape, then operator scope — all before any request is
+    /// formed. Denied and invalid calls return before the transport is
+    /// touched. Mutations branch to [`Self::execute_mutation`]; reads keep
+    /// the projected path below.
     pub async fn execute(&self, tool: DiscordTool, args: &Value) -> Value {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         let meta = match READ_ACTIONS
             .iter()
+            .chain(MUT_ACTIONS.iter())
             .find(|item| item.name == action && tool.owns(item))
         {
             Some(meta) => meta,
@@ -339,6 +436,9 @@ impl DiscordTools {
                 });
             }
         }
+        if is_mutation(action) {
+            return self.execute_mutation(meta, args).await;
+        }
         if let Some(query) = arg_str(args, "query")
             && query.chars().count() > 100
         {
@@ -351,29 +451,8 @@ impl DiscordTools {
                 "error": "Parameters 'before' and 'after' cannot be combined; pass only one.",
             });
         }
-        if let Some(guild_id) = arg_str(args, "guild_id")
-            && !self.scope.guilds.is_empty()
-            && !self.scope.guilds.contains(guild_id)
-        {
-            return json!({"error": "Guild is not in the authorized scope."});
-        }
-        if let Some(channel_id) = arg_str(args, "channel_id") {
-            if !self.scope.channels.is_empty() && !self.scope.channels.contains(channel_id) {
-                return json!({"error": "Channel is not in the authorized scope."});
-            }
-            if !self.scope.guilds.is_empty() {
-                match self.channel_guild(action, channel_id).await {
-                    Ok(guild) => {
-                        if guild
-                            .as_deref()
-                            .is_none_or(|guild| !self.scope.guilds.contains(guild))
-                        {
-                            return json!({"error": "Channel is not in an authorized guild."});
-                        }
-                    }
-                    Err(payload) => return payload,
-                }
-            }
+        if let Err(payload) = self.check_scope(action, args).await {
+            return payload;
         }
         let limit: Option<i64> = match args.get("limit") {
             None | Some(Value::Null) => None,
@@ -495,6 +574,39 @@ impl DiscordTools {
         .map_err(|error| error.to_string())
     }
 
+    /// Operator scope shared by reads and mutations: an explicit guild
+    /// allowlist on `guild_id`, an explicit channel allowlist on
+    /// `channel_id`, and — when a guild scope is configured — the
+    /// channel's own guild via an authenticated metadata GET. Denials
+    /// return before any mutating request is formed.
+    async fn check_scope(&self, action: &str, args: &Value) -> Result<(), Value> {
+        if let Some(guild_id) = arg_str(args, "guild_id")
+            && !self.scope.guilds.is_empty()
+            && !self.scope.guilds.contains(guild_id)
+        {
+            return Err(json!({"error": "Guild is not in the authorized scope."}));
+        }
+        if let Some(channel_id) = arg_str(args, "channel_id") {
+            if !self.scope.channels.is_empty() && !self.scope.channels.contains(channel_id) {
+                return Err(json!({"error": "Channel is not in the authorized scope."}));
+            }
+            if !self.scope.guilds.is_empty() {
+                match self.channel_guild(action, channel_id).await {
+                    Ok(guild) => {
+                        if guild
+                            .as_deref()
+                            .is_none_or(|guild| !self.scope.guilds.contains(guild))
+                        {
+                            return Err(json!({"error": "Channel is not in an authorized guild."}));
+                        }
+                    }
+                    Err(payload) => return Err(payload),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Authenticated channel metadata for a channel-targeted action in
     /// guild scope: GET the channel and return its guild id. Provider
     /// and transport failures become the action's error payload, never
@@ -514,6 +626,224 @@ impl DiscordTools {
             .and_then(Value::as_str)
             .map(str::to_string))
     }
+
+    /// T2 mutation dispatch: every validation (membership, allowlist,
+    /// required, id shape) already ran in [`Self::execute`]. Role-targeted
+    /// mutations enforce the operator role scope first, thread creation
+    /// validates its non-id fields next, then the shared operator scope —
+    /// all before the single mutating request. 204 counts as success for
+    /// the bodyless actions; their response bodies (if any) are ignored.
+    /// Provider JSON never routes through [`results::project`]: the fixed
+    /// success envelopes below are shaped here from the status code (and,
+    /// for thread creation, the new thread's id and name).
+    async fn execute_mutation(&self, meta: &Action, args: &Value) -> Value {
+        let action = meta.name;
+        if matches!(action, "add_role" | "remove_role")
+            && let Some(role_id) = arg_str(args, "role_id")
+            && !self.scope.roles.is_empty()
+            && !self.scope.roles.contains(role_id)
+        {
+            return json!({"error": "Role is not in the authorized scope."});
+        }
+        if action == "create_thread" {
+            let (body, anchored) = match thread_request(args) {
+                Ok(request) => request,
+                Err(payload) => return payload,
+            };
+            if let Err(payload) = self.check_scope(action, args).await {
+                return payload;
+            }
+            let channel_id = arg_str(args, "channel_id").unwrap_or("");
+            let path = match anchored {
+                Some(message_id) => {
+                    format!("channels/{channel_id}/messages/{message_id}/threads")
+                }
+                None => format!("channels/{channel_id}/threads"),
+            };
+            let outcome = match self.mutate("POST", &path, &body).await {
+                Ok(outcome) => outcome,
+                Err(error) => return json!({"error": error}),
+            };
+            if !(200..300).contains(&outcome.status) {
+                return map_status(action, outcome.status);
+            }
+            let thread: Value = match serde_json::from_slice(&outcome.body) {
+                Ok(thread) => thread,
+                Err(_) => {
+                    return json!({"error": "Discord API returned an invalid result."});
+                }
+            };
+            let thread = thread.as_object();
+            let thread_id = thread
+                .and_then(|thread| thread.get("id"))
+                .and_then(Value::as_str);
+            let Some(thread_id) = thread_id else {
+                return json!({"error": "Discord API returned an invalid result."});
+            };
+            let name = thread
+                .and_then(|thread| thread.get("name"))
+                .and_then(Value::as_str)
+                .map_or(Value::Null, |name| Value::String(name.to_string()));
+            return json!({"success": true, "thread_id": thread_id, "name": name});
+        }
+        let channel_id = arg_str(args, "channel_id").unwrap_or("");
+        let message_id = arg_str(args, "message_id").unwrap_or("");
+        let guild_id = arg_str(args, "guild_id").unwrap_or("");
+        let user_id = arg_str(args, "user_id").unwrap_or("");
+        let role_id = arg_str(args, "role_id").unwrap_or("");
+        // Method, path and Python's exact success punctuation per action.
+        let (method, path, message) = match action {
+            "pin_message" => (
+                "PUT",
+                format!("channels/{channel_id}/pins/{message_id}"),
+                format!("Message {message_id} pinned."),
+            ),
+            "unpin_message" => (
+                "DELETE",
+                format!("channels/{channel_id}/pins/{message_id}"),
+                format!("Message {message_id} unpinned."),
+            ),
+            "delete_message" => (
+                "DELETE",
+                format!("channels/{channel_id}/messages/{message_id}"),
+                format!("Message {message_id} deleted."),
+            ),
+            "add_role" => (
+                "PUT",
+                format!("guilds/{guild_id}/members/{user_id}/roles/{role_id}"),
+                format!("Role {role_id} added to user {user_id}."),
+            ),
+            "remove_role" => (
+                "DELETE",
+                format!("guilds/{guild_id}/members/{user_id}/roles/{role_id}"),
+                format!("Role {role_id} removed from user {user_id}."),
+            ),
+            _ => return unknown_action(action, &self.visible_actions(tool_of(meta))),
+        };
+        if let Err(payload) = self.check_scope(action, args).await {
+            return payload;
+        }
+        let outcome = match self.mutate(method, &path, &Value::Null).await {
+            Ok(outcome) => outcome,
+            Err(error) => return json!({"error": error}),
+        };
+        if !(200..300).contains(&outcome.status) {
+            return map_status(action, outcome.status);
+        }
+        json!({"success": true, "message": message})
+    }
+
+    /// One paced mutating request. `request_paced` retries 429s only:
+    /// any other status returns for the caller to map, and transport
+    /// failures (including ambiguous write timeouts) propagate at once
+    /// and are never auto-retried.
+    async fn mutate(&self, method: &str, path: &str, body: &Value) -> Result<RestOutcome, String> {
+        request_paced(self.transport.as_ref(), &self.pacer, method, path, body)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Which tool owns a resolved action row, for the unreachable-action
+/// fallback in mutation dispatch.
+fn tool_of(meta: &Action) -> DiscordTool {
+    if meta.core {
+        DiscordTool::Core
+    } else {
+        DiscordTool::Admin
+    }
+}
+
+/// Thread-creation request body plus the anchor message id when present.
+/// Reuses `create_thread_payload` (name 1..=100 chars, archive duration
+/// restricted to Discord's accepted values); the caller inserts
+/// `"type": 11` for the unanchored path and omits it on the anchored
+/// path, exactly like Python's `_create_thread`.
+fn thread_request(args: &Value) -> Result<(Value, Option<String>), Value> {
+    let name = arg_str(args, "name").unwrap_or("");
+    let Some(archive) = thread_archive(args) else {
+        return Err(json!({
+            "error": "Invalid parameter 'auto_archive_duration': expected one of 60, 1440, 4320, 10080.",
+        }));
+    };
+    let mut body = match create_thread_payload(name, archive) {
+        Ok(body) => body,
+        Err(error) => return Err(json!({"error": error.to_string()})),
+    };
+    let anchor = arg_str(args, "message_id").map(str::to_string);
+    if anchor.is_none() {
+        body["type"] = Value::from(11);
+    }
+    Ok((body, anchor))
+}
+
+/// Thread archive duration: absent or null defaults to 1440 like
+/// Python's handler defaults; only Discord's four accepted values pass.
+fn thread_archive(args: &Value) -> Option<u64> {
+    let minutes = match args.get("auto_archive_duration") {
+        None | Some(Value::Null) => 1440,
+        Some(Value::Number(n)) => n.as_u64()?,
+        Some(Value::String(text)) => text.parse::<u64>().ok()?,
+        Some(_) => return None,
+    };
+    VALID_THREAD_AUTO_ARCHIVE_MINUTES
+        .contains(&minutes)
+        .then_some(minutes)
+}
+
+/// Safe dry-run description of a Discord mutation call: only the action
+/// and its validated target IDs, never a request. Returns `None` for
+/// reads, unknown actions, tool names other than the two Discord tools,
+/// wrong-tool mutations, and any call whose required parameters or id
+/// shapes fail validation — dispatch re-validates and rejects those
+/// before touching the transport, so nothing previewable can write.
+pub fn discord_mutation_preview(call: &ToolCall) -> Option<String> {
+    let tool = match call.name.as_str() {
+        "discord" => DiscordTool::Core,
+        "discord_admin" => DiscordTool::Admin,
+        _ => return None,
+    };
+    let args = &call.arguments;
+    let action = args.get("action").and_then(Value::as_str)?;
+    let meta = MUT_ACTIONS
+        .iter()
+        .find(|item| item.name == action && tool.owns(item))?;
+    for field in meta.required {
+        arg_str(args, field)?;
+    }
+    for field in ID_FIELDS {
+        if let Some(value) = arg_str(args, field)
+            && hermes_discord::parse_snowflake(value, field).is_err()
+        {
+            return None;
+        }
+    }
+    if action == "create_thread" {
+        let name = arg_str(args, "name").unwrap_or("");
+        if name.trim().is_empty() || name.chars().count() > 100 {
+            return None;
+        }
+        thread_archive(args)?;
+    }
+    let channel_id = arg_str(args, "channel_id").unwrap_or("");
+    let message_id = arg_str(args, "message_id").unwrap_or("");
+    let guild_id = arg_str(args, "guild_id").unwrap_or("");
+    let user_id = arg_str(args, "user_id").unwrap_or("");
+    let role_id = arg_str(args, "role_id").unwrap_or("");
+    let targets = match action {
+        "pin_message" | "unpin_message" | "delete_message" => {
+            format!("channel_id={channel_id} message_id={message_id}")
+        }
+        "create_thread" => match arg_str(args, "message_id") {
+            Some(anchor) => format!("channel_id={channel_id} message_id={anchor}"),
+            None => format!("channel_id={channel_id}"),
+        },
+        "add_role" | "remove_role" => {
+            format!("guild_id={guild_id} user_id={user_id} role_id={role_id}")
+        }
+        _ => return None,
+    };
+    Some(format!("{action} {targets}"))
 }
 
 /// Present string argument: absent, null and empty string all count as
@@ -563,7 +893,7 @@ fn filter_ids(value: Value, allow: &HashSet<String>) -> Value {
 
 /// `{"error":"Unknown action: X","available_actions":[...]}` for a wrong
 /// tool or an unknown action name.
-fn unknown_action(action: &str, visible: &[&ReadAction]) -> Value {
+fn unknown_action(action: &str, visible: &[&Action]) -> Value {
     json!({
         "error": format!("Unknown action: {action}"),
         "available_actions": visible.iter().map(|item| item.name).collect::<Vec<_>>(),
@@ -574,6 +904,7 @@ fn unknown_action(action: &str, visible: &[&ReadAction]) -> Value {
 fn disabled_action(action: &str, allow: &HashSet<String>) -> Value {
     let enabled: Vec<&str> = READ_ACTIONS
         .iter()
+        .chain(MUT_ACTIONS.iter())
         .map(|item| item.name)
         .filter(|name| allow.contains(*name))
         .collect();
@@ -586,10 +917,12 @@ fn disabled_action(action: &str, allow: &HashSet<String>) -> Value {
 }
 
 impl HermesToolRegistry {
-    /// Register the visible `discord` read spec, plus `discord_admin`
-    /// when `enable_admin` holds, atomically after upgrading the shared
-    /// tool map. Reads are parallel-safe. Tools with no visible action
-    /// are omitted, never registered empty.
+    /// Register the visible `discord` spec, plus `discord_admin` when
+    /// `enable_admin` holds, atomically after upgrading the shared tool
+    /// map. Both tools register sequential (`parallel_safe=false`):
+    /// mixed reads and writes share a single tool name, so concurrent
+    /// dispatch is not safe. Tools with no visible action are omitted,
+    /// never registered empty.
     pub fn register_discord(
         &self,
         tools: Arc<DiscordTools>,
@@ -610,7 +943,7 @@ impl HermesToolRegistry {
                     async move { Ok(handler_tools.execute(DiscordTool::Core, &args).await) }
                 }),
                 RegistrationOptions {
-                    parallel_safe: true,
+                    parallel_safe: false,
                 },
             ));
         }
@@ -623,7 +956,7 @@ impl HermesToolRegistry {
                     async move { Ok(handler_tools.execute(DiscordTool::Admin, &args).await) }
                 }),
                 RegistrationOptions {
-                    parallel_safe: true,
+                    parallel_safe: false,
                 },
             ));
         }
@@ -751,7 +1084,10 @@ mod tests {
             )
             .await;
         assert_eq!(out["error"], json!("Unknown action: list_roles"));
-        assert_eq!(out["available_actions"], json!(["fetch_messages"]));
+        assert_eq!(
+            out["available_actions"],
+            json!(["fetch_messages", "create_thread"])
+        );
 
         // Dispatch shares the schema's intent policy: member_info is
         // unknown to the admin tool without the intent, before any request.
@@ -992,5 +1328,342 @@ mod tests {
             "raw body echoed: {error}"
         );
         assert_eq!(fixture.hits(), 1);
+    }
+
+    /// Read one full HTTP request: head plus its Content-Length body
+    /// (mutations carry bodies; the GET-only helper above stops at the
+    /// head, which is all reads ever send).
+    fn read_http_request_full(stream: &mut TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let head_end = loop {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if let Some(pos) = text.find("\r\n\r\n") {
+                break pos + 4;
+            }
+            let count = stream.read(&mut buffer).expect("read request");
+            assert!(count > 0, "client closed before completing its request");
+            raw.extend_from_slice(&buffer[..count]);
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+        let content_length: usize = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| value.trim().parse().expect("content-length"))
+            .unwrap_or(0);
+        let mut body = raw[head_end..].to_vec();
+        while body.len() < content_length {
+            let count = stream.read(&mut buffer).expect("read request body");
+            assert!(count > 0, "client closed before completing its body");
+            body.extend_from_slice(&buffer[..count]);
+        }
+        format!("{head}{}", String::from_utf8_lossy(&body))
+    }
+
+    /// Loopback fixture variant that records full requests including
+    /// bodies, for asserting mutation paths, methods and JSON payloads.
+    fn serve_full(responses: Vec<Vec<u8>>) -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                seen.lock()
+                    .expect("lock")
+                    .push(read_http_request_full(&mut stream));
+                let _ = stream.write_all(&response);
+            }
+        });
+        Fixture { base, requests }
+    }
+
+    /// Body of a recorded raw request: JSON after the head, or null when
+    /// the request carried none (bodyless mutations send none).
+    fn request_body(raw: &str) -> Value {
+        let tail = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+        if tail.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(tail).expect("request body is JSON")
+        }
+    }
+
+    fn mutation_scope() -> DiscordScope {
+        DiscordScope {
+            guilds: HashSet::new(),
+            channels: ["2".to_string()].into_iter().collect(),
+            roles: ["9".to_string()].into_iter().collect(),
+            actions: None,
+            members_intent: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_mutation_paths_and_no_content() {
+        let fixture = serve_full(vec![
+            respond("204 No Content", ""),
+            respond("200 OK", r#"{"pinned":true}"#),
+            respond("204 No Content", ""),
+            respond("200 OK", r#"{"id":"10","name":"hello"}"#),
+            respond("200 OK", r#"{"id":"11","name":"anchored"}"#),
+            respond("204 No Content", ""),
+            respond("204 No Content", ""),
+        ]);
+        let tools = fixture.tools(mutation_scope());
+
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "pin_message", "channel_id": "2", "message_id": "5"}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "message": "Message 5 pinned."})
+        );
+        let raw = fixture.request(0);
+        assert!(
+            raw.starts_with("PUT /channels/2/pins/5 "),
+            "unexpected: {raw}"
+        );
+        assert_eq!(request_body(&raw), Value::Null);
+
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "unpin_message", "channel_id": "2", "message_id": "5"}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "message": "Message 5 unpinned."})
+        );
+        let raw = fixture.request(1);
+        assert!(
+            raw.starts_with("DELETE /channels/2/pins/5 "),
+            "unexpected: {raw}"
+        );
+        assert_eq!(request_body(&raw), Value::Null);
+
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "delete_message", "channel_id": "2", "message_id": "5"}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "message": "Message 5 deleted."})
+        );
+        let raw = fixture.request(2);
+        assert!(
+            raw.starts_with("DELETE /channels/2/messages/5 "),
+            "unexpected: {raw}"
+        );
+        assert_eq!(request_body(&raw), Value::Null);
+
+        let out = tools
+            .execute(
+                DiscordTool::Core,
+                &json!({"action": "create_thread", "channel_id": "2", "name": "hello"}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "thread_id": "10", "name": "hello"})
+        );
+        let raw = fixture.request(3);
+        assert!(
+            raw.starts_with("POST /channels/2/threads "),
+            "unexpected: {raw}"
+        );
+        assert_eq!(
+            request_body(&raw),
+            json!({"name": "hello", "auto_archive_duration": 1440, "type": 11})
+        );
+
+        let out = tools
+            .execute(
+                DiscordTool::Core,
+                &json!({"action": "create_thread", "channel_id": "2", "name": "t2",
+                        "message_id": "5", "auto_archive_duration": 4320}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "thread_id": "11", "name": "anchored"})
+        );
+        let raw = fixture.request(4);
+        assert!(
+            raw.starts_with("POST /channels/2/messages/5/threads "),
+            "unexpected: {raw}"
+        );
+        let body = request_body(&raw);
+        assert_eq!(body, json!({"name": "t2", "auto_archive_duration": 4320}));
+        assert!(body.get("type").is_none(), "anchored create must omit type");
+
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "add_role", "guild_id": "1", "user_id": "3", "role_id": "9"}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "message": "Role 9 added to user 3."})
+        );
+        let raw = fixture.request(5);
+        assert!(
+            raw.starts_with("PUT /guilds/1/members/3/roles/9 "),
+            "unexpected: {raw}"
+        );
+        assert_eq!(request_body(&raw), Value::Null);
+
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "remove_role", "guild_id": "1", "user_id": "3", "role_id": "9"}),
+            )
+            .await;
+        assert_eq!(
+            out,
+            json!({"success": true, "message": "Role 9 removed from user 3."})
+        );
+        let raw = fixture.request(6);
+        assert!(
+            raw.starts_with("DELETE /guilds/1/members/3/roles/9 "),
+            "unexpected: {raw}"
+        );
+        assert_eq!(request_body(&raw), Value::Null);
+        assert_eq!(fixture.hits(), 7);
+
+        // A role outside the operator role scope is rejected with no request.
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "add_role", "guild_id": "1", "user_id": "3", "role_id": "8"}),
+            )
+            .await;
+        assert_eq!(out["error"], json!("Role is not in the authorized scope."));
+        assert_eq!(fixture.hits(), 7, "disallowed role reached the fixture");
+    }
+
+    #[tokio::test]
+    async fn discord_mutation_guild_scope_denies_before_write() {
+        let fixture = serve_full(vec![respond("200 OK", r#"{"id":"7","guild_id":"9"}"#)]);
+        let scope = DiscordScope {
+            guilds: ["1".to_string()].into_iter().collect(),
+            channels: ["7".to_string()].into_iter().collect(),
+            roles: HashSet::new(),
+            actions: None,
+            members_intent: true,
+        };
+        let tools = fixture.tools(scope);
+        let out = tools
+            .execute(
+                DiscordTool::Admin,
+                &json!({"action": "pin_message", "channel_id": "7", "message_id": "5"}),
+            )
+            .await;
+        assert_eq!(
+            out["error"],
+            json!("Channel is not in an authorized guild.")
+        );
+        assert_eq!(fixture.hits(), 1, "only the metadata GET may run");
+    }
+
+    #[tokio::test]
+    async fn discord_thread_requires_valid_archive_and_anchor() {
+        let fixture = serve_full(vec![]);
+        let tools = fixture.tools(mutation_scope());
+        let out = tools
+            .execute(
+                DiscordTool::Core,
+                &json!({"action": "create_thread", "channel_id": "2", "name": "t",
+                        "auto_archive_duration": 61}),
+            )
+            .await;
+        let error = out["error"].as_str().expect("error string");
+        assert!(
+            error.contains("auto_archive_duration"),
+            "unexpected: {error}"
+        );
+        let out = tools
+            .execute(
+                DiscordTool::Core,
+                &json!({"action": "create_thread", "channel_id": "2", "name": "t",
+                        "message_id": "abc"}),
+            )
+            .await;
+        let error = out["error"].as_str().expect("error string");
+        assert!(error.contains("message_id"), "unexpected: {error}");
+        assert!(!error.contains("abc"), "id value echoed: {error}");
+        let out = tools
+            .execute(
+                DiscordTool::Core,
+                &json!({"action": "create_thread", "channel_id": "2",
+                        "name": &"n".repeat(101)}),
+            )
+            .await;
+        assert!(out["error"].as_str().is_some(), "oversized name accepted");
+        assert_eq!(
+            fixture.hits(),
+            0,
+            "invalid thread input reached the fixture"
+        );
+    }
+
+    #[test]
+    fn discord_mutation_preview_returns_validated_targets() {
+        use hermes_contracts::ToolCall;
+        let preview = discord_mutation_preview(&ToolCall {
+            name: "discord".to_string(),
+            arguments: json!({"action": "create_thread", "channel_id": "2", "name": "t"}),
+        })
+        .expect("core mutation previews");
+        assert!(preview.contains("create_thread"), "unexpected: {preview}");
+        assert!(preview.contains('2'), "unexpected: {preview}");
+        let preview = discord_mutation_preview(&ToolCall {
+            name: "discord_admin".to_string(),
+            arguments: json!({"action": "add_role", "guild_id": "1",
+                               "user_id": "3", "role_id": "9"}),
+        })
+        .expect("admin mutation previews");
+        for id in ["1", "3", "9"] {
+            assert!(preview.contains(id), "unexpected: {preview}");
+        }
+        // Reads, unknown actions, wrong tools and invalid ids preview to None.
+        for (name, arguments) in [
+            (
+                "discord",
+                json!({"action": "fetch_messages", "channel_id": "2"}),
+            ),
+            ("discord", json!({"action": "nope"})),
+            (
+                "discord_admin",
+                json!({"action": "create_thread", "channel_id": "2"}),
+            ),
+            ("other", json!({"action": "pin_message", "channel_id": "2"})),
+            (
+                "discord",
+                json!({"action": "pin_message", "channel_id": "2/../3"}),
+            ),
+            (
+                "discord",
+                json!({"action": "create_thread", "channel_id": "2"}),
+            ),
+        ] {
+            assert!(
+                discord_mutation_preview(&ToolCall {
+                    name: name.to_string(),
+                    arguments
+                })
+                .is_none(),
+                "previewed non-mutation {name}"
+            );
+        }
     }
 }
