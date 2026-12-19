@@ -18,11 +18,15 @@
 //! Errors are the fixed `ERR_*` strings below; they never carry paths,
 //! user input or secrets.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 
 use fd_lock::RwLock;
+use hermes_agent::turn_factory::ProcessEnvSnapshot;
 use hermes_contracts::SessionId;
+use hermes_gateway::admission::parse_allowlist;
+use hermes_platforms::whatsapp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +34,9 @@ use super::{
     atomic_write_mode, now_unix_s, pairing_approved_path, pairing_dir, pairing_limits_path,
     pairing_pending_path, platform_def, secrets_eq,
 };
+use crate::cron_ticker::ProfileInfo;
+use crate::platforms::isolated_secrets;
+use crate::serve::read_profile_doc_checked;
 
 /// Python `CODE_TTL_SECONDS`: pending requests live one hour.
 pub const CODE_TTL_SECONDS: u64 = 3600;
@@ -59,6 +66,9 @@ const REQUEST_ID_ATTEMPTS: usize = 4;
 const MAX_USER_ID_LEN: usize = 256;
 /// The one lock file serializing every pairing transaction.
 const LOCK_FILE: &str = "_pairing.lock";
+/// Users admitted on every platform, and the switch that admits everybody.
+const GLOBAL_USERS_KEY: &str = "GATEWAY_ALLOWED_USERS";
+const GLOBAL_SWITCH_KEY: &str = "GATEWAY_ALLOW_ALL_USERS";
 
 /// The platform is not a registered lowercase platform id.
 pub const ERR_PLATFORM: &str = "pairing: unknown platform";
@@ -75,6 +85,8 @@ pub const ERR_CORRUPT: &str = "pairing: store file is malformed; nothing was cha
 pub const ERR_SYMLINK: &str = "pairing: store path is a symlink or special file; refused";
 /// Reading, writing or locking the store failed.
 pub const ERR_STORAGE: &str = "pairing: storage error";
+/// The profile's `.env` or `config.yaml` cannot be read or parsed.
+pub const ERR_SETTINGS: &str = "pairing: profile settings could not be read";
 
 /// What [`issue`] tells the caller to send to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,6 +634,169 @@ pub fn approved_rows(home: &Path) -> Result<Vec<Value>, String> {
     })
 }
 
+/// Both halves of the store, and what had to be left out of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Listing {
+    /// [`pending`] rows.
+    pub pending: Vec<Value>,
+    /// [`approved_rows`] rows.
+    pub approved: Vec<Value>,
+    /// Platforms whose pending file is malformed or not a regular file.
+    pub unreadable_pending: Vec<String>,
+    /// Platforms whose approved file is malformed or not a regular file.
+    pub unreadable_approved: Vec<String>,
+}
+
+/// [`pending`] and [`approved_rows`] together, naming the platforms they
+/// skipped, so that "nobody is waiting" can be told from "the file cannot
+/// be read".
+pub fn list(home: &Path) -> Result<Listing, String> {
+    let pending = pending(home)?;
+    let approved = approved_rows(home)?;
+    let (unreadable_pending, unreadable_approved) = shared(home, || {
+        Ok((unreadable(home, "pending")?, unreadable(home, "approved")?))
+    })?;
+    Ok(Listing {
+        pending,
+        approved,
+        unreadable_pending,
+        unreadable_approved,
+    })
+}
+
+/// Platforms whose `{platform}-{suffix}.json` the listings skip. The
+/// caller holds the lock.
+fn unreadable(home: &Path, suffix: &str) -> Result<Vec<String>, String> {
+    let mut skipped = Vec::new();
+    for platform in pairing_platforms(home, suffix) {
+        let path = pairing_dir(home).join(format!("{platform}-{suffix}.json"));
+        match load_strict(&path) {
+            Ok(_) => {}
+            Err(e) if skippable(&e) => skipped.push(platform),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(skipped)
+}
+
+/// Every platform id this store accepts, in registry order.
+pub fn registered_platforms() -> impl Iterator<Item = &'static str> {
+    super::registry_platform_ids()
+}
+
+/// The registered id `name` stands for, ignoring case and outer
+/// whitespace as the dashboard does.
+pub fn registered_platform(name: &str) -> Result<&'static str, String> {
+    checked_platform(&name.trim().to_ascii_lowercase())
+}
+
+/// Settings of `profile` that may admit user `u` on platform `p` whether
+/// or not they hold a pairing grant, by setting name and never by value.
+///
+/// Reads what the gateway reads: the profile's [`isolated_secrets`] under
+/// `env`, and the `allow_from` list its other adapters take from
+/// `config.yaml`. A setting is named even where a second one would
+/// override it, so the answer may be too long but not too short. Settings
+/// that cannot be read are [`ERR_SETTINGS`], never "no grant".
+pub fn configured_grants(
+    profile: &ProfileInfo,
+    env: &ProcessEnvSnapshot,
+    p: &str,
+    u: &str,
+) -> Result<Vec<String>, String> {
+    let platform = checked_platform(p)?;
+    let user = checked_user(u)?;
+    // The secrets loader treats an unreadable file as an absent one.
+    let python_root = profile
+        .python_root
+        .as_deref()
+        .filter(|_| profile.name == hermes_home::DEFAULT_PROFILE);
+    for home in std::iter::once(profile.home.as_path()).chain(python_root) {
+        match std::fs::read_to_string(home.join(".env")) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return fail(ERR_SETTINGS),
+        }
+    }
+    let secrets = isolated_secrets(profile, env);
+    let config = read_profile_doc_checked(&profile.home).map_err(|_| ERR_SETTINGS.to_owned())?;
+
+    let names_user = |ids: &HashSet<String>| {
+        ids.contains("*")
+            || ids.contains(user)
+            // Settings name a phone number, the bridge its address.
+            || (platform == whatsapp::PLATFORM
+                && ids
+                    .iter()
+                    .any(|id| whatsapp::to_whatsapp_jid(id) == whatsapp::to_whatsapp_jid(user)))
+    };
+    let listed = |key: &str| secrets.get(key).map(parse_allowlist).unwrap_or_default();
+    let switched_on = |key: &str| {
+        secrets.get(key).is_some_and(|raw| {
+            let raw = raw.trim().to_ascii_lowercase();
+            matches!(raw.as_str(), "1" | "true" | "yes" | "on")
+        })
+    };
+    let prefix = platform.to_ascii_uppercase();
+
+    let mut grants = Vec::new();
+    let mut any_user_list = false;
+    for (key, everywhere) in [
+        (format!("{prefix}_ALLOWED_USERS"), true),
+        (format!("{prefix}_ALLOW_FROM"), true),
+        (format!("{prefix}_GROUP_ALLOWED_USERS"), false),
+        (GLOBAL_USERS_KEY.to_owned(), true),
+    ] {
+        let ids = listed(&key);
+        any_user_list |= everywhere && !ids.is_empty();
+        if names_user(&ids) {
+            grants.push(key);
+        }
+    }
+    // The Telegram factory takes its lists from the environment only.
+    if platform != hermes_telegram::config::PLATFORM {
+        let extra = &config["platforms"][platform]["extra"];
+        for key in ["allow_from", "allowFrom"] {
+            let ids = authored_ids(&extra[key]);
+            any_user_list |= !ids.is_empty();
+            if names_user(&ids) {
+                grants.push(format!("platforms.{platform}.extra.{key} in config.yaml"));
+            }
+        }
+    }
+    let platform_switch = format!("{prefix}_ALLOW_ALL_USERS");
+    if switched_on(&platform_switch) {
+        grants.push(platform_switch);
+    }
+    // The global switch loses against any user list (see `chat_access`).
+    if !any_user_list && switched_on(GLOBAL_SWITCH_KEY) {
+        grants.push(GLOBAL_SWITCH_KEY.to_owned());
+    }
+    let chats = format!("{prefix}_GROUP_ALLOWED_CHATS");
+    if !listed(&chats).is_empty() {
+        grants.push(format!("{chats} (anyone in the listed chats)"));
+    }
+    Ok(grants)
+}
+
+/// Sender ids of an authored `allow_from`: a list, text or one number.
+fn authored_ids(value: &Value) -> HashSet<String> {
+    match value {
+        Value::Array(ids) => ids
+            .iter()
+            .filter_map(|id| match id {
+                Value::String(id) => Some(id.trim().to_owned()),
+                Value::Number(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .filter(|id| !id.is_empty())
+            .collect(),
+        Value::String(ids) => parse_allowlist(ids),
+        Value::Number(id) => HashSet::from([id.to_string()]),
+        _ => HashSet::new(),
+    }
+}
+
 /// Grant count for the platform-test posture message. Lock-free (the
 /// store is only ever replaced by atomic rename, so a read sees one
 /// whole version) because its caller runs on the reactor. Anything
@@ -1052,6 +1227,158 @@ mod tests {
         assert!(
             !super::super::pairing_limits_path(&home2).exists(),
             "refused before stamping"
+        );
+    }
+
+    #[test]
+    fn pairing_registered_platform_normalizes_and_refuses() {
+        assert_eq!(registered_platform("  TeleGram "), Ok("telegram"));
+        for bad in ["", "nope", "../telegram", "telegram/..", "ABCD2345"] {
+            assert_eq!(registered_platform(bad), Err(ERR_PLATFORM.to_owned()));
+        }
+        assert!(registered_platforms().any(|id| id == "telegram"));
+        assert!(registered_platforms().all(|id| registered_platform(id) == Ok(id)));
+    }
+
+    #[test]
+    fn pairing_list_names_files_it_had_to_skip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        assert_eq!(list(home).expect("empty home"), Listing::default());
+        assert_eq!(
+            std::fs::read_dir(home).expect("home").count(),
+            0,
+            "listing an empty home creates nothing"
+        );
+
+        let now = super::super::now_unix_s();
+        assert!(matches!(issue(home, P, "u1", now), Ok(Offer::Code(_))));
+        let rid = pending(home).expect("rows")[0]["request_id"]
+            .as_str()
+            .expect("rid")
+            .to_owned();
+        approve(home, P, &rid).expect("approve");
+        assert!(matches!(
+            issue(home, "discord", "u2", now),
+            Ok(Offer::Code(_))
+        ));
+        let whole = list(home).expect("list");
+        assert_eq!(whole.pending[0]["user_id"], "u2");
+        assert_eq!(whole.approved[0]["user_id"], "u1");
+        assert!(whole.unreadable_pending.is_empty() && whole.unreadable_approved.is_empty());
+
+        let pending_path = super::super::pairing_pending_path(home, "discord");
+        let approved_path = super::super::pairing_approved_path(home, P);
+        std::fs::write(&pending_path, "{oops").expect("pending garbage");
+        std::fs::write(&approved_path, "[]").expect("approved garbage");
+        let partial = list(home).expect("partial list");
+        assert!(partial.pending.is_empty() && partial.approved.is_empty());
+        assert_eq!(partial.unreadable_pending, ["discord"]);
+        assert_eq!(partial.unreadable_approved, ["telegram"]);
+        assert_eq!(std::fs::read(&pending_path).expect("bytes"), b"{oops");
+        assert_eq!(std::fs::read(&approved_path).expect("bytes"), b"[]");
+    }
+
+    #[test]
+    fn pairing_configured_grants_follow_the_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let profile = |name: &str| ProfileInfo {
+            name: name.to_owned(),
+            home: home.clone(),
+            root: home.clone(),
+            python_root: None,
+        };
+        let none = ProcessEnvSnapshot::default();
+        let grants = |dotenv: &str, p: &str, u: &str| {
+            std::fs::write(home.join(".env"), dotenv).expect("env fixture");
+            configured_grants(&profile("default"), &none, p, u).expect("grants")
+        };
+
+        assert!(grants("", P, "7").is_empty());
+        assert!(grants("TELEGRAM_ALLOWED_USERS=8\n", P, "7").is_empty());
+        assert_eq!(
+            grants("TELEGRAM_ALLOWED_USERS='8, 7'\n", P, "7"),
+            ["TELEGRAM_ALLOWED_USERS"]
+        );
+        // Another platform's list is not this platform's grant.
+        assert!(grants("TELEGRAM_ALLOWED_USERS=7\n", "discord", "7").is_empty());
+        assert_eq!(
+            grants(
+                "GATEWAY_ALLOWED_USERS=*\nTELEGRAM_GROUP_ALLOWED_USERS=7\n\
+                 TELEGRAM_ALLOW_ALL_USERS=on\nTELEGRAM_GROUP_ALLOWED_CHATS=-5\n",
+                P,
+                "7"
+            ),
+            [
+                "TELEGRAM_GROUP_ALLOWED_USERS",
+                "GATEWAY_ALLOWED_USERS",
+                "TELEGRAM_ALLOW_ALL_USERS",
+                "TELEGRAM_GROUP_ALLOWED_CHATS (anyone in the listed chats)",
+            ]
+        );
+        // The global switch loses against any user list, as at admission.
+        assert_eq!(
+            grants("GATEWAY_ALLOW_ALL_USERS=true\n", P, "7"),
+            ["GATEWAY_ALLOW_ALL_USERS"]
+        );
+        assert!(
+            grants(
+                "GATEWAY_ALLOW_ALL_USERS=true\nTELEGRAM_ALLOWED_USERS=8\n",
+                P,
+                "7"
+            )
+            .is_empty()
+        );
+        // WhatsApp settings name a phone, the store the bridge address.
+        assert_eq!(
+            grants(
+                "WHATSAPP_ALLOWED_USERS=+15551234\n",
+                "whatsapp",
+                "15551234@s.whatsapp.net"
+            ),
+            ["WHATSAPP_ALLOWED_USERS"]
+        );
+        // The settings file names senders for the other adapters.
+        std::fs::write(
+            home.join("config.yaml"),
+            "platforms:\n  signal:\n    extra:\n      allow_from: [\"7\", 9]\n",
+        )
+        .expect("config fixture");
+        for user in ["7", "9"] {
+            assert_eq!(
+                grants("", "signal", user),
+                ["platforms.signal.extra.allow_from in config.yaml"]
+            );
+        }
+
+        // Process env reaches the default profile only.
+        let shell = ProcessEnvSnapshot::from_vars([("TELEGRAM_ALLOWED_USERS", "7")]);
+        assert_eq!(
+            configured_grants(&profile("default"), &shell, P, "7").expect("default"),
+            ["TELEGRAM_ALLOWED_USERS"]
+        );
+        assert!(
+            configured_grants(&profile("coder"), &shell, P, "7")
+                .expect("named")
+                .is_empty()
+        );
+
+        // Settings that cannot be read are an error, never "no grant".
+        std::fs::write(home.join("config.yaml"), "a: [unclosed\n").expect("bad config");
+        assert_eq!(
+            configured_grants(&profile("default"), &none, P, "7"),
+            Err(ERR_SETTINGS.to_owned())
+        );
+        std::fs::remove_file(home.join("config.yaml")).expect("drop config");
+        std::fs::write(home.join(".env"), [0xff, 0xfe]).expect("bad env");
+        assert_eq!(
+            configured_grants(&profile("default"), &none, P, "7"),
+            Err(ERR_SETTINGS.to_owned())
+        );
+        assert_eq!(
+            configured_grants(&profile("default"), &none, "../x", "7"),
+            Err(ERR_PLATFORM.to_owned())
         );
     }
 }
