@@ -5,8 +5,9 @@
 //! messaging contract (`routes`, `history`, `inbox`, `sends`, `homes`,
 //! `grants`); this module carries the inbox and route verbs, the
 //! steering verbs (`mark_steering`, `defer`), the once-only control
-//! claim (`claim_control`), the delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
-//! `recover`, the route-scoped model, settings and queued title, the
+//! claim (`claim_control`, `release_control`), the verbs of `/stop` and
+//! `/discard` (`waiting`, `cancel_waiting`, `discard`), the delivery-claim
+//! verbs (`reserve`, `settle`, `send_state`), startup `recover`, the route-scoped model, settings and queued title, the
 //! per-platform homes, the compare-and-set `adopt` and `rotate`, the
 //! route's session history (`remember`, `owns`, `owned`, `resume`,
 //! `branch`), and the exact-call approval grants (`grant`, `granted`),
@@ -85,10 +86,13 @@ const STATE_RUNNING: &str = "running";
 /// An input handed to the turn already running, not yet settled.
 const STATE_STEERING: &str = "steering";
 const STATE_DONE: &str = "done";
+const STATE_CANCELLED: &str = "cancelled";
 /// An input that may or may not have been acted on; never replayed.
 const STATE_UNCERTAIN: &str = "uncertain";
+/// An uncertain input its chat has given up on ([`Mailbox::discard`]).
+const STATE_ACKNOWLEDGED: &str = "acknowledged";
 /// States [`Mailbox::finish`] may move a running or steering row to.
-const FINAL_STATES: [&str; 4] = [STATE_DONE, "failed", "cancelled", STATE_UNCERTAIN];
+const FINAL_STATES: [&str; 4] = [STATE_DONE, "failed", STATE_CANCELLED, STATE_UNCERTAIN];
 
 const SEND_SENDING: &str = "sending";
 const SEND_DELIVERED: &str = "delivered";
@@ -292,6 +296,64 @@ impl Mailbox {
                 params![id, k, STATE_DONE, now],
             )?;
             Ok(inserted == 1)
+        })
+    }
+
+    /// Give back a claim [`Mailbox::claim_control`] granted, because the
+    /// control event then failed and must act when it is delivered again.
+    ///
+    /// Only the caller that was granted the claim may do this: a settled
+    /// message looks the same. `false` when K holds no such row.
+    pub fn release_control(&self, k: &str, id: &str) -> StoreResult<bool> {
+        validate_composite("key", k, KEY_ARITY)?;
+        validate_composite("id", id, ID_ARITY)?;
+        self.write(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM inbox WHERE id = ?1 AND k = ?2 AND state = ?3 AND body IS NULL",
+                params![id, k, STATE_DONE],
+            )?;
+            Ok(deleted == 1)
+        })
+    }
+
+    /// How many rows of K are waiting and the highest `seq` among them;
+    /// `None` when nothing is.
+    pub fn waiting(&self, k: &str) -> StoreResult<Option<(usize, i64)>> {
+        validate_composite("key", k, KEY_ARITY)?;
+        let (count, last): (i64, Option<i64>) = self.connection()?.query_row(
+            "SELECT COUNT(*), MAX(seq) FROM inbox WHERE k = ?1 AND state = ?2",
+            params![k, STATE_WAITING],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(last.map(|last| (usize::try_from(count).unwrap_or(usize::MAX), last)))
+    }
+
+    /// Cancel K's waiting rows up to and including `seq` `through`, drop
+    /// their bodies, and return how many there were.
+    ///
+    /// Rows that run, steer or arrived after `through` stay as they are. A
+    /// cancelled row keeps its id, so the message is not accepted again.
+    pub fn cancel_waiting(&self, k: &str, through: i64) -> StoreResult<usize> {
+        validate_composite("key", k, KEY_ARITY)?;
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE inbox SET state = ?1, body = NULL \
+                 WHERE k = ?2 AND state = ?3 AND seq <= ?4",
+                params![STATE_CANCELLED, k, STATE_WAITING, through],
+            )?)
+        })
+    }
+
+    /// Acknowledge K's uncertain rows, the inputs nobody can say were acted
+    /// on, and return how many there were. Their bodies are dropped and
+    /// their ids kept, so they are never run and never accepted again.
+    pub fn discard(&self, k: &str) -> StoreResult<usize> {
+        validate_composite("key", k, KEY_ARITY)?;
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE inbox SET state = ?1, body = NULL WHERE k = ?2 AND state = ?3",
+                params![STATE_ACKNOWLEDGED, k, STATE_UNCERTAIN],
+            )?)
         })
     }
 
@@ -2453,5 +2515,97 @@ mod tests {
         assert_eq!(mailbox.take(&key).unwrap().unwrap().0, unread);
         mailbox.finish(unread, "done").unwrap();
         assert_eq!(mailbox.take(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn cancel_waiting_stops_at_the_bound_and_at_the_key() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        assert_eq!(mailbox.waiting(&key).unwrap(), None);
+        let running = admitted(&mailbox, &key, "e1");
+        mailbox.take(&key).unwrap().unwrap();
+        let steer = admitted(&mailbox, &key, "e2");
+        mailbox.mark_steering(steer).unwrap();
+        assert_eq!(mailbox.waiting(&key).unwrap(), None, "neither waits");
+        let old = ["e3", "e4"].map(|event| admitted(&mailbox, &key, event));
+        let other = admitted(&mailbox, &k("7"), "o1");
+        assert_eq!(mailbox.waiting(&key).unwrap(), Some((2, old[1])));
+        let later = admitted(&mailbox, &key, "e5");
+
+        assert_eq!(mailbox.cancel_waiting(&key, old[1]).unwrap(), 2);
+        assert_eq!(
+            states(&mailbox),
+            vec![
+                (running, "running".to_owned(), false),
+                (steer, "steering".to_owned(), false),
+                (old[0], "cancelled".to_owned(), true),
+                (old[1], "cancelled".to_owned(), true),
+                (other, "waiting".to_owned(), false),
+                (later, "waiting".to_owned(), false),
+            ]
+        );
+        assert_eq!(mailbox.cancel_waiting(&key, old[1]).unwrap(), 0, "once");
+        assert_eq!(
+            mailbox.enqueue(&key, &i("e3"), &queued(1), 200).unwrap(),
+            Claim::Duplicate,
+            "a cancelled message is not accepted again"
+        );
+        mailbox.finish(running, "cancelled").unwrap();
+        assert_eq!(mailbox.take(&key).unwrap().unwrap().0, later);
+        assert!(mailbox.cancel_waiting("[]", 9).is_err());
+        assert!(mailbox.waiting("[]").is_err());
+    }
+
+    #[test]
+    fn release_control_undoes_only_a_claim() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        assert!(mailbox.claim_control(&key, &i("c1"), 100).unwrap());
+        assert!(!mailbox.release_control(&k("7"), &i("c1")).unwrap());
+        assert!(mailbox.release_control(&key, &i("c1")).unwrap());
+        assert!(!mailbox.release_control(&key, &i("c1")).unwrap(), "gone");
+        assert!(mailbox.claim_control(&key, &i("c1"), 101).unwrap());
+
+        // A message that waits or runs is not a claim.
+        let seq = admitted(&mailbox, &key, "e1");
+        assert!(!mailbox.release_control(&key, &i("e1")).unwrap());
+        mailbox.take(&key).unwrap().unwrap();
+        assert!(!mailbox.release_control(&key, &i("e1")).unwrap());
+        assert_eq!(mailbox.state(seq).unwrap().unwrap(), "running");
+        assert!(mailbox.release_control(&key, "x").is_err());
+    }
+
+    #[test]
+    fn discard_acknowledges_only_this_keys_uncertain_rows() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let lost = admitted(&mailbox, &key, "e1");
+        let other = admitted(&mailbox, &k("7"), "o1");
+        mailbox.take(&key).unwrap().unwrap();
+        mailbox.take(&k("7")).unwrap().unwrap();
+        mailbox.recover().unwrap();
+        let waiting = admitted(&mailbox, &key, "e2");
+
+        assert_eq!(mailbox.discard(&key).unwrap(), 1);
+        assert_eq!(mailbox.discard(&key).unwrap(), 0, "nothing is left");
+        assert_eq!(
+            states(&mailbox),
+            vec![
+                (lost, "acknowledged".to_owned(), true),
+                (other, "uncertain".to_owned(), false),
+                (waiting, "waiting".to_owned(), false),
+            ]
+        );
+        // Dropped for good: not recovered, not accepted again.
+        assert_eq!(mailbox.recover().unwrap(), std::slice::from_ref(&key));
+        assert_eq!(
+            mailbox.enqueue(&key, &i("e1"), &queued(1), 200).unwrap(),
+            Claim::Duplicate
+        );
+        assert_eq!(mailbox.take(&key).unwrap().unwrap().0, waiting);
+        assert!(mailbox.discard("[]").is_err());
     }
 }

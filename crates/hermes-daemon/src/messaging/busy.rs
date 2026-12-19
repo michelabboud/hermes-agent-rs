@@ -32,6 +32,12 @@
 //! uncertain for the operator and never replayed. After a process crash
 //! the mailbox marks every steered row uncertain ([`Mailbox::recover`]).
 //!
+//! A stop ([`Live::stop`]) does not wait for anything. It cancels the
+//! running turn and everything that was waiting when it arrived, and from
+//! then on the stopped generation owns nothing but its own settlement: it
+//! cannot run, deliver or ask for an approval. What arrives later is left
+//! alone and runs under a generation of its own.
+//!
 //! A K can also own children: work that runs beside its turns in sessions
 //! of its own ([`Live::adopt`]). They are kept apart from the slot, which
 //! every turn renews, and end with the [`Child`] their worker holds. They
@@ -53,6 +59,8 @@ use serde::{Deserialize, Serialize};
 /// Follow-up grace when [`TELEGRAM_FOLLOWUP_GRACE_KEY`] is unset or
 /// unusable, in seconds.
 pub const DEFAULT_FOLLOWUP_GRACE_SECONDS: f64 = 3.0;
+/// A follow-up grace that holds nothing back.
+const NO_GRACE: f64 = 0.0;
 /// How far before the turn's start a send time may lie and still count as
 /// a follow-up: Telegram reports whole seconds.
 const GRACE_CLOCK_SKEW_SECONDS: f64 = 1.0;
@@ -279,9 +287,13 @@ pub enum Stop {
     Duplicate,
     /// Nothing was running.
     Idle,
-    /// No turn was running; this many children were cancelled.
+    /// No turn was running; this many children were cancelled, and with
+    /// them whatever was waiting.
     Children(usize),
-    /// The turn was cancelled, and with it every child of the chat.
+    /// Nothing was running; this many waiting messages were cancelled.
+    Waiting(usize),
+    /// The turn was cancelled, and with it every child of the chat and
+    /// every message that was waiting.
     Stopped {
         /// The cancelled generation.
         generation: u64,
@@ -713,9 +725,30 @@ impl Live {
     /// the caller must not acknowledge the event; delivering it again is
     /// safe.
     pub async fn accept(&self, mailbox: &Mailbox, arrival: Arrival) -> Result<Admitted, String> {
+        self.admit(mailbox, arrival, self.grace).await
+    }
+
+    /// Admit what its sender explicitly asked to steer with, whatever mode
+    /// the chat has. As [`Live::accept`], but not held back as a follow-up
+    /// of the message that started the turn. It still waits when it carries
+    /// a file or the turn cannot be reached.
+    pub async fn steer(&self, mailbox: &Mailbox, arrival: Arrival) -> Result<Admitted, String> {
+        let arrival = Arrival {
+            mode: Mode::Steer,
+            ..arrival
+        };
+        self.admit(mailbox, arrival, NO_GRACE).await
+    }
+
+    async fn admit(
+        &self,
+        mailbox: &Mailbox,
+        arrival: Arrival,
+        grace: f64,
+    ) -> Result<Admitted, String> {
         let body = arrival.queued.encode()?;
         let seconds = whole_seconds(arrival.now)?;
-        let (grace, generations) = (self.grace, Arc::clone(&self.generations));
+        let generations = Arc::clone(&self.generations);
         let k = arrival.k.clone();
         self.locked(&k, mailbox, move |slot, mailbox| {
             let Arrival {
@@ -789,24 +822,32 @@ impl Live {
     /// The first turn of a new reservation: the oldest waiting row. `None`
     /// when nothing is waiting, which releases the chat, or when this lease
     /// does not own it or already began.
+    ///
+    /// When the chat was stopped in the meantime, everything that waited at
+    /// that moment is gone; what arrived since runs under a new generation.
     pub async fn begin(&self, mailbox: &Mailbox, lease: &Lease) -> Result<Option<Turn>, String> {
         let (k, alive) = (lease.k.clone(), Arc::downgrade(&lease.alive));
+        let generations = Arc::clone(&self.generations);
         self.locked(&lease.k, mailbox, move |slot, mailbox| {
             if !Weak::ptr_eq(&slot.worker, &alive) || slot.unsettled() {
                 return Ok(None);
             }
-            let next = slot.pull(mailbox, &k)?;
-            if next.is_none() {
+            let Some((seq, queued)) = slot.pull(mailbox, &k)? else {
                 *slot = Slot::default();
+                return Ok(None);
+            };
+            if slot.stopped {
+                let started = slot.started;
+                slot.renew(next(&generations), alive, started);
             }
-            Ok(next.map(|(seq, queued)| slot.arm(&k, seq, queued)))
+            Ok(Some(slot.arm(&k, seq, queued)))
         })
         .await
     }
 
     /// Record that the agent is about to run `turn` in session `sid`. From
     /// here it can be steered and interrupted. `false` when the turn no
-    /// longer owns the chat and must not run.
+    /// longer owns the chat or was stopped, and must not run.
     pub async fn running(&self, turn: &Turn, sid: &str) -> bool {
         self.current(&turn.k, turn.generation, |slot| {
             slot.sid = Some(sid.to_owned());
@@ -817,8 +858,9 @@ impl Live {
     }
 
     /// Record that the agent returned. Later arrivals wait for the next
-    /// turn. `false` when the turn no longer owns the chat, and its answer
-    /// must not be delivered.
+    /// turn. `false` when the turn no longer owns the chat or was stopped,
+    /// and what it has not delivered yet must not be. Ask again before each
+    /// further edit: a stop can arrive between two of them.
     pub async fn finishing(&self, turn: &Turn) -> bool {
         self.current(&turn.k, turn.generation, |slot| {
             slot.phase = Some(Phase::Finishing);
@@ -871,9 +913,12 @@ impl Live {
     /// Carry out the stop command with event id `id` on K, once.
     ///
     /// A stop cancels the turn in every phase, also a protected one, and
-    /// from then on nothing can be steered into it. What was steered but
-    /// not read is cancelled with it. The chat's children are cancelled
-    /// too, also when no turn is running. Waiting rows are left alone.
+    /// from then on nothing can be steered into it and nothing of it may be
+    /// delivered. What was steered but not read is cancelled with it. The
+    /// chat's children are cancelled too, also when no turn is running, and
+    /// so is every message that waits at this moment. One that arrives
+    /// later runs as usual. An error means that nothing was stopped and the
+    /// same stop can be delivered again.
     pub async fn stop(
         &self,
         mailbox: &Mailbox,
@@ -889,11 +934,26 @@ impl Live {
             if !mailbox.claim_control(&key, &id, seconds)? {
                 return Ok(Stop::Duplicate);
             }
+            // The key lock is held, so no arrival can join in between. The
+            // live state changes only once the mailbox has followed.
+            let waited = match cancel_backlog(mailbox, &key) {
+                Ok(waited) => waited,
+                Err(error) => {
+                    if let Err(kept) = mailbox.release_control(&key, &id) {
+                        eprintln!(
+                            "hermes-daemon messaging: a stop failed and cannot be delivered \
+                             again ({kept})"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
             let cancelled = cancel_children(&children, &key);
             let Some(phase) = slot.current_phase() else {
-                return Ok(match cancelled {
-                    0 => Stop::Idle,
-                    cancelled => Stop::Children(cancelled),
+                return Ok(match (cancelled, waited) {
+                    (0, 0) => Stop::Idle,
+                    (0, waited) => Stop::Waiting(waited),
+                    (cancelled, _) => Stop::Children(cancelled),
                 });
             };
             slot.stopped = true;
@@ -996,7 +1056,8 @@ impl Live {
         })
     }
 
-    /// Run `f` on K's slot when `generation` still owns it.
+    /// Run `f` on K's slot when `generation` still owns it and was not
+    /// stopped.
     async fn current<T>(
         &self,
         k: &str,
@@ -1004,7 +1065,7 @@ impl Live {
         f: impl FnOnce(&mut Slot) -> T,
     ) -> Option<T> {
         let mut slot = self.existing(k)?.lock_owned().await;
-        (slot.busy() && slot.generation == generation).then(|| f(&mut slot))
+        (slot.busy() && slot.generation == generation && !slot.stopped).then(|| f(&mut slot))
     }
 
     /// Run one short mailbox transaction under K's lock, on a blocking
@@ -1048,6 +1109,14 @@ impl Live {
     /// recovered rather than stopping every chat.
     fn map(&self) -> MutexGuard<'_, HashMap<String, Arc<tokio::sync::Mutex<Slot>>>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Cancel every message that waits for K now, and count them.
+fn cancel_backlog(mailbox: &Mailbox, k: &str) -> StoreResult<usize> {
+    match mailbox.waiting(k)? {
+        Some((_, last)) => mailbox.cancel_waiting(k, last),
+        None => Ok(0),
     }
 }
 
@@ -1697,6 +1766,8 @@ mod tests {
         let rig = rig();
         let admitted = rig.offer("A", Mode::Queue, message("first", 0.0)).await;
         let lease = admitted.lease.unwrap();
+        rig.action(Mode::Queue, message("second", 1.0)).await;
+        let stopped = rig.live.view(&key("A")).await.unwrap().generation;
         assert!(matches!(
             rig.stop("stop").await,
             Stop::Stopped {
@@ -1704,13 +1775,129 @@ mod tests {
                 ..
             }
         ));
-        let turn = rig.begin(&lease).await.unwrap();
-        assert!(turn.cancel.is_cancelled(), "it begins already cancelled");
+        assert_eq!([1, 2].map(|seq| rig.state(seq)), ["cancelled"; 2]);
+        // What is sent after the stop runs, in a turn of its own.
         rig.action(Mode::Queue, message("after", 60.0)).await;
-        let Next::Turn(next) = rig.complete(&lease, &turn, Outcome::Cancelled).await else {
-            panic!("the next message runs");
+        let turn = rig.begin(&lease).await.unwrap();
+        assert_eq!(text(&turn), "after");
+        assert!(!turn.cancel.is_cancelled(), "a stop covers one generation");
+        assert_ne!(turn.generation, stopped);
+        assert!(rig.live.running(&turn, SID).await);
+        assert!(rig.drain(&lease, turn, Outcome::Done).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_stop_before_a_turn_releases_the_chat() {
+        let rig = rig();
+        let admitted = rig.offer("A", Mode::Queue, message("first", 0.0)).await;
+        rig.stop("stop").await;
+        assert!(rig.begin(&admitted.lease.unwrap()).await.is_none());
+        assert_eq!(rig.slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn busy_stop_cancels_the_old_queue_only() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        rig.action(Mode::Queue, message("old", 10.0)).await;
+        let other = rig.offer("B", Mode::Queue, message("other", 10.0)).await;
+        assert!(matches!(rig.stop("stop").await, Stop::Stopped { .. }));
+        rig.action(Mode::Queue, message("later", 60.0)).await;
+        assert_eq!(rig.states([1, 2, 3]), ["running", "cancelled", "waiting"]);
+
+        // Delivered again while the old turn winds down: nothing new goes.
+        assert_eq!(rig.stop("stop").await, Stop::Duplicate);
+        assert_eq!(rig.state(5), "waiting");
+        assert_eq!(
+            rig.drain(&lease, turn, Outcome::Cancelled).await,
+            ["later"],
+            "only what came before the stop is gone"
+        );
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn busy_stop_reaches_a_backlog_without_a_worker() {
+        let rig = rig();
+        for event in ["one", "two"] {
+            let body = message(event, 0.0).encode().unwrap();
+            rig.mailbox
+                .enqueue(&key("A"), &id(event), &body, 1)
+                .unwrap();
+        }
+        assert_eq!(rig.stop("stop").await, Stop::Waiting(2));
+        assert_eq!(rig.stop("stop again").await, Stop::Idle);
+        assert_eq!(rig.states([1, 2]), ["cancelled"; 2]);
+        let lease = rig.live.reserve(&rig.mailbox, &key("A"), T).await;
+        assert!(rig.begin(&lease.unwrap().unwrap()).await.is_none());
+    }
+
+    /// The answer is ready, the stop wins the key lock: nothing that was not
+    /// delivered yet may follow, and the turn still settles.
+    #[tokio::test]
+    async fn busy_stop_suppresses_a_late_answer() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        assert!(rig.live.finishing(&turn).await);
+        assert!(matches!(
+            rig.stop("stop").await,
+            Stop::Stopped {
+                phase: Phase::Finishing,
+                ..
+            }
+        ));
+        assert!(!rig.live.finishing(&turn).await, "its edits are refused");
+        assert!(!rig.live.running(&turn, SID).await);
+        let view = rig.live.view(&key("A")).await.unwrap();
+        assert_eq!(view.generation, turn.generation, "it still winds down");
+        assert!(rig.drain(&lease, turn, Outcome::Cancelled).await.is_empty());
+        assert_eq!(rig.state(1), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn busy_stop_that_fails_can_be_delivered_again() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        rig.action(Mode::Queue, message("old", 10.0)).await;
+        let (db, away) = (
+            rig.mailbox.path().to_owned(),
+            rig.mailbox.path().with_extension("away"),
+        );
+        std::fs::rename(&db, &away).unwrap();
+        let stop = async || {
+            rig.live
+                .stop(&rig.mailbox, &key("A"), &id("stop"), T + 50.0)
+                .await
         };
-        assert!(!next.cancel.is_cancelled(), "a stop covers one generation");
+        assert!(stop().await.is_err());
+        assert!(!turn.cancel.is_cancelled(), "nothing was stopped");
+        std::fs::rename(&away, &db).unwrap();
+        assert!(matches!(stop().await, Ok(Stop::Stopped { .. })));
+        assert!(rig.drain(&lease, turn, Outcome::Cancelled).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_explicit_steer_ignores_the_grace_window() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steer = async |queued: Queued| {
+            let event = queued.event.event_id.clone();
+            let arrival = Arrival {
+                k: key("A"),
+                id: id(&event),
+                mode: Mode::Steer,
+                queued,
+                now: T + 1.0,
+            };
+            rig.live.steer(&rig.mailbox, arrival).await.unwrap().action
+        };
+        assert_eq!(steer(message("now", 1.0)).await, Action::Steered);
+        assert_eq!(steer(message("now", 1.0)).await, Action::Duplicate);
+        let voice = with_file("words", 1.0, FileKind::Voice);
+        assert_eq!(steer(voice).await, Action::Queued, "a file needs a turn");
+        assert_eq!(turn.steer.drain(SID), ["now"]);
+        turn.receipts.saved(1);
+        assert_eq!(rig.drain(&lease, turn, Outcome::Done).await, ["words"]);
     }
 
     fn child(sid: &str, generation: u64) -> NewChild {
