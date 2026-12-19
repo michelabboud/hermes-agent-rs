@@ -78,10 +78,10 @@ const STATE_RUNNING: &str = "running";
 /// An input handed to the turn already running, not yet settled.
 const STATE_STEERING: &str = "steering";
 const STATE_DONE: &str = "done";
-/// States [`Mailbox::finish`] may move a running or steering row to.
-const FINAL_STATES: [&str; 3] = [STATE_DONE, "failed", "cancelled"];
-
+/// An input that may or may not have been acted on; never replayed.
 const STATE_UNCERTAIN: &str = "uncertain";
+/// States [`Mailbox::finish`] may move a running or steering row to.
+const FINAL_STATES: [&str; 4] = [STATE_DONE, "failed", "cancelled", STATE_UNCERTAIN];
 
 const SEND_SENDING: &str = "sending";
 const SEND_DELIVERED: &str = "delivered";
@@ -322,8 +322,9 @@ impl Mailbox {
     }
 
     /// Settle a running or steering row as `done`, `failed` or
-    /// `cancelled`, dropping its body. Exactly one such row must match
-    /// `seq`.
+    /// `cancelled`, dropping its body, or as `uncertain`, keeping it as
+    /// evidence for the operator like [`Mailbox::recover`]. Exactly one
+    /// such row must match `seq`.
     pub fn finish(&self, seq: i64, state: &str) -> StoreResult<()> {
         if !FINAL_STATES.contains(&state) {
             return Err(invalid(format!(
@@ -332,9 +333,10 @@ impl Mailbox {
         }
         self.write(|tx| {
             let updated = tx.execute(
-                "UPDATE inbox SET state = ?1, body = NULL \
+                "UPDATE inbox SET state = ?1, \
+                 body = CASE WHEN ?1 = ?5 THEN body END \
                  WHERE seq = ?2 AND state IN (?3, ?4)",
-                params![state, seq, STATE_RUNNING, STATE_STEERING],
+                params![state, seq, STATE_RUNNING, STATE_STEERING, STATE_UNCERTAIN],
             )?;
             if updated != 1 {
                 return Err(StoreError::Contracts(ContractsError::Conflict(format!(
@@ -344,6 +346,16 @@ impl Mailbox {
             }
             Ok(())
         })
+    }
+
+    /// The state of inbox row `seq`, `None` when there is no such row.
+    pub fn state(&self, seq: i64) -> StoreResult<Option<String>> {
+        let conn = self.connection()?;
+        Ok(conn
+            .query_row("SELECT state FROM inbox WHERE seq = ?1", [seq], |row| {
+                row.get(0)
+            })
+            .optional()?)
     }
 
     /// The session id K routes to, created on first use.
@@ -1821,5 +1833,44 @@ mod tests {
                 .unwrap(),
             Claim::Duplicate
         );
+    }
+
+    #[test]
+    fn steering_settles_each_row_by_seq() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let running = admitted(&mailbox, &key, "e1");
+        mailbox.take(&key).unwrap().unwrap();
+        // The same body every time: only the seq tells them apart.
+        let steers = ["e2", "e3", "e4"].map(|event| admitted(&mailbox, &key, event));
+        for seq in steers {
+            mailbox.mark_steering(seq).unwrap();
+        }
+        let [saved, unknown, unread] = steers;
+        mailbox.finish(saved, "done").unwrap();
+        mailbox.finish(unknown, "uncertain").unwrap();
+        mailbox.defer(unread).unwrap();
+        mailbox.finish(running, "failed").unwrap();
+        assert_eq!(
+            states(&mailbox),
+            vec![
+                (running, "failed".to_owned(), true),
+                (saved, "done".to_owned(), true),
+                (unknown, "uncertain".to_owned(), false),
+                (unread, "waiting".to_owned(), false),
+            ],
+            "an uncertain row keeps its body for the operator"
+        );
+        assert_eq!(mailbox.state(unknown).unwrap().unwrap(), "uncertain");
+        assert_eq!(mailbox.state(9_999).unwrap(), None);
+
+        // Uncertain is final: not settled again, not replayed.
+        assert!(is_conflict(mailbox.finish(unknown, "done")));
+        assert!(is_conflict(mailbox.defer(unknown)));
+        assert_eq!(mailbox.recover().unwrap(), std::slice::from_ref(&key));
+        assert_eq!(mailbox.take(&key).unwrap().unwrap().0, unread);
+        mailbox.finish(unread, "done").unwrap();
+        assert_eq!(mailbox.take(&key).unwrap(), None);
     }
 }
