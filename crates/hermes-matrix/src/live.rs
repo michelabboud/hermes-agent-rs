@@ -17,21 +17,41 @@
 //! needs libsqlite3-sys 0.39 (rusqlite 0.41) while hermes-store pins
 //! rusqlite 0.43 (libsqlite3-sys 0.40), and Cargo allows only one
 //! `links` version per graph. Consequences, stated plainly:
-//! - No vodozemac E2EE: this client sends plaintext events only. Encrypted
-//!   rooms will show as undecryptable placeholders to other clients.
-//! - No sync loop: inbound sync/pickling is caller/integrator work.
+//! - No vodozemac E2EE: this client sends plaintext events only.
+//!   Encrypted rooms are refused loudly for both send and receive (see
+//!   [`sync`]), never silently dropped.
 //!
 //! Swapping this module for a matrix-sdk implementation behind the same
 //! [`MatrixClient`] seam is the follow-up once the root aligns rusqlite.
 //!
 //! The access token is never logged, Debug-formatted, or included in
-//! error strings (error bodies are scrubbed of it defensively).
+//! error strings (error bodies are scrubbed of it defensively); sync
+//! errors never contain request URLs either.
+//!
+//! `configured` builds a sync-owning client for real setup (HTTPS only;
+//! loopback HTTP is accepted so tests can inject a fixture origin).
+//! Startup verifies whoami against the expected MXID with a no-redirect
+//! client, then [`MatrixClient::run_sync_loop`] performs one cancelable
+//! full-state-first sync loop, tracking joined-member counts and room
+//! encryption before routing. `connect` stays for standalone send
+//! callers and never gates on room state.
 
-use crate::client::{MatrixClient, MatrixClientError, SendRequest};
+use crate::adapter::MatrixAdapter;
+use crate::client::{
+    MatrixClient, MatrixClientError, SendRequest, SyncLoopOutcome, SyncLoopStatus,
+};
 use crate::config::validate_homeserver_url;
+use crate::ids::UserId;
 use async_trait::async_trait;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+
+pub mod sync;
+
+pub use sync::ENCRYPTED_ROOM_DIAGNOSTIC;
 
 /// Errcodes that permanently require re-authentication (Python
 /// `_MATRIX_PERMANENT_ERRCODES` in `adapter_sync.py`).
@@ -44,6 +64,9 @@ pub enum LiveConnectError {
     /// Homeserver URL failed validation.
     #[error("invalid homeserver URL: {0}")]
     InvalidHomeserver(String),
+    /// Expected MXID failed validation.
+    #[error("invalid matrix user id: {0}")]
+    InvalidUser(String),
     /// Access token was empty.
     #[error("empty matrix access token")]
     EmptyToken,
@@ -58,13 +81,50 @@ pub enum LiveConnectError {
     Transport(String),
 }
 
+/// Sync-owning client options (Plan 02 Interfaces). M5 owns checkpoint
+/// persistence; M2 only carries the path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixLive {
+    /// Profile-owned checkpoint path (M5).
+    pub checkpoint: PathBuf,
+    /// Catch-up window in seconds, 0–86400 (M5; default 0).
+    pub catch_up_window_seconds: u32,
+    /// Inbound media cap in bytes (M4; minimum 1).
+    pub max_media_bytes: usize,
+    /// Whether rich choices fall back to reactions (M3).
+    pub reactions: bool,
+}
+
+impl Default for MatrixLive {
+    fn default() -> Self {
+        Self {
+            checkpoint: PathBuf::new(),
+            catch_up_window_seconds: 0,
+            max_media_bytes: 100 * 1024 * 1024,
+            reactions: true,
+        }
+    }
+}
+
 /// [`MatrixClient`] backed by a live homeserver over HTTPS.
+///
+/// The single `reqwest` transport (held in an `Arc` so clones and the
+/// sync loop share it) serves whoami, send and sync. `connect` builds a
+/// standalone send-only client; `configured` builds a sync-owning client
+/// whose rich sends additionally require joined plaintext room state.
 pub struct LiveMatrixClient {
-    http: reqwest::Client,
+    http: Arc<reqwest::Client>,
     homeserver_url: String,
     access_token: String,
     own_user_id: String,
     txn_counter: AtomicU64,
+    /// Whether sends require joined plaintext room state (`configured`
+    /// only; `connect` stays ungated for standalone send callers).
+    strict_room_state: bool,
+    /// Joined rooms tracked by the sync loop (member counts, encryption).
+    room_state: StdMutex<HashMap<String, sync::RoomState>>,
+    /// Current sync-loop lifecycle status.
+    sync_status: StdMutex<SyncLoopStatus>,
 }
 
 impl std::fmt::Debug for LiveMatrixClient {
@@ -124,12 +184,84 @@ impl LiveMatrixClient {
             .ok_or_else(|| LiveConnectError::MalformedWhoami("missing user_id".to_owned()))?;
 
         Ok(Self {
-            http,
+            http: Arc::new(http),
             homeserver_url,
             access_token: access_token.to_owned(),
             own_user_id,
             txn_counter: AtomicU64::new(1),
+            strict_room_state: false,
+            room_state: StdMutex::new(HashMap::new()),
+            sync_status: StdMutex::new(SyncLoopStatus::Unsupported),
         })
+    }
+
+    /// Build a sync-owning client without touching the network (Plan 02
+    /// M2). Validates the setup homeserver (HTTPS only; loopback HTTP is
+    /// accepted so tests can inject a fixture origin), the token and the
+    /// expected MXID. Startup identity verification and the sync loop run
+    /// later via [`MatrixClient::run_sync_loop`].
+    pub fn configured(
+        homeserver_url: &str,
+        access_token: &str,
+        user: &str,
+        _opts: MatrixLive,
+    ) -> Result<Self, LiveConnectError> {
+        let homeserver_url = validate_setup_homeserver(homeserver_url)
+            .map_err(|_| LiveConnectError::InvalidHomeserver(homeserver_url.to_owned()))?;
+        if access_token.trim().is_empty() {
+            return Err(LiveConnectError::EmptyToken);
+        }
+        let own_user_id = UserId::parse_user_id(user)
+            .map(|id| id.to_string())
+            .map_err(|_| LiveConnectError::InvalidUser(user.to_owned()))?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| LiveConnectError::Transport(e.to_string()))?;
+        Ok(Self {
+            http: Arc::new(http),
+            homeserver_url,
+            access_token: access_token.to_owned(),
+            own_user_id,
+            txn_counter: AtomicU64::new(1),
+            strict_room_state: true,
+            room_state: StdMutex::new(HashMap::new()),
+            sync_status: StdMutex::new(SyncLoopStatus::Idle),
+        })
+    }
+
+    /// Record a sync-loop lifecycle transition.
+    pub(crate) fn set_sync_status(&self, status: SyncLoopStatus) {
+        if let Ok(mut slot) = self.sync_status.lock() {
+            *slot = status;
+        }
+    }
+
+    /// Fail closed unless `room_id` is a joined room with proven plaintext
+    /// state. Only sync-owning (`configured`) clients gate; standalone
+    /// (`connect`) clients always pass. Never emits network traffic and
+    /// never sends warning text into a blocked room: refusal carries the
+    /// fixed [`ENCRYPTED_ROOM_DIAGNOSTIC`].
+    fn check_strict_room(&self, room_id: &str) -> Result<(), MatrixClientError> {
+        if !self.strict_room_state {
+            return Ok(());
+        }
+        let known_plaintext = self
+            .room_state
+            .lock()
+            .map(|state| {
+                state
+                    .get(room_id)
+                    .is_some_and(sync::RoomState::is_plaintext)
+            })
+            .unwrap_or(false);
+        if known_plaintext {
+            Ok(())
+        } else {
+            Err(MatrixClientError::Unavailable(
+                ENCRYPTED_ROOM_DIAGNOSTIC.to_owned(),
+            ))
+        }
     }
 
     /// The user id resolved from the access token at connect time.
@@ -150,6 +282,38 @@ impl LiveMatrixClient {
             .unwrap_or(0);
         format!("hermes-{}-{millis}-{n}", self.own_user_id)
     }
+}
+
+/// Validate a setup homeserver URL for [`LiveMatrixClient::configured`]:
+/// the shared shape validation plus HTTPS-only, except loopback hosts
+/// (`localhost`, `127.*`, `::1`) where HTTP is accepted so tests can
+/// inject a fixture origin. Query strings and fragments are rejected:
+/// they would corrupt the request paths built from the base.
+fn validate_setup_homeserver(url: &str) -> Result<String, ()> {
+    let validated = validate_homeserver_url(url).map_err(|_| ())?;
+    let after_scheme = validated.split("://").nth(1).ok_or(())?;
+    let authority = after_scheme.split('/').next().ok_or(())?;
+    if validated.starts_with("https://") {
+        if url.contains(['?', '#']) {
+            return Err(());
+        }
+        return Ok(validated);
+    }
+    if validated.starts_with("http://") && !url.contains(['?', '#']) && is_loopback_host(authority)
+    {
+        return Ok(validated);
+    }
+    Err(())
+}
+
+/// Whether `authority` (`host[:port]`) names a loopback interface.
+fn is_loopback_host(authority: &str) -> bool {
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .or_else(|| authority.split(':').next())
+        .unwrap_or("");
+    host == "localhost" || host == "::1" || host.starts_with("127.")
 }
 
 /// Serialized `m.room.message` content for an ordinary send:
@@ -200,6 +364,9 @@ impl MatrixClient for LiveMatrixClient {
         // a client-input problem, reported without any network call.
         crate::ids::RoomId::parse_room_id(&request.room_id)
             .map_err(|e| MatrixClientError::Transport(format!("invalid room id: {e}")))?;
+        // Sync-owning clients refuse rooms without proven plaintext
+        // state before any network use (never a warning into the room).
+        self.check_strict_room(&request.room_id)?;
         self.send_message_content(&request.room_id, room_message_content(request))
             .await
     }
@@ -218,8 +385,25 @@ impl MatrixClient for LiveMatrixClient {
                 MatrixClientError::Transport(format!("invalid reply anchor id: {e}"))
             })?;
         }
+        self.check_strict_room(&request.room_id)?;
         self.send_message_content(&request.room_id, thread_message_content(request, root))
             .await
+    }
+
+    fn sync_status(&self) -> SyncLoopStatus {
+        self.sync_status
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(SyncLoopStatus::Idle)
+    }
+
+    async fn run_sync_loop(
+        &self,
+        adapter: &MatrixAdapter<LiveMatrixClient>,
+        initial_since: Option<String>,
+        shutdown: &AtomicBool,
+    ) -> SyncLoopOutcome {
+        sync::run_sync_loop(self, adapter, initial_since, shutdown).await
     }
 }
 
