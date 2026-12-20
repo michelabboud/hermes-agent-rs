@@ -98,10 +98,15 @@ fn config_path_of(home: &Path) -> PathBuf {
 
 /// Read the profile's own `.env` (same parsing as `dashboard_api`).
 pub(crate) fn read_env_file(home: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(env_path_of(home)) else {
-        return out;
+        return BTreeMap::new();
     };
+    parse_env_text(&text)
+}
+
+/// Parse `.env` text into a key/value map (same rules as `read_env_file`).
+fn parse_env_text(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -169,10 +174,8 @@ fn write_config_object_locked(home: &Path, map: &Map<String, Value>) -> Result<(
         .map_err(|e| e.to_string())
 }
 
-/// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
-fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiResult<()> {
-    let _lock = lock_profile_config(home)?;
-    let mut config = read_config_object(home)?;
+/// Set `platforms.<id>.enabled` on an in-memory config object.
+fn put_platform_enabled(config: &mut Map<String, Value>, id: &str, enabled: bool) {
     let platforms = config
         .entry("platforms".to_owned())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -182,7 +185,7 @@ fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiRes
     let entry = platforms
         .as_object_mut()
         .expect("platforms just ensured object")
-        .entry(platform_id.to_owned())
+        .entry(id.to_owned())
         .or_insert_with(|| Value::Object(Map::new()));
     if !entry.is_object() {
         *entry = Value::Object(Map::new());
@@ -191,7 +194,72 @@ fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiRes
         .as_object_mut()
         .expect("platform entry just ensured object")
         .insert("enabled".to_owned(), json!(enabled));
+}
+
+/// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
+/// Kept for the onboarding writers until 11.03 routes them through
+/// `save_platform_settings`.
+fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiResult<()> {
+    let _lock = lock_profile_config(home)?;
+    let mut config = read_config_object(home)?;
+    put_platform_enabled(&mut config, platform_id, enabled);
     write_config_object_locked(home, &config).map_err(server_err)
+}
+
+/// Save one platform's `.env` values and, when `enabled` is `Some`,
+/// its `platforms.<id>.enabled` flag as a single journaled pair: both
+/// files publish together or neither does, so a `config.yaml` failure
+/// never leaves a half-applied `.env` behind. Removes apply before
+/// updates. A value holding CR, LF or NUL is a 400 naming no value.
+/// With `enabled: None` only `.env` is written and `config.yaml` is
+/// never touched.
+fn save_platform_settings(
+    home: &Path,
+    id: &str,
+    enabled: Option<bool>,
+    updates: &[(&str, &str)],
+    removes: &[&str],
+) -> ApiResult<()> {
+    for (_, value) in updates {
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(bad("Environment values must be single-line strings."));
+        }
+    }
+    let lock = lock_profile_config(home)?;
+    let env_path = env_path_of(home);
+    let config_path = config_path_of(home);
+    let env_before = match std::fs::read_to_string(&env_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(server_err(format!(".env read: {e}"))),
+    };
+    let mut env = parse_env_text(env_before.as_deref().unwrap_or_default());
+    for key in removes {
+        env.remove(*key);
+    }
+    for (key, value) in updates {
+        env.insert((*key).to_owned(), (*value).to_owned());
+    }
+    let mut env_text = String::new();
+    for (key, value) in &env {
+        env_text.push_str(&format!("{key}={value}\n"));
+    }
+    let Some(want_enabled) = enabled else {
+        return write_env_file_locked(home, &env);
+    };
+    let mut config = read_config_object(home)?;
+    put_platform_enabled(&mut config, id, want_enabled);
+    let yaml_text = hermes_yaml::emit_yaml(&Value::Object(config))
+        .map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
+    let env_mode = hermes_config::config_mode_for_write(&env_path);
+    let config_mode = hermes_config::config_mode_for_write(&config_path);
+    lock.publish_aux_pair_with_modes(
+        env_text.as_bytes(),
+        yaml_text.as_bytes(),
+        env_mode,
+        config_mode,
+    )
+    .map_err(|e| server_err(e.to_string()))
 }
 
 pub(crate) fn platform_config(
@@ -1331,28 +1399,21 @@ pub async fn update_messaging_platform(
         }
         updates.push((key.clone(), trimmed.to_owned()));
     }
-    // Hold the shared config flock across the `.env` re-read,
-    // merge, and write; the lock drops before
-    // `set_platform_enabled` takes its own for the config write.
-    {
-        let _lock = match lock_profile_config(&home) {
-            Ok(lock) => lock,
-            Err(e) => return e,
-        };
-        let mut env = read_env_file(&home);
-        for key in &clear_env {
-            env.remove(key);
-        }
-        for (key, value) in &updates {
-            env.insert(key.clone(), value.clone());
-        }
-        if let Err(e) = write_env_file_locked(&home, &env) {
-            return e;
-        }
-    }
-    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool)
-        && let Err(e) = set_platform_enabled(&home, &platform_id, enabled)
-    {
+    // One journaled save under a single config flock: with `enabled`
+    // both files publish together, so a `config.yaml` failure never
+    // leaves a half-applied `.env` behind.
+    let update_refs: Vec<(&str, &str)> = updates
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let remove_refs: Vec<&str> = clear_env.iter().map(String::as_str).collect();
+    if let Err(e) = save_platform_settings(
+        &home,
+        &platform_id,
+        body.get("enabled").and_then(Value::as_bool),
+        &update_refs,
+        &remove_refs,
+    ) {
         return e;
     }
     let live_state = all_platform_payloads(&state, &home)
@@ -3498,6 +3559,86 @@ mod tests {
                 .as_str()
                 .expect("message")
                 .contains("disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn messaging_invalid_yaml_does_not_save_env() {
+        // Malformed YAML: the PUT must fail before any `.env` write,
+        // so both files keep their original bytes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let bad_yaml = "platforms:\n\t- broken\n  {: [\n";
+        std::fs::write(home.join("config.yaml"), bad_yaml).expect("seed config");
+        let env_before = "DISCORD_BOT_TOKEN=old-token\n";
+        std::fs::write(home.join(".env"), env_before).expect("seed env");
+        let (status, _) = body_status(
+            update_messaging_platform(
+                State(test_state(home)),
+                uri("/api/messaging/platforms/discord"),
+                AxPath("discord".to_owned()),
+                Json(json!({ "env": { "DISCORD_BOT_TOKEN": "fixture" }, "enabled": true })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config bytes"),
+            bad_yaml.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("env bytes"),
+            env_before.as_bytes()
+        );
+
+        // Env-only requests leave `config.yaml` byte-identical.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let home2 = dir2.path();
+        let good_yaml = "model: m\nplatforms:\n  discord:\n    enabled: false\n";
+        std::fs::write(home2.join("config.yaml"), good_yaml).expect("seed config");
+        let updated = body_json(
+            update_messaging_platform(
+                State(test_state(home2)),
+                uri("/api/messaging/platforms/discord"),
+                AxPath("discord".to_owned()),
+                Json(json!({ "env": { "DISCORD_BOT_TOKEN": "fixture" } })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(updated["ok"], true);
+        assert_eq!(
+            std::fs::read(home2.join("config.yaml")).expect("config bytes"),
+            good_yaml.as_bytes()
+        );
+        assert!(
+            std::fs::read_to_string(home2.join(".env"))
+                .expect("env")
+                .contains("DISCORD_BOT_TOKEN=fixture")
+        );
+
+        // Multi-line values are rejected before any write.
+        let (status, body) = body_status(
+            update_messaging_platform(
+                State(test_state(home2)),
+                uri("/api/messaging/platforms/discord"),
+                AxPath("discord".to_owned()),
+                Json(json!({ "env": { "DISCORD_BOT_TOKEN": "a\nb" } })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("single-line")
+        );
+        assert_eq!(
+            std::fs::read(home2.join(".env")).expect("env bytes"),
+            b"DISCORD_BOT_TOKEN=fixture\n"
         );
     }
 
