@@ -91,7 +91,7 @@ pub mod schema;
 pub mod types;
 
 pub use dashboard_read::{BoardFilter, CardFacts};
-pub use db::{KanbanDb, now_unix};
+pub use db::{KanbanDb, now_unix, try_lock_board_open};
 pub use diagnostics::{DiagConfig, DiagInput, Diagnostic, DiagnosticAction, graph_and_liveness};
 pub use dispatch::{
     DONE_GATE_REFUSAL, Dispatcher, ExitClassification, RATE_LIMIT_EXIT_CODE, RawExit,

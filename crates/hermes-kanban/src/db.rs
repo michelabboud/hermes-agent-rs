@@ -57,6 +57,11 @@ impl KanbanDb {
         {
             std::fs::create_dir_all(parent)?;
         }
+        // Serialize with a forced restore swapping this same path:
+        // the guard is held through setup and schema migration, so a
+        // board that opens mid-restore waits (or refuses after the
+        // busy budget) instead of creating the file in a rename gap.
+        let _open_guard = acquire_board_open_guard(path)?;
         Self::initialize(path, Connection::open(path)?)
     }
 
@@ -260,6 +265,112 @@ impl KanbanDb {
                     std::thread::sleep(Duration::from_millis(retry_sleep_ms()));
                 }
             }
+        }
+    }
+}
+
+/// Advisory open-serialization lock file for a board database
+/// path: the DB file name gains the `.open.lock` suffix
+/// (`kanban.db` -> `kanban.db.open.lock`), so staged-import
+/// filtering already excludes it from publication. The lock is the
+/// open file description itself (kernel flock): holding the
+/// returned `File` holds the lock, dropping it releases it, and the
+/// lock file is never unlinked. A forced restore holds this same
+/// guard from before it probes any kanban destination until after
+/// publish (and any rollback), so a board that opens mid-restore
+/// contends here instead of racing the swap.
+fn board_open_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".open.lock");
+    PathBuf::from(name)
+}
+
+#[cfg(unix)]
+fn lock_board_open_nb(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: `flock` on a valid owned fd; the lock state lives in
+    // the kernel keyed by this open file description, and we hold
+    // the only fd for it.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_board_open_nb(_file: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exclusive kanban open locks require Unix flock; refusing to open the board unlocked",
+    ))
+}
+
+/// Stamp this process's PID into the lock file (best-effort, the
+/// flock is already held) so a refused contender can name the holder.
+fn record_board_lock_pid(file: &std::fs::File) {
+    use std::io::{Seek, SeekFrom, Write as _};
+    let mut view: &std::fs::File = file;
+    if view.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = view.set_len(0);
+        let _ = write!(view, "{}", std::process::id());
+    }
+}
+
+/// Try once to take the advisory open-serialization lock for the
+/// board at `path` and return the open lock `File`: holding it pins
+/// the lock through whatever the caller does next (a forced restore
+/// holds it from before probing any kanban destination until after
+/// publish and any rollback). Contention fails closed immediately
+/// with [`KanbanError::WriteBusy`]; no directories or database
+/// files are touched on failure beyond the lock file itself.
+pub fn try_lock_board_open(path: &Path) -> KanbanResult<std::fs::File> {
+    refuse_foreign(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = board_open_lock_path(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    match lock_board_open_nb(&file) {
+        Ok(()) => {
+            record_board_lock_pid(&file);
+            Ok(file)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(KanbanError::WriteBusy { waited_s: 0.0 })
+        }
+        Err(e) => Err(KanbanError::from(e)),
+    }
+}
+
+/// Take the board open-serialization lock, retrying contention to
+/// the [`BUSY_TIMEOUT_MS`] budget. Normal opens use this; a forced
+/// restore uses the immediate [`try_lock_board_open`] path and
+/// refuses busy before moving anything.
+fn acquire_board_open_guard(path: &Path) -> KanbanResult<std::fs::File> {
+    let started = Instant::now();
+    loop {
+        match try_lock_board_open(path) {
+            Ok(file) => return Ok(file),
+            Err(KanbanError::WriteBusy { .. }) => {
+                if started.elapsed() >= Duration::from_millis(BUSY_TIMEOUT_MS) {
+                    return Err(KanbanError::WriteBusy {
+                        waited_s: started.elapsed().as_secs_f64(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(other) => return Err(other),
         }
     }
 }
