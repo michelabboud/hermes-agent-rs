@@ -13,6 +13,9 @@ rusqlite = { version = "=0.43.0", features = ["bundled"] }
 # fd-lock's borrowed guard). Edge-only addition, no new
 # crate/version. See docs/reports/libc-edge-vetting.md.
 libc = "0.2.191"
+# Archived-skill gate for job skill links (plan 11.10a): discovery +
+# ledger reads only, so the default `watch` feature stays off.
+hermes-skills = { path = "../hermes-skills", default-features = false }
 croner = { version = "=5.0.1", default-features = false, features = ["jiff", "std"] }
 jiff = "=1.1.1"
 serde = { version = "1.0.230", features = ["derive"] }
