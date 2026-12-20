@@ -84,6 +84,53 @@ pub struct DiscordScope {
     pub members_intent: bool,
 }
 
+impl DiscordScope {
+    /// Scope pinned to one admitted chat turn: exactly the
+    /// authenticated guild and native channel, nothing else. Built
+    /// only from the post-admission event's guild scope and native
+    /// channel (T3): the caller layers the operator action
+    /// allowlist and the probed members intent on top. An empty
+    /// role set keeps role mutations unrestricted, matching the
+    /// operator-scope semantics above.
+    pub fn admitted(guild: &str, channel: &str) -> Self {
+        Self {
+            guilds: [guild.to_owned()].into_iter().collect(),
+            channels: [channel.to_owned()].into_iter().collect(),
+            roles: HashSet::new(),
+            actions: None,
+            members_intent: false,
+        }
+    }
+}
+
+/// Probed application capabilities for one bot token: the
+/// privileged intent flags from GET `applications/@me` (T3). Both
+/// default to absent; a probe that cannot prove an intent leaves
+/// it off (fail closed). This deliberately differs from the
+/// Python `_PERMISSIVE_CAPS` default (all on until detected):
+/// here an undetected intent hides its actions instead of
+/// exposing them to a call-time 403.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscordCapabilities {
+    /// Server Members intent (flag bits 14/15): member actions are
+    /// exposed only when this holds.
+    pub members_intent: bool,
+    /// Message Content intent (flag bits 18/19): when absent, reads
+    /// keep returning message metadata while the schema carries the
+    /// upstream hint that `content` is limited to mentions and DMs.
+    pub message_content: bool,
+}
+
+impl DiscordCapabilities {
+    /// Fail-closed probe result: no intent proven.
+    fn unknown() -> Self {
+        Self {
+            members_intent: false,
+            message_content: false,
+        }
+    }
+}
+
 /// One row of the Interfaces action table, shared by reads and mutations.
 struct Action {
     /// Action name as it appears in the schema enum.
@@ -238,6 +285,45 @@ fn is_mutation(action: &str) -> bool {
     MUT_ACTIONS.iter().any(|item| item.name == action)
 }
 
+/// Whether `name` is a known Discord action on either tool (T3:
+/// unknown `discord.server_actions` entries are dropped with a
+/// warning instead of narrowing the visible set by accident).
+pub fn is_known_action(name: &str) -> bool {
+    READ_ACTIONS
+        .iter()
+        .chain(MUT_ACTIONS.iter())
+        .any(|item| item.name == name)
+}
+
+/// Upper bound for the T3 capability probe (Python `_discord_request`
+/// uses `timeout=5` for `_fetch_capabilities`). The transport's own
+/// 15 s client timeout stays the backstop; this bound keeps gateway
+/// startup and messaging latency capped at five seconds.
+const CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Application flag bits from GET `applications/@me` (Python
+/// `_FLAGS_GUILD_MEMBERS`: the base intent or its <100-guild
+/// limited variant grants member actions).
+const FLAGS_GUILD_MEMBERS: u64 = (1 << 14) | (1 << 15);
+/// Application flag bits for the Message Content intent (Python
+/// `_FLAGS_MESSAGE_CONTENT`, base or limited variant).
+const FLAGS_MESSAGE_CONTENT: u64 = (1 << 18) | (1 << 19);
+
+/// Upstream limited-content hint (Python `_CONTENT_NOTE`), appended
+/// to a tool description when the Message Content intent is absent:
+/// message metadata is still returned, but `content` is limited to
+/// mentions and DMs.
+const CONTENT_NOTE_NAMES: [&str; 2] = ["fetch_messages", "list_pins"];
+fn content_note(names: &[&str]) -> String {
+    format!(
+        "\n\nNOTE: Bot does NOT have the MESSAGE_CONTENT privileged intent. {} will return message metadata (author, \
+         timestamps, attachments, reactions, pin state) but `content` will be \
+         empty for messages not sent as a direct mention to the bot or in DMs. \
+         Enable the intent in the Discord Developer Portal to see all content.",
+        names.join(" and ")
+    )
+}
+
 /// Parameters every Discord id travels in; all are strings of 1-20
 /// ASCII digits naming a nonzero snowflake.
 const ID_FIELDS: &[&str] = &[
@@ -289,6 +375,17 @@ pub struct DiscordTools {
     transport: Arc<dyn RestTransport>,
     scope: DiscordScope,
     pacer: Mutex<BucketPacer>,
+    /// Message Content intent as last probed: when false the specs
+    /// carry the upstream limited-content hint. Defaults to true so
+    /// unprobed dispatch keeps the historical schemas byte-for-byte;
+    /// chat turns apply the probe result before registering.
+    message_content: bool,
+    /// Hide guild-wide member search from the core tool even when
+    /// the members intent holds (T3: ordinary chat turns expose
+    /// `search_members` to configured admin users only). Defaults
+    /// to false (historical visibility); the admin tool is
+    /// unaffected either way.
+    core_search_admin_only: bool,
 }
 
 impl DiscordTools {
@@ -298,6 +395,8 @@ impl DiscordTools {
             transport,
             scope,
             pacer: Mutex::new(BucketPacer::new()),
+            message_content: true,
+            core_search_admin_only: false,
         }
     }
 
@@ -306,14 +405,83 @@ impl DiscordTools {
         Self::new(Arc::new(ReqwestTransport::new(token)), scope)
     }
 
+    /// Build dispatch with `token` but route REST through `base_url`
+    /// (loopback fixtures and proxies in gating tests). Production
+    /// turns use [`Self::from_token`]; the probe and dispatch both
+    /// run against this base.
+    pub fn from_token_with_base(token: String, scope: DiscordScope, base_url: &str) -> Self {
+        Self::new(
+            Arc::new(ReqwestTransport::with_base(token, base_url)),
+            scope,
+        )
+    }
+
+    /// Layer probed capabilities onto dispatch: the members intent
+    /// gates member actions through the scope, and a missing
+    /// message-content intent annotates the specs (T3).
+    pub fn apply_capabilities(&mut self, caps: &DiscordCapabilities) {
+        self.scope.members_intent = caps.members_intent;
+        self.message_content = caps.message_content;
+    }
+
+    /// Capabilities currently applied to this dispatch.
+    pub fn capabilities(&self) -> DiscordCapabilities {
+        DiscordCapabilities {
+            members_intent: self.scope.members_intent,
+            message_content: self.message_content,
+        }
+    }
+
+    /// Hide guild-wide member search from the core `discord` tool
+    /// (T3: `search_members` is admin-only on chat turns). The
+    /// admin tool keeps its own member actions regardless.
+    pub fn with_core_search_admin_only(mut self, admin_only: bool) -> Self {
+        self.core_search_admin_only = admin_only;
+        self
+    }
+
+    /// Probe the application intent flags via GET `applications/@me`
+    /// on this dispatch's own bot transport (Python
+    /// `_fetch_capabilities`), bounded by [`CAPABILITY_TIMEOUT`].
+    /// Any failure — timeout, non-2xx, unreadable body — answers
+    /// fail-closed (no intent proven), never an error: the probe
+    /// hides member actions but never breaks boot or messaging.
+    pub async fn probe_capabilities(&self) -> DiscordCapabilities {
+        let outcome = tokio::time::timeout(
+            CAPABILITY_TIMEOUT,
+            self.transport
+                .request("GET", "applications/@me", &Value::Null),
+        )
+        .await;
+        let Ok(Ok(outcome)) = outcome else {
+            return DiscordCapabilities::unknown();
+        };
+        if !(200..300).contains(&outcome.status) {
+            return DiscordCapabilities::unknown();
+        }
+        let body: Value = serde_json::from_slice(&outcome.body).unwrap_or(Value::Null);
+        let flags = body.get("flags").and_then(Value::as_u64).unwrap_or(0);
+        DiscordCapabilities {
+            members_intent: flags & FLAGS_GUILD_MEMBERS != 0,
+            message_content: flags & FLAGS_MESSAGE_CONTENT != 0,
+        }
+    }
+
     /// Actions visible to `tool` after tool membership, members-intent
-    /// and allowlist filtering, in manifest order.
+    /// and allowlist filtering, in manifest order. Chat turns for
+    /// ordinary actors additionally hide guild-wide member search
+    /// from the core tool (T3: admin-only).
     fn visible_actions(&self, tool: DiscordTool) -> Vec<&'static Action> {
         READ_ACTIONS
             .iter()
             .chain(MUT_ACTIONS.iter())
             .filter(|action| tool.owns(action))
             .filter(|action| self.scope.members_intent || !action.members_intent)
+            .filter(|action| {
+                !(self.core_search_admin_only
+                    && tool == DiscordTool::Core
+                    && action.name == "search_members")
+            })
             .filter(|action| {
                 self.scope
                     .actions
@@ -354,9 +522,28 @@ impl DiscordTools {
                  per-guild permission (e.g. MANAGE_ROLES for add_role).",
             ),
         };
+        // Without the Message Content intent the reads keep
+        // returning message metadata while `content` is limited
+        // (T3: the upstream Python `_CONTENT_NOTE`, appended after
+        // the guidance exactly as upstream renders it).
+        let content_note = if !self.message_content {
+            let mut names: Vec<&str> = actions
+                .iter()
+                .map(|action| action.name)
+                .filter(|name| CONTENT_NOTE_NAMES.contains(name))
+                .collect();
+            names.sort();
+            names.dedup();
+            (!names.is_empty()).then(|| content_note(&names))
+        } else {
+            None
+        }
+        .unwrap_or_default();
         Some(ToolSpec {
             name: tool.name().to_string(),
-            description: format!("{lead}\n\nAvailable actions:\n{manifest_block}\n\n{guidance}"),
+            description: format!(
+                "{lead}\n\nAvailable actions:\n{manifest_block}\n\n{guidance}{content_note}"
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1665,5 +1852,115 @@ mod tests {
                 "previewed non-mutation {name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discord_capability_probe_reads_intent_flags() {
+        // Bits 14/15 (members) and 18/19 (content) all set.
+        let fixture = Fixture::serve(vec![respond("200 OK", r#"{"id":"1","flags":835584}"#)]);
+        let probed = fixture
+            .tools(scope_with(false, None))
+            .probe_capabilities()
+            .await;
+        assert_eq!(
+            probed,
+            DiscordCapabilities {
+                members_intent: true,
+                message_content: true,
+            }
+        );
+        // Members intent only: message content stays absent.
+        let fixture = Fixture::serve(vec![respond("200 OK", r#"{"id":"1","flags":49152}"#)]);
+        let probed = fixture
+            .tools(scope_with(false, None))
+            .probe_capabilities()
+            .await;
+        assert_eq!(
+            probed,
+            DiscordCapabilities {
+                members_intent: true,
+                message_content: false,
+            }
+        );
+        // No flags: both intents absent.
+        let fixture = Fixture::serve(vec![respond("200 OK", r#"{"id":"1"}"#)]);
+        let probed = fixture
+            .tools(scope_with(false, None))
+            .probe_capabilities()
+            .await;
+        assert_eq!(
+            probed,
+            DiscordCapabilities {
+                members_intent: false,
+                message_content: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn discord_capability_probe_is_fail_closed() {
+        // Closed port: the probe answers no-intent at once instead of
+        // erroring, so boot and messaging never depend on it.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let tools = DiscordTools::new(
+            Arc::new(ReqwestTransport::with_base(
+                "fake-bot-token",
+                format!("http://127.0.0.1:{port}"),
+            )),
+            scope_with(true, None),
+        );
+        assert_eq!(
+            tools.probe_capabilities().await,
+            DiscordCapabilities {
+                members_intent: false,
+                message_content: false,
+            }
+        );
+    }
+
+    #[test]
+    fn discord_content_note_marks_limited_reads() {
+        // Unprobed dispatch keeps the historical schemas: no note.
+        let plain = Fixture::serve(vec![]).tools(scope_with(true, None));
+        assert!(
+            !plain
+                .spec(DiscordTool::Core)
+                .expect("core spec")
+                .description
+                .contains("MESSAGE_CONTENT"),
+            "unprobed specs carry no content note"
+        );
+        // Without the content intent the reads keep their metadata
+        // shape note in the description (upstream `_CONTENT_NOTE`).
+        let mut limited = Fixture::serve(vec![]).tools(scope_with(true, None));
+        limited.apply_capabilities(&DiscordCapabilities {
+            members_intent: true,
+            message_content: false,
+        });
+        assert_eq!(
+            limited.capabilities(),
+            DiscordCapabilities {
+                members_intent: true,
+                message_content: false,
+            }
+        );
+        let core = limited.spec(DiscordTool::Core).expect("core spec");
+        assert!(
+            core.description.contains(
+                "NOTE: Bot does NOT have the MESSAGE_CONTENT privileged intent. fetch_messages"
+            ),
+            "unexpected description: {}",
+            core.description
+        );
+        let admin = limited.spec(DiscordTool::Admin).expect("admin spec");
+        assert!(
+            admin.description.contains("list_pins"),
+            "admin note names its limited reads: {}",
+            admin.description
+        );
     }
 }

@@ -31,7 +31,15 @@ use hermes_llm::{
 use hermes_tools::HermesToolRegistry;
 
 mod chat_policy;
+/// T3 Discord chat-tool gating (origin, operator config, capability
+/// admission, mutation approval). T4 reuses the config/capability
+/// helpers through the re-exports below.
+pub mod discord_tools;
 pub mod speech;
+pub use discord_tools::{
+    DiscordGateContext, DiscordPlan, DiscordToolConfig, admit_and_register_chat_tools,
+    build_planned_tools, discord_capabilities, discord_tool_config_at, plan_discord_chat_tools,
+};
 
 /// `agent.max_turns` from one home's `config.yaml` (positive only;
 /// missing/invalid keeps the chat path unbounded).
@@ -4418,7 +4426,7 @@ fn notice_vision_omitted(profile_home: &Path, reason: &str) {
 /// `DEFAULT_CONFIG` merged underneath (see
 /// `merged_profile_config_at`); missing or unparseable file reads
 /// as no config, matching [`config_terminal_backend_at`].
-fn profile_config_value_at(home: &Path) -> Option<serde_json::Value> {
+pub(crate) fn profile_config_value_at(home: &Path) -> Option<serde_json::Value> {
     merged_profile_config_at(home)
 }
 
@@ -4427,7 +4435,7 @@ fn profile_config_value_at(home: &Path) -> Option<serde_json::Value> {
 /// [`profile_config_values_with_secrets_at`]) — the variant
 /// registry builders holding secrets use for every string they
 /// route by.
-fn profile_config_value_with_secrets_at(
+pub(crate) fn profile_config_value_with_secrets_at(
     home: &Path,
     secrets: &ProfileSecrets,
 ) -> Option<serde_json::Value> {
@@ -5992,6 +6000,11 @@ pub struct DenyPromptRegistry {
     /// decisions deny with no human to ask; chat turns consult it
     /// for Ask-class terminal, stdin, and Python calls only.
     chat_gate: Option<Arc<dyn ChatGate>>,
+    /// Admitted Discord origin scope for one chat turn (T3): set
+    /// only when Discord chat tools registered for this turn. The
+    /// dispatch gate denies both Discord tool names without one —
+    /// including unattended turns, which never set it.
+    discord: Option<DiscordGateContext>,
     /// Per-call evidence in dispatch order: every call that
     /// reached this gate, with `success` true only when the
     /// inner registry returned a non-error result. Gate-blocked
@@ -6011,6 +6024,7 @@ impl DenyPromptRegistry {
             sudo_password_configured: None,
             cancel: None,
             chat_gate: None,
+            discord: None,
             evidence: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -6043,6 +6057,7 @@ impl DenyPromptRegistry {
             ),
             cancel: None,
             chat_gate: None,
+            discord: None,
             evidence: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -6060,6 +6075,16 @@ impl DenyPromptRegistry {
     /// the deny-by-default posture with no human to ask.
     pub fn with_chat_gate(mut self, gate: Arc<dyn ChatGate>) -> Self {
         self.chat_gate = Some(gate);
+        self
+    }
+
+    /// Install the admitted Discord origin scope for a chat turn
+    /// whose registry carries Discord tools (T3 builder, before
+    /// the gate is shared). With no context the dispatch gate
+    /// denies both Discord tool names, so an unattended or
+    /// unadmitted turn can never reach them through this registry.
+    pub fn with_discord_context(mut self, context: DiscordGateContext) -> Self {
+        self.discord = Some(context);
         self
     }
 
@@ -6591,6 +6616,144 @@ fn evidence_shape_counts(name: &str, action: Option<&str>, value: &serde_json::V
     true
 }
 
+impl DenyPromptRegistry {
+    /// T3 Discord gate, in the registry dispatch path actually used
+    /// by chat (not a side path). `Some` refuses fail-closed
+    /// before any REST; `None` lets the call continue — reads to
+    /// the inner registry (which re-enforces scope, allowlist and
+    /// intent), approved mutations to the single inner dispatch
+    /// the tail of [`ToolRegistry::dispatch`] performs.
+    async fn gate_discord_call(&self, call: &ToolCall) -> Option<serde_json::Value> {
+        let name = call.name.as_str();
+        // Unattended turns carry no chat gate: both Discord tool
+        // names deny here even if the inner registry exposes them.
+        let Some(gate) = self.chat_gate.as_ref() else {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(
+                    "BLOCKED: unattended turns cannot use Discord tools; denied by default. The call was not run."
+                        .to_owned(),
+                ),
+            ));
+        };
+        // No admitted origin rode this turn: deny, even when the
+        // inner registry unexpectedly exposes the tools.
+        let Some(context) = self.discord.as_ref() else {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(
+                    "BLOCKED: this chat has no admitted Discord origin for Discord tools; denied by default. The call was not run."
+                        .to_owned(),
+                ),
+            ));
+        };
+        // Reads (and invalid calls) pass through: the inner
+        // registry re-enforces scope, allowlist and intent there.
+        let preview = hermes_tools::discord_mutation_preview(call)?;
+        // A target outside the admitted guild/channel never reaches
+        // approval, let alone REST.
+        if !discord_tools::discord_gate_target_ok(context, call) {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(
+                    "BLOCKED: Discord call target is outside the admitted guild/channel scope. The call was not run."
+                        .to_owned(),
+                ),
+            ));
+        }
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        // Operator policy before the prompt: a disallowed action is
+        // not asked about.
+        if !discord_tools::discord_tool_config_reread(&self.profile_home)
+            .is_some_and(|policy| policy.allows(action))
+        {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(
+                    "BLOCKED: this Discord action is disabled by config (discord.server_actions). The call was not run."
+                        .to_owned(),
+                ),
+            ));
+        }
+        // Approval exactly once for this concrete call: the reason
+        // carries the action with its validated targets.
+        let snapshot =
+            chat_policy::chat_snapshot(&self.profile_home, self.sudo_password_configured);
+        let approved = discord_tools::discord_call_fingerprint(call);
+        match discord_tools::await_once_grant(
+            gate.as_ref(),
+            call,
+            &preview,
+            snapshot.timeout,
+            self.cancel.as_ref(),
+        )
+        .await
+        {
+            discord_tools::OnceOutcome::Granted => {}
+            discord_tools::OnceOutcome::Cancelled => return Some(self.interrupted(name)),
+            discord_tools::OnceOutcome::Refused => {
+                let label = chat_policy::denial_label(gate.as_ref());
+                return Some(self.refuse(
+                    name,
+                    blocked_envelope(chat_policy::refused_message(
+                        &label,
+                        "The call was not run.",
+                    )),
+                ));
+            }
+            discord_tools::OnceOutcome::TimedOut => {
+                return Some(self.refuse(
+                    name,
+                    blocked_envelope(chat_policy::timed_out_message("The call was not run.")),
+                ));
+            }
+            discord_tools::OnceOutcome::Unbounded => {
+                return Some(self.refuse(
+                    name,
+                    blocked_envelope(chat_policy::unbounded_message("The call was not run.")),
+                ));
+            }
+        }
+        // The grant covers only the approved call: a stop that
+        // landed during the wait, and any divergence of the
+        // dispatched bytes, both deny before REST.
+        if let Some(stopped) = self.stopped(name) {
+            return Some(stopped);
+        }
+        if discord_tools::discord_call_fingerprint(call) != approved {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(
+                    "BLOCKED: Discord approval does not match the dispatched call; denied by default. The call was not run."
+                        .to_owned(),
+                ),
+            ));
+        }
+        // Re-read the operator policy immediately before dispatch:
+        // an action or scope narrowed since approval denies.
+        let narrowed = match discord_tools::discord_tool_config_reread(&self.profile_home) {
+            Some(policy) => {
+                !policy.allows(action) || !policy.admits_scope(&context.guild, &context.channel)
+            }
+            None => true,
+        };
+        if narrowed {
+            return Some(self.refuse(
+                name,
+                blocked_envelope(
+                    "BLOCKED: Discord operator policy narrowed since approval; denied by default. The call was not run."
+                        .to_owned(),
+                ),
+            ));
+        }
+        None
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolRegistry for DenyPromptRegistry {
     fn register(&self, spec: hermes_contracts::ToolSpec) -> hermes_contracts::ContractsResult<()> {
@@ -6629,6 +6792,15 @@ impl ToolRegistry for DenyPromptRegistry {
                 &name,
                 blocked_envelope(chat_policy::PAUSED_REFUSAL.to_owned()),
             ));
+        }
+        // T3: Discord calls gate through the admitted origin and
+        // the once-only mutation approval path; without a chat gate
+        // both tool names deny, even if the inner registry exposes
+        // them.
+        if matches!(call.name.as_str(), "discord" | "discord_admin")
+            && let Some(refusal) = self.gate_discord_call(&call).await
+        {
+            return Ok(refusal);
         }
         if call.name == hermes_tools::TERMINAL_NAME
             && let Some(command) = call
@@ -7530,6 +7702,56 @@ fn is_anthropic_fast_model(name: &str) -> bool {
     ANTHROPIC_FAST_MODELS.contains(&undated)
 }
 
+/// Admitted Discord origin for one chat turn (T3): the
+/// authenticated actor, guild scope and native channel of the
+/// post-admission Discord event. Derived ONLY from those wire
+/// fields — never from command arguments or prompt text — so a
+/// turn the gateway did not admit to a guild channel carries no
+/// platform tool authority at all. A missing guild (DMs), actor or
+/// channel admits nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordOrigin {
+    /// Authenticated sender id (`msg.user_id`).
+    pub actor: String,
+    /// Authenticated guild (server) id (`route.scope`).
+    pub guild: String,
+    /// Authenticated native channel: the thread id when the event
+    /// is in a thread, else the channel id (`route`).
+    pub channel: String,
+}
+
+impl DiscordOrigin {
+    /// Derive the admitted origin from post-admission event fields.
+    /// `thread` is the thread slot, passed only for thread-kind
+    /// events; any other platform, or a blank actor, guild or
+    /// channel, admits nothing.
+    pub fn from_event_parts(
+        platform: &str,
+        actor: &str,
+        guild: Option<&str>,
+        chat: &str,
+        thread: Option<&str>,
+    ) -> Option<Self> {
+        if platform.trim() != "discord" {
+            return None;
+        }
+        let actor = actor.trim();
+        let guild = guild.map(str::trim).filter(|guild| !guild.is_empty())?;
+        let channel = thread
+            .map(str::trim)
+            .filter(|thread| !thread.is_empty())
+            .unwrap_or_else(|| chat.trim());
+        if actor.is_empty() || channel.is_empty() {
+            return None;
+        }
+        Some(Self {
+            actor: actor.to_owned(),
+            guild: guild.to_owned(),
+            channel: channel.to_owned(),
+        })
+    }
+}
+
 /// Inputs for one interactive chat turn through the shared
 /// runner: the profile's own home/secrets/skills, the durable
 /// session and its platform `source`, the prompt and attached
@@ -7557,6 +7779,9 @@ pub struct ChatTurn<'a> {
     pub steer: Arc<crate::SteerInbox>,
     pub observer: Arc<dyn crate::TurnObserver>,
     pub gate: Arc<dyn ChatGate>,
+    /// Admitted Discord origin for Discord chat turns (`None`
+    /// everywhere else): Discord tools register only for it.
+    pub discord_origin: Option<DiscordOrigin>,
 }
 
 /// `reasoning_effort` override from chat `preferences`, using
@@ -7693,6 +7918,7 @@ pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, 
         chat_gate: Some(turn.gate),
         preferences: Some(turn.preferences),
         desktop: None,
+        discord_origin: turn.discord_origin,
     })
     .await
 }
@@ -7993,6 +8219,7 @@ pub async fn run_unattended_turn_bound_to_kanban(
         chat_gate: None,
         preferences: None,
         desktop: None,
+        discord_origin: None,
     })
     .await
 }
@@ -8104,6 +8331,7 @@ async fn run_unattended_turn_inner(
         // kanban, PTY, plain gateway peers) ever receives a
         // desktop hook.
         desktop: None,
+        discord_origin: None,
     })
     .await
 }
@@ -8185,6 +8413,7 @@ pub async fn run_desktop_turn(turn: DesktopTurn<'_>) -> Result<UnattendedTurnOut
         chat_gate: None,
         preferences: None,
         desktop: Some(turn.setup),
+        discord_origin: None,
     })
     .await
 }
@@ -8255,6 +8484,9 @@ struct CommonTurn<'a> {
     /// Server-provided desktop hook; `Some` only from
     /// [`run_desktop_turn`].
     desktop: Option<Arc<dyn DesktopTurnSetup>>,
+    /// Admitted Discord origin (T3); `Some` only on chat turns
+    /// carrying one. Unattended turns never set this.
+    discord_origin: Option<DiscordOrigin>,
 }
 
 async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
@@ -8279,6 +8511,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         chat_gate,
         preferences,
         desktop,
+        discord_origin,
     } = req;
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
@@ -8350,6 +8583,17 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     if let Some(desktop) = &desktop {
         desktop.install(&core)?;
     }
+    // T3: Discord chat tools register only for an admitted origin,
+    // with this turn's profile token and config, after the
+    // capability probe. Anything unadmitted hides the tools without
+    // failing the turn — ordinary messaging stays usable.
+    let discord_context = admit_and_register_chat_tools(
+        discord_origin.as_ref(),
+        &profile_config_value_with_secrets_at(profile_home, secrets).unwrap_or_default(),
+        secrets.get(discord_tools::DISCORD_BOT_TOKEN_ENV),
+        &core,
+    )
+    .await;
     let tool_names: Vec<String> = core.list().iter().map(|s| s.name.clone()).collect();
     let gate_registry = DenyPromptRegistry::new_with_secrets(
         core.clone(),
@@ -8362,6 +8606,13 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // one (chat turns); unattended turns keep `None`.
     let gate_registry = match chat_gate {
         Some(chat_gate) => gate_registry.with_chat_gate(chat_gate),
+        None => gate_registry,
+    };
+    // The admitted Discord scope rides the registry only when
+    // tools registered for it; the dispatch gate denies both
+    // Discord names without one.
+    let gate_registry = match discord_context {
+        Some(context) => gate_registry.with_discord_context(context),
         None => gate_registry,
     };
     let gate = Arc::new(gate_registry);
@@ -14428,6 +14679,7 @@ fallback_providers:
                 tool_names: Arc::new(StdMutex::new(Vec::new())),
             }),
             gate,
+            discord_origin: None,
         })
         .await;
         let error = refused.expect_err("paused home must refuse the chat turn");
@@ -14468,6 +14720,7 @@ fallback_providers:
                 tool_names: Arc::new(StdMutex::new(Vec::new())),
             }),
             gate,
+            discord_origin: None,
         })
         .await;
         let error = refused.expect_err("blank session must refuse");
@@ -14697,6 +14950,7 @@ fallback_providers:
             steer: steer.clone(),
             observer: observer.clone(),
             gate: gate.clone(),
+            discord_origin: None,
         })
         .await
         .expect("first chat turn runs");
@@ -14753,6 +15007,7 @@ fallback_providers:
             steer: steer.clone(),
             observer: observer.clone(),
             gate: gate.clone(),
+            discord_origin: None,
         })
         .await
         .expect("other-session chat turn runs");
@@ -14775,6 +15030,7 @@ fallback_providers:
             steer: steer.clone(),
             observer: observer.clone(),
             gate: gate.clone(),
+            discord_origin: None,
         })
         .await
         .expect("second chat turn runs");
@@ -14873,6 +15129,7 @@ fallback_providers:
                 tool_names: Arc::new(StdMutex::new(Vec::new())),
             }),
             gate,
+            discord_origin: None,
         })
         .await
     }
@@ -15529,6 +15786,7 @@ fallback_providers:
                     tool_names: Arc::new(StdMutex::new(Vec::new())),
                 }),
                 gate,
+                discord_origin: None,
             })
             .await
             .expect("turn")
@@ -16772,6 +17030,438 @@ fallback_providers:
         assert!(
             today.ends_with(&iso_from_unix_local(now_unix_secs().max(0) as u64)[..4]),
             "{today}"
+        );
+    }
+
+    /// T3: only a properly admitted Discord origin exposes chat
+    /// tools. Two profiles (admitted vs disabled toolset), an
+    /// unrelated Slack event and an absent origin are compared;
+    /// guild/user derivation never comes from prompt text.
+    #[test]
+    fn discord_tools_require_admitted_origin() {
+        use hermes_contracts::ToolRegistry;
+        use hermes_tools::{DiscordCapabilities, DiscordTool};
+
+        let caps = DiscordCapabilities {
+            members_intent: true,
+            message_content: true,
+        };
+        // Admitted profile: token plus a config naming the actor
+        // as an admin user.
+        let home_a = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home_a.path().join("config.yaml"),
+            "discord:\n  admin_users:\n    - \"7\"\n",
+        )
+        .expect("seed config");
+        let secrets_a = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("DISCORD_BOT_TOKEN", "token-a")]),
+            home_a.path(),
+            None,
+        );
+        let origin_a = DiscordOrigin::from_event_parts("discord", "7", Some("1"), "2", None)
+            .expect("admitted discord origin");
+        // A thread event exposes the thread id as the native channel.
+        let threaded = DiscordOrigin::from_event_parts("discord", "7", Some("1"), "2", Some("9"))
+            .expect("thread origin");
+        assert_eq!(threaded.channel, "9");
+        assert_eq!(origin_a.channel, "2");
+
+        let config_a = discord_tools::discord_tool_config_at(home_a.path(), &secrets_a);
+        let token_a = secrets_a.get("DISCORD_BOT_TOKEN").expect("profile A token");
+        let plan_a = discord_tools::plan_discord_chat_tools(&origin_a, &config_a, token_a, &caps)
+            .expect("profile A admits discord chat tools");
+        assert!(plan_a.enable_admin, "configured admin keeps discord_admin");
+        let registry_a = HermesToolRegistry::new();
+        registry_a
+            .register_discord(
+                std::sync::Arc::new(discord_tools::build_planned_tools(&plan_a, token_a)),
+                true,
+            )
+            .expect("register admitted tools");
+        let names_a: Vec<String> = registry_a
+            .list()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        assert!(names_a.contains(&"discord".to_owned()), "{names_a:?}");
+        assert!(names_a.contains(&"discord_admin".to_owned()), "{names_a:?}");
+        let admin_core = registry_a
+            .describe("discord")
+            .expect("core spec registered");
+        assert!(
+            admin_core.parameters["properties"]["action"]["enum"]
+                .as_array()
+                .expect("action enum")
+                .iter()
+                .any(|action| action == "search_members"),
+            "admin turns keep guild-wide search"
+        );
+
+        // Same origin, but the actor is not a configured admin:
+        // core stays, admin is hidden, and core loses guild search.
+        let plain =
+            DiscordOrigin::from_event_parts("discord", "8", Some("1"), "2", None).expect("origin");
+        let plan_plain = discord_tools::plan_discord_chat_tools(&plain, &config_a, token_a, &caps)
+            .expect("ordinary actor still gets core tools");
+        assert!(!plan_plain.enable_admin);
+        let registry_plain = HermesToolRegistry::new();
+        registry_plain
+            .register_discord(
+                std::sync::Arc::new(discord_tools::build_planned_tools(&plan_plain, token_a)),
+                false,
+            )
+            .expect("register core tools");
+        let names_plain: Vec<String> = registry_plain
+            .list()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        assert!(
+            names_plain.contains(&"discord".to_owned()),
+            "{names_plain:?}"
+        );
+        assert!(
+            !names_plain.contains(&"discord_admin".to_owned()),
+            "{names_plain:?}"
+        );
+        let core = registry_plain.describe("discord").expect("core spec");
+        let actions = core.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        assert!(
+            actions.iter().any(|action| action == "fetch_messages"),
+            "core keeps channel reads: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| action == "create_thread"),
+            "core keeps thread creation: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| action == "search_members"),
+            "guild-wide search stays admin-only: {actions:?}"
+        );
+        let _ = DiscordTool::Core;
+
+        // Disabled toolset on profile B hides everything for the
+        // same admitted origin.
+        let home_b = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home_b.path().join("config.yaml"),
+            "discord:\n  enabled: false\n",
+        )
+        .expect("seed config");
+        let secrets_b = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("DISCORD_BOT_TOKEN", "token-b")]),
+            home_b.path(),
+            None,
+        );
+        let config_b = discord_tools::discord_tool_config_at(home_b.path(), &secrets_b);
+        assert!(
+            discord_tools::plan_discord_chat_tools(
+                &origin_a,
+                &config_b,
+                secrets_b.get("DISCORD_BOT_TOKEN").expect("token"),
+                &caps
+            )
+            .is_none(),
+            "disabled toolset hides discord tools"
+        );
+
+        // A configured guild pin that does not match the
+        // authenticated event hides the tools.
+        let home_c = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home_c.path().join("config.yaml"),
+            "discord:\n  guild_id: \"9\"\n  channel_id: \"3\"\n",
+        )
+        .expect("seed config");
+        let secrets_c = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("DISCORD_BOT_TOKEN", "token-c")]),
+            home_c.path(),
+            None,
+        );
+        let config_c = discord_tools::discord_tool_config_at(home_c.path(), &secrets_c);
+        assert!(
+            discord_tools::plan_discord_chat_tools(
+                &origin_a,
+                &config_c,
+                secrets_c.get("DISCORD_BOT_TOKEN").expect("token"),
+                &caps
+            )
+            .is_none(),
+            "configured scope must match the authenticated event"
+        );
+
+        // Unrelated platform, DM-shaped (no guild scope), and
+        // missing actor/channel origins never admit.
+        assert!(
+            DiscordOrigin::from_event_parts("slack", "U1", Some("T1"), "C1", None).is_none(),
+            "slack is not a discord origin"
+        );
+        assert!(
+            DiscordOrigin::from_event_parts("discord", "7", None, "2", None).is_none(),
+            "DM without guild scope admits nothing"
+        );
+        assert!(
+            DiscordOrigin::from_event_parts("discord", "", Some("1"), "2", None).is_none(),
+            "missing actor admits nothing"
+        );
+        assert!(
+            DiscordOrigin::from_event_parts("discord", "7", Some("1"), "", None).is_none(),
+            "missing channel admits nothing"
+        );
+        // A blank token admits nothing even for a good origin.
+        assert!(
+            discord_tools::plan_discord_chat_tools(&origin_a, &config_a, "   ", &caps).is_none(),
+            "missing token admits nothing"
+        );
+    }
+
+    /// T3: a denied Discord mutation never reaches REST, while the
+    /// same call after an explicit allow runs exactly one mutating
+    /// request. The loopback fixture counts mutating requests.
+    #[tokio::test]
+    async fn discord_mutation_denial_never_calls_tool() {
+        use hermes_contracts::ToolRegistry;
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        /// Loopback fixture recording full requests (heads plus any
+        /// body), mirroring the hermes-tools Discord fixture.
+        struct Fixture {
+            base: String,
+            requests: std::sync::Arc<StdMutex<Vec<String>>>,
+        }
+
+        fn read_http_request_full(stream: &mut TcpStream) -> String {
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let head_end = loop {
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    break pos + 4;
+                }
+                let count = stream.read(&mut buffer).expect("read request");
+                assert!(count > 0, "client closed before completing its request");
+                raw.extend_from_slice(&buffer[..count]);
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let content_length: usize = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .map(|(_, value)| value.trim().parse().expect("content-length"))
+                .unwrap_or(0);
+            let mut body = raw[head_end..].to_vec();
+            while body.len() < content_length {
+                let count = stream.read(&mut buffer).expect("read request body");
+                assert!(count > 0, "client closed before completing its body");
+                body.extend_from_slice(&buffer[..count]);
+            }
+            format!("{head}{}", String::from_utf8_lossy(&body))
+        }
+
+        fn respond(status: &str, body: &str) -> Vec<u8> {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        }
+
+        impl Fixture {
+            fn serve(responses: Vec<Vec<u8>>) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+                let base = format!("http://{}", listener.local_addr().expect("addr"));
+                let requests = std::sync::Arc::new(StdMutex::new(Vec::new()));
+                let seen = std::sync::Arc::clone(&requests);
+                std::thread::spawn(move || {
+                    for response in responses {
+                        let (mut stream, _) = listener.accept().expect("accept");
+                        seen.lock()
+                            .expect("lock")
+                            .push(read_http_request_full(&mut stream));
+                        let _ = stream.write_all(&response);
+                    }
+                });
+                Self { base, requests }
+            }
+
+            fn mutations(&self) -> usize {
+                self.requests
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .filter(|raw| {
+                        ["POST ", "PUT ", "PATCH ", "DELETE "]
+                            .iter()
+                            .any(|method| raw.starts_with(method))
+                    })
+                    .count()
+            }
+        }
+
+        /// Chat gate answering `ask_once` from a script: deny, then
+        /// allow the same mutation.
+        struct FakeOnceGate {
+            answers: StdMutex<VecDeque<bool>>,
+            asked: StdMutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ChatGate for FakeOnceGate {
+            async fn ask(&self, _call: &ToolCall, _reason: &str) -> bool {
+                false
+            }
+            async fn ask_once(&self, call: &ToolCall, reason: &str) -> bool {
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}|{reason}", call.name));
+                self.answers.lock().unwrap().pop_front().unwrap_or(false)
+            }
+        }
+
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "discord:\n  server_actions:\n    - delete_message\n    - fetch_messages\n",
+        )
+        .expect("seed config");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("DISCORD_BOT_TOKEN", "fake-token")]),
+            home.path(),
+            None,
+        );
+        // Channel metadata GET, then the single DELETE on approval.
+        let fixture = Fixture::serve(vec![
+            respond("200 OK", r#"{"id":"2","guild_id":"1"}"#),
+            respond("204 No Content", ""),
+        ]);
+        let scope = hermes_tools::DiscordScope::admitted("1", "2");
+        let tools = hermes_tools::DiscordTools::from_token_with_base(
+            "fake-token".to_owned(),
+            scope,
+            &fixture.base,
+        );
+        let inner = std::sync::Arc::new(HermesToolRegistry::new());
+        inner
+            .register_discord(std::sync::Arc::new(tools), true)
+            .expect("register discord tools");
+        let gate: std::sync::Arc<dyn ChatGate> = std::sync::Arc::new(FakeOnceGate {
+            answers: StdMutex::new(VecDeque::from([false, true])),
+            asked: StdMutex::new(Vec::new()),
+        });
+        let gate_registry = DenyPromptRegistry::new_with_secrets(
+            inner,
+            home.path().to_path_buf(),
+            home.path().to_path_buf(),
+            &secrets,
+        )
+        .with_chat_gate(gate)
+        .with_discord_context(discord_tools::DiscordGateContext {
+            guild: "1".to_owned(),
+            channel: "2".to_owned(),
+        });
+        let mutation = ToolCall {
+            name: "discord_admin".to_owned(),
+            arguments: serde_json::json!({
+                "action": "delete_message",
+                "channel_id": "2",
+                "message_id": "5",
+            }),
+        };
+        // Denial blocks before any REST: zero mutating requests.
+        let denied = gate_registry
+            .dispatch(mutation.clone())
+            .await
+            .expect("denial is a value");
+        assert_eq!(denied["is_error"], true, "{denied}");
+        assert_eq!(fixture.mutations(), 0, "denied mutation reached REST");
+        // The same call after an explicit allow runs exactly one
+        // mutating request (plus its scope metadata GET).
+        let allowed = gate_registry
+            .dispatch(mutation)
+            .await
+            .expect("allowance is a value");
+        assert_eq!(allowed["is_error"], false, "{allowed}");
+        assert_eq!(allowed["content"]["success"], true, "{allowed}");
+        assert_eq!(fixture.mutations(), 1, "allowed mutation must run once");
+
+        // Narrowing the operator allowlist after approval denies the
+        // next identical dispatch without new REST traffic.
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "discord:\n  server_actions:\n    - fetch_messages\n",
+        )
+        .expect("narrow config");
+        let narrowed = gate_registry
+            .dispatch(ToolCall {
+                name: "discord_admin".to_owned(),
+                arguments: serde_json::json!({
+                    "action": "delete_message",
+                    "channel_id": "2",
+                    "message_id": "5",
+                }),
+            })
+            .await
+            .expect("narrowed denial is a value");
+        assert_eq!(narrowed["is_error"], true, "{narrowed}");
+        assert_eq!(
+            fixture.mutations(),
+            1,
+            "narrowed mutation must not reach REST"
+        );
+
+        // Unattended dispatch (no chat gate) denies both tool names
+        // even though the inner registry exposes them.
+        let bare = DenyPromptRegistry::new_with_secrets(
+            {
+                let scope = hermes_tools::DiscordScope::admitted("1", "2");
+                let tools = hermes_tools::DiscordTools::from_token_with_base(
+                    "fake-token".to_owned(),
+                    scope,
+                    &fixture.base,
+                );
+                let registry = std::sync::Arc::new(HermesToolRegistry::new());
+                registry
+                    .register_discord(std::sync::Arc::new(tools), true)
+                    .expect("register discord tools");
+                registry
+            },
+            home.path().to_path_buf(),
+            home.path().to_path_buf(),
+            &secrets,
+        );
+        let refused = bare
+            .dispatch(ToolCall {
+                name: "discord_admin".to_owned(),
+                arguments: serde_json::json!({
+                    "action": "delete_message",
+                    "channel_id": "2",
+                    "message_id": "5",
+                }),
+            })
+            .await
+            .expect("unattended denial is a value");
+        assert_eq!(refused["is_error"], true, "{refused}");
+        let refused_read = bare
+            .dispatch(ToolCall {
+                name: "discord".to_owned(),
+                arguments: serde_json::json!({
+                    "action": "fetch_messages",
+                    "channel_id": "2",
+                }),
+            })
+            .await
+            .expect("unattended read denial is a value");
+        assert_eq!(refused_read["is_error"], true, "{refused_read}");
+        assert_eq!(
+            fixture.mutations(),
+            1,
+            "unattended dispatch must not reach REST"
         );
     }
 }
