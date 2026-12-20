@@ -362,6 +362,68 @@ pub async fn admit_and_register_chat_tools(
     Some(context)
 }
 
+/// Admit Discord tools for the interactive operator CLI (T4):
+/// the same loading/registration path as chat, but the scope
+/// comes from the operator's own configured guild/channel pins
+/// — there is no chat event to authenticate against. Returns
+/// the exact gate context for the dispatch-time mutation gate.
+/// `None` hides both tools without failing the turn: disabled
+/// toolset, blank/missing profile token, a missing pin (no
+/// authorized scope), no visible tools, or a failed
+/// registration. The CLI turn carries no Discord actor
+/// identity, so actor-matching cannot authorize `discord_admin`
+/// here: the local operator is the authorizing principal, and
+/// pins plus token admit BOTH toolsets (still scope-pinned,
+/// with every mutation once-gated at dispatch). Without this
+/// the `discord_admin` toolset entry could never register and
+/// explicit enablement would silently select nothing.
+pub async fn admit_and_register_cli_discord_tools(
+    home: &std::path::Path,
+    secrets: &ProfileSecrets,
+    registry: &HermesToolRegistry,
+) -> Option<DiscordGateContext> {
+    let token = secrets.get(DISCORD_BOT_TOKEN_ENV)?;
+    let config_value =
+        super::profile_config_value_with_secrets_at(home, secrets).unwrap_or_default();
+    let parsed = DiscordToolConfig::from_value(&config_value);
+    if !parsed.is_enabled() {
+        return None;
+    }
+    // Exact scope only: both pins must be configured. A
+    // half-pinned scope cannot pin REST calls exactly, so it
+    // admits nothing and both tools stay omitted.
+    let (guild, channel) = match (&parsed.guild_pin, &parsed.channel_pin) {
+        (Some(guild), Some(channel)) => (guild.clone(), channel.clone()),
+        _ => return None,
+    };
+    let origin = DiscordOrigin {
+        actor: String::new(),
+        guild,
+        channel,
+    };
+    // Same admission as chat, except the operator path authorizes
+    // the admin toolset too (see above): duplicate the short
+    // tail rather than threading an override through the shared
+    // chat entry point.
+    let draft = DiscordScope::admitted(&origin.guild, &origin.channel);
+    let probe = DiscordTools::from_token(token.to_owned(), draft);
+    let caps = discord_capabilities(token, &probe).await;
+    let mut plan = plan_discord_chat_tools(&origin, &parsed, token, &caps)?;
+    plan.enable_admin = true;
+    plan.restrict_core_search = false;
+    if !plan_has_visible_tools(&plan, token) {
+        return None;
+    }
+    let context = plan.context.clone();
+    if registry
+        .register_discord(Arc::new(build_planned_tools(&plan, token)), true)
+        .is_err()
+    {
+        return None;
+    }
+    Some(context)
+}
+
 /// Whether a Discord call's guild/channel arguments agree with the
 /// admitted origin. Arguments left absent are fine (actions without
 /// a target are filtered by the operator scope inside dispatch);
@@ -521,5 +583,127 @@ impl OnceDeadline {
             expired,
             _done: done,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    use crate::turn_factory::ProcessEnvSnapshot;
+    use hermes_contracts::ToolRegistry;
+
+    /// Seed this token's capability cache from a loopback probe so
+    /// admission tests never touch the real network.
+    fn seed_caps(token: &str, flags: u64) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if text.contains("\r\n\r\n") {
+                    break;
+                }
+                let count = stream.read(&mut buffer).expect("read request");
+                assert!(count > 0, "client closed before completing its request");
+                raw.extend_from_slice(&buffer[..count]);
+            }
+            let body = format!(r#"{{"id":"1","flags":{flags}}}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+        });
+        let probe = DiscordTools::from_token_with_base(
+            token.to_owned(),
+            DiscordScope::admitted("111", "222"),
+            &base,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(discord_capabilities(token, &probe));
+    }
+
+    fn cli_secrets(token: &str, home: &std::path::Path) -> ProfileSecrets {
+        ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([(DISCORD_BOT_TOKEN_ENV, token)]),
+            home,
+            None,
+        )
+    }
+
+    /// T4: pins plus token admit BOTH toolsets on the operator
+    /// path (no chat actor exists to match, so the operator is
+    /// the authorizing principal); without pins nothing
+    /// registers.
+    #[test]
+    fn discord_cli_admission_registers_both_toolsets() {
+        let token = "t4-cli-token";
+        seed_caps(token, 835_584);
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "discord:\n  guild_id: '111'\n  channel_id: '222'\n",
+        )
+        .expect("seed config");
+        let secrets = cli_secrets(token, home.path());
+        let registry = HermesToolRegistry::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let context = runtime
+            .block_on(admit_and_register_cli_discord_tools(
+                home.path(),
+                &secrets,
+                &registry,
+            ))
+            .expect("pinned operator path admits");
+        assert_eq!(context.guild, "111");
+        assert_eq!(context.channel, "222");
+        let names: Vec<String> = registry
+            .list()
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        assert!(names.contains(&"discord".to_owned()), "{names:?}");
+        assert!(names.contains(&"discord_admin".to_owned()), "{names:?}");
+        let core = registry.describe("discord").expect("core spec");
+        assert!(
+            core.parameters["properties"]["action"]["enum"]
+                .as_array()
+                .expect("action enum")
+                .iter()
+                .any(|action| action == "search_members"),
+            "operator keeps guild-wide search"
+        );
+
+        // No pins: no authorized scope, both tools omitted.
+        let bare_home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            bare_home.path().join("config.yaml"),
+            "discord:\n  enabled: true\n",
+        )
+        .expect("seed config");
+        let bare_secrets = cli_secrets("t4-cli-token-unpinned", bare_home.path());
+        let bare_registry = HermesToolRegistry::new();
+        assert!(
+            runtime
+                .block_on(admit_and_register_cli_discord_tools(
+                    bare_home.path(),
+                    &bare_secrets,
+                    &bare_registry,
+                ))
+                .is_none(),
+            "unpinned operator path admits nothing"
+        );
+        assert!(bare_registry.list().is_empty());
     }
 }

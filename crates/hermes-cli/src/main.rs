@@ -12132,7 +12132,10 @@ fn gated_registry(
     cancel: Option<hermes_agent::CancellationToken>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
     let base_dir = inner.base_dir().to_path_buf();
-    gated_registry_dyn(ctx, inner, base_dir, prompt, cancel)
+    // Legacy runner: no prompt surface, so never an admitted
+    // Discord scope (the DenyPrompt gate would refuse mutations
+    // without asking anyway).
+    gated_registry_dyn(ctx, inner, base_dir, prompt, cancel, None)
 }
 
 fn gated_registry_dyn(
@@ -12141,6 +12144,7 @@ fn gated_registry_dyn(
     base_dir: PathBuf,
     prompt: Arc<dyn hermes_security::ApprovalPrompt>,
     cancel: Option<hermes_agent::CancellationToken>,
+    discord: Option<hermes_agent::turn_factory::DiscordGateContext>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
     let mut registry = approval::GatedRegistry::new(
         inner,
@@ -12151,6 +12155,9 @@ fn gated_registry_dyn(
         SessionId::new(ctx.session_id.clone()),
         cancel,
     );
+    if let Some(context) = discord {
+        registry = registry.with_discord_context(context);
+    }
     if let Some(judge) = &ctx.smart_judge {
         registry = registry.with_judge(judge.clone());
     }
@@ -12313,6 +12320,7 @@ fn child_turn_registry_dyn(
             base_dir,
             Arc::new(hermes_security::DenyPrompt),
             cancel,
+            None,
         )
     }
 }
@@ -12778,6 +12786,26 @@ async fn run_one_turn_with_usage_depth(
         },
     )?;
     let base_dir = concrete.base_dir().to_path_buf();
+    // T4: Discord tools register only on the interactive
+    // operator path, and only for an explicitly pinned scope
+    // (profile guild/channel pins plus token, through the
+    // shared T3 admission helper — never a raw background
+    // worker path). An unadmitted profile (no pins, no token,
+    // disabled config) hides both tools without failing the
+    // turn; unattended turns never reach admission and stay
+    // free of Discord auth. Registration also needs a real
+    // prompt surface: without one the gate could never approve
+    // a mutation, so promptless callers get no tools either.
+    let discord_context = if !unattended_gate && approval_prompt.is_some() {
+        hermes_agent::turn_factory::discord_tools::admit_and_register_cli_discord_tools(
+            &ctx.profile_home,
+            &ctx.secrets,
+            &concrete,
+        )
+        .await
+    } else {
+        None
+    };
     let concrete = live_work_registry(ctx, concrete, base_dir.clone());
     let (registry, gate): (
         Arc<dyn hermes_contracts::ToolRegistry>,
@@ -12797,7 +12825,14 @@ async fn run_one_turn_with_usage_depth(
         (registry, Some(gate))
     } else {
         let registry = match approval_prompt {
-            Some(prompt) => gated_registry_dyn(ctx, concrete, base_dir, prompt, cancel.clone()),
+            Some(prompt) => gated_registry_dyn(
+                ctx,
+                concrete,
+                base_dir,
+                prompt,
+                cancel.clone(),
+                discord_context,
+            ),
             None => concrete,
         };
         (registry, None)

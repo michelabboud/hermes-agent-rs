@@ -112,6 +112,7 @@ use hermes_agent::policy::{
     locked_terminal_refusal_at, locked_write_refusal, protected_instruction_label,
     read_profile_config, user_home, write_approval_class, write_candidates, yolo_env_enabled,
 };
+use hermes_agent::turn_factory::{DiscordGateContext, discord_tools as discord_gate};
 
 /// BLOCKED envelope text when the user answers Deny on the card.
 const BLOCKED_USER_DENY: &str = "BLOCKED: user denied this command. The command was not run.";
@@ -930,6 +931,10 @@ enum PromptOutcome {
 
 /// Decorating registry gating `terminal` dispatches behind the
 /// approval policy. See the module docs for the decision flow.
+/// Discord mutations (`discord`/`discord_admin` calls with a
+/// [`hermes_tools::discord_mutation_preview`]) gate behind an
+/// explicit once approval on the same prompt channel (T4); reads
+/// delegate untouched.
 pub struct GatedRegistry {
     inner: Arc<dyn ToolRegistry>,
     prompt: Arc<dyn ApprovalPrompt>,
@@ -940,6 +945,11 @@ pub struct GatedRegistry {
     base_dir: PathBuf,
     session_id: SessionId,
     cancel: Option<hermes_agent::CancellationToken>,
+    /// Admitted Discord operator scope for one interactive CLI
+    /// turn (T4): installed only when Discord tools registered
+    /// for the pinned guild/channel scope. The dispatch gate
+    /// denies both Discord tool names without one.
+    discord: Option<DiscordGateContext>,
     timeout_override: Option<Duration>,
     /// Smart guardian, consulted only on the terminal Ask path in
     /// `smart` mode (never for floors, yolo, or write gates).
@@ -972,6 +982,7 @@ impl GatedRegistry {
             base_dir,
             session_id,
             cancel,
+            discord: None,
             timeout_override: None,
             judge: None,
             #[cfg(test)]
@@ -985,6 +996,16 @@ impl GatedRegistry {
     /// absent means `smart` mode degrades to the manual prompt).
     pub fn with_judge(mut self, judge: Arc<dyn SmartJudge>) -> Self {
         self.judge = Some(judge);
+        self
+    }
+
+    /// Install the admitted Discord operator scope for an
+    /// interactive CLI turn whose registry carries Discord tools
+    /// (T4 builder, before the gate is shared). With no context
+    /// the dispatch gate denies both Discord tool names, so an
+    /// unadmitted turn can never reach them through this registry.
+    pub fn with_discord_context(mut self, context: DiscordGateContext) -> Self {
+        self.discord = Some(context);
         self
     }
 
@@ -1265,6 +1286,103 @@ impl GatedRegistry {
             PromptOutcome::TimedOut => Ok(blocked_timeout(timeout)),
         }
     }
+
+    /// Gate one Discord call on the interactive operator path
+    /// (T4): [`hermes_tools::discord_mutation_preview`] decides.
+    /// `None` (reads, unknown actions, invalid calls) delegates
+    /// untouched — the inner registry re-enforces scope,
+    /// allowlist and intent there. `Some(preview)` is a mutation
+    /// needing an explicit once approval for the concrete call:
+    /// no permanent grant is ever recorded, a non-interactive
+    /// prompt channel denies without asking (no silent allow),
+    /// and the current operator policy is re-read after approval
+    /// and before invoking the inner registry (deny if
+    /// narrowed). Every refusal is the existing blocked
+    /// envelope; nothing here touches REST.
+    async fn dispatch_discord(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        let Some(preview) = hermes_tools::discord_mutation_preview(&call) else {
+            return self.inner.dispatch(call).await;
+        };
+        // No admitted CLI scope rode this turn: deny, even when
+        // the inner registry unexpectedly exposes the tools.
+        let Some(context) = self.discord.as_ref() else {
+            return Ok(blocked_envelope(
+                "BLOCKED: this run has no admitted Discord scope for Discord tools; denied by default. The call was not run."
+                    .to_owned(),
+            ));
+        };
+        // A target outside the pinned guild/channel scope never
+        // reaches approval, let alone REST.
+        if !discord_gate::discord_gate_target_ok(context, &call) {
+            return Ok(blocked_envelope(
+                "BLOCKED: Discord call target is outside the authorized guild/channel scope. The call was not run."
+                    .to_owned(),
+            ));
+        }
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        // Operator policy before the prompt: a disallowed action
+        // is not asked about. An unreadable policy fails closed.
+        if !discord_gate::discord_tool_config_reread(&self.profile_home)
+            .is_some_and(|policy| policy.allows(action))
+        {
+            return Ok(blocked_envelope(
+                "BLOCKED: this Discord action is disabled by config (discord.server_actions). The call was not run."
+                    .to_owned(),
+            ));
+        }
+        // No prompt surface, no approval: a non-interactive caller
+        // never auto-approves a Discord mutation.
+        if !self.prompt.is_interactive() {
+            return Ok(blocked_envelope(
+                "BLOCKED: Discord mutations need an explicit once approval, and this run has no prompt channel; denied by default. The call was not run."
+                    .to_owned(),
+            ));
+        }
+        let snapshot = build_policy_snapshot(&self.profile_home, &self.state);
+        let timeout = self.timeout_override.unwrap_or(snapshot.timeout);
+        let scanner = hermes_security::RegexSecretScanner::new();
+        let request = ApprovalRequest {
+            command: scanner.redact_text(&preview),
+            risk: RiskClass::Dangerous,
+            reasons: vec![format!("Discord mutation: {preview}")],
+            smart_denied: false,
+        };
+        match self.ask_raced(&request, timeout).await {
+            // One-shot only: Session/Always coerce to Once and
+            // record nothing (upstream protected-write gate) — no
+            // Discord approval ever grants persistently.
+            PromptOutcome::Choice(ApprovalChoice::Once)
+            | PromptOutcome::Choice(ApprovalChoice::Session)
+            | PromptOutcome::Choice(ApprovalChoice::Always) => {}
+            PromptOutcome::Choice(ApprovalChoice::Deny(reason)) => {
+                return Ok(blocked_user_deny(reason, ""));
+            }
+            PromptOutcome::Cancelled => {
+                return Ok(blocked_envelope(BLOCKED_WITHDRAWN.to_owned()));
+            }
+            PromptOutcome::TimedOut => return Ok(blocked_timeout(timeout)),
+        }
+        // Re-read the CURRENT operator policy after approval and
+        // before invoking the inner registry: an action or scope
+        // narrowed since approval denies.
+        let narrowed = match discord_gate::discord_tool_config_reread(&self.profile_home) {
+            Some(policy) => {
+                !policy.allows(action) || !policy.admits_scope(&context.guild, &context.channel)
+            }
+            None => true,
+        };
+        if narrowed {
+            return Ok(blocked_envelope(
+                "BLOCKED: Discord operator policy narrowed since approval; denied by default. The call was not run."
+                    .to_owned(),
+            ));
+        }
+        self.inner.dispatch(call).await
+    }
 }
 
 #[async_trait]
@@ -1332,6 +1450,11 @@ impl ToolRegistry for GatedRegistry {
             // Ungated browser_exec actions delegate inside
             // `dispatch_browser`.
             return self.dispatch_browser(call).await;
+        }
+        if matches!(call.name.as_str(), "discord" | "discord_admin") {
+            // Discord mutations need an explicit once approval;
+            // reads delegate inside `dispatch_discord`.
+            return self.dispatch_discord(call).await;
         }
         if call.name != hermes_tools::TERMINAL_NAME {
             return self.inner.dispatch(call).await;
@@ -2407,6 +2530,58 @@ mod tests {
         }
         assert_eq!(spy.count(), 0);
         assert_eq!(prompt.count(), 0, "unattended snapshot never prompts");
+    }
+
+    fn discord_mutation_call(channel: &str) -> ToolCall {
+        ToolCall {
+            name: "discord".to_owned(),
+            // `create_thread` is the core tool's mutation: a valid
+            // preview (Some) needs the channel id and thread name.
+            arguments: serde_json::json!({
+                "action": "create_thread",
+                "channel_id": channel,
+                "name": "hello",
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_cli_mutation_refuses_without_prompt() {
+        // T4: a Discord mutation with NO prompt channel (a
+        // configured prompt surface that is not interactive)
+        // never reaches inner dispatch — no silent allow. The
+        // scope is admitted and the operator policy allows the
+        // action, so only the absent channel can deny.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "discord:\n  guild_id: '111'\n  channel_id: '222'\n",
+        )
+        .unwrap();
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Once);
+        let reg = GatedRegistry::new(
+            spy.clone(),
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            SessionId::new("s-turn-1"),
+            None,
+        )
+        .with_discord_context(DiscordGateContext {
+            guild: "111".to_owned(),
+            channel: "222".to_owned(),
+        });
+        let out = reg.dispatch(discord_mutation_call("222")).await.unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(
+            blocked_text(&out).starts_with("BLOCKED:"),
+            "{}",
+            blocked_text(&out)
+        );
+        assert_eq!(spy.count(), 0);
+        assert_eq!(prompt.count(), 0, "absent channel never prompts");
     }
 
     #[tokio::test]
