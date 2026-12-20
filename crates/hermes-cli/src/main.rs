@@ -63,6 +63,7 @@ mod cli_tails_c;
 mod gateway_setup;
 #[allow(dead_code)]
 mod gateway_status;
+mod import_rollback;
 #[allow(dead_code)]
 mod legacy_query;
 #[allow(dead_code)]
@@ -15578,6 +15579,127 @@ fn with_file_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Move the old sidecars aside before installing the new main file. Keep
 /// the old main pathname bound to its locked inode until the atomic rename,
 /// so a kanban opener cannot create a database in a gap between renames.
+/// Marker for a first-board link blocked by an appeared board: the
+/// leaf may belong to a non-cooperating process and must never be
+/// unlinked (11.07b If-clause). Produced only by that branch of
+/// [`publish_db_locked_with_link`].
+const APPEARED_BOARD_MARKER: &str = "without replacing a board opened during restore";
+
+/// Whether an import target is a database whose siblings the
+/// rollback ledger snapshots (mirrors the `is_db_target` mapping in
+/// [`publish_staged_import`]).
+fn import_target_is_db(target: &Path) -> bool {
+    matches!(
+        target.file_name().and_then(|name| name.to_str()),
+        Some("cron.db" | "state.db" | "kanban.db")
+    )
+}
+
+/// Remove this publish's staged temp files (their names are unique
+/// to this run) after a failure. Best-effort: returns failure
+/// descriptions for the rollback report.
+fn remove_publish_temps(temps: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (tmp, target) in temps {
+        let sidecars: &[&str] = if import_target_is_db(target) {
+            &SQLITE_SIDECAR_SUFFIXES
+        } else {
+            &[]
+        };
+        for suffix in std::iter::once("").chain(sidecars.iter().copied()) {
+            let path = with_file_suffix(tmp, suffix);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => failures.push(format!("{} ({e})", path.display())),
+            }
+        }
+    }
+    failures
+}
+
+/// Roll back attempted publish entries in reverse after `error`.
+/// `ledgers` parallels `temps`; `attempted` holds attempted member
+/// indices in install order; `skip` is the failed member to leave
+/// alone when its leaf may be foreign (first-board link blocked by
+/// an appeared board). Staged temps are removed (unique to this
+/// run). Returns the full report: the original error plus
+/// full-vs-incomplete rollback status with every unrestored path
+/// and usable copy. The caller drops private SQLite handles first;
+/// live advisory locks stay held through the rollback.
+fn rollback_publish(
+    mut ledgers: Vec<Option<import_rollback::ImportRollback>>,
+    temps: &[(PathBuf, PathBuf)],
+    attempted: &[usize],
+    skip: Option<usize>,
+    error: String,
+) -> String {
+    let mut report = vec![error];
+    let mut restored = 0usize;
+    let mut incomplete = Vec::new();
+    let mut cleanup_warnings = Vec::new();
+    for &index in attempted.iter().rev() {
+        if Some(index) == skip {
+            incomplete.push(format!(
+                "{} (retained: its leaf may belong to an uncooperating process, so it was never unlinked; sidecars stay aside as reported above)",
+                temps[index].1.display()
+            ));
+            // The retained `.import-old*` asides stay the reported
+            // recovery path; the redundant ledger copies go.
+            if let Some(ledger) = ledgers[index].take()
+                && let Err(e) = ledger.discard()
+            {
+                cleanup_warnings.push(e);
+            }
+            continue;
+        }
+        let Some(ledger) = ledgers[index].take() else {
+            continue;
+        };
+        match ledger.restore() {
+            Ok(()) => {
+                restored += 1;
+                if let Err(e) = ledger.discard() {
+                    cleanup_warnings.push(e);
+                }
+            }
+            // Copies stay: restore only borrows, so dropping the
+            // ledger here keeps them for manual recovery.
+            Err(e) => incomplete.push(e),
+        }
+    }
+    // Unattempted members installed nothing: discard their preimage
+    // copies (warn only).
+    for ledger in ledgers.into_iter().flatten() {
+        if let Err(e) = ledger.discard() {
+            cleanup_warnings.push(e);
+        }
+    }
+    if incomplete.is_empty() {
+        report.push(format!(
+            "rollback restored all {} attempted members fully",
+            attempted.len()
+        ));
+    } else {
+        report.push(format!(
+            "rollback is INCOMPLETE: restored {restored} of {} attempted members; {}",
+            attempted.len(),
+            incomplete.join("; ")
+        ));
+    }
+    let tmp_failures = remove_publish_temps(temps);
+    if !tmp_failures.is_empty() {
+        report.push(format!(
+            "could not remove publish temps {}",
+            tmp_failures.join(", ")
+        ));
+    }
+    for warning in cleanup_warnings {
+        report.push(format!("rollback copy cleanup warning: {warning}"));
+    }
+    report.join("; ")
+}
+
 fn publish_db_locked(tmp: &Path, target: &Path, new_kanban: bool) -> Result<(), String> {
     publish_db_locked_with_link(tmp, target, new_kanban, |from, to| {
         std::fs::hard_link(from, to)
@@ -15920,12 +16042,36 @@ struct PublishedImport {
     staged_paused: usize,
 }
 
+/// Fault-injection point for forced-import tests: `BeforeInstall`
+/// fires after an entry is tracked but before it mutates anything;
+/// `AfterInstall` fires after a member installed (simulating a
+/// post-rename cleanup error) and must still roll that member back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PublishFaultPoint {
+    BeforeInstall,
+    AfterInstall,
+}
+
+/// Test-only fault injector for [`publish_staged_import_with_fault`].
+type PublishFaultHook<'a> = &'a mut dyn FnMut(&Path, PublishFaultPoint) -> Result<(), String>;
+
 fn publish_staged_import(
     profile_home: &Path,
     staging_dir: &Path,
     keep_host: bool,
     routines_paused: bool,
 ) -> Result<PublishedImport, String> {
+    publish_staged_import_with_fault(profile_home, staging_dir, keep_host, routines_paused, None)
+}
+
+fn publish_staged_import_with_fault(
+    profile_home: &Path,
+    staging_dir: &Path,
+    keep_host: bool,
+    routines_paused: bool,
+    fault: Option<PublishFaultHook<'_>>,
+) -> Result<PublishedImport, String> {
+    let mut fault = fault;
     let mut members: Vec<PathBuf> = Vec::new();
     collect_relative_files(staging_dir, staging_dir, &mut members)?;
     members.retain(|rel| import_member_publishable(rel));
@@ -16139,17 +16285,67 @@ fn publish_staged_import(
             return Err(error);
         }
     };
+    // Rollback ledger (11.07b): snapshot every live target after
+    // preparation and lock acquisition, before the first mutation.
+    // Import locks are held from here through publish and any
+    // rollback, so absence recorded now means this publish created
+    // whatever appears later.
+    let mut ledgers: Vec<Option<import_rollback::ImportRollback>> = Vec::new();
+    for (_tmp, target) in &temps {
+        match import_rollback::ImportRollback::capture(target, import_target_is_db(target)) {
+            Ok(ledger) => ledgers.push(Some(ledger)),
+            Err(e) => {
+                let mut error = format!("{e}; nothing was published");
+                for failure in remove_publish_temps(&temps) {
+                    error.push_str(&format!("; could not remove publish temp {failure}"));
+                }
+                return Err(error);
+            }
+        }
+    }
     let mut published = 0usize;
-    for (tmp, target) in &temps {
-        if is_db_target(target).is_some() {
-            publish_db_locked(tmp, target, new_kanban_locks.contains_key(tmp))?;
-        } else if let Err(e) = std::fs::rename(tmp, target) {
-            return Err(format!(
-                "cannot publish {} ({e}); already-published files were NOT rolled back — restore from the staging directory",
-                target.display()
-            ));
+    // Attempted entries, tracked before their first mutation.
+    let mut attempted: Vec<usize> = Vec::new();
+    for (index, (tmp, target)) in temps.iter().enumerate() {
+        attempted.push(index);
+        if let Some(inject) = fault.as_deref_mut()
+            && let Err(e) = inject(target, PublishFaultPoint::BeforeInstall)
+        {
+            drop(new_kanban_locks);
+            return Err(rollback_publish(ledgers, &temps, &attempted, None, e));
+        }
+        let installed = if is_db_target(target).is_some() {
+            publish_db_locked(tmp, target, new_kanban_locks.contains_key(tmp))
+        } else {
+            std::fs::rename(tmp, target)
+                .map_err(|e| format!("cannot publish {} ({e})", target.display()))
+        };
+        if let Err(e) = installed {
+            // A first-board link blocked by an appeared board leaves
+            // a possibly foreign leaf: never unlink it — skip that
+            // entry's restore and report incomplete.
+            let skip = if e.contains(APPEARED_BOARD_MARKER) && new_kanban_locks.contains_key(tmp) {
+                Some(index)
+            } else {
+                None
+            };
+            drop(new_kanban_locks);
+            return Err(rollback_publish(ledgers, &temps, &attempted, skip, e));
+        }
+        if let Some(inject) = fault.as_deref_mut()
+            && let Err(e) = inject(target, PublishFaultPoint::AfterInstall)
+        {
+            drop(new_kanban_locks);
+            return Err(rollback_publish(ledgers, &temps, &attempted, None, e));
         }
         published += 1;
+    }
+    // Post-commit preimage cleanup warns only: it must never turn a
+    // committed restore into a failure.
+    for ledger in ledgers.into_iter().flatten() {
+        if let Err(e) = ledger.discard() {
+            eprintln!("warning: {e}");
+        }
     }
     // Close the SQLite locks on linked kanban installs before removing
     // any private SQLite sidecars the locks may have opened.
@@ -27460,6 +27656,120 @@ mod tests {
             )?))
             .unwrap(),
             "incoming"
+        );
+    }
+
+    /// A publish failure rolls back every attempted member: prior
+    /// databases and sidecars keep their bytes, newly published
+    /// files disappear, and the staging archive is untouched. A
+    /// post-install failure on a member rolls that member back too.
+    /// Today both prior installs remain and nothing is restored.
+    #[test]
+    fn forced_import_restores_all_prior_members_on_publish_error() {
+        fn seed_cron_db(path: &Path) {
+            let store = hermes_cron::CronStore::open(path).unwrap();
+            store.wal_checkpoint_truncate().unwrap();
+            drop(store);
+        }
+
+        // Phase 1: fail before the third install, after two members
+        // (an existing cron DB with sidecars and ordinary files)
+        // published. Member order is collection order, so the fault
+        // counts attempts and the assertions hold for any order.
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        seed_cron_db(&home.path().join("cron.db"));
+        std::fs::write(home.path().join("cron.db-wal"), b"stale wal").unwrap();
+        std::fs::write(home.path().join("cron.db-shm"), b"stale shm").unwrap();
+        let live_db = std::fs::read(home.path().join("cron.db")).unwrap();
+        seed_cron_db(&staging.path().join("cron.db"));
+        std::fs::write(staging.path().join("b-note.txt"), b"staged b").unwrap();
+        std::fs::write(staging.path().join("c-fail.txt"), b"staged c").unwrap();
+        let staged_db = std::fs::read(staging.path().join("cron.db")).unwrap();
+        let mut attempts = 0usize;
+        let mut fault = |_target: &Path, point: PublishFaultPoint| -> Result<(), String> {
+            if point == PublishFaultPoint::BeforeInstall {
+                attempts += 1;
+                if attempts == 3 {
+                    return Err("injected failure before the third install".to_owned());
+                }
+            }
+            Ok(())
+        };
+        let error = publish_staged_import_with_fault(
+            home.path(),
+            staging.path(),
+            false,
+            false,
+            Some(&mut fault),
+        )
+        .unwrap_err();
+        assert!(error.contains("rollback"), "{error}");
+        assert_eq!(
+            std::fs::read(home.path().join("cron.db")).unwrap(),
+            live_db,
+            "prior database bytes restored"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("cron.db-wal")).unwrap(),
+            b"stale wal",
+            "prior WAL restored"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("cron.db-shm")).unwrap(),
+            b"stale shm",
+            "prior SHM restored"
+        );
+        assert!(
+            !home.path().join("b-note.txt").exists(),
+            "new ordinary file removed by rollback"
+        );
+        assert!(
+            !home.path().join("c-fail.txt").exists(),
+            "failed member never installed"
+        );
+        assert_eq!(
+            std::fs::read(staging.path().join("cron.db")).unwrap(),
+            staged_db,
+            "staging archive intact"
+        );
+        assert!(staging.path().join("b-note.txt").exists());
+        assert!(staging.path().join("c-fail.txt").exists());
+
+        // Phase 2: a post-install (cleanup) failure on an installed
+        // cron DB rolls that member back too.
+        let home2 = tempfile::tempdir().unwrap();
+        let staging2 = tempfile::tempdir().unwrap();
+        seed_cron_db(&home2.path().join("cron.db"));
+        std::fs::write(home2.path().join("cron.db-wal"), b"stale wal").unwrap();
+        let live_db2 = std::fs::read(home2.path().join("cron.db")).unwrap();
+        seed_cron_db(&staging2.path().join("cron.db"));
+        let mut cleanup_fault = |target: &Path, point: PublishFaultPoint| -> Result<(), String> {
+            if point == PublishFaultPoint::AfterInstall
+                && target.file_name().is_some_and(|name| name == "cron.db")
+            {
+                return Err("injected post-install cleanup failure".to_owned());
+            }
+            Ok(())
+        };
+        let error2 = publish_staged_import_with_fault(
+            home2.path(),
+            staging2.path(),
+            false,
+            false,
+            Some(&mut cleanup_fault),
+        )
+        .unwrap_err();
+        assert!(error2.contains("rollback"), "{error2}");
+        assert_eq!(
+            std::fs::read(home2.path().join("cron.db")).unwrap(),
+            live_db2,
+            "installed member restored after post-install failure"
+        );
+        assert_eq!(
+            std::fs::read(home2.path().join("cron.db-wal")).unwrap(),
+            b"stale wal",
+            "installed member WAL restored after post-install failure"
         );
     }
 
