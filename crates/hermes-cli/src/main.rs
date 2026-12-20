@@ -21968,6 +21968,38 @@ fn run_curator_run(home: &Path, root_paths: &[PathBuf], run: CuratorRunArgs) -> 
             }
         }
     }
+    // Fence automatic transitions against concurrent cron writers:
+    // the cron DB writer lock is taken first and the protected set
+    // is re-read under it, holding the guard through the transition
+    // call — a read alone could miss an uncommitted job. Snapshot
+    // and preflight stay outside the guard; it drops right after the
+    // apply. Dry-run takes no lock (nothing mutates).
+    let _cron_writer_guard: Option<hermes_cron::WriterLockGuard> = if run.dry_run {
+        None
+    } else {
+        match hermes_cron::try_acquire_writer_lock(&home.join("cron.db")) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                eprintln!(
+                    "curator: cron references unreadable at apply ({e}); run aborted before any transition"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let protected = if _cron_writer_guard.is_some() {
+        match tui::cron_referenced_skill_names(home, &known_names) {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!(
+                    "curator: cron references unreadable at apply ({e}); run aborted before any transition"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        protected
+    };
     let outcome = match hermes_skills::apply_automatic_transitions(
         &mut ledger,
         &discovered,
@@ -21986,6 +22018,7 @@ fn run_curator_run(home: &Path, root_paths: &[PathBuf], run: CuratorRunArgs) -> 
             return ExitCode::FAILURE;
         }
     };
+    drop(_cron_writer_guard);
     let counts = &outcome.counts;
     if run.dry_run {
         let preview = |label: &str, names: &[String]| -> Option<String> {
