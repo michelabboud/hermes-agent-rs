@@ -8655,7 +8655,7 @@ fn draw_approval_card(
 /// Run the TUI against an already-built chat context. Refuses
 /// early (exit-code-2 path in the caller) when stdin or stdout is
 /// not a terminal, before any terminal IO happens.
-pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
+pub async fn run(ctx: &ChatContext, resumed: bool) -> Result<(), RunError> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         eprintln!("hermes-agent tui: requires a terminal on stdin and stdout");
         return Err(RunError::NotTty);
@@ -8697,7 +8697,7 @@ pub async fn run(ctx: &ChatContext) -> Result<(), RunError> {
     };
     // Restores the terminal when this scope exits, on normal,
     // error, and quit paths alike (and during unwind).
-    run_loop(&mut terminal, ctx, RestoreOnDrop).await
+    run_loop(&mut terminal, ctx, RestoreOnDrop, resumed).await
 }
 
 /// Outcome of one local slash command in the runner.
@@ -9453,6 +9453,603 @@ fn format_history(messages: &[hermes_contracts::MessageRecord], preview: usize) 
     lines
 }
 
+/// Model reasoning tag names hidden from display text (upstream
+/// `agent/think_scrubber.py::THINK_TAG_NAMES`), matched
+/// case-insensitively like every upstream consumer. Stored
+/// lowercase; the CJK names have no case.
+const RESUME_THINK_TAGS: [&str; 10] = [
+    "think",
+    "thinking",
+    "reasoning",
+    "thought",
+    "reasoning_scratchpad",
+    "思考",
+    "反思",
+    "推理",
+    "推敲",
+    "mm:think",
+];
+
+/// Leaked tool-call block tags some open models emit into visible
+/// content (upstream `_TOOL_CALL_TAGS`), matched case-insensitively
+/// with an optional `namespace:` prefix.
+const RESUME_TOOL_CALL_TAGS: [&str; 6] = [
+    "tool_call",
+    "tool_calls",
+    "tool_result",
+    "function_call",
+    "function_calls",
+    "toolcall",
+];
+
+/// Cut `text[start..cut]` plus trailing whitespace (the `\s*` every
+/// upstream strip pattern carries). Byte indices stay on char
+/// boundaries: every caller advances over ASCII only.
+fn cut_with_trailing_ws(text: &mut String, start: usize, cut: usize) {
+    let rest = text[cut..].len() - text[cut..].trim_start().len();
+    text.replace_range(start..cut + rest, "");
+}
+
+/// Remove every `<tag>...</tag>` closed block (first closer wins, as
+/// upstream's non-greedy match), truncate at an unclosed `<tag>`
+/// opener, and drop orphan `</tag>` closers (upstream
+/// `_strip_reasoning_tags` per-tag passes).
+fn strip_reasoning_tag(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = text.to_owned();
+    loop {
+        let lowered = out.to_ascii_lowercase();
+        let Some(start) = lowered.find(open.as_str()) else {
+            break;
+        };
+        let after_open = start + open.len();
+        if let Some(end) = lowered[after_open..].find(close.as_str()) {
+            cut_with_trailing_ws(&mut out, start, after_open + end + close.len());
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    loop {
+        let lowered = out.to_ascii_lowercase();
+        let Some(start) = lowered.find(close.as_str()) else {
+            break;
+        };
+        cut_with_trailing_ws(&mut out, start, start + close.len());
+    }
+    out
+}
+
+/// Byte past a boundary-terminated [`RESUME_TOOL_CALL_TAGS`] name at
+/// `pos` of already-folded `lowered` (`None` when no known tag starts
+/// there). The `\b` after the literal name keeps `<tool_callsx>` from
+/// matching.
+fn match_tool_tag_at(lowered: &str, pos: usize) -> Option<usize> {
+    for tag in RESUME_TOOL_CALL_TAGS {
+        if let Some(rest) = lowered[pos..].strip_prefix(tag) {
+            let boundary = rest.is_empty()
+                || !(rest.as_bytes()[0].is_ascii_alphanumeric() || rest.as_bytes()[0] == b'_');
+            if boundary {
+                return Some(pos + tag.len());
+            }
+        }
+    }
+    None
+}
+
+/// Byte past the `>` of a `<(ns:)?TAG ...>` opener at `start`
+/// (`lowered[start] == b'<'`, not a closer), plus the matched tag
+/// name. Mirrors the upstream optional-namespace alternation,
+/// including its backtrack: `<tool_call:foo>` still matches as a
+/// bare `tool_call` opener with attributes.
+fn tool_call_opener(lowered: &str, start: usize) -> Option<(usize, &str)> {
+    let bytes = lowered.as_bytes();
+    let mut word_end = start + 1;
+    while word_end < bytes.len()
+        && (bytes[word_end].is_ascii_alphanumeric()
+            || matches!(bytes[word_end], b'_' | b'.' | b'-'))
+    {
+        word_end += 1;
+    }
+    let mut namespaced = None;
+    if word_end < bytes.len() && bytes[word_end] == b':' {
+        namespaced = match_tool_tag_at(lowered, word_end + 1).map(|end| (word_end + 1, end));
+    }
+    let (name_start, name_end) =
+        namespaced.or_else(|| match_tool_tag_at(lowered, start + 1).map(|end| (start + 1, end)))?;
+    let tag = &lowered[name_start..name_end];
+    let mut end = name_end;
+    while end < bytes.len() && bytes[end] != b'>' {
+        end += 1;
+    }
+    if end >= bytes.len() {
+        return None;
+    }
+    Some((end + 1, tag))
+}
+
+/// Byte past the `>` of a `</(ns:)?TAG>` closer naming `tag`
+/// (upstream closers take no attributes or inner whitespace).
+fn tool_call_closer(lowered: &str, start: usize, tag: &str) -> Option<usize> {
+    if !lowered[start..].starts_with("</") {
+        return None;
+    }
+    let bytes = lowered.as_bytes();
+    let mut pos = start + 2;
+    let word_start = pos;
+    while pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'.' | b'-'))
+    {
+        pos += 1;
+    }
+    let mut name = &lowered[word_start..pos];
+    if pos < bytes.len() && bytes[pos] == b':' {
+        let after = pos + 1;
+        let mut end = after;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        name = &lowered[after..end];
+        pos = end;
+    }
+    if name != tag || pos >= bytes.len() || bytes[pos] != b'>' {
+        return None;
+    }
+    Some(pos + 1)
+}
+
+/// Remove closed tool-call blocks anywhere, then truncate at the
+/// first line-start unterminated opener (upstream only treats
+/// line-start openers as unrecoverable; a mid-line opener without a
+/// closer stays). Returns the cut text.
+fn strip_tool_call_blocks(text: &str) -> String {
+    let mut out = text.to_owned();
+    let mut search = 0;
+    loop {
+        let lowered = out.to_ascii_lowercase();
+        let mut opener = None;
+        let mut cursor = search;
+        while let Some(found) = lowered[cursor..].find('<') {
+            let start = cursor + found;
+            if !lowered[start..].starts_with("</")
+                && let Some((end, tag)) = tool_call_opener(&lowered, start)
+            {
+                opener = Some((start, end, tag.to_owned()));
+                break;
+            }
+            cursor = start + 1;
+        }
+        let Some((start, end, tag)) = opener else {
+            break;
+        };
+        let mut closer = None;
+        let mut cursor = end;
+        while let Some(found) = lowered[cursor..].find("</") {
+            let candidate = cursor + found;
+            if let Some(past) = tool_call_closer(&lowered, candidate, &tag) {
+                closer = Some(past);
+                break;
+            }
+            cursor = candidate + 2;
+        }
+        if let Some(past) = closer {
+            cut_with_trailing_ws(&mut out, start, past);
+            // The text before `start` holds no removable opener
+            // (only skipped mid-line ones, which removal cannot
+            // close), so resume there.
+            search = start;
+        } else {
+            // Unterminated: only a line-start opener truncates.
+            let line_start = out[..start].rfind('\n').map_or(0, |i| i + 1);
+            if out[line_start..start]
+                .chars()
+                .all(|c| c == ' ' || c == '\t')
+            {
+                out.truncate(start);
+                break;
+            }
+            search = start + 1;
+        }
+    }
+    out
+}
+
+/// Drop stray tool-call closers (`</(ns:)?TAG>` and `</function>`,
+/// upstream `_STRAY_TOOL_CALL_CLOSER_PATTERN`).
+fn strip_stray_tool_closers(text: &str) -> String {
+    const NAMES: [&str; 7] = [
+        "tool_call",
+        "tool_calls",
+        "tool_result",
+        "function_call",
+        "function_calls",
+        "toolcall",
+        "function",
+    ];
+    let mut out = text.to_owned();
+    loop {
+        let lowered = out.to_ascii_lowercase();
+        let mut found = None;
+        let mut search = 0;
+        while let Some(hit) = lowered[search..].find("</") {
+            let start = search + hit;
+            for name in NAMES {
+                if let Some(past) = tool_call_closer(&lowered, start, name) {
+                    found = Some((start, past));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            search = start + 2;
+        }
+        let Some((start, past)) = found else {
+            break;
+        };
+        cut_with_trailing_ws(&mut out, start, past);
+    }
+    out
+}
+
+/// True when `pos` in `lowered` may open a `<function name=...>`
+/// block: start of text or right after a boundary char (upstream
+/// lookbehind `(?:(?<=^)|(?<=[\n\r.!?:]))`).
+fn function_block_boundary(lowered: &str, pos: usize) -> bool {
+    pos == 0
+        || matches!(
+            lowered.as_bytes().get(pos.wrapping_sub(1)),
+            Some(b'\n' | b'\r' | b'.' | b'!' | b'?' | b':')
+        )
+}
+
+/// Remove Gemma-style `<function name="…">…</function>` blocks: the
+/// opener must sit at a boundary and carry a `name=` attribute, so
+/// prose about functions never matches.
+fn strip_function_blocks(text: &str) -> String {
+    let mut out = text.to_owned();
+    loop {
+        let lowered = out.to_ascii_lowercase();
+        let mut found = None;
+        let mut search = 0;
+        while let Some(hit) = lowered[search..].find("<function") {
+            let start = search + hit;
+            let after = start + "<function".len();
+            let boundary_ok = function_block_boundary(&lowered, start)
+                && lowered[after..]
+                    .starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/');
+            if !boundary_ok {
+                search = start + 1;
+                continue;
+            }
+            let Some(tag_end) = lowered[after..].find('>').map(|i| after + i + 1) else {
+                search = start + 1;
+                continue;
+            };
+            // `\bname\s*=` inside the attributes.
+            let attrs = &lowered[after..tag_end];
+            let mut named = false;
+            let mut attr_search = 0;
+            while let Some(hit) = attrs[attr_search..].find("name") {
+                let at = attr_search + hit;
+                let word_ok = at == 0
+                    || !(attrs.as_bytes()[at - 1].is_ascii_alphanumeric()
+                        || attrs.as_bytes()[at - 1] == b'_');
+                let rest = &attrs[at + "name".len()..];
+                if word_ok && rest.starts_with(|c: char| c.is_whitespace() || c == '=') {
+                    let rest = rest.trim_start_matches(|c: char| c.is_whitespace());
+                    if rest.starts_with('=') {
+                        named = true;
+                        break;
+                    }
+                }
+                attr_search = at + 1;
+            }
+            if !named {
+                search = start + 1;
+                continue;
+            }
+            if let Some(end) = lowered[tag_end..].find("</function>") {
+                found = Some((start, tag_end + end + "</function>".len()));
+                break;
+            }
+            search = start + 1;
+        }
+        let Some((start, past)) = found else {
+            break;
+        };
+        // Swallow the opener's leading line whitespace, as upstream's
+        // `[ \t]*` does.
+        let mut cut_start = start;
+        while cut_start > 0 && matches!(out.as_bytes()[cut_start - 1], b' ' | b'\t') {
+            cut_start -= 1;
+        }
+        cut_with_trailing_ws(&mut out, cut_start, past);
+    }
+    out
+}
+
+/// Drop one-line `<arg_key>`/`<arg_value>` tool-call fragments
+/// (upstream `_UNTERMINATED_TOOL_CALL_PATTERN`'s line alternatives):
+/// a line starting (past whitespace and an optional glued tool name)
+/// with an arg tag, or a tag-free line ending in a closing arg tag.
+/// The line's own newline stays, so removal never joins neighbours.
+fn strip_arg_fragment_lines(text: &str) -> String {
+    fn is_arg_line(line_lower: &str) -> bool {
+        let trimmed = line_lower.trim_start_matches([' ', '\t']);
+        let after_name = trimmed.trim_start_matches(|c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')
+        });
+        if after_name.starts_with("<arg_key")
+            || after_name.starts_with("<arg_value")
+            || after_name.starts_with("</arg_key")
+            || after_name.starts_with("</arg_value")
+        {
+            return true;
+        }
+        if !line_lower.contains('<')
+            && let Some(tag_at) = line_lower.rfind("</arg_")
+        {
+            let tail = &line_lower[tag_at..];
+            if (tail.starts_with("</arg_key>") || tail.starts_with("</arg_value>"))
+                && tail["</arg_key>".len().min(tail.len())..]
+                    .chars()
+                    .all(|c| c == ' ' || c == '\t' || c == '\r')
+            {
+                return true;
+            }
+        }
+        false
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if is_arg_line(&body.to_ascii_lowercase()) {
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Strip reasoning blocks and leaked tool-call XML from assistant
+/// display text (upstream `cli_render.py::_strip_reasoning_tags`):
+/// closed, orphan-close and unclosed reasoning tags, tool-call blocks
+/// and stray closers, `<function name=>` blocks, and arg-tag
+/// fragments. Pass order matches upstream.
+fn strip_reasoning_tags(text: &str) -> String {
+    let mut out = text.to_owned();
+    for tag in RESUME_THINK_TAGS {
+        out = strip_reasoning_tag(&out, tag);
+    }
+    out = strip_tool_call_blocks(&out);
+    out = strip_function_blocks(&out);
+    out = strip_stray_tool_closers(&out);
+    out = strip_arg_fragment_lines(&out);
+    out.trim().to_owned()
+}
+
+/// Sanitize stored text before it is echoed to the terminal
+/// (upstream `sanitize_display_text`): strip ANSI escapes, then drop
+/// remaining controls except newline and tab.
+fn sanitize_recap_text(text: &str) -> String {
+    hermes_tools::strip_ansi(text)
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
+
+/// One recap limit from the `display` section; malformed values read
+/// as absent (the default). Booleans count as 1/0 and floats
+/// truncate, as in Python `int(value)`; negatives are absent.
+fn resume_limit(display: &serde_json::Value, key: &str, default: usize) -> usize {
+    let Some(value) = display.get(key) else {
+        return default;
+    };
+    if let Some(n) = value.as_u64() {
+        return usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = value.as_i64() {
+        return if n >= 0 {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        } else {
+            default
+        };
+    }
+    if let Some(f) = value.as_f64() {
+        return if f.is_finite() && f >= 0.0 {
+            f as usize
+        } else {
+            default
+        };
+    }
+    if let Some(b) = value.as_bool() {
+        return usize::from(b);
+    }
+    if let Some(raw) = value.as_str()
+        && let Ok(n) = raw.trim().parse::<i64>()
+    {
+        return if n >= 0 {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        } else {
+            default
+        };
+    }
+    default
+}
+
+/// The tool-only suppression flag (default true): a missing value
+/// reads as absent; any other non-boolean reads by truthiness, as
+/// upstream's `disp.get("resume_skip_tool_only", True)` does in
+/// boolean context.
+fn resume_skip_tool_only(display: &serde_json::Value) -> bool {
+    match display.get("resume_skip_tool_only") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Number(n)) => {
+            n.as_i64().is_some_and(|i| i != 0)
+                || n.as_u64().is_some_and(|u| u != 0)
+                || n.as_f64().is_some_and(|f| f != 0.0)
+        }
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// `[N tool call(s): names]` with up to four distinct names in
+/// first-seen order (upstream `_tool_calls_summary`): names only,
+/// never arguments or replay fields. `None` when the row carries no
+/// calls.
+fn tool_calls_summary(tool_calls: &Option<serde_json::Value>) -> Option<String> {
+    let calls = tool_calls.as_ref().and_then(serde_json::Value::as_array)?;
+    if calls.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for call in calls {
+        let name = call
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut shown = String::new();
+    for (index, name) in names.iter().take(4).enumerate() {
+        if index > 0 {
+            shown.push_str(", ");
+        }
+        shown.push_str(name);
+    }
+    if names.len() > 4 {
+        shown.push_str(", ...");
+    }
+    Some(if calls.len() == 1 {
+        format!("[1 tool call: {shown}]")
+    } else {
+        format!("[{} tool calls: {shown}]", calls.len())
+    })
+}
+
+/// Clip to `max` Unicode characters, adding `...` when clipped
+/// (the recap marker is three dots, unlike [`clip_chars`]).
+fn clip_recap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        format!("{}...", text.chars().take(max).collect::<String>())
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Plain-system-line recap of a resumed conversation (upstream
+/// `_collect_resume_entries` plus `_display_resumed_history`):
+/// `Previous Conversation`, an omitted-rows line, then `● You:` /
+/// `◆ Hermes:` entries, first line inline and continuations
+/// indented. System, tool and session-meta rows are skipped; the last
+/// assistant row stays full when retained. `minimal` and `off`, a
+/// zero exchange limit, and no visible rows all yield no panel.
+/// Read-only over the stored transcript: rendering never touches
+/// saved history or token budgets.
+fn resume_recap(
+    display: &serde_json::Value,
+    messages: &[hermes_contracts::MessageRecord],
+) -> Vec<String> {
+    let mode = display
+        .get("resume_display")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("full")
+        .trim();
+    if mode == "minimal" || mode == "off" {
+        return Vec::new();
+    }
+    let exchanges = resume_limit(display, "resume_exchanges", 10);
+    let max_user = resume_limit(display, "resume_max_user_chars", 300);
+    let max_assistant = resume_limit(display, "resume_max_assistant_chars", 200);
+    let max_lines = resume_limit(display, "resume_max_assistant_lines", 3);
+    let skip_tool_only = resume_skip_tool_only(display);
+    // Visible (assistant?, text) entries in stored order.
+    let mut entries: Vec<(bool, String)> = Vec::new();
+    // Index plus unclipped text of the last assistant entry.
+    let mut last_assistant: Option<(usize, String)> = None;
+    for message in messages {
+        if message.role == "user" {
+            let text = sanitize_recap_text(message.content.as_deref().unwrap_or(""));
+            entries.push((false, clip_recap_chars(text.trim(), max_user)));
+        } else if message.role == "assistant" {
+            let text = sanitize_recap_text(&strip_reasoning_tags(
+                message.content.as_deref().unwrap_or(""),
+            ));
+            let text = text.trim().to_owned();
+            let summary = tool_calls_summary(&message.tool_calls);
+            if text.is_empty() && (skip_tool_only || summary.is_none()) {
+                continue;
+            }
+            let full = match (&text, &summary) {
+                (text, Some(summary)) if !text.is_empty() => format!("{text} {summary}"),
+                (_, Some(summary)) => summary.clone(),
+                (text, None) => text.clone(),
+            };
+            let mut shown = text;
+            if shown.lines().count() > max_lines {
+                shown = format!(
+                    "{} ...",
+                    shown.lines().take(max_lines).collect::<Vec<_>>().join("\n")
+                );
+            }
+            shown = clip_recap_chars(&shown, max_assistant);
+            let shown = match (&shown, &summary) {
+                (shown, Some(summary)) if !shown.is_empty() => format!("{shown} {summary}"),
+                (_, Some(summary)) => summary.clone(),
+                (shown, None) => shown.clone(),
+            };
+            last_assistant = Some((entries.len(), full));
+            entries.push((true, shown));
+        }
+    }
+    let keep = exchanges.saturating_mul(2);
+    if entries.is_empty() || keep == 0 {
+        return Vec::new();
+    }
+    let skipped = entries.len().saturating_sub(keep);
+    let mut tail: Vec<(bool, String)> = entries[skipped..].to_vec();
+    if let Some((index, full)) = last_assistant
+        && index >= skipped
+    {
+        tail[index - skipped].1 = full;
+    }
+    let mut lines = vec!["Previous Conversation".to_owned()];
+    if skipped > 0 {
+        lines.push(if skipped == 1 {
+            "... 1 earlier message ...".to_owned()
+        } else {
+            format!("... {skipped} earlier messages ...")
+        });
+    }
+    for (is_assistant, text) in &tail {
+        let label = if *is_assistant {
+            "◆ Hermes:"
+        } else {
+            "● You:"
+        };
+        let indent: String = " ".repeat(label.chars().count() + 1);
+        let mut text_lines = text.split('\n');
+        if let Some(first) = text_lines.next() {
+            lines.push(format!("{label} {first}"));
+            for rest in text_lines {
+                lines.push(format!("{indent}{rest}"));
+            }
+        }
+    }
+    lines
+}
+
 /// Last `n` lines of `text` (log tails).
 fn tail_lines_text(text: &str, n: usize) -> Vec<String> {
     let all: Vec<&str> = text.lines().collect();
@@ -9594,6 +10191,29 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     app.pending_rewind = None;
 }
 
+/// Append the previous-conversation recap for session `id` (or a
+/// read error; never silence). The display section of the profile
+/// config supplies the recap limits; an unreadable config degrades
+/// to defaults so a broken file cannot fail a resume.
+fn append_resume_recap(app: &mut App, home: &std::path::Path, id: &str) {
+    let display = read_profile_config_value(home)
+        .ok()
+        .and_then(|config| config.get("display").cloned())
+        .unwrap_or(serde_json::Value::Null);
+    match hermes_store::ReadOnlyStore::open_read_only(&home.join("state.db")) {
+        Ok(store) => match store.load_messages(&hermes_contracts::SessionId::new(id.to_owned())) {
+            Ok(messages) => {
+                let lines = resume_recap(&display, &messages);
+                if !lines.is_empty() {
+                    app.push_system(&lines);
+                }
+            }
+            Err(e) => app.push_system(&[format!("Cannot load history: {e}")]),
+        },
+        Err(e) => app.push_system(&[format!("Cannot open session store: {e}")]),
+    }
+}
+
 /// Shared `/resume` body (command arm and the session picker).
 fn resume_session(
     app: &mut App,
@@ -9608,6 +10228,7 @@ fn resume_session(
                     let n = found.messages;
                     switch_ui_session(app, session_override, arg);
                     app.push_system(&[format!("Resumed session {arg} ({n} messages).")]);
+                    append_resume_recap(app, &ctx.profile_home, arg);
                     if let Err(e) = app.refresh_live_todos(&ctx.store, arg) {
                         app.push_system(&[format!("Cannot load to-dos: {e}")]);
                     }
@@ -23760,6 +24381,7 @@ async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
     restore: RestoreOnDrop,
+    resumed: bool,
 ) -> Result<(), RunError> {
     let mut app = App::new(ctx.profile_name.clone());
     app.cron_work = Some(tokio::task::JoinSet::new());
@@ -23840,6 +24462,11 @@ async fn run_loop<W: Write>(
     app.append_line(BANNER_LINE);
     app.append_line(format!("Plain: {WELCOME_LINE}"));
     app.append_line(format!("Plain: {TIP_LINE}"));
+    // Resumed launch: recap the previous conversation under the
+    // welcome lines (fresh sessions stay silent).
+    if resumed {
+        append_resume_recap(&mut app, &ctx.profile_home, &ctx.session_id);
+    }
     // Attach state event: install the to-do store and load the
     // active session's saved card into the cache (rendering
     // itself never polls the store).
@@ -26464,6 +27091,159 @@ mod tests {
         let clipped = format_history(&long, 10);
         assert_eq!(clipped[1].chars().count(), 11);
         assert!(clipped[1].ends_with('…'));
+    }
+
+    #[test]
+    fn resume_recap_modes_and_tail() {
+        let display = serde_json::json!({ "resume_exchanges": 2 });
+        let earlier_assistant = "first line\nsecond line\nthird line\nfourth line\nfifth line\n"
+            .to_string()
+            + &"z".repeat(300);
+        let long_final =
+            "héllo wörld — multibyte ".repeat(20) + "\nline two\nline three\nline four\nline five";
+        let messages = vec![
+            msg("system", Some("secret prompt")),
+            msg("user", Some("old hidden question")),
+            msg("assistant", Some("old hidden answer")),
+            msg("user", Some("visible question")),
+            msg("assistant", Some(&earlier_assistant)),
+            msg("assistant", Some(&long_final)),
+            msg("tool", Some("tool result")),
+            msg("user", Some("trailing follow-up")),
+        ];
+        let lines = resume_recap(&display, &messages);
+        assert_eq!(lines[0], "Previous Conversation");
+        assert_eq!(lines[1], "... 2 earlier messages ...");
+        let text = lines.join("\n");
+        assert!(!text.contains("secret prompt"), "{text}");
+        assert!(!text.contains("old hidden"), "{text}");
+        assert!(!text.contains("tool result"), "{text}");
+        // The earlier assistant row clips by lines first, then by
+        // characters; the last assistant row stays full even though a
+        // user row trails it, and multibyte text clips on char
+        // boundaries.
+        assert!(text.contains("first line"), "{text}");
+        assert!(!text.contains("fifth line"), "{text}");
+        assert!(text.contains(" ..."), "{text}");
+        // The last assistant row is unclipped (its 480-char first
+        // line intact, all five lines present); continuation lines
+        // render indented under the label.
+        let first_line = long_final.lines().next().expect("first line");
+        assert!(text.contains(first_line), "{text}");
+        assert!(text.contains("line five"), "{text}");
+        assert!(text.contains("héllo wörld"), "{text}");
+        assert!(text.contains("trailing follow-up"), "{text}");
+        assert!(text.contains("● You:"), "{text}");
+        assert!(text.contains("◆ Hermes:"), "{text}");
+
+        // Minimal and off suppress the recap; so does a zero limit.
+        for mode in ["minimal", "off"] {
+            let display = serde_json::json!({ "resume_display": mode });
+            assert!(resume_recap(&display, &messages).is_empty(), "{mode}");
+        }
+        let display = serde_json::json!({ "resume_exchanges": 0 });
+        assert!(resume_recap(&display, &messages).is_empty());
+        let display = serde_json::json!({});
+        assert!(!resume_recap(&display, &messages).is_empty());
+    }
+
+    #[test]
+    fn resume_recap_hides_control_and_tool_data() {
+        let display = serde_json::json!({});
+        let mut tool_only = msg("assistant", None);
+        tool_only.tool_calls = Some(serde_json::json!([
+            {"id": "c1", "function": {"name": "read", "arguments": "{\"path\": \"ARG-SENTINEL-7q\"}"}},
+            {"id": "c2", "function": {"name": "shell", "arguments": "ARG-SENTINEL-7q"}},
+        ]));
+        let mut with_text = msg("assistant", Some(assistant_text_with_reasoning()));
+        with_text.tool_calls = Some(serde_json::json!([
+            {"id": "c3", "function": {"name": "read"}},
+            {"id": "c4", "function": {"name": "read"}},
+            {"id": "c5", "function": {"name": "write"}},
+            {"id": "c6", "function": {"name": "shell"}},
+            {"id": "c7", "function": {"name": "fetch"}},
+            {"id": "c8", "function": {"name": "edit"}},
+        ]));
+        let messages = vec![
+            msg(
+                "user",
+                Some("look here: \u{1b}]0;OSC-SENTINEL-9z\u{7}done\u{1}\u{1b}[31mred"),
+            ),
+            tool_only,
+            with_text,
+        ];
+        let text = resume_recap(&display, &messages).join("\n");
+        // No escape sequence, control byte, reasoning block, or tool
+        // argument ever reaches the panel.
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(!text.contains('\u{1}'), "{text}");
+        assert!(!text.contains("OSC-SENTINEL-9z"), "{text}");
+        assert!(!text.contains("secret reasoning"), "{text}");
+        assert!(!text.contains("ARG-SENTINEL-7q"), "{text}");
+        assert!(text.contains("visible answer"), "{text}");
+        // The tool-only row is suppressed by default; its names never
+        // leak through the other row's summary either.
+        assert!(!text.contains("[2 tool calls:"), "{text}");
+        assert!(
+            text.contains("[6 tool calls: read, write, shell, fetch, ...]"),
+            "{text}"
+        );
+
+        // Opting out of tool-only suppression shows the summary line
+        // without the arguments.
+        let display = serde_json::json!({ "resume_skip_tool_only": false });
+        let text = resume_recap(&display, &messages).join("\n");
+        assert!(text.contains("[2 tool calls: read, shell]"), "{text}");
+        assert!(!text.contains("ARG-SENTINEL-7q"), "{text}");
+
+        // A lone tool call uses the singular.
+        let mut solo = msg("assistant", None);
+        solo.tool_calls = Some(serde_json::json!([{"id": "c9", "function": {"name": "read"}}]));
+        let text = resume_recap(&display, &[solo]).join("\n");
+        assert!(text.contains("[1 tool call: read]"), "{text}");
+    }
+
+    fn assistant_text_with_reasoning() -> &'static str {
+        "visible answer <think>secret reasoning</think> tail</thinking> \
+         <reasoning>unclosed rest"
+    }
+
+    #[test]
+    fn resume_switch_appends_recap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let sid = hermes_contracts::SessionId::new("sess-recap");
+        use hermes_store::{MessageRepo as _, SessionRepo as _};
+        ctx.store
+            .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: "cli".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure session");
+        ctx.store
+            .append_messages(&hermes_contracts::AppendMessagesRequest {
+                session_id: sid,
+                messages: vec![
+                    msg("user", Some("what is the plan?")),
+                    msg("assistant", Some("the plan is green.")),
+                ],
+            })
+            .expect("append messages");
+        let mut app = App::new("default");
+        let mut session_override = None;
+        resume_session(&mut app, &ctx, &mut session_override, "sess-recap");
+        let text = joined(&app);
+        assert!(
+            text.contains("Resumed session sess-recap (2 messages)."),
+            "{text}"
+        );
+        assert!(text.contains("Previous Conversation"), "{text}");
+        assert!(text.contains("● You: what is the plan?"), "{text}");
+        assert!(text.contains("◆ Hermes: the plan is green."), "{text}");
     }
 
     #[test]

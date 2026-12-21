@@ -22700,6 +22700,7 @@ async fn run_tui_subcommand(
             return ExitCode::FAILURE;
         }
     };
+    let resumed = pre_resolved_session.is_some();
     if let Some(session_id) = pre_resolved_session {
         ctx.session_id = session_id.clone();
         resolved.session_id = Some(session_id);
@@ -22720,7 +22721,7 @@ async fn run_tui_subcommand(
     tokio::spawn(async move {
         let _ = refresh_models_dev_cache(&price_home, MODELS_DEV_URL).await;
     });
-    match tui::run(&ctx).await {
+    match tui::run(&ctx, resumed).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(tui::RunError::NotTty) => ExitCode::from(2),
         Err(tui::RunError::Failed(e)) => {
