@@ -651,7 +651,7 @@ pub struct CodexRefreshTokens {
 /// (hand-rolled: this crate's `reqwest` build has no `form`
 /// feature, and the value set here needs no table beyond the
 /// unreserved marks).
-fn form_urlencode_value(value: &str) -> String {
+pub(crate) fn form_urlencode_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

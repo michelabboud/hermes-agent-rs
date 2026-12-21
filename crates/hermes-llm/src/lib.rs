@@ -37,6 +37,7 @@ mod codex;
 mod fake;
 mod model_route;
 pub mod models;
+pub mod oauth_refresh;
 mod sse;
 mod tool_history;
 mod types;
