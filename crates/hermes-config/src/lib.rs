@@ -43,6 +43,7 @@ use serde_json::{Map, Value};
 
 mod aux_pair;
 pub mod file_backend;
+pub mod managed_scope;
 pub mod migrations;
 pub mod write_lock;
 
@@ -92,6 +93,17 @@ pub enum ConfigError {
 
     #[error("dotenv parse error on line {line}: {message}")]
     Dotenv { line: usize, message: String },
+
+    /// A managed-scope file failed to load in strict mode. The message
+    /// names the source path and the failure kind only — never bytes.
+    #[error("managed file {path} is invalid: {message}")]
+    ManagedInvalid { path: String, message: String },
+
+    /// A config edit touches an administrator-managed key.
+    #[error(
+        "Cannot change '{key}': it is managed by your administrator ({path}) and cannot be changed."
+    )]
+    ManagedLocked { key: String, path: String },
 }
 
 fn kind_name(v: &Value) -> &'static str {
