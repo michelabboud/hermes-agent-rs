@@ -11363,6 +11363,65 @@ fn cron_job_fresh(home: &Path, job_id: &str) -> Result<hermes_cron::Job, String>
         .ok_or_else(|| format!("job {job_id} vanished"))
 }
 
+/// Persist a Changed monitor detection with the pending claim and
+/// heartbeat moved into an owned task: a budget timeout dropping
+/// the caller strands neither the detection write (the task lands
+/// it under the claim fence through the manual writer retry path)
+/// nor the claim (the returned guard settles cancellation and
+/// still owns its drain sender). The current claim token and
+/// unexpired lease are checked under the writer before persisting;
+/// a lost claim stops the write (`Ok(false)`) and the caller must
+/// stop the turn. The owners always come back with the outcome;
+/// only a dead task loses them (its Drop already settled
+/// cancellation).
+async fn persist_monitor_changed_owned(
+    home: &Path,
+    job_id: &str,
+    hash: &str,
+    output: &str,
+    changed_ts: i64,
+    pending_claim: ManualCronClaim,
+    heartbeat: ManualCronHeartbeat,
+) -> Result<(ManualCronClaim, ManualCronHeartbeat, Result<bool, String>), String> {
+    let db = home.join("cron.db");
+    let task_home = home.to_path_buf();
+    let task_job_id = job_id.to_owned();
+    let task_hash = hash.to_owned();
+    let task_output = output.to_owned();
+    let task = tokio::spawn(async move {
+        let expected_token = pending_claim.claim.as_ref().map(|c| c.token.clone());
+        let result = match expected_token {
+            None => Err("manual claim missing for monitor persist".to_owned()),
+            Some(expected_token) => {
+                retry_cron_claim_write(db, move |store| {
+                    let live = store.get_job(&task_job_id)?.is_some_and(|row| {
+                        row.claim_token.as_deref() == Some(expected_token.as_str())
+                            && row.claim_expires_ts.is_some_and(|expires| {
+                                expires > jiff::ZonedDateTime::now().timestamp().as_second()
+                            })
+                    });
+                    if !live {
+                        return Ok(false);
+                    }
+                    hermes_cron::scheduler::persist_monitor_state_with_store(
+                        store,
+                        &task_home,
+                        &task_job_id,
+                        &task_hash,
+                        &task_output,
+                        changed_ts,
+                    )?;
+                    Ok(true)
+                })
+                .await
+            }
+        };
+        (pending_claim, heartbeat, result)
+    });
+    task.await
+        .map_err(|e| format!("monitor state write task failed: {e}"))
+}
+
 /// Outcome of one manual run attempt.
 struct CronRunReport {
     job: hermes_cron::Job,
@@ -11515,7 +11574,7 @@ async fn execute_manual_cron_run(
                 .to_owned(),
         );
     }
-    let heartbeat =
+    let mut heartbeat =
         start_manual_cron_heartbeat(home, claim, Duration::from_secs(CRON_RUN_HEARTBEAT_SECONDS));
     let mut skip_reason = None;
     let turn = if let Some(alert) = monitor_failed {
@@ -11526,15 +11585,56 @@ async fn execute_manual_cron_run(
     } else {
         let detected = if let Some((hash, output, block)) = monitor_changed {
             let changed_ts = jiff::ZonedDateTime::now().timestamp().as_second();
-            hermes_cron::scheduler::persist_monitor_state(home, &job.id, &hash, &output, changed_ts)
-                .await
-                .map(|()| prompt = format!("{prompt}\n\n{block}"))
-                .map_err(|e| format!("cannot record monitor change for job {}: {e}", job.id))
+            match persist_monitor_changed_owned(
+                home,
+                &job.id,
+                &hash,
+                &output,
+                changed_ts,
+                pending_claim,
+                heartbeat,
+            )
+            .await
+            {
+                Ok((claim_back, heartbeat_back, persisted)) => {
+                    pending_claim = claim_back;
+                    heartbeat = heartbeat_back;
+                    match persisted {
+                        Ok(true) => {
+                            prompt = format!("{prompt}\n\n{block}");
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            // Lost claim: stop the write (already
+                            // skipped) and the turn. Drop the stale
+                            // guard without settling: cancel already
+                            // booked the attempt, and a stale token
+                            // is fenced from recording anyway.
+                            pending_claim.claim.take();
+                            return Err("job claim lost during monitor persist; nothing was \
+                                        recorded and the turn did not run"
+                                .to_owned());
+                        }
+                        Err(error) => Err(format!(
+                            "cannot record monitor change for job {}: {error}",
+                            job.id
+                        )),
+                    }
+                }
+                Err(task_error) => {
+                    // The persist task died with the owners; its
+                    // Drop already settled cancellation.
+                    return Err(task_error);
+                }
+            }
         } else {
             Ok(())
         };
         match detected {
-            Ok(()) => runner.run_job_turn(&prompt, &claim.job).await.map(Some),
+            Ok(()) => {
+                let claim = pending_claim.claim.as_ref().expect("manual claim acquired");
+                runner.run_job_turn(&prompt, &claim.job).await.map(Some)
+            }
             Err(error) => Err(error),
         }
     };
@@ -34200,6 +34300,272 @@ mod tests {
                 .is_some_and(|r| r.contains("no_change")),
             "{:?}",
             report.skip_reason
+        );
+    }
+
+    // Single-threaded runtime: the budgeted future is polled by hand
+    // below so the writer guard lands while the run is suspended —
+    // no spawned persist task can interleave on another thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn budget_expiry_waits_for_monitor_detection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let scripts = home.join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts dir");
+        std::fs::write(scripts.join("state.txt"), "alpha").expect("state");
+        // Slow detection: the claim lands long before the Changed
+        // persist starts, so the test can block the writer between
+        // detection and persistence deterministically.
+        std::fs::write(
+            scripts.join("watch.sh"),
+            "#!/bin/sh\nsleep 1\ncat \"$(dirname \"$0\")/state.txt\"\n",
+        )
+        .expect("watch script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                scripts.join("watch.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        let job = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let mut input = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(60).expect("interval"),
+                "summarize the watched value",
+            );
+            input.monitor_script = Some("watch.sh".to_owned());
+            store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("job")
+        };
+        let db = home.join("cron.db");
+        let owned_home = home.to_path_buf();
+        let run_job = job.clone();
+        let runner = std::sync::Arc::new(FakeCronRunner {
+            reply: Ok("cron reply".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        });
+        let runner_task = std::sync::Arc::clone(&runner);
+        // Drive the budgeted run by hand until its claim lands:
+        // detection precedes the claim, so the claim plus the slow
+        // script proves the Changed persist is next. Between polls
+        // the run is suspended (never concurrent), so the guard
+        // below cannot race the persist's first write attempt.
+        let mut run_future = Box::pin(async move {
+            with_run_budget(
+                Some(3.0),
+                execute_manual_cron_run(&owned_home, &[], &run_job, None, "test", &*runner_task),
+            )
+            .await
+        });
+        let claimed_at = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            loop {
+                match run_future.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(_) => panic!("run finished before the guard was placed"),
+                    std::task::Poll::Pending => {}
+                }
+                let row = cron_job_fresh(home, &job.id).unwrap();
+                if row.claim_token.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("claim acquired before detection finishes");
+        assert!(
+            claimed_at.elapsed() < Duration::from_millis(1500),
+            "test box too slow: claim must land with margin before the budget"
+        );
+        // The run is suspended and nothing holds the writer (the
+        // claim worker's store dropped with the claim): block it
+        // before the Changed persist's first attempt, then let the
+        // run proceed concurrently. The grab retries so a slow pool
+        // thread releasing the claim store cannot flake it.
+        let writer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match hermes_cron::try_acquire_writer_lock(&db) {
+                    Ok(guard) => break guard,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("writer frees after the claim");
+        let run = tokio::spawn(run_future);
+        // Past the 3s budget: detection finished at ~1s and the
+        // persist is retrying on the held guard, so the budgeted
+        // future must still be pending.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(
+            !run.is_finished(),
+            "budget expiry must wait for the monitor detection write"
+        );
+        // Hold the guard past the interactive writer's 5s patience:
+        // today's blocking persist fails busy and drops the
+        // detection, while the fix retries until the write lands.
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        drop(writer);
+        let result = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("detection write drains after the writer is released")
+            .unwrap();
+        match result {
+            Err(error) => assert_eq!(
+                error,
+                "run budget of 3s exceeded; the turn was aborted (--run-budget)"
+            ),
+            Ok(_) => panic!("budget expiry must report the named budget error"),
+        }
+        // Detection stamp landed, attempt cancelled, turn never ran.
+        let stamped = {
+            let store = hermes_cron::CronStore::open(&db).expect("store");
+            store.get_job(&job.id).expect("get").expect("row")
+        };
+        assert!(stamped.monitor_hash.is_some(), "detection stamped");
+        let attempts = hermes_cron::CronStore::open(&db)
+            .expect("store")
+            .list_attempts(&job.id)
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].error.as_deref(),
+            Some("cancelled before the run result was available")
+        );
+        assert!(
+            runner.seen_prompt.lock().expect("prompt lock").is_none(),
+            "cancelled run must not run a turn"
+        );
+        // Second run with identical output: suppressed, no turn.
+        let runner2 = FakeCronRunner {
+            reply: Ok("cron reply".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        };
+        let report = execute_manual_cron_run(home, &[], &stamped, None, "test", &runner2)
+            .await
+            .expect("second manual run");
+        assert!(
+            report.executed && report.execution_success,
+            "executed={} success={}",
+            report.executed,
+            report.execution_success
+        );
+        assert!(
+            runner2.seen_prompt.lock().expect("prompt lock").is_none(),
+            "unchanged monitor must not run a turn"
+        );
+        assert!(
+            report
+                .skip_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no_change")),
+            "{:?}",
+            report.skip_reason
+        );
+    }
+
+    // Single-threaded runtime: the run is polled by hand so the
+    // operator cancel below lands while the run is suspended —
+    // after its claim, before its persist write.
+    #[tokio::test(flavor = "current_thread")]
+    async fn manual_cron_lost_claim_stops_monitor_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let db = home.join("cron.db");
+        let scripts = home.join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts dir");
+        std::fs::write(scripts.join("state.txt"), "alpha").expect("state");
+        std::fs::write(
+            scripts.join("watch.sh"),
+            "#!/bin/sh\ncat \"$(dirname \"$0\")/state.txt\"\n",
+        )
+        .expect("watch script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                scripts.join("watch.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        let job = {
+            let store = hermes_cron::CronStore::open(&db).expect("store");
+            let mut input = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(60).expect("interval"),
+                "summarize the watched value",
+            );
+            input.monitor_script = Some("watch.sh".to_owned());
+            store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("job")
+        };
+        let owned_home = home.to_path_buf();
+        let run_job = job.clone();
+        let runner = std::sync::Arc::new(FakeCronRunner {
+            reply: Ok("cron reply".to_owned()),
+            seen_prompt: std::sync::Mutex::new(None),
+        });
+        let runner_task = std::sync::Arc::clone(&runner);
+        let mut run_future = Box::pin(async move {
+            execute_manual_cron_run(&owned_home, &[], &run_job, None, "test", &*runner_task).await
+        });
+        // Drive the run until its claim lands, then cancel the live
+        // claim while the run is suspended: the persist fence must
+        // see the cleared token and stop the write and the turn.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            loop {
+                match run_future.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(_) => panic!("run finished before the cancel"),
+                    std::task::Poll::Pending => {}
+                }
+                let row = cron_job_fresh(home, &job.id).unwrap();
+                if row.claim_token.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("claim acquired");
+        let cancelled = hermes_cron::CronStore::open(&db)
+            .expect("store")
+            .cancel_running_claim(&job.id, Some("test cancel"), &jiff::ZonedDateTime::now())
+            .expect("cancel");
+        assert!(cancelled.is_some(), "live claim cancelled");
+        let result = run_future.await;
+        match result {
+            Err(error) => assert_eq!(
+                error,
+                "job claim lost during monitor persist; nothing was recorded and the turn did not run"
+            ),
+            Ok(_) => panic!("lost claim must stop the run"),
+        }
+        let row = cron_job_fresh(home, &job.id).unwrap();
+        assert!(
+            row.monitor_hash.is_none(),
+            "lost claim must not persist the detection"
+        );
+        assert!(
+            runner.seen_prompt.lock().expect("prompt lock").is_none(),
+            "lost claim must not run a turn"
+        );
+        let attempts = hermes_cron::CronStore::open(&db)
+            .expect("store")
+            .list_attempts(&job.id)
+            .expect("attempts");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].error.as_deref(),
+            Some("cancelled on request: test cancel")
         );
     }
 

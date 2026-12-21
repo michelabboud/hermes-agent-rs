@@ -297,20 +297,22 @@ pub async fn persist_monitor_state(
     .map_err(|e| format!("monitor state write task failed: {e}"))?
 }
 
-fn persist_monitor_state_blocking(
+/// Persist one Changed detection against an already-open writer
+/// store: the hash commits first, then the best-effort output
+/// snapshot is replaced. An unwritable snapshot warns and
+/// continues — the committed hash is never rolled back for it.
+pub fn persist_monitor_state_with_store(
+    store: &CronStore,
     home: &Path,
     job_id: &str,
     hash: &str,
     output: &str,
     changed_ts: i64,
-) -> Result<(), String> {
+) -> CronResult<()> {
     let now = jiff::Timestamp::new(changed_ts, 0)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| CronError::InvalidState("monitor changed_ts".into(), e.to_string()))?
         .to_zoned_datetime(jiff::tz::TimeZone::UTC);
-    let store = CronStore::open_interactive(&home.join("cron.db")).map_err(|e| e.to_string())?;
-    store
-        .set_monitor_state(job_id, hash, changed_ts, &now)
-        .map_err(|e| e.to_string())?;
+    store.set_monitor_state(job_id, hash, changed_ts, &now)?;
     match verified_job_output_dir(home, job_id) {
         Ok(dir) => {
             let path = dir.join(MONITOR_SNAPSHOT_FILENAME);
@@ -323,6 +325,18 @@ fn persist_monitor_state_blocking(
         }
     }
     Ok(())
+}
+
+fn persist_monitor_state_blocking(
+    home: &Path,
+    job_id: &str,
+    hash: &str,
+    output: &str,
+    changed_ts: i64,
+) -> Result<(), String> {
+    let store = CronStore::open_interactive(&home.join("cron.db")).map_err(|e| e.to_string())?;
+    persist_monitor_state_with_store(&store, home, job_id, hash, output, changed_ts)
+        .map_err(|e| e.to_string())
 }
 
 /// Default monitor-URL safety check (upstream `is_safe_url`):
