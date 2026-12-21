@@ -71,6 +71,7 @@ pub mod pid_lock;
 pub mod platforms;
 pub mod serve;
 pub mod state;
+pub mod subscription_proxy;
 pub mod supervisor;
 
 #[cfg(all(target_os = "linux", feature = "systemd"))]
