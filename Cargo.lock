@@ -3158,6 +3158,7 @@ dependencies = [
  "crossterm",
  "hermes-acp",
  "hermes-agent",
+ "hermes-browser",
  "hermes-config",
  "hermes-context",
  "hermes-contracts",

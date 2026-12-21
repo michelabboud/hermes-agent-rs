@@ -4094,10 +4094,9 @@ pub(crate) enum PetsCommand {
 pub(crate) fn run_pets(profile: &str, args: PetsArgs) -> ExitCode {
     let local = matches!(
         &args.command,
-        Some(PetsCommand::List {
-            installed: true,
-            ..
-        }) | Some(PetsCommand::Select { .. })
+        Some(PetsCommand::List { .. })
+            | Some(PetsCommand::Install { .. })
+            | Some(PetsCommand::Select { .. })
             | Some(PetsCommand::Off)
             | Some(PetsCommand::Scale { .. })
     );
@@ -4119,6 +4118,16 @@ pub(crate) fn run_pets(profile: &str, args: PetsArgs) -> ExitCode {
 
 /// `hermes pets` over one profile home.
 pub(crate) fn run_pets_at_home(home: &Path, args: PetsArgs) -> ExitCode {
+    run_pets_at_home_with_fetcher(home, args, &crate::pets::live_pet_fetch)
+}
+
+/// `run_pets_at_home` with an injected transport, so the gallery
+/// verbs route-test without the network.
+pub(crate) fn run_pets_at_home_with_fetcher(
+    home: &Path,
+    args: PetsArgs,
+    fetcher: &dyn Fn(&str, std::time::Duration) -> Result<crate::pets::FetchResult, String>,
+) -> ExitCode {
     match args.command {
         None => print_head_help(&["pets"], ExitCode::SUCCESS),
         Some(PetsCommand::List {
@@ -4172,8 +4181,57 @@ pub(crate) fn run_pets_at_home(home: &Path, args: PetsArgs) -> ExitCode {
                 }
             }
         }
-        Some(PetsCommand::List { .. }) => refuse("pets", "list", PETS_REASON),
-        Some(PetsCommand::Install { .. }) => refuse("pets", "install", PETS_REASON),
+        Some(PetsCommand::List {
+            query,
+            installed: false,
+            limit,
+        }) => {
+            let mut gallery = crate::pets::GalleryCache::new();
+            match crate::pets::gallery_list_lines(
+                home,
+                &mut gallery,
+                query.as_deref(),
+                limit.unwrap_or(0),
+                fetcher,
+            ) {
+                Ok(lines) => {
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(PetsCommand::Install {
+            slug,
+            force,
+            select,
+        }) => {
+            let mut gallery = crate::pets::GalleryCache::new();
+            match crate::pets::install_gallery_pet(
+                home,
+                &mut gallery,
+                &slug,
+                force,
+                select,
+                fetcher,
+            ) {
+                Ok(lines) => {
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(PetsCommand::Show { .. }) => refuse("pets", "show", PETS_REASON),
         Some(PetsCommand::Remove { .. }) => refuse("pets", "remove", PETS_REASON),
         Some(PetsCommand::Doctor) => refuse("pets", "doctor", PETS_REASON),
@@ -6371,8 +6429,6 @@ config:
             ("computer-use", "screen start"),
             ("computer-use", "screen stop"),
             ("computer-use", "screen install"),
-            ("pets", "list"),
-            ("pets", "install"),
             ("pets", "show"),
             ("pets", "remove"),
             ("pets", "doctor"),
@@ -6443,22 +6499,9 @@ config:
             ),
             ExitCode::FAILURE
         );
-        // connectors list is real now (see the
-        // connectors_* tests); a live call here would fetch
-        // the network, so it stays out of this matrix.
-        assert_eq!(
-            run_pets(
-                "default",
-                PetsArgs {
-                    command: Some(PetsCommand::Install {
-                        slug: "boba".into(),
-                        force: false,
-                        select: false,
-                    })
-                }
-            ),
-            ExitCode::FAILURE
-        );
+        // connectors list and pets install are real now (see the
+        // connectors_* and pet_gallery_* tests); live calls here
+        // would fetch the network, so they stay out of this matrix.
         assert_eq!(
             run_plugins(
                 "default",
