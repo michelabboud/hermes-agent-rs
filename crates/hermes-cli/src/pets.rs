@@ -744,7 +744,7 @@ fn sniff_sprite(bytes: &[u8]) -> Option<SpriteKind> {
 
 /// PNG dimensions from the IHDR alone, before the full decode, so an
 /// absurd header refuses without materializing pixels.
-fn png_ihdr_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+pub(crate) fn png_ihdr_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     if bytes.len() < 24 {
         return Err("truncated PNG header".to_owned());
     }

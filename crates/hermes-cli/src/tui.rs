@@ -109,6 +109,10 @@ mod paste;
 /// fallback. The transcript loop applies gutter prefixes.
 mod markdown;
 
+/// Inline image previews for composer attachments (09-G13):
+/// bounded decode plus half-block span rendering.
+mod inline_image;
+
 /// Stored as the first transcript line at startup. The renderer
 /// expands it into the width-tiered banner plus session panel, so
 /// the banner scrolls away naturally and `Ctrl+L` clear behaves
@@ -1658,6 +1662,11 @@ pub struct App {
     bg_next: u64,
     /// Turn-execution seam (production runner by default).
     bg_runner: BgTurnRunner,
+    /// Inline image preview cache by attached path (09-G13);
+    /// cleared on session switch, dropped with taken paths.
+    image_previews: std::collections::HashMap<std::path::PathBuf, inline_image::ImagePreview>,
+    /// Bounded decode workers feeding the preview cache.
+    image_tasks: tokio::task::JoinSet<(std::path::PathBuf, Result<inline_image::RgbGrid, String>)>,
     /// `/wake` listener sender (set by `run_loop`; `None` in unit
     /// tests that never arm the listener). Transcripts arrive as
     /// [`WakeEvent::Transcript`] and inject as user turns.
@@ -2307,6 +2316,8 @@ impl App {
             bg_pending: Vec::new(),
             bg_next: 1,
             bg_runner: std::sync::Arc::new(real_bg_runner),
+            image_previews: std::collections::HashMap::new(),
+            image_tasks: tokio::task::JoinSet::new(),
             wake_tx: None,
             wake_armed: false,
             wake_handle: None,
@@ -2984,13 +2995,43 @@ impl App {
     }
 
     /// Stage one image for the next turn (duplicates kept).
+    /// A bounded decode worker previews it; outside a runtime
+    /// (unit tests) the small file decodes inline instead.
     pub fn attach_image(&mut self, path: std::path::PathBuf) {
-        self.attached_images.push(path);
+        self.attached_images.push(path.clone());
+        if self.image_previews.contains_key(&path) {
+            return;
+        }
+        self.image_previews
+            .insert(path.clone(), inline_image::ImagePreview::Pending);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let task_path = path.clone();
+            self.image_tasks.spawn(async move {
+                let decode_path = task_path.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    inline_image::decode_inline_image(&decode_path)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (task_path, result)
+            });
+        } else {
+            let state = match inline_image::decode_inline_image(&path) {
+                Ok(grid) => inline_image::ImagePreview::Ready(grid),
+                Err(_) => inline_image::ImagePreview::Failed,
+            };
+            self.image_previews.insert(path, state);
+        }
     }
 
-    /// Take every staged image, leaving the composer clean.
+    /// Take every staged image, leaving the composer clean (their
+    /// preview entries go with them).
     pub fn take_attached_images(&mut self) -> Vec<std::path::PathBuf> {
-        std::mem::take(&mut self.attached_images)
+        let taken = std::mem::take(&mut self.attached_images);
+        for path in &taken {
+            self.image_previews.remove(path);
+        }
+        taken
     }
 
     /// Begin a turn carrying staged images: `last_user_text` keeps
@@ -8464,7 +8505,7 @@ fn live_todo_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 fn render(app: &App, frame: &mut ratatui::Frame) {
     // Zone order: [status rule+bar (top mode)], [sticky
     // question], transcript (flex), [queue preview], [live
-    // to-dos], rule, [image badge], composer,
+    // to-dos], [image preview], rule, [image badge], composer,
     // [rule+status bar (bottom mode)].
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Zone {
@@ -8475,6 +8516,7 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
         Queue,
         Todo,
         Work,
+        Preview,
         Rule,
         Badge,
         Completion,
@@ -8486,14 +8528,34 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     let completion_lines = completion_lines(app);
     let todo_lines = live_todo_lines(app, frame_width);
     let work_lines = live_work_lines(app, frame_width);
+    // First ready attachment preview (badges cover the rest);
+    // empty while pending, failed, or too narrow.
+    let preview_lines: Vec<Line<'static>> = app
+        .attached_images
+        .iter()
+        .find_map(|path| match app.image_previews.get(path) {
+            Some(inline_image::ImagePreview::Ready(grid)) => {
+                Some(inline_image::inline_image_lines(
+                    grid,
+                    frame_width,
+                    inline_image::INLINE_PREVIEW_MAX_ROWS,
+                ))
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
     // Wrapped transcript rows up front (the flex transcript is
     // always full-width): the sticky tracker decides from the
     // nominal window height before its own row is reserved, so
     // reserving the row (which only moves the start down) can
     // never flip the decision.
     let (all_lines, all_hits, user_first_lines) = transcript_lines_detailed(app, frame_width);
-    let mut fixed_height =
-        queue_lines.len() + completion_lines.len() + todo_lines.len() + work_lines.len() + 2;
+    let mut fixed_height = queue_lines.len()
+        + completion_lines.len()
+        + todo_lines.len()
+        + work_lines.len()
+        + preview_lines.len()
+        + 2;
     if app.statusbar_mode == StatusBarMode::Top {
         fixed_height += 2;
     }
@@ -8530,6 +8592,12 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     }
     if !work_lines.is_empty() {
         zones.push((Zone::Work, Constraint::Length(work_lines.len() as u16)));
+    }
+    if !preview_lines.is_empty() {
+        zones.push((
+            Zone::Preview,
+            Constraint::Length(preview_lines.len() as u16),
+        ));
     }
     zones.push((Zone::Rule, Constraint::Length(1)));
     if has_badge {
@@ -8671,6 +8739,10 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     }
     let rule_rect = rect_of(Zone::Rule);
     frame.render_widget(rule_at(rule_rect), rule_rect);
+    if !preview_lines.is_empty() {
+        let preview_rect = rect_of(Zone::Preview);
+        frame.render_widget(Paragraph::new(preview_lines), preview_rect);
+    }
     if has_badge {
         let badge_rect = rect_of(Zone::Badge);
         let badge = attached_badge_line(&app.attached_images, badge_rect.width as usize);
@@ -10756,6 +10828,10 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     // Held background completions for the now-visible session
     // deliver here, exactly once.
     flush_bg_pending(app, arg);
+    // Previews invalidate by session: drop cached grids and
+    // abort decode workers for the previous session's paths.
+    app.image_previews.clear();
+    app.image_tasks.abort_all();
 }
 
 /// Append the previous-conversation recap for session `id` (or a
@@ -25837,6 +25913,26 @@ async fn run_loop<W: Write>(
                     apply_notice(&mut app, &line);
                 }
             }
+            preview_done = app.image_tasks.join_next(), if !app.image_tasks.is_empty() => {
+                // Decode workers land here: cache the grid or
+                // mark the badge fallback. Stale paths (taken or
+                // switched away) are dropped, never resurrected.
+                match preview_done {
+                    Some(Ok((path, result))) => {
+                        if app.attached_images.contains(&path) {
+                            let state = match result {
+                                Ok(grid) => inline_image::ImagePreview::Ready(grid),
+                                Err(_) => inline_image::ImagePreview::Failed,
+                            };
+                            app.image_previews.insert(path, state);
+                        } else {
+                            app.image_previews.remove(&path);
+                        }
+                    }
+                    Some(Err(_)) => {}
+                    None => {}
+                }
+            }
             bg_done = app.bg_set.join_next(), if !app.bg_set.is_empty() => {
                 // Each admitted turn reaps exactly once; delivery
                 // routes to the originating parent (or holds).
@@ -30230,6 +30326,111 @@ mod tests {
         assert!(app.overlay.is_some());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.overlay.is_none());
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in data {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in data {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn png_chunk(tag: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(tag);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+    }
+
+    /// A decodable 8-bit RGBA PNG from explicit row-major pixels.
+    fn rgba_png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png_chunk(b"IHDR", &ihdr, &mut out);
+        let mut raw = Vec::new();
+        for row in 0..height as usize {
+            raw.push(0);
+            for col in 0..width as usize {
+                raw.extend_from_slice(&pixels[row * width as usize + col]);
+            }
+        }
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&png_adler32(&raw).to_be_bytes());
+        png_chunk(b"IDAT", &zlib, &mut out);
+        png_chunk(b"IEND", &[], &mut out);
+        out
+    }
+
+    #[test]
+    fn inline_image_half_blocks_and_missing_fallback() {
+        use ratatui::style::Color;
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Two-color 4x2: red top row, blue bottom row.
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let pixels = [red, red, red, red, blue, blue, blue, blue];
+        let png = rgba_png(4, 2, &pixels);
+        let path = dir.path().join("two-color.png");
+        std::fs::write(&path, &png).expect("fixture");
+        let grid = inline_image::decode_inline_image(&path).expect("decode");
+        assert_eq!((grid.width, grid.height), (4, 2));
+        assert_eq!(grid.pixels.len(), 4 * 2 * 4);
+        // Exact half-block pairing: one row, four cells, top as
+        // foreground and bottom as background.
+        let lines = inline_image::inline_image_lines(&grid, 80, 8);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].spans.len(), 4);
+        for span in &lines[0].spans {
+            assert_eq!(span.content.as_ref(), "▀");
+            assert_eq!(span.style.fg, Some(Color::Rgb(255, 0, 0)));
+            assert_eq!(span.style.bg, Some(Color::Rgb(0, 0, 255)));
+        }
+        // Too-narrow views keep the filename badge instead.
+        assert!(inline_image::inline_image_lines(&grid, 10, 8).is_empty());
+        let badge = attached_badge_line(std::slice::from_ref(&path), 100);
+        assert!(badge.contains("two-color.png"), "{badge}");
+        // A missing file decodes to an error and the same badge.
+        let missing = dir.path().join("gone.png");
+        assert!(inline_image::decode_inline_image(&missing).is_err());
+        let badge = attached_badge_line(&[missing], 100);
+        assert!(badge.contains("gone.png"), "{badge}");
+        // An excessive-dimensions header refuses before decode.
+        let mut huge = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&20000u32.to_be_bytes());
+        ihdr.extend_from_slice(&16u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png_chunk(b"IHDR", &ihdr, &mut huge);
+        let huge_path = dir.path().join("huge.png");
+        std::fs::write(&huge_path, &huge).expect("huge header");
+        let refused = inline_image::decode_inline_image(&huge_path).expect_err("over budget");
+        assert!(refused.contains("20000"), "{refused}");
     }
 
     // -- Approval card + /yolo (wave 5) --
