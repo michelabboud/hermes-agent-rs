@@ -156,7 +156,15 @@ pub fn known_assignee_names(db: &KanbanDb, home: &Path) -> KResult<Vec<String>> 
 /// Split dispatch-ordered cards into the board columns. Queue lanes
 /// keep the snapshot's order (priority DESC, created_at ASC); `done`
 /// is re-sorted by `completed_at` DESC with nulls last, then id DESC.
-fn board_columns(cards: &[CardFacts], include_archived: bool, now: i64) -> Vec<Value> {
+/// Cards with a non-empty diagnostics entry gain `diagnostics` and
+/// the `warnings` badge; archived cards carry none (the diagnostics
+/// projection omits them, as upstream).
+fn board_columns(
+    cards: &[CardFacts],
+    include_archived: bool,
+    now: i64,
+    diagnostics: &HashMap<String, Vec<hermes_kanban::Diagnostic>>,
+) -> Vec<Value> {
     let mut statuses = BOARD_COLUMNS.to_vec();
     if include_archived {
         statuses.push(TaskStatus::Archived);
@@ -180,7 +188,13 @@ fn board_columns(cards: &[CardFacts], include_archived: bool, now: i64) -> Vec<V
                 "name": status.as_str(),
                 "tasks": lane
                     .into_iter()
-                    .map(|card| task_json(card, now, true))
+                    .map(|card| {
+                        let mut rendered = task_json(card, now, true);
+                        if let Some(diags) = diagnostics.get(&card.task.id) {
+                            super::diagnostics::attach_diagnostics(&mut rendered, diags);
+                        }
+                        rendered
+                    })
                     .collect::<Vec<_>>(),
             })
         })
@@ -217,8 +231,9 @@ async fn board_response(
         let (cards, tenants, latest_event_id) = db.card_facts(&filter).map_err(storage_error)?;
         let assignees = known_assignee_names(&db, &board.home)?;
         let now = now_unix();
+        let diagnostics = super::diagnostics::board_diagnostics(&db, &board.home, now)?;
         Ok(json!({
-            "columns": board_columns(&cards, filter.include_archived, now),
+            "columns": board_columns(&cards, filter.include_archived, now, &diagnostics),
             "tenants": tenants,
             "assignees": assignees,
             "latest_event_id": latest_event_id,
@@ -262,9 +277,9 @@ async fn drawer_response(
         query.run_state_type.as_deref(),
         query.run_state_name.as_deref(),
     )?;
-    board_call(state, query.board, move |_board, db| {
+    board_call(state, query.board, move |board, db| {
         require_task(&db, &task_id)?;
-        drawer_json(&db, &task_id, run_filter.as_ref(), now_unix())
+        drawer_json(&db, &board.home, &task_id, run_filter.as_ref(), now_unix())
     })
     .await
 }
@@ -272,6 +287,7 @@ async fn drawer_response(
 /// The drawer body for an existing task.
 fn drawer_json(
     db: &KanbanDb,
+    home: &Path,
     task_id: &str,
     run_filter: Option<&RunFilter>,
     now: i64,
@@ -330,8 +346,12 @@ fn drawer_json(
         })
         .collect();
 
+    let mut task_value = task_json(card, now, false);
+    let diagnostics = super::diagnostics::task_diagnostics(db, home, task_id, now)?;
+    super::diagnostics::attach_diagnostics(&mut task_value, &diagnostics);
+
     Ok(json!({
-        "task": task_json(card, now, false),
+        "task": task_value,
         "comments": comments.iter().map(comment_json).collect::<Vec<_>>(),
         "events": events.iter().map(event_json).collect::<Vec<_>>(),
         "attachments": attachments.iter().map(attachment_json).collect::<Vec<_>>(),

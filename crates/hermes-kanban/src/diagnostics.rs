@@ -562,6 +562,135 @@ pub fn compute_task_diagnostics(input: &DiagInput<'_>) -> Vec<Diagnostic> {
     out
 }
 
+/// True when `severity` meets or exceeds `threshold` (upstream
+/// `severity_at_or_above`). An empty threshold disables filtering;
+/// an unknown severity or threshold never matches.
+pub fn severity_at_or_above(severity: &str, threshold: &str) -> bool {
+    if threshold.is_empty() {
+        return true;
+    }
+    match (severity_rank_opt(severity), severity_rank_opt(threshold)) {
+        (Some(hit), Some(floor)) => hit >= floor,
+        _ => false,
+    }
+}
+
+fn severity_rank_opt(severity: &str) -> Option<i64> {
+    match severity {
+        "critical" => Some(2),
+        "error" => Some(1),
+        "warning" => Some(0),
+        _ => None,
+    }
+}
+
+/// Compact card badge summary (upstream
+/// `_warnings_summary_from_diagnostics`): summed counts per kind,
+/// total count, newest `last_seen_at`, and the worst known
+/// severity (`None` when empty; unknown severities never win).
+/// Returns `None` when there is nothing to summarize.
+pub fn warnings_summary(diagnostics: &[Diagnostic]) -> Option<Value> {
+    if diagnostics.is_empty() {
+        return None;
+    }
+    let mut kinds = serde_json::Map::new();
+    let mut count: i64 = 0;
+    let mut latest: i64 = 0;
+    let mut highest: Option<&str> = None;
+    let mut highest_rank: i64 = -1;
+    for diagnostic in diagnostics {
+        let seen = kinds.entry(diagnostic.kind.clone()).or_insert(json!(0));
+        if let Some(n) = seen.as_i64() {
+            *seen = json!(n + diagnostic.count);
+        }
+        count += diagnostic.count;
+        latest = latest.max(diagnostic.last_seen_at);
+        if let Some(rank) = severity_rank_opt(&diagnostic.severity)
+            && rank > highest_rank
+        {
+            highest_rank = rank;
+            highest = Some(diagnostic.severity.as_str());
+        }
+    }
+    Some(json!({
+        "count": count,
+        "kinds": kinds,
+        "latest_at": latest,
+        "highest_severity": highest,
+    }))
+}
+
+/// One task's diagnostics awaiting projection.
+pub struct TaskDiagnostics<'a> {
+    pub task: &'a Task,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// One `/diagnostics` entry: task identity plus its ordered,
+/// threshold-filtered diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticEntry {
+    pub task_id: String,
+    pub task_title: String,
+    pub task_status: String,
+    pub task_assignee: Option<String>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Project task diagnostics to `/diagnostics` entries: filter
+/// each task's list by the severity threshold, drop emptied
+/// tasks, sort by first-diagnostic severity descending then first
+/// `last_seen_at` descending (task id ascending for ties), and
+/// count the entries after filtering — not the hits.
+pub fn project_diagnostic_entries(
+    tasks: &[TaskDiagnostics<'_>],
+    severity: &str,
+) -> (Vec<DiagnosticEntry>, usize) {
+    let mut entries: Vec<DiagnosticEntry> = tasks
+        .iter()
+        .filter_map(|task| {
+            let diagnostics: Vec<Diagnostic> = task
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| severity_at_or_above(&diagnostic.severity, severity))
+                .cloned()
+                .collect();
+            if diagnostics.is_empty() {
+                return None;
+            }
+            Some(DiagnosticEntry {
+                task_id: task.task.id.clone(),
+                task_title: task.task.title.clone(),
+                task_status: task.task.status.as_str().to_owned(),
+                task_assignee: task.task.assignee.clone(),
+                diagnostics,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        let rank = |entry: &DiagnosticEntry| {
+            entry
+                .diagnostics
+                .first()
+                .map(|first| severity_rank(&first.severity))
+                .unwrap_or(-1)
+        };
+        let seen = |entry: &DiagnosticEntry| {
+            entry
+                .diagnostics
+                .first()
+                .map(|first| first.last_seen_at)
+                .unwrap_or(0)
+        };
+        rank(b)
+            .cmp(&rank(a))
+            .then_with(|| seen(b).cmp(&seen(a)))
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    let count = entries.len();
+    (entries, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +784,119 @@ mod tests {
             live_worker: live,
             config: &cfg,
         })
+    }
+
+    fn diag(kind: &str, severity: &str, last_seen_at: i64, count: i64) -> Diagnostic {
+        Diagnostic {
+            kind: kind.to_string(),
+            severity: severity.to_string(),
+            title: format!("{kind} title"),
+            detail: format!("{kind} detail"),
+            actions: Vec::new(),
+            first_seen_at: last_seen_at,
+            last_seen_at,
+            count,
+            run_id: None,
+            data: json!({}),
+        }
+    }
+
+    fn entry_task(id: &str) -> Task {
+        Task {
+            id: id.to_string(),
+            title: format!("title {id}"),
+            assignee: Some(format!("{id}-owner")),
+            ..task(TaskStatus::Todo)
+        }
+    }
+
+    #[test]
+    fn diagnostics_filter_and_badge() {
+        let tasks = [
+            TaskDiagnostics {
+                task: &entry_task("t_err"),
+                diagnostics: vec![
+                    diag("repeated_failures", "error", 300, 2),
+                    diag("stale_running", "error", 200, 1),
+                ],
+            },
+            TaskDiagnostics {
+                task: &entry_task("t_warn"),
+                diagnostics: vec![diag("stuck_in_triage", "warning", 100, 1)],
+            },
+            TaskDiagnostics {
+                task: &entry_task("t_empty"),
+                diagnostics: Vec::new(),
+            },
+            TaskDiagnostics {
+                task: &entry_task("t_mystery"),
+                diagnostics: vec![diag("future_kind", "mystery", 400, 1)],
+            },
+            TaskDiagnostics {
+                task: &entry_task("t_dup_mystery"),
+                diagnostics: vec![
+                    diag("future_kind", "mystery", 400, 1),
+                    diag("future_kind", "mystery", 400, 1),
+                ],
+            },
+        ];
+
+        // No filter: every non-empty task is an entry, ordered by
+        // first-diagnostic severity then recency; the emptied task
+        // drops out and the count covers entries, not hits.
+        let (entries, count) = project_diagnostic_entries(&tasks, "");
+        assert_eq!(count, 4);
+        assert_eq!(entries.len(), 4);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.task_id.as_str()).collect();
+        assert_eq!(ids, ["t_err", "t_warn", "t_dup_mystery", "t_mystery"]);
+        assert_eq!(entries[0].task_title, "title t_err");
+        assert_eq!(entries[0].task_status, "todo");
+        assert_eq!(entries[0].task_assignee.as_deref(), Some("t_err-owner"));
+        assert_eq!(entries[0].diagnostics.len(), 2);
+
+        // Badge: worst severity wins, counts sum, latest is newest.
+        let badge = warnings_summary(&entries[0].diagnostics).expect("badge");
+        assert_eq!(badge["highest_severity"], json!("error"));
+        assert_eq!(badge["count"], json!(3));
+        assert_eq!(badge["latest_at"], json!(300));
+        assert_eq!(badge["kinds"]["repeated_failures"], json!(2));
+        assert_eq!(badge["kinds"]["stale_running"], json!(1));
+        assert!(warnings_summary(&[]).is_none());
+
+        // Unknown severities never win the badge: newest first,
+        // counts kept, highest stays null.
+        let badge = warnings_summary(&entries[2].diagnostics).expect("badge");
+        assert_eq!(badge["count"], json!(2));
+        assert_eq!(badge["highest_severity"], Value::Null);
+
+        // Threshold filters per diagnostic, then drops emptied
+        // tasks: the error task keeps both hits, the warning and
+        // mystery tasks fall out.
+        let (entries, count) = project_diagnostic_entries(&tasks, "error");
+        assert_eq!(count, 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].task_id, "t_err");
+        assert_eq!(entries[0].diagnostics.len(), 2);
+
+        // An unknown nonempty threshold matches nothing.
+        let (entries, count) = project_diagnostic_entries(&tasks, "bogus");
+        assert!(entries.is_empty());
+        assert_eq!(count, 0);
+
+        // Sort ties break by task id ascending.
+        let tied = [
+            TaskDiagnostics {
+                task: &entry_task("t_b"),
+                diagnostics: vec![diag("stuck_in_triage", "warning", 100, 1)],
+            },
+            TaskDiagnostics {
+                task: &entry_task("t_a"),
+                diagnostics: vec![diag("stuck_in_triage", "warning", 100, 1)],
+            },
+        ];
+        let (entries, _) = project_diagnostic_entries(&tied, "");
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.task_id.as_str()).collect();
+        assert_eq!(ids, ["t_a", "t_b"]);
     }
 
     fn find<'a>(diags: &'a [Diagnostic], kind: &str) -> Option<&'a Diagnostic> {

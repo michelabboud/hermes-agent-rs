@@ -11,11 +11,15 @@
 //! WebSocket that resumes from the returned cursor, and one committed
 //! before it is always already reflected in the cards.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
-use crate::db::{KanbanDb, TASK_COLUMNS, map_task_err, run_from_row, task_from_row};
+use crate::db::{
+    KanbanDb, TASK_COLUMNS, event_from_row, map_task_err, run_from_row, task_from_row,
+};
 use crate::error::KanbanResult;
-use crate::types::{Task, TaskRun};
+use crate::types::{Task, TaskEvent, TaskRun, TaskStatus};
 
 /// The `task_runs` columns [`run_from_row`] maps — the same list
 /// `KanbanDb::list_runs` selects.
@@ -47,6 +51,18 @@ pub struct BoardFilter {
     pub workflow_template_id: Option<String>,
     pub current_step_key: Option<String>,
     pub include_archived: bool,
+}
+
+/// Everything the diagnostics rules read for a task set, in one
+/// snapshot: the tasks plus task_id-keyed events, runs, and link
+/// endpoints carrying the linked tasks' statuses.
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticRows {
+    pub tasks: Vec<Task>,
+    pub events: HashMap<String, Vec<TaskEvent>>,
+    pub runs: HashMap<String, Vec<TaskRun>>,
+    pub parents: HashMap<String, Vec<(String, TaskStatus)>>,
+    pub children: HashMap<String, Vec<(String, TaskStatus)>>,
 }
 
 /// Everything the dashboard renders for one card, read in the same
@@ -178,6 +194,153 @@ impl KanbanDb {
                 })?;
             tx.commit()?;
             Ok((cards, tenants, cursor))
+        })
+    }
+
+    /// One snapshot of everything the diagnostics rules read:
+    /// tasks plus task_id-keyed events (heartbeat log excluded —
+    /// liveness rules read `tasks.last_heartbeat_at`), runs, and
+    /// link endpoints carrying the linked tasks' statuses.
+    /// `task_ids` restricts every map to that set, archived rows
+    /// included (the drawer shows one task's diagnostics whatever
+    /// its status); `None` reads the whole board minus archived
+    /// tasks (the board and `/diagnostics` omit them, as upstream).
+    /// An empty set reads nothing. Missing tables (a non-kanban
+    /// file opened as a board) yield empty rows instead of an error.
+    pub fn diagnostic_rows(&self, task_ids: Option<&[String]>) -> KanbanResult<DiagnosticRows> {
+        if task_ids.is_some_and(<[String]>::is_empty) {
+            return Ok(DiagnosticRows::default());
+        }
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let have: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('tasks', 'task_events', 'task_runs', 'task_links')",
+                [],
+                |row| row.get(0),
+            )?;
+            if have < 4 {
+                return Ok(DiagnosticRows::default());
+            }
+            let placeholders = |count: usize| {
+                std::iter::repeat_n("?", count)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut tasks = Vec::new();
+            {
+                let mut sql = format!("SELECT {TASK_COLUMNS} FROM tasks");
+                if let Some(ids) = task_ids {
+                    sql.push_str(&format!(" WHERE id IN ({})", placeholders(ids.len())));
+                } else {
+                    sql.push_str(" WHERE status <> 'archived'");
+                }
+                sql.push_str(" ORDER BY id");
+                let mut stmt = tx.prepare(&sql)?;
+                let params: Vec<&str> =
+                    task_ids.map(|ids| ids.iter().map(String::as_str).collect()).unwrap_or_default();
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(row) = rows.next()? {
+                    tasks.push(task_from_row(row).map_err(|e| map_task_err("", e))?);
+                }
+            }
+            let mut events: HashMap<String, Vec<TaskEvent>> = HashMap::new();
+            {
+                let mut sql = String::from(
+                    "SELECT id, task_id, run_id, kind, payload, created_at FROM task_events \
+                     WHERE kind <> 'heartbeat'",
+                );
+                if let Some(ids) = task_ids {
+                    sql.push_str(&format!(
+                        " AND task_id IN ({})",
+                        placeholders(ids.len())
+                    ));
+                }
+                sql.push_str(" ORDER BY task_id, id");
+                let mut stmt = tx.prepare(&sql)?;
+                let params: Vec<&str> =
+                    task_ids.map(|ids| ids.iter().map(String::as_str).collect()).unwrap_or_default();
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(row) = rows.next()? {
+                    let event = event_from_row(row)?;
+                    events.entry(event.task_id.clone()).or_default().push(event);
+                }
+            }
+            let mut runs: HashMap<String, Vec<TaskRun>> = HashMap::new();
+            {
+                let mut sql = format!("SELECT {RUN_COLUMNS} FROM task_runs");
+                if let Some(ids) = task_ids {
+                    sql.push_str(&format!(
+                        " WHERE task_id IN ({})",
+                        placeholders(ids.len())
+                    ));
+                }
+                sql.push_str(" ORDER BY task_id, id");
+                let mut stmt = tx.prepare(&sql)?;
+                let params: Vec<&str> =
+                    task_ids.map(|ids| ids.iter().map(String::as_str).collect()).unwrap_or_default();
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(row) = rows.next()? {
+                    let run = run_from_row(row)?;
+                    runs.entry(run.task_id.clone()).or_default().push(run);
+                }
+            }
+            let mut parents: HashMap<String, Vec<(String, TaskStatus)>> = HashMap::new();
+            let mut children: HashMap<String, Vec<(String, TaskStatus)>> = HashMap::new();
+            {
+                let mut sql = String::from(
+                    "SELECT l.parent_id, l.child_id, p.status AS parent_status,
+                            c.status AS child_status
+                     FROM task_links AS l
+                     JOIN tasks AS p ON p.id = l.parent_id
+                     JOIN tasks AS c ON c.id = l.child_id",
+                );
+                if let Some(ids) = task_ids {
+                    let list = placeholders(ids.len());
+                    sql.push_str(&format!(
+                        " WHERE l.parent_id IN ({list}) OR l.child_id IN ({list})"
+                    ));
+                }
+                sql.push_str(" ORDER BY l.child_id, l.parent_id");
+                let mut stmt = tx.prepare(&sql)?;
+                let params: Vec<&str> = task_ids
+                    .map(|ids| {
+                        ids.iter()
+                            .map(String::as_str)
+                            .chain(ids.iter().map(String::as_str))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+                while let Some(row) = rows.next()? {
+                    let parent_id: String = row.get("parent_id")?;
+                    let child_id: String = row.get("child_id")?;
+                    let parent_status: String = row.get("parent_status")?;
+                    let child_status: String = row.get("child_status")?;
+                    let parent_status = TaskStatus::from_db_str(&parent_status).ok_or_else(|| {
+                        map_task_err("", rusqlite::Error::InvalidColumnName(parent_id.clone()))
+                    })?;
+                    let child_status = TaskStatus::from_db_str(&child_status).ok_or_else(|| {
+                        map_task_err("", rusqlite::Error::InvalidColumnName(child_id.clone()))
+                    })?;
+                    parents
+                        .entry(child_id.clone())
+                        .or_default()
+                        .push((parent_id.clone(), parent_status));
+                    children
+                        .entry(parent_id)
+                        .or_default()
+                        .push((child_id, child_status));
+                }
+            }
+            tx.commit()?;
+            Ok(DiagnosticRows {
+                tasks,
+                events,
+                runs,
+                parents,
+                children,
+            })
         })
     }
 

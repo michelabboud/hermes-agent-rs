@@ -90,9 +90,13 @@ pub mod notify;
 pub mod schema;
 pub mod types;
 
-pub use dashboard_read::{BoardFilter, CardFacts};
+pub use dashboard_read::{BoardFilter, CardFacts, DiagnosticRows};
 pub use db::{KanbanDb, now_unix, try_lock_board_open};
-pub use diagnostics::{DiagConfig, DiagInput, Diagnostic, DiagnosticAction, graph_and_liveness};
+pub use diagnostics::{
+    DiagConfig, DiagInput, Diagnostic, DiagnosticAction, DiagnosticEntry, TaskDiagnostics,
+    compute_task_diagnostics, graph_and_liveness, project_diagnostic_entries, severity_at_or_above,
+    warnings_summary,
+};
 pub use dispatch::{
     DONE_GATE_REFUSAL, Dispatcher, ExitClassification, RATE_LIMIT_EXIT_CODE, RawExit,
     TERMINAL_PROVIDER_EXIT_CODE, TickCaps, TickResult, WorkerContext, WorkerFn, WorkerOutcome,
