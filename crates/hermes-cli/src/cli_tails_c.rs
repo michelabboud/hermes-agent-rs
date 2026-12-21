@@ -1368,11 +1368,13 @@ pub(crate) fn run_portal_at_home(home: &Path, args: PortalArgs) -> ExitCode {
             }
         },
         Some(PortalCommand::Open) => portal_open(launch_system_browser),
-        Some(PortalCommand::Tools) => refuse(
-            "portal",
-            "tools",
-            "Tool Gateway routing resolution (subscription feature state) is not ported in this build, so routing cannot be reported honestly here",
-        ),
+        Some(PortalCommand::Tools) => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let stderr = std::io::stderr();
+            let mut err = stderr.lock();
+            run_portal_tools_at_home(home, &mut out, &mut err)
+        }
     }
 }
 
@@ -1623,6 +1625,135 @@ fn portal_route_options(home: &Path, secrets: &ProfileSecrets) -> PortalRouteOpt
 /// data is read or appended to it.
 const PORTAL_SUBSCRIPTION_URL: &str = "https://portal.nousresearch.com/manage-subscription";
 
+/// Tool Gateway docs (upstream `portal_cli.DOCS_URL`).
+const PORTAL_DOCS_URL: &str =
+    "https://hermes-agent.nousresearch.com/docs/user-guide/features/tool-gateway";
+
+/// Partner the image request is dispatched to (upstream
+/// `managed_image_partner`): `None` when a direct/BYO provider
+/// owns it (the renderer falls back to the catalog partner).
+/// Without the FAL/Portal model catalogs (not ported), a
+/// managed selection always reads the default FAL backend;
+/// model-level Krea/Portal routing lands with the catalogs.
+fn managed_image_partner(doc: &Value) -> Option<&'static str> {
+    let section = doc.get("image_gen")?;
+    let section = section.as_object()?;
+    if section
+        .get("use_gateway")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("FAL");
+    }
+    match section
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        None | Some("") => Some("FAL"),
+        Some(provider) if provider.eq_ignore_ascii_case("nous") => Some("FAL"),
+        Some(_) => None,
+    }
+}
+
+/// The `portal tools` report lines for one profile home: the
+/// Tool Gateway catalog over an injected
+/// [`crate::portal_accounts::PortalToolState`] (upstream
+/// `_cmd_tools`). Each row carries availability, routing,
+/// partner, and entitlement proof; a catalog key missing from
+/// the state renders `unknown`. Reads the profile config only
+/// for the image partner (an unreadable config falls back to
+/// the catalog partner, never fails).
+pub(crate) fn portal_tool_lines(
+    home: &Path,
+    status: &crate::portal_accounts::PortalToolState,
+) -> Result<Vec<String>, String> {
+    use crate::portal_accounts::{PORTAL_TOOL_CATALOG, PortalToolAvailability, PortalToolRouting};
+    let mut lines = vec!["Tool Gateway catalog".to_owned()];
+    if !status.nous_auth_present {
+        lines.push("  Not logged into Nous Portal — sign in with `hermes portal`.".into());
+        lines.push(String::new());
+    }
+    let doc = crate::tui::read_profile_config(home).unwrap_or(Value::Null);
+    let image_partner = managed_image_partner(&doc);
+    let label_width = PORTAL_TOOL_CATALOG
+        .iter()
+        .map(|e| e.label.len())
+        .max()
+        .unwrap_or(0);
+    for entry in PORTAL_TOOL_CATALOG {
+        let partner = if entry.key == "image_gen" {
+            image_partner.unwrap_or(entry.partner)
+        } else {
+            entry.partner
+        };
+        let (state, availability, proof) = match status.tools.get(entry.key) {
+            None => (
+                "unknown".to_owned(),
+                "unknown".to_owned(),
+                "unknown".to_owned(),
+            ),
+            Some(row) => {
+                let state = match &row.routing {
+                    PortalToolRouting::ViaNous => "✓ via Nous Portal".to_owned(),
+                    PortalToolRouting::Direct(provider) if provider.is_empty() => {
+                        "active".to_owned()
+                    }
+                    PortalToolRouting::Direct(provider) => provider.clone(),
+                    PortalToolRouting::Disabled => "disabled".to_owned(),
+                    PortalToolRouting::NotConfigured => "not configured".to_owned(),
+                };
+                let availability = match row.availability {
+                    PortalToolAvailability::Available => "available",
+                    PortalToolAvailability::Unavailable => "unavailable",
+                }
+                .to_owned();
+                (state, availability, row.entitlement.clone())
+            }
+        };
+        lines.push(format!(
+            "  {:<label_width$}  partner: {partner:<14} {state} ({availability}; {proof})",
+            entry.label,
+        ));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "  Manage your subscription: {PORTAL_SUBSCRIPTION_URL}"
+    ));
+    lines.push(format!("  Docs: {PORTAL_DOCS_URL}"));
+    Ok(lines)
+}
+
+/// `hermes portal tools` over injected streams: resolve the
+/// Tool Gateway state for `home` and print the catalog. A
+/// resolution failure reports the fixed line and exits 1.
+fn run_portal_tools_at_home<W1: Write, W2: Write>(
+    home: &Path,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let doc = crate::tui::read_profile_config(home).unwrap_or(Value::Null);
+    let status = match crate::portal_accounts::portal_tool_state_for_home(home, &doc) {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = writeln!(err, "Could not resolve Tool Gateway state.");
+            return ExitCode::FAILURE;
+        }
+    };
+    match portal_tool_lines(home, &status) {
+        Ok(lines) => {
+            for line in &lines {
+                let _ = writeln!(out, "{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `hermes portal open`: announce the fixed subscription URL and
 /// hand it to the system URL handler. Exit 0 only on a confirmed
 /// launch; otherwise name the manual fallback and exit 1.
@@ -1682,8 +1813,8 @@ fn nous_auth_fields(home: &Path) -> (bool, Option<String>) {
 }
 
 /// The `portal info` report lines for one profile home (auth
-/// presence + model provider; Tool Gateway routing is named as
-/// unavailable instead of guessed).
+/// presence + model provider; Tool Gateway routing lives in
+/// `portal tools`).
 pub(crate) fn portal_info_lines(home: &Path) -> Result<Vec<String>, String> {
     let logged_in = hermes_daemon::dashboard_api_oauth::list_providers(home)
         .iter()
@@ -1717,7 +1848,7 @@ pub(crate) fn portal_info_lines(home: &Path) -> Result<Vec<String>, String> {
             "  Model:   currently {provider} (switch with `hermes model`)"
         ));
     }
-    lines.push("  Tool Gateway: routing state is not available in this build".into());
+    lines.push("  Tool Gateway: run `hermes portal tools` for routing state".into());
     Ok(lines)
 }
 
@@ -3713,7 +3844,7 @@ mod tests {
             "{joined}"
         );
         assert!(
-            joined.contains("routing state is not available in this build"),
+            joined.contains("run `hermes portal tools` for routing state"),
             "{joined}"
         );
 
@@ -3754,6 +3885,151 @@ mod tests {
             ],
             "only the fixed subscription URL is launched, with no account data"
         );
+    }
+
+    #[test]
+    fn portal_tools_signed_out_and_routing() {
+        use crate::portal_accounts::{
+            PortalToolAvailability, PortalToolRouting, PortalToolRow, PortalToolState,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        // A stored token must never leak into the report; the
+        // image provider exercises the configured-partner path.
+        write_nous_auth(home);
+        write_config(home, "image_gen:\n  provider: nous\n");
+        let mut tools = std::collections::BTreeMap::new();
+        tools.insert(
+            "web".to_owned(),
+            PortalToolRow {
+                availability: PortalToolAvailability::Available,
+                routing: PortalToolRouting::Direct("tavily".to_owned()),
+                entitlement: "direct credentials".to_owned(),
+            },
+        );
+        // image_gen deliberately absent: renders `unknown`.
+        tools.insert(
+            "tts".to_owned(),
+            PortalToolRow {
+                availability: PortalToolAvailability::Available,
+                routing: PortalToolRouting::ViaNous,
+                entitlement: "paid access".to_owned(),
+            },
+        );
+        tools.insert(
+            "browser".to_owned(),
+            PortalToolRow {
+                availability: PortalToolAvailability::Unavailable,
+                routing: PortalToolRouting::Disabled,
+                entitlement: "signed out".to_owned(),
+            },
+        );
+        tools.insert(
+            "modal".to_owned(),
+            PortalToolRow {
+                availability: PortalToolAvailability::Unavailable,
+                routing: PortalToolRouting::NotConfigured,
+                entitlement: "signed out".to_owned(),
+            },
+        );
+        let status = PortalToolState {
+            nous_auth_present: false,
+            tools,
+        };
+        let lines = portal_tool_lines(home, &status).expect("render");
+        let joined = lines.join("\n");
+        assert!(joined.contains("Tool Gateway catalog"), "{joined}");
+        assert!(
+            joined.contains("Not logged into Nous Portal — sign in with `hermes portal`."),
+            "{joined}"
+        );
+        assert!(joined.contains("Web search & extract"), "{joined}");
+        assert!(joined.contains("partner: Nous-managed"), "{joined}");
+        assert!(
+            joined.contains("tavily (available; direct credentials)"),
+            "{joined}"
+        );
+        assert!(joined.contains("Image generation"), "{joined}");
+        assert!(joined.contains("partner: FAL"), "{joined}");
+        assert!(joined.contains("unknown (unknown; unknown)"), "{joined}");
+        assert!(
+            joined.contains("✓ via Nous Portal (available; paid access)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("disabled (unavailable; signed out)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("not configured (unavailable; signed out)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("https://portal.nousresearch.com/manage-subscription"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(
+                "https://hermes-agent.nousresearch.com/docs/user-guide/features/tool-gateway"
+            ),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("tok-secret"),
+            "credential leaked: {joined}"
+        );
+        // Catalog order is preserved.
+        let pos = |needle: &str| joined.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(pos("Web search") < pos("Image generation"));
+        assert!(pos("Image generation") < pos("Text-to-speech"));
+        assert!(pos("Text-to-speech") < pos("Browser automation"));
+        assert!(pos("Browser automation") < pos("Cloud terminal"));
+    }
+
+    #[test]
+    fn portal_tools_signed_out_wiring_succeeds() {
+        // No auth.json: the full tools path resolves
+        // signed-out with no network and prints the catalog.
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_portal_tools_at_home(home, &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Tool Gateway catalog"), "{text}");
+        assert!(
+            text.contains("Not logged into Nous Portal — sign in with `hermes portal`."),
+            "{text}"
+        );
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+    }
+
+    #[test]
+    fn portal_tools_resolution_failure_message() {
+        // Unroutable base (loopback discard port): the fetch
+        // fails fast without leaving the machine, and the
+        // fixed line reports it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("auth.json"),
+            r#"{"providers":{"nous":{"access_token":"tok-dead","portal_base_url":"https://127.0.0.1:9"}}}"#,
+        )
+        .expect("seed auth");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_portal_tools_at_home(home, &mut out, &mut err),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            String::from_utf8(err).expect("utf8"),
+            "Could not resolve Tool Gateway state.\n"
+        );
+        assert!(out.is_empty(), "unexpected stdout: {out:?}");
     }
 
     use hermes_daemon::dashboard_api_oauth::{
@@ -4265,20 +4541,12 @@ mod tests {
     fn inline_refusals_exit_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
-        // portal tools and proxy start refuse (portal login and
-        // moa configure are real now; see the portal_login_* and
-        // moa_configure_* tests. A live `portal login` here would
-        // start a real device-code session, so it stays out of
-        // this matrix).
-        assert_eq!(
-            run_portal_at_home(
-                home,
-                PortalArgs {
-                    command: Some(PortalCommand::Tools)
-                }
-            ),
-            ExitCode::FAILURE
-        );
+        // proxy start refuses (portal login/tools and moa
+        // configure are real now; see the portal_login_*,
+        // portal_tools_*, and moa_configure_* tests. Live
+        // `portal` commands stay out of this matrix: login
+        // would start a real device-code session, and tools
+        // would fetch the live account).
         assert_eq!(
             run_proxy_at_home(
                 home,

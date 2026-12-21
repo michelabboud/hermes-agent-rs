@@ -75,6 +75,7 @@ mod native_service;
 mod pairing;
 mod pets;
 mod plugin_inventory;
+mod portal_accounts;
 mod tui;
 mod tui_desktop;
 mod worktree_archive;
