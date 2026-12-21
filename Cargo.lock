@@ -3209,6 +3209,7 @@ name = "hermes-context"
 version = "0.1.0"
 dependencies = [
  "hermes-contracts",
+ "libc",
  "serde_json",
  "tempfile",
  "tiktoken-rs",

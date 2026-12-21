@@ -73,8 +73,8 @@ pub use marker::{elide, elide_middle, elision_marker};
 pub use memory::{
     AddOutcome, DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT, ENTRY_DELIMITER,
     MEMORY_BLOCK_HEADER, MEMORY_FILE_NAME, MemoryCaps, MemoryError, MemoryStore, MemoryTarget,
-    USER_BLOCK_HEADER, USER_FILE_NAME, bound_entries, char_count, load_profile_memory_facts,
-    parse_entries, render_block, usage_pct,
+    MemoryWriteLock, USER_BLOCK_HEADER, USER_FILE_NAME, bound_entries, char_count,
+    load_profile_memory_facts, lock_memory_file, parse_entries, render_block, usage_pct,
 };
 
 /// Marker line starting the stable tier block.

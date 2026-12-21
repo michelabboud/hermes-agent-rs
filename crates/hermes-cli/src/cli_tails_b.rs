@@ -848,9 +848,9 @@ pub struct JourneyArgs {
 pub enum JourneyCommand {
     /// List node ids (for delete/edit)
     List,
-    /// Delete a learned skill or memory by node id (refused here)
+    /// Delete a learned skill or memory by node id
     Delete(JourneyNodeArgs),
-    /// Edit a learned skill or memory by node id (refused here)
+    /// Edit a learned skill or memory by node id
     Edit(JourneyNodeArgs),
 }
 
@@ -859,7 +859,7 @@ pub struct JourneyNodeArgs {
     /// Node id as printed by `journey list`
     #[arg(value_name = "NODE")]
     pub node: String,
-    /// Skip the confirmation prompt (delete only; still refused here)
+    /// Skip the confirmation prompt (delete only)
     #[arg(short = 'y', long = "yes")]
     pub yes: bool,
 }
@@ -5481,29 +5481,435 @@ pub fn run_journey(profile: &str, args: JourneyArgs) -> ExitCode {
 /// `hermes journey` over one profile home + skills roots (tests
 /// drive this directly). `delete`/`edit` refuse by name: no
 /// mutation surface exists for learned nodes in this build.
+/// A journey node resolved for mutation: its label
+/// (operator-facing) and its current content (the
+/// compare-and-swap baseline).
+enum JourneyDetail {
+    Memory {
+        target: hermes_context::MemoryTarget,
+        file_name: &'static str,
+        before: String,
+        label: String,
+    },
+    Skill {
+        name: String,
+        content: String,
+    },
+}
+
+impl JourneyDetail {
+    fn label(&self) -> &str {
+        match self {
+            JourneyDetail::Memory { label, .. } => label,
+            JourneyDetail::Skill { name, .. } => name,
+        }
+    }
+
+    fn content(&self) -> &str {
+        match self {
+            JourneyDetail::Memory { before, .. } => before,
+            JourneyDetail::Skill { content, .. } => content,
+        }
+    }
+
+    fn is_skill(&self) -> bool {
+        matches!(self, JourneyDetail::Skill { .. })
+    }
+}
+
+/// Resolve a journey node id to its current detail (upstream
+/// `journey._lookup_node` + `learning_mutations._locate_memory`).
+/// Memory ids resolve by fingerprint when present — the stored
+/// index may have shifted — and positionally otherwise, with the
+/// same staleness checks. Skills resolve by name among the
+/// profile tier only. Failures are operator messages that never
+/// echo entry content.
+fn journey_resolve_node(
+    home: &Path,
+    roots: &[PathBuf],
+    node_id: &str,
+) -> Result<JourneyDetail, String> {
+    if let Some(rest) = node_id.strip_prefix("memory:") {
+        return journey_resolve_memory(home, node_id, rest);
+    }
+    journey_resolve_skill(home, roots, node_id)
+}
+
+/// Resolve `memory:<source>:<index>[:<fingerprint>]` against the
+/// current owner file (same read pipeline as
+/// [`journey_memory_nodes`], so fingerprints agree).
+fn journey_resolve_memory(home: &Path, node_id: &str, rest: &str) -> Result<JourneyDetail, String> {
+    let bad_id = || format!("bad memory node id: {node_id:?}");
+    let mut parts = rest.split(':');
+    let (source, index_text, fingerprint) =
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(source), Some(index), fingerprint, None) => {
+                (source, index, fingerprint.filter(|fp| !fp.is_empty()))
+            }
+            _ => return Err(bad_id()),
+        };
+    let target = match source {
+        "memory" => hermes_context::MemoryTarget::Memory,
+        "profile" => hermes_context::MemoryTarget::User,
+        _ => return Err(bad_id()),
+    };
+    let global_index: usize = index_text.parse().map_err(|_| bad_id())?;
+    let file_name = target.file_name();
+    let path = home.join("memories").join(file_name);
+    if !path.exists() {
+        return Err(format!("{file_name} not found"));
+    }
+    let raw =
+        std::fs::read_to_string(&path).map_err(|_| format!("{file_name} is not valid UTF-8"))?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let chunks = hermes_context::parse_entries(text);
+    let chunk = match fingerprint {
+        Some(wanted) => {
+            let matches: Vec<&String> = chunks
+                .iter()
+                .filter(|c| journey_memory_fingerprint(c) == wanted)
+                .collect();
+            match matches.len() {
+                0 => {
+                    return Err("memory node id is stale — refresh the graph".to_owned());
+                }
+                1 => matches[0].clone(),
+                count => {
+                    return Err(format!(
+                        "memory fingerprint is ambiguous ({count} identical entries) — remove duplicates and retry"
+                    ));
+                }
+            }
+        }
+        None => {
+            let cards = journey_memory_nodes(home);
+            let Some(card) = cards.get(global_index) else {
+                return Err(format!("memory index {global_index} out of range"));
+            };
+            if card.memory_source != Some(source) {
+                return Err("memory node id is stale — refresh the graph".to_owned());
+            }
+            let memory_cards = cards
+                .iter()
+                .filter(|c| c.memory_source == Some("memory"))
+                .count();
+            let local = if source == "memory" {
+                global_index
+            } else {
+                global_index.saturating_sub(memory_cards)
+            };
+            chunks
+                .get(local)
+                .cloned()
+                .ok_or_else(|| format!("memory index {global_index} out of range"))?
+        }
+    };
+    let label: String = chunk
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    Ok(JourneyDetail::Memory {
+        target,
+        file_name,
+        before: chunk,
+        label,
+    })
+}
+
+/// Resolve a skill name among the profile tier (upstream
+/// `learning_mutations` skill detail). Anything else — absent,
+/// bundled, or another tier — refuses without touching it.
+fn journey_resolve_skill(
+    home: &Path,
+    roots: &[PathBuf],
+    node_id: &str,
+) -> Result<JourneyDetail, String> {
+    let ctx = hermes_skills::ManageContext::new(roots.to_vec(), home);
+    let entry = hermes_skills::manage::find_skill(&ctx, node_id);
+    match entry {
+        None => Err(format!("skill '{node_id}' not found")),
+        Some(entry) if entry.tier != hermes_skills::RootTier::Profile => Err(format!(
+            "skill '{node_id}' is not a profile skill and cannot be changed here"
+        )),
+        Some(entry) => {
+            let raw = std::fs::read(&entry.path)
+                .map_err(|_| format!("SKILL.md missing for '{node_id}'"))?;
+            let text =
+                String::from_utf8(raw).map_err(|_| format!("SKILL.md missing for '{node_id}'"))?;
+            Ok(JourneyDetail::Skill {
+                name: node_id.to_owned(),
+                content: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
+            })
+        }
+    }
+}
+
+/// Apply a memory delete/edit against the current owner file.
+/// The store re-reads and compares under its write lock; only
+/// the exact `before` text mutates.
+fn journey_mutate_memory(
+    home: &Path,
+    target: hermes_context::MemoryTarget,
+    file_name: &str,
+    before: &str,
+    replacement: Option<&str>,
+) -> (bool, String) {
+    let caps = hermes_context::MemoryCaps::for_target(target);
+    let mut store = hermes_context::MemoryStore::file_backed(
+        target,
+        caps,
+        home.join("memories").join(file_name),
+    );
+    match store.replace_exact(before, replacement) {
+        Ok(()) => (
+            true,
+            if replacement.is_some() {
+                format!("updated memory in {file_name}")
+            } else {
+                format!("deleted memory from {file_name}")
+            },
+        ),
+        Err(err) => (false, err.to_string()),
+    }
+}
+
+/// Apply a skill edit/delete through the skill manager (its
+/// locked/pinned/essential guards apply unchanged).
+fn journey_mutate_skill(
+    home: &Path,
+    roots: &[PathBuf],
+    name: &str,
+    replacement: Option<&str>,
+) -> (bool, String) {
+    let ctx = hermes_skills::ManageContext::new(roots.to_vec(), home);
+    let op = hermes_skills::ManageOp {
+        action: if replacement.is_some() {
+            "edit".to_owned()
+        } else {
+            "delete".to_owned()
+        },
+        name: name.to_owned(),
+        content: replacement.map(str::to_owned),
+        ..Default::default()
+    };
+    let payload = hermes_skills::apply_manage_op(&ctx, None, &op);
+    let ok = payload.get("success").and_then(serde_json::Value::as_bool) == Some(true);
+    let message = payload
+        .get(if ok { "message" } else { "error" })
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(if ok { "done" } else { "skill operation failed" })
+        .to_owned();
+    (ok, message)
+}
+
+/// `journey delete <node> [--yes]` (upstream
+/// `journey._cmd_delete`): resolve, confirm, mutate. The
+/// confirmation reads from `input` (stdin in production);
+/// EOF/decline aborts with exit 1 and no mutation.
+fn journey_cmd_delete(
+    home: &Path,
+    roots: &[PathBuf],
+    node: &str,
+    yes: bool,
+    input: &mut dyn BufRead,
+) -> ExitCode {
+    let detail = match journey_resolve_node(home, roots, node) {
+        Ok(detail) => detail,
+        Err(message) => {
+            println!("  {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !yes {
+        print!("  Delete {:?}? [y/N] ", detail.label());
+        if std::io::stdout().flush().is_err() {
+            println!("  aborted");
+            return ExitCode::FAILURE;
+        }
+        let mut answer = String::new();
+        match input.read_line(&mut answer) {
+            Ok(0) => {
+                println!("  aborted");
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {
+                println!("  aborted");
+                return ExitCode::FAILURE;
+            }
+            Ok(_) => {
+                if !["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()) {
+                    println!("  aborted");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    let (ok, message) = match &detail {
+        JourneyDetail::Memory {
+            target,
+            file_name,
+            before,
+            ..
+        } => journey_mutate_memory(home, *target, file_name, before, None),
+        JourneyDetail::Skill { name, .. } => journey_mutate_skill(home, roots, name, None),
+    };
+    println!("  {message}");
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// `journey edit <node>` (upstream `journey._cmd_edit`): resolve,
+/// prefill the editor, and apply only when the text changed —
+/// and then only when the stored text still equals the prefill.
+/// `spawn_editor` runs the operator's editor on the temp file
+/// (injected for tests); its exit status is ignored, as
+/// upstream.
+fn journey_cmd_edit(
+    home: &Path,
+    roots: &[PathBuf],
+    node: &str,
+    spawn_editor: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> ExitCode {
+    let detail = match journey_resolve_node(home, roots, node) {
+        Ok(detail) => detail,
+        Err(message) => {
+            println!("  {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let content = detail.content().to_owned();
+    let suffix = if detail.is_skill() { ".md" } else { ".txt" };
+    let Some(edited) = journey_open_in_editor(&content, suffix, spawn_editor) else {
+        println!("  no changes");
+        return ExitCode::SUCCESS;
+    };
+    if edited.trim() == content.trim() {
+        println!("  no changes");
+        return ExitCode::SUCCESS;
+    }
+    match &detail {
+        JourneyDetail::Memory {
+            target, file_name, ..
+        } => {
+            if edited.trim().is_empty() {
+                println!("  empty memory — use delete to remove it");
+                return ExitCode::FAILURE;
+            }
+            let (ok, message) =
+                journey_mutate_memory(home, *target, file_name, &content, Some(&edited));
+            println!("  {message}");
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        JourneyDetail::Skill { name, .. } => {
+            let (ok, message) = journey_mutate_skill(home, roots, name, Some(&edited));
+            println!("  {message}");
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// Seed a private temp file, run the editor on it, and read the
+/// result back (upstream `journey._open_in_editor`). Spawn and
+/// read failures print `editor failed` and yield `None`; the
+/// editor's exit status is ignored. The temp file is always
+/// removed.
+fn journey_open_in_editor(
+    seed: &str,
+    suffix: &str,
+    spawn_editor: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "hermes-journey-{}-{}{suffix}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let failed = |err: std::io::Error| {
+        println!("  editor failed: {err}");
+        std::fs::remove_file(&path).ok();
+        None
+    };
+    if let Err(err) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(seed.as_bytes())
+        })
+    {
+        return failed(err);
+    }
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    if let Err(err) = spawn_editor(&path) {
+        return failed(err);
+    }
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(err) => return failed(err),
+    };
+    std::fs::remove_file(&path).ok();
+    match String::from_utf8(raw) {
+        Ok(text) => Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned()),
+        Err(err) => {
+            println!("  editor failed: {err}");
+            None
+        }
+    }
+}
+
+/// Operator's editor argv: `$EDITOR`, else `$VISUAL`, else `vi`
+/// (upstream `_open_in_editor`).
+fn journey_editor_argv() -> Vec<String> {
+    let editor = std::env::var("EDITOR")
+        .ok()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VISUAL")
+                .ok()
+                .filter(|e| !e.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".to_owned());
+    let argv: Vec<String> = editor.split_whitespace().map(str::to_owned).collect();
+    if argv.is_empty() {
+        vec!["vi".to_owned()]
+    } else {
+        argv
+    }
+}
+
 pub fn run_journey_at_home(home: &Path, roots: &[PathBuf], args: &JourneyArgs) -> ExitCode {
     match &args.command {
         Some(JourneyCommand::Delete(delete)) => {
-            eprintln!(
-                "{}",
-                tails_refusal(
-                    "journey",
-                    &format!("delete {}", delete.node),
-                    "deleting learned skills or memory entries is not wired in this build (use the memory/skill tools in chat to change them)"
-                )
-            );
-            return ExitCode::FAILURE;
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            return journey_cmd_delete(home, roots, &delete.node, delete.yes, &mut input);
         }
         Some(JourneyCommand::Edit(edit)) => {
-            eprintln!(
-                "{}",
-                tails_refusal(
-                    "journey",
-                    &format!("edit {}", edit.node),
-                    "editing learned skills or memory entries in $EDITOR is not wired in this build (use the memory/skill tools in chat to change them)"
-                )
-            );
-            return ExitCode::FAILURE;
+            let argv = journey_editor_argv();
+            return journey_cmd_edit(home, roots, &edit.node, &|path| {
+                std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .arg(path)
+                    .status()
+                    .map(|_| ())
+            });
         }
         _ => {}
     }
@@ -7589,20 +7995,229 @@ mod tests {
         let tea_pos = list.find("likes tea").expect("tea line");
         assert!(demo_pos < tea_pos, "{list}");
 
-        // delete refuses by name (no mutation surface in this build).
-        let code = run_journey_at_home(
-            &home,
-            &roots,
-            &JourneyArgs {
-                command: Some(JourneyCommand::Delete(JourneyNodeArgs {
-                    node: "demo".to_owned(),
-                    yes: true,
-                })),
-                ..Default::default()
-            },
-        );
-        assert_eq!(code, ExitCode::FAILURE);
         assert!(home.join("skills/demo/SKILL.md").exists());
+    }
+
+    #[test]
+    fn journey_delete_stable_id_after_reorder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        // The first entry contains the second as a substring.
+        write_file(
+            &home.join("memories/MEMORY.md"),
+            "first extended note\n\u{a7}\nfirst\n\u{a7}\nsecond",
+        );
+        let roots = vec![home.join("skills")];
+        let payload = journey_payload(&home, &roots);
+        let nodes = payload["nodes"].as_array().expect("nodes");
+        let id_of = |label: &str| {
+            nodes
+                .iter()
+                .find(|node| node["label"] == label)
+                .expect("node")["id"]
+                .as_str()
+                .expect("id")
+                .to_owned()
+        };
+        let first_id = id_of("first");
+        let second_id = id_of("second");
+        let read_memories =
+            || std::fs::read_to_string(home.join("memories/MEMORY.md")).expect("read");
+        // Decline and EOF keep everything (prompt path, no --yes).
+        let mut decline = std::io::Cursor::new(b"n\n".to_vec());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, &first_id, false, &mut decline),
+            ExitCode::FAILURE
+        );
+        let mut eof = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, &second_id, false, &mut eof),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            read_memories(),
+            "first extended note\n\u{a7}\nfirst\n\u{a7}\nsecond"
+        );
+        // Exact delete: the substring trap ("first extended note"
+        // contains "first") must not misroute.
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, &first_id, true, &mut yes),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(read_memories(), "first extended note\n\u{a7}\nsecond");
+        // The stored index (2) shifted under us, but the
+        // fingerprint still resolves exactly the survivor.
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, &second_id, true, &mut yes),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(read_memories(), "first extended note");
+    }
+
+    #[test]
+    fn journey_edit_no_change_and_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        write_file(&home.join("memories/MEMORY.md"), "original entry");
+        let roots = vec![home.join("skills")];
+        let read_memories =
+            || std::fs::read_to_string(home.join("memories/MEMORY.md")).expect("read");
+        let current_id = || {
+            journey_payload(&home, &roots)["nodes"][0]["id"]
+                .as_str()
+                .expect("id")
+                .to_owned()
+        };
+        // An editor that writes back identical text applies
+        // nothing — even though the file raced underneath, the
+        // unchanged comparison short-circuits before any mutation.
+        let unchanged = |path: &Path| {
+            std::fs::write(home.join("memories/MEMORY.md"), "concurrent entry").expect("race");
+            let current = std::fs::read_to_string(path).expect("seed");
+            std::fs::write(path, current).expect("rewrite");
+            Ok(())
+        };
+        assert_eq!(
+            journey_cmd_edit(&home, &roots, &current_id(), &unchanged),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(read_memories(), "concurrent entry");
+        // A concurrent change between prefill and apply conflicts:
+        // the edit is refused and the other writer wins.
+        let raced = |path: &Path| {
+            std::fs::write(home.join("memories/MEMORY.md"), "third entry").expect("race");
+            std::fs::write(path, "edited entry").expect("edit");
+            Ok(())
+        };
+        assert_eq!(
+            journey_cmd_edit(&home, &roots, &current_id(), &raced),
+            ExitCode::FAILURE
+        );
+        assert_eq!(read_memories(), "third entry");
+        // ...and a plain edit against current state applies.
+        let edited = |path: &Path| {
+            std::fs::write(path, "edited entry").expect("edit");
+            Ok(())
+        };
+        assert_eq!(
+            journey_cmd_edit(&home, &roots, &current_id(), &edited),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(read_memories(), "edited entry");
+    }
+
+    #[test]
+    fn journey_skill_delete_and_edit_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let profile_skills = home.join("skills");
+        let bundled_skills = home.join("bundled-skills");
+        let seed = |dir: &Path, name: &str| {
+            let body = "---\nname: NAME\ndescription: demo\ncategory: demo\n---\n# NAME\n\nBody.\n"
+                .replace("NAME", name);
+            write_file(&dir.join(name).join("SKILL.md"), &body);
+        };
+        seed(&profile_skills, "demo2");
+        seed(&bundled_skills, "bundled");
+        let roots = vec![profile_skills.clone(), bundled_skills.clone()];
+        let mut yes = std::io::Cursor::new(Vec::new());
+        // Missing skills fail without touching anything.
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, "nope", true, &mut yes),
+            ExitCode::FAILURE
+        );
+        // Bundled skills refuse (ownership), profile skills delete.
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, "bundled", true, &mut yes),
+            ExitCode::FAILURE
+        );
+        assert!(bundled_skills.join("bundled").join("SKILL.md").is_file());
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, "demo2", true, &mut yes),
+            ExitCode::SUCCESS
+        );
+        assert!(!profile_skills.join("demo2").exists());
+        // ...and edit rewrites the profile SKILL.md in full.
+        seed(&profile_skills, "demo2");
+        let edited = |path: &Path| {
+            let mut body = std::fs::read_to_string(path).expect("seed");
+            body.push_str("\nEdited.\n");
+            std::fs::write(path, body).expect("edit");
+            Ok(())
+        };
+        assert_eq!(
+            journey_cmd_edit(&home, &roots, "demo2", &edited),
+            ExitCode::SUCCESS
+        );
+        let after = std::fs::read_to_string(profile_skills.join("demo2/SKILL.md")).expect("read");
+        assert!(after.contains("Edited."), "{after}");
+    }
+
+    #[test]
+    fn journey_delete_resolve_edges() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let roots = vec![home.join("skills")];
+        let mut yes = std::io::Cursor::new(Vec::new());
+        // Missing owner file.
+        assert_eq!(
+            journey_cmd_delete(
+                &home,
+                &roots,
+                "memory:memory:0:deadbeefcafe",
+                true,
+                &mut yes
+            ),
+            ExitCode::FAILURE
+        );
+        // Malformed ids.
+        for bad in [
+            "memory:memory",
+            "memory:other:0",
+            "memory:memory:x",
+            "memory:memory:0:fp:extra",
+        ] {
+            let mut yes = std::io::Cursor::new(Vec::new());
+            assert_eq!(
+                journey_cmd_delete(&home, &roots, bad, true, &mut yes),
+                ExitCode::FAILURE,
+                "{bad}"
+            );
+        }
+        // Legacy positional ids (no fingerprint) still resolve.
+        write_file(&home.join("memories/MEMORY.md"), "one\n\u{a7}\ntwo");
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, "memory:memory:1", true, &mut yes),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("memories/MEMORY.md")).expect("read"),
+            "one"
+        );
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, "memory:memory:7", true, &mut yes),
+            ExitCode::FAILURE
+        );
+        // A fingerprint matching identical duplicates refuses
+        // instead of guessing.
+        write_file(&home.join("memories/MEMORY.md"), "same\n\u{a7}\nsame");
+        let payload = journey_payload(&home, &roots);
+        let id = payload["nodes"][0]["id"].as_str().expect("id").to_owned();
+        let mut yes = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            journey_cmd_delete(&home, &roots, &id, true, &mut yes),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("memories/MEMORY.md")).expect("read"),
+            "same\n\u{a7}\nsame"
+        );
     }
 
     #[test]

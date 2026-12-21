@@ -15,6 +15,11 @@ tiktoken = ["dep:tiktoken-rs"]
 hermes-contracts = { path = "../hermes-contracts" }
 serde_json = "1.0.157"
 tiktoken-rs = { version = "=0.12.1", optional = true }
+# Already-locked workspace pin (hermes-config/hermes-kanban direct;
+# flock(2) for the advisory memory write lock in src/memory.rs).
+# Edge-only addition, no new crate/version. See
+# docs/reports/libc-edge-vetting.md.
+libc = "0.2.191"
 
 [dev-dependencies]
 tempfile = "3.27.0"

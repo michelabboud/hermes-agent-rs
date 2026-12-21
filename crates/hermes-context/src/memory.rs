@@ -234,6 +234,21 @@ pub enum MemoryError {
         /// The needle that matched nothing.
         needle: String,
     },
+    /// The exact entry text is gone: stale id or a concurrent
+    /// change landed first. Carries no content (the missing text
+    /// must never echo).
+    Conflict,
+    /// A replacement would breach the total cap. Refused without
+    /// eviction (unlike `add`): callers narrow the text instead.
+    OverBudget {
+        /// Joined char count the replacement would produce.
+        total_chars: usize,
+        /// Total cap that bound the check.
+        total_char_cap: usize,
+    },
+    /// Another writer holds the memory file lock (see
+    /// [`lock_memory_file`]); retry.
+    WriteBusy,
     /// File I/O failed (`load` read error other than missing, or persist).
     Io(std::io::Error),
     /// Memory file bytes are not valid UTF-8 (strict decode, Python
@@ -254,6 +269,21 @@ impl fmt::Display for MemoryError {
             ),
             MemoryError::NotFound { needle } => {
                 write!(f, "No entry matched '{needle}'.")
+            }
+            MemoryError::Conflict => {
+                write!(f, "memory node id is stale — refresh the graph")
+            }
+            MemoryError::OverBudget {
+                total_chars,
+                total_char_cap,
+            } => write!(
+                f,
+                "Replacement would put memory at {}/{} chars. Shorten the new content.",
+                crate::marker::group_thousands(*total_chars),
+                crate::marker::group_thousands(*total_char_cap)
+            ),
+            MemoryError::WriteBusy => {
+                write!(f, "Memory file is busy (another writer holds it); retry.")
             }
             MemoryError::Io(err) => write!(f, "Memory file I/O error: {err}"),
             MemoryError::InvalidUtf8 => write!(f, "Memory file is not valid UTF-8."),
@@ -400,6 +430,16 @@ impl MemoryStore {
     /// (Python `load_from_disk` subset). A missing file loads as empty.
     /// In-memory stores just re-freeze. Returns the entry count.
     pub fn load(&mut self) -> Result<usize, MemoryError> {
+        self.reload_entries()?;
+        self.refresh_snapshot();
+        Ok(self.entries.len())
+    }
+
+    /// Re-read entries from the backing file without touching the
+    /// frozen snapshot (for compare-and-swap writers, which must
+    /// see concurrent changes but leave the prompt block frozen
+    /// until the caller re-freezes).
+    fn reload_entries(&mut self) -> Result<(), MemoryError> {
         if let Some(path) = &self.path {
             match std::fs::read(path) {
                 Ok(bytes) => {
@@ -412,8 +452,16 @@ impl MemoryStore {
                 Err(err) => return Err(MemoryError::Io(err)),
             }
         }
-        self.refresh_snapshot();
-        Ok(self.entries.len())
+        Ok(())
+    }
+
+    /// This store's write lock, held across one mutation (no-op
+    /// for in-memory stores, which have no shared file).
+    fn write_lock(&self) -> Result<Option<MemoryWriteLock>, MemoryError> {
+        match &self.path {
+            Some(path) => Ok(Some(lock_memory_file(path)?)),
+            None => Ok(None),
+        }
     }
 
     /// Append `content` (trimmed), evicting oldest-first until the
@@ -439,6 +487,7 @@ impl MemoryStore {
                 evicted: Vec::new(),
             });
         }
+        let _guard = self.write_lock()?;
         let mut next = self.entries.clone();
         let mut evicted = Vec::new();
         next.push(content.to_owned());
@@ -461,6 +510,7 @@ impl MemoryStore {
         if needle.is_empty() {
             return Err(MemoryError::EmptyContent);
         }
+        let _guard = self.write_lock()?;
         let Some(idx) = self.entries.iter().position(|e| e.contains(needle)) else {
             return Err(MemoryError::NotFound {
                 needle: needle.to_owned(),
@@ -478,7 +528,66 @@ impl MemoryStore {
     /// (Python `_write_file` subset; no `.bak` drift handling in
     /// Wave 2).
     pub fn persist(&self) -> Result<(), MemoryError> {
+        let _guard = self.write_lock()?;
         self.persist_entries(&self.entries)
+    }
+
+    /// Compare-and-swap one entry by exact text: re-reads the
+    /// owner file under the write lock, then deletes (`None`) or
+    /// replaces (`Some`) the entry equal to `before`. Anything
+    /// else — gone text, an oversize replacement, a total-cap
+    /// breach (refused without eviction), a busy file — fails
+    /// with the file untouched. Carries and echoes no content.
+    pub fn replace_exact(
+        &mut self,
+        before: &str,
+        replacement: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        let before = before.trim();
+        if before.is_empty() {
+            return Err(MemoryError::EmptyContent);
+        }
+        let replacement = match replacement {
+            Some(text) => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(MemoryError::EmptyContent);
+                }
+                Some(text)
+            }
+            None => None,
+        };
+        let _guard = self.write_lock()?;
+        self.reload_entries()?;
+        let Some(idx) = self.entries.iter().position(|e| e == before) else {
+            return Err(MemoryError::Conflict);
+        };
+        let mut next = self.entries.clone();
+        match replacement {
+            None => {
+                next.remove(idx);
+            }
+            Some(text) => {
+                let chars = char_count(text);
+                if chars > self.caps.per_entry_char_cap || chars > self.caps.total_char_cap {
+                    return Err(MemoryError::EntryTooLarge {
+                        entry_chars: chars,
+                        per_entry_char_cap: self.caps.per_entry_char_cap,
+                    });
+                }
+                next[idx] = text.to_owned();
+                let total = joined_char_count(&next);
+                if total > self.caps.total_char_cap {
+                    return Err(MemoryError::OverBudget {
+                        total_chars: total,
+                        total_char_cap: self.caps.total_char_cap,
+                    });
+                }
+            }
+        }
+        self.persist_entries(&next)?;
+        self.entries = next;
+        Ok(())
     }
 
     fn persist_entries(&self, entries: &[String]) -> Result<(), MemoryError> {
@@ -493,6 +602,119 @@ impl MemoryStore {
         atomic_write(path, &entries.join(ENTRY_DELIMITER))
     }
 }
+
+/// Contention budget for the memory write lock: short
+/// bounded retries, then [`MemoryError::WriteBusy`].
+const MEMORY_LOCK_ATTEMPTS: u32 = 20;
+const MEMORY_LOCK_RETRY_MS: u64 = 50;
+
+/// Guard for one memory file's advisory write lock: every
+/// [`MemoryStore`] writer takes it before mutating, so a live
+/// agent and a CLI edit serialize instead of interleaving. The
+/// lock lives in a side file next to the memory file (which may
+/// not exist yet on first write); dropping the guard releases.
+pub struct MemoryWriteLock {
+    _file: std::fs::File,
+}
+
+impl Drop for MemoryWriteLock {
+    fn drop(&mut self) {
+        unlock_memory_file(&self._file);
+    }
+}
+
+/// Acquire `path`'s memory write lock (creating the side lock
+/// file as needed). Retries briefly, then fails closed with
+/// [`MemoryError::WriteBusy`].
+pub fn lock_memory_file(path: &Path) -> Result<MemoryWriteLock, MemoryError> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "memory".to_owned());
+    let lock_path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(format!(".{file_name}.lock")))
+        .unwrap_or_else(|| PathBuf::from(format!(".{file_name}.lock")));
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    for attempt in 0..MEMORY_LOCK_ATTEMPTS {
+        match try_lock_memory_file(&file) {
+            Ok(()) => return Ok(MemoryWriteLock { _file: file }),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    && attempt + 1 < MEMORY_LOCK_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(MEMORY_LOCK_RETRY_MS));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(MemoryError::WriteBusy);
+            }
+            Err(err) => return Err(MemoryError::Io(err)),
+        }
+    }
+    Err(MemoryError::WriteBusy)
+}
+
+#[cfg(unix)]
+fn try_lock_memory_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if taken == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_memory_file(file: &std::fs::File) -> std::io::Result<()> {
+    file.try_lock().map_err(|e| {
+        // std reports contention as AlreadyExists; normalize to
+        // WouldBlock so the retry loop reads one kind.
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::from(std::io::ErrorKind::WouldBlock)
+        } else {
+            e
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock_memory_file(_file: &std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "memory write locks are unavailable on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn unlock_memory_file(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(windows)]
+fn unlock_memory_file(file: &std::fs::File) {
+    let _ = file.unlock();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock_memory_file(_file: &std::fs::File) {}
 
 /// Load one profile memory target's facts for prompt injection:
 /// `<profile_home>/memories/<file>` parsed via [`MemoryStore`] (strict
@@ -783,5 +1005,94 @@ mod tests {
             load_profile_memory_facts(dir.path(), MemoryTarget::Memory),
             Err(MemoryError::InvalidUtf8)
         ));
+    }
+
+    fn file_store(dir: &Path, entries: &[&str]) -> (MemoryStore, PathBuf) {
+        let path = dir.join("MEMORY.md");
+        std::fs::write(&path, entries.join(ENTRY_DELIMITER)).unwrap();
+        let mut store =
+            MemoryStore::file_backed(MemoryTarget::Memory, MemoryCaps::memory(), path.clone());
+        store.load().unwrap();
+        (store, path)
+    }
+
+    #[test]
+    fn replace_exact_replaces_and_deletes_exact_only() {
+        let dir = tempfile::tempdir().unwrap();
+        // The second entry contains the first as a substring: only
+        // exact text matches, in either direction.
+        let (mut store, path) = file_store(dir.path(), &["alpha", "alpha beta", "gamma"]);
+        store.replace_exact("alpha", None).unwrap();
+        assert_eq!(store.entries(), &["alpha beta", "gamma"]);
+        store.replace_exact("alpha beta", Some("delta")).unwrap();
+        assert_eq!(store.entries(), &["delta", "gamma"]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            ["delta", "gamma"].join(ENTRY_DELIMITER)
+        );
+    }
+
+    #[test]
+    fn replace_exact_conflict_and_caps() {
+        // Per-entry clamps to the 30-char total.
+        let mut store = store_with(&["aaa", "bbb"], MemoryCaps::new(100, 30));
+        // Gone text conflicts without echoing the missing content.
+        let err = store.replace_exact("gone text", None).unwrap_err();
+        assert!(matches!(err, MemoryError::Conflict));
+        assert!(!err.to_string().contains("gone text"), "{err}");
+        // Empty sides are refused, never applied.
+        assert!(matches!(
+            store.replace_exact("  ", None),
+            Err(MemoryError::EmptyContent)
+        ));
+        assert!(matches!(
+            store.replace_exact("aaa", Some("   ")),
+            Err(MemoryError::EmptyContent)
+        ));
+        // Oversize replacement: per-entry cap first.
+        assert!(matches!(
+            store.replace_exact("aaa", Some(&"x".repeat(101))),
+            Err(MemoryError::EntryTooLarge { .. })
+        ));
+        // Total-cap breach refuses WITHOUT eviction (unlike add).
+        let err = store
+            .replace_exact("aaa", Some(&"y".repeat(25)))
+            .unwrap_err();
+        assert!(matches!(err, MemoryError::OverBudget { .. }), "{err:?}");
+        assert_eq!(store.entries(), &["aaa", "bbb"]);
+        assert!(!err.to_string().contains("yy"), "{err}");
+    }
+
+    #[test]
+    fn replace_exact_rereads_owner_file_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, path) = file_store(dir.path(), &["stale"]);
+        // A concurrent writer (the live agent) replaces the file
+        // between our load and our mutation.
+        std::fs::write(&path, "fresh").unwrap();
+        // Without a re-read we would persist [] and drop "fresh";
+        // the compare fails instead and the file is untouched.
+        assert!(matches!(
+            store.replace_exact("stale", None),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
+        // ...while the same call against current state succeeds.
+        store.replace_exact("fresh", Some("fresher")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresher");
+    }
+
+    #[test]
+    fn replace_exact_lock_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, path) = file_store(dir.path(), &["held"]);
+        let _held = lock_memory_file(&path).unwrap();
+        assert!(matches!(
+            store.replace_exact("held", None),
+            Err(MemoryError::WriteBusy)
+        ));
+        drop(_held);
+        store.replace_exact("held", None).unwrap();
+        assert!(store.entries().is_empty());
     }
 }
