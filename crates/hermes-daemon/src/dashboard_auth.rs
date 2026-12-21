@@ -6,6 +6,7 @@
 // until then the module is exercised by its tests.
 #![allow(dead_code)]
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -61,6 +62,7 @@ pub(crate) fn token_digest(value: &str) -> [u8; 32] {
 /// KDF input is the full `username:password` credential, so every
 /// attempt — including a wrong username — runs exactly one KDF
 /// with no early exit, and the digest comparison covers both parts.
+#[derive(Clone)]
 struct PasswordVerifier {
     salt: [u8; 16],
     digest: [u8; 32],
@@ -237,6 +239,9 @@ pub(crate) struct DashboardAuth {
     session_token_digest: Option<[u8; 32]>,
     oauth: Option<OAuthSettings>,
     origin: Option<reqwest::Url>,
+    password_limits:
+        std::sync::Mutex<std::collections::HashMap<IpAddr, std::collections::VecDeque<u64>>>,
+    kdf_permits: Arc<tokio::sync::Semaphore>,
 }
 
 fn system_clock() -> Clock {
@@ -274,6 +279,8 @@ impl DashboardAuth {
             session_token_digest: None,
             oauth: None,
             origin: None,
+            password_limits: std::sync::Mutex::new(std::collections::HashMap::new()),
+            kdf_permits: Arc::new(tokio::sync::Semaphore::new(KDF_PERMITS)),
         }
     }
 
@@ -450,6 +457,80 @@ impl DashboardAuth {
             .families
             .get(id)
             .is_some_and(|family| family.refresh_expires_at > now)
+    }
+
+    /// Drop one family by ID. Unknown IDs are a no-op. The logout
+    /// route uses this for a verified family; cookie logout goes
+    /// through [`Self::revoke`].
+    pub(crate) fn revoke_family(&self, id: &str) {
+        drop_family(&mut lock_ledger(&self.ledger), id);
+    }
+
+    /// Record one password attempt for the proxy peer: `Ok` inside
+    /// the 10-per-60 s sliding window, `Capacity` past it. Buckets
+    /// decay by time only; idle peers sweep past the peer cap.
+    fn check_password_limit(&self, peer: IpAddr) -> Result<(), AuthError> {
+        let now = (self.clock)();
+        let mut limits = self
+            .password_limits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if limits.len() >= PASSWORD_PEER_CAP {
+            limits.retain(|_, attempts: &mut std::collections::VecDeque<u64>| {
+                attempts.retain(|at| now.saturating_sub(*at) < PASSWORD_WINDOW_SECS);
+                !attempts.is_empty()
+            });
+        }
+        let attempts = limits.entry(peer).or_default();
+        while attempts
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= PASSWORD_WINDOW_SECS)
+        {
+            attempts.pop_front();
+        }
+        if attempts.len() >= PASSWORD_WINDOW_ATTEMPTS {
+            return Err(AuthError::Capacity);
+        }
+        attempts.push_back(now);
+        Ok(())
+    }
+
+    /// Verify one basic credential after the limiter: the KDF input
+    /// is the full supplied `username:password`, so a wrong
+    /// username still runs exactly one KDF and fails the digest
+    /// comparison. The semaphore permit rides inside the blocking
+    /// job, releasing only when the KDF finishes.
+    pub(crate) async fn password_login(
+        &self,
+        username: &str,
+        password: &str,
+        peer: IpAddr,
+    ) -> Result<Identity, AuthError> {
+        self.check_password_limit(peer)?;
+        let basic = self.basic.as_ref().ok_or(AuthError::Unavailable)?;
+        let permit = self
+            .kdf_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError::Unavailable)?;
+        let verifier = basic.verifier.clone();
+        let credential = format!("{username}:{password}");
+        let matched = tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            verifier.verify(&credential)
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+        if !matched {
+            return Err(AuthError::Invalid);
+        }
+        Ok(Identity {
+            user_id: basic.username.clone(),
+            email: String::new(),
+            display_name: basic.username.clone(),
+            org_id: String::new(),
+            provider: "basic".to_owned(),
+        })
     }
 }
 
@@ -977,7 +1058,7 @@ pub(crate) fn load_dashboard_auth(
 
 /// [`load_dashboard_auth`] over an explicit env snapshot, so
 /// tests stay hermetic without touching the process env.
-fn load_with_env(
+pub(crate) fn load_with_env(
     home: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<DashboardAuth, crate::DaemonError> {
@@ -1044,6 +1125,8 @@ fn load_with_env(
         session_token_digest,
         oauth,
         origin: public_url,
+        password_limits: std::sync::Mutex::new(std::collections::HashMap::new()),
+        kdf_permits: Arc::new(tokio::sync::Semaphore::new(KDF_PERMITS)),
     })
 }
 
@@ -1092,6 +1175,17 @@ const ACCESS_TTL_MAX_SECS: u64 = 43200;
 const BASIC_REFRESH_TTL_SECS: u64 = 2592000;
 /// Live families before mint reports capacity.
 const MAX_FAMILIES: usize = 256;
+/// Password-login budget: 10 attempts per 60 s sliding window
+/// per proxy peer. Denials report capacity — the route maps that
+/// to 429 — and never run the KDF.
+const PASSWORD_WINDOW_SECS: u64 = 60;
+const PASSWORD_WINDOW_ATTEMPTS: usize = 10;
+/// Peer buckets retained before an idle sweep. Bounds memory
+/// when peers churn behind a shared proxy.
+const PASSWORD_PEER_CAP: usize = 4096;
+/// Concurrent password KDF jobs. Saturation sheds load with
+/// unavailability instead of queueing scrypt without bound.
+const KDF_PERMITS: usize = 2;
 
 #[cfg(test)]
 mod tests {
