@@ -57,10 +57,11 @@ impl std::fmt::Display for RefreshError {
 impl std::error::Error for RefreshError {}
 
 /// One planned HTTP fetch: `None` body is a GET (discovery),
-/// `Some` is a form POST (token exchange).
+/// `Some` is a form POST (token exchange), with extra headers.
 struct PlannedFetch {
     url: String,
     body: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 /// Executor outcome: status, `x-vercel-mitigated` presence, and
@@ -91,25 +92,41 @@ pub async fn refresh_xai(
     refresh: &str,
     cached_endpoint: Option<&str>,
 ) -> Result<RefreshReply, RefreshError> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(REFRESH_TIMEOUT_SECS))
-        .build()
-        .map_err(|_| RefreshError::Temporary)?;
+    let client = refresh_client(REFRESH_TIMEOUT_SECS)?;
     refresh_xai_with(refresh, cached_endpoint, |fetch| {
-        let builder = match &fetch.body {
-            Some(body) => client
-                .post(&fetch.url)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(body.clone()),
-            None => client.get(&fetch.url),
-        };
-        send_json(builder)
+        send_planned(&client, fetch)
     })
     .await
+}
+
+/// Execute one planned fetch over a redirect-less client.
+async fn send_planned(
+    client: &reqwest::Client,
+    fetch: PlannedFetch,
+) -> Result<PostOutcome, RefreshError> {
+    let mut builder = match &fetch.body {
+        Some(body) => client
+            .post(&fetch.url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body.clone()),
+        None => client.get(&fetch.url),
+    };
+    for (name, value) in &fetch.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    send_json(builder).await
+}
+
+/// One redirect-less client with a per-exchange timeout.
+fn refresh_client(timeout_secs: u64) -> Result<reqwest::Client, RefreshError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|_| RefreshError::Temporary)
 }
 
 /// [`refresh_xai`] with an injected request executor (unit
@@ -140,9 +157,201 @@ where
     let (status, _mitigated, value) = execute(PlannedFetch {
         url: endpoint,
         body: Some(body),
+        headers: Vec::new(),
     })
     .await?;
     map_token_outcome(status, &value)
+}
+
+/// Canonical Nous Portal token URL: the only Nous endpoint.
+const NOUS_TOKEN_URL: &str = "https://portal.nousresearch.com/api/oauth/token";
+
+/// Nous native OAuth client id (upstream `auth_nous` constant).
+const NOUS_CLIENT_ID: &str = "hermes-cli";
+
+/// Grant header carrying the Nous refresh token.
+const NOUS_REFRESH_HEADER: &str = "x-nous-refresh-token";
+
+/// Nous exchange timeout, seconds.
+const NOUS_TIMEOUT_SECS: u64 = 15;
+
+/// Canonical paid Nous inference base (also the heal target).
+const NOUS_PAID_BASE: &str = "https://inference-api.nousresearch.com/v1";
+
+/// Canonical welcome-tier Nous inference base.
+const NOUS_WELCOME_BASE: &str = "https://welcome-api.nousresearch.com/v1";
+
+/// Refresh one Nous grant at the canonical Portal (15s). The
+/// grant travels in the `x-nous-refresh-token` header, never in
+/// the form. On 400 `invalid_scope` retry once without scope.
+pub async fn refresh_nous(
+    refresh: &str,
+    scope: Option<&str>,
+) -> Result<RefreshReply, RefreshError> {
+    let client = refresh_client(NOUS_TIMEOUT_SECS)?;
+    refresh_nous_with(refresh, scope, |fetch| send_planned(&client, fetch)).await
+}
+
+/// [`refresh_nous`] with an injected request executor.
+async fn refresh_nous_with<F, Fut>(
+    refresh: &str,
+    scope: Option<&str>,
+    execute: F,
+) -> Result<RefreshReply, RefreshError>
+where
+    F: Fn(PlannedFetch) -> Fut,
+    Fut: std::future::Future<Output = Result<PostOutcome, RefreshError>>,
+{
+    if refresh.trim().is_empty() {
+        return Err(RefreshError::MissingGrant);
+    }
+    let outcome = execute(nous_fetch(refresh, scope)).await?;
+    // Explicit invalid_scope retries once without scope; any
+    // second verdict stands (a repeated invalid_scope is an
+    // invalid response, not a grant verdict).
+    if scope.is_some() && outcome.0 == 400 && error_code(&outcome.2) == Some("invalid_scope") {
+        let retry = execute(nous_fetch(refresh, None)).await?;
+        return map_nous_outcome(retry.0, retry.1, &retry.2);
+    }
+    map_nous_outcome(outcome.0, outcome.1, &outcome.2)
+}
+
+fn nous_fetch(refresh: &str, scope: Option<&str>) -> PlannedFetch {
+    let mut body = format!(
+        "grant_type=refresh_token&client_id={}",
+        crate::client::form_urlencode_value(NOUS_CLIENT_ID),
+    );
+    if let Some(scope) = scope {
+        body.push_str(&format!(
+            "&scope={}",
+            crate::client::form_urlencode_value(scope)
+        ));
+    }
+    PlannedFetch {
+        url: NOUS_TOKEN_URL.to_owned(),
+        body: Some(body),
+        headers: vec![(NOUS_REFRESH_HEADER.to_owned(), refresh.to_owned())],
+    }
+}
+
+fn error_code(value: &Value) -> Option<&str> {
+    value.get("error").and_then(Value::as_str)
+}
+
+/// Map one Nous outcome: an explicit grant-dead code always
+/// needs re-login; mitigated 403/429 and 408/429/5xx are
+/// temporary; bare 401/403 are rejections; anything else is an
+/// invalid response.
+fn map_nous_outcome(
+    status: u16,
+    mitigated: bool,
+    value: &Value,
+) -> Result<RefreshReply, RefreshError> {
+    if matches!(
+        error_code(value),
+        Some("invalid_grant" | "invalid_token" | "refresh_token_reused")
+    ) {
+        return Err(RefreshError::Rejected);
+    }
+    if mitigated && matches!(status, 403 | 429) {
+        return Err(RefreshError::Temporary);
+    }
+    match status {
+        200 => parse_refresh_reply(value),
+        401 | 403 => Err(RefreshError::Rejected),
+        408 | 429 | 500..=599 => Err(RefreshError::Temporary),
+        _ => Err(RefreshError::InvalidPayload),
+    }
+}
+
+/// Normalize a candidate Nous inference base to one of the two
+/// canonical literals, else the paid URL (unknown, unparseable,
+/// wrong port/path/query, or foreign hosts all heal here).
+pub fn nous_inference_base(candidate: Option<&str>) -> &'static str {
+    let Some(raw) = candidate else {
+        return NOUS_PAID_BASE;
+    };
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return NOUS_PAID_BASE;
+    };
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/" | "/v1" | "/v1/")
+    {
+        return NOUS_PAID_BASE;
+    }
+    match url.host_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("inference-api.nousresearch.com") => NOUS_PAID_BASE,
+        Some("welcome-api.nousresearch.com") => NOUS_WELCOME_BASE,
+        _ => NOUS_PAID_BASE,
+    }
+}
+
+/// Legacy Qwen token URL: the only Qwen endpoint.
+const QWEN_TOKEN_URL: &str = "https://chat.qwen.ai/api/v1/oauth2/token";
+
+/// Legacy Qwen OAuth client id (upstream `auth_qwen` constant).
+const QWEN_CLIENT_ID: &str = "f0304373b74a44d2b584a3fb70ca9e56";
+
+/// Refresh one legacy Qwen grant (20s). HTTP >= 400 is
+/// temporary for 408/429/5xx and rejected for other 4xx.
+pub async fn refresh_qwen(refresh: &str) -> Result<RefreshReply, RefreshError> {
+    let client = refresh_client(REFRESH_TIMEOUT_SECS)?;
+    refresh_qwen_with(refresh, |fetch| send_planned(&client, fetch)).await
+}
+
+/// [`refresh_qwen`] with an injected request executor.
+async fn refresh_qwen_with<F, Fut>(refresh: &str, execute: F) -> Result<RefreshReply, RefreshError>
+where
+    F: Fn(PlannedFetch) -> Fut,
+    Fut: std::future::Future<Output = Result<PostOutcome, RefreshError>>,
+{
+    if refresh.trim().is_empty() {
+        return Err(RefreshError::MissingGrant);
+    }
+    let body = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}",
+        crate::client::form_urlencode_value(refresh),
+        crate::client::form_urlencode_value(QWEN_CLIENT_ID),
+    );
+    let (status, _mitigated, value) = execute(PlannedFetch {
+        url: QWEN_TOKEN_URL.to_owned(),
+        body: Some(body),
+        headers: Vec::new(),
+    })
+    .await?;
+    match status {
+        200 => parse_qwen_reply(&value),
+        408 | 429 | 500..=599 => Err(RefreshError::Temporary),
+        400..=499 => Err(RefreshError::Rejected),
+        _ => Err(RefreshError::InvalidPayload),
+    }
+}
+
+/// Qwen success: nonblank access plus rotation and the supplied
+/// optional fields (`expires_in`, `resource_url`, `token_type`;
+/// no defaults — the store layer clamps and retains).
+fn parse_qwen_reply(value: &Value) -> Result<RefreshReply, RefreshError> {
+    let access_token = value
+        .get("access_token")
+        .and_then(nonblank)
+        .ok_or(RefreshError::InvalidPayload)?;
+    let refresh_token = value.get("refresh_token").and_then(nonblank);
+    let mut fields = serde_json::Map::new();
+    for key in ["expires_in", "resource_url", "token_type"] {
+        if let Some(present) = value.get(key).filter(|found| !found.is_null()) {
+            fields.insert(key.to_owned(), present.clone());
+        }
+    }
+    Ok(RefreshReply {
+        access_token,
+        refresh_token,
+        fields: Value::Object(fields),
+    })
 }
 
 /// Execute one built request: stream at most 64 KiB, report the
@@ -238,6 +447,7 @@ where
     let (status, _mitigated, value) = execute(PlannedFetch {
         url: XAI_DISCOVERY_URL.to_owned(),
         body: None,
+        headers: Vec::new(),
     })
     .await?;
     if status != 200 {
@@ -462,6 +672,181 @@ mod tests {
             .await
             .expect_err("oversized refuses");
         assert_eq!(err, RefreshError::InvalidPayload);
+    }
+
+    const NOUS_TOKEN: &str = "https://portal.nousresearch.com/api/oauth/token";
+    const NOUS_PAID: &str = "https://inference-api.nousresearch.com/v1";
+    const NOUS_WELCOME: &str = "https://welcome-api.nousresearch.com/v1";
+    const QWEN_TOKEN: &str = "https://chat.qwen.ai/api/v1/oauth2/token";
+    const QWEN_CLIENT_ID: &str = "f0304373b74a44d2b584a3fb70ca9e56";
+
+    fn header<'a>(fetch: &'a PlannedFetch, name: &str) -> Option<&'a str> {
+        fetch
+            .headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[tokio::test]
+    async fn nous_refresh_places_grant_in_header() {
+        // Explicit invalid_scope retries once without scope.
+        let script = Arc::new(Mutex::new(Script {
+            calls: Vec::new(),
+            replies: VecDeque::from([
+                Ok((400, false, serde_json::json!({ "error": "invalid_scope" }))),
+                Ok((
+                    200,
+                    false,
+                    serde_json::json!({ "access_token": "nous-access" }),
+                )),
+            ]),
+        }));
+        let task = script.clone();
+        let reply = ok_reply(
+            refresh_nous_with("nous-grant", Some("a b"), move |fetch| {
+                let task = task.clone();
+                async move { task.lock().expect("lock").run(fetch) }
+            })
+            .await,
+        );
+        assert_eq!(reply.access_token, "nous-access");
+        // The guard drops at the block end, before the awaits
+        // below.
+        {
+            let calls = &script.lock().expect("lock").calls;
+            assert_eq!(calls.len(), 2);
+            for call in calls.iter() {
+                assert_eq!(call.url, NOUS_TOKEN);
+                assert_eq!(header(call, "x-nous-refresh-token"), Some("nous-grant"));
+                let body = call.body.as_deref().expect("form body");
+                assert!(body.contains("grant_type=refresh_token"), "{body}");
+                assert!(body.contains("client_id=hermes-cli"), "{body}");
+                assert!(!body.contains("nous-grant"), "grant only in header: {body}");
+            }
+            let first = calls[0].body.as_deref().expect("scoped form");
+            assert!(first.contains("scope=a+b"), "{first}");
+            let second = calls[1].body.as_deref().expect("scopeless form");
+            assert!(!second.contains("scope="), "{second}");
+        }
+        // Grant-dead codes and bare 401/403 need re-login;
+        // mitigation and 5xx stay temporary.
+        let script = Arc::new(Mutex::new(Script {
+            calls: Vec::new(),
+            replies: VecDeque::from([
+                Ok((400, false, serde_json::json!({ "error": "invalid_grant" }))),
+                Ok((
+                    400,
+                    false,
+                    serde_json::json!({ "error": "refresh_token_reused" }),
+                )),
+                Ok((401, false, serde_json::json!({ "error": "x" }))),
+                Ok((403, false, serde_json::json!({ "error": "x" }))),
+                Ok((403, true, serde_json::json!({ "error": "x" }))),
+                Ok((503, false, serde_json::Value::Null)),
+            ]),
+        }));
+        let run = |task: Arc<Mutex<Script>>| {
+            refresh_nous_with("nous-grant", None, move |fetch| {
+                let task = task.clone();
+                async move { task.lock().expect("lock").run(fetch) }
+            })
+        };
+        expect_refresh_err(run(script.clone()), RefreshError::Rejected).await;
+        expect_refresh_err(run(script.clone()), RefreshError::Rejected).await;
+        expect_refresh_err(run(script.clone()), RefreshError::Rejected).await;
+        expect_refresh_err(run(script.clone()), RefreshError::Rejected).await;
+        expect_refresh_err(run(script.clone()), RefreshError::Temporary).await;
+        expect_refresh_err(run(script.clone()), RefreshError::Temporary).await;
+    }
+
+    #[test]
+    fn nous_refresh_drops_untrusted_inference_endpoint() {
+        assert_eq!(nous_inference_base(None), NOUS_PAID);
+        assert_eq!(
+            nous_inference_base(Some("https://inference-api.nousresearch.com/v1")),
+            NOUS_PAID
+        );
+        assert_eq!(
+            nous_inference_base(Some("https://welcome-api.nousresearch.com/")),
+            NOUS_WELCOME
+        );
+        assert_eq!(
+            nous_inference_base(Some("https://welcome-api.nousresearch.com")),
+            NOUS_WELCOME
+        );
+        // Everything else heals to the paid URL.
+        for candidate in [
+            "https://evil.example.com/v1",
+            "https://inference-api.nousresearch.com.evil.example.com/v1",
+            "http://inference-api.nousresearch.com/v1",
+            "https://inference-api.nousresearch.com:8443/v1",
+            "https://inference-api.nousresearch.com/v1/extra",
+            "https://inference-api.nousresearch.com/v1?x=1",
+            "https://user@inference-api.nousresearch.com/v1",
+            "https://inference-api.nousresearch.com/v1#frag",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(
+                nous_inference_base(Some(candidate)),
+                NOUS_PAID,
+                "{candidate}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_refresh_preserves_optional_fields() {
+        let script = Arc::new(Mutex::new(Script {
+            calls: Vec::new(),
+            replies: VecDeque::from([
+                Ok((
+                    200,
+                    false,
+                    serde_json::json!({ "access_token": "qwen-access" }),
+                )),
+                Ok((
+                    200,
+                    false,
+                    serde_json::json!({
+                        "access_token": "qwen-access-2",
+                        "refresh_token": "qwen-rotated",
+                        "expires_in": 3600,
+                        "resource_url": "https://chat.qwen.ai/r",
+                        "token_type": "Bearer",
+                    }),
+                )),
+                Ok((429, false, serde_json::Value::Null)),
+                Ok((400, false, serde_json::json!({ "error": "vendor-says-no" }))),
+            ]),
+        }));
+        let run = |task: Arc<Mutex<Script>>| {
+            refresh_qwen_with("qwen-grant", move |fetch| {
+                let task = task.clone();
+                async move { task.lock().expect("lock").run(fetch) }
+            })
+        };
+        let access_only = ok_reply(run(script.clone()).await);
+        assert_eq!(access_only.access_token, "qwen-access");
+        assert_eq!(access_only.refresh_token, None);
+        let full = ok_reply(run(script.clone()).await);
+        assert_eq!(full.refresh_token.as_deref(), Some("qwen-rotated"));
+        assert_eq!(full.fields["expires_in"], 3600);
+        assert_eq!(full.fields["resource_url"], "https://chat.qwen.ai/r");
+        assert_eq!(full.fields["token_type"], "Bearer");
+        expect_refresh_err(run(script.clone()), RefreshError::Temporary).await;
+        expect_refresh_err(run(script.clone()), RefreshError::Rejected).await;
+        for call in &script.lock().expect("lock").calls {
+            assert_eq!(call.url, QWEN_TOKEN);
+            let body = call.body.as_deref().expect("form body");
+            assert!(body.contains("grant_type=refresh_token"), "{body}");
+            assert!(
+                body.contains(&format!("client_id={QWEN_CLIENT_ID}")),
+                "{body}"
+            );
+            assert!(body.contains("refresh_token=qwen-grant"), "{body}");
+        }
     }
 
     /// Serve one response body on loopback, then close. Returns
