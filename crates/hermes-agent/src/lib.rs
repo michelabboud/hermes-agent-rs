@@ -38,6 +38,7 @@ pub mod gates;
 pub mod partial;
 pub mod policy;
 pub(crate) mod provider_refresh;
+pub(crate) mod provider_refresh_transport;
 pub mod result;
 pub mod retry;
 pub mod steer;

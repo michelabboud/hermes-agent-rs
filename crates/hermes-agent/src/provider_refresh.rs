@@ -34,7 +34,7 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    fn slug(self) -> &'static str {
+    pub(crate) fn slug(self) -> &'static str {
         match self {
             Provider::Nous => "nous",
             Provider::Xai => "xai-oauth",
@@ -45,10 +45,16 @@ impl Provider {
 
 /// One provider's current rotation state. No `Debug`: access
 /// tokens and grants must never leak through logs.
-struct Snapshot {
+pub(crate) struct Snapshot {
     access: String,
     grant: Option<String>,
     row: Value,
+}
+
+impl Snapshot {
+    pub(crate) fn access(&self) -> &str {
+        &self.access
+    }
 }
 
 fn nonblank_str(value: Option<&Value>) -> Option<String> {
@@ -90,7 +96,11 @@ fn flat_aliases(state: &Value, snake: &str, camel: &str) -> Option<String> {
 /// legacy file. Missing files/providers yield `None`; corrupt
 /// JSON errors without touching anything. Never searches
 /// another Hermes profile.
-fn load(home: &Path, qwen_file: Option<&Path>, provider: Provider) -> io::Result<Option<Snapshot>> {
+pub(crate) fn load(
+    home: &Path,
+    qwen_file: Option<&Path>,
+    provider: Provider,
+) -> io::Result<Option<Snapshot>> {
     match provider {
         Provider::Qwen => {
             let Some(path) = qwen_file else {
@@ -554,7 +564,7 @@ const QWEN_OAUTH_DISCONTINUED: &str = "Qwen OAuth login was discontinued on Apri
     Move to Alibaba Cloud (Token Plan), Alibaba Cloud (Coding Plan), or Qwen Cloud.";
 
 impl Provider {
-    fn display_name(self) -> &'static str {
+    pub(crate) fn display_name(self) -> &'static str {
         match self {
             Provider::Nous => "Nous",
             Provider::Xai => "xAI",
