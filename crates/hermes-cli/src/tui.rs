@@ -1644,6 +1644,18 @@ pub struct App {
     cron_starting: Option<(tokio::task::Id, bool)>,
     cron_work: Option<tokio::task::JoinSet<CronWorkEvent>>,
     cron_work_tail: Option<oneshot::Receiver<()>>,
+    /// Admitted `/bg` prompts by task ID (bounded by
+    /// [`MAX_BG_TASKS`]); entries clear on settle.
+    bg_tasks: std::collections::HashMap<String, BgTaskInfo>,
+    /// Join set driving admitted `/bg` turns; the run loop
+    /// reaps each [`BgDone`] exactly once.
+    bg_set: tokio::task::JoinSet<BgDone>,
+    /// Completions held while their parent session is hidden.
+    bg_pending: Vec<BgPendingNotice>,
+    /// Next `/bg` task number (`bg1`, `bg2`, …).
+    bg_next: u64,
+    /// Turn-execution seam (production runner by default).
+    bg_runner: BgTurnRunner,
     /// `/wake` listener sender (set by `run_loop`; `None` in unit
     /// tests that never arm the listener). Transcripts arrive as
     /// [`WakeEvent::Transcript`] and inject as user turns.
@@ -2284,6 +2296,11 @@ impl App {
             cron_starting: None,
             cron_work: None,
             cron_work_tail: None,
+            bg_tasks: std::collections::HashMap::new(),
+            bg_set: tokio::task::JoinSet::new(),
+            bg_pending: Vec::new(),
+            bg_next: 1,
+            bg_runner: std::sync::Arc::new(real_bg_runner),
             wake_tx: None,
             wake_armed: false,
             wake_handle: None,
@@ -8880,11 +8897,309 @@ enum SlashOutcome {
     /// Run one kanban dispatcher tick in the background
     /// (`/kanban dispatch`, TUI-owned, concurrency 1).
     KanbanDispatch,
+    /// Run this prompt as a background turn in its own child
+    /// session (`/bg`), owned by this process.
+    BackgroundPrompt(String),
 }
 
 /// Notice-channel prefix carrying a clipboard-attached image path
 /// (keeps the shared `String` channel; the runner decodes it).
 const NOTICE_IMAGE_PREFIX: &str = "\u{1}IMG:";
+
+/// Maximum concurrent `/bg` background prompts (09-G9): the
+/// local set stays bounded so background turns cannot starve
+/// the foreground or fan out without limit.
+const MAX_BG_TASKS: usize = 4;
+
+/// How long application exit waits for owned background tasks
+/// to settle after cooperative cancellation before aborting
+/// them and saving their end state.
+const BG_EXIT_DRAIN_SECS: u64 = 5;
+
+/// One admitted `/bg` prompt: its opaque task ID, separate child
+/// session (tagged `background`, parent retained), the per-job
+/// cancellation token handed to the unattended entry, and the
+/// join ID used to reap panicked tasks back to their entry.
+struct BgTaskInfo {
+    child_session_id: String,
+    parent_session_id: String,
+    cancel: hermes_agent::CancellationToken,
+    join_id: tokio::task::Id,
+}
+
+/// The turn runner's request: everything the background prompt
+/// needs, including the profile's shared store holder (the only
+/// writer — background turns never open a second database).
+#[derive(Clone)]
+struct BgTurnRequest {
+    task_id: String,
+    child_session_id: String,
+    parent_session_id: String,
+    prompt: String,
+    store: std::sync::Arc<crate::StoreHolder>,
+    profile_home: std::path::PathBuf,
+    profile_name: String,
+    secrets: std::sync::Arc<hermes_agent::turn_factory::ProfileSecrets>,
+    skills_roots: Vec<std::path::PathBuf>,
+    cancel: hermes_agent::CancellationToken,
+}
+
+/// Trimmed turn output delivered to the originating parent.
+struct BgTurnOutput {
+    text: String,
+    completed: bool,
+    interrupted: bool,
+    reason: String,
+}
+
+/// One settled background prompt, reaped from the join set.
+struct BgDone {
+    task_id: String,
+    child_session_id: String,
+    parent_session_id: String,
+    result: Result<BgTurnOutput, String>,
+}
+
+/// Completion lines held while the originating parent session
+/// is not the visible one; flushed on switch-back, shown once.
+struct BgPendingNotice {
+    parent_session_id: String,
+    lines: Vec<String>,
+}
+
+/// Turn-execution seam: production runs the unattended pipeline
+/// in the child session; tests inject a deterministic fake.
+type BgTurnRunner = std::sync::Arc<
+    dyn Fn(BgTurnRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = BgDone> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Production `/bg` runner: the existing unattended turn
+/// pipeline in the child session, on the shared store, under
+/// the job's own cancellation token (never the foreground
+/// approval senders).
+fn real_bg_runner(
+    request: BgTurnRequest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = BgDone> + Send>> {
+    Box::pin(async move {
+        let BgTurnRequest {
+            task_id,
+            child_session_id,
+            parent_session_id,
+            prompt,
+            store,
+            profile_home,
+            profile_name,
+            secrets,
+            skills_roots,
+            cancel,
+        } = request;
+        let outcome = hermes_agent::turn_factory::run_unattended_turn_with_store_and_cancel(
+            &profile_home,
+            &profile_name,
+            None,
+            &secrets,
+            &skills_roots,
+            &child_session_id,
+            &prompt,
+            "background",
+            store,
+            cancel,
+        )
+        .await;
+        let result = outcome.map(|turn| BgTurnOutput {
+            text: turn.text,
+            completed: turn.completed,
+            interrupted: turn.interrupted,
+            reason: turn.turn_exit_reason,
+        });
+        BgDone {
+            task_id,
+            child_session_id,
+            parent_session_id,
+            result,
+        }
+    })
+}
+
+/// Admit one `/bg` prompt: bound the local set, mint a distinct
+/// child session tagged `background` with the parent retained,
+/// spawn under the app's turn runner, and report the task ID.
+/// The composer and queue are untouched.
+fn admit_bg_prompt(
+    app: &mut App,
+    ctx: &ChatContext,
+    parent_session_id: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    use hermes_store::SessionRepo as _;
+    if app.bg_tasks.len() >= MAX_BG_TASKS {
+        return Err(format!(
+            "too many background tasks running ({MAX_BG_TASKS}); wait for one to finish"
+        ));
+    }
+    let task_id = format!("bg{}", app.bg_next);
+    app.bg_next += 1;
+    let child = hermes_contracts::SessionId::new(fresh_session_id());
+    ctx.store
+        .ensure_session(&hermes_contracts::EnsureSessionRequest {
+            session_id: child.clone(),
+            source: "background".to_owned(),
+            parent_session_id: Some(hermes_contracts::SessionId::new(
+                parent_session_id.to_owned(),
+            )),
+            model: None,
+            user_id: None,
+            session_key: None,
+        })
+        .map_err(|e| e.to_string())?;
+    let cancel = hermes_agent::CancellationToken::new();
+    let request = BgTurnRequest {
+        task_id: task_id.clone(),
+        child_session_id: child.as_str().to_owned(),
+        parent_session_id: parent_session_id.to_owned(),
+        prompt: prompt.to_owned(),
+        store: ctx.store.clone(),
+        profile_home: ctx.profile_home.clone(),
+        profile_name: ctx.profile_name.clone(),
+        secrets: ctx.secrets.clone(),
+        skills_roots: ctx.skills_roots.clone(),
+        cancel: cancel.clone(),
+    };
+    let runner = app.bg_runner.clone();
+    let join_id = app.bg_set.spawn((runner)(request)).id();
+    app.bg_tasks.insert(
+        task_id.clone(),
+        BgTaskInfo {
+            child_session_id: child.as_str().to_owned(),
+            parent_session_id: parent_session_id.to_owned(),
+            cancel,
+            join_id,
+        },
+    );
+    Ok(task_id)
+}
+
+/// Format one settled background prompt for the transcript,
+/// naming the child session resume ID in every case.
+fn format_bg_done(done: &BgDone) -> Vec<String> {
+    let resume = format!("Resume with /resume {}", done.child_session_id);
+    let line = match &done.result {
+        Ok(out) if out.completed => {
+            format!(
+                "✅ Background task {} finished (session {}):\n\n{}\n{resume}",
+                done.task_id, done.child_session_id, out.text
+            )
+        }
+        Ok(out) if out.interrupted => {
+            format!(
+                "⏹ Background task {} was cancelled (session {}).\n{resume}",
+                done.task_id, done.child_session_id
+            )
+        }
+        Ok(out) => {
+            let detail = if out.text.trim().is_empty() {
+                out.reason.clone()
+            } else {
+                format!("{}: {}", out.reason, out.text)
+            };
+            format!(
+                "❌ Background task {} did not complete (session {}):\n{detail}\n{resume}",
+                done.task_id, done.child_session_id
+            )
+        }
+        Err(error) => {
+            format!(
+                "❌ Background task {} failed (session {}):\n{error}\n{resume}",
+                done.task_id, done.child_session_id
+            )
+        }
+    };
+    vec![line]
+}
+
+/// Deliver one settled background prompt exactly once: to the
+/// transcript when the originating parent is visible, else held
+/// for the switch-back flush.
+fn deliver_bg_done(app: &mut App, current_session_id: &str, done: BgDone) {
+    app.bg_tasks.remove(&done.task_id);
+    let lines = format_bg_done(&done);
+    if current_session_id == done.parent_session_id {
+        app.push_system(&lines);
+    } else {
+        app.bg_pending.push(BgPendingNotice {
+            parent_session_id: done.parent_session_id,
+            lines,
+        });
+    }
+}
+
+/// Flush held background completions for `session_id` (called
+/// when that session becomes visible again).
+fn flush_bg_pending(app: &mut App, session_id: &str) {
+    let mut held = Vec::new();
+    app.bg_pending.retain(|notice| {
+        if notice.parent_session_id == session_id {
+            held.extend(notice.lines.iter().cloned());
+            false
+        } else {
+            true
+        }
+    });
+    if !held.is_empty() {
+        app.push_system(&held);
+    }
+}
+
+/// Application exit: cancel owned background tasks
+/// cooperatively, drain the join set with a bound (settled
+/// outcomes print to stderr so nothing is silently lost), abort
+/// stragglers, and save an honest end state for each.
+async fn drain_bg_tasks_on_exit(app: &mut App, store: &std::sync::Arc<crate::StoreHolder>) {
+    for info in app.bg_tasks.values() {
+        info.cancel.cancel();
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(BG_EXIT_DRAIN_SECS);
+    while !app.bg_tasks.is_empty() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, app.bg_set.join_next()).await {
+            Ok(Some(Ok(done))) => {
+                app.bg_tasks.remove(&done.task_id);
+                for line in format_bg_done(&done) {
+                    eprintln!("{line}");
+                }
+            }
+            Ok(Some(Err(error))) => {
+                let id = error.id();
+                let found = app
+                    .bg_tasks
+                    .iter()
+                    .find_map(|(key, info)| (info.join_id == id).then(|| key.clone()));
+                if let Some(key) = found {
+                    app.bg_tasks.remove(&key);
+                }
+                eprintln!("Background task failed: {error}");
+            }
+            _ => break,
+        }
+    }
+    app.bg_set.abort_all();
+    while app.bg_set.join_next().await.is_some() {}
+    // Stragglers never settled: their end state is the honest
+    // marker (settled tasks already persisted via the pipeline
+    // and printed above).
+    for (_, info) in app.bg_tasks.drain() {
+        let _ = store.set_session_model_config_key(
+            &hermes_contracts::SessionId::new(info.child_session_id),
+            "_background_status",
+            serde_json::json!("cancelled_at_exit"),
+        );
+    }
+}
 
 /// Apply one background notice line to the app.
 fn apply_notice(app: &mut App, line: &str) {
@@ -10318,6 +10633,9 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
     app.scroll_offset = 0;
     app.last_user_text.clear();
     app.pending_rewind = None;
+    // Held background completions for the now-visible session
+    // deliver here, exactly once.
+    flush_bg_pending(app, arg);
 }
 
 /// Append the previous-conversation recap for session `id` (or a
@@ -17742,6 +18060,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/stop — interrupt the running turn",
         "/queue [list|clear|add|edit|rm|move] — queued prompts (Up/Down edits while busy)",
         "/steer <instruction> — steer the running turn (sends as a prompt when idle)",
+        "/bg <prompt> — run a prompt in the background in its own session (owned by this process)",
         "/history — this session's messages",
         "/replay — re-append stored messages to the transcript",
         "/goal [status|<text>|pause|resume|clear|add|remove|unwait|gate [list|add [--freeze <path>] <cmd>|remove <N>|clear]] — standing goal; gates run before the judge, which auto-continues after each turn",
@@ -20952,10 +21271,11 @@ fn handle_tui_command(
             ]);
         }
         "bg" => {
-            app.push_system(&[
-                "/bg is not available in this build: background sessions cannot be started from this chat yet, so nothing was queued."
-                    .to_owned(),
-            ]);
+            if arg.trim().is_empty() {
+                app.push_system(&["Usage: /bg <prompt>".to_owned()]);
+            } else {
+                return SlashOutcome::BackgroundPrompt(arg.trim().to_owned());
+            }
         }
         "voice" => {
             let verb = arg
@@ -21729,6 +22049,20 @@ fn dispatch_slash<W: Write>(
         }
         SlashOutcome::ToggleYolo(target) => {
             apply_yolo_toggle(app, ctx, session_override, target);
+            SlashDispatch::Turnless
+        }
+        SlashOutcome::BackgroundPrompt(prompt) => {
+            let parent = session_override
+                .clone()
+                .unwrap_or_else(|| ctx.session_id.clone());
+            match admit_bg_prompt(app, ctx, &parent, &prompt) {
+                Ok(task_id) => {
+                    app.push_system(&[format!("Background task started: {task_id}")]);
+                }
+                Err(error) => {
+                    app.push_system(&[format!("Cannot start background task: {error}")]);
+                }
+            }
             SlashDispatch::Turnless
         }
         SlashOutcome::Btw(question) => {
@@ -25349,6 +25683,41 @@ async fn run_loop<W: Write>(
                     apply_notice(&mut app, &line);
                 }
             }
+            bg_done = app.bg_set.join_next(), if !app.bg_set.is_empty() => {
+                // Each admitted turn reaps exactly once; delivery
+                // routes to the originating parent (or holds).
+                let current = session_override
+                    .clone()
+                    .unwrap_or_else(|| ctx.session_id.clone());
+                match bg_done {
+                    Some(Ok(done)) => deliver_bg_done(&mut app, &current, done),
+                    Some(Err(error)) => {
+                        let id = error.id();
+                        let found = app.bg_tasks.iter().find_map(|(key, info)| {
+                            (info.join_id == id).then(|| {
+                                (
+                                    key.clone(),
+                                    info.child_session_id.clone(),
+                                    info.parent_session_id.clone(),
+                                )
+                            })
+                        });
+                        if let Some((task_id, child, parent)) = found {
+                            deliver_bg_done(
+                                &mut app,
+                                &current,
+                                BgDone {
+                                    task_id,
+                                    child_session_id: child,
+                                    parent_session_id: parent,
+                                    result: Err(error.to_string()),
+                                },
+                            );
+                        }
+                    }
+                    None => {}
+                }
+            }
             maybe_wake = wake_rx.recv() => {
                 match maybe_wake {
                     Some(WakeEvent::Transcript(text)) => {
@@ -25519,6 +25888,9 @@ async fn run_loop<W: Write>(
         &mut turn_rx,
         turn_interrupted || pending_steer.is_some() || force_pending.is_some(),
     );
+    // Owned background prompts never outlive the viewer: cancel
+    // cooperatively, drain with a bound, save end state.
+    drain_bg_tasks_on_exit(&mut app, &ctx.store).await;
     let mut cron_work = app.cron_work.take().expect("cron task set");
     disarm_wake_listener(&mut app);
     shutdown.store(true, Ordering::SeqCst);
@@ -29612,12 +29984,18 @@ mod tests {
             run_cmd(&mut app, &ctx, "/yolo"),
             SlashOutcome::ToggleYolo(None)
         ));
+        // /bg is real now (09-G9): bare /bg is a usage error,
+        // a prompt returns the background outcome for the runner.
         run_cmd(&mut app, &ctx, "/bg");
         assert!(
-            joined(&app).contains("nothing was queued"),
+            joined(&app).contains("Usage: /bg <prompt>"),
             "{}",
             joined(&app)
         );
+        assert!(matches!(
+            run_cmd(&mut app, &ctx, "/bg do work"),
+            SlashOutcome::BackgroundPrompt(p) if p == "do work"
+        ));
         run_cmd(&mut app, &ctx, "/fork");
         assert!(
             joined(&app).contains("Nothing to fork yet — this session has no messages."),
@@ -32115,6 +32493,221 @@ mod tests {
         ];
         trim_snapshot_for_fork(&mut messages);
         assert_eq!(messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn background_prompt_does_not_switch_foreground() {
+        use hermes_store::SessionRepo as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        for sid in ["test-session", "other-session"] {
+            ctx.store
+                .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                    session_id: hermes_contracts::SessionId::new(sid.to_owned()),
+                    source: "cli".to_owned(),
+                    parent_session_id: None,
+                    model: None,
+                    user_id: None,
+                    session_key: None,
+                })
+                .expect("session row");
+        }
+        let mut app = App::new("default");
+        app.session_id = "test-session".to_owned();
+        // Deterministic fake turn: records the holder it ran
+        // with and returns a canned completion.
+        let same_db = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let same_db_task = same_db.clone();
+        let expected_store = ctx.store.clone();
+        app.bg_runner = std::sync::Arc::new(move |req: BgTurnRequest| {
+            same_db_task.store(
+                std::sync::Arc::ptr_eq(&req.store, &expected_store),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            let done = BgDone {
+                task_id: req.task_id.clone(),
+                child_session_id: req.child_session_id.clone(),
+                parent_session_id: req.parent_session_id.clone(),
+                result: Ok(BgTurnOutput {
+                    text: "bg answer".to_owned(),
+                    completed: true,
+                    interrupted: false,
+                    reason: "text_response".to_owned(),
+                }),
+            };
+            Box::pin(async move { done })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = BgDone> + Send>>
+        });
+        // Empty /bg is a usage error, never an admission.
+        let outcome = run_cmd(&mut app, &ctx, "/bg");
+        assert!(matches!(outcome, SlashOutcome::Handled));
+        assert!(joined(&app).contains("Usage: /bg <prompt>"));
+        assert!(app.bg_tasks.is_empty());
+        let outcome = run_cmd(&mut app, &ctx, "/bg do the thing");
+        assert!(matches!(outcome, SlashOutcome::BackgroundPrompt(p) if p == "do the thing"));
+        // Foreground composer and queue stay intact across
+        // admission and delivery.
+        app.input = "draft in progress".to_owned();
+        app.queue.push_back("queued prompt".to_owned());
+        let task_id =
+            admit_bg_prompt(&mut app, &ctx, "test-session", "do the thing").expect("admit");
+        assert_eq!(task_id, "bg1");
+        assert_eq!(app.input, "draft in progress");
+        assert_eq!(app.queue.len(), 1);
+        let child = app
+            .bg_tasks
+            .get(&task_id)
+            .expect("task tracked")
+            .child_session_id
+            .clone();
+        assert_ne!(child, "test-session");
+        let row = hermes_store::ReadOnlyStore::open_read_only(&dir.path().join("state.db"))
+            .expect("ro")
+            .load_session(&hermes_contracts::SessionId::new(child.clone()))
+            .expect("load child")
+            .expect("child row");
+        assert_eq!(row.source, "background");
+        assert_eq!(
+            row.parent_session_id,
+            Some(hermes_contracts::SessionId::new("test-session".to_owned()))
+        );
+        // Foreground moves on before completion: switch away
+        // and keep typing.
+        let mut session_override: Option<String> = None;
+        switch_ui_session(&mut app, &mut session_override, "other-session");
+        app.input.push_str(" + more");
+        let done = app
+            .bg_set
+            .join_next()
+            .await
+            .expect("settled")
+            .expect("no panic");
+        assert_eq!(done.task_id, "bg1");
+        deliver_bg_done(&mut app, "other-session", done);
+        assert!(
+            !joined(&app).contains("bg answer"),
+            "held while parent hidden: {}",
+            joined(&app)
+        );
+        assert_eq!(app.session_id, "other-session");
+        // Switch back: the outcome appears exactly once, with
+        // the child resume ID, and the parent stays selected.
+        switch_ui_session(&mut app, &mut session_override, "test-session");
+        flush_bg_pending(&mut app, "test-session");
+        let shown = joined(&app);
+        assert_eq!(shown.matches("bg answer").count(), 1, "{shown}");
+        assert!(shown.contains(&child), "{shown}");
+        assert_eq!(app.session_id, "test-session");
+        assert!(app.bg_tasks.is_empty());
+        assert!(app.bg_pending.is_empty());
+        assert_eq!(app.input, "draft in progress + more");
+        assert_eq!(app.queue.len(), 1);
+        assert!(
+            same_db.load(std::sync::atomic::Ordering::SeqCst),
+            "background turn ran on the shared holder (one writer)"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_prompt_bound_refuses_over_admission() {
+        use hermes_store::SessionRepo as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        ctx.store
+            .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                session_id: hermes_contracts::SessionId::new("test-session".to_owned()),
+                source: "cli".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("parent row");
+        let mut app = App::new("default");
+        // Never-settling fake keeps every admission in the set.
+        app.bg_runner = std::sync::Arc::new(|req: BgTurnRequest| {
+            Box::pin(async move {
+                std::future::pending::<()>().await;
+                BgDone {
+                    task_id: req.task_id.clone(),
+                    child_session_id: req.child_session_id.clone(),
+                    parent_session_id: req.parent_session_id.clone(),
+                    result: Err("unreachable".to_owned()),
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = BgDone> + Send>>
+        });
+        for index in 1..=MAX_BG_TASKS {
+            let id = admit_bg_prompt(&mut app, &ctx, "test-session", "work")
+                .expect("admit within bound");
+            assert_eq!(id, format!("bg{index}"));
+        }
+        let refused = admit_bg_prompt(&mut app, &ctx, "test-session", "one too many")
+            .expect_err("bound refuses");
+        assert!(refused.contains("too many background tasks"), "{refused}");
+        assert_eq!(app.bg_tasks.len(), MAX_BG_TASKS);
+    }
+
+    #[tokio::test]
+    async fn background_prompt_exit_cancels_no_orphan() {
+        use hermes_store::SessionRepo as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        ctx.store
+            .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                session_id: hermes_contracts::SessionId::new("test-session".to_owned()),
+                source: "cli".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("parent row");
+        let mut app = App::new("default");
+        // One cooperative job (settles on cancel), one stubborn
+        // job (ignores cancel forever).
+        app.bg_runner = std::sync::Arc::new(|req: BgTurnRequest| {
+            let stubborn = req.prompt == "stubborn";
+            let done = BgDone {
+                task_id: req.task_id.clone(),
+                child_session_id: req.child_session_id.clone(),
+                parent_session_id: req.parent_session_id.clone(),
+                result: Ok(BgTurnOutput {
+                    text: "cooperative done".to_owned(),
+                    completed: false,
+                    interrupted: true,
+                    reason: "cancelled".to_owned(),
+                }),
+            };
+            Box::pin(async move {
+                if stubborn {
+                    std::future::pending::<()>().await;
+                    unreachable!("aborted while pending");
+                }
+                req.cancel.cancelled().await;
+                done
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = BgDone> + Send>>
+        });
+        admit_bg_prompt(&mut app, &ctx, "test-session", "cooperative").expect("admit");
+        admit_bg_prompt(&mut app, &ctx, "test-session", "stubborn").expect("admit");
+        assert_eq!(app.bg_tasks.len(), 2);
+        let stubborn_child = app
+            .bg_tasks
+            .get("bg2")
+            .expect("stubborn tracked")
+            .child_session_id
+            .clone();
+        drain_bg_tasks_on_exit(&mut app, &ctx.store).await;
+        assert!(app.bg_tasks.is_empty(), "no owned task left behind");
+        assert_eq!(app.bg_set.len(), 0, "join set drained");
+        let marker = ctx
+            .store
+            .get_session_model_config(&hermes_contracts::SessionId::new(stubborn_child))
+            .expect("read marker")
+            .expect("marker row");
+        assert_eq!(
+            marker.get("_background_status"),
+            Some(&serde_json::json!("cancelled_at_exit"))
+        );
     }
 
     #[tokio::test]

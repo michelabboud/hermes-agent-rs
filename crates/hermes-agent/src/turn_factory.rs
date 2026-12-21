@@ -8418,6 +8418,40 @@ pub async fn run_unattended_turn_with_store(
     .await
 }
 
+/// [`run_unattended_turn_with_store`] with a caller-owned
+/// cancellation token (09-G9): per-job cancellation for TUI
+/// background prompts without changing the token behavior cron
+/// and goal callers rely on.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unattended_turn_with_store_and_cancel(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    source: &str,
+    store: Arc<hermes_store::StoreHolder>,
+    cancel: crate::CancellationToken,
+) -> Result<UnattendedTurnOutcome, String> {
+    ensure_shared_holder_matches(&store, profile_home)?;
+    run_unattended_turn_inner(
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        source,
+        Some(store),
+        cancel,
+        None,
+    )
+    .await
+}
+
 /// Refuse a shared holder opened for any database other than
 /// `profile_home/state.db` (canonical comparison when both paths
 /// resolve, lexical otherwise).
