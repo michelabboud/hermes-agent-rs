@@ -17,7 +17,19 @@ fn run(home: &Path, args: &[&str]) -> Output {
 }
 
 fn run_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-agent"));
+    run_bin_with_env(
+        Path::new(env!("CARGO_BIN_EXE_hermes-agent")),
+        home,
+        args,
+        extra_env,
+    )
+}
+
+/// Same hermes invocation environment as [`run_with_env`] but
+/// through an explicit binary path (for the renamed-copy
+/// lifecycle test, where argv[0]'s basename is unfamiliar).
+fn run_bin_with_env(bin: &Path, home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(bin);
     command
         .args(args)
         .env("HOME", home)
@@ -1847,6 +1859,120 @@ fn gateway_start_status_stop_lifecycle_on_ephemeral_ports() {
         stdout(&after).contains("not running"),
         "got: {}",
         stdout(&after)
+    );
+}
+
+/// True while /proc says `pid` is still OUR gateway: argv[0]
+/// carries the renamed-copy marker and argv[1] is the service
+/// verb. A missing /proc entry or any other image reads false,
+/// so a recycled PID never counts as our process.
+#[cfg(target_os = "linux")]
+fn proc_is_renamed_gateway(pid: u32, marker: &str) -> bool {
+    let bytes = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    let mut fields = bytes.split(|b| *b == 0);
+    let arg0 = fields
+        .next()
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .unwrap_or_default();
+    let arg1 = fields
+        .next()
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .unwrap_or_default();
+    arg0.contains(marker) && arg1 == "gateway"
+}
+
+/// Parse the pid from an exact `<verb>: <state> (pid N...)` line
+/// (the pid is followed by `,` or `)` depending on the verb).
+#[cfg(target_os = "linux")]
+fn status_line_pid(output: &str, prefix: &str) -> Option<u32> {
+    output.lines().find_map(|line| {
+        let rest = line.strip_prefix(prefix)?;
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse().ok()
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn renamed_gateway_start_status_stop() {
+    // A gateway started from a renamed copy of this binary must
+    // still be identified — by kernel executable, never basename —
+    // for start readiness, status, and stop.
+    let home = tempfile::tempdir().unwrap();
+    let bins = tempfile::tempdir().unwrap();
+    let renamed = bins.path().join("alternate-hermes");
+    std::fs::copy(env!("CARGO_BIN_EXE_hermes-agent"), &renamed).expect("copy renamed binary");
+    // Emergency teardown: if any assert below fails, stop through
+    // the renamed binary itself — its stop path re-verifies the
+    // settled identity before signalling, so a recycled PID is
+    // never touched. Disarmed by the clean stop path.
+    struct StopOnDrop {
+        bin: std::path::PathBuf,
+        home: std::path::PathBuf,
+        armed: bool,
+    }
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = run_bin_with_env(&self.bin, &self.home, &["gateway", "stop"], &[]);
+            }
+        }
+    }
+    let mut guard = StopOnDrop {
+        bin: renamed.clone(),
+        home: home.path().to_path_buf(),
+        armed: true,
+    };
+    let env: &[(&str, &str)] = &[("PORT_GATEWAY", "0"), ("PORT_DASHBOARD", "0")];
+    let start = run_bin_with_env(&renamed, home.path(), &["gateway", "start"], env);
+    assert!(start.status.success(), "start stderr: {}", stderr(&start));
+    let started_out = stdout(&start);
+    let started_pid = status_line_pid(&started_out, "gateway: started (pid ")
+        .unwrap_or_else(|| panic!("exact started form required, got: {started_out}"));
+    let mut running = String::new();
+    for _ in 0..100 {
+        let out = run_bin_with_env(&renamed, home.path(), &["gateway", "status"], env);
+        running = stdout(&out);
+        if status_is_running(&running, "gateway") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        status_is_running(&running, "gateway"),
+        "exact positive form required, got: {running}"
+    );
+    let status_pid = status_line_pid(&running, "gateway: running (pid ")
+        .expect("status carries the verified pid");
+    assert_eq!(
+        status_pid, started_pid,
+        "status must report the verified started PID"
+    );
+    let stop = run_bin_with_env(&renamed, home.path(), &["gateway", "stop"], env);
+    let after = run_bin_with_env(&renamed, home.path(), &["gateway", "status"], env);
+    guard.armed = false;
+    assert!(stop.status.success(), "stop stderr: {}", stderr(&stop));
+    assert!(
+        stdout(&after).contains("not running"),
+        "got: {}",
+        stdout(&after)
+    );
+    for _ in 0..50 {
+        if !proc_is_renamed_gateway(started_pid, "alternate-hermes") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        !proc_is_renamed_gateway(started_pid, "alternate-hermes"),
+        "renamed gateway process must be gone after stop"
     );
 }
 
