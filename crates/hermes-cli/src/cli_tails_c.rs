@@ -2532,12 +2532,262 @@ pub(crate) enum OnewordCommand {
     Disable,
 }
 
-/// `hermes secrets` — refused by name (no external-manager wiring).
-/// Bare `hermes secrets` prints help and exits 0 upstream.
-pub(crate) fn run_secrets(_profile: &str, args: SecretsArgs) -> ExitCode {
-    match secrets_verb(&args) {
-        Some(verb) => refuse("secrets", &verb, SECRETS_REASON),
-        None => print_head_help(&["secrets"], ExitCode::SUCCESS),
+/// Default env var holding the 1Password service-account token
+/// (upstream `_DEFAULT_TOKEN_ENV`).
+const OP_TOKEN_ENV_DEFAULT: &str = "OP_SERVICE_ACCOUNT_TOKEN";
+/// Launch-only keys, matched case-insensitively (upstream
+/// `LAUNCH_ONLY_ENV_KEYS`): mapping one would never apply, so
+/// `set` refuses instead of storing a dead binding.
+const OP_LAUNCH_ONLY_KEYS: [&str; 4] = [
+    "HERMES_MANAGED_DIR",
+    "HERMES_HOME",
+    "GATEWAY_STATUS_REPORT_URL",
+    "HERMES_INSTALL_STATE_DIR",
+];
+
+/// Strict shell-style env name (upstream `is_valid_env_name`).
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Launch-only in any letter case (upstream
+/// `is_launch_only_env_key`).
+fn is_launch_only_env_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    OP_LAUNCH_ONLY_KEYS.contains(&upper.as_str())
+}
+
+/// Validate an `op://` reference the way the backend does
+/// (upstream `_validate_references`): a string starting with the
+/// prefix, stored stripped. A bare prefix with no remainder is not
+/// a grammatical reference and refuses.
+fn validate_op_reference(reference: &str) -> Result<String, String> {
+    let stripped = reference.trim();
+    if stripped.len() > "op://".len() && stripped.starts_with("op://") {
+        Ok(stripped.to_owned())
+    } else {
+        Err("is not an op:// secret reference".to_owned())
+    }
+}
+
+/// Flatten control characters out of a reference for terminal
+/// display. Stored values stay byte-exact; only the echo is
+/// scrubbed, so a hostile mapping cannot inject escape sequences.
+fn display_op_reference(reference: &str) -> String {
+    reference
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `secrets.onepassword` for writing, creating the chain. A
+/// non-object section or mapping refuses instead of clobbering:
+/// Python overwrites a non-dict `env`, but silent data loss is not
+/// an option for a secrets-adjacent edit.
+fn oneword_section_mut<'a>(
+    root: &'a mut Value,
+    create: bool,
+) -> Result<&'a mut serde_json::Map<String, Value>, String> {
+    if root.get("secrets").is_some() && !root["secrets"].is_object() {
+        return Err("secrets is not a mapping; refusing to edit it".to_owned());
+    }
+    if root.get("secrets").is_none() {
+        if !create {
+            return Err("no 1Password section; nothing to edit".to_owned());
+        }
+        root["secrets"] = Value::Object(Default::default());
+    }
+    let secrets = root["secrets"].as_object_mut().expect("checked object");
+    if secrets.get("onepassword").is_some() && !secrets["onepassword"].is_object() {
+        return Err("secrets.onepassword is not a mapping; refusing to edit it".to_owned());
+    }
+    if secrets.get("onepassword").is_none() {
+        if !create {
+            return Err("no 1Password section; nothing to edit".to_owned());
+        }
+        secrets.insert("onepassword".to_owned(), Value::Object(Default::default()));
+    }
+    Ok(secrets["onepassword"]
+        .as_object_mut()
+        .expect("checked object"))
+}
+
+/// Map an env var to an `op://` reference. Edits only the mapping
+/// (under the E3 managed lock), prints the variable with the
+/// integration status, and never resolves or prints a value.
+fn oneword_set_lines(home: &Path, env_var: &str, reference: &str) -> Result<Vec<String>, String> {
+    if !is_valid_env_name(env_var) {
+        return Err(format!("Skipping {env_var:?}: not a valid env-var name"));
+    }
+    let stripped = validate_op_reference(reference)
+        .map_err(|detail| format!("Skipping {env_var:?}: {reference:?} {detail}"))?;
+    let token_env = crate::tui::read_profile_config(home)
+        .ok()
+        .and_then(|cfg| {
+            cfg["secrets"]["onepassword"]["service_account_token_env"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| OP_TOKEN_ENV_DEFAULT.to_owned());
+    if env_var == token_env {
+        return Err(format!(
+            "{env_var} holds the 1Password service-account token and cannot map to a reference"
+        ));
+    }
+    if is_launch_only_env_key(env_var) {
+        return Err(format!(
+            "{env_var} is reserved for launch and cannot map to a reference"
+        ));
+    }
+    let publish = crate::tui::try_update_profile_config(home, |root| {
+        let section = oneword_section_mut(root, true)?;
+        if section.get("env").is_some() && !section["env"].is_object() {
+            return Err("secrets.onepassword.env is not a mapping; refusing to edit it".to_owned());
+        }
+        if section.get("env").is_none() {
+            section.insert("env".to_owned(), Value::Object(Default::default()));
+        }
+        section["env"]
+            .as_object_mut()
+            .expect("checked object")
+            .insert(env_var.to_owned(), Value::String(stripped.clone()));
+        Ok(crate::tui::ConfigEdit::Write(()))
+    });
+    publish.map_err(|e| format!("cannot save the mapping: {e}"))?;
+    let enabled = crate::tui::read_profile_config(home)
+        .ok()
+        .and_then(|cfg| cfg["secrets"]["onepassword"]["enabled"].as_bool())
+        .unwrap_or(false);
+    let mut lines = vec![format!(
+        "✓ mapped {env_var} → {}",
+        display_op_reference(&stripped)
+    )];
+    if enabled {
+        lines.push("  Integration: enabled".to_owned());
+    } else {
+        lines.push(
+            "  Integration: disabled — run hermes secrets onepassword setup to turn it on."
+                .to_owned(),
+        );
+    }
+    Ok(lines)
+}
+
+/// Remove an env-var mapping. Missing mappings (or a missing
+/// section) report without writing anything.
+fn oneword_remove_lines(home: &Path, env_var: &str) -> Result<Vec<String>, String> {
+    let publish = crate::tui::try_update_profile_config(home, |root| {
+        let section = oneword_section_mut(root, false)?;
+        let env = section.get("env").and_then(Value::as_object);
+        if env.is_none_or(|map| !map.contains_key(env_var)) {
+            return Err(format!("{env_var} is not mapped."));
+        }
+        section["env"]
+            .as_object_mut()
+            .expect("checked object")
+            .remove(env_var);
+        Ok(crate::tui::ConfigEdit::Write(()))
+    });
+    match publish {
+        Err(e) if e.ends_with("is not mapped.") || e.ends_with("nothing to edit") => {
+            if e.ends_with("nothing to edit") {
+                return Err(format!("{env_var} is not mapped."));
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(format!("cannot save the mapping: {e}")),
+        Ok(()) => {}
+    }
+    Ok(vec![format!("✓ removed mapping for {env_var}")])
+}
+
+/// Disable the integration, retaining every reference definition
+/// (upstream `disable_secret_source`).
+fn oneword_disable_lines(home: &Path) -> Result<Vec<String>, String> {
+    let publish = crate::tui::try_update_profile_config(home, |root| {
+        let section = oneword_section_mut(root, true)?;
+        section.insert("enabled".to_owned(), Value::Bool(false));
+        Ok(crate::tui::ConfigEdit::Write(()))
+    });
+    publish.map_err(|e| format!("cannot save the mapping: {e}"))?;
+    Ok(vec![
+        "Disabled.  1Password references will NOT be resolved on the next Hermes invocation."
+            .to_owned(),
+        "  Your reference mappings are left in config.yaml — remove them with hermes secrets \
+         onepassword remove ENV_VAR if you no longer need them."
+            .to_owned(),
+    ])
+}
+
+/// `hermes secrets` — the 1Password reference verbs edit local
+/// config; every other verb refuses by name until its secret source
+/// retrieves values. Bare `hermes secrets` prints help and exits 0
+/// upstream.
+pub(crate) fn run_secrets(profile: &str, args: SecretsArgs) -> ExitCode {
+    let local = matches!(
+        &args.command,
+        Some(SecretsCommand::Oneword(inner))
+            if matches!(
+                &inner.command,
+                Some(OnewordCommand::Set { .. })
+                    | Some(OnewordCommand::Remove { .. })
+                    | Some(OnewordCommand::Disable)
+            )
+    );
+    if !local {
+        return match secrets_verb(&args) {
+            Some(verb) => refuse("secrets", &verb, SECRETS_REASON),
+            None => print_head_help(&["secrets"], ExitCode::SUCCESS),
+        };
+    }
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    run_secrets_at_home(&paths.profile_home, args)
+}
+
+/// `hermes secrets` over one profile home.
+fn run_secrets_at_home(home: &Path, args: SecretsArgs) -> ExitCode {
+    let print = |result: Result<Vec<String>, String>| match result {
+        Ok(lines) => {
+            for line in &lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("✗ {e}");
+            ExitCode::FAILURE
+        }
+    };
+    match &args.command {
+        Some(SecretsCommand::Oneword(inner)) => match &inner.command {
+            Some(OnewordCommand::Set { env_var, reference }) => {
+                print(oneword_set_lines(home, env_var, reference))
+            }
+            Some(OnewordCommand::Remove { env_var }) => print(oneword_remove_lines(home, env_var)),
+            Some(OnewordCommand::Disable) => print(oneword_disable_lines(home)),
+            _ => match secrets_verb(&args) {
+                Some(verb) => refuse("secrets", &verb, SECRETS_REASON),
+                None => print_head_help(&["secrets"], ExitCode::SUCCESS),
+            },
+        },
+        _ => match secrets_verb(&args) {
+            Some(verb) => refuse("secrets", &verb, SECRETS_REASON),
+            None => print_head_help(&["secrets"], ExitCode::SUCCESS),
+        },
     }
 }
 
@@ -6454,10 +6704,7 @@ config:
             ("secrets", "onepassword setup"),
             ("secrets", "onepassword status"),
             ("secrets", "onepassword token"),
-            ("secrets", "onepassword set"),
-            ("secrets", "onepassword remove"),
             ("secrets", "onepassword sync"),
-            ("secrets", "onepassword disable"),
             ("egress", "install"),
             ("egress", "setup"),
             ("egress", "start"),
@@ -7372,5 +7619,225 @@ config:
         assert_eq!(install_code, ExitCode::FAILURE);
         assert_eq!(grant_code, ExitCode::FAILURE);
         assert_eq!(screen_code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn onepassword_reference_edit_does_not_resolve() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        // Unrelated config that must survive every edit below.
+        write_config(
+            home,
+            "display:\n  pet:\n    slug: boba\nsecrets:\n  other: 1\n",
+        );
+        // A fake reference that could never resolve: success proves
+        // no resolution was attempted (no HTTP, no child).
+        let lines = oneword_set_lines(home, "FOO_API_KEY", "op://Private/Foo/api-key")
+            .expect("set fake ref");
+        let text = lines.join("\n");
+        assert!(text.contains("FOO_API_KEY"), "{text}");
+        assert!(text.contains("op://Private/Foo/api-key"), "{text}");
+        assert!(text.contains("disabled"), "{text}");
+        let cfg = crate::tui::read_profile_config(home).expect("reread");
+        assert_eq!(
+            cfg["secrets"]["onepassword"]["env"]["FOO_API_KEY"],
+            serde_json::json!("op://Private/Foo/api-key")
+        );
+        assert_eq!(cfg["display"]["pet"]["slug"], serde_json::json!("boba"));
+        assert_eq!(cfg["secrets"]["other"], serde_json::json!(1));
+
+        // Bad prefix refuses without touching the mapping.
+        let err = oneword_set_lines(home, "BAR_KEY", "https://example.com/x")
+            .expect_err("bad prefix refuses");
+        assert!(err.contains("not an op:// secret reference"), "{err}");
+        // Bad names refuse.
+        for bad in ["9BAD", "HAS SPACE", "", "a-b"] {
+            let err = oneword_set_lines(home, bad, "op://v/i/f")
+                .expect_err(format!("{bad:?} refuses").as_str());
+            assert!(err.contains("not a valid env-var name"), "{bad:?}: {err}");
+        }
+        // Locked names refuse: the token var and launch-only keys.
+        for locked in ["OP_SERVICE_ACCOUNT_TOKEN", "HERMES_HOME", "hermes_home"] {
+            let err = oneword_set_lines(home, locked, "op://v/i/f")
+                .expect_err(format!("{locked} refuses").as_str());
+            assert!(err.contains("cannot map"), "{locked}: {err}");
+        }
+        let cfg = crate::tui::read_profile_config(home).expect("reread");
+        assert_eq!(
+            cfg["secrets"]["onepassword"]["env"]
+                .as_object()
+                .expect("env")
+                .len(),
+            1
+        );
+
+        // Second mapping, then removal round-trip.
+        oneword_set_lines(home, "BAR_KEY", "  op://V/I/f  ").expect("set bar");
+        let cfg = crate::tui::read_profile_config(home).expect("reread");
+        assert_eq!(
+            cfg["secrets"]["onepassword"]["env"]["BAR_KEY"],
+            serde_json::json!("op://V/I/f"),
+            "stored stripped"
+        );
+        let lines = oneword_remove_lines(home, "FOO_API_KEY").expect("remove");
+        assert!(lines.join("\n").contains("removed mapping for FOO_API_KEY"));
+        let err = oneword_remove_lines(home, "FOO_API_KEY").expect_err("missing refuses");
+        assert!(err.contains("is not mapped"), "{err}");
+        let cfg = crate::tui::read_profile_config(home).expect("reread");
+        assert!(
+            cfg["secrets"]["onepassword"]["env"]
+                .get("BAR_KEY")
+                .is_some()
+        );
+        assert!(
+            cfg["secrets"]["onepassword"]["env"]
+                .get("FOO_API_KEY")
+                .is_none()
+        );
+
+        // Disable retains definitions (proven via re-read below).
+        let lines = oneword_disable_lines(home).expect("disable");
+        let text = lines.join("\n");
+        assert!(text.contains("Disabled"), "{text}");
+        assert!(text.contains("NOT be resolved"), "{text}");
+        let cfg = crate::tui::read_profile_config(home).expect("reread");
+        assert_eq!(
+            cfg["secrets"]["onepassword"]["enabled"],
+            serde_json::json!(false)
+        );
+        assert!(
+            cfg["secrets"]["onepassword"]["env"]
+                .get("BAR_KEY")
+                .is_some()
+        );
+        assert_eq!(cfg["display"]["pet"]["slug"], serde_json::json!("boba"));
+        assert_eq!(cfg["secrets"]["other"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn onepassword_reference_validators() {
+        for name in ["A", "_", "_x", "A1", "a_b_c9", "OP_SERVICE_ACCOUNT_TOKEN"] {
+            assert!(is_valid_env_name(name), "{name}");
+        }
+        for name in ["", "9", "9A", "a-b", "a b", "a.b", "café", "A$", " a", "a "] {
+            assert!(!is_valid_env_name(name), "{name:?}");
+        }
+        assert_eq!(
+            validate_op_reference("  op://Vault/Item/field  ").as_deref(),
+            Ok("op://Vault/Item/field")
+        );
+        assert!(validate_op_reference("op://x").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "op://",
+            "op://   ",
+            "op:/x",
+            "https://x",
+            "OP://x",
+        ] {
+            assert!(validate_op_reference(bad).is_err(), "{bad:?}");
+        }
+        assert!(is_launch_only_env_key("HERMES_HOME"));
+        assert!(is_launch_only_env_key("hermes_home"));
+        assert!(is_launch_only_env_key("GATEWAY_STATUS_REPORT_URL"));
+        assert!(!is_launch_only_env_key("HOME"));
+        assert!(!is_launch_only_env_key("FOO_API_KEY"));
+        assert!(!is_launch_only_env_key("HERMES_HOME_EXTRA"));
+    }
+
+    #[test]
+    fn onepassword_reference_display_scrubs() {
+        let shown = display_op_reference("op://a\x1b[2Jb\nc\td");
+        assert!(!shown.chars().any(|c| c.is_control()), "{shown:?}");
+        assert!(shown.contains("op://a"), "{shown:?}");
+        assert_eq!(display_op_reference("op://V/I/f"), "op://V/I/f");
+    }
+
+    #[test]
+    fn onepassword_reference_non_object_sections_refuse() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_config(home, "secrets: 5\n");
+        let err = oneword_set_lines(home, "A_KEY", "op://v/i/f").expect_err("scalar refuses");
+        assert!(err.contains("not a mapping"), "{err}");
+        write_config(home, "secrets:\n  onepassword: []\n");
+        let err = oneword_set_lines(home, "A_KEY", "op://v/i/f").expect_err("list refuses");
+        assert!(err.contains("not a mapping"), "{err}");
+        write_config(home, "secrets:\n  onepassword:\n    env: nope\n");
+        let err = oneword_set_lines(home, "A_KEY", "op://v/i/f").expect_err("env refuses");
+        assert!(err.contains("not a mapping"), "{err}");
+        let err = oneword_remove_lines(home, "A_KEY").expect_err("missing reports");
+        assert!(err.contains("is not mapped"), "{err}");
+        // Nothing wrote through any refusal.
+        let cfg = crate::tui::read_profile_config(home).expect("reread");
+        assert_eq!(
+            cfg["secrets"]["onepassword"]["env"],
+            serde_json::json!("nope")
+        );
+    }
+
+    #[test]
+    fn onepassword_reference_routes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let op = |command| SecretsArgs {
+            command: Some(SecretsCommand::Oneword(OnewordArgs { command })),
+        };
+        assert_eq!(
+            run_secrets_at_home(
+                home,
+                op(Some(OnewordCommand::Set {
+                    env_var: "ROUTED_KEY".into(),
+                    reference: "op://V/I/f".into(),
+                }))
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_secrets_at_home(
+                home,
+                op(Some(OnewordCommand::Set {
+                    env_var: "9BAD".into(),
+                    reference: "op://V/I/f".into(),
+                }))
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_secrets_at_home(
+                home,
+                op(Some(OnewordCommand::Remove {
+                    env_var: "ROUTED_KEY".into(),
+                }))
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_secrets_at_home(
+                home,
+                op(Some(OnewordCommand::Remove {
+                    env_var: "ROUTED_KEY".into(),
+                }))
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_secrets_at_home(home, op(Some(OnewordCommand::Disable))),
+            ExitCode::SUCCESS
+        );
+        // Setup stays gated until the source retrieves values.
+        assert_eq!(
+            run_secrets_at_home(
+                home,
+                op(Some(OnewordCommand::Setup {
+                    account: None,
+                    token_env: None,
+                    token: None,
+                    binary_path: None,
+                }))
+            ),
+            ExitCode::FAILURE
+        );
     }
 }
