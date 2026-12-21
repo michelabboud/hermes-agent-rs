@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::tui::{ConfigEdit, try_update_profile_config};
-use hermes_agent::turn_factory::ProfileSecrets;
+use hermes_agent::turn_factory::{FallbackProbeError, ProfileSecrets, fallback_probe_transport};
 use serde_json::{Value, json};
 
 fn ok() -> ExitCode {
@@ -53,7 +53,7 @@ pub async fn run_tails_a_verb(
 ) -> Option<ExitCode> {
     match head.to_ascii_lowercase().as_str() {
         "send" => Some(run_send(args, home, secrets).await),
-        "fallback" => Some(run_fallback(args, home, secrets)),
+        "fallback" => Some(run_fallback(args, home, secrets).await),
         "worktree" => Some(run_worktree(args, home)),
         "migrate" => Some(run_bare_migrate(args, home)),
         "lsp" => Some(run_lsp(args, home)),
@@ -172,12 +172,31 @@ fn platform_enabled(doc: &Value, platform: &str) -> bool {
 // explicit `--yes`.
 // ---------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct FallbackEntry {
     provider: String,
     model: String,
     base_url: Option<String>,
     api_mode: Option<String>,
+    /// Inline entry credential (raw, `${VAR}`-unexpanded): read by
+    /// the `--live` probe only, exactly as turn rungs resolve it
+    /// (inline key, else `key_env`, else the wire's profile
+    /// credential). Never serialized, never printed.
+    api_key: Option<String>,
+    key_env: Option<String>,
+}
+
+impl std::fmt::Debug for FallbackEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackEntry")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_mode", &self.api_mode)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("key_env", &self.key_env)
+            .finish()
+    }
 }
 
 impl FallbackEntry {
@@ -240,14 +259,18 @@ fn entry_from_value(raw: &Value) -> Result<FallbackEntry, String> {
             .collect();
         return Err(format!("missing {}", missing.join(" and ")));
     };
-    // base_url is normalized (trimmed, trailing slashes stripped);
-    // api_key/key_env are never carried into the chain we write.
+    // base_url is normalized (trimmed, trailing slashes stripped).
     let base_url = text("base_url").map(|b| b.trim_end_matches('/').to_owned());
     Ok(FallbackEntry {
         provider,
         model,
         base_url,
         api_mode: text("api_mode"),
+        // Carried for the --live probe's credential resolution
+        // only; the `fallback add` writer never persists them (see
+        // to_json, which omits both).
+        api_key: text("api_key"),
+        key_env: text("key_env").or_else(|| text("api_key_env")),
     })
 }
 
@@ -302,6 +325,8 @@ fn primary_entry(doc: &Value) -> Option<FallbackEntry> {
                 model: model.to_owned(),
                 base_url: cfg_str(doc, &["model", "base_url"]).map(ToOwned::to_owned),
                 api_mode: cfg_str(doc, &["model", "api_mode"]).map(ToOwned::to_owned),
+                api_key: None,
+                key_env: None,
             })
         }
         Value::String(s) if !s.trim().is_empty() => Some(FallbackEntry {
@@ -309,6 +334,8 @@ fn primary_entry(doc: &Value) -> Option<FallbackEntry> {
             model: s.trim().to_owned(),
             base_url: None,
             api_mode: None,
+            api_key: None,
+            key_env: None,
         }),
         _ => None,
     }
@@ -426,7 +453,7 @@ fn fb_unavailable(verb: &str, reason: &str) -> ExitCode {
     fail()
 }
 
-fn run_fallback(args: &[String], home: &Path, secrets: &ProfileSecrets) -> ExitCode {
+async fn run_fallback(args: &[String], home: &Path, secrets: &ProfileSecrets) -> ExitCode {
     let (sub, rest): (String, &[String]) = match args.first() {
         None => ("list".to_owned(), &[]),
         Some(s) => (s.to_ascii_lowercase(), &args[1..]),
@@ -436,7 +463,13 @@ fn run_fallback(args: &[String], home: &Path, secrets: &ProfileSecrets) -> ExitC
         "add" => fallback_add(home, secrets, rest),
         "remove" | "rm" => fallback_remove(home, rest),
         "clear" => fallback_clear(home, rest),
-        "check" => fallback_check(home, rest),
+        "check" => {
+            if rest.iter().any(|a| a == "--live") {
+                fallback_check_live(home, secrets, rest.iter().any(|a| a == "--json")).await
+            } else {
+                fallback_check(home, rest)
+            }
+        }
         other => {
             eprintln!(
                 "Unknown fallback subcommand: {other}\nUse one of: list, add, remove, clear, check"
@@ -588,6 +621,8 @@ fn fallback_add(home: &Path, secrets: &ProfileSecrets, rest: &[String]) -> ExitC
             model: model.trim().to_owned(),
             base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
             api_mode,
+            api_key: None,
+            key_env: None,
         },
     )
 }
@@ -726,6 +761,8 @@ fn fallback_add_pick<R: BufRead, W: Write>(
             model: model.trim().to_owned(),
             base_url: base_url.map(|b| b.trim().trim_end_matches('/').to_owned()),
             api_mode,
+            api_key: None,
+            key_env: None,
         },
     )
 }
@@ -1019,12 +1056,6 @@ fn fallback_clear_prompt<R: BufRead, W: Write>(
 }
 
 fn fallback_check(home: &Path, rest: &[String]) -> ExitCode {
-    if rest.iter().any(|a| a == "--live") {
-        return fb_unavailable(
-            "check --live",
-            "live inference probing per fallback entry is not wired in this build (static check only)",
-        );
-    }
     let as_json = rest.iter().any(|a| a == "--json");
     let doc = match read_config(home) {
         Ok(doc) => doc,
@@ -1060,6 +1091,509 @@ fn fallback_check(home: &Path, rest: &[String]) -> ExitCode {
         }
     }
     if dropped.is_empty() { ok() } else { fail() }
+}
+
+// ---------------------------------------------------------------------
+// `hermes fallback check --live` — probe the actual fallback route.
+//
+// Upstream (fallback_check.py): static mode resolves each entry
+// with the switch's own kwargs; `--live` sends one request on the
+// client the swap builds. The live request never goes through the
+// pooled turn path: its recovery ladder would retry or answer from
+// another provider and hide the dead entry. Exit status is 1 when
+// any checked route fails, so cron and CI can gate on it.
+// ---------------------------------------------------------------------
+
+/// Live probe prompt (upstream `_LIVE_PROMPT`).
+const FALLBACK_LIVE_PROMPT: &str = "Reply with exactly: OK";
+/// Room for reasoning models, which spend their first tokens
+/// thinking (upstream `_LIVE_MAX_TOKENS`).
+const FALLBACK_LIVE_MAX_TOKENS: u32 = 512;
+/// Per-entry probe budget (upstream `_LIVE_TIMEOUT_S`).
+const FALLBACK_LIVE_TIMEOUT_SECS: u64 = 30;
+/// Probe error text budget (upstream `max_chars=300`): a truncated
+/// scrubbed summary, never an upstream body.
+const FALLBACK_LIVE_ERROR_CHARS: usize = 300;
+
+/// Entries no single request can prove: `auto` picks its backend
+/// per call (and can walk the chain); `moa` is a fan-out preset
+/// whose facade only an agent binds. Both stay static (upstream
+/// `_NOT_PROBED`).
+const FALLBACK_NOT_PROBED: &[&str] = &["auto", "moa"];
+
+/// Router meta-models answer under the model they picked, so the
+/// reported id proves nothing (upstream `_ROUTER_AUTO_MODEL`,
+/// `_ROUTER_PRESET_MARKER`).
+const FALLBACK_ROUTER_AUTO_MODEL: &str = "openrouter/auto";
+const FALLBACK_ROUTER_PRESET_MARKER: &str = "@preset/";
+
+/// Azure reports the base model, not the requested deployment, so
+/// the reported id proves nothing for these hosts (upstream
+/// `_AZURE_HOST_LABELS`, padded with dots so sovereign clouds
+/// match too).
+const FALLBACK_AZURE_HOST_LABELS: &[&str] = &[
+    ".openai.azure.",
+    ".services.ai.azure.",
+    ".cognitiveservices.azure.",
+];
+
+/// One fallback entry's live verdict (upstream `EntryCheck`).
+/// `ready` is the gate verdict: false only when a checked route
+/// failed. Rows this build cannot check (`unsupported`,
+/// `unverified`, `ready (static)`) keep `ready = true` with an
+/// honest `live_status` — never labeled a working route, never
+/// failing the gate for something unattempted.
+#[derive(Debug, Clone)]
+struct FallbackLiveRow {
+    entry: FallbackEntry,
+    configured: bool,
+    auth_ready: bool,
+    inference_ready: Option<bool>,
+    latency_ms: Option<u64>,
+    model_returned: String,
+    error_class: Option<String>,
+    error: String,
+    ready: bool,
+    live_status: String,
+}
+
+/// True when `returned` (the provider-reported model) is
+/// `requested` or a dated snapshot of it (upstream
+/// `answered_by_requested_model`). A namespace is compared when
+/// both ids carry one (`org-a/m` is not `org-b/m`); a router may
+/// drop the requested one (`anthropic/claude-x` answered as
+/// `claude-x`). A `:tag` the provider reports must equal the
+/// requested tag (`qwen3:8b` is not `qwen3:32b`); a router may drop
+/// it (`x/llama-3:free` answered as `llama-3`). Router meta-models
+/// (`openrouter/auto`, `@preset/…`) match vacuously: they answer
+/// under the model they picked, so the reported id proves nothing
+/// (upstream `_reported_model_is_evidence`). An empty `returned`
+/// counts as a match (upstream parity; the probe maps a missing
+/// report to `unverified` before this is reached).
+fn answered_by_requested_model(requested: &str, returned: &str) -> bool {
+    let lowered = requested.trim().to_ascii_lowercase();
+    if lowered.starts_with(FALLBACK_ROUTER_AUTO_MODEL)
+        || lowered.contains(FALLBACK_ROUTER_PRESET_MARKER)
+    {
+        return true;
+    }
+    if returned.is_empty() {
+        return true;
+    }
+    let (mut want, want_tag) = split_model_tag(&canonical_model_id(requested));
+    let (mut got, got_tag) = split_model_tag(&canonical_model_id(returned));
+    if !got_tag.is_empty() && got_tag != want_tag {
+        return false;
+    }
+    if !want.contains('/') || !got.contains('/') {
+        want = bare_model_id(&want);
+        got = bare_model_id(&got);
+    }
+    snapshot_model_matches(&want, &got)
+}
+
+/// Split `id` on its first `:` into (head, tag) (upstream
+/// `str.partition(":")`).
+fn split_model_tag(id: &str) -> (String, String) {
+    match id.split_once(':') {
+        Some((head, tag)) => (head.to_owned(), tag.to_owned()),
+        None => (id.to_owned(), String::new()),
+    }
+}
+
+/// Id after the last `/` (upstream `rsplit("/", 1)[-1]`).
+fn bare_model_id(id: &str) -> String {
+    id.rsplit('/').next().unwrap_or(id).to_owned()
+}
+
+/// Lowercased id with a Vertex publisher path folded to its
+/// publisher (`publishers/p/models/m` → `p/m`, with an optional
+/// `projects/…/locations/…/` prefix dropped first; upstream
+/// `_VERTEX_PUBLISHER_PATH`, whose optional prefix is likewise
+/// all-or-nothing).
+fn canonical_model_id(id: &str) -> String {
+    let mut rest = id.trim().to_ascii_lowercase();
+    if let Some(after_projects) = rest.strip_prefix("projects/") {
+        let mut parts = after_projects.splitn(4, '/');
+        let project = parts.next().unwrap_or("");
+        let locations = parts.next().unwrap_or("");
+        let location = parts.next().unwrap_or("");
+        if !project.is_empty()
+            && locations == "locations"
+            && !location.is_empty()
+            && let Some(tail) = parts.next()
+        {
+            rest = tail.to_owned();
+        }
+    }
+    if let Some(after_publishers) = rest.strip_prefix("publishers/") {
+        let mut parts = after_publishers.splitn(3, '/');
+        let publisher = parts.next().unwrap_or("");
+        let models = parts.next().unwrap_or("");
+        if !publisher.is_empty()
+            && models == "models"
+            && let Some(tail) = parts.next()
+        {
+            return format!("{publisher}/{tail}");
+        }
+    }
+    rest
+}
+
+/// True when `got` is `want` or `want` plus a dated-snapshot
+/// suffix (`-2024-08-06`, `-20240806`, `-2024`, `-latest`;
+/// upstream `_SNAPSHOT_SUFFIX` under `re.fullmatch`).
+fn snapshot_model_matches(want: &str, got: &str) -> bool {
+    let Some(rest) = got.strip_prefix(want) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if rest == "-latest" {
+        return true;
+    }
+    let digits = rest.strip_prefix('-').unwrap_or("");
+    let bytes = digits.as_bytes();
+    // `-YYYY` exactly.
+    if bytes.len() == 4 && bytes.iter().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // `-YYYY-?MM-?DD` exactly (byte-indexed: every split point
+    // verified ASCII first, so no char-boundary panic).
+    if bytes.len() < 4 || !bytes[..4].iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let tail = digits[4..].strip_prefix('-').unwrap_or(&digits[4..]);
+    let tail_bytes = tail.as_bytes();
+    if tail_bytes.len() < 2 || !tail_bytes[..2].iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let after_day = &tail[2..];
+    let day = after_day.strip_prefix('-').unwrap_or(after_day);
+    day.len() == 2 && day.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether a probe answer's reported model can prove which model
+/// answered. Router meta-models are exempted inside
+/// [`answered_by_requested_model`]; Azure endpoints report the
+/// base model rather than the requested deployment, so the
+/// reported id proves nothing there either (upstream
+/// `_reported_model_is_evidence`). Unlike upstream, local and
+/// private-network endpoints ARE evidence in this build: the Rust
+/// transports surface the provider's own envelope field on every
+/// wire (no adapter rebuilds it with the requested id), so the
+/// reported id is compared like any other — a loopback stub
+/// answering with the wrong model fails the probe.
+fn reported_model_is_evidence(base_url: &str) -> bool {
+    let lowered = base_url.trim().to_ascii_lowercase();
+    let host = lowered
+        .rsplit("://")
+        .next()
+        .unwrap_or("")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    let padded = format!(".{host}.");
+    !FALLBACK_AZURE_HOST_LABELS
+        .iter()
+        .any(|label| padded.contains(label))
+}
+
+/// Upstream result label for a probe transport failure (upstream
+/// `classify_api_error` reason values under the probe's `live_`
+/// prefix). HTTP statuses classify first; status-less drops map to
+/// the closest reason (`live_timeout`, `live_ssl_cert_verification`)
+/// or `live_unknown` when nothing matches.
+fn classify_live_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("http 401") || lower.contains("http 403") {
+        "live_auth"
+    } else if lower.contains("http 402") {
+        "live_billing"
+    } else if lower.contains("http 404") {
+        "live_model_not_found"
+    } else if lower.contains("http 429") {
+        "live_rate_limit"
+    } else if lower.contains("http 500") || lower.contains("http 502") {
+        "live_server_error"
+    } else if lower.contains("http 503") || lower.contains("http 529") {
+        "live_overloaded"
+    } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline")
+    {
+        "live_timeout"
+    } else if lower.contains("certificate") || lower.contains("tls handshake") {
+        "live_ssl_cert_verification"
+    } else {
+        "live_unknown"
+    }
+}
+
+/// Probe one statically valid entry on its own route (upstream
+/// `check_entry_live`): resolve the route the swap would build,
+/// bypass the pool ladder, send one minimal completion, and judge
+/// the answer (usable completion, reported model). Exactly one
+/// HTTP request per probed row (the transports do not retry); one
+/// row's failure never stops the chain.
+async fn probe_fallback_entry(
+    home: &Path,
+    secrets: &ProfileSecrets,
+    entry: &FallbackEntry,
+    primary_model: &str,
+) -> FallbackLiveRow {
+    let unprobed = |live_status: &str| FallbackLiveRow {
+        entry: entry.clone(),
+        configured: true,
+        auth_ready: true,
+        inference_ready: None,
+        latency_ms: None,
+        model_returned: String::new(),
+        error_class: None,
+        error: String::new(),
+        ready: true,
+        live_status: live_status.to_owned(),
+    };
+    if FALLBACK_NOT_PROBED.contains(&entry.provider.trim().to_ascii_lowercase().as_str()) {
+        return unprobed("ready (static)");
+    }
+    let route = match fallback_probe_transport(
+        &entry.provider,
+        &entry.model,
+        entry.base_url.as_deref(),
+        entry.api_key.as_deref(),
+        entry.key_env.as_deref(),
+        home,
+        secrets,
+        primary_model,
+    ) {
+        Ok(route) => route,
+        Err(FallbackProbeError::UnsupportedProvider(message))
+        | Err(FallbackProbeError::NoEndpoint(message)) => {
+            let mut row = unprobed("unsupported");
+            row.error = message;
+            return row;
+        }
+        Err(FallbackProbeError::NoCredential(message)) => {
+            let mut row = unprobed("auth");
+            row.auth_ready = false;
+            row.ready = false;
+            row.error_class = Some("auth".to_owned());
+            row.error = message;
+            return row;
+        }
+    };
+    let scrub = |text: &str| {
+        crate::doctor_scrub_live_error(text, std::slice::from_ref(&route.secret))
+            .chars()
+            .take(FALLBACK_LIVE_ERROR_CHARS)
+            .collect::<String>()
+    };
+    let mut request = hermes_llm::NormalizedRequest::new(
+        entry.model.clone(),
+        vec![json!({"role": "user", "content": FALLBACK_LIVE_PROMPT})],
+    );
+    request.max_tokens = Some(FALLBACK_LIVE_MAX_TOKENS);
+    // Provider latency, not transport construction (upstream times
+    // from just before the single create call).
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(FALLBACK_LIVE_TIMEOUT_SECS),
+        route.transport.complete_with_reported_model(&request),
+    )
+    .await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let failed = |error_class: &str, error: String| FallbackLiveRow {
+        entry: entry.clone(),
+        configured: true,
+        auth_ready: true,
+        inference_ready: Some(false),
+        latency_ms: Some(latency_ms),
+        model_returned: String::new(),
+        error_class: Some(error_class.to_owned()),
+        error,
+        ready: false,
+        live_status: error_class.to_owned(),
+    };
+    let (response, reported) = match outcome {
+        Err(_) => {
+            return failed(
+                "live_timeout",
+                format!("probe timed out after {FALLBACK_LIVE_TIMEOUT_SECS}s without an answer"),
+            );
+        }
+        Ok(Err(error)) => {
+            let message = error.to_string();
+            let class = match &error {
+                hermes_llm::TransportError::InvalidResponse(_) => "live_response",
+                _ => classify_live_error(&message),
+            };
+            return failed(class, scrub(&message));
+        }
+        Ok(Ok(answer)) => answer,
+    };
+    // Content (or a tool call) is the evidence a model ran, not the
+    // shape (upstream `_judge_answer`); an error-finished answer is
+    // no answer even with partial text.
+    let usable = (!response.text.trim().is_empty() || !response.tool_calls.is_empty())
+        && !matches!(response.finish_reason.as_deref(), Some("error"));
+    if !usable {
+        return failed(
+            "live_response",
+            "the provider answered without a usable completion".to_owned(),
+        );
+    }
+    let mut row = FallbackLiveRow {
+        entry: entry.clone(),
+        configured: true,
+        auth_ready: true,
+        inference_ready: Some(true),
+        latency_ms: Some(latency_ms),
+        model_returned: String::new(),
+        error_class: None,
+        error: String::new(),
+        ready: true,
+        live_status: "ready".to_owned(),
+    };
+    // Exempt reports prove nothing about which model answered
+    // (upstream `_reported_model_is_evidence`): the usable
+    // completion above is the verdict, with no reported id
+    // recorded.
+    if !reported_model_is_evidence(&route.base_url) {
+        return row;
+    }
+    let Some(reported) = reported else {
+        // Answered, but identity unverifiable: an honest status,
+        // not a working route — and not a checked failure either.
+        row.inference_ready = None;
+        row.live_status = "unverified".to_owned();
+        row.error =
+            "the provider answered but reported no model; the answering model is unverified"
+                .to_owned();
+        return row;
+    };
+    row.model_returned = reported.clone();
+    if !answered_by_requested_model(&entry.model, &reported) {
+        row.inference_ready = Some(false);
+        row.ready = false;
+        row.error_class = Some("model_mismatch".to_owned());
+        row.live_status = "model_mismatch".to_owned();
+        row.error = scrub(&format!(
+            "requested {:?} but {reported:?} answered",
+            entry.model
+        ));
+    }
+    row
+}
+
+/// Static chain checks plus one live probe per statically valid
+/// row, in chain order (upstream `run_checks` with `live`): rows
+/// are independent — one row's failure never stops the chain.
+/// Returns `(rows, dropped)`; an unreadable config yields no rows
+/// (callers report the read error themselves, as the static check
+/// does). No probe runs during ordinary list/check: only
+/// [`fallback_check_live`] calls this.
+async fn probe_fallback_chain(
+    home: &Path,
+    secrets: &ProfileSecrets,
+) -> (Vec<FallbackLiveRow>, Vec<String>) {
+    let doc = match read_config(home) {
+        Ok(doc) => doc,
+        Err(_) => return (Vec::new(), Vec::new()),
+    };
+    let (chain, dropped) = read_fallback_chain(&doc);
+    let primary_model = primary_entry(&doc)
+        .map(|entry| entry.model)
+        .unwrap_or_default();
+    let mut rows = Vec::with_capacity(chain.len());
+    for entry in &chain {
+        rows.push(probe_fallback_entry(home, secrets, entry, &primary_model).await);
+    }
+    (rows, dropped)
+}
+
+/// Render the live report: the static report's shape with each
+/// row's live verdict (upstream `cmd_fallback_check` live output).
+/// JSON keeps the static `entries`/`dropped` fields; each entry
+/// gains its live status and reason plus the probe observations
+/// (`latency_ms`, `model_returned`).
+fn render_fallback_live_report(
+    out: &mut dyn Write,
+    rows: &[FallbackLiveRow],
+    dropped: &[String],
+    as_json: bool,
+) -> std::io::Result<()> {
+    if as_json {
+        let entries: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "provider": row.entry.provider,
+                    "model": row.entry.model,
+                    "base_url": row.entry.base_url,
+                    "configured": row.configured,
+                    "status": "ready (static)",
+                    "ready": row.ready,
+                    "auth_ready": row.auth_ready,
+                    "inference_ready": row.inference_ready,
+                    "live_status": row.live_status,
+                    "latency_ms": row.latency_ms,
+                    "model_returned": row.model_returned,
+                    "error_class": row.error_class,
+                    "error": row.error,
+                })
+            })
+            .collect();
+        let ready = rows.iter().all(|row| row.ready);
+        writeln!(
+            out,
+            "{}",
+            json!({
+                "live": true,
+                "ready": ready,
+                "entries": entries,
+                "dropped": dropped,
+            })
+        )?;
+        return Ok(());
+    }
+    for row in rows {
+        writeln!(out, "  {}  {}", row.live_status, row.entry.describe())?;
+        if !row.error.is_empty() {
+            writeln!(out, "     {}", clean_picker_text(&row.error))?;
+        }
+    }
+    for line in dropped {
+        writeln!(out, "  unusable  {line}")?;
+    }
+    if rows.is_empty() && dropped.is_empty() {
+        writeln!(out, "  No fallback providers configured.")?;
+    }
+    Ok(())
+}
+
+/// `hermes fallback check --live`: reuse the static chain checks,
+/// probe each statically valid row on its own route, and report
+/// with live verdicts. Returns nonzero when any checked route
+/// fails (dropped entries fail as in the static check).
+async fn fallback_check_live(home: &Path, secrets: &ProfileSecrets, as_json: bool) -> ExitCode {
+    if let Err(e) = read_config(home) {
+        eprintln!("Cannot read configuration: {e}. Nothing was changed.");
+        return fail();
+    }
+    let (rows, dropped) = probe_fallback_chain(home, secrets).await;
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    if render_fallback_live_report(&mut output, &rows, &dropped, as_json).is_err() {
+        return fail();
+    }
+    if dropped.is_empty() && rows.iter().all(|row| row.ready) {
+        ok()
+    } else {
+        fail()
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -3318,8 +3852,8 @@ mod tests {
         assert!(err.contains("unauthorized bot***"), "{err}");
     }
 
-    #[test]
-    fn fallback_add_list_remove_clear_persistence() {
+    #[tokio::test]
+    async fn fallback_add_list_remove_clear_persistence() {
         let home = tempfile::TempDir::new().expect("tempdir");
         std::fs::write(
             home.path().join("config.yaml"),
@@ -3338,7 +3872,8 @@ mod tests {
                 &words(&["add", "google", "gemini-2.5"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after add");
@@ -3356,7 +3891,8 @@ mod tests {
                 &words(&["add", "google", "gemini-2.5"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after dup");
@@ -3368,7 +3904,8 @@ mod tests {
                 &words(&["add", "openai", "gpt-main"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after primary");
@@ -3379,7 +3916,8 @@ mod tests {
                 &words(&["remove", "1"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after remove");
@@ -3404,7 +3942,8 @@ mod tests {
                 &words(&["clear", "--yes"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::SUCCESS
         );
         let doc = read_config(home.path()).expect("read after clear");
@@ -3414,13 +3953,14 @@ mod tests {
                 &words(&["list"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::SUCCESS
         );
     }
 
-    #[test]
-    fn fallback_check_flags_dropped_entries() {
+    #[tokio::test]
+    async fn fallback_check_flags_dropped_entries() {
         let home = tempfile::TempDir::new().expect("tempdir");
         std::fs::write(
             home.path().join("config.yaml"),
@@ -3432,7 +3972,8 @@ mod tests {
                 &words(&["check"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::FAILURE
         );
         assert_eq!(
@@ -3440,8 +3981,212 @@ mod tests {
                 &words(&["check", "--live"]),
                 home.path(),
                 &secrets_for(home.path(), &[])
-            ),
+            )
+            .await,
             ExitCode::FAILURE
+        );
+    }
+
+    /// OpenAI-shaped loopback stub: serves `rounds` single
+    /// chat-completions responses reporting `model`, returns the
+    /// concatenated raw requests for assertions.
+    fn chat_stub_server(
+        model: &'static str,
+        rounds: usize,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let mut got = String::new();
+            for _ in 0..rounds {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let mut one = String::new();
+                loop {
+                    let n = stream.read(&mut buf).expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    one.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if one.contains("\r\n\r\n") {
+                        let head_end = one.find("\r\n\r\n").expect("head") + 4;
+                        let len: usize = one[..head_end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if one.len() >= head_end + len {
+                            break;
+                        }
+                    }
+                }
+                let body = serde_json::json!({
+                    "id": "chatcmpl-probe",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .expect("write");
+                got.push_str(&one);
+            }
+            got
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn fallback_live_checks_each_endpoint() {
+        // F2 RED: two loopback servers, one answering with the requested
+        // model and one with a different model. Both get hit, exactly one
+        // row fails, the exit is nonzero, and the credential sentinel
+        // appears nowhere in the rendered report.
+        let (addr_ok, server_ok) = chat_stub_server("probe-model-a", 2);
+        let (addr_bad, server_bad) = chat_stub_server("wrong-model", 2);
+        let home = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            format!(
+                "fallback_providers:\n  - provider: openai\n    model: probe-model-a\n    base_url: http://{addr_ok}\n  - provider: openai\n    model: probe-model-b\n    base_url: http://{addr_bad}\n"
+            ),
+        )
+        .expect("seed");
+        let secrets = secrets_for(home.path(), &[("OPENAI_API_KEY", "sentinel-credential-9")]);
+        let (rows, dropped) = probe_fallback_chain(home.path(), &secrets).await;
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].inference_ready, Some(true));
+        assert_eq!(rows[1].inference_ready, Some(false));
+        assert_eq!(rows[1].error_class.as_deref(), Some("model_mismatch"));
+        assert_eq!(
+            fallback_check_live(home.path(), &secrets, false).await,
+            ExitCode::FAILURE
+        );
+        // Two requests per endpoint (probe round + check round), each a
+        // chat-completions POST for the entry's own model.
+        for (server, want) in [(server_ok, "probe-model-a"), (server_bad, "probe-model-b")] {
+            let requests = server.join().expect("server done");
+            assert_eq!(
+                requests.match_indices("POST /chat/completions").count(),
+                2,
+                "{requests}"
+            );
+            assert!(requests.contains(want), "{requests}");
+        }
+        let mut rendered = Vec::new();
+        render_fallback_live_report(&mut rendered, &rows, &dropped, false).expect("render");
+        let text = String::from_utf8(rendered).expect("utf8");
+        assert!(!text.contains("sentinel-credential-9"), "{text}");
+    }
+
+    #[test]
+    fn fallback_live_alias_rules_match_snapshots_routers_and_tags() {
+        // Exact and case-insensitive matches.
+        assert!(answered_by_requested_model("gpt-4o", "gpt-4o"));
+        assert!(answered_by_requested_model("GPT-4o", "gpt-4o"));
+        // Dated snapshots and -latest pointers.
+        assert!(answered_by_requested_model("gpt-4o", "gpt-4o-2024-08-06"));
+        assert!(answered_by_requested_model("gpt-4o", "gpt-4o-20240806"));
+        assert!(answered_by_requested_model(
+            "claude-sonnet-4",
+            "claude-sonnet-4-20250514"
+        ));
+        assert!(answered_by_requested_model("gpt-4o", "gpt-4o-latest"));
+        // Another model is another model.
+        assert!(!answered_by_requested_model("gpt-4o", "gpt-4o-mini"));
+        assert!(!answered_by_requested_model("probe-model-b", "wrong-model"));
+        // Namespaces compare when both carry one; a router may drop it.
+        assert!(!answered_by_requested_model("org-a/m", "org-b/m"));
+        assert!(answered_by_requested_model("org-a/m", "org-a/m-2024-01-01"));
+        assert!(answered_by_requested_model(
+            "anthropic/claude-x",
+            "claude-x"
+        ));
+        // A reported tag must match; a router may drop it.
+        assert!(!answered_by_requested_model("qwen3:8b", "qwen3:32b"));
+        assert!(answered_by_requested_model("qwen3:8b", "qwen3:8b"));
+        assert!(answered_by_requested_model("x/llama-3:free", "llama-3"));
+        // Router meta-models match vacuously.
+        assert!(answered_by_requested_model(
+            "openrouter/auto",
+            "anything-at-all"
+        ));
+        assert!(answered_by_requested_model("[m]@preset/slug", "other"));
+        // Vertex publisher paths fold to the publisher.
+        assert!(answered_by_requested_model(
+            "projects/p/locations/l/publishers/google/models/gemini-2.0",
+            "google/gemini-2.0"
+        ));
+    }
+
+    #[tokio::test]
+    async fn fallback_live_unprobed_rows_keep_honest_status() {
+        // auto stays static, bedrock has no Rust wire, and the
+        // keyless OpenAI row fails auth. Nothing here sends a
+        // request (no servers exist); the keyless row still fails
+        // the gate.
+        let home = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "fallback_providers:\n  - provider: auto\n    model: whatever\n  - provider: bedrock\n    model: amazon.nova\n  - provider: openai\n    model: no-key-model\n",
+        )
+        .expect("seed");
+        let secrets = secrets_for(home.path(), &[]);
+        let (rows, dropped) = probe_fallback_chain(home.path(), &secrets).await;
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].live_status, "ready (static)");
+        assert!(rows[0].ready);
+        assert_eq!(rows[1].live_status, "unsupported");
+        assert!(rows[1].ready);
+        assert!(rows[1].error.contains("bedrock"), "{}", rows[1].error);
+        assert_eq!(rows[2].live_status, "auth");
+        assert!(!rows[2].ready);
+        assert_eq!(rows[2].error_class.as_deref(), Some("auth"));
+        assert_eq!(
+            fallback_check_live(home.path(), &secrets, true).await,
+            ExitCode::FAILURE
+        );
+        // JSON keeps the static fields and carries the live
+        // verdict per row.
+        let mut rendered = Vec::new();
+        render_fallback_live_report(&mut rendered, &rows, &dropped, true).expect("render");
+        let payload: serde_json::Value = serde_json::from_slice(&rendered).expect("json");
+        assert_eq!(payload["live"], serde_json::json!(true));
+        assert_eq!(payload["ready"], serde_json::json!(false));
+        assert_eq!(
+            payload["entries"][0]["status"],
+            serde_json::json!("ready (static)")
+        );
+        assert_eq!(
+            payload["entries"][1]["live_status"],
+            serde_json::json!("unsupported")
+        );
+        assert_eq!(
+            payload["entries"][2]["live_status"],
+            serde_json::json!("auth")
+        );
+        assert!(
+            payload["entries"][2]["error"]
+                .as_str()
+                .unwrap()
+                .contains("OPENAI_API_KEY"),
+            "{payload}"
         );
     }
 

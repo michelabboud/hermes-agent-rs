@@ -245,6 +245,20 @@ pub trait Transport: Send + Sync {
         self.complete(req).await
     }
 
+    /// Run one non-streaming request and also report the model name
+    /// the provider put in its response envelope (`None` when the
+    /// transport has no provider-reported name to surface). The
+    /// default delegates to `complete` and reports nothing;
+    /// transports that parse a JSON envelope override it. Live
+    /// fallback probes use it to detect silent model substitution:
+    /// a transport answering with a different model must not pass.
+    async fn complete_with_reported_model(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<(NormalizedResponse, Option<String>), TransportError> {
+        Ok((self.complete(req).await?, None))
+    }
+
     /// Run one streaming request and collect every normalized event in
     /// order, ending with exactly one [`NormalizedEvent::Finish`].
     async fn stream(&self, req: &NormalizedRequest)

@@ -509,6 +509,46 @@ impl CodexTransport {
         }
         Ok(request)
     }
+
+    /// One non-streaming request plus the provider-reported model
+    /// from the Responses envelope (`None` when the envelope carries
+    /// no usable `model` field). Single-shot HTTP with no retry.
+    async fn complete_reported(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<(NormalizedResponse, Option<String>), TransportError> {
+        let (body, aliases) = self.build_wire(req, false)?;
+        let model = observer.map(|_| body["model"].as_str().unwrap_or_default().to_owned());
+        let resp = self
+            .post(body)?
+            .send()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = crate::client::error_body(resp, self.config.api_key.as_ref()).await;
+            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| TransportError::Transport(e.to_string()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
+        let reported = value
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned);
+        let response = self.parse_response(
+            model.as_deref().unwrap_or_default(),
+            &value,
+            &aliases,
+            observer,
+        )?;
+        Ok((response, reported))
+    }
 }
 
 /// Chat-era models and their fine-tunes reject the whole reasoning object.
@@ -1489,30 +1529,14 @@ impl Transport for CodexTransport {
         req: &NormalizedRequest,
         observer: Option<&dyn EventObserver>,
     ) -> Result<NormalizedResponse, TransportError> {
-        let (body, aliases) = self.build_wire(req, false)?;
-        let model = observer.map(|_| body["model"].as_str().unwrap_or_default().to_owned());
-        let resp = self
-            .post(body)?
-            .send()
-            .await
-            .map_err(|e| TransportError::Transport(e.to_string()))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let detail = crate::client::error_body(resp, self.config.api_key.as_ref()).await;
-            return Err(TransportError::Provider(format!("HTTP {status}: {detail}")));
-        }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| TransportError::Transport(e.to_string()))?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|e| TransportError::InvalidResponse(format!("non-JSON response body: {e}")))?;
-        self.parse_response(
-            model.as_deref().unwrap_or_default(),
-            &value,
-            &aliases,
-            observer,
-        )
+        Ok(self.complete_reported(req, observer).await?.0)
+    }
+
+    async fn complete_with_reported_model(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<(NormalizedResponse, Option<String>), TransportError> {
+        self.complete_reported(req, None).await
     }
 
     async fn stream(

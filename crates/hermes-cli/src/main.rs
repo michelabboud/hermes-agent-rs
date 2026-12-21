@@ -14515,7 +14515,7 @@ fn doctor_fix(paths: &EffectivePaths) -> bool {
 /// embed credential-bearing request URLs verbatim. Truncation
 /// happens AFTER scrubbing (caller's job) so a secret straddling
 /// the old 200-char cut can never leak partial or survive whole.
-fn doctor_scrub_live_error(text: &str, secret_values: &[String]) -> String {
+pub(crate) fn doctor_scrub_live_error(text: &str, secret_values: &[String]) -> String {
     let mut out = text.to_owned();
     for secret in secret_values {
         let secret = secret.trim();

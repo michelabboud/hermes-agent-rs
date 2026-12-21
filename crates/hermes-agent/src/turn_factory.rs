@@ -3928,6 +3928,159 @@ fn append_fallback_rungs(
     fallbacks
 }
 
+/// One fallback-chain entry's live-probe route: the same (wire,
+/// credential, endpoint) triple a turn rung would use for the entry
+/// ([`append_fallback_rungs`]), minus the pool ladder — a working
+/// primary gives no evidence about a failing fallback, so the
+/// `--live` probe dials each entry's own route directly. The probe
+/// resolves an inline `api_key`, `key_env`, or the wire's profile
+/// credential; pooled `auth.json` rows are out of scope (the probe
+/// bypasses ladders by design) and report the entry as
+/// credential-less. `secret` travels only to the error scrubber —
+/// it is never printed or logged.
+pub struct FallbackProbeRoute {
+    pub transport: Arc<dyn Transport>,
+    pub base_url: String,
+    pub secret: String,
+}
+
+/// Why a fallback entry has no probeable route. Messages name
+/// providers, env vars, and files only — never secret values.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FallbackProbeError {
+    /// The provider names no wire this build routes.
+    UnsupportedProvider(String),
+    /// The route resolved but no credential backs it.
+    NoCredential(String),
+    /// No provider-correct endpoint exists for the route.
+    NoEndpoint(String),
+}
+
+impl std::fmt::Display for FallbackProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FallbackProbeError::UnsupportedProvider(message)
+            | FallbackProbeError::NoCredential(message)
+            | FallbackProbeError::NoEndpoint(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// Resolve one fallback entry's probe route (see
+/// [`FallbackProbeRoute`]). `provider`/`model`/`base_url`/`api_key`/`key_env`
+/// are the entry's raw config values (`${VAR}`-expanded here, as in
+/// [`fallback_chain_at`]); `primary_model` is the profile's default
+/// model, whose resolved turn base the entry inherits only on
+/// same-wire continuation (see [`fallback_base_for`]). A primary
+/// that does not resolve (e.g. an unknown configured provider)
+/// simply disables continuation: the entry stands on its own base
+/// or the wire default instead of inheriting a guess.
+#[allow(clippy::too_many_arguments)]
+pub fn fallback_probe_transport(
+    provider: &str,
+    model: &str,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+    key_env: Option<&str>,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    primary_model: &str,
+) -> Result<FallbackProbeRoute, FallbackProbeError> {
+    let wire = match named_chat_wire(Some(provider)) {
+        Ok(Some(wire)) => wire,
+        Ok(None) => {
+            return Err(FallbackProbeError::UnsupportedProvider(format!(
+                "provider '{provider}' does not name a supported wire \
+                 (supported: openai, anthropic, openai-codex)"
+            )));
+        }
+        Err(message) => return Err(FallbackProbeError::UnsupportedProvider(message)),
+    };
+    let lookup = |name: &str| {
+        secrets
+            .get(name)
+            .map(str::to_owned)
+            .or_else(|| std::env::var(name).ok())
+    };
+    let expand = |s: &str| hermes_config::expand_env_in_str(s, &lookup);
+    let clean = |s: &str| {
+        let expanded = expand(s);
+        let trimmed = expanded.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let explicit_key = api_key.and_then(&clean).or_else(|| {
+        let var = key_env.and_then(clean)?;
+        secrets
+            .get(&var)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+    });
+    // Same-wire primary continuation, as a real turn would apply;
+    // without a resolvable primary the entry stands on its own
+    // base (or the wire default) instead of inheriting a guess.
+    let primary = chat_route_at(primary_model, profile_home, secrets, None).ok();
+    let base = match primary.as_ref() {
+        Some(route) => fallback_base_for(wire, base_url, None, route.wire, &route.base_url),
+        None => fallback_base_for(wire, base_url, None, wire, ""),
+    };
+    let Some(base) = base else {
+        return Err(FallbackProbeError::NoEndpoint(format!(
+            "{provider}/{model}: no provider-correct endpoint configured for this provider"
+        )));
+    };
+    let codex_oauth = wire == JudgeWire::Codex && explicit_key.is_none();
+    let secret = explicit_key.or_else(|| {
+        if codex_oauth && !is_official_codex_base_url(&base) {
+            return None;
+        }
+        resolve_judge_key(wire, "", profile_home, secrets)
+    });
+    let Some(secret) = secret else {
+        let reason = match wire {
+            JudgeWire::Codex if !is_official_codex_base_url(&base) => {
+                "a Codex relay requires its own explicitly configured API key".to_owned()
+            }
+            JudgeWire::OpenAi => format!(
+                "no LLM API key configured: set OPENAI_API_KEY (or HERMES_LLM_API_KEY) \
+                 in {} or your shell environment to probe {provider}/{model}",
+                profile_home.join(".env").display()
+            ),
+            JudgeWire::Anthropic => format!(
+                "no Anthropic API key configured: set ANTHROPIC_API_KEY \
+                 (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) in {} \
+                 or your shell environment to probe {provider}/{model}",
+                profile_home.join(".env").display()
+            ),
+            JudgeWire::Codex => format!(
+                "no Codex OAuth token configured: sign in so {} holds \
+                 providers.openai-codex tokens to probe {provider}/{model}",
+                profile_home.join("auth.json").display()
+            ),
+        };
+        return Err(FallbackProbeError::NoCredential(reason));
+    };
+    // Codex rungs ride make_codex_transport with the rung's own
+    // OAuth/relay flag, exactly as append_fallback_rungs builds
+    // them; other wires ride the shared judge constructor.
+    let transport = if wire == JudgeWire::Codex {
+        make_codex_transport(
+            base.clone(),
+            secret.clone(),
+            model,
+            profile_home,
+            codex_oauth,
+        )
+    } else {
+        make_judge_transport(wire, base.clone(), secret.clone(), model, profile_home)
+    };
+    Ok(FallbackProbeRoute {
+        transport,
+        base_url: base,
+        secret,
+    })
+}
+
 /// Real chat transport for the resolved provider wire when a
 /// provider key is configured (from the profile's
 /// [`ProfileSecrets`] snapshot: captured process env over the
