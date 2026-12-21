@@ -31,6 +31,7 @@ use std::process::ExitCode;
 
 use crate::tui::{ConfigEdit, try_update_profile_config};
 use hermes_agent::turn_factory::{FallbackProbeError, ProfileSecrets, fallback_probe_transport};
+use hermes_lsp::install_catalog::{self, InstallEnv};
 use serde_json::{Value, json};
 
 fn ok() -> ExitCode {
@@ -3980,19 +3981,158 @@ fn path_lookup(binary: &str) -> Option<PathBuf> {
     None
 }
 
-fn lsp_resolve(server_id: &str, cfg: &Value) -> Option<PathBuf> {
+/// server_id → install-recipe key, where the two differ
+/// (upstream `_RECIPE_ALIASES`).
+fn recipe_key_for(server_id: &str) -> &str {
+    match server_id {
+        "vue-language-server" => "@vue/language-server",
+        "astro-language-server" => "@astrojs/language-server",
+        "dockerfile-ls" => "dockerfile-language-server-nodejs",
+        "typescript" => "typescript-language-server",
+        other => other,
+    }
+}
+
+/// install-recipe key → display server_id (the inverse of
+/// [`recipe_key_for`]).
+fn server_id_for_recipe(recipe_id: &str) -> &str {
+    match recipe_id {
+        "@vue/language-server" => "vue-language-server",
+        "@astrojs/language-server" => "astro-language-server",
+        "dockerfile-language-server-nodejs" => "dockerfile-ls",
+        "typescript-language-server" => "typescript",
+        other => other,
+    }
+}
+
+/// Build the install environment for `home`: the split process
+/// PATH plus the configured Node package manager
+/// (`lsp.package_manager`, npm default; unknown values fail
+/// closed so a typo never silently runs another manager).
+fn lsp_install_env(home: &Path, doc: &Value) -> InstallEnv {
+    let path_dirs = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let configured = doc
+        .get("lsp")
+        .and_then(|l| l.get("package_manager"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let node_pm = match configured {
+        None => Some(install_catalog::NodePm::Npm),
+        Some(value) => install_catalog::parse_node_pm(value),
+    };
+    InstallEnv {
+        profile_home: home.to_owned(),
+        path_dirs,
+        node_pm,
+    }
+}
+
+fn lsp_resolve(home: &Path, server_id: &str, cfg: &Value) -> Option<PathBuf> {
     let configured = cfg
         .get("command")
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
-    path_lookup(configured.unwrap_or(server_id))
+    // A config command override keeps its existing meaning:
+    // resolve it on PATH, with no recipe fallback.
+    if let Some(command) = configured {
+        return path_lookup(command);
+    }
+    // Managed installs: the recipe binary in the staging dir,
+    // then on PATH (probing needs no package manager).
+    let env = lsp_install_env(home, &Value::Null);
+    let pkg = recipe_key_for(server_id);
+    if let Some(recipe) = install_catalog::install_recipe(pkg)
+        && let Some(staged) = install_catalog::existing_binary(&env, recipe.binary)
+    {
+        return Some(staged);
+    }
+    path_lookup(server_id)
 }
 
-fn lsp_unavailable(verb: &str, reason: &str) -> ExitCode {
-    eprintln!("hermes lsp {verb}: not available in this build: {reason}. Nothing was changed.");
-    fail()
+/// `hermes lsp install <server>` over injected streams (upstream
+/// `_cmd_install`): exact skip/progress/success/failure lines.
+fn lsp_install_with_env<W1: Write, W2: Write>(
+    server_id: &str,
+    env: &InstallEnv,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let pkg = recipe_key_for(server_id);
+    if install_catalog::detect_status(env, pkg) == "installed" {
+        let _ = writeln!(out, "{server_id} already installed");
+        return ok();
+    }
+    let _ = writeln!(out, "installing {server_id} (pkg={pkg}) ...");
+    let _ = out.flush();
+    match install_catalog::try_install(env, pkg) {
+        Some(path) => {
+            let _ = writeln!(out, "installed: {}", path.display());
+            ok()
+        }
+        None => {
+            let manual = install_catalog::install_recipe(pkg)
+                .is_some_and(|r| r.strategy == install_catalog::InstallStrategy::Manual);
+            if manual {
+                let _ = writeln!(
+                    err,
+                    "{server_id}: this server requires a manual install. See documentation."
+                );
+            } else {
+                let _ = writeln!(err, "{server_id}: install failed (see logs).");
+            }
+            fail()
+        }
+    }
+}
+
+/// `hermes lsp install-all [--include-manual]` over an injected
+/// stream (upstream `_cmd_install_all`): per-package progress,
+/// partial failures aggregate to exit 1.
+fn lsp_install_all_with_env<W: Write>(
+    include_manual: bool,
+    env: &InstallEnv,
+    out: &mut W,
+) -> ExitCode {
+    let mut rc = ok();
+    for recipe in install_catalog::install_recipes() {
+        if recipe.strategy == install_catalog::InstallStrategy::Manual && !include_manual {
+            continue;
+        }
+        let server_id = server_id_for_recipe(recipe.id);
+        if install_catalog::detect_status(env, recipe.id) == "installed" {
+            let _ = writeln!(out, "  {server_id:<24} already installed");
+            continue;
+        }
+        let _ = write!(out, "  installing {server_id} (pkg={}) ... ", recipe.id);
+        let _ = out.flush();
+        match install_catalog::try_install(env, recipe.id) {
+            Some(path) => {
+                let _ = writeln!(out, "ok ({})", path.display());
+            }
+            None => {
+                let _ = writeln!(out, "FAILED");
+                rc = fail();
+            }
+        }
+    }
+    rc
+}
+
+/// `hermes lsp restart`: this build owns no in-process clients
+/// (diagnostics spawn per edit), so there is nothing to close;
+/// the next edit starts a new client. No kill-by-name and no
+/// foreign daemon signal, ever.
+fn lsp_restart<W: Write>(out: &mut W) -> ExitCode {
+    let _ = writeln!(
+        out,
+        "No persistent LSP clients. Next edit starts a new client."
+    );
+    ok()
 }
 
 fn run_lsp(args: &[String], home: &Path) -> ExitCode {
@@ -4018,7 +4158,7 @@ fn run_lsp(args: &[String], home: &Path) -> ExitCode {
             let servers = lsp_servers(&doc);
             let empty = Value::Object(serde_json::Map::new());
             let cfg = servers.get(server_id).unwrap_or(&empty);
-            match lsp_resolve(server_id, cfg) {
+            match lsp_resolve(home, server_id, cfg) {
                 Some(path) => {
                     println!("{}", path.display());
                     ok()
@@ -4082,21 +4222,34 @@ fn run_lsp(args: &[String], home: &Path) -> ExitCode {
                 }
             }
         }
-        "install" => lsp_unavailable(
-            "install",
-            "server-binary installation (npm/pip/go recipes into <profile>/lsp/bin) is not \
-             wired in this build; configure `lsp.servers.<id>.command` or put the binary on PATH",
-        ),
-        "install-all" => lsp_unavailable(
-            "install-all",
-            "server-binary installation is not wired in this build; configure \
-             `lsp.servers.<id>.command` or put the binaries on PATH",
-        ),
-        "restart" => lsp_unavailable(
-            "restart",
-            "there is no long-lived LSP service process to restart in this build \
-             (diagnostics spawn per edit)",
-        ),
+        "install" => {
+            let Some(server_id) = rest.iter().find(|a| !a.starts_with('-')) else {
+                eprintln!("Usage: hermes lsp install <server>");
+                return fail();
+            };
+            // Config only supplies the Node package manager; an
+            // unreadable config falls back to npm (upstream
+            // `_node_package_manager`), never fails the install.
+            let doc = read_config(home).unwrap_or(Value::Null);
+            let env = lsp_install_env(home, &doc);
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let stderr = std::io::stderr();
+            let mut err = stderr.lock();
+            lsp_install_with_env(server_id, &env, &mut out, &mut err)
+        }
+        "install-all" => {
+            let doc = read_config(home).unwrap_or(Value::Null);
+            let env = lsp_install_env(home, &doc);
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            lsp_install_all_with_env(rest.iter().any(|a| a == "--include-manual"), &env, &mut out)
+        }
+        "restart" => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            lsp_restart(&mut out)
+        }
         other => {
             eprintln!("unknown lsp subcommand: {other}");
             ExitCode::from(2)
@@ -4117,7 +4270,7 @@ fn lsp_status(home: &Path, as_json: bool) -> ExitCode {
     let rows: Vec<Value> = servers
         .iter()
         .map(|(id, cfg)| {
-            let resolved = lsp_resolve(id, cfg);
+            let resolved = lsp_resolve(home, id, cfg);
             json!({
                 "server_id": id,
                 "disabled": lsp_server_disabled(cfg),
@@ -4174,7 +4327,7 @@ fn lsp_list(home: &Path, installed_only: bool) -> ExitCode {
     for (id, cfg) in &servers {
         let status = if lsp_server_disabled(cfg) {
             "disabled"
-        } else if lsp_resolve(id, cfg).is_some() {
+        } else if lsp_resolve(home, id, cfg).is_some() {
             "installed"
         } else {
             "missing"
@@ -5600,14 +5753,217 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false)
         );
-        // Install/restart are named refusals in this build.
+        // Restart reports the per-edit client model; a bare
+        // `install` is a usage error. Live install paths are
+        // covered hermetically below (a real `install` here
+        // would spawn the machine's toolchain).
         assert_eq!(
-            run_lsp(&words(&["install", "pyright"]), home.path()),
+            run_lsp(&words(&["install"]), home.path()),
             ExitCode::FAILURE
         );
         assert_eq!(
             run_lsp(&words(&["restart"]), home.path()),
+            ExitCode::SUCCESS
+        );
+    }
+
+    fn lsp_hermetic_env(
+        home: &Path,
+        path_dirs: Vec<PathBuf>,
+    ) -> hermes_lsp::install_catalog::InstallEnv {
+        hermes_lsp::install_catalog::InstallEnv {
+            profile_home: home.to_owned(),
+            path_dirs,
+            node_pm: Some(hermes_lsp::install_catalog::NodePm::Npm),
+        }
+    }
+
+    fn write_lsp_executable(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("lsp fixture dirs");
+        }
+        std::fs::write(path, body).expect("lsp fixture write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("lsp fixture chmod");
+        }
+    }
+
+    #[test]
+    fn lsp_install_skips_existing_and_reports_manual() {
+        let home = tempfile::TempDir::new().expect("home");
+        let staged = home
+            .path()
+            .join("lsp")
+            .join("bin")
+            .join("pyright-langserver");
+        write_lsp_executable(&staged, "#!/bin/sh\n");
+        // Empty path dirs: any spawn attempt would fail, so
+        // SUCCESS proves the staged binary short-circuited.
+        let env = lsp_hermetic_env(home.path(), Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            lsp_install_with_env("pyright", &env, &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("pyright already installed"), "{text}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            lsp_install_with_env("rust-analyzer", &env, &mut out, &mut err),
             ExitCode::FAILURE
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("installing rust-analyzer (pkg=rust-analyzer) ..."),
+            "{text}"
+        );
+        let text = String::from_utf8(err).expect("utf8");
+        assert!(
+            text.contains(
+                "rust-analyzer: this server requires a manual install. See documentation."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn lsp_install_maps_server_id_to_recipe_pkg() {
+        // Alias mapping without spawning: empty path dirs fail
+        // the tool lookup, but the progress line proves the
+        // recipe key used.
+        let home = tempfile::TempDir::new().expect("home");
+        let env = lsp_hermetic_env(home.path(), Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            lsp_install_with_env("typescript", &env, &mut out, &mut err),
+            ExitCode::FAILURE
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("installing typescript (pkg=typescript-language-server) ..."),
+            "{text}"
+        );
+        let text = String::from_utf8(err).expect("utf8");
+        assert!(
+            text.contains("typescript: install failed (see logs)."),
+            "{text}"
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            lsp_install_with_env("no-such-server-xyz", &env, &mut out, &mut err),
+            ExitCode::FAILURE
+        );
+        let text = String::from_utf8(err).expect("utf8");
+        assert!(
+            text.contains("no-such-server-xyz: install failed (see logs)."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn lsp_install_env_parses_package_manager() {
+        let home = tempfile::TempDir::new().expect("home");
+        let doc: Value = serde_json::from_str(r#"{"lsp": {"package_manager": "pnpm"}}"#).unwrap();
+        assert_eq!(
+            lsp_install_env(home.path(), &doc).node_pm,
+            Some(hermes_lsp::install_catalog::NodePm::Pnpm)
+        );
+        let doc: Value =
+            serde_json::from_str(r#"{"lsp": {"package_manager": "bundled-typo"}}"#).unwrap();
+        assert_eq!(lsp_install_env(home.path(), &doc).node_pm, None);
+        assert_eq!(
+            lsp_install_env(home.path(), &Value::Null).node_pm,
+            Some(hermes_lsp::install_catalog::NodePm::Npm)
+        );
+    }
+
+    #[test]
+    fn lsp_restart_reports_no_persistent_clients() {
+        let mut out = Vec::new();
+        assert_eq!(lsp_restart(&mut out), ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("No persistent LSP clients. Next edit starts a new client."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn lsp_which_finds_managed_binary() {
+        let home = tempfile::TempDir::new().expect("home");
+        let staged = home
+            .path()
+            .join("lsp")
+            .join("bin")
+            .join("pyright-langserver");
+        write_lsp_executable(&staged, "#!/bin/sh\n");
+        assert_eq!(
+            run_lsp(&words(&["which", "pyright"]), home.path()),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_lsp(&words(&["which", "no-such-server-xyz"]), home.path()),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsp_install_all_reports_partial_failure() {
+        let home = tempfile::TempDir::new().expect("home");
+        let tools = home.path().join("tools");
+        let npm_bins = [
+            "pyright-langserver",
+            "tsrs",
+            "typescript-language-server",
+            "vue-language-server",
+            "svelteserver",
+            "astro-ls",
+            "bash-language-server",
+            "yaml-language-server",
+            "intelephense",
+            "docker-langserver",
+        ];
+        let mut npm = String::from(
+            "#!/bin/sh\nstaging=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--prefix\" ]; then staging=\"$a\"; fi\n  prev=\"$a\"\ndone\nmkdir -p \"$staging/node_modules/.bin\"\n",
+        );
+        for bin in npm_bins {
+            npm.push_str(&format!(
+                "touch \"$staging/node_modules/.bin/{bin}\"\nchmod +x \"$staging/node_modules/.bin/{bin}\"\n"
+            ));
+        }
+        write_lsp_executable(&tools.join("npm"), &npm);
+        write_lsp_executable(
+            &tools.join("go"),
+            "#!/bin/sh\ntouch \"$GOBIN/gopls\"\nchmod +x \"$GOBIN/gopls\"\n",
+        );
+        write_lsp_executable(&tools.join("pip"), "#!/bin/sh\nexit 1\n");
+        let env = lsp_hermetic_env(home.path(), vec![tools]);
+        let mut out = Vec::new();
+        assert_eq!(
+            lsp_install_all_with_env(false, &env, &mut out),
+            ExitCode::FAILURE
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("installing ty (pkg=ty) ... FAILED"), "{text}");
+        assert!(text.contains("ok ("), "{text}");
+        assert!(!text.contains("rust-analyzer"), "{text}");
+        assert!(home.path().join("lsp").join("bin").join("gopls").is_file());
+        assert!(
+            home.path()
+                .join("lsp")
+                .join("bin")
+                .join("pyright-langserver")
+                .is_file()
         );
     }
 

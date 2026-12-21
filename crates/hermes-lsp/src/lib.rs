@@ -38,6 +38,7 @@ pub mod backend;
 pub mod diagnostics;
 pub mod documents;
 pub mod framing;
+pub mod install_catalog;
 pub mod rpc;
 pub mod server;
 pub mod types;
