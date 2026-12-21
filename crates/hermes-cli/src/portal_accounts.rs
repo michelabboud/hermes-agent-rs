@@ -168,61 +168,51 @@ impl PortalAccountState {
 
 // ---- trusted client -------------------------------------------------------
 
-/// Trusted Portal API client: one base origin, one bearer
-/// token. Redirects are followed manually and only within the
-/// base origin, so the token structurally cannot leak
+/// Origin-pinned HTTP core shared by the Portal and
+/// connector-gateway clients: one base origin, one optional
+/// bearer credential. Redirects are followed manually and only
+/// within the base origin, so a token structurally cannot leak
 /// cross-origin. No proxy is configured: a credentialed
 /// single-origin fetch must not transit a middlebox. TLS uses
 /// the bundled roots (a custom CA is a known gap, failing
 /// closed — never bypassed). No `Debug`: the token must never
 /// print.
-pub(crate) struct PortalClient {
+struct OriginClient {
     base_url: String,
     origin: (String, String, u16),
-    token: String,
+    token: Option<String>,
     allow_http: bool,
     http: reqwest::Client,
 }
 
-impl PortalClient {
-    /// Build against a trusted base: must parse and be HTTPS —
-    /// anything else fails closed before any network.
-    pub(crate) fn new(portal_base_url: &str, access_token: &str) -> Result<Self, String> {
-        Self::build(portal_base_url, access_token, false)
-    }
-
-    /// Loopback-test constructor: plain HTTP allowed so the
-    /// redirect policy runs against local servers. Production
-    /// always goes through [`PortalClient::new`].
-    #[cfg(test)]
-    pub(crate) fn new_allow_http(
-        portal_base_url: &str,
-        access_token: &str,
+impl OriginClient {
+    /// Build against a base origin: must parse with a host.
+    /// `https_only` fails closed on any other scheme; callers
+    /// that take an explicit operator-configured origin may
+    /// allow plain HTTP for it.
+    fn new(
+        base_url: &str,
+        token: Option<&str>,
+        https_only: bool,
+        service: &str,
     ) -> Result<Self, String> {
-        Self::build(portal_base_url, access_token, true)
-    }
-
-    fn build(portal_base_url: &str, access_token: &str, allow_http: bool) -> Result<Self, String> {
-        let base = portal_base_url.trim().trim_end_matches('/');
+        let base = base_url.trim().trim_end_matches('/');
         let url = reqwest::Url::parse(base)
-            .map_err(|e| format!("portal base URL does not parse: {e}"))?;
-        if url.scheme() != "https" && !(allow_http && url.scheme() == "http") {
-            return Err(format!("portal base URL must be https: {base:?}"));
+            .map_err(|e| format!("{service} base URL does not parse: {e}"))?;
+        if url.scheme() != "https" && (https_only || url.scheme() != "http") {
+            return Err(format!("{service} base URL must be https: {base:?}"));
         }
         let host = url.host_str().unwrap_or_default().to_owned();
         if host.is_empty() {
-            return Err(format!("portal base URL has no host: {base:?}"));
-        }
-        if access_token.trim().is_empty() {
-            return Err("portal credential has no access token".to_owned());
+            return Err(format!("{service} base URL has no host: {base:?}"));
         }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
             .redirect(reqwest::redirect::Policy::none())
-            .https_only(!allow_http)
+            .https_only(https_only)
             .no_proxy()
             .build()
-            .map_err(|e| format!("portal client failed to build: {e}"))?;
+            .map_err(|e| format!("{service} client failed to build: {e}"))?;
         Ok(Self {
             base_url: base.to_owned(),
             origin: (
@@ -230,79 +220,16 @@ impl PortalClient {
                 host,
                 url.port_or_known_default().unwrap_or(443),
             ),
-            token: access_token.to_owned(),
-            allow_http,
+            token: token.map(str::to_owned),
+            allow_http: !https_only,
             http,
         })
     }
 
-    /// GET the parsed account response. A refused credential
-    /// (401/403) reads as signed-out — the remedy is signing in
-    /// again; anything else failing is a resolution error.
-    pub(crate) async fn account(&self) -> Result<PortalAccountState, String> {
-        match self.get_json(ACCOUNT_PATH).await? {
-            Some(payload) => Ok(PortalAccountState::from_payload(&payload)),
-            None => Ok(PortalAccountState::signed_out()),
-        }
-    }
-
-    /// Credentialed GET below the base with the origin-pinned
-    /// redirect policy. `Ok(None)` is a refused credential.
-    async fn get_json(&self, path: &str) -> Result<Option<Value>, String> {
-        let mut current = format!("{}{}", self.base_url, path);
-        for _ in 0..=MAX_REDIRECTS {
-            let mut resp = self
-                .http
-                .get(&current)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    format!("Bearer {}", self.token),
-                )
-                .send()
-                .await
-                .map_err(|e| format!("portal request failed: {e}"))?;
-            let status = resp.status();
-            if status.is_redirection() {
-                let location = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-                    .ok_or_else(|| "portal redirect without a Location header".to_owned())?;
-                current = self.follow_redirect(&current, &location)?;
-                continue;
-            }
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Ok(None);
-            }
-            if !status.is_success() {
-                return Err(format!("portal request failed: HTTP {status}"));
-            }
-            let mut body: Vec<u8> = Vec::new();
-            while body.len() <= MAX_BODY_BYTES {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                    Ok(None) => break,
-                    Err(e) => return Err(format!("portal request failed: {e}")),
-                }
-            }
-            body.truncate(MAX_BODY_BYTES);
-            let payload: Value = serde_json::from_slice(&body)
-                .map_err(|e| format!("portal account response is not JSON: {e}"))?;
-            return Ok(Some(payload));
-        }
-        Err(format!(
-            "portal request refused: more than {MAX_REDIRECTS} redirects"
-        ))
-    }
-
     /// Pure redirect policy: resolve `location` against the
     /// current URL, then require the base origin (scheme, host,
-    /// port) and HTTPS (plain HTTP only under the loopback-test
-    /// constructor). Anything else refuses before contact.
+    /// port) and HTTPS (plain HTTP only when the constructor
+    /// allowed it). Anything else refuses before contact.
     fn follow_redirect(&self, current: &str, location: &str) -> Result<String, String> {
         let next = reqwest::Url::parse(current)
             .and_then(|base| base.join(location))
@@ -319,6 +246,677 @@ impl PortalClient {
             return Err("portal redirect refused: cross-origin".to_owned());
         }
         Ok(next.to_string())
+    }
+
+    /// One request below the base with the origin-pinned
+    /// redirect policy and a per-request timeout. `authed`
+    /// without a token fails closed before any network. The
+    /// body parses as JSON (empty reads as null); callers map
+    /// statuses onto their own error types.
+    async fn request_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        authed: bool,
+        timeout: Duration,
+    ) -> Result<(reqwest::StatusCode, Value), String> {
+        let token = if authed {
+            Some(
+                self.token
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "portal request needs a credential".to_owned())?,
+            )
+        } else {
+            None
+        };
+        let mut current = format!("{}{}", self.base_url, path);
+        for _ in 0..=MAX_REDIRECTS {
+            let mut request = self
+                .http
+                .request(method.clone(), &current)
+                .timeout(timeout)
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(token) = token {
+                request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let mut resp = request
+                .send()
+                .await
+                .map_err(|e| format!("portal request failed: {e}"))?;
+            let status = resp.status();
+            if status.is_redirection() {
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "portal redirect without a Location header".to_owned())?;
+                current = self.follow_redirect(&current, &location)?;
+                continue;
+            }
+            let mut raw: Vec<u8> = Vec::new();
+            while raw.len() <= MAX_BODY_BYTES {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("portal request failed: {e}")),
+                }
+            }
+            raw.truncate(MAX_BODY_BYTES);
+            if raw.is_empty() {
+                return Ok((status, Value::Null));
+            }
+            let payload: Value = serde_json::from_slice(&raw)
+                .map_err(|e| format!("portal response is not JSON: {e}"))?;
+            return Ok((status, payload));
+        }
+        Err(format!(
+            "portal request refused: more than {MAX_REDIRECTS} redirects"
+        ))
+    }
+}
+
+/// Trusted Portal API client: account state plus the
+/// connector inventory surface. No `Debug`: the token must
+/// never print.
+pub(crate) struct PortalClient {
+    inner: OriginClient,
+}
+
+impl PortalClient {
+    /// Build against a trusted base: must parse and be HTTPS —
+    /// anything else fails closed before any network.
+    pub(crate) fn new(portal_base_url: &str, access_token: &str) -> Result<Self, String> {
+        if access_token.trim().is_empty() {
+            return Err("portal credential has no access token".to_owned());
+        }
+        Ok(Self {
+            inner: OriginClient::new(portal_base_url, Some(access_token), true, "portal")?,
+        })
+    }
+
+    /// Unauthenticated client: the public catalog only. Authed
+    /// calls fail closed with an auth error.
+    pub(crate) fn new_unauthenticated(portal_base_url: &str) -> Result<Self, String> {
+        Ok(Self {
+            inner: OriginClient::new(portal_base_url, None, true, "portal")?,
+        })
+    }
+
+    /// Loopback-test constructor: plain HTTP allowed so the
+    /// redirect policy runs against local servers. Production
+    /// always goes through [`PortalClient::new`].
+    #[cfg(test)]
+    pub(crate) fn new_allow_http(
+        portal_base_url: &str,
+        access_token: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            inner: OriginClient::new(portal_base_url, Some(access_token), false, "portal")?,
+        })
+    }
+
+    #[cfg(test)]
+    fn follow_redirect(&self, current: &str, location: &str) -> Result<String, String> {
+        self.inner.follow_redirect(current, location)
+    }
+
+    /// GET the parsed account response. A refused credential
+    /// (401/403) reads as signed-out — the remedy is signing in
+    /// again; anything else failing is a resolution error. The
+    /// body must be a JSON object (a bare `null` never reads as
+    /// a logged-in account).
+    pub(crate) async fn account(&self) -> Result<PortalAccountState, String> {
+        let (status, payload) = self
+            .inner
+            .request_json(
+                reqwest::Method::GET,
+                ACCOUNT_PATH,
+                None,
+                true,
+                Duration::from_secs(FETCH_TIMEOUT_SECS),
+            )
+            .await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Ok(PortalAccountState::signed_out());
+        }
+        if !status.is_success() {
+            return Err(format!("portal request failed: HTTP {status}"));
+        }
+        if !payload.is_object() {
+            return Err("portal account response is not a JSON object".to_owned());
+        }
+        Ok(PortalAccountState::from_payload(&payload))
+    }
+
+    /// GET the connector catalog for a signed-in caller.
+    pub(crate) async fn connector_catalog(
+        &self,
+    ) -> Result<Vec<ConnectorCatalogRow>, ConnectorError> {
+        let (status, payload) = self
+            .connector_request(
+                reqwest::Method::GET,
+                "/api/v1/connectors/catalog",
+                None,
+                true,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        parse_connector_catalog(&payload)
+            .map_err(|_| ConnectorError::Unavailable("portal catalog unavailable".to_owned()))
+    }
+
+    /// GET the public connector catalog (no credential sent;
+    /// for discovery before sign-in).
+    pub(crate) async fn connector_catalog_public(
+        &self,
+    ) -> Result<Vec<ConnectorCatalogRow>, ConnectorError> {
+        let (status, payload) = self
+            .connector_request(
+                reqwest::Method::GET,
+                "/api/v1/connectors/catalog/public",
+                None,
+                false,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        parse_connector_catalog(&payload)
+            .map_err(|_| ConnectorError::Unavailable("portal catalog unavailable".to_owned()))
+    }
+
+    /// GET the caller's connector accounts.
+    pub(crate) async fn connector_accounts(
+        &self,
+    ) -> Result<Vec<ConnectorAccountRow>, ConnectorError> {
+        let (status, payload) = self
+            .connector_request(
+                reqwest::Method::GET,
+                "/api/v1/connectors/accounts",
+                None,
+                true,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        parse_connector_accounts(&payload)
+            .map_err(|_| ConnectorError::Unavailable("portal accounts unavailable".to_owned()))
+    }
+
+    /// PATCH one account's alias by opaque connection ID.
+    pub(crate) async fn rename_connector_account(
+        &self,
+        connection_id: &str,
+        alias: &str,
+    ) -> Result<(), ConnectorError> {
+        let path = format!(
+            "/api/v1/connectors/accounts/{}",
+            encode_path_segment(connection_id)
+        );
+        let (status, payload) = self
+            .connector_request(
+                reqwest::Method::PATCH,
+                &path,
+                Some(&serde_json::json!({"alias": alias})),
+                true,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        if !payload.is_object() {
+            return Err(ConnectorError::Unavailable(
+                "portal accounts unavailable".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// DELETE one account by opaque connection ID.
+    pub(crate) async fn delete_connector_account(
+        &self,
+        connection_id: &str,
+    ) -> Result<(), ConnectorError> {
+        let path = format!(
+            "/api/v1/connectors/accounts/{}",
+            encode_path_segment(connection_id)
+        );
+        let (status, payload) = self
+            .connector_request(reqwest::Method::DELETE, &path, None, true)
+            .await?;
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        if !payload.is_object() {
+            return Err(ConnectorError::Unavailable(
+                "portal accounts unavailable".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// One connector request: 30s timeout (upstream
+    /// `DEFAULT_TIMEOUT_SECONDS`), transport failures mapped
+    /// to [`ConnectorError::Unavailable`].
+    async fn connector_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        authed: bool,
+    ) -> Result<(reqwest::StatusCode, Value), ConnectorError> {
+        self.inner
+            .request_json(method, path, body, authed, Duration::from_secs(30))
+            .await
+            .map_err(ConnectorError::Unavailable)
+    }
+}
+
+// ---- connector errors -------------------------------------------------------
+
+/// Typed connector failures (upstream gateway `errors.py` +
+/// the portal client's `_parse`): auth (sign in again),
+/// gone, alias-taken, portal-too-old, and everything-else
+/// unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectorError {
+    Auth(String),
+    Unavailable(String),
+    NotFound(String),
+    Conflict(String),
+    Unsupported(String),
+}
+
+impl ConnectorError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            ConnectorError::Auth(message)
+            | ConnectorError::Unavailable(message)
+            | ConnectorError::NotFound(message)
+            | ConnectorError::Conflict(message)
+            | ConnectorError::Unsupported(message) => message,
+        }
+    }
+}
+
+/// Read the gateway error envelope's (code, message): nested
+/// `{"error": {"code", "message"}}`, string
+/// `{"error": "code"}`, or flat `{"code", "message"}`.
+fn gateway_envelope(body: &Value) -> (String, String) {
+    if let Some(error) = body.get("error") {
+        if let Some(code) = error.as_str() {
+            return (code.to_owned(), String::new());
+        }
+        if let Some(object) = error.as_object() {
+            let code = object
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let message = object
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            return (code, message);
+        }
+        return (String::new(), String::new());
+    }
+    if let Some(object) = body.as_object() {
+        let code = object
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let message = object
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !code.is_empty() || !message.is_empty() {
+            return (code, message);
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// Map a failed connector response onto [`ConnectorError`]
+/// (upstream `parse_gateway_error` + the portal client's
+/// status arms): 401/403 auth, 404-with-`connection_not_found`
+/// gone, 409 conflict, 405 unsupported, everything else
+/// unavailable.
+fn connector_error_for(status: reqwest::StatusCode, body: &Value) -> ConnectorError {
+    let (code, mut message) = gateway_envelope(body);
+    if message.trim().is_empty() {
+        message = format!("connector request failed with status {status}");
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        ConnectorError::Auth(message)
+    } else if status == reqwest::StatusCode::NOT_FOUND && code == "connection_not_found" {
+        ConnectorError::NotFound(message)
+    } else if status == reqwest::StatusCode::CONFLICT {
+        ConnectorError::Conflict(message)
+    } else if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        ConnectorError::Unsupported(message)
+    } else {
+        ConnectorError::Unavailable(message)
+    }
+}
+
+/// Percent-encode one path segment (upstream
+/// `quote(connection_id, safe='')`): unreserved bytes pass,
+/// everything else (including `/`) encodes as UTF-8 `%XX`, so
+/// one opaque ID stays one segment.
+pub(crate) fn encode_path_segment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+// ---- connector wire rows ----------------------------------------------------
+
+/// One catalog row (upstream `ConnectorCatalogRow`,
+/// restricted to what `connectors list` renders).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectorCatalogRow {
+    pub(crate) slug: String,
+    pub(crate) name: String,
+}
+
+/// One connector account (upstream gateway
+/// `ConnectorAccount`, restricted to the CLI surface).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectorAccountRow {
+    pub(crate) connector: String,
+    pub(crate) connection_id: String,
+    pub(crate) alias: Option<String>,
+    pub(crate) label: String,
+    pub(crate) status: String,
+    pub(crate) status_reason: Option<String>,
+    pub(crate) disabled: bool,
+}
+
+fn non_empty_string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Parse the catalog: rows without a slug are skipped (they
+/// are unaddressable); a missing list fails the whole parse.
+fn parse_connector_catalog(payload: &Value) -> Result<Vec<ConnectorCatalogRow>, ()> {
+    let list = payload
+        .get("connectors")
+        .and_then(Value::as_array)
+        .ok_or(())?;
+    let mut rows = Vec::with_capacity(list.len());
+    for entry in list {
+        let Some(slug) = entry.get("slug").and_then(non_empty_string) else {
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(non_empty_string)
+            .unwrap_or_else(|| slug.clone());
+        rows.push(ConnectorCatalogRow {
+            slug: slug.to_ascii_lowercase(),
+            name,
+        });
+    }
+    Ok(rows)
+}
+
+/// Parse one account row: addressing keys (`connector`,
+/// `connectionId`) are required (a row without them fails the
+/// whole inventory — a malformed row must not drive a
+/// mutation); display fields default.
+fn parse_connector_account(value: &Value) -> Option<ConnectorAccountRow> {
+    let connector = value.get("connector").and_then(non_empty_string)?;
+    let connection_id = value.get("connectionId").and_then(non_empty_string)?;
+    Some(ConnectorAccountRow {
+        connector: connector.to_ascii_lowercase(),
+        connection_id,
+        alias: value.get("alias").and_then(non_empty_string),
+        label: value
+            .get("label")
+            .and_then(non_empty_string)
+            .unwrap_or_default(),
+        status: value
+            .get("status")
+            .and_then(non_empty_string)
+            .unwrap_or_default(),
+        status_reason: value.get("statusReason").and_then(non_empty_string),
+        disabled: value
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Parse the accounts inventory: any unaddressable row fails
+/// the whole parse (see [`parse_connector_account`]).
+fn parse_connector_accounts(payload: &Value) -> Result<Vec<ConnectorAccountRow>, ()> {
+    let list = payload
+        .get("accounts")
+        .and_then(Value::as_array)
+        .ok_or(())?;
+    let mut rows = Vec::with_capacity(list.len());
+    for entry in list {
+        rows.push(parse_connector_account(entry).ok_or(())?);
+    }
+    Ok(rows)
+}
+
+// ---- connector gateway (browser links) --------------------------------------
+
+/// Gateway origin (upstream `connector_gateway_origin`):
+/// explicit `CONNECTOR_GATEWAY_URL`, else
+/// `TOOL_GATEWAY_SCHEME://connector-gateway.TOOL_GATEWAY_DOMAIN`,
+/// else the default. An unknown scheme fails closed. The env
+/// reader is injected so tests stay hermetic.
+pub(crate) fn connector_gateway_origin_from(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    if let Some(explicit) = get("CONNECTOR_GATEWAY_URL")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        return Ok(explicit);
+    }
+    let scheme = get("TOOL_GATEWAY_SCHEME")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https".to_owned());
+    if scheme != "http" && scheme != "https" {
+        return Err("TOOL_GATEWAY_SCHEME must be 'http' or 'https'".to_owned());
+    }
+    let domain = get("TOOL_GATEWAY_DOMAIN")
+        .map(|v| v.trim().trim_matches('/').to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "nousresearch.com".to_owned());
+    Ok(format!("{scheme}://connector-gateway.{domain}"))
+}
+
+/// Gateway origin from the process environment.
+pub(crate) fn connector_gateway_origin() -> Result<String, String> {
+    connector_gateway_origin_from(&|name| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// Connector-gateway client for browser account links: link
+/// start plus per-account status reads. The origin is
+/// operator-configured (explicit URL or scheme/domain
+/// derivation), so plain HTTP is honored when configured —
+/// mirroring upstream `TOOL_GATEWAY_SCHEME`; the auth credential
+/// still never leaves the pinned origin. No `Debug`: the token
+/// must never print.
+pub(crate) struct ConnectorGatewayClient {
+    inner: OriginClient,
+}
+
+impl ConnectorGatewayClient {
+    pub(crate) fn new(origin: &str, access_token: &str) -> Result<Self, String> {
+        if access_token.trim().is_empty() {
+            return Err("portal credential has no access token".to_owned());
+        }
+        let https_only = !origin.trim().to_ascii_lowercase().starts_with("http://");
+        Ok(Self {
+            inner: OriginClient::new(origin, Some(access_token), https_only, "connector gateway")?,
+        })
+    }
+
+    /// POST one browser link (`v1/connectors/connections`):
+    /// the app, an optional alias for the new login, the
+    /// opaque repair ID for a reconnect, and the reinitiate
+    /// flag. Returns the raw per-connector results; callers
+    /// match their own app row (never a stranger's).
+    pub(crate) async fn start_link(
+        &self,
+        app: &str,
+        alias: Option<&str>,
+        repair_id: Option<&str>,
+        reinitiate: bool,
+    ) -> Result<Vec<ConnectorLinkResult>, ConnectorError> {
+        let mut body = serde_json::json!({
+            "connectors": [app],
+            "reinitiate": reinitiate,
+            "initiator": "agent_tool",
+        });
+        if let Some(alias) = alias {
+            body["alias"] = Value::String(alias.to_owned());
+        }
+        if let Some(repair_id) = repair_id {
+            body["connectionId"] = Value::String(repair_id.to_owned());
+        }
+        let (status, payload) = self
+            .inner
+            .request_json(
+                reqwest::Method::POST,
+                "/v1/connectors/connections",
+                Some(&body),
+                true,
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(ConnectorError::Unavailable)?;
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        let results = payload
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ConnectorError::Unavailable("connector link unavailable".to_owned()))?;
+        Ok(results.iter().filter_map(parse_link_result).collect())
+    }
+
+    /// GET one watched account (`None` on 404: the gateway may
+    /// not know the minted ID yet).
+    pub(crate) async fn link_account(
+        &self,
+        connection_id: &str,
+    ) -> Result<Option<ConnectorAccountRow>, ConnectorError> {
+        let path = format!(
+            "/v1/connectors/accounts/{}",
+            encode_path_segment(connection_id)
+        );
+        let (status, payload) = self
+            .inner
+            .request_json(
+                reqwest::Method::GET,
+                &path,
+                None,
+                true,
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(ConnectorError::Unavailable)?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(connector_error_for(status, &payload));
+        }
+        parse_connector_account(&payload)
+            .map(Some)
+            .ok_or_else(|| ConnectorError::Unavailable("connector link unavailable".to_owned()))
+    }
+}
+
+/// One link-start result (upstream `ConnectorConnectResult`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectorLinkResult {
+    pub(crate) connector: String,
+    pub(crate) status: String,
+    pub(crate) connect_url: Option<String>,
+    pub(crate) connection_id: Option<String>,
+    pub(crate) instruction: Option<String>,
+}
+
+fn parse_link_result(value: &Value) -> Option<ConnectorLinkResult> {
+    Some(ConnectorLinkResult {
+        connector: value
+            .get("connector")
+            .and_then(non_empty_string)?
+            .to_ascii_lowercase(),
+        status: value
+            .get("status")
+            .and_then(non_empty_string)
+            .unwrap_or_default(),
+        connect_url: value.get("connectUrl").and_then(non_empty_string),
+        connection_id: value.get("connectionId").and_then(non_empty_string),
+        instruction: value.get("instruction").and_then(non_empty_string),
+    })
+}
+
+/// The link wait's terminal vocabulary (upstream `_DONE_STATES`
+/// plus the failed detail).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkWaitState {
+    Waiting,
+    Connected,
+    Failed(String),
+    Expired,
+    Skipped,
+    NotConnected,
+}
+
+/// Map a watched account read onto [`LinkWaitState`] (upstream
+/// `_ACCOUNT_OUTCOME`): `None` (404) keeps waiting until the
+/// deadline; unknown statuses keep waiting too.
+pub(crate) fn link_wait_state(row: Option<&ConnectorAccountRow>) -> LinkWaitState {
+    let Some(row) = row else {
+        return LinkWaitState::Waiting;
+    };
+    match row.status.as_str() {
+        "active" => LinkWaitState::Connected,
+        "failed" | "revoked" | "inactive" => {
+            LinkWaitState::Failed(row.status_reason.clone().unwrap_or_default())
+        }
+        "expired" => LinkWaitState::Expired,
+        "skipped" => LinkWaitState::Skipped,
+        "not_connected" => LinkWaitState::NotConnected,
+        _ => LinkWaitState::Waiting,
     }
 }
 
@@ -797,6 +1395,7 @@ mod tests {
     struct LoopbackServer {
         addr: std::net::SocketAddr,
         seen: SeenHits,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -811,10 +1410,15 @@ mod tests {
             listener.set_nonblocking(true).expect("nonblocking");
             let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen_thread = seen.clone();
+            let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let shutdown_thread = shutdown.clone();
             let handle = std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + idle;
                 let mut hits = 0;
-                while hits < max_hits && std::time::Instant::now() < deadline {
+                while hits < max_hits
+                    && std::time::Instant::now() < deadline
+                    && !shutdown_thread.load(std::sync::atomic::Ordering::Relaxed)
+                {
                     let (mut stream, _) = match listener.accept() {
                         Ok(accepted) => accepted,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -865,6 +1469,7 @@ mod tests {
             Self {
                 addr,
                 seen,
+                shutdown,
                 handle: Some(handle),
             }
         }
@@ -872,6 +1477,8 @@ mod tests {
 
     impl Drop for LoopbackServer {
         fn drop(&mut self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -1041,5 +1648,249 @@ mod tests {
         .expect("seed auth");
         let doc = serde_json::json!({});
         assert!(portal_tool_state_for_home(dir.path(), &doc).is_err());
+    }
+
+    // ---- connectors --------------------------------------------------------
+
+    #[test]
+    fn connectors_percent_encoding_escapes_segment() {
+        assert_eq!(encode_path_segment("conn-abc123"), "conn-abc123");
+        assert_eq!(encode_path_segment("a/b c"), "a%2Fb%20c");
+        assert_eq!(encode_path_segment("~tilde_ok-_.x"), "~tilde_ok-_.x");
+        // Non-ASCII encodes as UTF-8 bytes, `/` never survives
+        // (one segment stays one segment).
+        assert_eq!(encode_path_segment("caf\u{e9}/x"), "caf%C3%A9%2Fx");
+    }
+
+    #[test]
+    fn connectors_envelope_maps_statuses() {
+        use reqwest::StatusCode;
+        // Nested envelope.
+        let err = connector_error_for(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({"error": {"code": "connection_not_found", "message": "gone"}}),
+        );
+        assert_eq!(err, ConnectorError::NotFound("gone".to_owned()));
+        // String envelope.
+        let err = connector_error_for(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({"error": "other_code"}),
+        );
+        assert!(matches!(err, ConnectorError::Unavailable(_)));
+        // Flat envelope.
+        let err = connector_error_for(
+            StatusCode::CONFLICT,
+            &serde_json::json!({"code": "ALIAS_TAKEN", "message": "taken"}),
+        );
+        assert_eq!(err, ConnectorError::Conflict("taken".to_owned()));
+        // Auth, unsupported, server, and fallback shapes.
+        let err = connector_error_for(StatusCode::UNAUTHORIZED, &serde_json::json!({}));
+        assert!(matches!(err, ConnectorError::Auth(_)));
+        let err = connector_error_for(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &serde_json::json!({"error": "cannot-rename-yet"}),
+        );
+        assert!(matches!(err, ConnectorError::Unsupported(_)));
+        let err = connector_error_for(StatusCode::TOO_MANY_REQUESTS, &serde_json::json!({}));
+        assert!(matches!(err, ConnectorError::Unavailable(_)));
+        let err = connector_error_for(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({"error": {"code": "boom"}}),
+        );
+        assert!(matches!(err, ConnectorError::Unavailable(_)));
+        let err = connector_error_for(StatusCode::BAD_REQUEST, &serde_json::json!({}));
+        assert!(matches!(err, ConnectorError::Unavailable(_)));
+    }
+
+    #[test]
+    fn connectors_gateway_origin_prefers_explicit() {
+        let explicit = |name: &str| match name {
+            "CONNECTOR_GATEWAY_URL" => Some("https://gw.example.com".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            connector_gateway_origin_from(&explicit).expect("explicit"),
+            "https://gw.example.com"
+        );
+        let derived = |name: &str| match name {
+            "TOOL_GATEWAY_DOMAIN" => Some("example.test".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            connector_gateway_origin_from(&derived).expect("derived"),
+            "https://connector-gateway.example.test"
+        );
+        let all_empty = |_: &str| None;
+        assert_eq!(
+            connector_gateway_origin_from(&all_empty).expect("default"),
+            "https://connector-gateway.nousresearch.com"
+        );
+        let bad_scheme = |name: &str| match name {
+            "TOOL_GATEWAY_SCHEME" => Some("gopher".to_owned()),
+            _ => None,
+        };
+        assert!(connector_gateway_origin_from(&bad_scheme).is_err());
+    }
+
+    #[test]
+    fn connectors_catalog_skips_slugless_rows() {
+        let rows = parse_connector_catalog(&serde_json::json!({
+            "connectors": [
+                {"slug": "Gmail", "name": "Gmail"},
+                {"name": "no slug"},
+                {"slug": ""},
+            ]
+        }))
+        .expect("catalog");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].slug, "gmail");
+        assert_eq!(rows[0].name, "Gmail");
+        assert!(parse_connector_catalog(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn connectors_account_row_requires_addressing_keys() {
+        let row = parse_connector_account(&serde_json::json!({
+            "connectionId": "conn-1",
+            "connector": "Gmail",
+            "alias": "work",
+            "label": "Work Gmail",
+            "status": "active",
+            "statusReason": "ok",
+            "disabled": false,
+        }))
+        .expect("row");
+        assert_eq!(row.connector, "gmail");
+        assert_eq!(row.alias.as_deref(), Some("work"));
+        assert_eq!(row.status_reason.as_deref(), Some("ok"));
+        // Display fields default; addressing keys are required.
+        let row = parse_connector_account(&serde_json::json!({
+            "connectionId": "conn-2",
+            "connector": "slack",
+        }))
+        .expect("sparse row");
+        assert_eq!(row.label, "");
+        assert_eq!(row.status, "");
+        assert!(!row.disabled);
+        assert!(row.alias.is_none());
+        assert!(parse_connector_account(&serde_json::json!({"connector": "slack"})).is_none());
+        assert!(parse_connector_account(&serde_json::json!({"connectionId": "conn-3"})).is_none());
+    }
+
+    #[test]
+    fn connectors_link_wait_maps_terminal_states() {
+        let row = |status: &str| ConnectorAccountRow {
+            connector: "gmail".to_owned(),
+            connection_id: "conn-1".to_owned(),
+            alias: None,
+            label: String::new(),
+            status: status.to_owned(),
+            status_reason: Some("nope".to_owned()),
+            disabled: false,
+        };
+        assert_eq!(link_wait_state(None), LinkWaitState::Waiting);
+        assert_eq!(
+            link_wait_state(Some(&row("pending"))),
+            LinkWaitState::Waiting
+        );
+        assert_eq!(
+            link_wait_state(Some(&row("active"))),
+            LinkWaitState::Connected
+        );
+        assert_eq!(
+            link_wait_state(Some(&row("failed"))),
+            LinkWaitState::Failed("nope".to_owned())
+        );
+        assert_eq!(
+            link_wait_state(Some(&row("revoked"))),
+            LinkWaitState::Failed("nope".to_owned())
+        );
+        assert_eq!(
+            link_wait_state(Some(&row("expired"))),
+            LinkWaitState::Expired
+        );
+        assert_eq!(
+            link_wait_state(Some(&row("skipped"))),
+            LinkWaitState::Skipped
+        );
+        assert_eq!(
+            link_wait_state(Some(&row("not_connected"))),
+            LinkWaitState::NotConnected
+        );
+        assert_eq!(
+            link_wait_state(Some(&row(" stosuje"))),
+            LinkWaitState::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn connectors_portal_client_round_trip() {
+        let server = LoopbackServer::start(
+            move |path| match path {
+                "/api/v1/connectors/catalog" => {
+                    let body =
+                        r#"{"connectors":[{"slug":"gmail","name":"Gmail"},{"name":"slugless"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                "/api/v1/connectors/catalog/public" => {
+                    let body = r#"{"connectors":[{"slug":"slack","name":"Slack"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                _ if path == "/api/v1/connectors/accounts" => {
+                    let body = r#"{"accounts":[{"connectionId":"conn 1/2","connector":"gmail","alias":"work","label":"Work","status":"active","disabled":false}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                _ => {
+                    let body = r#"{"error":{"code":"ALIAS_TAKEN","message":"taken"}}"#;
+                    format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+            },
+            4,
+            std::time::Duration::from_secs(10),
+        );
+        let client =
+            PortalClient::new_allow_http(&format!("http://{}", server.addr), "tok-loopback")
+                .expect("loopback client");
+        let catalog = client.connector_catalog().await.expect("catalog");
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].slug, "gmail");
+        let public = client.connector_catalog_public().await.expect("public");
+        assert_eq!(public[0].slug, "slack");
+        let accounts = client.connector_accounts().await.expect("accounts");
+        assert_eq!(accounts[0].connection_id, "conn 1/2");
+        // Rename maps the 409 envelope to a conflict.
+        let err = client
+            .rename_connector_account("conn 1/2", "taken")
+            .await
+            .expect_err("conflict");
+        assert_eq!(err, ConnectorError::Conflict("taken".to_owned()));
+        let seen = server.seen.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        // The opaque ID travels as one encoded segment.
+        assert_eq!(
+            seen[3].0, "/api/v1/connectors/accounts/conn%201%2F2",
+            "{seen:?}"
+        );
+        for (_, auth) in [&seen[0], &seen[2], &seen[3]] {
+            assert_eq!(auth.as_deref(), Some("Bearer tok-loopback"), "{seen:?}");
+        }
+        // The public catalog carries no credential.
+        assert_eq!(seen[1].1, None, "{seen:?}");
     }
 }

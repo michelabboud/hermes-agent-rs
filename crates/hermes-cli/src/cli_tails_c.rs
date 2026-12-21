@@ -22,11 +22,14 @@
 //! `hermes_cli/{vault,connectors_cmd,moa_cmd,moa_config,portal_cli,
 //! pets,proxy_cli}.py`, `hermes_cli/proxy/cli.py`, `agent/estop.py`.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use crate::portal_accounts::{
+    ConnectorAccountRow, ConnectorError, ConnectorGatewayClient, LinkWaitState, PortalClient,
+};
 use clap::{Args, Subcommand};
 use hermes_agent::turn_factory::ProfileSecrets;
 use hermes_daemon::dashboard_api_oauth::{DeviceLoginError, DeviceLoginStart, DeviceLoginStatus};
@@ -2032,7 +2035,6 @@ const SECRETS_REASON: &str = "external secret-source management (Bitwarden/1Pass
 const EGRESS_REASON: &str = "the iron-proxy egress firewall (managed binary install, CA/token minting, daemon start/stop/reload) is not ported in this build, and the URL guard reads no egress allowlist config";
 const BROWSER_CLOSE_REASON: &str = "closing the browser that locks your real profile has no Rust backing surface in this build (the browser supervisor only reaps browsers Hermes itself launched; there is no real-profile detect/close surface)";
 const BROWSER_EXPORT_REASON: &str = "real-profile sign-in export needs the Desktop real-profile CDP snapshot surface, which is not ported in this build (cookie values are never printed by this CLI)";
-const CONNECTORS_REASON: &str = "hosted Nous Portal connector accounts have no Rust portal client in this build (list/connect/rename/remove all run through the Portal gateway with a minted portal identity)";
 const COMPUTER_USE_REASON: &str = "cua-driver install, TCC permission grants, and the Bot Desktop screen runtime are not ported in this build (status/doctor probe the configured driver via the shared dashboard snapshot; hermes-browser speaks the CUA wire protocol to an already-running driver only)";
 const PETS_REASON: &str = "the petdex gallery manifest, gallery install, and pet renderer are not ported in this build (local `pets list --installed`/`select`/`off`/`scale` only read already-installed pets under the profile `pets/` directory)";
 const PLUGINS_REASON: &str = "plugin catalog/registry management is not wired in this build (provider plugins are not loaded by this build)";
@@ -2052,7 +2054,6 @@ fn refusal_reason(cmd: &str, verb: &str) -> &'static str {
         ("vault", _) => VAULT_REASON,
         ("secrets", _) => SECRETS_REASON,
         ("egress", _) => EGRESS_REASON,
-        ("connectors", _) => CONNECTORS_REASON,
         (
             "computer-use",
             "install" | "permissions grant" | "screen status" | "screen start" | "screen stop"
@@ -2438,7 +2439,7 @@ pub(crate) fn run_browser(_profile: &str, args: BrowserArgs) -> ExitCode {
 
 // --- connectors --------------------------------------------------------------
 
-/// `hermes connectors` arguments (all refused; see module docs).
+/// `hermes connectors` arguments (upstream `connectors_cmd.py`).
 #[derive(Args, Debug)]
 pub(crate) struct ConnectorsArgs {
     #[command(subcommand)]
@@ -2495,24 +2496,832 @@ pub(crate) enum ConnectorsCommand {
     },
 }
 
-/// `hermes connectors` — refused by name (no portal client).
-/// Bare `hermes connectors` defaults to list upstream, so it
-/// refuses as `connectors list`.
-pub(crate) fn run_connectors(_profile: &str, args: ConnectorsArgs) -> ExitCode {
-    match connectors_verb(&args) {
-        Some(verb) => refuse("connectors", verb, CONNECTORS_REASON),
-        None => refuse("connectors", "list", CONNECTORS_REASON),
+/// `hermes connectors` — list and manage hosted connector
+/// accounts (upstream `connectors_cmd.py`). Bare `hermes
+/// connectors` defaults to list.
+pub(crate) fn run_connectors(profile: &str, args: ConnectorsArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let tty = std::io::stdin().is_terminal();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let stderr = std::io::stderr();
+    let mut err = stderr.lock();
+    run_connectors_at_home(
+        &paths.profile_home,
+        &args,
+        &mut input,
+        tty,
+        &mut out,
+        &mut err,
+    )
+}
+
+/// Sign-in pointer for connector auth failures. Upstream says
+/// `hermes auth upgrade`; that verb is refused in this build,
+/// and `hermes portal` is the working sign-in.
+const CONNECTORS_SIGN_IN: &str = "Run `hermes portal` to sign in.";
+
+/// Link wait cadence and budget (upstream `_POLL_SECONDS`
+/// and `OPERATION_DEADLINE_SECONDS`).
+const CONNECTORS_POLL_SECS: u64 = 2;
+const CONNECTORS_DEADLINE_SECS: u64 = 600;
+
+/// `hermes connectors` over injected streams: build the Portal
+/// and gateway clients for `home` and dispatch. Discovery
+/// (`list`) stays guest-tolerant via the public catalog; every
+/// account verb needs a sign-in.
+fn run_connectors_at_home<R: BufRead, W1: Write, W2: Write>(
+    home: &Path,
+    args: &ConnectorsArgs,
+    input: &mut R,
+    tty: bool,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let cred = crate::portal_accounts::nous_credential_at(home);
+    let base = cred.as_ref().map_or_else(
+        || crate::portal_accounts::DEFAULT_PORTAL_BASE_URL.to_owned(),
+        |cred| cred.portal_base_url.clone(),
+    );
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            let _ = writeln!(err, "hermes connectors: cannot start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match &args.command {
+        None | Some(ConnectorsCommand::List) => match cred {
+            Some(cred) => {
+                let portal = match PortalClient::new(&cred.portal_base_url, &cred.access_token) {
+                    Ok(portal) => portal,
+                    Err(e) => {
+                        let _ = writeln!(err, "{e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                runtime.block_on(connectors_list_async(&portal, out, err))
+            }
+            None => {
+                let portal = match PortalClient::new_unauthenticated(&base) {
+                    Ok(portal) => portal,
+                    Err(e) => {
+                        let _ = writeln!(err, "{e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                runtime.block_on(connectors_list_public_async(&portal, out, err))
+            }
+        },
+        Some(ConnectorsCommand::Accounts { app, all }) => {
+            let Some(cred) = cred else {
+                let _ = writeln!(err, "{CONNECTORS_SIGN_IN}");
+                return ExitCode::FAILURE;
+            };
+            let portal = match PortalClient::new(&cred.portal_base_url, &cred.access_token) {
+                Ok(portal) => portal,
+                Err(e) => {
+                    let _ = writeln!(err, "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(connectors_accounts_async(
+                &portal,
+                app.as_deref(),
+                *all,
+                out,
+                err,
+            ))
+        }
+        Some(ConnectorsCommand::Rename { app, name, to }) => {
+            let Some(cred) = cred else {
+                let _ = writeln!(err, "{CONNECTORS_SIGN_IN}");
+                return ExitCode::FAILURE;
+            };
+            let portal = match PortalClient::new(&cred.portal_base_url, &cred.access_token) {
+                Ok(portal) => portal,
+                Err(e) => {
+                    let _ = writeln!(err, "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(connectors_rename_async(&portal, app, name, to, out, err))
+        }
+        Some(ConnectorsCommand::Disconnect { app, alias, yes }) => {
+            let Some(cred) = cred else {
+                let _ = writeln!(err, "{CONNECTORS_SIGN_IN}");
+                return ExitCode::FAILURE;
+            };
+            let portal = match PortalClient::new(&cred.portal_base_url, &cred.access_token) {
+                Ok(portal) => portal,
+                Err(e) => {
+                    let _ = writeln!(err, "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(connectors_disconnect_async(
+                &portal,
+                app,
+                alias.as_deref(),
+                *yes,
+                input,
+                tty,
+                out,
+                err,
+            ))
+        }
+        Some(ConnectorsCommand::Connect {
+            app,
+            alias,
+            reconnect,
+            force,
+        }) => {
+            // Signed-out users cannot mint the guest identity
+            // upstream creates (the anon-auth mint is not
+            // ported), so connect needs a sign-in; discovery
+            // stays guest-tolerant via the public catalog.
+            let Some(cred) = cred else {
+                let _ = writeln!(err, "{CONNECTORS_SIGN_IN}");
+                return ExitCode::FAILURE;
+            };
+            let portal = match PortalClient::new(&cred.portal_base_url, &cred.access_token) {
+                Ok(portal) => portal,
+                Err(e) => {
+                    let _ = writeln!(err, "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let origin = match crate::portal_accounts::connector_gateway_origin() {
+                Ok(origin) => origin,
+                Err(e) => {
+                    let _ = writeln!(err, "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let gateway = match ConnectorGatewayClient::new(&origin, &cred.access_token) {
+                Ok(gateway) => gateway,
+                Err(e) => {
+                    let _ = writeln!(err, "{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+            let watcher = cancel.clone();
+            runtime.spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                watcher.notify_one();
+            });
+            let deadline = Instant::now() + Duration::from_secs(CONNECTORS_DEADLINE_SECS);
+            runtime.block_on(connectors_connect_async(
+                &gateway,
+                &portal,
+                app,
+                alias.as_deref(),
+                *reconnect,
+                *force,
+                &cancel,
+                deadline,
+                Duration::from_secs(CONNECTORS_POLL_SECS),
+                out,
+                err,
+            ))
+        }
     }
 }
 
-fn connectors_verb(args: &ConnectorsArgs) -> Option<&'static str> {
-    match &args.command {
-        Some(ConnectorsCommand::List) => Some("list"),
-        Some(ConnectorsCommand::Accounts { .. }) => Some("accounts"),
-        Some(ConnectorsCommand::Connect { .. }) => Some("connect"),
-        Some(ConnectorsCommand::Rename { .. }) => Some("rename"),
-        Some(ConnectorsCommand::Disconnect { .. }) => Some("disconnect"),
-        None => None,
+/// Validate an account alias (upstream `ALIAS_PATTERN`):
+/// 1–32 lowercase letters, digits, or hyphens, starting with
+/// a letter or digit.
+fn valid_connector_alias(alias: &str) -> Result<&str, String> {
+    let bytes = alias.as_bytes();
+    let valid = (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    if valid {
+        Ok(alias)
+    } else {
+        Err(format!(
+            "Invalid name {alias:?}. Use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit."
+        ))
+    }
+}
+
+/// Display title for a connector slug (upstream `app_title`).
+fn connector_app_title(slug: &str) -> String {
+    let key = slug.trim().to_ascii_lowercase();
+    let known = match key.as_str() {
+        "discord" => Some("Discord"),
+        "figma" => Some("Figma"),
+        "github" => Some("GitHub"),
+        "gmail" => Some("Gmail"),
+        "googlecalendar" => Some("Google Calendar"),
+        "googledocs" => Some("Google Docs"),
+        "googledrive" => Some("Google Drive"),
+        "jira" => Some("Jira"),
+        "linear" => Some("Linear"),
+        "notion" => Some("Notion"),
+        "outlook" => Some("Outlook"),
+        "slack" => Some("Slack"),
+        "stripe_mcp" => Some("Stripe"),
+        "todoist" => Some("Todoist"),
+        _ => None,
+    };
+    if let Some(known) = known {
+        return known.to_owned();
+    }
+    let words: Vec<String> = key
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        key
+    } else {
+        words.join(" ")
+    }
+}
+
+/// Naming precedence for display (upstream `_account_name`):
+/// alias, else label, else the opaque ID.
+fn connector_account_name(row: &ConnectorAccountRow) -> &str {
+    row.alias
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(if row.label.is_empty() {
+            None
+        } else {
+            Some(row.label.as_str())
+        })
+        .unwrap_or(row.connection_id.as_str())
+}
+
+/// `alias`, or `"{label or id} (unnamed)"` (upstream
+/// `_display_name`).
+fn connector_display_name(row: &ConnectorAccountRow) -> String {
+    if let Some(alias) = row.alias.as_deref().filter(|s| !s.is_empty()) {
+        alias.to_owned()
+    } else {
+        let fallback = if row.label.is_empty() {
+            row.connection_id.as_str()
+        } else {
+            row.label.as_str()
+        };
+        format!("{fallback} (unnamed)")
+    }
+}
+
+/// One-per-line name hint over inventory order (upstream
+/// `_names_hint`).
+fn connector_names_hint(app: &str, rows: &[&ConnectorAccountRow]) -> String {
+    rows.iter()
+        .filter(|row| row.connector == app)
+        .map(|row| format!("  {}", connector_account_name(row)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Match one account by exact alias, else an unnamed exact
+/// label (upstream `_match_named`). A named account's label
+/// never matches. `what` is `rename` or `remove` (the absence
+/// noun follows it).
+fn match_connector_account<'a>(
+    app: &str,
+    rows: &[&'a ConnectorAccountRow],
+    name: &str,
+    what: &str,
+) -> Result<&'a ConnectorAccountRow, String> {
+    let mut by_alias: Option<&'a ConnectorAccountRow> = None;
+    let mut alias_hits = 0;
+    let mut by_label: Option<&'a ConnectorAccountRow> = None;
+    let mut label_hits = 0;
+    for row in rows.iter().filter(|row| row.connector == app).copied() {
+        if row.alias.as_deref() == Some(name) {
+            alias_hits += 1;
+            by_alias = Some(row);
+        } else if row.alias.is_none() && row.label == name {
+            label_hits += 1;
+            by_label = Some(row);
+        }
+    }
+    if alias_hits > 1 || label_hits > 1 {
+        return Err(format!(
+            "More than one {app} connection is called {name:?}."
+        ));
+    }
+    if let Some(only) = by_alias {
+        return Ok(only);
+    }
+    if let Some(only) = by_label {
+        return Ok(only);
+    }
+    let noun = if what == "rename" {
+        "connection"
+    } else {
+        "account"
+    };
+    Err(format!(
+        "No {app} {noun} is called {name:?}.\n{}",
+        connector_names_hint(app, rows)
+    ))
+}
+
+/// Pick one account for repair/remove (upstream
+/// `_pick_account`): explicit alias, else the only live row.
+/// Retired rows join only on request; ambiguity and absence
+/// name the remedy. Never mutates.
+fn pick_connector_account<'a>(
+    app: &str,
+    rows: &[&'a ConnectorAccountRow],
+    alias: Option<&str>,
+    retired_ok: bool,
+) -> Result<&'a ConnectorAccountRow, String> {
+    let candidates: Vec<&'a ConnectorAccountRow> = rows
+        .iter()
+        .filter(|row| row.connector == app && (retired_ok || !row.disabled))
+        .copied()
+        .collect();
+    if let Some(alias) = alias {
+        return match_connector_account(app, &candidates, alias, "remove");
+    }
+    if candidates.is_empty() {
+        return Err(format!("You have no {app} account yet."));
+    }
+    if candidates.len() > 1 {
+        return Err(format!(
+            "You have more than one {app} account. Pass --alias to choose:\n{}",
+            connector_names_hint(app, &candidates)
+        ));
+    }
+    Ok(candidates[0])
+}
+
+/// Print a connector failure: auth always becomes the sign-in
+/// line; anything else prints its own message. Both exit 1 on
+/// stderr.
+fn emit_connector_error<W2: Write>(err: &mut W2, error: &ConnectorError) -> ExitCode {
+    match error {
+        ConnectorError::Auth(_) => {
+            let _ = writeln!(err, "{CONNECTORS_SIGN_IN}");
+        }
+        other => {
+            let _ = writeln!(err, "{}", other.message());
+        }
+    }
+    ExitCode::FAILURE
+}
+
+/// `connectors list` for a signed-in caller: the catalog
+/// joined against live accounts for the connected state.
+async fn connectors_list_async<W1: Write, W2: Write>(
+    portal: &PortalClient,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let catalog = match portal.connector_catalog().await {
+        Ok(catalog) => catalog,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let accounts = match portal.connector_accounts().await {
+        Ok(accounts) => accounts,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let mut rows: Vec<(String, bool)> = catalog
+        .iter()
+        .map(|entry| {
+            let connected = accounts
+                .iter()
+                .any(|row| row.connector == entry.slug && !row.disabled && row.status == "active");
+            (entry.slug.clone(), connected)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    render_connector_list(&rows, out)
+}
+
+/// `connectors list` before sign-in: the public catalog, every
+/// row honestly not connected.
+async fn connectors_list_public_async<W1: Write, W2: Write>(
+    portal: &PortalClient,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let catalog = match portal.connector_catalog_public().await {
+        Ok(catalog) => catalog,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let mut rows: Vec<(String, bool)> = catalog
+        .iter()
+        .map(|entry| (entry.slug.clone(), false))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    render_connector_list(&rows, out)
+}
+
+fn render_connector_list<W: Write>(rows: &[(String, bool)], out: &mut W) -> ExitCode {
+    if rows.is_empty() {
+        let _ = writeln!(out, "No connectors are available.");
+        return ExitCode::SUCCESS;
+    }
+    let width = rows.iter().map(|(slug, _)| slug.len()).max().unwrap_or(0);
+    for (slug, connected) in rows {
+        let state = if *connected {
+            "connected"
+        } else {
+            "not connected"
+        };
+        let _ = writeln!(out, "{slug:<width$}  {state}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// `connectors accounts` (upstream `_accounts`): the caller's
+/// accounts, optionally one app, retired hidden unless asked.
+async fn connectors_accounts_async<W1: Write, W2: Write>(
+    portal: &PortalClient,
+    app: Option<&str>,
+    show_all: bool,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let app = app.map(|a| a.trim().to_ascii_lowercase());
+    let rows = match portal.connector_accounts().await {
+        Ok(rows) => rows,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let mut scoped: Vec<&ConnectorAccountRow> = rows
+        .iter()
+        .filter(|row| app.as_deref().is_none_or(|a| row.connector == a))
+        .collect();
+    let retired = scoped.iter().filter(|row| row.disabled).count();
+    if !show_all {
+        scoped.retain(|row| !row.disabled);
+    }
+    if scoped.is_empty() {
+        match app.as_deref() {
+            Some(app) => {
+                let _ = writeln!(out, "No {app} accounts are connected.");
+            }
+            None => {
+                let _ = writeln!(out, "No connector accounts are connected.");
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    scoped.sort_by(|a, b| {
+        (a.connector.as_str(), connector_account_name(a))
+            .cmp(&(b.connector.as_str(), connector_account_name(b)))
+    });
+    let connector_width = scoped
+        .iter()
+        .map(|row| row.connector.len())
+        .max()
+        .unwrap_or(0);
+    let name_width = scoped
+        .iter()
+        .map(|row| connector_display_name(row).len())
+        .max()
+        .unwrap_or(0);
+    for row in &scoped {
+        let mut status = row.status.clone();
+        if row.disabled {
+            status.push_str(" (retired)");
+        }
+        let _ = writeln!(
+            out,
+            "{:<connector_width$}  {:<name_width$}  {status}",
+            row.connector,
+            connector_display_name(row),
+        );
+    }
+    if !show_all && retired > 0 {
+        let _ = writeln!(out, "  {retired} retired (use --all to list)");
+    }
+    ExitCode::SUCCESS
+}
+
+/// `connectors rename` (upstream `_rename`): alias validation,
+/// exact-name match, then PATCH the opaque ID only.
+async fn connectors_rename_async<W1: Write, W2: Write>(
+    portal: &PortalClient,
+    app: &str,
+    name: &str,
+    new_alias: &str,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let app = app.trim().to_ascii_lowercase();
+    if let Err(message) = valid_connector_alias(new_alias) {
+        let _ = writeln!(err, "{message}");
+        return ExitCode::FAILURE;
+    }
+    let rows = match portal.connector_accounts().await {
+        Ok(rows) => rows,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let refs: Vec<&ConnectorAccountRow> = rows.iter().filter(|row| row.connector == app).collect();
+    let row = match match_connector_account(&app, &refs, name, "rename") {
+        Ok(row) => row,
+        Err(message) => {
+            let _ = writeln!(out, "{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match portal
+        .rename_connector_account(&row.connection_id, new_alias)
+        .await
+    {
+        Ok(()) => {
+            let _ = writeln!(out, "Renamed {app} account {name} to {new_alias}.");
+            ExitCode::SUCCESS
+        }
+        Err(ConnectorError::Conflict(_)) => {
+            let _ = writeln!(
+                err,
+                "The name {new_alias} is already used by another {app} account."
+            );
+            ExitCode::FAILURE
+        }
+        Err(ConnectorError::NotFound(_)) => {
+            let _ = writeln!(err, "That account no longer exists.");
+            ExitCode::FAILURE
+        }
+        Err(ConnectorError::Unsupported(_)) => {
+            let _ = writeln!(
+                err,
+                "This Nous Portal cannot rename connector accounts yet."
+            );
+            ExitCode::FAILURE
+        }
+        Err(error) => emit_connector_error(err, &error),
+    }
+}
+
+/// `connectors disconnect` (upstream `_disconnect`): pick (a
+/// retired login counts), confirm on a TTY or `--yes`, then
+/// DELETE the opaque ID only.
+#[allow(clippy::too_many_arguments)]
+async fn connectors_disconnect_async<R: BufRead, W1: Write, W2: Write>(
+    portal: &PortalClient,
+    app: &str,
+    alias: Option<&str>,
+    yes: bool,
+    input: &mut R,
+    tty: bool,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let app = app.trim().to_ascii_lowercase();
+    let rows = match portal.connector_accounts().await {
+        Ok(rows) => rows,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let refs: Vec<&ConnectorAccountRow> = rows.iter().filter(|row| row.connector == app).collect();
+    let row = match pick_connector_account(&app, &refs, alias, true) {
+        Ok(row) => row,
+        Err(message) => {
+            let _ = writeln!(out, "{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = connector_account_name(row).to_owned();
+    if !yes {
+        if !tty {
+            let _ = writeln!(
+                out,
+                "Refusing to remove an account without confirmation. Pass --yes to confirm."
+            );
+            return ExitCode::FAILURE;
+        }
+        let _ = write!(
+            out,
+            "Remove {app} account {name}? This signs Hermes out of it. [y/N] "
+        );
+        let _ = out.flush();
+        let mut line = String::new();
+        match input.read_line(&mut line) {
+            Ok(0) | Err(_) => {
+                let _ = writeln!(out, "\nDisconnect cancelled.");
+                return ExitCode::from(130);
+            }
+            Ok(_) => {}
+        }
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            let _ = writeln!(out, "Nothing removed.");
+            return ExitCode::SUCCESS;
+        }
+    }
+    match portal.delete_connector_account(&row.connection_id).await {
+        Ok(()) => {
+            let _ = writeln!(out, "Removed {app} account {name}.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => emit_connector_error(err, &error),
+    }
+}
+
+/// Render a settled link (upstream `_report_connect`):
+/// connected and skipped exit 0; anything else prints the
+/// detail, or the default line, on stderr and exits 1.
+fn report_connector_link<W1: Write, W2: Write>(
+    app: &str,
+    alias: Option<&str>,
+    state: &LinkWaitState,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let title = connector_app_title(app);
+    match state {
+        LinkWaitState::Connected => {
+            match alias {
+                Some(alias) => {
+                    let _ = writeln!(
+                        out,
+                        "{title} account {alias} is connected. Rename it anytime: hermes connectors rename {app} {alias} --to <new-name>"
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "{title} is connected.");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        LinkWaitState::Skipped => {
+            let _ = writeln!(out, "Skipped connecting {title}.");
+            ExitCode::SUCCESS
+        }
+        LinkWaitState::Failed(detail) if !detail.trim().is_empty() => {
+            let _ = writeln!(err, "{detail}");
+            ExitCode::FAILURE
+        }
+        _ => {
+            let _ = writeln!(err, "{title} did not finish connecting.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `connectors connect` (upstream `_connect` + `_wait_for_link`
+/// without the card UI): resolve a repair against fresh
+/// inventory, start one browser link, print its URL once, then
+/// poll the watched account every `poll_interval` until
+/// connected, skipped, failed, expired, not-connected,
+/// canceled, or the deadline.
+///
+/// Ownership: repairs address the opaque ID from fresh
+/// inventory (never the typed name); only result rows for our
+/// own app are honored; the wait watches exactly the minted
+/// ID and refuses to adopt a mismatched row. Cancellation
+/// ends the wait with no final mutation.
+#[allow(clippy::too_many_arguments)]
+async fn connectors_connect_async<W1: Write, W2: Write>(
+    gateway: &ConnectorGatewayClient,
+    portal: &PortalClient,
+    app: &str,
+    alias: Option<&str>,
+    reconnect: bool,
+    force: bool,
+    cancel: &tokio::sync::Notify,
+    deadline: Instant,
+    poll_interval: Duration,
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let app = app.trim().to_ascii_lowercase();
+    let mut alias = alias.map(str::trim).filter(|s| !s.is_empty());
+    if alias.is_some() && reconnect {
+        let _ = writeln!(
+            err,
+            "--alias names a new account; drop it or drop --reconnect."
+        );
+        return ExitCode::FAILURE;
+    }
+    if let Some(name) = alias
+        && let Err(message) = valid_connector_alias(name)
+    {
+        let _ = writeln!(err, "{message}");
+        return ExitCode::FAILURE;
+    }
+    let mut repair_id: Option<String> = None;
+    let mut name = alias.map(str::to_owned);
+    if reconnect {
+        let rows = match portal.connector_accounts().await {
+            Ok(rows) => rows,
+            Err(error) => return emit_connector_error(err, &error),
+        };
+        let refs: Vec<&ConnectorAccountRow> =
+            rows.iter().filter(|row| row.connector == app).collect();
+        let row = match pick_connector_account(&app, &refs, None, false) {
+            Ok(row) => row,
+            Err(message) => {
+                let _ = writeln!(out, "{message}");
+                return ExitCode::FAILURE;
+            }
+        };
+        repair_id = Some(row.connection_id.clone());
+        if row.status == "active" && !force {
+            let current = connector_account_name(row);
+            let _ = writeln!(
+                out,
+                "{app} account {current} is connected. Nothing to repair; pass --force to sign in again."
+            );
+            return ExitCode::SUCCESS;
+        }
+        name = Some(connector_account_name(row).to_owned());
+        alias = None;
+    }
+    let results = match gateway
+        .start_link(&app, alias, repair_id.as_deref(), reconnect)
+        .await
+    {
+        Ok(results) => results,
+        Err(error) => return emit_connector_error(err, &error),
+    };
+    let Some(mine) = results.iter().find(|row| row.connector == app) else {
+        let _ = writeln!(
+            out,
+            "Could not start connecting {app}. Try again in a moment."
+        );
+        return ExitCode::FAILURE;
+    };
+    if mine.status == "active" {
+        return report_connector_link(&app, name.as_deref(), &LinkWaitState::Connected, out, err);
+    }
+    if mine.status != "initiated" {
+        let _ = writeln!(
+            out,
+            "Could not start connecting {app}. Try again in a moment."
+        );
+        return ExitCode::FAILURE;
+    }
+    // The vendor URL prints once for the user to open. It is
+    // shown, never logged: this CLI writes no logs, and no
+    // query-carrying URL reaches any file.
+    match mine.connect_url.as_deref() {
+        Some(url) => {
+            let _ = writeln!(out, "Open this link in your browser to finish:\n{url}");
+        }
+        None => {
+            let _ = writeln!(out, "Finishing in your browser.");
+        }
+    }
+    let _ = out.flush();
+    let watched_id = mine.connection_id.clone();
+    let mut last = LinkWaitState::Waiting;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(poll_interval) => {
+                if Instant::now() >= deadline {
+                    return report_connector_link(&app, name.as_deref(), &last, out, err);
+                }
+                let state = match watched_id.as_deref() {
+                    // No minted ID: nothing observable; only the
+                    // deadline or a cancel can end the wait.
+                    None => LinkWaitState::Waiting,
+                    Some(watched) => match gateway.link_account(watched).await {
+                        Err(error) => return emit_connector_error(err, &error),
+                        Ok(None) => LinkWaitState::Waiting,
+                        Ok(Some(row)) => {
+                            if row.connection_id != watched || row.connector != app {
+                                LinkWaitState::Failed(
+                                    "The link returned a different account; refusing to adopt it."
+                                        .to_owned(),
+                                )
+                            } else {
+                                crate::portal_accounts::link_wait_state(Some(&row))
+                            }
+                        }
+                    },
+                };
+                match state {
+                    LinkWaitState::Waiting => {
+                        last = state;
+                    }
+                    terminal => {
+                        return report_connector_link(&app, name.as_deref(), &terminal, out, err);
+                    }
+                }
+            }
+            () = cancel.notified() => {
+                let _ = writeln!(out, "\nStopped waiting.");
+                return ExitCode::from(130);
+            }
+        }
     }
 }
 
@@ -4032,6 +4841,696 @@ mod tests {
         assert!(out.is_empty(), "unexpected stdout: {out:?}");
     }
 
+    // ---- connectors ----------------------------------------------------
+
+    /// Minimal std-only HTTP server for the connector verb
+    /// tests: records (method, path, authorization, body) per
+    /// hit and answers from a scripted responder.
+    #[derive(Clone, Debug)]
+    struct ConnectorLoopbackHit {
+        method: String,
+        path: String,
+        auth: Option<String>,
+        body: Vec<u8>,
+    }
+
+    struct ConnectorLoopback {
+        addr: std::net::SocketAddr,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<ConnectorLoopbackHit>>>,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ConnectorLoopback {
+        fn start(
+            respond: impl Fn(&str, &str, &[u8]) -> String + Send + 'static,
+            max_hits: usize,
+            idle: std::time::Duration,
+        ) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_thread = seen.clone();
+            let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let shutdown_thread = shutdown.clone();
+            let handle = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + idle;
+                let mut hits = 0;
+                while hits < max_hits
+                    && std::time::Instant::now() < deadline
+                    && !shutdown_thread.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    hits += 1;
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .expect("timeout");
+                    let mut head = Vec::new();
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match std::io::Read::read(&mut stream, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                head.extend_from_slice(&buf[..n]);
+                                if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 65536 {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let head_end = head
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| i + 4)
+                        .unwrap_or(head.len());
+                    let mut body = head.split_off(head_end.min(head.len()));
+                    let head_text = String::from_utf8_lossy(&head).into_owned();
+                    let mut lines = head_text.lines();
+                    let mut request = lines.next().unwrap_or("").split_whitespace();
+                    let method = request.next().unwrap_or("").to_owned();
+                    let path = request.next().unwrap_or("").to_owned();
+                    let auth = lines
+                        .filter_map(|line| {
+                            line.strip_prefix("Authorization:")
+                                .or_else(|| line.strip_prefix("authorization:"))
+                        })
+                        .map(|value| value.trim().to_owned())
+                        .next();
+                    let content_length = head_text
+                        .lines()
+                        .filter_map(|line| {
+                            line.strip_prefix("Content-Length:")
+                                .or_else(|| line.strip_prefix("content-length:"))
+                        })
+                        .filter_map(|value| value.trim().parse::<usize>().ok())
+                        .next()
+                        .unwrap_or(0)
+                        .min(65536);
+                    while body.len() < content_length {
+                        let mut chunk = vec![0u8; 4096];
+                        match std::io::Read::read(&mut stream, &mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => body.extend_from_slice(&chunk[..n]),
+                            Err(_) => break,
+                        }
+                    }
+                    body.truncate(content_length);
+                    let response = respond(&method, &path, &body);
+                    seen_thread
+                        .lock()
+                        .expect("seen")
+                        .push(ConnectorLoopbackHit {
+                            method,
+                            path,
+                            auth,
+                            body,
+                        });
+                    let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+            });
+            Self {
+                addr,
+                seen,
+                shutdown,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for ConnectorLoopback {
+        fn drop(&mut self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn connector_account_fixture(
+        id: &str,
+        connector: &str,
+        alias: Option<&str>,
+        label: &str,
+        status: &str,
+        disabled: bool,
+    ) -> crate::portal_accounts::ConnectorAccountRow {
+        crate::portal_accounts::ConnectorAccountRow {
+            connector: connector.to_owned(),
+            connection_id: id.to_owned(),
+            alias: alias.map(str::to_owned),
+            label: label.to_owned(),
+            status: status.to_owned(),
+            status_reason: None,
+            disabled,
+        }
+    }
+
+    #[test]
+    fn connectors_alias_validation_accepts_pattern() {
+        assert_eq!(valid_connector_alias("a").expect("one char"), "a");
+        assert_eq!(valid_connector_alias("9lives-2").expect("mix"), "9lives-2");
+        assert_eq!(
+            valid_connector_alias(&"x".repeat(32)).expect("max").len(),
+            32
+        );
+        for bad in ["", "A", "-x", "x_", "has space", &"x".repeat(33)] {
+            let err = valid_connector_alias(bad).expect_err("invalid");
+            assert!(
+                err.contains("Use 1 to 32 lowercase letters, digits or hyphens"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn connectors_app_title_falls_back() {
+        assert_eq!(connector_app_title("github"), "GitHub");
+        assert_eq!(connector_app_title("googlecalendar"), "Google Calendar");
+        assert_eq!(connector_app_title("foo-bar_baz"), "Foo Bar Baz");
+        assert_eq!(connector_app_title(""), "");
+    }
+
+    #[test]
+    fn connectors_match_named_prefers_exact_alias() {
+        let aliased =
+            connector_account_fixture("c1", "gmail", Some("work"), "Other", "active", false);
+        let unnamed = connector_account_fixture("c2", "gmail", None, "work", "active", false);
+        let rows = [&aliased, &unnamed];
+        // An exact alias beats the same-named label.
+        let picked = match_connector_account("gmail", &rows, "work", "rename").expect("alias");
+        assert_eq!(picked.connection_id, "c1");
+        // A named account's label never matches.
+        assert!(match_connector_account("gmail", &[&aliased], "Other", "rename").is_err());
+        // An unnamed label matches when no alias does.
+        let picked =
+            match_connector_account("gmail", &[&unnamed], "work", "rename").expect("label");
+        assert_eq!(picked.connection_id, "c2");
+        // Absence names the app, the name, and the hint.
+        let err = match_connector_account("gmail", &rows, "zzz", "rename").expect_err("absent");
+        assert!(
+            err.contains("No gmail connection is called \"zzz\"."),
+            "{err}"
+        );
+        assert!(err.contains("work"), "{err}");
+    }
+
+    #[test]
+    fn connectors_match_named_reports_ambiguity() {
+        let first = connector_account_fixture("c1", "gmail", Some("dup"), "One", "active", false);
+        let second = connector_account_fixture("c2", "gmail", Some("dup"), "Two", "active", false);
+        let err = match_connector_account("gmail", &[&first, &second], "dup", "rename")
+            .expect_err("ambiguous");
+        assert!(
+            err.contains("More than one gmail connection is called \"dup\"."),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn connectors_pick_account_paths() {
+        let live = connector_account_fixture("c1", "gmail", Some("a"), "A", "active", false);
+        let live_b = connector_account_fixture("c2", "gmail", Some("b"), "B", "active", false);
+        let retired = connector_account_fixture("c3", "gmail", Some("old"), "Old", "active", true);
+        // Explicit alias, retired included on request.
+        let picked = pick_connector_account("gmail", &[&live, &retired], Some("old"), true)
+            .expect("retired pick");
+        assert_eq!(picked.connection_id, "c3");
+        // Retired excluded by default.
+        assert!(pick_connector_account("gmail", &[&retired], Some("old"), false).is_err());
+        // One live account needs no alias.
+        let picked = pick_connector_account("gmail", &[&live], None, false).expect("single");
+        assert_eq!(picked.connection_id, "c1");
+        // Several live accounts demand --alias (and no delete).
+        let err =
+            pick_connector_account("gmail", &[&live, &live_b], None, false).expect_err("ambiguous");
+        assert!(err.contains("Pass --alias"), "{err}");
+        // None at all.
+        let err = pick_connector_account("gmail", &[], None, false).expect_err("none");
+        assert!(err.contains("You have no gmail account yet."), "{err}");
+    }
+
+    #[test]
+    fn connectors_link_report_renders_states() {
+        use crate::portal_accounts::LinkWaitState;
+        let render = |alias: Option<&str>, state: LinkWaitState| {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = report_connector_link("gmail", alias, &state, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).expect("utf8"),
+                String::from_utf8(err).expect("utf8"),
+            )
+        };
+        let (code, out, err) = render(Some("work"), LinkWaitState::Connected);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("Gmail account work is connected."), "{out}");
+        assert!(
+            out.contains("hermes connectors rename gmail work --to <new-name>"),
+            "{out}"
+        );
+        assert!(err.is_empty());
+        let (code, out, _) = render(None, LinkWaitState::Connected);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("Gmail is connected."), "{out}");
+        let (code, out, _) = render(None, LinkWaitState::Skipped);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("Skipped connecting Gmail."), "{out}");
+        let (code, _, err) = render(None, LinkWaitState::Failed("denied".to_owned()));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.contains("denied"), "{err}");
+        let (code, _, err) = render(None, LinkWaitState::Failed(String::new()));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.contains("Gmail did not finish connecting."), "{err}");
+        let (code, _, err) = render(None, LinkWaitState::Expired);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.contains("Gmail did not finish connecting."), "{err}");
+        let (code, _, err) = render(None, LinkWaitState::NotConnected);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.contains("Gmail did not finish connecting."), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connectors_alias_conflict_and_cancel() {
+        use crate::portal_accounts::{ConnectorGatewayClient, PortalClient};
+        // Portal loopback: inventory, alias-taken renames, and a
+        // mutation recorder for everything else.
+        let portal = ConnectorLoopback::start(
+            |method, path, _| {
+                if method == "GET" && path == "/api/v1/connectors/accounts" {
+                    let body = r#"{"accounts":[
+                        {"connectionId":"conn 1","connector":"gmail","alias":"a","label":"A","status":"active","disabled":false},
+                        {"connectionId":"conn-2","connector":"gmail","alias":"b","label":"B","status":"active","disabled":false}
+                    ]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if method == "PATCH" {
+                    let body = r#"{"error":{"code":"ALIAS_TAKEN","message":"taken"}}"#;
+                    format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+                }
+            },
+            8,
+            std::time::Duration::from_secs(10),
+        );
+        let portal_client =
+            PortalClient::new_allow_http(&format!("http://{}", portal.addr), "tok-loopback")
+                .expect("loopback client");
+
+        // Rename conflict: exact-ID scope, conflict message.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code =
+            connectors_rename_async(&portal_client, "gmail", "a", "taken", &mut out, &mut err)
+                .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            String::from_utf8(err).expect("utf8"),
+            "The name taken is already used by another gmail account.\n"
+        );
+        assert!(out.is_empty());
+        let seen = portal.seen.lock().expect("seen").clone();
+        let patch = seen
+            .iter()
+            .find(|hit| hit.method == "PATCH")
+            .expect("rename PATCH");
+        // Exact opaque-ID scope, one encoded segment, bearer
+        // attached, alias-only body.
+        assert_eq!(
+            patch.path, "/api/v1/connectors/accounts/conn%201",
+            "{seen:?}"
+        );
+        assert_eq!(
+            patch.auth.as_deref(),
+            Some(concat!("Bearer ", "tok-loopback")),
+            "{seen:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&patch.body).expect("json"),
+            serde_json::json!({"alias": "taken"}),
+        );
+
+        // Disconnect ambiguity: two live accounts, no --alias —
+        // exit 1 with no DELETE anywhere.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut input: &[u8] = b"";
+        let code = connectors_disconnect_async(
+            &portal_client,
+            "gmail",
+            None,
+            true,
+            &mut input,
+            false,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        // Selection errors print to stdout upstream (exit 1).
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("You have more than one gmail account."),
+            "{text}"
+        );
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+        assert!(
+            !portal
+                .seen
+                .lock()
+                .expect("seen")
+                .iter()
+                .any(|hit| hit.method == "DELETE"),
+            "ambiguous disconnect mutated"
+        );
+
+        // Connect cancel: gateway loopback stays pending; the
+        // cancel fires mid-wait. A fresh portal proves no final
+        // mutation follows the canceled link.
+        let gateway = ConnectorLoopback::start(
+            |method, path, _| {
+                if method == "POST" && path == "/v1/connectors/connections" {
+                    let body = r#"{"results":[{"connector":"gmail","status":"initiated","connectUrl":"https://vendor.example.com/oauth?state=x","connectionId":"conn-9"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body =
+                        r#"{"connectionId":"conn-9","connector":"gmail","status":"pending"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+            },
+            8,
+            std::time::Duration::from_secs(10),
+        );
+        let gateway_client =
+            ConnectorGatewayClient::new(&format!("http://{}", gateway.addr), "tok-loopback")
+                .expect("gateway client");
+        let quiet_portal = ConnectorLoopback::start(
+            |_, _, _| {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+            },
+            1,
+            std::time::Duration::from_secs(3),
+        );
+        let quiet_client =
+            PortalClient::new_allow_http(&format!("http://{}", quiet_portal.addr), "tok-loopback")
+                .expect("quiet client");
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            canceller.notify_one();
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_connect_async(
+            &gateway_client,
+            &quiet_client,
+            "gmail",
+            Some("work"),
+            false,
+            false,
+            &cancel,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(2),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(130));
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
+            text.contains("https://vendor.example.com/oauth?state=x"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Open this link in your browser to finish:"),
+            "{text}"
+        );
+        assert!(text.contains("Stopped waiting."), "{text}");
+        // The link start carried the app + alias scope; the
+        // canceled link touched no portal mutation surface.
+        let seen = gateway.seen.lock().expect("seen").clone();
+        let post = seen.iter().find(|hit| hit.method == "POST").expect("start");
+        let body = serde_json::from_slice::<serde_json::Value>(&post.body).expect("json");
+        assert_eq!(body["connectors"], serde_json::json!(["gmail"]), "{body}");
+        assert_eq!(body["alias"], serde_json::json!("work"), "{body}");
+        assert_eq!(body["reinitiate"], serde_json::json!(false), "{body}");
+        assert!(
+            quiet_portal.seen.lock().expect("seen").is_empty(),
+            "canceled link mutated portal state"
+        );
+    }
+
+    #[tokio::test]
+    async fn connectors_retired_rows_respect_all() {
+        use crate::portal_accounts::PortalClient;
+        let portal = ConnectorLoopback::start(
+            |_, _, _| {
+                let body = r#"{"accounts":[
+                    {"connectionId":"s1","connector":"slack","alias":"team","label":"Team","status":"active","disabled":false},
+                    {"connectionId":"g1","connector":"gmail","label":"Personal","status":"active","disabled":false},
+                    {"connectionId":"g2","connector":"gmail","alias":"old","label":"Old","status":"active","disabled":true},
+                    {"connectionId":"g3","connector":"gmail","alias":"zz","label":"Zed","status":"failed","disabled":false}
+                ]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            },
+            4,
+            std::time::Duration::from_secs(10),
+        );
+        let client =
+            PortalClient::new_allow_http(&format!("http://{}", portal.addr), "tok-loopback")
+                .expect("loopback client");
+        // Retired hidden by default, sorted by connector+name.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_accounts_async(&client, None, false, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Personal (unnamed)"), "{text}");
+        assert!(text.contains("zz"), "{text}");
+        assert!(!text.contains("  old "), "{text}");
+        assert!(text.contains("1 retired (use --all to list)"), "{text}");
+        let personal = text.find("Personal").expect("personal");
+        let zz = text.find("  zz ").expect("zz");
+        let slack = text.find("team").expect("team");
+        assert!(personal < zz && zz < slack, "{text}");
+        // --all shows the retired row marked.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_accounts_async(&client, None, true, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("  old "), "{text}");
+        assert!(text.contains("(retired)"), "{text}");
+        assert!(!text.contains("use --all to list"), "{text}");
+        // App filter narrows to one connector.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code =
+            connectors_accounts_async(&client, Some("gmail"), false, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains("slack"), "{text}");
+        assert!(text.contains("1 retired (use --all to list)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn connectors_auth_failure_points_at_portal() {
+        use crate::portal_accounts::PortalClient;
+        let portal = ConnectorLoopback::start(
+            |_, _, _| {
+                let body = r#"{"error":{"code":"unauthorized","message":"bad token"}}"#;
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            },
+            2,
+            std::time::Duration::from_secs(10),
+        );
+        let client = PortalClient::new_allow_http(&format!("http://{}", portal.addr), "tok-dead")
+            .expect("loopback client");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_rename_async(&client, "gmail", "a", "b", &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            String::from_utf8(err).expect("utf8"),
+            "Run `hermes portal` to sign in.\n"
+        );
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connectors_list_joins_connected_state() {
+        use crate::portal_accounts::PortalClient;
+        let portal = ConnectorLoopback::start(
+            |_, path, _| {
+                let body = if path == "/api/v1/connectors/catalog/public" {
+                    r#"{"connectors":[{"slug":"gmail","name":"Gmail"},{"slug":"slack","name":"Slack"}]}"#
+                } else if path == "/api/v1/connectors/catalog" {
+                    r#"{"connectors":[{"slug":"slack","name":"Slack"},{"slug":"gmail","name":"Gmail"}]}"#
+                } else {
+                    r#"{"accounts":[
+                        {"connectionId":"g1","connector":"gmail","alias":"work","label":"Work","status":"active","disabled":false},
+                        {"connectionId":"s1","connector":"slack","label":"Team","status":"failed","disabled":false}
+                    ]}"#
+                };
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            },
+            4,
+            std::time::Duration::from_secs(10),
+        );
+        let client =
+            PortalClient::new_allow_http(&format!("http://{}", portal.addr), "tok-loopback")
+                .expect("loopback client");
+        // Signed-in: catalog joined against live active
+        // accounts (a failed login is not connected).
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_list_async(&client, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty(), "unexpected stderr: {err:?}");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("gmail  connected"), "{text}");
+        assert!(text.contains("slack  not connected"), "{text}");
+        assert!(
+            text.find("gmail").expect("gmail") < text.find("slack").expect("slack"),
+            "{text}"
+        );
+        // Signed-out: the public catalog, honestly unconnected.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_list_public_async(&client, &mut out, &mut err).await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("gmail  not connected"), "{text}");
+        assert!(text.contains("slack  not connected"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn connectors_disconnect_prompt_paths() {
+        use crate::portal_accounts::PortalClient;
+        let portal = ConnectorLoopback::start(
+            |method, path, _| {
+                let body = if method == "GET" {
+                    r#"{"accounts":[{"connectionId":"g1","connector":"gmail","alias":"work","label":"Work","status":"active","disabled":false}]}"#
+                } else {
+                    r#"{"connectionId":"g1","connector":"gmail","status":"removed"}"#
+                };
+                let _ = path;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            },
+            8,
+            std::time::Duration::from_secs(10),
+        );
+        let client =
+            PortalClient::new_allow_http(&format!("http://{}", portal.addr), "tok-loopback")
+                .expect("loopback client");
+        // "y" on a TTY deletes the opaque ID.
+        let mut input: &[u8] = b"y\n";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_disconnect_async(
+            &client, "gmail", None, false, &mut input, true, &mut out, &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Removed gmail account work."), "{text}");
+        let seen = portal.seen.lock().expect("seen").clone();
+        assert!(
+            seen.iter()
+                .any(|hit| hit.method == "DELETE" && hit.path == "/api/v1/connectors/accounts/g1"),
+            "{seen:?}"
+        );
+        // "n" removes nothing.
+        let mut input: &[u8] = b"n\n";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_disconnect_async(
+            &client, "gmail", None, false, &mut input, true, &mut out, &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("Nothing removed.")
+        );
+        // EOF cancels the disconnect.
+        let mut input: &[u8] = b"";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_disconnect_async(
+            &client, "gmail", None, false, &mut input, true, &mut out, &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(130));
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("Disconnect cancelled.")
+        );
+        // No TTY and no --yes refuses without prompting.
+        let mut input: &[u8] = b"";
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = connectors_disconnect_async(
+            &client, "gmail", None, false, &mut input, false, &mut out, &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(out)
+                .expect("utf8")
+                .contains("Refusing to remove an account without confirmation.")
+        );
+    }
+
     use hermes_daemon::dashboard_api_oauth::{
         DeviceLoginError, DeviceLoginStart, DeviceLoginStatus,
     };
@@ -4298,11 +5797,6 @@ mod tests {
             ("egress", "config"),
             ("browser", "close-profile"),
             ("browser", "export-signins"),
-            ("connectors", "list"),
-            ("connectors", "accounts"),
-            ("connectors", "connect"),
-            ("connectors", "rename"),
-            ("connectors", "disconnect"),
             ("computer-use", "install"),
             ("computer-use", "permissions grant"),
             ("computer-use", "screen status"),
@@ -4382,15 +5876,9 @@ mod tests {
             ),
             ExitCode::FAILURE
         );
-        assert_eq!(
-            run_connectors(
-                "default",
-                ConnectorsArgs {
-                    command: Some(ConnectorsCommand::List)
-                }
-            ),
-            ExitCode::FAILURE
-        );
+        // connectors list is real now (see the
+        // connectors_* tests); a live call here would fetch
+        // the network, so it stays out of this matrix.
         assert_eq!(
             run_pets(
                 "default",
@@ -4615,16 +6103,13 @@ mod tests {
             ExitCode::from(2),
             "bare browser prints help and exits 2"
         );
-        // Default-verb bare heads refuse by name at exit 1.
+        // Default-verb bare heads refuse by name at exit 1
+        // (bare connectors runs the real list now, so it stays
+        // out of this matrix: it would fetch the network).
         assert_eq!(
             run_vault("default", VaultArgs { command: None }),
             ExitCode::FAILURE,
             "bare vault refuses as vault list"
-        );
-        assert_eq!(
-            run_connectors("default", ConnectorsArgs { command: None }),
-            ExitCode::FAILURE,
-            "bare connectors refuses as connectors list"
         );
         assert_eq!(
             run_plugins("default", PluginsArgs { command: None }),
