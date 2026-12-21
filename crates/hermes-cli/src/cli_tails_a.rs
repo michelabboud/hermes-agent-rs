@@ -24,7 +24,7 @@
 //! matching upstream `send_cmd.py`).
 #![allow(dead_code)] // entrypoints are wired by the integration stage
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1615,6 +1615,7 @@ async fn fallback_check_live(home: &Path, secrets: &ProfileSecrets, as_json: boo
 // that is only a MEDIA token is refused by name.
 // ---------------------------------------------------------------------
 
+#[derive(Debug)]
 struct SendPlatform {
     id: &'static str,
     token_env: &'static str,
@@ -1663,6 +1664,115 @@ fn send_platform(id: &str) -> Option<&'static SendPlatform> {
     SEND_PLATFORMS.iter().find(|p| p.id == id)
 }
 
+/// One cached channel row (upstream `channel_directory.json`
+/// entry shape: id, name, optional type/guild/thread).
+struct ChannelEntry {
+    id: String,
+    name: String,
+    channel_type: Option<String>,
+    guild: Option<String>,
+}
+
+/// Decoded `<home>/channel_directory.json` platforms map.
+struct ChannelDirectory {
+    platforms: HashMap<String, Vec<ChannelEntry>>,
+}
+
+/// Load the profile's channel directory, if any. A missing,
+/// unreadable, or misshapen cache is `None` (the caller falls
+/// back to the use-numeric-ID hint); corrupt rows are skipped
+/// per-row rather than failing the document.
+fn load_channel_directory(home: &Path) -> Option<ChannelDirectory> {
+    let bytes = std::fs::read(home.join("channel_directory.json")).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text: &str = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let doc: Value = serde_json::from_str(text).ok()?;
+    let mut platforms = HashMap::new();
+    for (name, rows) in doc.get("platforms")?.as_object()? {
+        let mut entries = Vec::new();
+        if let Some(rows) = rows.as_array() {
+            for row in rows {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                let entry_name = row.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                if id.is_empty() || entry_name.is_empty() {
+                    continue;
+                }
+                let nonempty = |key: &str| {
+                    row.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                };
+                entries.push(ChannelEntry {
+                    id: id.to_owned(),
+                    name: entry_name.to_owned(),
+                    channel_type: nonempty("type"),
+                    guild: nonempty("guild"),
+                });
+            }
+        }
+        platforms.insert(name.clone(), entries);
+    }
+    Some(ChannelDirectory { platforms })
+}
+
+/// Upstream query normalization (`_normalize_channel_query`):
+/// strip `#`s, trim, lowercase.
+fn normalize_channel_query(value: &str) -> String {
+    value.trim_start_matches('#').trim().to_lowercase()
+}
+
+/// Human-facing target label (upstream `_channel_target_name`).
+fn channel_target_label(platform: &str, entry: &ChannelEntry) -> String {
+    if platform == "discord" {
+        if entry.guild.is_some() {
+            return format!("#{}", entry.name);
+        }
+        return entry.name.clone();
+    }
+    match &entry.channel_type {
+        Some(channel_type) => format!("{} ({channel_type})", entry.name),
+        None => entry.name.clone(),
+    }
+}
+
+enum ChannelResolution {
+    Id(String),
+    Unknown,
+    Ambiguous(Vec<String>),
+}
+
+/// Resolve a `#name` query within one platform's cached rows by
+/// normalized name or display label. Unlike upstream first-match
+/// wins, multiple rows with different IDs are ambiguous and fail.
+fn resolve_channel_name(
+    directory: &ChannelDirectory,
+    platform: &str,
+    query: &str,
+) -> ChannelResolution {
+    let query = normalize_channel_query(query);
+    let mut ids: Vec<String> = directory
+        .platforms
+        .get(platform)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|entry| {
+            normalize_channel_query(&entry.name) == query
+                || normalize_channel_query(&channel_target_label(platform, entry)) == query
+        })
+        .map(|entry| entry.id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    match ids.as_slice() {
+        [] => ChannelResolution::Unknown,
+        [one] => ChannelResolution::Id(one.clone()),
+        _ => ChannelResolution::Ambiguous(ids),
+    }
+}
+
+#[derive(Debug)]
 struct SendPlan {
     platform: &'static SendPlatform,
     chat: String,
@@ -1764,16 +1874,48 @@ fn resolve_send_plan(
         ));
     };
     let chat = match chat_seg {
-        Some(c) if c.starts_with('#') => {
-            return Err((
-                format!(
-                    "unknown chat '{c}' for {}: channel names need channel-directory resolution, \
-                     which is not available in this build; use the numeric channel id",
-                    platform.id
-                ),
-                true,
-            ));
-        }
+        // `#name` resolves within the target platform's cached
+        // rows only (a disabled or unsupported platform already
+        // failed above, so its entries can never resolve here).
+        // The `:thread` segment rides through untouched.
+        Some(c) if c.starts_with('#') => match load_channel_directory(home) {
+            None => {
+                return Err((
+                    format!(
+                        "unknown chat '{c}' for {}: no channel directory cache at {}; \
+                             use the numeric channel id",
+                        platform.id,
+                        home.join("channel_directory.json").display()
+                    ),
+                    true,
+                ));
+            }
+            Some(directory) => match resolve_channel_name(&directory, platform.id, &c) {
+                ChannelResolution::Id(id) => id,
+                ChannelResolution::Unknown => {
+                    return Err((
+                        format!(
+                            "unknown chat '{c}' for {}: no channel directory entry matches; \
+                                 use the numeric channel id",
+                            platform.id
+                        ),
+                        true,
+                    ));
+                }
+                ChannelResolution::Ambiguous(ids) => {
+                    return Err((
+                        format!(
+                            "chat name '{c}' for {} is ambiguous (matches {} channels with \
+                                 different IDs: {}); use the numeric channel id",
+                            platform.id,
+                            ids.len(),
+                            ids.join(", ")
+                        ),
+                        true,
+                    ));
+                }
+            },
+        },
         Some(c) => c,
         None => secrets
             .get(platform.home_env)
@@ -2105,6 +2247,8 @@ fn send_list(
     as_json: bool,
 ) -> ExitCode {
     let doc = read_config(home).unwrap_or_else(|_| json!({}));
+    // Same directory `--dry-run` and send resolve against.
+    let directory = load_channel_directory(home);
     let mut platforms = BTreeMap::new();
     for p in SEND_PLATFORMS {
         if let Some(f) = filter
@@ -2119,14 +2263,36 @@ fn send_list(
             .get(p.home_env)
             .is_some_and(|v| !v.trim().is_empty())
             || config_home_chat(&doc, p.id).is_some();
+        let enabled = platform_enabled(&doc, p.id);
+        // Directory entries for a disabled platform are rejected
+        // (unsupported platforms never reach this loop).
+        let channels: Vec<Value> = if enabled {
+            directory
+                .as_ref()
+                .and_then(|dir| dir.platforms.get(p.id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "id": entry.id,
+                        "name": entry.name,
+                        "label": channel_target_label(p.id, entry),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         platforms.insert(
             p.id.to_owned(),
             json!({
                 "configured": configured,
                 "home_channel_set": home_set,
-                "enabled": platform_enabled(&doc, p.id),
+                "enabled": enabled,
                 "credential_env": p.token_env,
                 "home_env": p.home_env,
+                "channels": channels,
             }),
         );
     }
@@ -2171,6 +2337,13 @@ fn send_list(
             if configured { "set" } else { "missing" },
             if home_set { "set" } else { "unset" },
         );
+        if let Some(channels) = info.get("channels").and_then(Value::as_array) {
+            for channel in channels {
+                let label = channel.get("label").and_then(Value::as_str).unwrap_or("?");
+                let channel_id = channel.get("id").and_then(Value::as_str).unwrap_or("?");
+                println!("  {label} -> {channel_id}");
+            }
+        }
     }
     ok()
 }
@@ -4511,6 +4684,83 @@ mod tests {
             "{err:?}"
         );
         assert!(err.1, "usage error");
+    }
+
+    #[tokio::test]
+    async fn send_dry_run_named_channel_and_ambiguity() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join(".env"),
+            "TELEGRAM_BOT_TOKEN=test-token\nDISCORD_BOT_TOKEN=test-token\n",
+        )
+        .expect("env");
+        std::fs::write(
+            home.join("channel_directory.json"),
+            r#"{"updated_at": "2026-01-01T00:00:00", "platforms": {
+              "telegram": [{"id": "-10012345", "name": "general", "type": "channel"}],
+              "discord": [
+                {"id": "111", "name": "general", "guild": "GuildA", "type": "channel"},
+                {"id": "222", "name": "general", "guild": "GuildB", "type": "channel"}
+              ]
+            }}"#,
+        )
+        .expect("directory");
+        let secrets = secrets_for(home, &[]);
+
+        // Valid Telegram name resolves to the exact numeric target.
+        let plan = resolve_send_plan("telegram:#general", "hi", home, &secrets).expect("resolve");
+        assert_eq!(plan.chat, "-10012345");
+        // Topic/thread selection survives name resolution.
+        let plan =
+            resolve_send_plan("telegram:#general:42", "hi", home, &secrets).expect("resolve");
+        assert_eq!(plan.chat, "-10012345");
+        assert_eq!(plan.thread.as_deref(), Some("42"));
+        // Dry run reports success for the resolved name.
+        let code = run_send(
+            &words(&["--to", "telegram:#general", "--dry-run", "hello"]),
+            home,
+            &secrets,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // Unknown name and missing cache both hint numeric IDs.
+        let err = resolve_send_plan("telegram:#nope", "hi", home, &secrets).expect_err("unknown");
+        assert!(err.0.contains("numeric channel id"), "{}", err.0);
+        let bare = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(bare.path().join(".env"), "TELEGRAM_BOT_TOKEN=x\n").expect("env");
+        let bare_secrets = secrets_for(bare.path(), &[]);
+        let err = resolve_send_plan("telegram:#general", "hi", bare.path(), &bare_secrets)
+            .expect_err("nocache");
+        assert!(err.0.contains("numeric channel id"), "{}", err.0);
+
+        // Colliding Discord rows fail the real send path with no
+        // transport activity: exit 2 plus zero stub connections.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stub_base = format!("http://{}", listener.local_addr().expect("stub addr"));
+        let stub_secrets = secrets_for(
+            home,
+            &[
+                ("DISCORD_BOT_TOKEN", "test-token"),
+                ("DISCORD_API_BASE", &stub_base),
+            ],
+        );
+        let code = run_send(
+            &words(&["--to", "discord:#general", "hello"]),
+            home,
+            &stub_secrets,
+        )
+        .await;
+        assert_eq!(code, ExitCode::from(2));
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "no HTTP attempt on ambiguity"
+        );
     }
 
     #[tokio::test]
