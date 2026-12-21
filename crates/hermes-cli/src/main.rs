@@ -1552,6 +1552,18 @@ fn session_token_totals(ctx: &ChatContext) -> (i64, i64, i64, i64) {
     counts.unwrap_or((0, 0, 0, 0))
 }
 
+tokio::task_local! {
+    /// Drain for durable cron settlements started under a
+    /// `--run-budget` turn: each settlement holds a clone of the
+    /// scope sender until its store write lands, so the budget
+    /// expiry below can wait for channel close instead of
+    /// publishing the terminal result while a settlement is still
+    /// retrying writer contention. Channel messages are
+    /// durable-settlement errors, logged once by the drain; a
+    /// settlement that lands cleanly sends nothing.
+    static CRON_DRAIN: mpsc::UnboundedSender<String>;
+}
+
 /// Run `fut` under the `--run-budget` wall-clock cap when set:
 /// elapsing aborts the turn future with a named budget error
 /// (upstream caps provider stale timeouts to the remaining budget
@@ -1563,12 +1575,28 @@ where
 {
     match budget {
         None => Ok(fut.await),
-        Some(seconds) => match tokio::time::timeout(Duration::from_secs_f64(seconds), fut).await {
-            Ok(output) => Ok(output),
-            Err(_) => Err(format!(
-                "run budget of {seconds}s exceeded; the turn was aborted (--run-budget)"
-            )),
-        },
+        Some(seconds) => {
+            let (drain_tx, mut drain_rx) = mpsc::unbounded_channel::<String>();
+            let scoped = CRON_DRAIN.scope(drain_tx, fut);
+            match tokio::time::timeout(Duration::from_secs_f64(seconds), scoped).await {
+                Ok(output) => Ok(output),
+                Err(_) => {
+                    // The timeout dropped the turn and destroyed the
+                    // scope sender with it; spawned cron settlements
+                    // hold clones until their writes land. Wait for
+                    // channel close before publishing the terminal
+                    // result so no started settlement is dropped with
+                    // the turn. Nothing new starts here: the drain
+                    // only waits and logs settlement errors once.
+                    while let Some(error) = drain_rx.recv().await {
+                        eprintln!("hermes-agent cron: {error}");
+                    }
+                    Err(format!(
+                        "run budget of {seconds}s exceeded; the turn was aborted (--run-budget)"
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -11129,12 +11157,33 @@ struct ManualCronClaim {
     home: PathBuf,
     runtime: tokio::runtime::Handle,
     claim: Option<hermes_cron::ClaimedJob>,
+    /// Budget-drain sender captured before the claim worker spawned
+    /// (`None` outside a `--run-budget` scope): carried into every
+    /// settlement path so an expiry waits for the write to land.
+    drain: Option<mpsc::UnboundedSender<String>>,
+}
+
+/// Report a settlement error: into the budget drain when the claim
+/// runs under one (the drain logs it once after the expiry), else
+/// to stderr exactly as before (no scope, no drain exists).
+fn report_cron_settlement_error(drain: Option<&mpsc::UnboundedSender<String>>, message: String) {
+    match drain {
+        Some(sender) => {
+            let _ = sender.send(message);
+        }
+        None => eprintln!("hermes-agent cron: {message}"),
+    }
 }
 
 impl Drop for ManualCronClaim {
     fn drop(&mut self) {
         if let Some(claim) = self.claim.take() {
             let home = self.home.clone();
+            // Register the drain sender in the spawned settlement
+            // before this owner is gone: the sender outlives the
+            // dropped turn and keeps the budget drain open until
+            // the cancelled write lands.
+            let drain = self.drain.take();
             self.runtime.spawn(async move {
                 if let Err(error) = finish_cron_run(
                     &home,
@@ -11146,9 +11195,12 @@ impl Drop for ManualCronClaim {
                 )
                 .await
                 {
-                    eprintln!(
-                        "hermes-agent cron: cannot release cancelled claim for job {}: {error}",
-                        claim.job.id
+                    report_cron_settlement_error(
+                        drain.as_ref(),
+                        format!(
+                            "cannot release cancelled claim for job {}: {error}",
+                            claim.job.id
+                        ),
                     );
                 }
             });
@@ -11157,11 +11209,15 @@ impl Drop for ManualCronClaim {
 }
 
 /// Claim a job for a manual run, dropping the writer before starting a turn.
+/// `drain` is the budget-drain sender captured by the caller before
+/// spawning the claim worker (task-local scope does not cross the
+/// blocking boundary); the claim carries it into every settlement.
 fn claim_cron_job_for_run(
     home: PathBuf,
     job_id: &str,
     owner: &str,
     runtime: tokio::runtime::Handle,
+    drain: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<Option<ManualCronClaim>, String> {
     let store = hermes_cron::CronStore::open_interactive(&home.join("cron.db"))
         .map_err(|e| format!("Cannot open cron store: {e}"))?;
@@ -11177,6 +11233,7 @@ fn claim_cron_job_for_run(
         home,
         runtime,
         claim: Some(claim),
+        drain,
     }))
 }
 
@@ -11402,8 +11459,13 @@ async fn execute_manual_cron_run(
     let claim_id = job.id.clone();
     let claim_owner = owner.to_owned();
     let runtime = tokio::runtime::Handle::current();
+    // Capture the budget-drain sender BEFORE spawning the claim
+    // worker: the scope cannot be reached from the blocking thread,
+    // and a cancelled-while-acquiring claim must still settle into
+    // the drain once the worker finishes.
+    let claim_drain = CRON_DRAIN.try_with(|sender| sender.clone()).ok();
     let claim = tokio::task::spawn_blocking(move || {
-        claim_cron_job_for_run(claim_home, &claim_id, &claim_owner, runtime)
+        claim_cron_job_for_run(claim_home, &claim_id, &claim_owner, runtime, claim_drain)
     })
     .await
     .map_err(|e| format!("cron claim task failed: {e}"))??;
@@ -11479,12 +11541,17 @@ async fn execute_manual_cron_run(
     // Keep both the result and heartbeat alive if the caller drops the
     // future while the completed run is waiting to settle.
     let claim = pending_claim.claim.take().expect("manual claim acquired");
+    // Register the drain sender in the detached settlement before
+    // spawning: a budget expiry drops this turn but the settlement
+    // task survives, and the drain must wait for its write.
+    let settle_drain = pending_claim.drain.clone();
+    let settle_job_id = claim.job.id.clone();
     let settle_home = home.to_path_buf();
     let delivered = turn.is_ok();
     let error = turn.as_ref().err().cloned();
     let settlement = tokio::spawn(async move {
         let _heartbeat = heartbeat;
-        finish_cron_run(
+        let outcome = finish_cron_run(
             &settle_home,
             &claim.job.id,
             &claim.token,
@@ -11492,7 +11559,19 @@ async fn execute_manual_cron_run(
             delivered,
             error.as_deref(),
         )
-        .await
+        .await;
+        // A failed inline settlement already propagates through the
+        // return value when the turn is alive, so report into the
+        // drain only (the drain logs it once after an expiry);
+        // without a scope nothing extra is printed.
+        if let Err(settle_error) = &outcome
+            && let Some(sender) = &settle_drain
+        {
+            let _ = sender.send(format!(
+                "cannot record run result for job {settle_job_id}: {settle_error}"
+            ));
+        }
+        outcome
     })
     .await
     .map_err(|e| format!("cron result recording task failed: {e}"))?;
@@ -33732,7 +33811,7 @@ mod tests {
         let job_id = job.id.clone();
         let (acquired, observed) = tokio::sync::oneshot::channel();
         let pending = tokio::task::spawn_blocking(move || {
-            let claim = claim_cron_job_for_run(owned_home, &job_id, "test", runtime)
+            let claim = claim_cron_job_for_run(owned_home, &job_id, "test", runtime, None)
                 .unwrap()
                 .unwrap();
             acquired.send(()).unwrap();
@@ -33840,6 +33919,158 @@ mod tests {
             .unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].error.as_deref(), Some("fixture turn failure"));
+    }
+
+    #[tokio::test]
+    async fn budget_expiry_waits_for_manual_cron_result() {
+        struct CompletesUnderLock {
+            db: PathBuf,
+            done: std::sync::Mutex<
+                Option<tokio::sync::oneshot::Sender<hermes_cron::WriterLockGuard>>,
+            >,
+        }
+        #[async_trait::async_trait]
+        impl CronTurnRunner for CompletesUnderLock {
+            async fn run_job_turn(&self, _: &str, _: &hermes_cron::Job) -> Result<String, String> {
+                let writer = hermes_cron::try_acquire_writer_lock(&self.db).unwrap();
+                assert!(
+                    self.done
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(writer)
+                        .is_ok()
+                );
+                Ok("fixture turn output".to_owned())
+            }
+        }
+
+        // A completed manual run whose settlement is stuck on a held
+        // writer: the budget expires but the budgeted future stays
+        // pending until the guard is released, then reports the
+        // named budget error with one durable successful attempt.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let db = home.join("cron.db");
+        let job = {
+            let store = hermes_cron::CronStore::open(&db).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let owned_home = home.to_path_buf();
+        let run_job = job.clone();
+        let runner = CompletesUnderLock {
+            db: db.clone(),
+            done: std::sync::Mutex::new(Some(done)),
+        };
+        let run = tokio::spawn(async move {
+            with_run_budget(
+                Some(0.2),
+                execute_manual_cron_run(&owned_home, &[], &run_job, None, "test", &runner),
+            )
+            .await
+        });
+        let writer = completed.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !run.is_finished(),
+            "budget expiry must wait for the pending settlement"
+        );
+        drop(writer);
+        let result = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("settlement drains after the writer is released")
+            .unwrap();
+        match result {
+            Err(error) => assert_eq!(
+                error,
+                "run budget of 0.2s exceeded; the turn was aborted (--run-budget)"
+            ),
+            Ok(_) => panic!("budget expiry must report the named budget error"),
+        }
+        let attempts = hermes_cron::CronStore::open(&db)
+            .unwrap()
+            .list_attempts(&job.id)
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].error.is_none(), "{:?}", attempts[0].error);
+        let row = cron_job_fresh(home, &job.id).unwrap();
+        assert_eq!(row.last_status.as_deref(), Some("ok"));
+        assert!(row.claim_token.is_none());
+
+        // Cancellation while the claim worker is still acquiring:
+        // the worker's eventual claim is settled as cancelled, and
+        // the budgeted future stays pending until that settlement
+        // lands. The turn must never run (`NeverRuns` would record
+        // its own failure instead of the cancellation).
+        struct NeverRuns;
+        #[async_trait::async_trait]
+        impl CronTurnRunner for NeverRuns {
+            async fn run_job_turn(&self, _: &str, _: &hermes_cron::Job) -> Result<String, String> {
+                Err("turn must not run after cancellation".to_owned())
+            }
+        }
+        let dir2 = tempfile::tempdir().unwrap();
+        let home2 = dir2.path();
+        let db2 = home2.join("cron.db");
+        let job2 = {
+            let store = hermes_cron::CronStore::open(&db2).unwrap();
+            store
+                .create_job(
+                    &hermes_cron::NewJob::prompt(
+                        hermes_cron::Schedule::interval(30).unwrap(),
+                        "test",
+                    ),
+                    &jiff::ZonedDateTime::now(),
+                )
+                .unwrap()
+        };
+        let writer2 = hermes_cron::try_acquire_writer_lock(&db2).unwrap();
+        let owned_home2 = home2.to_path_buf();
+        let run_job2 = job2.clone();
+        let runner2 = NeverRuns;
+        let run2 = tokio::spawn(async move {
+            with_run_budget(
+                Some(0.2),
+                execute_manual_cron_run(&owned_home2, &[], &run_job2, None, "test", &runner2),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !run2.is_finished(),
+            "budget expiry must wait for the acquiring claim worker"
+        );
+        drop(writer2);
+        let result2 = tokio::time::timeout(Duration::from_secs(10), run2)
+            .await
+            .expect("cancelled claim settles after the writer is released")
+            .unwrap();
+        match result2 {
+            Err(error) => assert_eq!(
+                error,
+                "run budget of 0.2s exceeded; the turn was aborted (--run-budget)"
+            ),
+            Ok(_) => panic!("budget expiry must report the named budget error"),
+        }
+        let attempts2 = hermes_cron::CronStore::open(&db2)
+            .unwrap()
+            .list_attempts(&job2.id)
+            .unwrap();
+        assert_eq!(attempts2.len(), 1);
+        assert_eq!(
+            attempts2[0].error.as_deref(),
+            Some("cancelled before the run result was available")
+        );
     }
 
     #[tokio::test]
