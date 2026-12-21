@@ -2825,14 +2825,583 @@ fn worktree_remove(flags: &RepoFlag, home: &Path) -> ExitCode {
     }
 }
 
-fn worktree_prune(flags: &RepoFlag) -> ExitCode {
-    if flags.branches_only {
-        eprintln!(
-            "hermes worktree prune: not available as --branches-only in this build: merged-branch \
-             reclaim (with the archive sweep) is not wired in this build. Nothing was changed."
-        );
-        return fail();
+/// Branches never considered for deletion, in any mode
+/// (upstream `_PROTECTED_BRANCHES`).
+const PRUNE_PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "dev", "trunk"];
+
+/// Bounded cherry probe: a branch this far ahead of upstream is
+/// a stale-base lane, not merged scratch (upstream
+/// `_MAX_CHERRY_AHEAD`).
+const PRUNE_MAX_CHERRY_AHEAD: u64 = 50;
+
+/// Remote trunk candidates merged work is judged against, in
+/// order (upstream `_REMOTE_TRUNK_CANDIDATES`).
+const PRUNE_REMOTE_TRUNK: &[&str] = &["origin/HEAD", "origin/main", "origin/master"];
+
+/// Local trunk candidates for repos with no remote-tracking refs
+/// (upstream `_LOCAL_TRUNK_CANDIDATES`).
+const PRUNE_LOCAL_TRUNK: &[&str] = &["main", "master"];
+
+/// Read-only branch audit data shared by the tree sweep (which
+/// ignores one tree's own checkout) and the branch pass.
+struct BranchAudit {
+    upstream: Option<String>,
+    merged_upstream: std::collections::HashSet<String>,
+    merged_head: std::collections::HashSet<String>,
+    /// branch -> checking worktree path.
+    active: std::collections::HashMap<String, String>,
+    branches: Vec<String>,
+}
+
+/// One tree's sweep decision: the plan in dry-run, the outcome
+/// live (upstream `worktree_sweep.Decision`, scoped to this
+/// pruner's vocabulary).
+struct SweepDecision {
+    name: String,
+    path: String,
+    branch: Option<String>,
+    /// remove | prune-registration | keep.
+    action: String,
+    reason: String,
+    age_hours: Option<f64>,
+    archive_ref: Option<String>,
+    /// Plan-time untracked set, for the pre-removal reread.
+    untracked: Vec<String>,
+}
+
+impl SweepDecision {
+    fn keep(
+        name: String,
+        path: String,
+        branch: Option<String>,
+        reason: String,
+        age_hours: Option<f64>,
+    ) -> Self {
+        SweepDecision {
+            name,
+            path,
+            branch,
+            action: "keep".to_owned(),
+            reason,
+            age_hours,
+            archive_ref: None,
+            untracked: Vec::new(),
+        }
     }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "path": self.path,
+            "branch": self.branch,
+            "action": self.action,
+            "reason": self.reason,
+            "age_hours": self.age_hours,
+            "archive_ref": self.archive_ref,
+        })
+    }
+}
+
+/// Ref merged work is judged against: remote trunk, or the local
+/// trunk when the repo has no remote-tracking refs at all. None
+/// means nothing to compare against, so every consumer preserves
+/// (upstream `_worktree_merge_base_ref`).
+fn prune_merge_base_ref(root: &Path) -> Option<String> {
+    for cand in PRUNE_REMOTE_TRUNK {
+        if git_run(root, &["rev-parse", "--verify", "--quiet", cand]).is_ok() {
+            return Some(cand.to_string());
+        }
+    }
+    match git_run(
+        root,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    ) {
+        Ok(out) if out.trim().is_empty() => prune_local_trunk(root),
+        _ => None,
+    }
+}
+
+/// Local trunk of a repo with no remote-tracking refs: main or
+/// master, else the branch checked out in the main worktree
+/// (upstream `_worktree_local_trunk`).
+fn prune_local_trunk(root: &Path) -> Option<String> {
+    for name in PRUNE_LOCAL_TRUNK {
+        if git_run(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{name}"),
+            ],
+        )
+        .is_ok()
+        {
+            return Some(name.to_string());
+        }
+    }
+    // The main worktree is listed first.
+    git_worktree_list(root).ok().and_then(|trees| {
+        trees.first().and_then(|t| {
+            t.branch
+                .as_deref()
+                .and_then(|b| b.strip_prefix("refs/heads/"))
+                .map(str::to_owned)
+        })
+    })
+}
+
+/// Read-only branch audit: every local branch, the merged sets,
+/// and the checked-out map. Degrades to keep-all on any read
+/// failure (upstream `audit_branches` fails safe the same way).
+fn audit_branches(root: &Path) -> BranchAudit {
+    let empty = || BranchAudit {
+        upstream: None,
+        merged_upstream: std::collections::HashSet::new(),
+        merged_head: std::collections::HashSet::new(),
+        active: std::collections::HashMap::new(),
+        branches: Vec::new(),
+    };
+    let branches: Vec<String> = match git_run(root, &["branch", "--format=%(refname:short)"]) {
+        Ok(out) => out
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        Err(_) => return empty(),
+    };
+    let mut active = std::collections::HashMap::new();
+    if let Ok(trees) = git_worktree_list(root) {
+        for tree in trees {
+            if let Some(branch) = tree
+                .branch
+                .as_deref()
+                .and_then(|b| b.strip_prefix("refs/heads/"))
+            {
+                active.entry(branch.to_owned()).or_insert(tree.path);
+            }
+        }
+    }
+    let upstream = prune_merge_base_ref(root);
+    let mut merged_upstream = std::collections::HashSet::new();
+    if let Some(base) = upstream.as_deref()
+        && let Ok(out) = git_run(
+            root,
+            &["branch", "--merged", base, "--format=%(refname:short)"],
+        )
+    {
+        merged_upstream.extend(
+            out.lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty()),
+        );
+    }
+    let mut merged_head = std::collections::HashSet::new();
+    if let Ok(out) = git_run(
+        root,
+        &["branch", "--merged", "HEAD", "--format=%(refname:short)"],
+    ) {
+        merged_head.extend(
+            out.lines()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty()),
+        );
+    }
+    BranchAudit {
+        upstream,
+        merged_upstream,
+        merged_head,
+        active,
+        branches,
+    }
+}
+
+/// (delete|keep, reason) for one branch. `ignore_path` excludes
+/// one tree's own checkout, for the sweep gate: a tree's branch
+/// is always checked out in the tree itself, so only a checkout
+/// elsewhere (or protection, or unmerged commits) keeps it.
+/// Delete verdicts are exactly what non-forced `git branch -d`
+/// accepts: merged into the upstream base AND into this
+/// checkout. Patch-equivalent (rebased) branches stay keep:
+/// upstream deletes them with `-D`, but this pruner never
+/// forces, so git could not verify them — they are named for
+/// explicit removal instead.
+fn branch_verdict(
+    audit: &BranchAudit,
+    root: &Path,
+    branch: &str,
+    ignore_path: Option<&str>,
+) -> (&'static str, String) {
+    let protected = PRUNE_PROTECTED_BRANCHES.contains(&branch);
+    let active_elsewhere = audit
+        .active
+        .get(branch)
+        .is_some_and(|at| Some(at.as_str()) != ignore_path);
+    if protected || audit.active.contains_key(branch) && ignore_path.is_none() {
+        return ("keep", "protected or checked out".to_owned());
+    }
+    if protected {
+        return ("keep", "protected branch".to_owned());
+    }
+    if active_elsewhere {
+        return ("keep", "checked out in another worktree".to_owned());
+    }
+    let Some(upstream) = audit.upstream.as_deref() else {
+        return (
+            "keep",
+            "no merge baseline (no remote trunk or local trunk)".to_owned(),
+        );
+    };
+    let ahead: Option<u64> = git_run(
+        root,
+        &["rev-list", "--count", &format!("{upstream}..{branch}")],
+    )
+    .ok()
+    .and_then(|out| out.trim().parse().ok());
+    let Some(ahead) = ahead else {
+        return (
+            "keep",
+            "could not count commits ahead of upstream".to_owned(),
+        );
+    };
+    let merged_up = audit.merged_upstream.contains(branch) || ahead == 0;
+    if !merged_up {
+        if ahead > PRUNE_MAX_CHERRY_AHEAD {
+            return ("keep", format!("{ahead} commits ahead (stale-base lane)"));
+        }
+        match git_run(root, &["cherry", upstream, branch]) {
+            Ok(out) => {
+                let lines: Vec<&str> = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
+                    return (
+                        "keep",
+                        "all commits patch-equivalent upstream (rebased); remove explicitly"
+                            .to_owned(),
+                    );
+                }
+                let unique = lines.iter().filter(|l| l.starts_with('+')).count();
+                return ("keep", format!("{unique} unique commit(s) not upstream"));
+            }
+            Err(_) => return ("keep", "could not verify (git cherry failed)".to_owned()),
+        }
+    }
+    if !audit.merged_head.contains(branch) {
+        return (
+            "keep",
+            format!("fully merged into {upstream} but not into this checkout"),
+        );
+    }
+    if ahead == 0 && !audit.merged_upstream.contains(branch) {
+        return ("delete", format!("no commits beyond {upstream}"));
+    }
+    ("delete", format!("fully merged into {upstream}"))
+}
+
+/// (tracked_dirty, untracked): tracked changes are real work,
+/// untracked files are archivable (upstream `_dirty_split`).
+/// Any failure counts as tracked dirt (fail safe).
+fn worktree_dirty_split(path: &Path) -> (bool, Vec<String>) {
+    let out = match git_run(path, &["status", "--porcelain", "--untracked-files=normal"]) {
+        Ok(out) => out,
+        Err(_) => return (true, Vec::new()),
+    };
+    let mut untracked = Vec::new();
+    let mut tracked = false;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("??") {
+            untracked.push(line.get(3..).unwrap_or("").trim().to_owned());
+        } else {
+            tracked = true;
+        }
+    }
+    (tracked, untracked)
+}
+
+/// Skip-worktree / assume-unchanged edits `git status` trusts
+/// (upstream `hidden_index_edits`): anything but a plain cached
+/// `H` tag counts as hidden work. Fails safe toward true.
+fn worktree_hidden_edits(path: &Path) -> bool {
+    match git_run(path, &["ls-files", "-v"]) {
+        Ok(out) => out.lines().any(|l| !l.starts_with('H')),
+        Err(_) => true,
+    }
+}
+
+/// Kanban task trees are owned by kanban gc, never touched
+/// (upstream `_KANBAN_RE` on the directory name).
+fn is_kanban_tree(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.len() > 2
+                && name.starts_with("t_")
+                && name[2..]
+                    .chars()
+                    .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        })
+}
+
+/// The main checkout (a linked tree carries a `.git` file, the
+/// main checkout a `.git` directory) is never a sweep
+/// candidate.
+fn is_main_checkout(path: &Path) -> bool {
+    path.join(".git").is_dir()
+}
+
+/// Read-only sweep plan over every registered linked worktree
+/// except the main checkout: missing registrations to prune,
+/// keep verdicts with reasons, and snapshot-then-remove
+/// candidates. `older_than_days` only restricts: a young
+/// candidate is kept, never widened.
+fn plan_tree_sweep(
+    root: &Path,
+    audit: &BranchAudit,
+    older_than_days: Option<f64>,
+) -> Vec<SweepDecision> {
+    let trees = git_worktree_list(root).unwrap_or_default();
+    let mut decisions = Vec::new();
+    for tree in trees {
+        if tree.bare {
+            continue;
+        }
+        let path = PathBuf::from(&tree.path);
+        if is_main_checkout(&path) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tree.path.clone());
+        let branch = tree
+            .branch
+            .as_deref()
+            .and_then(|b| b.strip_prefix("refs/heads/"))
+            .map(str::to_owned);
+        let age_hours = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+            .map(|d| d.as_secs_f64() / 3600.0);
+        let mut keep = |reason: String| {
+            decisions.push(SweepDecision::keep(
+                name.clone(),
+                tree.path.clone(),
+                branch.clone(),
+                reason,
+                age_hours,
+            ));
+        };
+        if !path.exists() {
+            if tree.locked {
+                keep("registered but missing (locked; prune explicitly)".to_owned());
+            } else {
+                decisions.push(SweepDecision {
+                    name: name.clone(),
+                    path: tree.path.clone(),
+                    branch: branch.clone(),
+                    action: "prune-registration".to_owned(),
+                    reason: "directory missing".to_owned(),
+                    age_hours: None,
+                    archive_ref: None,
+                    untracked: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if is_kanban_tree(&tree.path) {
+            keep("kanban task tree (owned by kanban gc)".to_owned());
+            continue;
+        }
+        if tree.locked {
+            keep("locked".to_owned());
+            continue;
+        }
+        let (tracked_dirty, untracked) = worktree_dirty_split(&path);
+        if tracked_dirty {
+            keep("uncommitted tracked changes (real work)".to_owned());
+            continue;
+        }
+        if worktree_hidden_edits(&path) {
+            keep("skip-worktree/assume-unchanged edits (real work)".to_owned());
+            continue;
+        }
+        let Some(branch_name) = branch.clone() else {
+            keep("detached HEAD (not on a branch)".to_owned());
+            continue;
+        };
+        let (verdict, branch_reason) = branch_verdict(audit, root, &branch_name, Some(&tree.path));
+        if verdict != "delete" {
+            keep(format!("branch {branch_name}: {branch_reason}"));
+            continue;
+        }
+        if let Some(threshold) = older_than_days {
+            match age_hours {
+                Some(hours) if hours / 24.0 < threshold => {
+                    keep(format!(
+                        "reapable but only {:.1}d old (--older-than {threshold})",
+                        hours / 24.0
+                    ));
+                    continue;
+                }
+                None => {
+                    keep("cannot determine tree age".to_owned());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Snapshot preflight now (read-only, dry-run safe); the
+        // snapshot itself re-verifies at execution time.
+        if let Err(e) = crate::worktree_archive::archive_preflight(&path) {
+            keep(e);
+            continue;
+        }
+        let reason = if untracked.is_empty() {
+            "clean and fully merged".to_owned()
+        } else {
+            format!("{} untracked file(s) will be archived", untracked.len())
+        };
+        decisions.push(SweepDecision {
+            name,
+            path: tree.path.clone(),
+            branch: Some(branch_name),
+            action: "remove".to_owned(),
+            reason,
+            age_hours,
+            archive_ref: None,
+            untracked,
+        });
+    }
+    decisions
+}
+
+/// Apply a frozen sweep plan: stale registrations, then
+/// snapshot-then-remove per candidate. Every candidate is
+/// re-gated right before removal (fresh dirt or untracked
+/// changes keep it); non-forced removal has the final word, and
+/// a refused removal keeps the tree with its backup ref shown.
+/// Dry run writes no refs and no worktrees.
+fn execute_sweep(
+    root: &Path,
+    decisions: &mut [SweepDecision],
+    dry_run: bool,
+    actions: &mut Vec<String>,
+) {
+    let stale: Vec<&SweepDecision> = decisions
+        .iter()
+        .filter(|d| d.action == "prune-registration")
+        .collect();
+    if !stale.is_empty() {
+        if dry_run {
+            for decision in stale {
+                actions.push(format!("would prune stale registration {}", decision.path));
+            }
+        } else if let Err(e) = git_run(root, &["worktree", "prune"]) {
+            actions.push(format!("failed to prune stale registrations: {e}"));
+        } else {
+            for decision in stale {
+                actions.push(format!("pruned stale registration {}", decision.path));
+            }
+        }
+    }
+    for decision in decisions.iter_mut().filter(|d| d.action == "remove") {
+        if dry_run {
+            actions.push(format!(
+                "would snapshot and remove {} ({})",
+                decision.name, decision.reason
+            ));
+            continue;
+        }
+        let path = PathBuf::from(&decision.path);
+        let record = match crate::worktree_archive::snapshot_worktree(
+            root,
+            &path,
+            &format!("sweep: {}", decision.reason),
+        ) {
+            Ok(record) => record,
+            Err(e) => {
+                decision.action = "keep".to_owned();
+                decision.reason = e;
+                continue;
+            }
+        };
+        decision.archive_ref = Some(record.ref_name.clone());
+        if !record.skipped.is_empty() {
+            decision.action = "keep".to_owned();
+            decision.reason = format!(
+                "archived to {}, kept: snapshot omitted {} file(s) over the size cap",
+                record.ref_name,
+                record.skipped.len()
+            );
+            continue;
+        }
+        // Reread before removal: fresh dirt, or an untracked set
+        // the snapshot did not see, keeps the tree.
+        let (tracked_dirty, untracked) = worktree_dirty_split(&path);
+        let changed = if tracked_dirty {
+            Some("uncommitted tracked changes appeared since the snapshot".to_owned())
+        } else if untracked != decision.untracked {
+            Some("untracked files changed since the snapshot".to_owned())
+        } else {
+            None
+        };
+        if let Some(why) = changed {
+            decision.action = "keep".to_owned();
+            decision.reason = format!("archived to {}, kept: {why}", record.ref_name);
+            continue;
+        }
+        match git_run(root, &["worktree", "remove", &decision.path]) {
+            Ok(_) => actions.push(format!("removed {}", decision.name)),
+            Err(e) => {
+                decision.action = "keep".to_owned();
+                decision.reason = format!("archived to {}, kept: {e}", record.ref_name);
+                actions.push(format!("failed to remove {}: {e}", decision.name));
+            }
+        }
+    }
+}
+
+/// Delete every delete-verdict branch with non-forced `git
+/// branch -d` (upstream `reclaim_branches`, minus the force:
+/// git itself re-verifies merged-ness at deletion time).
+fn execute_branch_pass(root: &Path, audit: &BranchAudit, dry_run: bool, actions: &mut Vec<String>) {
+    for branch in &audit.branches {
+        let (verdict, reason) = branch_verdict(audit, root, branch, None);
+        if verdict != "delete" {
+            continue;
+        }
+        if dry_run {
+            actions.push(format!("would delete branch {branch} ({reason})"));
+            continue;
+        }
+        match git_run(root, &["branch", "-d", branch]) {
+            Ok(_) => actions.push(format!("deleted branch {branch}")),
+            Err(e) => actions.push(format!("failed to delete branch {branch}: {e}")),
+        }
+    }
+}
+
+fn worktree_prune(flags: &RepoFlag) -> ExitCode {
+    let older_than_days = match flags.older_than.as_deref() {
+        None => None,
+        Some(days) => match days.parse::<f64>() {
+            Ok(parsed) if parsed >= 0.0 => Some(parsed),
+            _ => {
+                eprintln!(
+                    "hermes worktree prune: --older-than must be a non-negative number of days."
+                );
+                return fail();
+            }
+        },
+    };
     let root = match resolve_repo(flags) {
         Ok(r) => r,
         Err(e) => {
@@ -2840,45 +3409,90 @@ fn worktree_prune(flags: &RepoFlag) -> ExitCode {
             return fail();
         }
     };
-    let mut argv: Vec<&str> = vec!["worktree", "prune"];
-    if flags.dry_run {
-        argv.push("--dry-run");
+    // One read-only branch audit feeds the sweep, which gates
+    // each tree on its own branch (ignoring that tree's
+    // checkout). The branch pass then re-audits: removed trees
+    // freed their branches, and the sweep-time audit still lists
+    // them as checked out.
+    let audit = audit_branches(&root);
+    let mut actions: Vec<String> = Vec::new();
+    let mut sweep: Vec<SweepDecision> = Vec::new();
+    if !flags.branches_only {
+        sweep = plan_tree_sweep(&root, &audit, older_than_days);
+        execute_sweep(&root, &mut sweep, flags.dry_run, &mut actions);
     }
-    let planned = match git_run(&root, &argv) {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("hermes worktree prune: {e}");
-            return fail();
-        }
-    };
+    if !flags.trees_only {
+        let audit = audit_branches(&root);
+        execute_branch_pass(&root, &audit, flags.dry_run, &mut actions);
+    }
     if flags.json {
+        let preserved: Vec<Value> = sweep
+            .iter()
+            .filter(|d| d.action == "keep")
+            .map(|d| {
+                json!({
+                    "name": d.name,
+                    "path": d.path,
+                    "branch": d.branch,
+                    "reason": d.reason,
+                    "archive_ref": d.archive_ref,
+                })
+            })
+            .collect();
         println!(
             "{}",
             json!({
                 "repo": root.display().to_string(),
                 "dry_run": flags.dry_run,
-                "output": planned.trim(),
+                "actions": actions,
+                "preserved": preserved,
+                "sweep": sweep.iter().map(SweepDecision::to_json).collect::<Vec<_>>(),
             })
         );
         return ok();
     }
-    if planned.trim().is_empty() {
-        println!(
-            "Nothing to reclaim — no stale worktree registrations{} in {}.",
-            if flags.dry_run { " (dry run)" } else { "" },
-            root.display()
-        );
-    } else {
-        print!("{planned}");
-        if !planned.ends_with('\n') {
-            println!();
+    if !flags.branches_only {
+        println!("{:40} {:>7}  {:20} REASON", "TREE", "IDLE", "DECISION");
+        for decision in &sweep {
+            let name: String = decision.name.chars().take(40).collect();
+            let idle = decision
+                .age_hours
+                .map(|h| format!("{h:>6.1}h"))
+                .unwrap_or("      -".to_owned());
+            println!(
+                "{name:40} {idle:>7}  {:20} {}",
+                decision.action, decision.reason
+            );
+        }
+        let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+        for decision in &sweep {
+            *totals.entry(decision.action.as_str()).or_default() += 1;
+        }
+        if totals.is_empty() {
+            println!("Sweep totals: nothing to do");
+        } else {
+            println!(
+                "Sweep totals: {}",
+                totals
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
-    eprintln!(
-        "note: merged-branch reclaim and the archive sweep are not wired in this build; \
-         only stale worktree registrations were {} (`hermes worktree prune`).",
-        if flags.dry_run { "planned" } else { "pruned" }
-    );
+    for line in &actions {
+        println!("  {line}");
+    }
+    if actions.is_empty() {
+        println!("Nothing to reclaim — all trees/branches carry real work or are in use.");
+    } else {
+        println!(
+            "{} action(s) {}.",
+            actions.len(),
+            if flags.dry_run { "planned" } else { "done" }
+        );
+    }
     ok()
 }
 
@@ -4576,6 +5190,239 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert_eq!(std::fs::read(dest.join("f.txt")).expect("f"), b"working\n");
+    }
+
+    /// Temp repo on `main` with user config (no remotes, so the
+    /// local trunk judges merged state).
+    fn prune_repo() -> tempfile::TempDir {
+        let repo = tempfile::TempDir::new().expect("repo");
+        git_ok(repo.path(), &["init", "-q"]);
+        git_ok(repo.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_ok(repo.path(), &["config", "user.email", "t@example.test"]);
+        git_ok(repo.path(), &["config", "user.name", "Tester"]);
+        std::fs::write(repo.path().join("f.txt"), "base\n").expect("file");
+        git_ok(repo.path(), &["add", "."]);
+        git_ok(repo.path(), &["commit", "-qm", "init"]);
+        repo
+    }
+
+    fn local_branches(repo: &Path) -> Vec<String> {
+        git_out(repo, &["branch", "--format=%(refname:short)"])
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn worktree_prune_branches_only_safe_merge() {
+        let repo = prune_repo();
+        let home = tempfile::TempDir::new().expect("home");
+        let repo_arg = repo.path().to_string_lossy().into_owned();
+        // Merged and free: reclaimable.
+        git_ok(repo.path(), &["checkout", "-qb", "merged-x"]);
+        std::fs::write(repo.path().join("f.txt"), "merged\n").expect("edit");
+        git_ok(repo.path(), &["commit", "-qam", "merged"]);
+        git_ok(repo.path(), &["checkout", "-q", "main"]);
+        git_ok(repo.path(), &["merge", "-q", "--no-ff", "merged-x"]);
+        // Unique commits: kept.
+        git_ok(repo.path(), &["checkout", "-qb", "unmerged-y"]);
+        std::fs::write(repo.path().join("f.txt"), "unique\n").expect("edit");
+        git_ok(repo.path(), &["commit", "-qam", "unique"]);
+        git_ok(repo.path(), &["checkout", "-q", "main"]);
+        // Checked out in a worktree: kept.
+        let wt_dir = tempfile::TempDir::new().expect("wt parent");
+        let checked = wt_dir.path().join("checked");
+        git_ok(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                checked.to_str().expect("utf8"),
+                "-b",
+                "checked-z",
+                "main",
+            ],
+        );
+
+        // Dry run preserves everything.
+        assert_eq!(
+            run_worktree(
+                &words(&["prune", "--branches-only", "--dry-run", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        for kept in ["merged-x", "unmerged-y", "checked-z", "main"] {
+            assert!(
+                local_branches(repo.path()).contains(&kept.to_owned()),
+                "{kept} kept"
+            );
+        }
+        // Live run reclaims only the merged, free branch.
+        assert_eq!(
+            run_worktree(
+                &words(&["prune", "--branches-only", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        let branches = local_branches(repo.path());
+        assert!(!branches.contains(&"merged-x".to_owned()), "{branches:?}");
+        for kept in ["unmerged-y", "checked-z", "main"] {
+            assert!(branches.contains(&kept.to_owned()), "{branches:?}");
+        }
+        assert!(
+            checked.join("f.txt").is_file(),
+            "checked-out tree untouched"
+        );
+    }
+
+    #[test]
+    fn worktree_sweep_keeps_uncaptured_tree() {
+        let repo = prune_repo();
+        let home = tempfile::TempDir::new().expect("home");
+        let repo_arg = repo.path().to_string_lossy().into_owned();
+        // A tree whose branch is merged but whose content the
+        // snapshot cannot capture (embedded repo): the sweep must
+        // keep the tree and its branch.
+        let wt_dir = tempfile::TempDir::new().expect("wt parent");
+        let lane = wt_dir.path().join("lane1");
+        git_ok(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                lane.to_str().expect("utf8"),
+                "-b",
+                "lane1",
+                "main",
+            ],
+        );
+        let nested = lane.join("nested");
+        std::fs::create_dir(&nested).expect("mkdir");
+        git_ok(&nested, &["init", "-q"]);
+
+        assert_eq!(
+            run_worktree(&words(&["prune", "--repo", &repo_arg]), home.path()),
+            ExitCode::SUCCESS
+        );
+        assert!(lane.join("f.txt").is_file(), "worktree retained");
+        assert!(
+            local_branches(repo.path()).contains(&"lane1".to_owned()),
+            "branch retained"
+        );
+        assert!(
+            git_out(repo.path(), &["for-each-ref", "refs/hermes/archive/"])
+                .trim()
+                .is_empty(),
+            "no archive ref on preflight refusal"
+        );
+    }
+
+    #[test]
+    fn worktree_sweep_removes_clean_merged_tree() {
+        let repo = prune_repo();
+        let home = tempfile::TempDir::new().expect("home");
+        let repo_arg = repo.path().to_string_lossy().into_owned();
+        let wt_dir = tempfile::TempDir::new().expect("wt parent");
+        let lane = wt_dir.path().join("lane2");
+        git_ok(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                lane.to_str().expect("utf8"),
+                "-b",
+                "lane2",
+                "main",
+            ],
+        );
+
+        // Dry run writes no refs and removes nothing.
+        assert_eq!(
+            run_worktree(
+                &words(&["prune", "--dry-run", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(lane.join("f.txt").is_file(), "tree kept on dry run");
+        assert!(local_branches(repo.path()).contains(&"lane2".to_owned()));
+        assert!(
+            git_out(repo.path(), &["for-each-ref", "refs/hermes/archive/"])
+                .trim()
+                .is_empty(),
+            "no archive ref on dry run"
+        );
+        // Live run snapshots, removes the tree, and reclaims its
+        // now-free merged branch.
+        assert_eq!(
+            run_worktree(&words(&["prune", "--repo", &repo_arg]), home.path()),
+            ExitCode::SUCCESS
+        );
+        assert!(!lane.exists(), "tree removed");
+        assert!(
+            !local_branches(repo.path()).contains(&"lane2".to_owned()),
+            "merged branch reclaimed"
+        );
+        let refs = git_out(repo.path(), &["for-each-ref", "refs/hermes/archive/"]);
+        assert!(refs.contains("lane2"), "{refs}");
+        // The archive restores the removed tree.
+        let back = wt_dir.path().join("lane2-back");
+        let restored = crate::worktree_archive::restore_archive(repo.path(), "lane2", Some(&back))
+            .expect("restore");
+        assert_eq!(std::fs::read(back.join("f.txt")).expect("f"), b"base\n");
+        assert_eq!(restored.branch.as_deref(), Some("lane2"));
+    }
+
+    #[test]
+    fn worktree_sweep_keeps_dirty_and_detached_trees() {
+        let repo = prune_repo();
+        let home = tempfile::TempDir::new().expect("home");
+        let repo_arg = repo.path().to_string_lossy().into_owned();
+        let wt_dir = tempfile::TempDir::new().expect("wt parent");
+        // Tracked dirt is real work: kept without snapshotting.
+        let dirty = wt_dir.path().join("dirty");
+        git_ok(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                dirty.to_str().expect("utf8"),
+                "-b",
+                "dirty-br",
+                "main",
+            ],
+        );
+        std::fs::write(dirty.join("f.txt"), "dirty\n").expect("dirt");
+        // A detached tree is not on any branch: kept.
+        let head = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let loose = wt_dir.path().join("loose");
+        git_ok(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                loose.to_str().expect("utf8"),
+                head.trim(),
+            ],
+        );
+
+        assert_eq!(
+            run_worktree(&words(&["prune", "--repo", &repo_arg]), home.path()),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(std::fs::read(dirty.join("f.txt")).expect("f"), b"dirty\n");
+        assert!(loose.join("f.txt").is_file(), "detached tree kept");
+        assert!(local_branches(repo.path()).contains(&"dirty-br".to_owned()));
+        assert!(
+            git_out(repo.path(), &["for-each-ref", "refs/hermes/archive/"])
+                .trim()
+                .is_empty(),
+            "kept trees are not snapshotted"
+        );
     }
 
     #[test]

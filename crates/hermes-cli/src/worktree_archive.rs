@@ -626,7 +626,7 @@ fn git_text(cwd: &Path, argv: &[&str], stdin: Option<&[u8]>) -> Result<String, S
 /// A published snapshot (upstream `Archive`): the ref that keeps
 /// the tree reachable plus what it captured.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Wired by F5 (prune/sweep).
+#[allow(dead_code)] // Record interface: prune reads ref_name/skipped; tests assert the rest.
 pub(crate) struct ArchiveRecord {
     /// The archive ref (`refs/hermes/archive/<name>…`).
     pub ref_name: String,
@@ -660,7 +660,6 @@ const ARCHIVE_IDENTITY: [(&str, &str); 4] = [
 /// (submodule work, embedded repositories, an unmerged index).
 /// Read-only; `Ok` means clear to snapshot. The size cap is not
 /// a refusal (oversized files are skipped, never captured).
-#[allow(dead_code)] // Wired by F5 (prune/sweep).
 pub(crate) fn archive_preflight(tree: &Path) -> Result<(), String> {
     let git_dir = PathBuf::from(
         git_text_env(
@@ -735,7 +734,6 @@ pub(crate) fn archive_preflight(tree: &Path) -> Result<(), String> {
 /// index or working files (a temporary `GIT_INDEX_FILE` only);
 /// the pre-snapshot state is compared before publishing, and any
 /// mismatch fails without adding a ref or touching the tree.
-#[allow(dead_code)] // Wired by F5 (prune/sweep).
 pub(crate) fn snapshot_worktree(
     repo: &Path,
     tree: &Path,
