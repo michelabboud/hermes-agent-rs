@@ -247,32 +247,62 @@ impl Job {
                 .is_some_and(|s| !s.trim().is_empty())
     }
 
-    /// The per-job model/provider/base-url pins as the pass-through
-    /// struct the turn port consumes (Python `model`/`provider`/
-    /// `base_url` job fields, `cron/jobs.py` create_job schema).
+    /// The per-job model/provider/base-url/effort pins as the
+    /// pass-through struct the turn port consumes (Python
+    /// `model`/`provider`/`base_url`/`reasoning_effort` job fields,
+    /// `cron/jobs.py` create_job schema). The effort pin is
+    /// normalized here so every consumer shares one verdict; an
+    /// invalid stored value travels as `Err` and the turn path
+    /// warns and ignores it.
     pub fn turn_overrides(&self) -> CronTurnOverrides {
         CronTurnOverrides {
             model: self.model.clone(),
             provider: self.provider.clone(),
             base_url: self.base_url.clone(),
+            reasoning_effort: normalize_reasoning_effort(self.reasoning_effort.as_deref())
+                .map_err(|e| e.to_string()),
         }
     }
 }
 
 /// Per-job turn pins handed to the turn port (`model`/`provider`/
-/// `base_url`). All-`None` is the ordinary unpinned job: the port
-/// resolves model and provider from profile config exactly as before.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `base_url` plus the normalized reasoning verdict). All-`None`
+/// with `Ok(None)` effort is the ordinary unpinned job: the port
+/// resolves model and provider from profile config exactly as
+/// before.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronTurnOverrides {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
+    /// Normalized effort pin: `Ok` carries the level (or no pin),
+    /// `Err` an invalid stored value the turn path warns about and
+    /// ignores. `Result` has no `Default`; the manual impl below is
+    /// the unpinned job.
+    pub reasoning_effort: Result<Option<String>, String>,
+}
+
+impl Default for CronTurnOverrides {
+    fn default() -> Self {
+        CronTurnOverrides {
+            model: None,
+            provider: None,
+            base_url: None,
+            reasoning_effort: Ok(None),
+        }
+    }
 }
 
 impl CronTurnOverrides {
-    /// True when no pin is set (ordinary profile-resolved turn).
+    /// True when no pin is set (ordinary profile-resolved turn). An
+    /// invalid stored effort pin still counts as set so the turn
+    /// takes the override path (which applies no pin, after the
+    /// scheduler warns) instead of silently skipping it.
     pub fn is_empty(&self) -> bool {
-        self.model.is_none() && self.provider.is_none() && self.base_url.is_none()
+        self.model.is_none()
+            && self.provider.is_none()
+            && self.base_url.is_none()
+            && matches!(self.reasoning_effort, Ok(None))
     }
 }
 
@@ -4007,6 +4037,7 @@ mod tests {
                     no_agent: Some(true),
                     model: Some(Some(" pinned-model ".to_owned())),
                     provider: Some(Some("anthropic".to_owned())),
+                    reasoning_effort: Some(Some(" HIGH ".to_owned())),
                     ..JobPatch::default()
                 },
                 &at(T0),
@@ -4015,12 +4046,14 @@ mod tests {
         assert!(updated.no_agent);
         assert_eq!(updated.model.as_deref(), Some("pinned-model"));
         assert_eq!(updated.provider.as_deref(), Some("anthropic"));
+        assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(
             updated.turn_overrides(),
             CronTurnOverrides {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("anthropic".to_owned()),
                 base_url: None,
+                reasoning_effort: Ok(Some("high".to_owned())),
             }
         );
         // Clearing a pin with Some(None) unpins it.

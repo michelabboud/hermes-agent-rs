@@ -479,6 +479,7 @@ async fn job_pins_reach_the_turn_port() {
             model: Some("claude-test-1".to_owned()),
             provider: Some("anthropic".to_owned()),
             base_url: Some("https://proxy.example.test/v1".to_owned()),
+            reasoning_effort: Ok(None),
         }
     );
 }

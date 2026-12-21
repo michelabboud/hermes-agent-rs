@@ -431,7 +431,12 @@ impl CronTurnPort for DaemonCronTurnPort {
             return Err(Self::untrusted_refusal(home));
         };
         let secrets = self.pinned_secrets(&info, overrides);
-        hermes_agent::turn_factory::run_cron_turn(
+        // The job's own reasoning pin wins over the profile
+        // default; an invalid stored pin was already warned about
+        // by the scheduler and resolves to no pin here.
+        let effort =
+            hermes_agent::turn_factory::resolve_cron_effort_pin(&overrides.reasoning_effort);
+        hermes_agent::turn_factory::run_cron_turn_with_effort(
             &info.home,
             &info.name,
             info.python_root.as_deref(),
@@ -439,6 +444,7 @@ impl CronTurnPort for DaemonCronTurnPort {
             &info.skills_roots(),
             session_id,
             prompt,
+            effort.as_deref(),
         )
         .await
     }
@@ -1391,11 +1397,13 @@ mod tests {
             model: None,
             provider: Some("deepseek".to_owned()),
             base_url: None,
+            reasoning_effort: Ok(None),
         };
         let model_pin = CronTurnOverrides {
             model: Some("pinned-model".to_owned()),
             provider: None,
             base_url: None,
+            reasoning_effort: Ok(None),
         };
 
         for pin in [&provider_only, &model_pin] {
@@ -1446,6 +1454,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("openai".to_owned()),
                 base_url: Some("https://proxy.example.test/v1".to_owned()),
+                reasoning_effort: Ok(None),
             },
         );
         // The stored model id is sent as it is; env model loses to the pin.
@@ -1469,6 +1478,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("anthropic".to_owned()),
                 base_url: None,
+                reasoning_effort: Ok(None),
             },
         );
         let refusal = hermes_agent::turn_factory::cron_preflight(root, None, &anthropic)
@@ -1492,6 +1502,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("anthropic".to_owned()),
                 base_url: Some(base_url.to_owned()),
+                reasoning_effort: Ok(None),
             },
         );
         assert_eq!(
@@ -1511,6 +1522,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("deepseek".to_owned()),
                 base_url: None,
+                reasoning_effort: Ok(None),
             },
         );
         assert_eq!(
@@ -1525,6 +1537,7 @@ mod tests {
                 model: Some("anthropic/claude-x".to_owned()),
                 provider: Some("openai".to_owned()),
                 base_url: None,
+                reasoning_effort: Ok(None),
             },
         );
         assert_eq!(slugged.get("HERMES_LLM_MODEL"), Some("anthropic/claude-x"));

@@ -2385,6 +2385,37 @@ mod tests {
     }
 
     #[test]
+    fn openai_responses_reasoning_effort_round_trip() {
+        // A request effort reaches the responses body and reads back
+        // through the same `reasoning.effort` shape the turn path
+        // writes (gpt-6.2-sol keeps `high`; gpt-5.4 rounds `max`
+        // down to `xhigh`; `none` disables).
+        for (model, requested, expected) in [
+            ("gpt-6.2-sol", "high", "high"),
+            ("gpt-5.4", "max", "xhigh"),
+            ("gpt-6-luna", "ultra", "max"),
+        ] {
+            let req = NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                .with_reasoning_effort(Some(requested.into()));
+            let (body, _) = transport().build_wire(&req, false).unwrap();
+            assert_eq!(body["reasoning"]["effort"].as_str(), Some(expected));
+        }
+        let req = NormalizedRequest::new(
+            "gpt-6.2-sol",
+            vec![json!({"role": "user", "content": "hi"})],
+        )
+        .with_reasoning_effort(Some("none".into()));
+        let (body, _) = transport().build_wire(&req, false).unwrap();
+        assert_eq!(body["reasoning"]["effort"].as_str(), None);
+        let req = NormalizedRequest::new(
+            "gpt-6.2-sol",
+            vec![json!({"role": "user", "content": "hi"})],
+        );
+        let (body, _) = transport().build_wire(&req, false).unwrap();
+        assert!(body.get("reasoning").is_none(), "{body}");
+    }
+
+    #[test]
     fn direct_openai_reasoning_efforts_respect_model_generation() {
         for (model, requested, expected) in [
             ("gpt-6-luna", "none", Some("none")),

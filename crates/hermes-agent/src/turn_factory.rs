@@ -7953,7 +7953,34 @@ pub async fn run_cron_turn(
     session_id: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    run_unattended_turn(
+    run_cron_turn_with_effort(
+        profile_home,
+        profile_name,
+        python_root,
+        secrets,
+        skills_roots,
+        session_id,
+        prompt,
+        None,
+    )
+    .await
+}
+
+/// [`run_cron_turn`] with the job's own reasoning pin: a validated
+/// level wins over the profile default (an explicit `none` travels
+/// intact); `None` resolves exactly like [`run_cron_turn`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cron_turn_with_effort(
+    profile_home: &Path,
+    profile_name: &str,
+    python_root: Option<&Path>,
+    secrets: &ProfileSecrets,
+    skills_roots: &[PathBuf],
+    session_id: &str,
+    prompt: &str,
+    reasoning_effort: Option<&str>,
+) -> Result<String, String> {
+    run_unattended_turn_inner(
         profile_home,
         profile_name,
         python_root,
@@ -7962,9 +7989,24 @@ pub async fn run_cron_turn(
         session_id,
         prompt,
         "cron",
+        None,
+        crate::CancellationToken::new(),
+        None,
+        reasoning_effort,
     )
     .await
     .and_then(|outcome| outcome.require_completed_text())
+}
+
+/// Resolve a stored reasoning verdict for a turn: a valid level (or
+/// no pin) passes through; an invalid stored value is ignored (the
+/// scheduler warns with the job id) so the turn keeps the profile
+/// default instead of failing.
+pub fn resolve_cron_effort_pin(pin: &Result<Option<String>, String>) -> Option<String> {
+    match pin {
+        Ok(level) => level.clone(),
+        Err(_) => None,
+    }
 }
 
 /// Run one real unattended turn under any session `source`
@@ -8030,6 +8072,7 @@ pub async fn run_unattended_turn_cancellable(
         None,
         cancel,
         None,
+        None,
     )
     .await
 }
@@ -8063,6 +8106,7 @@ pub async fn run_unattended_turn_cancellable_with_kanban_identity(
         None,
         cancel,
         kanban_identity,
+        None,
     )
     .await
 }
@@ -8267,6 +8311,7 @@ pub async fn run_unattended_turn_with_store(
         Some(store),
         crate::CancellationToken::new(),
         None,
+        None,
     )
     .await
 }
@@ -8310,10 +8355,13 @@ async fn run_unattended_turn_inner(
     shared_store: Option<Arc<hermes_store::StoreHolder>>,
     cancel: crate::CancellationToken,
     kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    reasoning_effort: Option<&str>,
 ) -> Result<UnattendedTurnOutcome, String> {
     // Unattended wrappers forward no interactive options: no
     // model override, image, observer, steer inbox, chat gate,
-    // or preferences reach the shared runner.
+    // or preferences reach the shared runner. Only the cron
+    // path threads an explicit reasoning pin; the rest pass
+    // `None` and resolve from profile config.
     run_common_turn(CommonTurn {
         profile_home,
         profile_name,
@@ -8330,7 +8378,7 @@ async fn run_unattended_turn_inner(
             None => KanbanToolGrant::Orchestrator,
         },
         base_dir: None,
-        reasoning_effort: None,
+        reasoning_effort,
         model_override: None,
         images: &[],
         observer: None,
@@ -14576,6 +14624,66 @@ fallback_providers:
         // Snapshot resolution never mutated process env.
         assert_eq!(std::env::var("OPENAI_API_KEY").ok(), env_before);
         assert!(std::env::var("HERMES_AGENT_TEST_SECRETS_SENTINEL").is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_stored_reasoning_effort_warns_and_ignores_pin() {
+        // Resolution: invalid stored pins become no pin (the
+        // scheduler warns with the job id); valid levels and absent
+        // pins pass through untouched.
+        assert_eq!(resolve_cron_effort_pin(&Err("bogus".to_owned())), None);
+        assert_eq!(resolve_cron_effort_pin(&Ok(None)), None);
+        assert_eq!(
+            resolve_cron_effort_pin(&Ok(Some("low".to_owned()))),
+            Some("low".to_owned())
+        );
+
+        // Turn level: an ignored pin keeps the profile default on the
+        // wire — the request carries `medium`, never the bogus pin.
+        let (base, captured) = fake_openai_server("done.");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            format!("OPENAI_API_KEY=profile-key\nHERMES_LLM_BASE_URL={base}\n"),
+        )
+        .expect("seed .env");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "agent:\n  reasoning_effort: medium\n",
+        )
+        .expect("seed config");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            dir.path(),
+            None,
+        );
+        let resolved = resolve_cron_effort_pin(&Err("bogus".to_owned()));
+        let out = run_cron_turn_with_effort(
+            dir.path(),
+            "default",
+            None,
+            &secrets,
+            &[],
+            "cron-effort-1",
+            "hello job",
+            resolved.as_deref(),
+        )
+        .await
+        .expect("turn runs");
+        assert!(out.contains("done."), "{out}");
+        let seen = captured.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "server saw no request");
+        for raw in &seen {
+            let body: serde_json::Value =
+                serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}"))
+                    .expect("request body parses");
+            let carried = body["reasoning"]["effort"]
+                .as_str()
+                .or(body["output_config"]["effort"].as_str())
+                .or(body["extra_body"]["reasoning"]["effort"].as_str());
+            assert_eq!(carried, Some("medium"), "{body}");
+            assert!(!raw.contains("bogus"), "pin leaked onto the wire");
+        }
     }
 
     #[tokio::test]
