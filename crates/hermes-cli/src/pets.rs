@@ -18,10 +18,11 @@
 //! together under the shared config write lock; `off` clears
 //! `enabled` only; `scale` writes `scale` only.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::tui::{ConfigEdit, try_update_profile_config};
@@ -1125,6 +1126,929 @@ pub(crate) fn gallery_list_lines(
     Ok(lines)
 }
 
+/// Frame geometry in pixels (upstream `constants.FRAME_W/H`).
+const FRAME_W: u32 = 192;
+const FRAME_H: u32 = 208;
+/// Frames stepped per state (upstream `FRAMES_PER_STATE`).
+const FRAMES_PER_STATE: u32 = 6;
+/// Full-loop duration for one state in ms (upstream `LOOP_MS`).
+const LOOP_MS: u64 = 1100;
+/// Default `display.pet.scale` (upstream `DEFAULT_SCALE`).
+const DEFAULT_PET_SCALE: f64 = 0.33;
+/// Half-block width at scale 1.0 (upstream `BASE_UNICODE_COLS`).
+const BASE_UNICODE_COLS: f64 = 24.0;
+/// Legibility floor for half-blocks (upstream `UNICODE_MIN_COLS`).
+const UNICODE_MIN_COLS: u32 = 16;
+/// Ceiling for explicit `unicode_cols` overrides: Python caps
+/// nothing, but a 10k-column grid would eat gigabytes.
+const UNICODE_MAX_COLS: u32 = 256;
+/// Max alpha at/below which a frame is blank padding
+/// (upstream `_BLANK_ALPHA`).
+const BLANK_ALPHA: u8 = 8;
+/// Alpha below which a half-block half shows the terminal
+/// background (upstream `half_block`).
+const TRANSPARENT_ALPHA: u8 = 32;
+/// Legacy row order for older 8-row atlases.
+const LEGACY_STATE_ROWS: [&str; 8] = [
+    "idle", "wave", "run", "failed", "review", "jump", "extra1", "extra2",
+];
+/// Current row order for 9-row atlases (upstream `STATE_ROWS`).
+const CODEX_STATE_ROWS: [&str; 9] = [
+    "idle",
+    "running-right",
+    "running-left",
+    "waving",
+    "jumping",
+    "failed",
+    "waiting",
+    "running",
+    "review",
+];
+/// Canonical Hermes state names (upstream `PetState` values).
+const PET_STATES: [&str; 7] = ["idle", "wave", "run", "failed", "review", "jump", "waiting"];
+/// Row-name aliases, canonical first (upstream `STATE_ALIASES`).
+const STATE_ALIASES: [(&str, &[&str]); 7] = [
+    ("idle", &["idle"]),
+    ("wave", &["wave", "waving"]),
+    ("run", &["run", "running"]),
+    ("failed", &["failed"]),
+    ("review", &["review"]),
+    ("jump", &["jump", "jumping"]),
+    ("waiting", &["waiting"]),
+];
+/// Render modes accepted by `display.pet.render_mode`
+/// (upstream `RENDER_MODES`).
+const RENDER_MODES: [&str; 6] = ["auto", "kitty", "iterm", "sixel", "unicode", "off"];
+/// Graphics modes the native renderer cannot paint yet: kitty,
+/// iTerm2 and sixel encoders are separate renderers upstream, so
+/// `pets show` reports them honestly instead of drawing wrong.
+const GRAPHICS_MODES: [&str; 3] = ["kitty", "iterm", "sixel"];
+
+/// A decoded spritesheet: RGBA8 pixels, row-major.
+#[derive(Clone, Debug)]
+pub(crate) struct RgbaSheet {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// One cropped animation frame: RGBA8 pixels, row-major.
+#[derive(Clone, Debug)]
+pub(crate) struct PetFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// One half-block cell: top and bottom pixels as RGBA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HalfBlock {
+    pub top: [u8; 4],
+    pub bottom: [u8; 4],
+}
+
+/// Row taxonomy for a sheet with `row_count` rows: 9+ rows use the
+/// current order, fewer the legacy one (upstream `state_rows_for_grid`).
+fn state_rows_for_grid(row_count: u32) -> &'static [&'static str] {
+    if row_count >= CODEX_STATE_ROWS.len() as u32 {
+        &CODEX_STATE_ROWS
+    } else {
+        &LEGACY_STATE_ROWS
+    }
+}
+
+/// Spritesheet row index for a state name: aliases in preference
+/// order, clamped to the idle row on a miss, never an error
+/// (upstream `state_row_index`).
+fn state_row_index(state: &str, row_count: u32) -> u32 {
+    let rows = state_rows_for_grid(row_count);
+    if let Some((_, aliases)) = STATE_ALIASES.iter().find(|(name, _)| *name == state) {
+        for alias in aliases.iter() {
+            if let Some(index) = rows.iter().position(|row| row == alias) {
+                return index as u32;
+            }
+        }
+        return 0;
+    }
+    rows.iter()
+        .position(|row| *row == state)
+        .map(|index| index as u32)
+        .unwrap_or(0)
+}
+
+/// Whether every pixel of a frame column is at/below blank alpha.
+fn frame_column_is_blank(sheet: &RgbaSheet, left: u32, top: u32) -> bool {
+    for y in 0..FRAME_H {
+        let row_at = ((top + y) * sheet.width + left) as usize * 4;
+        for x in 0..FRAME_W {
+            if sheet.pixels[row_at + (x as usize) * 4 + 3] > BLANK_ALPHA {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Crop one 192x208 frame out of the sheet.
+fn crop_frame(sheet: &RgbaSheet, left: u32, top: u32) -> PetFrame {
+    let mut pixels = vec![0u8; (FRAME_W * FRAME_H * 4) as usize];
+    for y in 0..FRAME_H {
+        let src_at = ((top + y) * sheet.width + left) as usize * 4;
+        let dst_at = (y * FRAME_W) as usize * 4;
+        let row_len = (FRAME_W * 4) as usize;
+        pixels[dst_at..dst_at + row_len].copy_from_slice(&sheet.pixels[src_at..src_at + row_len]);
+    }
+    PetFrame {
+        width: FRAME_W,
+        height: FRAME_H,
+        pixels,
+    }
+}
+
+/// Cropped frames for one state row, stopping at the first blank
+/// column (upstream `_raw_frames`). Sheets smaller than one frame,
+/// or rows past the sheet edge, yield no frames instead of panic.
+fn sheet_frames(sheet: &RgbaSheet, state: &str) -> Vec<PetFrame> {
+    if sheet.width < FRAME_W || sheet.height < FRAME_H {
+        return Vec::new();
+    }
+    if sheet.pixels.len() < (sheet.width * sheet.height * 4) as usize {
+        return Vec::new();
+    }
+    let cols = sheet.width / FRAME_W;
+    let rows = sheet.height / FRAME_H;
+    let top = (state_row_index(state, rows) * FRAME_H).min(sheet.height - FRAME_H);
+    let mut frames = Vec::new();
+    for col in 0..FRAMES_PER_STATE.min(cols) {
+        let left = col * FRAME_W;
+        if frame_column_is_blank(sheet, left, top) {
+            break;
+        }
+        frames.push(crop_frame(sheet, left, top));
+    }
+    frames
+}
+
+/// Sample one destination pixel by area-averaging the source rect.
+fn sample_area(frame: &PetFrame, left: f64, top: f64, right: f64, bottom: f64) -> [u8; 4] {
+    let x0 = left.floor().max(0.0) as u32;
+    let y0 = top.floor().max(0.0) as u32;
+    let x1 = (right.ceil().min(frame.width as f64) as u32).max(x0 + 1);
+    let y1 = (bottom.ceil().min(frame.height as f64) as u32).max(y0 + 1);
+    let mut sums = [0u64; 4];
+    let mut weight = 0u64;
+    for y in y0..y1 {
+        let yw0 = top.max(y as f64);
+        let yw1 = bottom.min((y + 1) as f64);
+        if yw1 <= yw0 {
+            continue;
+        }
+        for x in x0..x1 {
+            let xw0 = left.max(x as f64);
+            let xw1 = right.min((x + 1) as f64);
+            if xw1 <= xw0 {
+                continue;
+            }
+            let w = ((xw1 - xw0) * (yw1 - yw0) * 256.0) as u64;
+            let at = ((y * frame.width + x) * 4) as usize;
+            for (c, sum) in sums.iter_mut().enumerate() {
+                *sum += frame.pixels[at + c] as u64 * w;
+            }
+            weight += w;
+        }
+    }
+    if weight == 0 {
+        return [0, 0, 0, 0];
+    }
+    [
+        (sums[0] / weight) as u8,
+        (sums[1] / weight) as u8,
+        (sums[2] / weight) as u8,
+        (sums[3] / weight) as u8,
+    ]
+}
+
+/// Downscale a frame to rows of half-block cells (one terminal row
+/// per two pixel rows), keeping aspect at a 4-column floor
+/// (upstream `downscale_cells`, area sampling instead of LANCZOS).
+pub(crate) fn downscale_half_blocks(frame: &PetFrame, target_cols: u32) -> Vec<Vec<HalfBlock>> {
+    let cols = target_cols.clamp(4, UNICODE_MAX_COLS);
+    let aspect = if frame.width == 0 {
+        1.0
+    } else {
+        frame.height as f64 / frame.width as f64
+    };
+    let target_rows = ((cols as f64 * aspect * 0.5).round() as u32 * 2).max(2);
+    let mut sampled = Vec::with_capacity((cols * target_rows) as usize);
+    for y in 0..target_rows {
+        for x in 0..cols {
+            sampled.push(sample_area(
+                frame,
+                x as f64 * frame.width as f64 / cols as f64,
+                y as f64 * frame.height as f64 / target_rows as f64,
+                (x + 1) as f64 * frame.width as f64 / cols as f64,
+                (y + 1) as f64 * frame.height as f64 / target_rows as f64,
+            ));
+        }
+    }
+    let mut grid = Vec::new();
+    for row in 0..target_rows / 2 {
+        let mut line = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let top = sampled[(row * 2 * cols + col) as usize];
+            let bottom_at = ((row * 2 + 1) * cols + col) as usize;
+            let bottom = sampled.get(bottom_at).copied().unwrap_or([0, 0, 0, 0]);
+            line.push(HalfBlock { top, bottom });
+        }
+        grid.push(line);
+    }
+    grid
+}
+
+/// One truecolor ANSI half-block cell; a transparent half shows the
+/// terminal background (upstream `half_block`, byte-identical).
+fn encode_half_block_ansi(cell: &HalfBlock) -> String {
+    let [tr, tg, tb, ta] = cell.top;
+    let [br, bg, bb, ba] = cell.bottom;
+    if ta < TRANSPARENT_ALPHA && ba < TRANSPARENT_ALPHA {
+        return "\u{1b}[0m ".to_owned();
+    }
+    if ba < TRANSPARENT_ALPHA {
+        return format!("\u{1b}[0m\u{1b}[38;2;{tr};{tg};{tb}m▀");
+    }
+    if ta < TRANSPARENT_ALPHA {
+        return format!("\u{1b}[0m\u{1b}[38;2;{br};{bg};{bb}m▄");
+    }
+    format!("\u{1b}[38;2;{tr};{tg};{tb}m\u{1b}[48;2;{br};{bg};{bb}m▀")
+}
+
+/// Truecolor ANSI half-blocks, one string per row joined with
+/// newlines (upstream `encode_unicode`).
+pub(crate) fn encode_half_blocks_ansi(grid: &[Vec<HalfBlock>]) -> String {
+    grid.iter()
+        .map(|row| {
+            let mut line: String = row.iter().map(encode_half_block_ansi).collect();
+            line.push_str("\u{1b}[0m");
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Richest graphics protocol from environment variables only:
+/// never a terminal query that could hang a pipe (upstream
+/// `detect_terminal_graphics`, same rule order).
+pub(crate) fn detect_graphics_from_env(
+    term: &str,
+    term_program: &str,
+    kitty_window_id: bool,
+    iterm_session_id: bool,
+    wezterm_pane: bool,
+) -> &'static str {
+    let term = term.to_ascii_lowercase();
+    let term_program = term_program.to_ascii_lowercase();
+    // VS Code sets TERM_PROGRAM=vscode but inherits foreign session
+    // ids it cannot honor: default to half-blocks there.
+    if term_program == "vscode" {
+        return "unicode";
+    }
+    let is_wezterm = term_program == "wezterm" || wezterm_pane;
+    if kitty_window_id
+        || term.contains("kitty")
+        || term.contains("ghostty")
+        || term_program == "ghostty"
+        || is_wezterm
+    {
+        return "kitty";
+    }
+    if term_program == "iterm.app" || iterm_session_id {
+        return "iterm";
+    }
+    if term_program == "mintty"
+        || term.contains("foot")
+        || term.contains("mlterm")
+        || term.contains("sixel")
+    {
+        return "sixel";
+    }
+    "unicode"
+}
+
+/// [`detect_graphics_from_env`] over the live process environment.
+pub(crate) fn detect_graphics_mode() -> &'static str {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    detect_graphics_from_env(
+        &var("TERM"),
+        &var("TERM_PROGRAM"),
+        !var("KITTY_WINDOW_ID").is_empty(),
+        !var("ITERM_SESSION_ID").is_empty(),
+        !var("WEZTERM_PANE").is_empty(),
+    )
+}
+
+/// Effective render mode from configuration plus environment:
+/// unknown names fall back to auto, and anything resolves to `off`
+/// without a TTY (upstream `resolve_mode`).
+pub(crate) fn resolve_render_mode(configured: &str, is_tty: bool, detected: &str) -> String {
+    let mode = configured.trim().to_ascii_lowercase();
+    let mode = if RENDER_MODES.contains(&mode.as_str()) {
+        mode
+    } else {
+        "auto".to_owned()
+    };
+    if mode == "off" || !is_tty {
+        return "off".to_owned();
+    }
+    if mode == "auto" {
+        detected.to_owned()
+    } else {
+        mode
+    }
+}
+
+/// Half-block width implied by a scale, clamped to the legibility
+/// floor (upstream `cols_for_scale`).
+fn cols_for_scale(scale: f64) -> u32 {
+    UNICODE_MIN_COLS.max((BASE_UNICODE_COLS * scale).round() as u32)
+}
+
+/// Terminal width: explicit `unicode_cols` override, else from the
+/// scale (upstream `resolve_cols`).
+fn resolve_cols(scale: f64, unicode_cols: i64) -> u32 {
+    if unicode_cols > 0 {
+        (unicode_cols as u32).clamp(UNICODE_MIN_COLS, UNICODE_MAX_COLS)
+    } else {
+        cols_for_scale(scale).min(UNICODE_MAX_COLS)
+    }
+}
+
+/// Decode a PNG/JPEG spritesheet to RGBA8 via the browser seam.
+fn decode_native_sheet(bytes: &[u8]) -> Result<RgbaSheet, String> {
+    let (width, height, pixels) = hermes_browser::image_meta::decode_rgba(bytes)
+        .map_err(|e| format!("sprite decode failed: {e}"))?;
+    if width == 0 || height == 0 {
+        return Err("sprite decode failed: zero dimensions".to_owned());
+    }
+    Ok(RgbaSheet {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Decode a WebP spritesheet through a bounded local ffmpeg call:
+/// one frame to raw RGBA in a disposable temp file, killed after
+/// 15 s, output length checked against the header dimensions.
+/// Anything off refuses; when ffmpeg is missing the sheet is
+/// honestly unavailable instead of half-drawn. A temp file (not a
+/// pipe) carries the pixels so a full pipe can never deadlock the
+/// convert.
+fn decode_webp_sheet(path: &Path, width: u32, height: u32) -> Result<RgbaSheet, String> {
+    let expected = width as u64 * height as u64 * 4;
+    if expected == 0 || expected > 256 * 1024 * 1024 {
+        return Err(format!(
+            "refusing WebP canvas {width}x{height}: outside the decode budget"
+        ));
+    }
+    static CONVERT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let out_path = std::env::temp_dir().join(format!(
+        "hermes-webp-{}-{}.rgba",
+        std::process::id(),
+        CONVERT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let out_arg = out_path.to_str().unwrap_or_default().to_owned();
+    let mut child = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            path.to_str().unwrap_or_default(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-frames:v",
+            "1",
+            "-y",
+        ])
+        .arg(&out_arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "no WebP decoder available (ffmpeg not found in PATH)".to_owned()
+            } else {
+                format!("WebP decode via ffmpeg failed to start: {e}")
+            }
+        })?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_path);
+                    return Err("WebP decode via ffmpeg timed out".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&out_path);
+                return Err(format!("WebP decode via ffmpeg failed: {e}"));
+            }
+        }
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        return Err("WebP decode via ffmpeg failed".to_owned());
+    }
+    let pixels = std::fs::read(&out_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    if pixels.len() as u64 != expected {
+        return Err("WebP decode via ffmpeg failed".to_owned());
+    }
+    Ok(RgbaSheet {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Decode an installed spritesheet for show/doctor: PNG/JPEG go
+/// through the native decoder, WebP through bounded ffmpeg, and
+/// anything else (or any failure) reports unavailability instead of
+/// drawing wrong.
+pub(crate) fn decode_sheet_for_show(path: &Path) -> Result<RgbaSheet, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    match sniff_sprite(&bytes) {
+        Some(SpriteKind::Png) => decode_native_sheet(&bytes),
+        Some(SpriteKind::Webp) => {
+            let (width, height) = webp_dimensions(&bytes)
+                .map_err(|detail| format!("sprite decode failed: {detail}"))?;
+            decode_webp_sheet(path, width, height)
+        }
+        None if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) => decode_native_sheet(&bytes),
+        None => Err("sprite decode failed: not a PNG, JPEG, or WebP image".to_owned()),
+    }
+}
+
+/// `pets show` request: flags plus config-backed defaults.
+#[derive(Debug, Default)]
+pub(crate) struct ShowRequest {
+    pub slug: Option<String>,
+    pub state: Option<String>,
+    pub cycle: bool,
+    pub once: bool,
+    pub mode: Option<String>,
+    pub scale: Option<f64>,
+}
+
+/// A show ready to animate: resolved pet, unicode mode, states with
+/// pre-cropped frames, column width, and per-frame delay.
+#[derive(Debug)]
+pub(crate) struct ResolvedShow {
+    pub pet: InstalledPet,
+    pub mode: String,
+    pub states: Vec<String>,
+    pub cols: u32,
+    pub frame_delay: Duration,
+    pub frames: Vec<(String, Vec<PetFrame>)>,
+}
+
+/// Read a `display.pet` float: missing falls back, present must
+/// parse finite.
+fn pet_config_scale(pet: &Value) -> Result<f64, String> {
+    match &pet["scale"] {
+        Value::Null => Ok(DEFAULT_PET_SCALE),
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid display.pet.scale: {n}")),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid display.pet.scale: {s:?}")),
+        other => Err(format!("invalid display.pet.scale: {other}")),
+    }
+}
+
+/// Read a `display.pet` integer: missing and garbage fall back to 0
+/// (auto), matching the forgiving config surface.
+fn pet_config_cols(pet: &Value) -> i64 {
+    match &pet["unicode_cols"] {
+        Value::Number(n) => n.as_i64().unwrap_or(0),
+        Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Resolve the shown pet: an explicit slug must resolve (no
+/// silent switch to another pet), while a configured slug falls
+/// back to the first installed pet (upstream
+/// `resolve_active_pet`).
+fn resolve_show_pet(home: &Path, slug: &str, explicit: bool) -> Option<InstalledPet> {
+    if !slug.is_empty() {
+        if let Some(pet) = load_pet(home, slug)
+            && pet.directory.is_dir()
+            && pet.spritesheet.is_file()
+        {
+            return Some(pet);
+        }
+        if explicit {
+            return None;
+        }
+    }
+    installed_pets(home).into_iter().next()
+}
+
+/// Resolve a show without touching the terminal: pet, mode, states,
+/// frames, and timing. The decoder is injected so tests mock it.
+pub(crate) fn resolve_show(
+    home: &Path,
+    req: &ShowRequest,
+    decode: &dyn Fn(&Path) -> Result<RgbaSheet, String>,
+    is_tty: bool,
+) -> Result<ResolvedShow, String> {
+    let cfg = crate::tui::read_profile_config(home).unwrap_or(Value::Object(Default::default()));
+    let pet_cfg = &cfg["display"]["pet"];
+    let explicit = req
+        .slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let slug = explicit.clone().unwrap_or_else(|| {
+        pet_cfg
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    });
+    let Some(pet) = resolve_show_pet(home, &slug, explicit.is_some()) else {
+        return Err("no pet to show — run: hermes pets install boba".to_owned());
+    };
+    let mode_cfg = req.mode.as_deref().unwrap_or_else(|| {
+        pet_cfg
+            .get("render_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+    });
+    let mode = resolve_render_mode(mode_cfg, is_tty, detect_graphics_mode());
+    if mode == "off" {
+        return Err(
+            "cannot render here (no TTY / graphics disabled). Effective mode: off.".to_owned(),
+        );
+    }
+    if GRAPHICS_MODES.contains(&mode.as_str()) {
+        return Err(format!(
+            "cannot render here ({mode} graphics are not supported in this build; use --mode \
+             unicode). Effective mode: {mode}."
+        ));
+    }
+    let scale = match req.scale {
+        Some(v) if v != 0.0 => {
+            if !v.is_finite() {
+                return Err(format!("invalid pet scale: {v}"));
+            }
+            v.clamp(MIN_SCALE, MAX_SCALE)
+        }
+        _ => pet_config_scale(pet_cfg)?.clamp(MIN_SCALE, MAX_SCALE),
+    };
+    let cols = resolve_cols(scale, pet_config_cols(pet_cfg));
+    let states: Vec<String> = match req.state.as_deref().map(str::trim) {
+        Some(wanted) if !wanted.is_empty() => vec![wanted.to_ascii_lowercase()],
+        _ if req.cycle => CODEX_STATE_ROWS
+            .iter()
+            .filter(|row| PET_STATES.contains(row))
+            .map(|row| (*row).to_owned())
+            .collect(),
+        _ => vec!["idle".to_owned()],
+    };
+    let sheet = decode(&pet.spritesheet)
+        .map_err(|e| format!("cannot decode the spritesheet for '{}': {e}", pet.slug))?;
+    let mut frames = Vec::with_capacity(states.len());
+    for state in &states {
+        frames.push((state.clone(), sheet_frames(&sheet, state)));
+    }
+    let first_count = frames.first().map(|(_, f)| f.len().max(1)).unwrap_or(1);
+    let frame_delay =
+        Duration::from_millis(LOOP_MS / first_count as u64).max(Duration::from_millis(50));
+    Ok(ResolvedShow {
+        pet,
+        mode,
+        states,
+        cols,
+        frame_delay,
+        frames,
+    })
+}
+
+/// Render one show frame as indented unicode lines (pure: the loop
+/// only writes and sleeps).
+fn render_show_frame(frame: &PetFrame, cols: u32, indent: &str) -> String {
+    let grid = downscale_half_blocks(frame, cols);
+    let encoded = encode_half_blocks_ansi(&grid);
+    if indent.is_empty() {
+        encoded
+    } else {
+        encoded
+            .split('\n')
+            .map(|line| format!("{indent}{line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Animate a resolved show on the terminal: hide the cursor, print
+/// the header, redraw each frame in place until Ctrl+C (or one pass
+/// with `once`), then restore the cursor. Ctrl+C is watched on a
+/// helper thread so the loop itself stays sync.
+fn animate_show(shown: &ResolvedShow, once: bool) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let term_cols = crossterm::terminal::size()
+        .map(|(w, _)| w as usize)
+        .unwrap_or(80);
+    let indent = " ".repeat(term_cols.saturating_sub(shown.cols as usize + 1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopper = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(tokio::signal::ctrl_c()).ok();
+        stopper.store(true, Ordering::SeqCst);
+    });
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\u{1b}[?25l");
+    let _ = out.flush();
+    println!(
+        "{} — mode={}  (Ctrl+C to stop)",
+        shown.pet.display_name, shown.mode
+    );
+    let mut prev_lines = 0usize;
+    let mut loops = 0usize;
+    'show: loop {
+        for (_, frames) in &shown.frames {
+            let count = frames.len().max(1);
+            for index in 0..count {
+                if stop.load(Ordering::SeqCst) {
+                    break 'show;
+                }
+                if frames.is_empty() {
+                    continue;
+                }
+                let encoded = render_show_frame(&frames[index % frames.len()], shown.cols, &indent);
+                if prev_lines > 0 {
+                    let _ = write!(out, "\u{1b}[{prev_lines}F");
+                }
+                let _ = writeln!(out, "{encoded}\u{1b}[0m");
+                let _ = out.flush();
+                prev_lines = encoded.matches('\n').count() + 1;
+                std::thread::sleep(shown.frame_delay);
+            }
+        }
+        loops += 1;
+        if once && loops >= shown.states.len() {
+            break;
+        }
+    }
+    let _ = writeln!(out, "\u{1b}[?25h\u{1b}[0m");
+    let _ = out.flush();
+}
+
+/// `pets show`: resolve against the live terminal and animate.
+pub(crate) fn run_pet_show(home: &Path, req: &ShowRequest) -> Result<(), String> {
+    let shown = resolve_show(
+        home,
+        req,
+        &decode_sheet_for_show,
+        std::io::stdout().is_terminal(),
+    )?;
+    animate_show(&shown, req.once);
+    Ok(())
+}
+
+/// `pets doctor` lines: install state, active pet, config, terminal
+/// capability, and an actual decode of the resolved sprite.
+/// Mirrors upstream `_cmd_doctor`; the decoder is injected.
+pub(crate) fn pet_doctor_lines(
+    home: &Path,
+    decode: &dyn Fn(&Path) -> Result<RgbaSheet, String>,
+    is_tty: bool,
+) -> Vec<String> {
+    let cfg = crate::tui::read_profile_config(home).unwrap_or(Value::Object(Default::default()));
+    let pet_cfg = &cfg["display"]["pet"];
+    let enabled = matches!(&pet_cfg["enabled"], Value::Bool(true));
+    let configured_slug = pet_cfg
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mode_cfg = pet_cfg
+        .get("render_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let pets = installed_pets(home);
+    let active = resolve_show_pet(home, configured_slug, false);
+    let mut lines = vec![
+        "petdex doctor".to_owned(),
+        format!("  pets dir:        {}", pets_dir(home).display()),
+        format!(
+            "  installed:       {} ({})",
+            pets.len(),
+            pets.iter()
+                .map(|pet| pet.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+                .if_empty("none"),
+        ),
+        format!("  display.pet.enabled:     {enabled}"),
+        format!(
+            "  display.pet.slug:        {}",
+            if configured_slug.is_empty() {
+                "(unset)"
+            } else {
+                configured_slug
+            }
+        ),
+        format!(
+            "  active (resolved):       {}",
+            active
+                .as_ref()
+                .map(|pet| pet.slug.as_str())
+                .unwrap_or("(none)")
+        ),
+        format!("  display.pet.render_mode: {mode_cfg}"),
+        format!("  detected graphics:       {}", detect_graphics_mode()),
+        format!(
+            "  effective mode (TTY):    {}",
+            resolve_render_mode(mode_cfg, is_tty, detect_graphics_mode())
+        ),
+    ];
+    let mut ok = true;
+    if pets.is_empty() {
+        lines.push("  → no pets installed. Run: hermes pets install boba".to_owned());
+        ok = false;
+    } else if active.is_none() {
+        lines.push("  → active pet unresolved. Run: hermes pets select <slug>".to_owned());
+        ok = false;
+    } else if !enabled {
+        lines.push(format!(
+            "  → pet display is disabled. Run: hermes pets select {}",
+            active
+                .as_ref()
+                .map(|pet| pet.slug.as_str())
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(pet) = &active {
+        match decode(&pet.spritesheet) {
+            Ok(sheet) => {
+                let frames = sheet_frames(&sheet, "idle");
+                lines.push(format!(
+                    "  sprite: {} decodes ({}x{}, {} idle frames)",
+                    pet.slug,
+                    sheet.width,
+                    sheet.height,
+                    frames.len()
+                ));
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "  ✗ cannot decode the {} spritesheet: {e}",
+                    pet.slug
+                ));
+                ok = false;
+            }
+        }
+    }
+    lines.push(if ok && enabled {
+        "  ✓ ready".to_owned()
+    } else {
+        "  (run the suggestions above to finish setup)".to_owned()
+    });
+    lines
+}
+
+/// Small helper: empty joined lists read as `fallback`.
+trait IfEmpty {
+    fn if_empty(self, fallback: &str) -> String;
+}
+
+impl IfEmpty for String {
+    fn if_empty(self, fallback: &str) -> String {
+        if self.is_empty() {
+            fallback.to_owned()
+        } else {
+            self
+        }
+    }
+}
+
+/// Remove one installed pet: move its confined directory to a
+/// same-profile retained location (never clobbering), then clear a
+/// matching active selection under the config lock. Siblings and a
+/// different active slug are untouched; a config failure moves the
+/// directory back and reports.
+pub(crate) fn remove_installed_pet(home: &Path, slug: &str) -> Result<String, String> {
+    let shown = slug.trim();
+    let Some(valid) = valid_bare_name(shown) else {
+        return Err(format!("'{shown}' is not installed"));
+    };
+    let Some(pet) = load_pet(home, &valid) else {
+        return Err(format!("'{shown}' is not installed"));
+    };
+    if !pet.directory.is_dir() {
+        return Err(format!("'{shown}' is not installed"));
+    }
+    let retained_root = pets_dir(home).join(".removed");
+    std::fs::create_dir_all(&retained_root).map_err(|e| format!("cannot retain '{shown}': {e}"))?;
+    let mut retained = retained_root.join(&valid);
+    if retained.exists() {
+        let mut free = None;
+        for n in 2..=100 {
+            let candidate = retained_root.join(format!("{valid}-{n}"));
+            if !candidate.exists() {
+                free = Some(candidate);
+                break;
+            }
+        }
+        retained = free.ok_or_else(|| format!("cannot retain '{shown}': no free slot"))?;
+    }
+    std::fs::rename(&pet.directory, &retained)
+        .map_err(|e| format!("cannot remove '{shown}': {e}"))?;
+    let cleared = try_update_profile_config(home, |root| {
+        let section = ensure_pet_section(root);
+        let current = section
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if current == valid {
+            section.insert("slug".to_owned(), Value::String(String::new()));
+            section.insert("enabled".to_owned(), Value::Bool(false));
+        }
+        Ok(ConfigEdit::Write(()))
+    });
+    if let Err(e) = cleared {
+        let _ = std::fs::rename(&retained, &pet.directory);
+        return Err(format!(
+            "cannot update config after removing '{shown}': {e}"
+        ));
+    }
+    Ok(format!("✓ removed {shown}"))
+}
+
+/// The same grid as Ratatui lines, so the TUI (G13) paints native
+/// color spans instead of parsing ANSI back out.
+#[allow(dead_code)] // G13 reuses this seam; covered by unit tests until then.
+pub(crate) fn encode_half_blocks_spans(grid: &[Vec<HalfBlock>]) -> Vec<Line<'static>> {
+    use ratatui::style::{Color, Style};
+    grid.iter()
+        .map(|row| {
+            Line::from(
+                row.iter()
+                    .map(|cell| {
+                        let [tr, tg, tb, ta] = cell.top;
+                        let [br, bg, bb, ba] = cell.bottom;
+                        if ta < TRANSPARENT_ALPHA && ba < TRANSPARENT_ALPHA {
+                            Span::raw(" ".to_owned())
+                        } else if ba < TRANSPARENT_ALPHA {
+                            Span::styled(
+                                "▀".to_owned(),
+                                Style::default().fg(Color::Rgb(tr, tg, tb)),
+                            )
+                        } else if ta < TRANSPARENT_ALPHA {
+                            Span::styled(
+                                "▄".to_owned(),
+                                Style::default().fg(Color::Rgb(br, bg, bb)),
+                            )
+                        } else {
+                            Span::styled(
+                                "▀".to_owned(),
+                                Style::default()
+                                    .fg(Color::Rgb(tr, tg, tb))
+                                    .bg(Color::Rgb(br, bg, bb)),
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1137,10 +2061,14 @@ mod tests {
         PetsArgs, PetsCommand, run_pets_at_home, run_pets_at_home_with_fetcher,
     };
     use crate::pets::{
-        FetchResult, GalleryCache, HostPolicy, PETDEX_MANIFEST_URL, fetch_with_redirects,
+        FetchResult, GalleryCache, HalfBlock, HostPolicy, PETDEX_MANIFEST_URL, PetFrame, RgbaSheet,
+        ShowRequest, decode_sheet_for_show, detect_graphics_from_env, downscale_half_blocks,
+        encode_half_blocks_ansi, encode_half_blocks_spans, fetch_with_redirects,
         gallery_list_lines, install_gallery_pet, installed_pets, installed_pets_lines,
-        is_petdex_host, off_pet_line, parse_gallery, parse_pick, png_ihdr_dimensions,
-        select_pet_line, set_pet_scale, set_pet_scale_line, validate_spritesheet, webp_dimensions,
+        is_petdex_host, off_pet_line, parse_gallery, parse_pick, pet_doctor_lines,
+        png_ihdr_dimensions, remove_installed_pet, resolve_render_mode, resolve_show,
+        select_pet_line, set_pet_scale, set_pet_scale_line, sheet_frames, state_row_index,
+        validate_spritesheet, webp_dimensions,
     };
 
     fn write_pet_fixture(home: &Path) {
@@ -1359,23 +2287,6 @@ mod tests {
         let cfg = pet_config(home);
         assert_eq!(cfg["enabled"], serde_json::json!(false), "{cfg}");
         assert_eq!(cfg["slug"], serde_json::json!("boba"), "{cfg}");
-        assert_eq!(
-            run_pets_at_home(
-                home,
-                PetsArgs {
-                    command: Some(PetsCommand::Show {
-                        slug: None,
-                        state: None,
-                        cycle: false,
-                        once: false,
-                        mode: None,
-                        scale: None,
-                    })
-                }
-            ),
-            ExitCode::FAILURE,
-            "rendering stays refused in F18"
-        );
     }
 
     const TWO_ROW_MANIFEST: &str = r#"{"generatedAt":"2026-01-01","total":2,"pets":[
@@ -2157,6 +3068,510 @@ mod tests {
                 &fake
             ),
             ExitCode::FAILURE
+        );
+    }
+
+    /// Two columns by two rows of 192x208 frames: the idle row holds
+    /// one opaque red frame plus a transparent (blank-trimmed)
+    /// column; the second row holds two opaque frames.
+    fn sheet_fixture() -> RgbaSheet {
+        let mut pixels = vec![0u8; 384 * 416 * 4];
+        let mut put = |x: u32, y: u32, rgba: [u8; 4]| {
+            let at = ((y * 384 + x) * 4) as usize;
+            pixels[at..at + 4].copy_from_slice(&rgba);
+        };
+        for y in 0..208 {
+            for x in 0..192 {
+                put(x, y, [200, 30, 30, 255]);
+            }
+        }
+        for y in 208..416 {
+            for x in 0..192 {
+                put(x, y, [30, 30, 200, 255]);
+            }
+            for x in 192..384 {
+                put(x, y, [30, 200, 30, 255]);
+            }
+        }
+        RgbaSheet {
+            width: 384,
+            height: 416,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn pets_show_uses_idle_frames_or_names_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_pet_fixture(home);
+        let decode = |_: &Path| -> Result<RgbaSheet, String> { Ok(sheet_fixture()) };
+
+        let req = ShowRequest {
+            slug: Some("boba".into()),
+            state: None,
+            cycle: false,
+            once: true,
+            mode: None,
+            scale: None,
+        };
+        let shown = resolve_show(home, &req, &decode, true).expect("resolve");
+        assert_eq!(shown.mode, "unicode");
+        assert_eq!(shown.states, ["idle"]);
+        assert_eq!(shown.cols, 16);
+        assert_eq!(shown.frame_delay, Duration::from_millis(1100));
+        assert_eq!(shown.frames.len(), 1);
+        assert_eq!(shown.frames[0].0, "idle");
+        assert_eq!(shown.frames[0].1.len(), 1, "transparent column trimmed");
+        let grid = downscale_half_blocks(&shown.frames[0].1[0], shown.cols);
+        assert_eq!(grid.len(), 9, "18 pixel rows pair into 9 text rows");
+        assert_eq!(grid[0].len(), 16);
+        let ansi = encode_half_blocks_ansi(&grid);
+        assert!(ansi.contains("38;2;200;30;30"), "idle frame renders red");
+        assert!(ansi.contains("▀"), "half-block cells");
+        assert_eq!(encode_half_blocks_spans(&grid).len(), 9);
+
+        let wave = ShowRequest {
+            state: Some("wave".into()),
+            ..Default::default()
+        };
+        let shown = resolve_show(home, &wave, &decode, true).expect("wave");
+        assert_eq!(shown.frames[0].1.len(), 2, "two opaque frames");
+
+        let err = resolve_show(home, &req, &decode, false).expect_err("non-TTY refuses");
+        assert!(err.contains("cannot render here"), "{err}");
+        assert!(err.contains("Effective mode: off"), "{err}");
+
+        let missing = ShowRequest {
+            slug: Some("missing".into()),
+            ..Default::default()
+        };
+        let err = resolve_show(home, &missing, &decode, true)
+            .map(|_| ())
+            .expect_err("missing refuses");
+        assert!(err.contains("no pet to show"), "{err}");
+    }
+
+    #[test]
+    fn pets_remove_only_selected_install() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_pet_fixture(home);
+        let mochi = home.join("pets").join("mochi");
+        std::fs::create_dir_all(&mochi).expect("mochi dir");
+        std::fs::write(
+            mochi.join("pet.json"),
+            r#"{"id":"mochi","displayName":"Mochi","spritesheetPath":"spritesheet.png"}"#,
+        )
+        .expect("mochi json");
+        std::fs::write(mochi.join("spritesheet.png"), b"mochi-sheet").expect("mochi sheet");
+        select_pet_line(home, "boba").expect("select boba");
+
+        let boba_json =
+            std::fs::read(home.join("pets").join("boba").join("pet.json")).expect("boba json");
+        let boba_sheet = std::fs::read(home.join("pets").join("boba").join("spritesheet.png"))
+            .expect("boba art");
+        let mochi_json = std::fs::read(mochi.join("pet.json")).expect("mochi json");
+        let mochi_sheet = std::fs::read(mochi.join("spritesheet.png")).expect("mochi art");
+
+        assert_eq!(
+            remove_installed_pet(home, "boba").expect("remove"),
+            "✓ removed boba"
+        );
+        assert!(!home.join("pets").join("boba").exists());
+        let retained = home.join("pets").join(".removed").join("boba");
+        assert_eq!(
+            std::fs::read(retained.join("pet.json")).expect("kept json"),
+            boba_json
+        );
+        assert_eq!(
+            std::fs::read(retained.join("spritesheet.png")).expect("kept art"),
+            boba_sheet
+        );
+        assert_eq!(
+            std::fs::read(mochi.join("pet.json")).expect("mochi json"),
+            mochi_json
+        );
+        assert_eq!(
+            std::fs::read(mochi.join("spritesheet.png")).expect("mochi art"),
+            mochi_sheet
+        );
+        assert_eq!(pet_config(home)["slug"], serde_json::json!(""));
+        assert_eq!(pet_config(home)["enabled"], serde_json::json!(false));
+        assert_eq!(
+            remove_installed_pet(home, "missing").unwrap_err(),
+            "'missing' is not installed"
+        );
+
+        // Recovery: a config publication failure restores the live dir.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let home2 = dir2.path();
+        write_pet_fixture(home2);
+        select_pet_line(home2, "boba").expect("select boba 2");
+        let boba_json2 =
+            std::fs::read(home2.join("pets").join("boba").join("pet.json")).expect("json 2");
+        let config = home2.join("config.yaml");
+        std::fs::remove_file(&config).expect("drop config");
+        std::fs::create_dir(&config).expect("break config");
+        let err = remove_installed_pet(home2, "boba").expect_err("config failure rolls back");
+        assert!(err.contains("config"), "{err}");
+        assert!(
+            !home2.join("pets").join(".removed").join("boba").exists(),
+            "retained rolled back"
+        );
+        assert_eq!(
+            std::fs::read(home2.join("pets").join("boba").join("pet.json")).expect("restored"),
+            boba_json2
+        );
+        assert!(
+            home2
+                .join("pets")
+                .join("boba")
+                .join("spritesheet.png")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn pets_show_detect_and_resolve_modes() {
+        // (TERM, TERM_PROGRAM, kitty?, iterm?, wezterm?, detected)
+        for (term, program, kitty, iterm, wez, want) in [
+            ("xterm-256color", "vscode", true, true, false, "unicode"),
+            ("xterm-256color", "", true, false, false, "kitty"),
+            ("xterm-kitty", "", false, false, false, "kitty"),
+            ("xterm-ghostty", "", false, false, false, "kitty"),
+            ("xterm", "ghostty", false, false, false, "kitty"),
+            ("xterm", "wezterm", false, false, false, "kitty"),
+            ("xterm", "", false, false, true, "kitty"),
+            ("xterm", "iTerm.app", false, false, false, "iterm"),
+            ("xterm", "", false, true, false, "iterm"),
+            ("xterm", "mintty", false, false, false, "sixel"),
+            ("foot", "", false, false, false, "sixel"),
+            ("mlterm", "", false, false, false, "sixel"),
+            ("sixel-term", "", false, false, false, "sixel"),
+            ("xterm-256color", "", false, false, false, "unicode"),
+            ("", "", false, false, false, "unicode"),
+        ] {
+            assert_eq!(
+                detect_graphics_from_env(term, program, kitty, iterm, wez),
+                want,
+                "{term}/{program}"
+            );
+        }
+        assert_eq!(resolve_render_mode("off", true, "kitty"), "off");
+        assert_eq!(resolve_render_mode("auto", false, "kitty"), "off");
+        assert_eq!(resolve_render_mode("unicode", false, "unicode"), "off");
+        assert_eq!(resolve_render_mode("bogus", true, "sixel"), "sixel");
+        assert_eq!(resolve_render_mode("  KITTY ", true, "unicode"), "kitty");
+        assert_eq!(resolve_render_mode("unicode", true, "kitty"), "unicode");
+    }
+
+    #[test]
+    fn pets_show_taxonomy_and_cols() {
+        assert_eq!(state_row_index("idle", 9), 0);
+        assert_eq!(state_row_index("wave", 9), 3);
+        assert_eq!(state_row_index("wave", 8), 1);
+        assert_eq!(state_row_index("run", 9), 7);
+        assert_eq!(state_row_index("jump", 9), 4);
+        assert_eq!(state_row_index("waving", 9), 3);
+        assert_eq!(state_row_index("bogus", 9), 0);
+        assert_eq!(state_row_index("bogus", 2), 0);
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_pet_fixture(home);
+        let decode = |_: &Path| -> Result<RgbaSheet, String> { Ok(sheet_fixture()) };
+        let cycle = ShowRequest {
+            cycle: true,
+            ..Default::default()
+        };
+        let shown = resolve_show(home, &cycle, &decode, true).expect("cycle");
+        assert_eq!(shown.states, ["idle", "failed", "waiting", "review"]);
+        // Columns from scale, overrides, and clamps.
+        let cols = |scale: f64, unicode_cols: i64| {
+            let home2 = tempfile::TempDir::new().unwrap();
+            write_pet_fixture(home2.path());
+            std::fs::write(
+                home2.path().join("config.yaml"),
+                format!("display:\n  pet:\n    scale: {scale}\n    unicode_cols: {unicode_cols}\n"),
+            )
+            .expect("seed config");
+            resolve_show(home2.path(), &ShowRequest::default(), &decode, true)
+                .expect("resolve")
+                .cols
+        };
+        assert_eq!(cols(1.0, 0), 24);
+        assert_eq!(cols(0.33, 0), 16);
+        assert_eq!(cols(3.0, 0), 72);
+        assert_eq!(cols(1.0, 40), 40);
+        assert_eq!(cols(1.0, 1), 16);
+        assert_eq!(cols(1.0, 9999), 256);
+        assert_eq!(cols(1.0, -5), 24);
+    }
+
+    #[test]
+    fn pets_show_cell_shapes() {
+        let grid = vec![vec![
+            HalfBlock {
+                top: [0, 0, 0, 0],
+                bottom: [0, 0, 0, 0],
+            },
+            HalfBlock {
+                top: [200, 30, 30, 255],
+                bottom: [0, 0, 0, 0],
+            },
+            HalfBlock {
+                top: [0, 0, 0, 0],
+                bottom: [30, 200, 30, 255],
+            },
+            HalfBlock {
+                top: [10, 20, 30, 255],
+                bottom: [40, 50, 60, 255],
+            },
+        ]];
+        let esc = char::from(27).to_string();
+        assert_eq!(
+            encode_half_blocks_ansi(&grid),
+            format!(
+                "{esc}[0m {esc}[0m{esc}[38;2;200;30;30m▀{esc}[0m{esc}[38;2;30;200;30m▄{esc}[38;2;10;20;30m{esc}[48;2;40;50;60m▀{esc}[0m"
+            )
+        );
+        let spans = encode_half_blocks_spans(&grid);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].width(), 4);
+    }
+
+    #[test]
+    fn pets_show_scale_and_state_edges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_pet_fixture(home);
+        let decode = |_: &Path| -> Result<RgbaSheet, String> { Ok(sheet_fixture()) };
+        // --scale 0 means config; NaN refuses.
+        let zero = ShowRequest {
+            scale: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_show(home, &zero, &decode, true).expect("zero").cols,
+            16
+        );
+        let nan = ShowRequest {
+            scale: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(
+            resolve_show(home, &nan, &decode, true)
+                .unwrap_err()
+                .contains("invalid pet scale")
+        );
+        // Garbage configured scale refuses; huge clamps.
+        std::fs::write(
+            home.join("config.yaml"),
+            "display:\n  pet:\n    scale: bogus\n",
+        )
+        .expect("seed");
+        assert!(
+            resolve_show(home, &ShowRequest::default(), &decode, true)
+                .unwrap_err()
+                .contains("invalid display.pet.scale")
+        );
+        std::fs::write(
+            home.join("config.yaml"),
+            "display:\n  pet:\n    scale: 99\n",
+        )
+        .expect("seed");
+        assert_eq!(
+            resolve_show(home, &ShowRequest::default(), &decode, true)
+                .expect("clamp")
+                .cols,
+            72
+        );
+        // Requested states lowercase; unknown clamps to the idle row.
+        let upper = ShowRequest {
+            state: Some("IDLE".into()),
+            ..Default::default()
+        };
+        let shown = resolve_show(home, &upper, &decode, true).expect("upper");
+        assert_eq!(shown.states, ["idle"]);
+        let bogus = ShowRequest {
+            state: Some("bogus".into()),
+            ..Default::default()
+        };
+        let shown = resolve_show(home, &bogus, &decode, true).expect("bogus clamps");
+        assert_eq!(shown.states, ["bogus"]);
+        assert_eq!(shown.frames[0].1.len(), 1, "idle row frames");
+        // Pinned graphics modes name themselves honestly.
+        let kitty = ShowRequest {
+            mode: Some("kitty".into()),
+            ..Default::default()
+        };
+        let err = resolve_show(home, &kitty, &decode, true).expect_err("kitty refuses");
+        assert!(err.contains("kitty graphics are not supported"), "{err}");
+        assert!(err.contains("--mode unicode"), "{err}");
+        let off = ShowRequest {
+            mode: Some("off".into()),
+            ..Default::default()
+        };
+        assert!(
+            resolve_show(home, &off, &decode, true)
+                .unwrap_err()
+                .contains("Effective mode: off")
+        );
+    }
+
+    #[test]
+    fn pets_show_doctor_lines() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let decode = |_: &Path| -> Result<RgbaSheet, String> { Ok(sheet_fixture()) };
+        let text = pet_doctor_lines(home, &decode, false).join("\n");
+        assert!(text.contains("petdex doctor"), "{text}");
+        assert!(text.contains("no pets installed"), "{text}");
+        assert!(text.contains("effective mode (TTY):    off"), "{text}");
+        write_pet_fixture(home);
+        select_pet_line(home, "boba").expect("select");
+        let text = pet_doctor_lines(home, &decode, false).join("\n");
+        assert!(text.contains("installed:       1 (boba)"), "{text}");
+        assert!(text.contains("active (resolved):       boba"), "{text}");
+        assert!(
+            text.contains("sprite: boba decodes (384x416, 1 idle frames)"),
+            "{text}"
+        );
+        assert!(text.contains("✓ ready"), "{text}");
+        let failing = |_: &Path| -> Result<RgbaSheet, String> { Err("boom".to_owned()) };
+        let text = pet_doctor_lines(home, &failing, false).join("\n");
+        assert!(
+            text.contains("cannot decode the boba spritesheet"),
+            "{text}"
+        );
+        assert!(!text.contains("✓ ready"), "{text}");
+    }
+
+    #[test]
+    fn pets_show_frames_edges() {
+        let tiny = RgbaSheet {
+            width: 100,
+            height: 100,
+            pixels: vec![255u8; 100 * 100 * 4],
+        };
+        assert!(sheet_frames(&tiny, "idle").is_empty());
+        let short = RgbaSheet {
+            width: 192,
+            height: 208,
+            pixels: vec![255u8; 100],
+        };
+        assert!(sheet_frames(&short, "idle").is_empty());
+        let blank = RgbaSheet {
+            width: 192,
+            height: 208,
+            pixels: vec![0u8; 192 * 208 * 4],
+        };
+        assert!(sheet_frames(&blank, "idle").is_empty());
+        // Unknown states clamp to the idle row content.
+        let sheet = sheet_fixture();
+        assert_eq!(
+            sheet_frames(&sheet, "bogus")[0].pixels,
+            sheet_frames(&sheet, "idle")[0].pixels
+        );
+        // A fully transparent frame downscales transparent.
+        let clear = PetFrame {
+            width: 192,
+            height: 208,
+            pixels: vec![0u8; 192 * 208 * 4],
+        };
+        let grid = downscale_half_blocks(&clear, 16);
+        assert!(
+            grid.iter()
+                .flatten()
+                .all(|cell| cell.top[3] == 0 && cell.bottom[3] == 0)
+        );
+        assert!(!encode_half_blocks_ansi(&grid).contains("38;2"));
+    }
+
+    #[test]
+    fn pets_show_webp_decode_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let png_path = dir.path().join("sheet.png");
+        std::fs::write(&png_path, minimal_png(8, 4)).expect("png");
+        let sheet = decode_sheet_for_show(&png_path).expect("png decodes");
+        assert_eq!((sheet.width, sheet.height), (8, 4));
+        // Header-only WebP can never decode: with ffmpeg the convert
+        // fails, without it the sheet reports unavailable. Either
+        // way the error names WebP.
+        let webp_path = dir.path().join("sheet.webp");
+        std::fs::write(&webp_path, minimal_webp_vp8x(16, 16)).expect("webp");
+        let err = decode_sheet_for_show(&webp_path).expect_err("header-only webp");
+        assert!(err.contains("WebP"), "{err}");
+        // A real WebP round-trips when ffmpeg exists; otherwise this
+        // half of the test has nothing to convert with and returns.
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let real_path = dir.path().join("real.webp");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=192x208",
+                "-frames:v",
+                "1",
+                "-y",
+            ])
+            .arg(&real_path)
+            .output()
+            .expect("run ffmpeg");
+        assert!(made.status.success(), "ffmpeg makes webp");
+        let sheet = decode_sheet_for_show(&real_path).expect("real webp decodes");
+        assert_eq!((sheet.width, sheet.height), (192, 208));
+        assert_eq!(sheet.pixels.len(), 192 * 208 * 4);
+        assert!(sheet.pixels[0] > 200, "red survived");
+    }
+
+    #[test]
+    fn pets_remove_without_clobber() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_pet_fixture(home);
+        let mochi = home.join("pets").join("mochi");
+        std::fs::create_dir_all(&mochi).expect("mochi dir");
+        std::fs::write(mochi.join("pet.json"), r#"{"id":"mochi"}"#).expect("json");
+        std::fs::write(mochi.join("spritesheet.png"), b"mochi-sheet").expect("sheet");
+        select_pet_line(home, "mochi").expect("select mochi");
+        // An occupied retained slot forces the next free name.
+        let taken = home.join("pets").join(".removed").join("boba");
+        std::fs::create_dir_all(&taken).expect("taken");
+        std::fs::write(taken.join("marker"), b"old").expect("marker");
+        assert_eq!(
+            remove_installed_pet(home, "boba").expect("remove"),
+            "✓ removed boba"
+        );
+        assert_eq!(std::fs::read(taken.join("marker")).expect("marker"), b"old");
+        assert!(
+            home.join("pets")
+                .join(".removed")
+                .join("boba-2")
+                .join("pet.json")
+                .is_file()
+        );
+        assert!(!home.join("pets").join("boba").exists());
+        // A different active slug is untouched.
+        assert_eq!(pet_config(home)["slug"], serde_json::json!("mochi"));
+        assert_eq!(pet_config(home)["enabled"], serde_json::json!(true));
+        assert_eq!(
+            remove_installed_pet(home, "../x").unwrap_err(),
+            "'../x' is not installed"
+        );
+        assert_eq!(
+            remove_installed_pet(home, "").unwrap_err(),
+            "'' is not installed"
         );
     }
 }

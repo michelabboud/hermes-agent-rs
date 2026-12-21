@@ -66,7 +66,7 @@ pub use cua::{
     ScreenshotParams, ScreenshotResult, TypeParams, serve, validate_action,
 };
 pub use error::{ReapOutcome, SupervisorError};
-pub use image_meta::{ImageMetaError, image_dimensions, thumbnail_png};
+pub use image_meta::{ImageMetaError, decode_rgba, image_dimensions, thumbnail_png};
 pub use janitor::{Janitor, ReapReport};
 pub use ssrf::{SsrfError, SsrfPolicy, check_url, is_allowed};
 pub use supervisor::{

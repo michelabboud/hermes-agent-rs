@@ -4099,6 +4099,9 @@ pub(crate) fn run_pets(profile: &str, args: PetsArgs) -> ExitCode {
             | Some(PetsCommand::Select { .. })
             | Some(PetsCommand::Off)
             | Some(PetsCommand::Scale { .. })
+            | Some(PetsCommand::Show { .. })
+            | Some(PetsCommand::Remove { .. })
+            | Some(PetsCommand::Doctor)
     );
     if !local {
         return match pets_verb(&args) {
@@ -4232,9 +4235,52 @@ pub(crate) fn run_pets_at_home_with_fetcher(
                 }
             }
         }
-        Some(PetsCommand::Show { .. }) => refuse("pets", "show", PETS_REASON),
-        Some(PetsCommand::Remove { .. }) => refuse("pets", "remove", PETS_REASON),
-        Some(PetsCommand::Doctor) => refuse("pets", "doctor", PETS_REASON),
+        Some(PetsCommand::Show {
+            slug,
+            state,
+            cycle,
+            once,
+            mode,
+            scale,
+        }) => {
+            let req = crate::pets::ShowRequest {
+                slug,
+                state,
+                cycle,
+                once,
+                mode,
+                scale,
+            };
+            match crate::pets::run_pet_show(home, &req) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(PetsCommand::Remove { slug }) => {
+            match crate::pets::remove_installed_pet(home, &slug) {
+                Ok(line) => {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("✗ {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(PetsCommand::Doctor) => {
+            for line in crate::pets::pet_doctor_lines(
+                home,
+                &crate::pets::decode_sheet_for_show,
+                std::io::stdout().is_terminal(),
+            ) {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -6429,9 +6475,6 @@ config:
             ("computer-use", "screen start"),
             ("computer-use", "screen stop"),
             ("computer-use", "screen install"),
-            ("pets", "show"),
-            ("pets", "remove"),
-            ("pets", "doctor"),
             ("plugins", "install"),
             ("plugins", "search"),
             ("plugins", "browse"),
@@ -7020,7 +7063,6 @@ config:
             ("plugins", "check-updates"),
             ("plugins", "pack install"),
             ("browser", "export-signins"),
-            ("pets", "show"),
         ] {
             let line = tails_refusal(cmd, verb);
             assert!(!line.contains(secret), "secret leaked in {line}");

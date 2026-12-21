@@ -20,6 +20,18 @@ pub enum ImageMetaError {
     Encode(String),
 }
 
+/// `(width, height, rgba8)` of an encoded PNG/JPEG: the pixel
+/// conversion seam for terminal renderers (pet show first, G13
+/// graphics next). Anything the decoders reject is a `Decode`
+/// error, never a panic.
+pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageMetaError> {
+    if bytes.is_empty() {
+        return Err(ImageMetaError::Decode("empty input".into()));
+    }
+    let rgba = decode(bytes)?.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
 /// `(width, height)` of an encoded PNG/JPEG, decode-validated.
 pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ImageMetaError> {
     if bytes.is_empty() {
@@ -74,6 +86,17 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn decode_rgba_returns_pixels() {
+        let png = solid_png(8, 4);
+        let (width, height, rgba) = decode_rgba(&png).unwrap();
+        assert_eq!((width, height), (8, 4));
+        assert_eq!(rgba.len(), 8 * 4 * 4);
+        assert_eq!(&rgba[0..4], &[10, 20, 30, 255]);
+        assert!(decode_rgba(&[]).is_err());
+        assert!(decode_rgba(b"not an image at all").is_err());
     }
 
     #[test]
