@@ -67,7 +67,7 @@ fn iso_z_now() -> String {
 }
 
 /// `YYYY-MM-DD` for an epoch second (journey timeline dates).
-fn iso_date_from_epoch(secs: i64) -> String {
+pub(crate) fn iso_date_from_epoch(secs: i64) -> String {
     match jiff::Timestamp::from_second(secs) {
         Ok(ts) => ts
             .to_zoned_datetime(jiff::tz::TimeZone::UTC)
@@ -815,14 +815,11 @@ pub struct JourneyArgs {
     /// Render the timeline built up to this point (0=oldest, 1=now)
     #[arg(long = "reveal", value_name = "0..1")]
     pub reveal: Option<f64>,
-    /// Accepted for parity; this build prints one static frame and
-    /// names the animation as unavailable (no animated renderer)
-    #[arg(
-        long = "play",
-        help = "animate the build-up (static frame printed in this build)"
-    )]
+    /// Animate the build-up on a TTY (42 frames, Esc exits);
+    /// non-TTY output prints the final static frame
+    #[arg(long = "play", help = "animate the build-up (TTY only)")]
     pub play: bool,
-    /// Animation frame rate for --play (accepted; static in this build)
+    /// Animation frame rate for --play (default 12, bounded 1–60)
     #[arg(long = "fps", value_name = "N")]
     pub fps: Option<u32>,
     /// Accepted; the plain-text render is width-independent
@@ -5273,7 +5270,7 @@ fn journey_memory_nodes(home: &Path) -> Vec<JourneyNode> {
 /// card bodies are omitted in this build (ids/titles carry through),
 /// and density stats over the shown nodes. Lexical memory→skill
 /// edges are not computed here (named in `subset_note`).
-fn journey_payload(home: &Path, roots: &[PathBuf]) -> serde_json::Value {
+pub(crate) fn journey_payload(home: &Path, roots: &[PathBuf]) -> serde_json::Value {
     let skills = journey_skill_nodes(home, roots);
     let mut nodes: Vec<JourneyNode> = skills.clone();
     let memory = journey_memory_nodes(home);
@@ -5336,7 +5333,7 @@ fn journey_payload(home: &Path, roots: &[PathBuf]) -> serde_json::Value {
 
 /// Nodes sorted oldest-first (upstream `list` ordering; untimestamped
 /// nodes sort last, stable in build order).
-fn journey_sorted_nodes(payload: &serde_json::Value) -> Vec<serde_json::Value> {
+pub(crate) fn journey_sorted_nodes(payload: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut nodes: Vec<serde_json::Value> = payload
         .get("nodes")
         .and_then(|value| value.as_array())
@@ -5383,16 +5380,15 @@ fn journey_list_lines(payload: &serde_json::Value) -> Vec<String> {
 
 /// `hermes journey` show lines: plain-text chronological timeline
 /// (oldest at top) honoring `--reveal` (nodes past the reveal
-/// cutoff are hidden) with a summary footer. `--play` adds the
-/// named static-frame note (no animated renderer in this build).
+/// cutoff are hidden) with a summary footer.
 fn journey_show_lines(payload: &serde_json::Value, args: &JourneyArgs) -> Vec<String> {
+    journey_show_lines_at(payload, args.reveal.unwrap_or(1.0))
+}
+
+/// Show lines at one reveal point (09-G11): the `--play`
+/// renderer calls this per frame, the static path once.
+fn journey_show_lines_at(payload: &serde_json::Value, reveal: f64) -> Vec<String> {
     let mut lines = Vec::new();
-    if args.play {
-        lines.push(
-            "note: --play animation is not available in this build; showing the final static frame"
-                .to_owned(),
-        );
-    }
     let nodes = journey_sorted_nodes(payload);
     if nodes.is_empty() {
         lines.push(
@@ -5401,7 +5397,7 @@ fn journey_show_lines(payload: &serde_json::Value, args: &JourneyArgs) -> Vec<St
         );
         return lines;
     }
-    let reveal = args.reveal.unwrap_or(1.0).clamp(0.0, 1.0);
+    let reveal = reveal.clamp(0.0, 1.0);
     let timestamps: Vec<i64> = nodes
         .iter()
         .filter_map(|node| node.get("timestamp").and_then(|v| v.as_i64()))
@@ -5462,6 +5458,103 @@ fn journey_show_lines(payload: &serde_json::Value, args: &JourneyArgs) -> Vec<St
         ));
     }
     lines
+}
+
+/// Frames in one `journey show --play` build-up (09-G11):
+/// reveal sweeps 0→1 oldest-first at the selected fps.
+const JOURNEY_PLAY_FRAMES: usize = 42;
+
+/// Default `--play` frame rate; `--fps` clamps to 1–60.
+const JOURNEY_PLAY_FPS_DEFAULT: u32 = 12;
+
+/// One player tick decision: advance to the next frame or exit
+/// playback (Esc), leaving the current frame behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayTick {
+    Next,
+    Exit,
+}
+
+/// Resolve the `--play` frame rate (default 12, bounded 1–60).
+fn journey_play_fps(fps: Option<u32>) -> u32 {
+    fps.unwrap_or(JOURNEY_PLAY_FPS_DEFAULT).clamp(1, 60)
+}
+
+/// Render every `--play` frame: the timeline revealed oldest-
+/// first in stable timestamp order, 42 frames total. The frame
+/// count is fixed; `fps` only paces the player.
+fn journey_play_frames(payload: &serde_json::Value, fps: u32) -> Vec<Vec<String>> {
+    let _ = fps;
+    (0..JOURNEY_PLAY_FRAMES)
+        .map(|index| {
+            journey_show_lines_at(payload, index as f64 / (JOURNEY_PLAY_FRAMES - 1) as f64)
+        })
+        .collect()
+}
+
+/// Drive `--play` frames through `emit`, asking `tick` after
+/// each frame whether to advance or exit. The clock lives in
+/// `tick`, so tests inject a fixed script with no wall waits.
+fn journey_play_loop(
+    payload: &serde_json::Value,
+    fps: u32,
+    emit: &mut dyn FnMut(&[String]),
+    tick: &mut dyn FnMut() -> PlayTick,
+) {
+    for frame in journey_play_frames(payload, fps) {
+        emit(&frame);
+        if tick() == PlayTick::Exit {
+            break;
+        }
+    }
+}
+
+/// Play the build-up on a TTY: raw mode + per-frame redraw at
+/// `fps`, Esc exits early, and terminal flags restore on every
+/// exit path (the `RawGuard` drop). The current frame stays on
+/// screen afterwards.
+fn journey_play_on_tty(payload: &serde_json::Value, fps: u32) -> ExitCode {
+    use std::io::Write;
+    if let Err(error) = crossterm::terminal::enable_raw_mode() {
+        eprintln!("note: cannot animate journey ({error}); showing the final static frame");
+        for line in journey_show_lines_at(payload, 1.0) {
+            println!("{line}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    struct RawGuard;
+    impl Drop for RawGuard {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    let _guard = RawGuard;
+    let mut stdout = std::io::stdout();
+    let _ = crossterm::execute!(stdout, crossterm::cursor::Hide);
+    let frame_time = std::time::Duration::from_secs_f64(1.0 / f64::from(fps));
+    let mut emit = |frame: &[String]| {
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+            crossterm::cursor::MoveTo(0, 0)
+        );
+        for line in frame {
+            let _ = writeln!(stdout, "{line}");
+        }
+        let _ = stdout.flush();
+    };
+    let mut tick = || {
+        let done = crossterm::event::poll(frame_time).ok().unwrap_or(false)
+            && matches!(
+                crossterm::event::read(),
+                Ok(crossterm::event::Event::Key(key))
+                    if key.code == crossterm::event::KeyCode::Esc
+            );
+        if done { PlayTick::Exit } else { PlayTick::Next }
+    };
+    journey_play_loop(payload, fps, &mut emit, &mut tick);
+    let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
+    ExitCode::SUCCESS
 }
 
 /// `hermes journey` at the selected profile (integration entrypoint;
@@ -5822,6 +5915,82 @@ fn journey_cmd_edit(
     }
 }
 
+/// Resolved node facts for the TUI overlay (09-G11): the same
+/// F7 resolution without CLI printing.
+pub(crate) struct JourneyTuiDetail {
+    pub label: String,
+    pub content: String,
+    pub is_skill: bool,
+}
+
+/// Resolve one node for the TUI (labels/content for detail and
+/// edit prefill; errors are display-ready).
+pub(crate) fn journey_resolve_for_tui(
+    home: &Path,
+    roots: &[PathBuf],
+    node: &str,
+) -> Result<JourneyTuiDetail, String> {
+    let detail = journey_resolve_node(home, roots, node)?;
+    Ok(JourneyTuiDetail {
+        label: detail.label().to_owned(),
+        content: detail.content().to_owned(),
+        is_skill: detail.is_skill(),
+    })
+}
+
+/// Delete one node for the TUI (the overlay confirms first).
+/// Returns the F7 result message on success.
+pub(crate) fn journey_delete_for_tui(
+    home: &Path,
+    roots: &[PathBuf],
+    node: &str,
+) -> Result<String, String> {
+    let detail = journey_resolve_node(home, roots, node)?;
+    let (ok, message) = match &detail {
+        JourneyDetail::Memory {
+            target,
+            file_name,
+            before,
+            ..
+        } => journey_mutate_memory(home, *target, file_name, before, None),
+        JourneyDetail::Skill { name, .. } => journey_mutate_skill(home, roots, name, None),
+    };
+    if ok { Ok(message) } else { Err(message) }
+}
+
+/// Apply a TUI editor result with the F7 guards: no-change is a
+/// no-op, an empty memory is refused (delete removes), and the
+/// stored text must still equal the prefill (memory replaces
+/// exact; skills go through the manager unchanged).
+pub(crate) fn journey_apply_edit_for_tui(
+    home: &Path,
+    roots: &[PathBuf],
+    node: &str,
+    edited: &str,
+) -> Result<String, String> {
+    let detail = journey_resolve_node(home, roots, node)?;
+    let content = detail.content().to_owned();
+    if edited.trim() == content.trim() {
+        return Ok("no changes".to_owned());
+    }
+    match &detail {
+        JourneyDetail::Memory {
+            target, file_name, ..
+        } => {
+            if edited.trim().is_empty() {
+                return Err("empty memory — use delete to remove it".to_owned());
+            }
+            let (ok, message) =
+                journey_mutate_memory(home, *target, file_name, &content, Some(edited));
+            if ok { Ok(message) } else { Err(message) }
+        }
+        JourneyDetail::Skill { name, .. } => {
+            let (ok, message) = journey_mutate_skill(home, roots, name, Some(edited));
+            if ok { Ok(message) } else { Err(message) }
+        }
+    }
+}
+
 /// Seed a private temp file, run the editor on it, and read the
 /// result back (upstream `journey._open_in_editor`). Spawn and
 /// read failures print `editor failed` and yield `None`; the
@@ -5920,6 +6089,11 @@ pub fn run_journey_at_home(home: &Path, roots: &[PathBuf], args: &JourneyArgs) -
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
         );
         return ExitCode::SUCCESS;
+    }
+    // `--play` animates on a TTY; anywhere else it prints the
+    // same final frame the static path would.
+    if args.play && args.command.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        return journey_play_on_tty(&payload, journey_play_fps(args.fps));
     }
     let lines = match &args.command {
         Some(JourneyCommand::List) => journey_list_lines(&payload),
@@ -8218,6 +8392,61 @@ mod tests {
             std::fs::read_to_string(home.join("memories/MEMORY.md")).expect("read"),
             "same\n\u{a7}\nsame"
         );
+    }
+
+    #[test]
+    fn journey_play_ticks_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        write_file(
+            &home.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+        );
+        write_file(
+            &home.join("skills/.usage.json"),
+            "{\"demo\":{\"use_count\":3,\"created_by\":\"agent\",\"last_activity_at\":1700000000}}",
+        );
+        write_file(&home.join("memories/MEMORY.md"), "likes tea");
+        let roots = vec![home.join("skills")];
+        let payload = journey_payload(&home, &roots);
+        // Frame rate: 12 default, bounded 1–60.
+        assert_eq!(journey_play_fps(None), 12);
+        assert_eq!(journey_play_fps(Some(0)), 1);
+        assert_eq!(journey_play_fps(Some(999)), 60);
+        assert_eq!(journey_play_fps(Some(30)), 30);
+        // 42 frames, reveal sweeping oldest-first.
+        let frames = journey_play_frames(&payload, 12);
+        assert_eq!(frames.len(), 42);
+        let node_rows = |frame: &[String]| {
+            frame
+                .iter()
+                .filter(|line| line.contains('●') || line.contains('◆'))
+                .count()
+        };
+        let first = node_rows(&frames[0]);
+        let last = node_rows(&frames[41]);
+        assert!(last >= 2, "final frame shows all nodes: {last}");
+        assert!(first < last, "reveal grows the timeline: {first} vs {last}");
+        // Stable timestamp order in every frame: demo (2023)
+        // precedes the memory card whenever both show.
+        for frame in &frames {
+            let text = frame.join("\n");
+            if let (Some(demo), Some(tea)) = (text.find("demo"), text.find("likes tea")) {
+                assert!(demo < tea, "{text}");
+            }
+        }
+        // Fixed-clock driver: scripted ticks, no wall waits.
+        let mut emitted: Vec<Vec<String>> = Vec::new();
+        let mut ticks = [PlayTick::Next, PlayTick::Next, PlayTick::Exit].into_iter();
+        journey_play_loop(
+            &payload,
+            12,
+            &mut |frame| emitted.push(frame.to_vec()),
+            &mut || ticks.next().unwrap_or(PlayTick::Exit),
+        );
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted[0], frames[0]);
+        assert_eq!(emitted[2], frames[2]);
     }
 
     #[test]

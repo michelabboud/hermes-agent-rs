@@ -269,11 +269,7 @@ const NOUS_PORTAL_DEFAULT_URL: &str = "https://portal.nousresearch.com";
 /// Nous subscription management page (mirrors the daemon portal API).
 const NOUS_SUBSCRIPTION_URL: &str = "https://portal.nousresearch.com/manage-subscription";
 
-/// Memory entry delimiter in `MEMORY.md`/`USER.md` files.
-const MEMORY_ENTRY_DELIMITER: &str = "\n§\n";
-/// Entries previewed by `/journey` at most.
-const JOURNEY_MEMORY_PREVIEW_MAX: usize = 10;
-/// Chars kept per `/journey` memory preview line.
+/// Chars kept per memory preview line.
 const JOURNEY_MEMORY_CLIP: usize = 80;
 
 /// Harness rows recorded in the picker while rendering so a later
@@ -1077,6 +1073,9 @@ pub(crate) enum OverlayKind {
     /// historical child-session ids). Enter shows read-only
     /// detail in the transcript.
     Agents,
+    /// `/journey` timeline (values are journey node ids).
+    /// Enter shows full node detail in the transcript.
+    Journey,
 }
 
 /// `/details` visibility mode (upstream `details.ts` MODES).
@@ -1514,6 +1513,9 @@ pub struct App {
     /// Pending expensive-model switch awaiting the confirm
     /// overlay (`/model` price guard); `None` when idle.
     pending_confirm_model: Option<PendingModelSwitch>,
+    /// Node id awaiting delete confirmation (`/journey delete`)
+    /// plus whether to reopen the Journey overlay afterwards.
+    pending_journey_delete: Option<(String, bool)>,
     /// Staged `/image` + `/paste` attachments for the next turn.
     attached_images: Vec<std::path::PathBuf>,
     /// `/timestamps`: `[HH:MM]` prefixes on new transcript rows.
@@ -1692,6 +1694,9 @@ pub struct App {
     /// Roster rows behind the open `/agents` overlay, kept so
     /// Enter can show detail without re-reading the store.
     agents_roster: Vec<RosterRow>,
+    /// Sorted journey payload nodes backing the Journey
+    /// overlay (same order as its items).
+    journey_nodes: Vec<serde_json::Value>,
     /// Active text selection (G12) and its plain-text domain.
     selection: Option<TextSelection>,
     selection_domain: SelectionDomain,
@@ -2249,6 +2254,7 @@ impl App {
             service_tier_override: None,
             runtime_footer_enabled: false,
             pending_confirm_model: None,
+            pending_journey_delete: None,
             attached_images: Vec::new(),
             show_timestamps: false,
             queue: VecDeque::new(),
@@ -2312,6 +2318,7 @@ impl App {
             live_work: None,
             live_dock_collapsed: false,
             agents_roster: Vec::new(),
+            journey_nodes: Vec::new(),
             selection: None,
             selection_domain: SelectionDomain::Transcript,
             selection_owner: InputOwner::Composer,
@@ -8176,6 +8183,117 @@ fn load_agent_history(ctx: &ChatContext) -> Result<Vec<AgentHistoryRow>, String>
 /// historical child rows. An empty roster is the legacy
 /// `No delegated agents.` system line instead of an empty
 /// picker. The composer draft is never touched.
+/// Skill roots the journey overlay resolves against: the
+/// context roots plus the profile skills dir (same coverage as
+/// the CLI journey verbs).
+fn journey_tui_roots(ctx: &ChatContext) -> Vec<PathBuf> {
+    let mut roots = ctx.skills_roots.clone();
+    let home_skills = ctx.profile_home.join("skills");
+    if !roots.contains(&home_skills) {
+        roots.push(home_skills);
+    }
+    roots
+}
+
+/// One overlay row per sorted node: `(id, "glyph label · kind ·
+/// used N× · date")`, chronological oldest-first.
+fn journey_overlay_items(nodes: &[serde_json::Value]) -> Vec<(String, String)> {
+    nodes
+        .iter()
+        .map(|node| {
+            let id = node
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let label = node.get("label").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = node.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let glyph = if kind == "memory" { "◆" } else { "●" };
+            let uses = node.get("useCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let date = node
+                .get("timestamp")
+                .and_then(|v| v.as_i64())
+                .map(crate::cli_tails_b::iso_date_from_epoch)
+                .unwrap_or_else(|| "—".to_owned());
+            (
+                id,
+                format!("{glyph} {label} · {kind} · used {uses}× · {date}"),
+            )
+        })
+        .collect()
+}
+
+/// Full detail lines for one journey node.
+fn journey_detail_lines(node: &serde_json::Value) -> Vec<String> {
+    let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let label = node.get("label").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = node.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let date = node
+        .get("timestamp")
+        .and_then(|v| v.as_i64())
+        .map(crate::cli_tails_b::iso_date_from_epoch)
+        .unwrap_or_else(|| "—".to_owned());
+    let uses = node.get("useCount").and_then(|v| v.as_i64()).unwrap_or(0);
+    let category = node.get("category").and_then(|v| v.as_str()).unwrap_or("");
+    let state = node.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    let mut lines = vec![
+        format!("Journey node {id}:"),
+        format!("  {label}"),
+        format!("  kind: {kind} · used {uses}× · {date}"),
+    ];
+    if !category.is_empty() || !state.is_empty() {
+        lines.push(format!("  category: {category} · state: {state}"));
+    }
+    if let Some(source) = node.get("memorySource").and_then(|v| v.as_str()) {
+        lines.push(format!("  memory source: {source}"));
+    }
+    lines
+}
+
+/// Open the `/journey` timeline overlay over the same payload
+/// the CLI verbs read (09-G11).
+fn open_journey_overlay(app: &mut App, ctx: &ChatContext) {
+    let roots = journey_tui_roots(ctx);
+    let payload = crate::cli_tails_b::journey_payload(&ctx.profile_home, &roots);
+    let nodes = crate::cli_tails_b::journey_sorted_nodes(&payload);
+    if nodes.is_empty() {
+        app.journey_nodes.clear();
+        app.push_system(&["No learning yet.".to_owned()]);
+        return;
+    }
+    app.overlay = Some(Overlay {
+        kind: OverlayKind::Journey,
+        title: "Journey — skills & memories over time".to_owned(),
+        items: journey_overlay_items(&nodes),
+        selected: 0,
+        filter: String::new(),
+    });
+    app.journey_nodes = nodes;
+}
+
+/// Rebuild an open Journey overlay after a mutation.
+fn reload_journey_overlay(app: &mut App, ctx: &ChatContext) {
+    if !matches!(
+        app.overlay.as_ref().map(|o| o.kind),
+        Some(OverlayKind::Journey)
+    ) {
+        return;
+    }
+    let roots = journey_tui_roots(ctx);
+    let payload = crate::cli_tails_b::journey_payload(&ctx.profile_home, &roots);
+    let nodes = crate::cli_tails_b::journey_sorted_nodes(&payload);
+    if nodes.is_empty() {
+        app.overlay = None;
+        app.journey_nodes.clear();
+        return;
+    }
+    if let Some(overlay) = app.overlay.as_mut() {
+        overlay.items = journey_overlay_items(&nodes);
+        overlay.selected = overlay.selected.min(overlay.items.len().saturating_sub(1));
+    }
+    app.journey_nodes = nodes;
+}
+
 fn open_agents_roster(app: &mut App, ctx: &ChatContext, session_override: &Option<String>) {
     let effective = session_override
         .clone()
@@ -8900,6 +9018,8 @@ enum SlashOutcome {
     /// Run this prompt as a background turn in its own child
     /// session (`/bg`), owned by this process.
     BackgroundPrompt(String),
+    /// Edit this journey node in `$EDITOR` (`/journey edit`).
+    JourneyEdit(String),
 }
 
 /// Notice-channel prefix carrying a clipboard-attached image path
@@ -18097,7 +18217,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/toolsets — registered toolset names",
         "/skills — installed skills by category (/help skills lists them; search/browse/inspect over the local catalog)",
         "/plugins — user plugins (read-only list)",
-        "/journey — learned skills and memory entries (read-only)",
+        "/journey [list|delete <id>|edit <id>] — skills/memory timeline overlay (Enter shows detail)",
         "/curator [status|usage|pause|resume|pin|unpin|lock|unlock|run [--dry-run] [--consolidate]|restore|archive|prune|backup|rollback|ledger|purge|list-archived|list-unmanaged] — skill maintenance; run = snapshot + prune pass",
         "/cron [list|add|pause|resume|delete|run|edit] — scheduled jobs",
         "/suggestions [accept|dismiss <n>|catalog|clear] — suggested automations (accept schedules the job)",
@@ -20151,86 +20271,49 @@ fn handle_tui_command(
             }
         }
         "journey" => {
-            let verb = arg.split_whitespace().next().unwrap_or("").to_lowercase();
-            if verb == "delete" || verb == "edit" {
-                app.push_system(&[
-                    "/journey delete and edit are not available in this build (read-only list only). Nothing was deleted or changed."
-                        .to_owned(),
-                ]);
-            } else if verb.is_empty() || verb == "list" {
-                let home = &ctx.profile_home;
-                let mut lines = vec!["Journey:".to_owned()];
-                let mut ledger_paths: Vec<PathBuf> = ctx
-                    .skills_roots
-                    .iter()
-                    .map(|root| root.join(".usage.json"))
-                    .collect();
-                ledger_paths.push(home.join("skills").join(".usage.json"));
-                let ledger_path = ledger_paths.iter().find(|path| path.is_file()).cloned();
-                match ledger_path {
-                    Some(path) => match hermes_skills::UsageLedger::load(&path) {
-                        Ok(ledger) => {
-                            let mut learned: Vec<(&String, &hermes_skills::UsageRecord)> = ledger
-                                .all()
-                                .iter()
-                                .filter(|(_, rec)| {
-                                    rec.created_by.as_deref() == Some("agent")
-                                        || rec.activity_count() > 0
-                                })
-                                .collect();
-                            learned.sort_by(|a, b| {
-                                b.1.last_used_at
-                                    .cmp(&a.1.last_used_at)
-                                    .then_with(|| a.0.cmp(b.0))
-                            });
-                            lines.push(format!("Learned skills ({}):", learned.len()));
-                            for (name, rec) in learned {
-                                lines.push(format!(
-                                    "{name} — used {}×, viewed {}×, patched {}× (last {})",
-                                    rec.use_count,
-                                    rec.view_count,
-                                    rec.patch_count,
-                                    rec.last_used_at.as_deref().unwrap_or("-")
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            lines.push(format!("Learned skills: cannot read usage ledger ({e})."));
-                        }
-                    },
-                    None => {
-                        let skills = scan_skills(&ctx.skills_roots);
-                        let total: usize = skills.iter().map(|(_, names)| names.len()).sum();
-                        lines.push(format!(
-                            "Learned skills: no usage ledger found ({total} skills installed)."
-                        ));
-                        for (category, names) in &skills {
-                            lines.push(format!("{category}: {}", names.join(", ")));
-                        }
-                    }
-                }
-                let memory_path = home.join("memories").join("MEMORY.md");
-                let entries: Vec<String> = std::fs::read_to_string(&memory_path)
-                    .map(|text| {
-                        text.split(MEMORY_ENTRY_DELIMITER)
-                            .map(str::trim)
-                            .filter(|entry| !entry.is_empty())
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if entries.is_empty() {
-                    lines.push("Memory entries: none yet.".to_owned());
+            let mut words = arg.split_whitespace();
+            let verb = words.next().unwrap_or("").to_lowercase();
+            if verb.is_empty() || verb == "list" {
+                // Timeline overlay over the CLI payload (09-G11).
+                open_journey_overlay(app, ctx);
+            } else if verb == "delete" {
+                let node = words.next().unwrap_or("");
+                if node.is_empty() {
+                    app.push_system(&["Usage: /journey delete <id>".to_owned()]);
                 } else {
-                    lines.push(format!("Memory entries ({}):", entries.len()));
-                    for entry in entries.iter().take(JOURNEY_MEMORY_PREVIEW_MAX) {
-                        lines.push(format!(
-                            "- {}",
-                            clip_chars(&entry.replace('\n', " "), JOURNEY_MEMORY_CLIP)
-                        ));
+                    let roots = journey_tui_roots(ctx);
+                    match crate::cli_tails_b::journey_resolve_for_tui(
+                        &ctx.profile_home,
+                        &roots,
+                        node,
+                    ) {
+                        Ok(detail) => {
+                            let reopen = matches!(
+                                app.overlay.as_ref().map(|o| o.kind),
+                                Some(OverlayKind::Journey)
+                            );
+                            app.pending_journey_delete = Some((node.to_owned(), reopen));
+                            app.overlay = Some(Overlay {
+                                kind: OverlayKind::Confirm,
+                                title: format!("Delete journey node {}?", detail.label),
+                                items: vec![
+                                    ("confirm".to_owned(), format!("Delete {}", detail.label)),
+                                    ("cancel".to_owned(), "Cancel — keep node".to_owned()),
+                                ],
+                                selected: 0,
+                                filter: String::new(),
+                            });
+                        }
+                        Err(message) => app.push_system(&[message]),
                     }
                 }
-                app.push_system(&lines);
+            } else if verb == "edit" {
+                let node = words.next().unwrap_or("");
+                if node.is_empty() {
+                    app.push_system(&["Usage: /journey edit <id>".to_owned()]);
+                } else {
+                    return SlashOutcome::JourneyEdit(node.to_owned());
+                }
             } else {
                 app.push_system(&["Usage: /journey [list|delete <id>|edit <id>]".to_owned()]);
             }
@@ -22065,6 +22148,45 @@ fn dispatch_slash<W: Write>(
             }
             SlashDispatch::Turnless
         }
+        SlashOutcome::JourneyEdit(node) => {
+            let roots = journey_tui_roots(ctx);
+            let detail =
+                match crate::cli_tails_b::journey_resolve_for_tui(&ctx.profile_home, &roots, &node)
+                {
+                    Ok(detail) => detail,
+                    Err(message) => {
+                        app.push_system(&[message]);
+                        return SlashDispatch::Turnless;
+                    }
+                };
+            match run_editor_compose(terminal, app, &detail.content) {
+                ComposeResult::Composed(text) => {
+                    match crate::cli_tails_b::journey_apply_edit_for_tui(
+                        &ctx.profile_home,
+                        &roots,
+                        &node,
+                        &text,
+                    ) {
+                        Ok(message) => {
+                            app.push_system(&[message]);
+                            reload_journey_overlay(app, ctx);
+                        }
+                        Err(message) => app.push_system(&[message]),
+                    }
+                }
+                ComposeResult::Cancelled => {
+                    app.push_system(&[
+                        "Editor closed without changes; the node was not edited.".to_owned()
+                    ]);
+                }
+                ComposeResult::Failed(error) => {
+                    app.push_system(&[format!(
+                        "Cannot open editor: {error}. The node was not edited."
+                    )]);
+                }
+            }
+            SlashDispatch::Turnless
+        }
         SlashOutcome::Btw(question) => {
             let preview = clip_chars(&question, BTW_PREVIEW_CHARS);
             app.push_system(&[format!(
@@ -22282,8 +22404,40 @@ fn apply_overlay_select(
             let lines = agents_detail_lines(app, &value);
             app.push_system(&lines);
         }
+        OverlayKind::Journey => {
+            // Full node detail in the transcript; the overlay
+            // stays open behind it for further browsing.
+            let lines = match app
+                .journey_nodes
+                .iter()
+                .find(|node| node.get("id").and_then(|v| v.as_str()) == Some(value.as_str()))
+            {
+                Some(node) => journey_detail_lines(node),
+                None => vec![format!("Unknown journey node {value}.")],
+            };
+            app.push_system(&lines);
+        }
         OverlayKind::Confirm => {
-            if let Some(pending) = app.pending_confirm_model.take() {
+            if let Some((node, reopen)) = app.pending_journey_delete.take() {
+                if value == "confirm" {
+                    let roots = journey_tui_roots(ctx);
+                    match crate::cli_tails_b::journey_delete_for_tui(
+                        &ctx.profile_home,
+                        &roots,
+                        &node,
+                    ) {
+                        Ok(message) => app.push_system(&[message]),
+                        Err(message) => app.push_system(&[message]),
+                    }
+                } else {
+                    app.push_system(&["Delete cancelled — nothing was deleted.".to_owned()]);
+                }
+                // The confirm picker replaced the timeline;
+                // reopen it fresh when it was open.
+                if reopen {
+                    open_journey_overlay(app, ctx);
+                }
+            } else if let Some(pending) = app.pending_confirm_model.take() {
                 if value == "confirm" {
                     apply_model_switch(app, ctx, model_override, &pending, Vec::new());
                 } else {
@@ -29925,15 +30079,17 @@ mod tests {
         .expect("memory file");
         let ctx = test_ctx(home);
         let mut app = App::new("default");
+        // /journey is real now (09-G11): bare /journey opens
+        // the timeline overlay over both memory entries.
         run_cmd(&mut app, &ctx, "/journey");
-        let text = joined(&app);
-        assert!(text.contains("Memory entries (2):"), "{text}");
-        assert!(text.contains("- fact one"), "{text}");
+        let overlay = app.overlay.as_ref().expect("journey overlay");
+        assert_eq!(overlay.kind, OverlayKind::Journey);
+        assert_eq!(overlay.items.len(), 2);
         run_cmd(&mut app, &ctx, "/journey delete 1");
         assert!(
-            joined(&app).contains(
-                "/journey delete and edit are not available in this build (read-only list only). Nothing was deleted or changed."
-            ),
+            joined(&app).contains("bad memory node id")
+                || joined(&app).contains("not found")
+                || joined(&app).contains("no such"),
             "{}",
             joined(&app)
         );
@@ -30008,6 +30164,72 @@ mod tests {
             run_cmd(&mut app, &ctx, "/compose"),
             SlashOutcome::Compose(ref seed) if seed.is_empty()
         ));
+    }
+
+    #[test]
+    fn journey_overlay_uses_sorted_nodes_and_exits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("skills/demo")).expect("skills dir");
+        std::fs::write(
+            home.join("skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+        )
+        .expect("skill");
+        std::fs::write(
+            home.join("skills/.usage.json"),
+            "{\"demo\":{\"use_count\":3,\"created_by\":\"agent\",\"last_activity_at\":1700000000}}",
+        )
+        .expect("usage");
+        std::fs::create_dir_all(home.join("memories")).expect("memories dir");
+        std::fs::write(home.join("memories/MEMORY.md"), "likes tea").expect("memory");
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![home.join("skills")];
+        let mut app = App::new("default");
+        run_cmd(&mut app, &ctx, "/journey");
+        let overlay = app.overlay.as_ref().expect("journey overlay opens");
+        assert_eq!(overlay.kind, OverlayKind::Journey);
+        // Chronological, oldest first: the 2023 skill precedes
+        // today's memory card; rows carry kind and usage.
+        let labels: Vec<&str> = overlay
+            .items
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect();
+        let demo_pos = labels
+            .iter()
+            .position(|label| label.contains("demo"))
+            .expect("demo row");
+        let tea_pos = labels
+            .iter()
+            .position(|label| label.contains("likes tea"))
+            .expect("memory row");
+        assert!(demo_pos < tea_pos, "{labels:?}");
+        assert!(labels[demo_pos].contains("used 3"), "{labels:?}");
+        assert!(labels[demo_pos].contains('●'), "{labels:?}");
+        assert!(labels[tea_pos].contains('◆'), "{labels:?}");
+        // Enter on the skill row shows full detail.
+        let value = overlay.items[demo_pos].0.clone();
+        let mut session_override = None;
+        let mut model_override = None;
+        let (tx, _rx) = mpsc::channel(1);
+        apply_overlay_select(
+            &mut app,
+            &ctx,
+            &mut session_override,
+            &mut model_override,
+            &tx,
+            OverlayKind::Journey,
+            value,
+        );
+        let shown = joined(&app);
+        assert!(shown.contains("demo"), "{shown}");
+        assert!(shown.contains("skill"), "{shown}");
+        // Esc exits the overlay.
+        run_cmd(&mut app, &ctx, "/journey");
+        assert!(app.overlay.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.overlay.is_none());
     }
 
     // -- Approval card + /yolo (wave 5) --
