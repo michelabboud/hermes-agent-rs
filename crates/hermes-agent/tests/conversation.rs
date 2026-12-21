@@ -463,6 +463,198 @@ async fn observer_receives_stream_fragments_and_tool_result() {
     assert!(events.contains(&"text:Done".to_owned()), "{events:?}");
 }
 
+fn observed_text(events: &[String]) -> String {
+    events
+        .iter()
+        .filter_map(|event| event.strip_prefix("text:"))
+        .collect()
+}
+
+fn truncated_call_events(id: &str, name: &str, partial_args: &str) -> Vec<NormalizedEvent> {
+    vec![
+        NormalizedEvent::ToolCallStarted {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        },
+        NormalizedEvent::ToolCallArgsDelta {
+            id: id.to_owned(),
+            fragment: partial_args.to_owned(),
+        },
+        NormalizedEvent::Finish {
+            reason: Some("length".into()),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn truncated_tool_retry_dedupes_visible_prefix() {
+    // Attempt 1 streams a visible prefix plus a truncated call
+    // (Finish length): no dispatch, the same request is reissued.
+    // Attempt 2 re-streams the prefix before the confirmed call:
+    // the observer must see the prefix once, not twice.
+    let transport = Arc::new(FakeTransport::new());
+    let mut retry = vec![
+        NormalizedEvent::TextDelta("Pré".into()),
+        NormalizedEvent::TextDelta("face plus".into()),
+    ];
+    retry.extend(tool_call_events("c1", "echo", "{\"x\": 2}"));
+    transport.script_stream([
+        Ok({
+            let mut events = vec![NormalizedEvent::TextDelta("Préface ".into())];
+            events.extend(truncated_call_events("c1", "echo", "{\"x\":"));
+            events
+        }),
+        Ok(retry),
+        Ok(text_events("Done")),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let recorder = Arc::new(RecordingObserver::default());
+    let agent = make_agent(
+        transport,
+        session,
+        registry.clone(),
+        AgentConfig::new("fake-model"),
+    )
+    .with_observer(recorder.clone());
+
+    let result = agent
+        .run_conversation(&SessionId::new("s-truncated-dedupe"), "go")
+        .await
+        .unwrap();
+    assert!(result.completed, "{result:?}");
+    assert_eq!(result.final_response.as_deref(), Some("Done"));
+    assert_eq!(registry.dispatch_calls().len(), 1);
+    let events = recorder.snapshot();
+    assert_eq!(observed_text(&events), "Préface plusDone");
+    let result_pos = events
+        .iter()
+        .position(|e| e.starts_with("result:echo:false:"))
+        .expect("tool result emitted");
+    let done_pos = events
+        .iter()
+        .position(|e| e == "text:Done")
+        .expect("final reply observed");
+    assert!(result_pos < done_pos, "{events:?}");
+
+    // Two retries: each attempt extends the suppressed prefix by
+    // the fresh text it actually emitted.
+    let transport = Arc::new(FakeTransport::new());
+    let mut second = vec![NormalizedEvent::TextDelta("Préface and more".into())];
+    second.extend(truncated_call_events("c1", "echo", "{\"x\":"));
+    let mut third = vec![NormalizedEvent::TextDelta(
+        "Préface and more, finally".into(),
+    )];
+    third.extend(tool_call_events("c1", "echo", "{\"x\": 2}"));
+    transport.script_stream([
+        Ok({
+            let mut events = vec![NormalizedEvent::TextDelta("Préface ".into())];
+            events.extend(truncated_call_events("c1", "echo", "{\"x\":"));
+            events
+        }),
+        Ok(second),
+        Ok(third),
+        Ok(text_events("Fin")),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let recorder = Arc::new(RecordingObserver::default());
+    let agent = make_agent(
+        transport,
+        session,
+        registry.clone(),
+        AgentConfig::new("fake-model"),
+    )
+    .with_observer(recorder.clone());
+    let result = agent
+        .run_conversation(&SessionId::new("s-truncated-twice"), "go")
+        .await
+        .unwrap();
+    assert!(result.completed, "{result:?}");
+    assert_eq!(registry.dispatch_calls().len(), 1);
+    assert_eq!(
+        observed_text(&recorder.snapshot()),
+        "Préface and more, finallyFin"
+    );
+
+    // Divergence: the retry rewords after a common prefix — only
+    // the exact common leading scalars are suppressed.
+    let transport = Arc::new(FakeTransport::new());
+    let mut diverged = vec![NormalizedEvent::TextDelta("Préfecture!".into())];
+    diverged.extend(tool_call_events("c1", "echo", "{\"x\": 2}"));
+    transport.script_stream([
+        Ok({
+            let mut events = vec![NormalizedEvent::TextDelta("Préface ".into())];
+            events.extend(truncated_call_events("c1", "echo", "{\"x\":"));
+            events
+        }),
+        Ok(diverged),
+        Ok(text_events("Done")),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let recorder = Arc::new(RecordingObserver::default());
+    let agent = make_agent(
+        transport,
+        session,
+        registry.clone(),
+        AgentConfig::new("fake-model"),
+    )
+    .with_observer(recorder.clone());
+    let result = agent
+        .run_conversation(&SessionId::new("s-truncated-diverged"), "go")
+        .await
+        .unwrap();
+    assert!(result.completed, "{result:?}");
+    assert_eq!(registry.dispatch_calls().len(), 1);
+    assert_eq!(observed_text(&recorder.snapshot()), "Préface ecture!Done");
+
+    // Complete-body retry: the non-streaming burst seam dedupes too.
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_complete([
+        Ok(NormalizedResponse {
+            text: "Préface ".into(),
+            tool_calls: vec![hermes_llm::ToolCallReq {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: serde_json::Value::Null,
+            }],
+            finish_reason: Some("length".into()),
+            usage: None,
+        }),
+        Ok(NormalizedResponse {
+            text: "Préface plus".into(),
+            tool_calls: vec![hermes_llm::ToolCallReq {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"x": 2}),
+            }],
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+        }),
+        Ok(NormalizedResponse {
+            text: "Done".into(),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".into()),
+            usage: None,
+        }),
+    ]);
+    let session = Arc::new(FakeSessionPort::new());
+    let registry = Arc::new(FakeRegistry::echo(None));
+    let recorder = Arc::new(RecordingObserver::default());
+    let mut config = AgentConfig::new("fake-model");
+    config.stream = false;
+    let agent =
+        make_agent(transport, session, registry.clone(), config).with_observer(recorder.clone());
+    let result = agent
+        .run_conversation(&SessionId::new("s-truncated-complete"), "go")
+        .await
+        .unwrap();
+    assert!(result.completed, "{result:?}");
+    assert_eq!(registry.dispatch_calls().len(), 1);
+    assert_eq!(observed_text(&recorder.snapshot()), "Préface plusDone");
+}
+
 #[tokio::test]
 async fn budget_exhausted_stops_tool_loop() {
     let transport = Arc::new(FakeTransport::new());

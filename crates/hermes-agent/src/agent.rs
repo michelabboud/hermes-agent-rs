@@ -210,6 +210,61 @@ struct ObserverAdapter {
     names: std::sync::Mutex<HashMap<String, String>>,
     metadata: std::sync::Mutex<ResponseMetadata>,
     stream_text: std::sync::Mutex<String>,
+    filter: std::sync::Mutex<PrefixFilter>,
+}
+
+/// Visible-text dedup for unconfirmed-tool retries: a retry
+/// re-streams the prior attempt's visible prefix, so the exact
+/// common leading scalars are suppressed and new text emits from
+/// the first mismatch. Byte cursor over the prior prefix (always
+/// advanced by whole scalars); `fresh` records what this attempt
+/// actually emitted so the turn loop can extend the prefix.
+struct PrefixFilter {
+    prefix: String,
+    cursor: usize,
+    fresh: String,
+    done: bool,
+}
+
+impl PrefixFilter {
+    fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_owned(),
+            cursor: 0,
+            fresh: String::new(),
+            done: false,
+        }
+    }
+
+    /// Visible part of `delta` (possibly empty); the emitted text
+    /// accumulates into `fresh`. Comparison is per Unicode scalar;
+    /// suppression stops at the first mismatch or when the prefix
+    /// is exhausted, and everything after passes through.
+    fn filter_text(&mut self, delta: &str) -> String {
+        if self.done {
+            self.fresh.push_str(delta);
+            return delta.to_owned();
+        }
+        let mut visible = String::new();
+        let mut chars = delta.chars();
+        for scalar in chars.by_ref() {
+            let expected = self.prefix[self.cursor..].chars().next();
+            if expected == Some(scalar) {
+                self.cursor += scalar.len_utf8();
+            } else {
+                // Mismatch (or prefix exhausted): this scalar and
+                // everything after it is fresh.
+                self.done = true;
+                visible.push(scalar);
+                break;
+            }
+        }
+        if self.done {
+            visible.extend(chars);
+        }
+        self.fresh.push_str(&visible);
+        visible
+    }
 }
 
 #[derive(Default)]
@@ -219,6 +274,72 @@ struct ResponseMetadata {
 }
 
 impl ObserverAdapter {
+    fn with_prefix(observer: Option<Arc<dyn TurnObserver>>, visible_prefix: &str) -> Self {
+        Self {
+            observer,
+            names: std::sync::Mutex::new(HashMap::new()),
+            metadata: std::sync::Mutex::new(ResponseMetadata::default()),
+            stream_text: std::sync::Mutex::new(String::new()),
+            filter: std::sync::Mutex::new(PrefixFilter::new(visible_prefix)),
+        }
+    }
+
+    /// Text this attempt actually emitted (after prefix suppression).
+    fn fresh_text(&self) -> String {
+        self.filter
+            .lock()
+            .expect("prefix filter lock")
+            .fresh
+            .clone()
+    }
+
+    /// One text fragment through the attempt's prefix filter.
+    fn filter_text(&self, delta: &str) -> String {
+        self.filter
+            .lock()
+            .expect("prefix filter lock")
+            .filter_text(delta)
+    }
+
+    /// Replay collected events to the observer in order (burst
+    /// paths: partial transport, the non-streaming `complete` call
+    /// and its stream fallback). Text rides the prefix filter;
+    /// start/args events pass through untouched.
+    fn replay_events(&self, events: &[NormalizedEvent]) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        for event in events {
+            match event {
+                NormalizedEvent::TextDelta(text) => {
+                    let visible = self.filter_text(text);
+                    if !visible.is_empty() {
+                        observer.on_text_delta(&visible);
+                    }
+                }
+                other => forward_event(observer.as_ref(), &self.names, other),
+            }
+        }
+    }
+
+    /// Replay a completed response to the observer (burst path):
+    /// text through the prefix filter, tool calls verbatim.
+    fn emit_response(&self, response: &NormalizedResponse) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        if !response.text.is_empty() {
+            let visible = self.filter_text(&response.text);
+            if !visible.is_empty() {
+                observer.on_text_delta(&visible);
+            }
+        }
+        for call in &response.tool_calls {
+            observer.on_tool_call_start(&call.name);
+            observer.on_tool_call_args(&call.name, &call.arguments.to_string());
+        }
+    }
+
     fn outcome(self, mut model: ModelResponse, was_stream: bool) -> ModelOutcome {
         use serde_json::{Value, json};
 
@@ -269,9 +390,11 @@ impl ObserverAdapter {
         model.reasoning.codex_reasoning_items =
             (!encrypted.is_empty()).then_some(Value::Array(encrypted));
         model.tool_call_positions = tool_call_positions;
+        let fresh_text = self.filter.into_inner().expect("prefix filter lock").fresh;
         ModelOutcome::Ok {
             model: Box::new(model),
             was_stream,
+            fresh_text,
         }
     }
 }
@@ -279,10 +402,20 @@ impl ObserverAdapter {
 impl hermes_llm::EventObserver for ObserverAdapter {
     fn on_event(&self, event: &NormalizedEvent) {
         if let NormalizedEvent::TextDelta(text) = event {
+            // Raw text still accumulates for transport error
+            // classification; only the forwarded copy is filtered.
             self.stream_text
                 .lock()
                 .expect("stream text lock")
                 .push_str(text);
+            let visible = self.filter_text(text);
+            if visible.is_empty() {
+                return;
+            }
+            if let Some(observer) = &self.observer {
+                observer.on_text_delta(&visible);
+            }
+            return;
         }
         if let Some(observer) = &self.observer {
             forward_event(observer.as_ref(), &self.names, event);
@@ -485,32 +618,6 @@ impl Agent {
         Ok(pending)
     }
 
-    /// Replay collected events / a completed response to the
-    /// observer in order (burst paths: partial transport, the
-    /// non-streaming `complete` call and its stream fallback).
-    fn emit_response(&self, response: &NormalizedResponse) {
-        let Some(observer) = &self.observer else {
-            return;
-        };
-        if !response.text.is_empty() {
-            observer.on_text_delta(&response.text);
-        }
-        for call in &response.tool_calls {
-            observer.on_tool_call_start(&call.name);
-            observer.on_tool_call_args(&call.name, &call.arguments.to_string());
-        }
-    }
-
-    fn replay_events(&self, events: &[NormalizedEvent]) {
-        let Some(observer) = &self.observer else {
-            return;
-        };
-        let names = std::sync::Mutex::new(std::collections::HashMap::new());
-        for event in events {
-            forward_event(observer.as_ref(), &names, event);
-        }
-    }
-
     /// Clone of this agent's cancellation token.
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
@@ -668,6 +775,11 @@ impl Agent {
         let mut stop_gate_holds = 0usize;
         let mut fragments: Vec<(String, bool)> = Vec::new();
         let mut pending_candidate: Option<String> = None;
+        // Visible text already shown by unconfirmed-tool attempts:
+        // a retry re-streams it, so the next attempt suppresses
+        // the exact common prefix. Extended only on that retry;
+        // reset when the turn leaves the retry chain.
+        let mut visible_prefix = String::new();
         // Budget is consumed for the first call and after each tool round;
         // recovery restarts inside an iteration do not re-consume.
         let mut need_iteration = true;
@@ -718,7 +830,7 @@ impl Agent {
             // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
             let mut retry = TurnRetryState::new(self.config.max_retries);
-            let (model, was_stream) = loop {
+            let (model, was_stream, fresh_text) = loop {
                 // API-boundary interrupt check.
                 if self.cancel.is_cancelled() {
                     return Ok(TurnResult::interrupted(
@@ -738,8 +850,12 @@ impl Agent {
                     temperature: None,
                     max_tokens: None,
                 };
-                match self.call_model(&req).await {
-                    ModelOutcome::Ok { model, was_stream } => break (model, was_stream),
+                match self.call_model(&req, &visible_prefix).await {
+                    ModelOutcome::Ok {
+                        model,
+                        was_stream,
+                        fresh_text,
+                    } => break (model, was_stream, fresh_text),
                     ModelOutcome::Failed {
                         error,
                         partial_text,
@@ -928,6 +1044,7 @@ impl Agent {
                 // A tool preview can arrive before the provider commits the round.
                 if length_continuations < self.config.max_length_continuations {
                     length_continuations += 1;
+                    visible_prefix.push_str(&fresh_text);
                     continue;
                 }
                 return Ok(TurnResult::failed(
@@ -937,6 +1054,10 @@ impl Agent {
                     messages.len(),
                 ));
             }
+            // Leaving the unconfirmed-tool retry chain (confirmed
+            // dispatch, length continuation, or completion): the
+            // next attempt shows its own text from scratch.
+            visible_prefix.clear();
             if is_unfinished || is_stub_finish {
                 if !response.text.is_empty() {
                     fragments.push((response.text.clone(), is_stub_finish));
@@ -1203,9 +1324,9 @@ impl Agent {
     /// boundaries. Dropping the in-flight future closes the
     /// connection; the retry loop's boundary check then exits as
     /// interrupted instead of retrying.
-    async fn call_model(&self, req: &NormalizedRequest) -> ModelOutcome {
+    async fn call_model(&self, req: &NormalizedRequest, visible_prefix: &str) -> ModelOutcome {
         use std::future::Future as _;
-        let mut inner = std::pin::pin!(self.call_model_inner(req));
+        let mut inner = std::pin::pin!(self.call_model_inner(req, visible_prefix));
         let mut cancelled = std::pin::pin!(self.cancel.cancelled());
         std::future::poll_fn(|cx| {
             if matches!(cancelled.as_mut().poll(cx), std::task::Poll::Ready(())) {
@@ -1219,20 +1340,29 @@ impl Agent {
         .await
     }
 
-    async fn call_model_inner(&self, req: &NormalizedRequest) -> ModelOutcome {
+    async fn call_model_inner(
+        &self,
+        req: &NormalizedRequest,
+        visible_prefix: &str,
+    ) -> ModelOutcome {
         if self.config.stream
             && let Some(partial_transport) = &self.partial_transport
         {
             return match partial_transport.stream_partial(req).await {
                 Ok(events) => {
-                    self.replay_events(&events);
+                    let adapter =
+                        ObserverAdapter::with_prefix(self.observer.clone(), visible_prefix);
+                    adapter.replay_events(&events);
                     ModelOutcome::Ok {
                         model: Box::new(accumulate_model_response(events)),
                         was_stream: true,
+                        fresh_text: adapter.fresh_text(),
                     }
                 }
                 Err(failure) => {
-                    self.replay_events(&failure.partial_events);
+                    let adapter =
+                        ObserverAdapter::with_prefix(self.observer.clone(), visible_prefix);
+                    adapter.replay_events(&failure.partial_events);
                     let partial_text = accumulate_events(failure.partial_events).text;
                     ModelOutcome::Failed {
                         error: failure.error,
@@ -1245,12 +1375,7 @@ impl Agent {
                 }
             };
         }
-        let adapter = ObserverAdapter {
-            observer: self.observer.clone(),
-            names: std::sync::Mutex::new(HashMap::new()),
-            metadata: std::sync::Mutex::new(ResponseMetadata::default()),
-            stream_text: std::sync::Mutex::new(String::new()),
-        };
+        let adapter = ObserverAdapter::with_prefix(self.observer.clone(), visible_prefix);
         let stream_error = if self.config.stream {
             match self.transport.stream_observed(req, Some(&adapter)).await {
                 Ok(events) => return adapter.outcome(accumulate_model_response(events), true),
@@ -1271,7 +1396,7 @@ impl Agent {
         };
         match self.transport.complete_observed(req, Some(&adapter)).await {
             Ok(response) => {
-                self.emit_response(&response);
+                adapter.emit_response(&response);
                 adapter.outcome(
                     ModelResponse {
                         response,
@@ -1395,6 +1520,10 @@ enum ModelOutcome {
     Ok {
         model: Box<ModelResponse>,
         was_stream: bool,
+        /// Text this attempt actually emitted to the observer
+        /// (after prefix suppression), so the unconfirmed-tool
+        /// retry branch can extend the visible prefix.
+        fresh_text: String,
     },
     Failed {
         error: hermes_llm::TransportError,
