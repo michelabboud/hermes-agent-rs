@@ -104,6 +104,11 @@ mod voice_text;
 /// labels, rebasing, and folded display construction.
 mod paste;
 
+/// Pure Markdown block formatting for assistant text (09-G5):
+/// fenced code, quotes, lists, and GFM tables with a narrow-view
+/// fallback. The transcript loop applies gutter prefixes.
+mod markdown;
+
 /// Stored as the first transcript line at startup. The renderer
 /// expands it into the width-tiered banner plus session panel, so
 /// the banner scrolls away naturally and `Ctrl+L` clear behaves
@@ -1620,6 +1625,9 @@ pub struct App {
     /// when false, live reasoning rows clamp to the first 10
     /// lines like upstream thought rows.
     reasoning_full: bool,
+    /// `/density` compact spacing (`display.compact`): when true,
+    /// the blank separator row before each turn divider is dropped.
+    compact: bool,
     /// Open terminal-approval card while a turn waits on the user.
     pending_approval: Option<PendingApproval>,
     /// Open clarify card while a turn waits on the user's answer.
@@ -2268,6 +2276,7 @@ impl App {
             detail_hits: RefCell::new(Vec::new()),
             detail_focus: None,
             reasoning_full: false,
+            compact: false,
             pending_approval: None,
             pending_clarify: None,
             yolo: false,
@@ -6462,7 +6471,10 @@ fn emit_assistant_line(
     let cont_prefix = "   ";
     let body_style = Style::default().fg(TEXT);
     if let Some(lang) = fence.clone() {
-        if text.trim_start().starts_with("```") {
+        // Bare backtick runs close (09-G5); fenced content may
+        // itself hold ```lang lines, which stay verbatim.
+        let closing = text.trim();
+        if closing.len() >= 3 && closing.chars().all(|ch| ch == '`') {
             *fence = None;
             return;
         }
@@ -6629,6 +6641,37 @@ fn emit_assistant_line(
     );
 }
 
+/// Flush a collected assistant table run (09-G5) through the
+/// block renderer, applying transcript gutter prefixes. Runs
+/// without a delimiter row come back as plain paragraph lines,
+/// so collection never changes non-table output.
+fn flush_table_run(
+    lines: &mut Vec<Line<'static>>,
+    run: &mut Vec<String>,
+    run_first: &mut bool,
+    width: usize,
+    palette: &SkinPalette,
+) {
+    if run.is_empty() {
+        return;
+    }
+    let joined = run.join("\n");
+    let first = *run_first;
+    run.clear();
+    *run_first = false;
+    let rendered = markdown::markdown_blocks(&joined, width.saturating_sub(3).max(1));
+    for (index, line) in rendered.into_iter().enumerate() {
+        let (prefix, style) = if index == 0 && first {
+            ("┊ ", Style::default().fg(palette.response_border))
+        } else {
+            ("   ", Style::default())
+        };
+        let mut spans = vec![Span::styled(prefix, style)];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
+    }
+}
+
 /// Build every rendered transcript row (banner expansion, role
 /// gutters, markdown-lite assistant text, turn separators, and
 /// the busy spinner row) before bottom-pinned windowing.
@@ -6670,8 +6713,20 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
     let mut mode = Mode::System;
     let mut fence: Option<String> = None;
     let mut user_seen = 0usize;
+    // Pending GFM table run: consecutive pipe-delimited assistant
+    // lines render as a table only once the run terminates with a
+    // delimiter row present (09-G5).
+    let mut table_run: Vec<String> = Vec::new();
+    let mut table_run_first = false;
     for (stored_index, stored) in app.transcript().iter().enumerate() {
         if stored == BANNER_LINE {
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
             lines.extend(logo_lines_cached(app, width));
             lines.extend(panel_lines(app, width));
             mode = Mode::System;
@@ -6680,6 +6735,13 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
         }
         if let Some(text) = stored.strip_prefix("Plain: ") {
             // Flush-left welcome/tip lines (no gutter, no dot).
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
             mode = Mode::System;
             fence = None;
             push_wrapped(
@@ -6697,8 +6759,19 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
             user_seen += 1;
             mode = Mode::User;
             fence = None;
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
             if user_seen > 1 {
-                lines.push(Line::raw(String::new()));
+                // `/density` compact spacing drops the blank
+                // separator row; the divider itself stays.
+                if !app.compact {
+                    lines.push(Line::raw(String::new()));
+                }
                 lines.push(Line::from(Span::styled(
                     "───".to_owned(),
                     Style::default().fg(palette.input_rule),
@@ -6748,6 +6821,13 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
         if let Some(error) = stored.strip_prefix("Error: ") {
             mode = Mode::System;
             fence = None;
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
             push_wrapped(
                 &mut lines,
                 "· ",
@@ -6762,6 +6842,13 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
         if let Some(text) = stored.strip_prefix("System: ") {
             mode = Mode::System;
             fence = None;
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
             push_wrapped(
                 &mut lines,
                 "· ",
@@ -6778,12 +6865,33 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
             .or_else(|| stored.strip_prefix("Assistant:"));
         if let Some(text) = assistant_text {
             mode = Mode::Assistant;
-            emit_assistant_line(&mut lines, width, text, true, &mut fence, palette);
+            // A new reply terminates any run the previous
+            // message left pending; runs never span messages.
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
+            if fence.is_none() && markdown::is_table_row(text) {
+                table_run.push(text.to_owned());
+                table_run_first = true;
+            } else {
+                emit_assistant_line(&mut lines, width, text, true, &mut fence, palette);
+            }
             continue;
         }
         if let Some(rest) = stored.strip_prefix("Tool: ") {
             mode = Mode::Assistant;
             fence = None;
+            flush_table_run(
+                &mut lines,
+                &mut table_run,
+                &mut table_run_first,
+                width,
+                palette,
+            );
             let gutter = format!("{} ", palette.tool_prefix);
             // Per-turn click-collapse: a forced-collapsed stored
             // tool row hides its preview tail (`✓ name` only).
@@ -6813,7 +6921,18 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
         }
         match mode {
             Mode::Assistant => {
-                emit_assistant_line(&mut lines, width, stored, false, &mut fence, palette)
+                if fence.is_none() && markdown::is_table_row(stored) {
+                    table_run.push(stored.clone());
+                } else {
+                    flush_table_run(
+                        &mut lines,
+                        &mut table_run,
+                        &mut table_run_first,
+                        width,
+                        palette,
+                    );
+                    emit_assistant_line(&mut lines, width, stored, false, &mut fence, palette);
+                }
             }
             Mode::User => push_wrapped(
                 &mut lines,
@@ -6835,6 +6954,16 @@ fn transcript_lines_detailed(app: &App, width: usize) -> TranscriptDetailed {
             ),
         }
     }
+    // A table run trailing the transcript renders once the reply
+    // is complete; while streaming, the terminating line (or the
+    // turn end) triggers the single table layout.
+    flush_table_run(
+        &mut lines,
+        &mut table_run,
+        &mut table_run_first,
+        width,
+        palette,
+    );
     if app.is_busy() {
         let reasoning_visible = app.reasoning_visible();
         let has_visible = app
@@ -11589,7 +11718,6 @@ const RETIRED_SLASH_NAMES: &[(&str, &str)] = &[
     ("heartbeat", "loop --later --forever"),
     ("hb", "loop"),
     ("proactive", "loop"),
-    ("density", "verbose density"),
     ("detail", "verbose details"),
 ];
 
@@ -17663,6 +17791,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/plan [task] — plan-mode prompt, no execution (sent as a prompt turn)",
         "Display:",
         "/verbose [all|details|focus] — reasoning/tool row visibility (/verbose details forwards to /details)",
+        "/density [on|off] — compact message spacing (bare toggles; saved to display.compact)",
         "/reasoning [level|show|hide|full|clamp] [--global] — reasoning effort and recap; /fast [fast|normal|auto|cold|ultrafast] [--global] — service tier",
         "/footer [on|off|status] — runtime metadata footer on replies",
         "/details [hidden|collapsed|expanded|cycle] — live row visibility (thinking/tools sections are global; click a tool or reasoning row, or Alt+Up/Alt+Down focus + Alt+Enter, to collapse/expand just that row)",
@@ -17808,6 +17937,34 @@ fn hold_expensive_model_switch(
 
 /// Dispatch one `/…` line locally. Slash lines never reach the
 /// model: known commands act here, unknown ones say so.
+/// `/density [on|off]` (09-G5): bare input toggles compact
+/// message spacing, `on`/`off` set it explicitly. Persisted to
+/// `display.compact` through the E3 guarded config write.
+fn apply_density_words(app: &mut App, ctx: &ChatContext, arg: &str) {
+    let compact = match arg.trim().to_lowercase().as_str() {
+        "" => !app.compact,
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        _ => {
+            app.push_system(&["Usage: /density [on|off]".to_owned()]);
+            return;
+        }
+    };
+    app.compact = compact;
+    let label = if compact { "on" } else { "off" };
+    match write_config_patch(
+        &ctx.profile_home,
+        "display",
+        "compact",
+        serde_json::json!(compact),
+    ) {
+        Ok(()) => app.push_system(&[format!("Compact mode: {label} (saved).")]),
+        Err(e) => app.push_system(&[format!(
+            "Compact mode: {label}, but the setting was not saved to config: {e}"
+        )]),
+    }
+}
+
 fn handle_tui_command(
     app: &mut App,
     ctx: &ChatContext,
@@ -19179,7 +19336,9 @@ fn handle_tui_command(
             let sub_words: Vec<String> = arg.split_whitespace().map(|w| w.to_lowercase()).collect();
             match sub_words.first().map(|s| s.as_str()) {
                 Some("density") => {
-                    app.push_system(&["/verbose density is not available in this build: compact density rendering is not wired into this terminal UI. Nothing was changed.".to_owned()]);
+                    // Retired spelling: forward to /density.
+                    let rest = sub_words.get(1).map(|s| s.as_str()).unwrap_or("");
+                    apply_density_words(app, ctx, rest);
                     return SlashOutcome::Handled;
                 }
                 Some("details") => {
@@ -20831,6 +20990,7 @@ fn handle_tui_command(
             "off" | "false" | "0" => return SlashOutcome::ToggleYolo(Some(false)),
             _ => app.push_system(&["Usage: /yolo [on|off]".to_owned()]),
         },
+        "density" => apply_density_words(app, ctx, arg),
         "approvals" => {
             // Bare /approvals (and `status`/`show`) reports state;
             // `/approvals <mode>` and `/approvals set-mode <mode>`
@@ -24488,6 +24648,17 @@ async fn run_loop<W: Write>(
         app.focus_stash = Some(app.tool_progress);
         app.focus_view = true;
     }
+    // Boot density: saved `display.compact` drops the blank
+    // separator row before each turn divider (09-G5).
+    if let Ok(config) = read_profile_config_value(&ctx.profile_home)
+        && config
+            .get("display")
+            .and_then(|display| display.get("compact"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        app.compact = true;
+    }
     // First transcript block: expanded by the renderer into the
     // logo plus startup panel. It scrolls away naturally as turns
     // append below it; welcome/tip lines sit under the panel.
@@ -27057,6 +27228,88 @@ mod tests {
         assert!(!text.contains("```"), "{text}");
         assert!(text.contains("some bold and code here"), "{text}");
         assert!(!text.contains("**bold**"), "{text}");
+    }
+
+    /// Flatten block-level [`Line`]s to plain text for assertions.
+    fn block_text(lines: &[ratatui::text::Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn markdown_fences_tables_and_narrow_view() {
+        let text = "> quoted line\n\n| name | value |\n| --- | ----- |\n| alpha | 1 |\n| beta | 2 |\n\n```rust\nlet tick = `x`;\n```text\ncode stays\n```\n";
+        let wide = block_text(&markdown::markdown_blocks(text, 80));
+        assert!(wide.contains("│ quoted line"), "{wide}");
+        assert!(wide.contains("alpha"), "{wide}");
+        assert!(wide.contains("beta"), "{wide}");
+        assert!(wide.contains('│'), "{wide}");
+        assert!(!wide.contains("---"), "{wide}");
+        assert!(wide.contains("─ rust"), "{wide}");
+        assert!(wide.contains("let tick = `x`;"), "{wide}");
+        assert!(wide.contains("```text"), "{wide}");
+        assert!(wide.contains("code stays"), "{wide}");
+        let narrow = block_text(&markdown::markdown_blocks(text, 12));
+        for word in [
+            "quoted",
+            "line",
+            "name",
+            "value",
+            "alpha",
+            "beta",
+            "let tick",
+            "code stays",
+        ] {
+            assert!(narrow.contains(word), "{narrow}");
+        }
+    }
+
+    #[test]
+    fn density_switch_changes_message_spacing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = app_with_banner();
+        submit(&mut app, "first");
+        app.append_reply("reply one");
+        submit(&mut app, "second");
+        app.append_reply("reply two");
+        // Same transcript, both spacings: compact renders fewer
+        // total rows (the command's own system line would pollute
+        // a before/after count, so flip the flag directly for the
+        // render comparison).
+        let roomy = transcript_lines_detailed(&app, 100).0.len();
+        app.compact = true;
+        let tight = transcript_lines_detailed(&app, 100).0.len();
+        assert!(
+            tight < roomy,
+            "compact drops separator rows: {tight} vs {roomy}"
+        );
+        app.compact = false;
+        run_cmd(&mut app, &ctx, "/density on");
+        assert!(app.compact);
+        assert!(
+            joined(&app).contains("Compact mode: on"),
+            "{}",
+            joined(&app)
+        );
+        let config = read_profile_config_value(dir.path()).expect("config parses");
+        assert_eq!(config["display"]["compact"], serde_json::json!(true));
+        run_cmd(&mut app, &ctx, "/density bogus");
+        assert!(
+            joined(&app).contains("Usage: /density [on|off]"),
+            "{}",
+            joined(&app)
+        );
+        run_cmd(&mut app, &ctx, "/density");
+        assert!(!app.compact);
     }
 
     #[test]
