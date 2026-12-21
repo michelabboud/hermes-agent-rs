@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::{ConfigError, deep_merge, expand_env_refs, parse_dotenv_layer};
+use super::{ConfigError, deep_merge, expand_env_refs, parse_literal_dotenv};
 
 /// Default managed-scope directory when no override is set.
 const DEFAULT_MANAGED_DIR: &str = "/etc/hermes";
@@ -148,7 +148,8 @@ impl ManagedScope {
 
     /// The managed config with a bare root `model` string promoted to
     /// `model.default` (upstream `promote_bare_models`, managed side).
-    fn normalized_config(&self) -> Value {
+    /// Runtime readers use this shape for override-presence checks.
+    pub fn normalized_config(&self) -> Value {
         normalize_bare_model(&self.config)
     }
 }
@@ -215,8 +216,10 @@ fn load_managed_config_file(path: &Path, strict: bool) -> Result<Value, ConfigEr
     }
 }
 
-/// Read one managed `.env` under the same lenient/strict rules (the
-/// dotenv layer parser already strips its BOM).
+/// Read one managed `.env`: missing reads as empty in either mode,
+/// unreadable errors only when strict. Content parses with the
+/// literal dotenv parser (malformed lines skip, `$` stays literal),
+/// so credential bytes match the runtime credential snapshots.
 fn load_managed_env_file(
     path: &Path,
     strict: bool,
@@ -234,24 +237,7 @@ fn load_managed_env_file(
             return Ok(HashMap::new());
         }
     };
-    match parse_dotenv_layer(&text) {
-        Ok(layer) => Ok(layer),
-        Err(ConfigError::Dotenv { line, .. }) => {
-            if strict {
-                return Err(ConfigError::ManagedInvalid {
-                    path: path.display().to_string(),
-                    message: format!("invalid dotenv entry at line {line}"),
-                });
-            }
-            Ok(HashMap::new())
-        }
-        Err(other) => {
-            if strict {
-                return Err(other);
-            }
-            Ok(HashMap::new())
-        }
-    }
+    Ok(parse_literal_dotenv(&text))
 }
 
 /// Collect dotted leaf paths (upstream `_flatten_keys`): nonempty

@@ -345,6 +345,19 @@ impl ConfigSignature {
     pub fn layer_count(&self) -> usize {
         self.layer_count
     }
+
+    /// Fold an extra input hash (managed-scope contents) into a copy.
+    /// Same-crate backends only; the layer count stays the trait count
+    /// because an overlay is not a regular layer.
+    pub(crate) fn combine(&self, extra: u64) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        extra.hash(&mut hasher);
+        ConfigSignature {
+            hash: hasher.finish(),
+            layer_count: self.layer_count,
+        }
+    }
 }
 
 /// Compute the signature for raw (unexpanded) merged layers.
@@ -699,6 +712,118 @@ pub trait ConfigMigration: Send + Sync {
 }
 
 // ---- dotenv layer -----------------------------------------------------------
+
+/// Parse `.env` text into a literal map (moved from
+/// `hermes-agent`'s profile parser so managed credential bytes stay
+/// byte-identical too): a leading BOM is stripped, blank and `#`
+/// comment lines are skipped, an `export ` prefix is accepted, keys
+/// are trimmed, and duplicate keys are last-wins within the file. A
+/// malformed line (no `=`, invalid key, unterminated quote, unknown
+/// escape, or trailing junk after an unquoted value) is skipped on
+/// its own — the rest of the file still parses.
+///
+/// This deliberately does NOT use `dotenvy` (the parser behind
+/// [`parse_dotenv_layer`]): `dotenvy` substitutes `$VAR`/`${VAR}`
+/// references from the live process environment before falling back
+/// to earlier lines in the same file, so in the multi-profile daemon
+/// one profile's `.env` value could be silently rewritten from
+/// another profile's ambient env. Here `$` is an ordinary character
+/// everywhere — single-quoted, double-quoted, and unquoted values
+/// all stay literal. Quote and escape handling otherwise mirrors
+/// `dotenvy`'s value grammar: single quotes are fully literal,
+/// double quotes process `\\`, `\'`, `\"`, `\$`, `\ ` and `\n`
+/// escapes, and an unquoted value ends at the first whitespace (only
+/// a trailing `#` comment may follow). Values are single-line; a
+/// quote left open at end of line makes that line malformed.
+pub fn parse_literal_dotenv(text: &str) -> HashMap<String, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut rest = line;
+        if let Some(after_export) = rest.strip_prefix("export")
+            && after_export.starts_with(|c: char| c.is_whitespace())
+        {
+            rest = after_export.trim_start();
+        }
+        let Some((key, raw_value)) = rest.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let valid_key = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid_key {
+            continue;
+        }
+        if let Some(value) = parse_literal_dotenv_value(raw_value.trim_start()) {
+            out.insert(key.to_owned(), value);
+        }
+    }
+    out
+}
+
+/// One `.env` value under the grammar in [`parse_literal_dotenv`]
+/// (`raw` already left-trimmed; leading whitespace before a quote
+/// is not part of the value). `None` marks the line malformed.
+fn parse_literal_dotenv_value(raw: &str) -> Option<String> {
+    let mut strong_quote = false;
+    let mut weak_quote = false;
+    let mut escaped = false;
+    let mut expecting_end = false;
+    let mut output = String::new();
+    for c in raw.chars() {
+        if expecting_end {
+            if c == ' ' || c == '\t' {
+                continue;
+            } else if c == '#' {
+                break;
+            } else {
+                return None;
+            }
+        } else if escaped {
+            match c {
+                '\\' | '\'' | '"' | '$' | ' ' => output.push(c),
+                'n' => output.push('\n'),
+                _ => return None,
+            }
+            escaped = false;
+        } else if strong_quote {
+            if c == '\'' {
+                strong_quote = false;
+            } else {
+                output.push(c);
+            }
+        } else if weak_quote {
+            if c == '"' {
+                weak_quote = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else {
+                output.push(c);
+            }
+        } else if c == '\'' {
+            strong_quote = true;
+        } else if c == '"' {
+            weak_quote = true;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ' ' || c == '\t' {
+            expecting_end = true;
+        } else {
+            output.push(c);
+        }
+    }
+    if strong_quote || weak_quote || escaped {
+        None
+    } else {
+        Some(output)
+    }
+}
 
 /// Parse `.env` text into an ordered map via `dotenvy` primitives.
 /// A leading BOM is stripped first. Later duplicates win (Wave 0

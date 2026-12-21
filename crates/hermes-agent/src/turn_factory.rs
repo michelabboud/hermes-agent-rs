@@ -62,32 +62,39 @@ pub fn config_max_turns_at(home: &Path) -> Option<usize> {
 /// masquerades as a file-explicit setting here.
 pub fn config_catch_up_missed_at(home: &Path) -> Option<bool> {
     let values = profile_config_values_at(home)?;
-    if let Some(flag) = values
-        .raw
-        .get("cron")
-        .and_then(|cron| cron.get("catch_up_missed"))
-        .and_then(|v| v.as_bool())
-    {
-        return Some(flag);
+    // Managed pins read first: they are the effective values.
+    for view in [&values.managed, &values.raw] {
+        if let Some(flag) = view
+            .get("cron")
+            .and_then(|cron| cron.get("catch_up_missed"))
+            .and_then(|v| v.as_bool())
+        {
+            return Some(flag);
+        }
+        if let Some(flag) = view.get("cron.catch_up_missed").and_then(|v| v.as_bool()) {
+            return Some(flag);
+        }
     }
-    values
-        .raw
-        .get("cron.catch_up_missed")
-        .and_then(|v| v.as_bool())
+    None
 }
 
 /// One home's `config.yaml` as raw file values plus the merged view
 /// (upstream `DEFAULT_CONFIG` deep-merged underneath, then
-/// `${VAR}` / `${env:VAR}` references in string values expanded).
+/// `${VAR}` / `${env:VAR}` references in string values expanded,
+/// then the administrator-managed overlay when a scope is present).
 /// Keeping both views in one reader is what lets precedence chains
 /// distinguish "the file set this" from "the defaults supplied
 /// this" (explicitness), instead of the merged defaults masking
-/// file-explicit legacy keys. Reads only — the file is never
-/// rewritten, and expansion happens in memory. `None` when the
-/// file is missing, unparseable, or not a mapping.
+/// file-explicit legacy keys. `managed` carries the normalized
+/// managed config (`{}` when no scope) so override-presence checks
+/// see admin pins too. Reads only — the file is never rewritten,
+/// and expansion happens in memory. `None` when the file is
+/// unparseable or not a mapping, or when it is missing without a
+/// managed scope (a missing file under a scope reads as an empty base).
 struct ProfileConfigValues {
     raw: serde_json::Value,
     merged: serde_json::Value,
+    managed: serde_json::Value,
 }
 
 fn raw_profile_config_at(home: &Path) -> Option<serde_json::Value> {
@@ -95,20 +102,35 @@ fn raw_profile_config_at(home: &Path) -> Option<serde_json::Value> {
     hermes_yaml::parse_yaml_to_value(&text).ok()
 }
 
-/// Env-expansion lookup for the secrets-less readers, mirroring
-/// the file backend's order (`hermes-config` `FileConfigStore`):
-/// the profile `.env` layer first (parsed with this crate's
-/// literal [`parse_profile_dotenv`], never the interpolating
-/// dotenvy parser), then the process environment.
+/// Env-expansion lookup for the secrets-less readers: the managed
+/// env layer wins, then the profile `.env` layer (parsed with the
+/// literal [`hermes_config::parse_literal_dotenv`], never the
+/// interpolating dotenvy parser), then the process environment.
 fn env_expansion_lookup_at(home: &Path) -> impl Fn(&str) -> Option<String> {
     let dotenv = std::fs::read_to_string(home.join(".env"))
-        .map(|text| parse_profile_dotenv(&text))
+        .map(|text| hermes_config::parse_literal_dotenv(&text))
         .unwrap_or_default();
+    let managed = hermes_config::managed_scope::ManagedScope::from_process(false)
+        .map(|scope| scope.env().clone())
+        .unwrap_or_default();
+    expansion_lookup_with_managed(dotenv, managed, |name: &str| std::env::var(name).ok())
+}
+
+/// Injectable core of [`env_expansion_lookup_at`]: managed wins,
+/// then profile dotenv, then process. Tests supply owned maps and a
+/// map-backed process closure; production reads files and the live
+/// process environment.
+fn expansion_lookup_with_managed(
+    dotenv: std::collections::HashMap<String, String>,
+    managed: std::collections::HashMap<String, String>,
+    process: impl Fn(&str) -> Option<String> + 'static,
+) -> impl Fn(&str) -> Option<String> {
     move |name: &str| {
-        dotenv
+        managed
             .get(name)
             .cloned()
-            .or_else(|| std::env::var(name).ok())
+            .or_else(|| dotenv.get(name).cloned())
+            .or_else(|| process(name))
     }
 }
 
@@ -116,13 +138,53 @@ fn profile_config_values_with_lookup_at(
     home: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<ProfileConfigValues> {
-    let raw = raw_profile_config_at(home)?;
+    let scope = hermes_config::managed_scope::ManagedScope::from_process(false).ok();
+    let process = |name: &str| std::env::var(name).ok();
+    profile_config_values_with_managed_at(home, lookup, &process, scope.as_ref())
+}
+
+/// [`profile_config_values_with_lookup_at`] with an explicit managed
+/// scope (tests inject all three maps here; production discovers).
+/// `lookup` expands the user layers; `process` expands the managed
+/// YAML alone (the real launch lookup, independent of the profile
+/// file, so user-controlled values can never shadow managed
+/// literals). A missing profile config reads as an empty base when
+/// the scope pins config, and as absent without one; a malformed or
+/// non-mapping user file keeps the existing `None` behavior.
+fn profile_config_values_with_managed_at(
+    home: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    process: &dyn Fn(&str) -> Option<String>,
+    managed: Option<&hermes_config::managed_scope::ManagedScope>,
+) -> Option<ProfileConfigValues> {
+    let managed_present = managed.is_some_and(|scope| !scope.locked_config_paths().is_empty());
+    let raw = match std::fs::read_to_string(home.join("config.yaml")) {
+        Ok(text) => hermes_yaml::parse_yaml_to_value(&text).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !managed_present {
+                return None;
+            }
+            serde_json::json!({})
+        }
+        Err(_) => return None,
+    };
     if !raw.is_object() {
         return None;
     }
-    let merged =
+    let merged_user =
         hermes_config::expand_env_refs(&hermes_config::merge_with_defaults_under(&raw), lookup);
-    Some(ProfileConfigValues { raw, merged })
+    let merged = match managed {
+        Some(scope) => scope.apply(&merged_user, process),
+        None => merged_user,
+    };
+    let managed_value = managed
+        .map(|scope| scope.normalized_config())
+        .unwrap_or_else(|| serde_json::json!({}));
+    Some(ProfileConfigValues {
+        raw,
+        merged,
+        managed: managed_value,
+    })
 }
 
 fn profile_config_values_at(home: &Path) -> Option<ProfileConfigValues> {
@@ -148,8 +210,9 @@ fn profile_config_values_with_secrets_at(
 /// semantics) and `${VAR}` references expanded (see
 /// [`ProfileConfigValues`]): file values win, missing keys keep
 /// their upstream defaults, and the file itself is never rewritten
-/// on read. `None` when the file is missing, unparseable, or not
-/// a mapping — the pre-merge readers' behavior for those shapes.
+/// on read. `None` when the file is unparseable or not a mapping,
+/// or missing without a managed scope — the pre-merge readers'
+/// behavior for those shapes.
 fn merged_profile_config_at(home: &Path) -> Option<serde_json::Value> {
     profile_config_values_at(home).map(|values| values.merged)
 }
@@ -494,7 +557,8 @@ impl ProcessEnvSnapshot {
 /// in the daemon (many profiles, one process) the first profile's
 /// values would have won forever and could be sent to a later
 /// profile's endpoint. Missing or malformed files contribute
-/// nothing. The file layer parses with [`parse_profile_dotenv`]
+/// nothing. The file layer parses with
+/// [`hermes_config::parse_literal_dotenv`]
 /// (no `$VAR` interpolation from live env). Resolution reads only
 /// this struct (via `get`); nothing here prints values. Snapshot
 /// values are resolution inputs only: arbitrary `.env` variables
@@ -522,6 +586,22 @@ impl ProfileSecrets {
     /// `.env` rotates keys is picked up on the next turn; the env
     /// fallback never changes after capture.
     pub fn load(env: &ProcessEnvSnapshot, profile_home: &Path, python_root: Option<&Path>) -> Self {
+        let scope = hermes_config::managed_scope::ManagedScope::from_process(false).ok();
+        Self::load_with_managed_scope(env, profile_home, python_root, scope.as_ref())
+    }
+
+    /// [`load`](Self::load) with an explicit managed scope (tests
+    /// inject one; production discovers). Managed env keys overlay
+    /// last — after the profile/python file layers and the captured
+    /// process env — and stay in the snapshot. Managed values are
+    /// never written back to the process environment nor passed
+    /// wholesale to a terminal subprocess.
+    pub fn load_with_managed_scope(
+        env: &ProcessEnvSnapshot,
+        profile_home: &Path,
+        python_root: Option<&Path>,
+        managed: Option<&hermes_config::managed_scope::ManagedScope>,
+    ) -> Self {
         let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for home in std::iter::once(profile_home).chain(python_root) {
             // Non-UTF8 file bytes fail `read_to_string` and the
@@ -530,12 +610,15 @@ impl ProfileSecrets {
             let Ok(text) = std::fs::read_to_string(home.join(".env")) else {
                 continue;
             };
-            for (key, value) in parse_profile_dotenv(&text) {
+            for (key, value) in hermes_config::parse_literal_dotenv(&text) {
                 vars.entry(key).or_insert(value);
             }
         }
         for (key, value) in &env.vars {
             vars.insert(key.clone(), value.clone());
+        }
+        if let Some(scope) = managed {
+            vars.extend(scope.env().iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         Self {
             vars,
@@ -582,118 +665,6 @@ impl ProfileSecrets {
     /// Resolved value for `key` under the precedence above.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
-    }
-}
-
-/// Parse one `.env` file's text for [`ProfileSecrets::load`]:
-/// a leading BOM is stripped, blank and `#` comment lines are
-/// skipped, an `export ` prefix is accepted, keys are trimmed,
-/// and duplicate keys are last-wins within the file. A malformed
-/// line (no `=`, invalid key, unterminated quote, unknown escape,
-/// or trailing junk after an unquoted value) is skipped on its
-/// own — the rest of the file still parses.
-///
-/// This deliberately does NOT use `dotenvy` (the parser behind
-/// `hermes_config::parse_dotenv_layer`): `dotenvy` substitutes
-/// `$VAR`/`${VAR}` references from the live process environment
-/// before falling back to earlier lines in the same file, so in
-/// the multi-profile daemon one profile's `.env` value could be
-/// silently rewritten from another profile's ambient env. Here
-/// `$` is an ordinary character everywhere — single-quoted,
-/// double-quoted, and unquoted values all stay literal. Quote
-/// and escape handling otherwise mirrors `dotenvy`'s value
-/// grammar: single quotes are fully literal, double quotes
-/// process `\\`, `\'`, `\"`, `\$`, `\ ` and `\n` escapes, and an
-/// unquoted value ends at the first whitespace (only a trailing
-/// `#` comment may follow). Values are single-line; a quote left
-/// open at end of line makes that line malformed.
-fn parse_profile_dotenv(text: &str) -> std::collections::HashMap<String, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut out = std::collections::HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut rest = line;
-        if let Some(after_export) = rest.strip_prefix("export")
-            && after_export.starts_with(|c: char| c.is_whitespace())
-        {
-            rest = after_export.trim_start();
-        }
-        let Some((key, raw_value)) = rest.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let valid_key = !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
-        if !valid_key {
-            continue;
-        }
-        if let Some(value) = parse_profile_dotenv_value(raw_value.trim_start()) {
-            out.insert(key.to_owned(), value);
-        }
-    }
-    out
-}
-
-/// One `.env` value under the grammar in [`parse_profile_dotenv`]
-/// (`raw` already left-trimmed; leading whitespace before a quote
-/// is not part of the value). `None` marks the line malformed.
-fn parse_profile_dotenv_value(raw: &str) -> Option<String> {
-    let mut strong_quote = false;
-    let mut weak_quote = false;
-    let mut escaped = false;
-    let mut expecting_end = false;
-    let mut output = String::new();
-    for c in raw.chars() {
-        if expecting_end {
-            if c == ' ' || c == '\t' {
-                continue;
-            } else if c == '#' {
-                break;
-            } else {
-                return None;
-            }
-        } else if escaped {
-            match c {
-                '\\' | '\'' | '"' | '$' | ' ' => output.push(c),
-                'n' => output.push('\n'),
-                _ => return None,
-            }
-            escaped = false;
-        } else if strong_quote {
-            if c == '\'' {
-                strong_quote = false;
-            } else {
-                output.push(c);
-            }
-        } else if weak_quote {
-            if c == '"' {
-                weak_quote = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else {
-                output.push(c);
-            }
-        } else if c == '\'' {
-            strong_quote = true;
-        } else if c == '"' {
-            weak_quote = true;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == ' ' || c == '\t' {
-            expecting_end = true;
-        } else {
-            output.push(c);
-        }
-    }
-    if strong_quote || weak_quote || escaped {
-        None
-    } else {
-        Some(output)
     }
 }
 
@@ -4491,7 +4462,9 @@ fn config_web_backend_pin_at(home: &Path, capability_key: &str) -> Option<String
             .map(ToOwned::to_owned)
     };
     for key in [capability_key, "backend"] {
-        let explicit = values.raw.get("web").and_then(|web| web.get(key)).is_some();
+        let explicit = [&values.raw, &values.managed]
+            .iter()
+            .any(|view| view.get("web").and_then(|web| web.get(key)).is_some());
         if explicit && let Some(pinned) = non_empty(merged_web.get(key)) {
             return Some(pinned);
         }
@@ -9893,6 +9866,111 @@ mod tests {
             secrets.get("OPENAI_API_KEY"),
             Some("test-key-value-must-not-leak")
         );
+    }
+
+    #[test]
+    fn managed_scope_model_and_env_are_effective() {
+        // E2 RED: injected profile, process, and managed maps. Admin
+        // wins on pinned keys; profile siblings remain; raw stays raw.
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  provider: user-provider\n  default: user-model\nsibling: keep\n",
+        )
+        .expect("seed config");
+        std::fs::write(
+            home.path().join(".env"),
+            "E2_SHARED=profile-val\nE2_PROFILE_ONLY=1\n",
+        )
+        .expect("seed env");
+        let managed_dir = tempfile::tempdir().expect("managed");
+        std::fs::write(
+            managed_dir.path().join("config.yaml"),
+            "model:\n  provider: admin-provider\n",
+        )
+        .expect("seed managed config");
+        std::fs::write(
+            managed_dir.path().join(".env"),
+            "E2_SHARED=managed-val\nE2_MANAGED_ONLY=1\nE2_DOLLAR=cost-$5\n",
+        )
+        .expect("seed managed env");
+        let scope = hermes_config::managed_scope::ManagedScope::load(managed_dir.path(), false)
+            .expect("scope");
+
+        // Model: admin provider wins, profile siblings remain, raw stays raw.
+        let process_vars = std::collections::HashMap::from([
+            ("E2_SHARED".to_owned(), "process-val".to_owned()),
+            ("E2_PROCESS_ONLY".to_owned(), "1".to_owned()),
+        ]);
+        let dotenv_vars = std::collections::HashMap::from([
+            ("E2_SHARED".to_owned(), "profile-val".to_owned()),
+            ("E2_PROFILE_ONLY".to_owned(), "1".to_owned()),
+        ]);
+        let user_lookup = |name: &str| {
+            dotenv_vars
+                .get(name)
+                .cloned()
+                .or_else(|| process_vars.get(name).cloned())
+        };
+        let process = |name: &str| process_vars.get(name).cloned();
+        let values = profile_config_values_with_managed_at(
+            home.path(),
+            &user_lookup,
+            &process,
+            Some(&scope),
+        )
+        .expect("values");
+        assert_eq!(
+            values.merged["model"]["provider"],
+            serde_json::json!("admin-provider")
+        );
+        assert_eq!(
+            values.merged["model"]["default"],
+            serde_json::json!("user-model")
+        );
+        assert_eq!(values.merged["sibling"], serde_json::json!("keep"));
+        assert_eq!(
+            values.raw["model"]["provider"],
+            serde_json::json!("user-provider")
+        );
+
+        // Absent profile config is an empty base under a scope, None without one.
+        let bare = tempfile::tempdir().expect("bare");
+        let values = profile_config_values_with_managed_at(
+            bare.path(),
+            &user_lookup,
+            &process,
+            Some(&scope),
+        )
+        .expect("empty base");
+        assert_eq!(values.raw, serde_json::json!({}));
+        assert_eq!(
+            values.merged["model"]["provider"],
+            serde_json::json!("admin-provider")
+        );
+        assert!(
+            profile_config_values_with_managed_at(bare.path(), &user_lookup, &process, None)
+                .is_none()
+        );
+
+        // Env expansion: managed wins over profile .env and process.
+        let managed_env = scope.env().clone();
+        let process_owned = process_vars.clone();
+        let expand = expansion_lookup_with_managed(dotenv_vars, managed_env, move |name: &str| {
+            process_owned.get(name).cloned()
+        });
+        assert_eq!(expand("E2_SHARED"), Some("managed-val".to_owned()));
+        assert_eq!(expand("E2_PROFILE_ONLY"), Some("1".to_owned()));
+        assert_eq!(expand("E2_PROCESS_ONLY"), Some("1".to_owned()));
+
+        // Credential snapshot: managed wins, siblings remain, `$` stays literal.
+        let snapshot = ProcessEnvSnapshot::from_vars([("E2_SHARED", "process-val")]);
+        let secrets =
+            ProfileSecrets::load_with_managed_scope(&snapshot, home.path(), None, Some(&scope));
+        assert_eq!(secrets.get("E2_SHARED"), Some("managed-val"));
+        assert_eq!(secrets.get("E2_PROFILE_ONLY"), Some("1"));
+        assert_eq!(secrets.get("E2_MANAGED_ONLY"), Some("1"));
+        assert_eq!(secrets.get("E2_DOLLAR"), Some("cost-$5"));
     }
 
     #[test]

@@ -29,7 +29,10 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::{ConfigError, ConfigStore, EnvLookup, parse_dotenv_layer};
+use crate::{
+    ConfigError, ConfigStore, EnvLookup, compute_signature, expand_env_refs, managed_scope,
+    merge_layers, parse_dotenv_layer,
+};
 
 /// Per-file stamp: modification time (ns since epoch, 0 when unavailable),
 /// byte length, and a content hash (std hasher, process-local).
@@ -69,6 +72,21 @@ fn read_layer(path: &Path) -> Result<Value, ConfigError> {
     }
 }
 
+/// Where a [`FileConfigStore`] looks for the administrator-managed
+/// scope (plan 09 E2).
+#[derive(Debug, Clone)]
+enum ManagedDir {
+    /// No managed scope, even when the process environment names one
+    /// (fixtures and scope-less tests).
+    Disabled,
+    /// Discover from the launch process on every read
+    /// (`HERMES_MANAGED_DIR` else `/etc/hermes`), so scope
+    /// creation/removal refreshes without rebuilding the store.
+    Auto,
+    /// One fixed directory, re-read on every access.
+    Fixed(PathBuf),
+}
+
 /// A [`ConfigStore`] over YAML files on disk (injected paths only — the
 /// store never resolves a profile home itself; `hermes-home` owns that).
 pub struct FileConfigStore {
@@ -76,16 +94,19 @@ pub struct FileConfigStore {
     profile_path: PathBuf,
     local_path: Option<PathBuf>,
     env: EnvLookup,
+    managed: ManagedDir,
 }
 
 impl FileConfigStore {
     /// Defaults < profile file; env refs resolve via the process env.
+    /// The managed scope auto-discovers from the process.
     pub fn new(defaults: Value, profile_path: impl Into<PathBuf>) -> Self {
         FileConfigStore {
             defaults,
             profile_path: profile_path.into(),
             local_path: None,
             env: Arc::new(|name: &str| std::env::var(name).ok()),
+            managed: ManagedDir::Auto,
         }
     }
 
@@ -96,7 +117,7 @@ impl FileConfigStore {
     }
 
     /// Defaults < profile file < local file; env refs resolve via the
-    /// process env.
+    /// process env. The managed scope auto-discovers from the process.
     pub fn layered(
         defaults: Value,
         profile_path: impl Into<PathBuf>,
@@ -107,6 +128,7 @@ impl FileConfigStore {
             profile_path: profile_path.into(),
             local_path: Some(local_path.into()),
             env: Arc::new(|name: &str| std::env::var(name).ok()),
+            managed: ManagedDir::Auto,
         }
     }
 
@@ -125,6 +147,31 @@ impl FileConfigStore {
             profile_path: profile_path.into(),
             local_path,
             env: Arc::new(lookup),
+            managed: ManagedDir::Auto,
+        }
+    }
+
+    /// Pin the administrator-managed scope directory explicitly, or
+    /// pass `None` to disable auto scope for a fixture. The default
+    /// constructors auto-discover from the launch process.
+    pub fn with_managed_dir(self, dir: Option<PathBuf>) -> Self {
+        FileConfigStore {
+            managed: match dir {
+                Some(dir) => ManagedDir::Fixed(dir),
+                None => ManagedDir::Disabled,
+            },
+            ..self
+        }
+    }
+
+    /// Load the managed scope for one read (strict: a malformed admin
+    /// file errors so the cache keeps its last good view instead of
+    /// silently dropping policy). `None` when disabled.
+    fn load_scope(&self) -> Result<Option<managed_scope::ManagedScope>, ConfigError> {
+        match &self.managed {
+            ManagedDir::Disabled => Ok(None),
+            ManagedDir::Fixed(dir) => Ok(Some(managed_scope::ManagedScope::load(dir, true)?)),
+            ManagedDir::Auto => Ok(Some(managed_scope::ManagedScope::from_process(true)?)),
         }
     }
 
@@ -158,6 +205,7 @@ impl FileConfigStore {
             profile_path: self.profile_path,
             local_path: self.local_path,
             env,
+            managed: self.managed,
         })
     }
 
@@ -193,6 +241,45 @@ impl ConfigStore for FileConfigStore {
     fn env_lookup(&self) -> EnvLookup {
         Arc::clone(&self.env)
     }
+
+    /// Regular layers merged and expanded with the store lookup, then
+    /// the managed scope overlaid — its YAML expanding against the
+    /// launch process lookup alone, never the profile layers.
+    fn load_merged(&self) -> Result<Value, ConfigError> {
+        let layers = self.layers()?;
+        let merged = merge_layers(&layers)?;
+        let lookup = self.env_lookup();
+        let expanded = expand_env_refs(&merged, &*lookup);
+        let Some(scope) = self.load_scope()? else {
+            return Ok(expanded);
+        };
+        let process = |name: &str| std::env::var(name).ok();
+        Ok(scope.apply(&expanded, &process))
+    }
+
+    /// Base content signature plus the effective managed contents
+    /// (managed overlay applied to an empty base, so both managed
+    /// files and the referenced process env land in the hash).
+    /// Directory presence re-reads every call, so scope
+    /// creation/removal invalidates.
+    fn signature(&self) -> Result<crate::ConfigSignature, ConfigError> {
+        let layers = self.layers()?;
+        let lookup = self.env_lookup();
+        let base = compute_signature(&layers, &*lookup)?;
+        let Some(scope) = self.load_scope()? else {
+            return Ok(base);
+        };
+        let process = |name: &str| std::env::var(name).ok();
+        let effective = scope.apply(&Value::Null, &process);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&effective)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        let mut env_pairs: Vec<(&String, &String)> = scope.env().iter().collect();
+        env_pairs.sort();
+        env_pairs.hash(&mut hasher);
+        Ok(base.combine(hasher.finish()))
+    }
 }
 
 #[cfg(test)]
@@ -212,7 +299,8 @@ mod tests {
             json!({"model": "", "agent": {"max_turns": null, "timeout": 1800}}),
             profile,
             local,
-        );
+        )
+        .with_managed_dir(None);
         let merged = store.load_merged().unwrap();
         assert_eq!(merged["model"], json!("profile-model"));
         assert_eq!(merged["agent"]["max_turns"], json!(10));
@@ -224,7 +312,8 @@ mod tests {
     #[test]
     fn missing_files_are_empty_layers() {
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileConfigStore::new(json!({"a": 1}), dir.path().join("nope.yaml"));
+        let store = FileConfigStore::new(json!({"a": 1}), dir.path().join("nope.yaml"))
+            .with_managed_dir(None);
         assert_eq!(store.load_merged().unwrap()["a"], json!(1));
         assert!(store.stamp()[0].is_none());
     }
@@ -234,7 +323,8 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let profile = dir.path().join("config.yaml");
         std::fs::write(&profile, "model: one\n").unwrap();
-        let cache = ConfigCache::new(FileConfigStore::new(json!({}), &profile));
+        let cache =
+            ConfigCache::new(FileConfigStore::new(json!({}), &profile).with_managed_dir(None));
         assert_eq!(cache.get().unwrap()["model"], json!("one"));
         assert!(!cache.reload().unwrap().changed);
 
@@ -268,7 +358,8 @@ mod tests {
                 _ => None,
             })
             .with_dotenv_files(&[dotenv])
-            .unwrap();
+            .unwrap()
+            .with_managed_dir(None);
         assert_eq!(store.load_merged().unwrap()["token"], json!("file-value"));
     }
 
@@ -277,10 +368,53 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let profile = dir.path().join("config.yaml");
         std::fs::write(&profile, "- just\n- a\n- list\n").unwrap();
-        let store = FileConfigStore::new(json!({}), &profile);
+        let store = FileConfigStore::new(json!({}), &profile).with_managed_dir(None);
         assert!(matches!(
             store.load_merged(),
             Err(ConfigError::NonMappingLayer { layer: 1, .. })
         ));
+    }
+
+    #[test]
+    fn managed_scope_file_reload() {
+        // E2 RED: a changed admin file invalidates the cached effective
+        // config (admin wins, sibling remains) without rewriting the
+        // user file. `with_managed_dir` is new.
+        let dir = tempfile::TempDir::new().unwrap();
+        let profile = dir.path().join("config.yaml");
+        std::fs::write(&profile, "model:\n  default: user-model\nsibling: 1\n").unwrap();
+        let user_bytes_before = std::fs::read(&profile).unwrap();
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).unwrap();
+        std::fs::write(
+            managed.join("config.yaml"),
+            "model:\n  provider: admin-one\n",
+        )
+        .unwrap();
+        let store =
+            FileConfigStore::new(json!({}), &profile).with_managed_dir(Some(managed.clone()));
+        let cache = ConfigCache::new(store);
+        let first = cache.get().unwrap();
+        assert_eq!(first["model"]["provider"], json!("admin-one"));
+        assert_eq!(first["model"]["default"], json!("user-model"));
+        assert_eq!(first["sibling"], json!(1));
+
+        std::fs::write(
+            managed.join("config.yaml"),
+            "model:\n  provider: admin-two\n",
+        )
+        .unwrap();
+        let second = cache.get().unwrap();
+        assert_eq!(
+            second["model"]["provider"],
+            json!("admin-two"),
+            "changed admin file must invalidate"
+        );
+        assert_eq!(second["model"]["default"], json!("user-model"));
+        assert_eq!(
+            std::fs::read(&profile).unwrap(),
+            user_bytes_before,
+            "reload must not rewrite the user file"
+        );
     }
 }
