@@ -42,6 +42,10 @@ fn run_bin_with_env(bin: &Path, home: &Path, args: &[&str], extra_env: &[(&str, 
         .env_remove("HERMES_LLM_API_KEY")
         .env_remove("HERMES_LLM_BASE_URL")
         .env_remove("HERMES_LLM_MODEL")
+        // Managed-scope tests pin HERMES_MANAGED_DIR process-wide in the
+        // lib-test binary; integration runs stay scope-less unless a test
+        // passes the variable explicitly through extra_env.
+        .env_remove("HERMES_MANAGED_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -65,6 +69,7 @@ fn run_with_stdin(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
         .env_remove("HERMES_LLM_API_KEY")
         .env_remove("HERMES_LLM_BASE_URL")
         .env_remove("HERMES_LLM_MODEL")
+        .env_remove("HERMES_MANAGED_DIR")
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -917,6 +922,56 @@ fn doctor_ack_edits_the_recovered_profile_config() {
     assert_eq!(
         config["security"]["acked_advisories"],
         serde_json::json!(["shai-hulud-2026-05"])
+    );
+}
+
+#[test]
+fn config_show_masks_managed_and_set_refuses() {
+    // E3 end-to-end: show banners + masks, set refuses with exit 1,
+    // get --raw never reveals the managed value.
+    let home = tempfile::tempdir().expect("tempdir");
+    let home = home.path();
+    std::fs::write(
+        home.join("config.yaml"),
+        "e3cli:\n  locked: user-val\n  free: user-free\n",
+    )
+    .expect("config");
+    let managed = home.join("managed");
+    std::fs::create_dir(&managed).expect("managed dir");
+    std::fs::write(managed.join("config.yaml"), "e3cli:\n  locked: admin-val\n").expect("scope");
+    let scope = managed.to_string_lossy().into_owned();
+
+    let out = run_with_env(home, &["config", "show"], &[("HERMES_MANAGED_DIR", &scope)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("Some settings are managed by your administrator"),
+        "{text}"
+    );
+    assert!(text.contains("e3cli.locked"), "{text}");
+    assert!(text.contains("[managed]"), "{text}");
+    assert!(!text.contains("admin-val"), "{text}");
+    assert!(text.contains("user-free"), "{text}");
+
+    let out = run_with_env(
+        home,
+        &["config", "get", "e3cli.locked", "--raw"],
+        &[("HERMES_MANAGED_DIR", &scope)],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "[managed]");
+
+    let before = std::fs::read(home.join("config.yaml")).expect("read");
+    let out = run_with_env(
+        home,
+        &["config", "set", "e3cli.locked", "evil"],
+        &[("HERMES_MANAGED_DIR", &scope)],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(stderr(&out).contains("e3cli.locked"), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read(home.join("config.yaml")).expect("read"),
+        before
     );
 }
 

@@ -101,6 +101,18 @@ impl ManagedScope {
         out
     }
 
+    /// Whether an attempted dotted key touches a managed lock: the
+    /// leaf itself, an ancestor a write would replace, or a descendant
+    /// under a managed scalar/array. Direct set/unset attempts check
+    /// this even when the raw diff would be empty.
+    pub fn is_path_locked(&self, dotted_key: &str) -> bool {
+        let locks = self.locked_config_paths();
+        if locks.is_empty() {
+            return false;
+        }
+        edit_touches_lock(&locks, &self.normalized_config(), dotted_key)
+    }
+
     /// Reject a raw-document edit that touches a managed leaf: an edit
     /// to the leaf itself, to an ancestor the edit replaces, or to a
     /// descendant under a managed scalar/array. Sibling changes pass,
@@ -431,6 +443,29 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("config.yaml"), "{text}");
         assert!(!text.contains("just"), "{text}");
+    }
+
+    #[test]
+    fn managed_scope_path_lock_checks() {
+        // E3 RED: direct set/unset attempts check the attempted dotted
+        // path even when the raw diff would be empty. `is_path_locked`
+        // is new.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: acme\npins: {}\nlist: [1]\n",
+        )
+        .expect("seed");
+        let scope = ManagedScope::load(dir.path(), false).expect("load");
+        assert!(scope.is_path_locked("model.provider"));
+        assert!(scope.is_path_locked("model"));
+        assert!(scope.is_path_locked("model.provider.region"));
+        assert!(scope.is_path_locked("list.0"));
+        assert!(!scope.is_path_locked("model.default"));
+        assert!(!scope.is_path_locked("other"));
+        // Descendants under a managed empty mapping stay editable.
+        assert!(!scope.is_path_locked("pins.anything"));
+        assert!(scope.is_path_locked("pins"));
     }
 
     #[test]

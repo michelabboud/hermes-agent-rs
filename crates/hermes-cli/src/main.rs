@@ -80,6 +80,44 @@ mod tui_desktop;
 
 use legacy_query::{LegacyClapFields, LegacyRunOptions};
 
+/// Serialize tests that point `HERMES_MANAGED_DIR` at a fixture scope:
+/// the variable is process-global and parallel managed tests would
+/// otherwise read each other's scopes.
+#[cfg(test)]
+pub(crate) static MANAGED_SCOPE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Set `HERMES_MANAGED_DIR` for a test, restoring the previous value
+/// (or absence) on drop — even when an assertion panics mid-test.
+/// Hold the returned lock guard for the whole scoped section.
+#[cfg(test)]
+pub(crate) struct ManagedEnvGuard {
+    saved: Option<String>,
+}
+
+#[cfg(test)]
+impl ManagedEnvGuard {
+    pub(crate) fn set(dir: &Path) -> (std::sync::MutexGuard<'static, ()>, Self) {
+        let guard = MANAGED_SCOPE_ENV_LOCK.lock().expect("env lock");
+        let saved = std::env::var("HERMES_MANAGED_DIR").ok();
+        // SAFETY: test-only pin under the shared env lock, restored on drop.
+        unsafe { std::env::set_var("HERMES_MANAGED_DIR", dir) };
+        (guard, Self { saved })
+    }
+}
+
+#[cfg(test)]
+impl Drop for ManagedEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring this guard's own pin.
+        unsafe {
+            match &self.saved {
+                Some(value) => std::env::set_var("HERMES_MANAGED_DIR", value),
+                None => std::env::remove_var("HERMES_MANAGED_DIR"),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) use hermes_agent::turn_factory::{
     CodexRebuildFn, CodexRefreshFn, CodexRefreshingTransport, base64url_decode, codex_jwt_expiring,
@@ -19942,6 +19980,102 @@ fn run_setup(profile: &str, args: SetupArgs) -> ExitCode {
 /// unless `--raw` is passed (never print API key values).
 const CONFIG_SECRET_MASK: &str = "***";
 
+/// Marker printed in place of an administrator-managed value in
+/// every output mode, including `--raw` (a managed value is never
+/// revealed through config display).
+const MANAGED_VALUE_MASK: &str = "[managed]";
+
+/// Managed scope for config reads (lenient: an unreadable admin
+/// file reads as no scope on read paths; writes gate strict).
+fn config_read_scope() -> Option<hermes_config::managed_scope::ManagedScope> {
+    hermes_config::managed_scope::ManagedScope::from_process(false).ok()
+}
+
+/// Banner lines naming the managed scope and its pinned keys
+/// (`None` when the scope pins nothing).
+fn config_managed_banner_lines(
+    scope: &hermes_config::managed_scope::ManagedScope,
+) -> Option<Vec<String>> {
+    let locks = scope.locked_config_paths();
+    let mut env_keys: Vec<&String> = scope.env().keys().collect();
+    env_keys.sort();
+    if locks.is_empty() && env_keys.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "Some settings are managed by your administrator ({}) and cannot be changed.",
+        scope.dir().display()
+    )];
+    if !locks.is_empty() {
+        lines.push(format!(
+            "Managed config keys: {}",
+            locks
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !env_keys.is_empty() {
+        lines.push(format!(
+            "Managed env keys: {}",
+            env_keys
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Some(lines)
+}
+
+/// Mask managed leaves in an effective subtree: a locked path masks
+/// whatever value sits there; objects recurse per child; everything
+/// else passes through. `prefix` is the subtree's dotted path.
+fn config_mask_managed(
+    value: &serde_json::Value,
+    locks: &std::collections::BTreeSet<String>,
+    prefix: &str,
+) -> serde_json::Value {
+    if !prefix.is_empty() && locks.contains(prefix) {
+        return serde_json::Value::String(MANAGED_VALUE_MASK.to_owned());
+    }
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, child)| {
+                    let path = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    (key.clone(), config_mask_managed(child, locks, &path))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Refuse direct set/unset attempts on administrator-managed paths —
+/// even attempts that would leave the raw bytes unchanged (the
+/// updater-level diff gate cannot see those). Strict scope load, so
+/// an unreadable admin file fails closed here too.
+fn ensure_config_attempt_unmanaged(dotted_keys: &[String]) -> Result<(), String> {
+    let scope = hermes_config::managed_scope::ManagedScope::from_process(true)
+        .map_err(|e| e.to_string())?;
+    for key in dotted_keys {
+        if scope.is_path_locked(key) {
+            return Err(hermes_config::ConfigError::ManagedLocked {
+                key: key.clone(),
+                path: scope.dir().join("config.yaml").display().to_string(),
+            }
+            .to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Last-segment substrings that mark a config key as
 /// credential-shaped for display masking.
 const CONFIG_SECRET_MARKERS: &[&str] = &["api_key", "apikey", "token", "secret", "password"];
@@ -20165,6 +20299,11 @@ fn config_write_sets(
     sets: &[(Vec<String>, serde_json::Value)],
     force: bool,
 ) -> Result<(), String> {
+    let attempted: Vec<String> = sets
+        .iter()
+        .map(|(segments, _)| segments.join("."))
+        .collect();
+    ensure_config_attempt_unmanaged(&attempted)?;
     tui::try_update_profile_config(home, |root| {
         config_apply_sets(root, sets, force)?;
         Ok(tui::ConfigEdit::Write(()))
@@ -20174,6 +20313,7 @@ fn config_write_sets(
 /// Remove one dotted key through the locked atomic writer;
 /// an absent key refuses before any write.
 fn config_remove_key(home: &Path, segments: &[String]) -> Result<(), String> {
+    ensure_config_attempt_unmanaged(&[segments.join(".")])?;
     tui::try_update_profile_config(home, |root| {
         if config_unset_dotted(root, segments) {
             Ok(tui::ConfigEdit::Write(()))
@@ -20207,25 +20347,44 @@ fn config_env_value(home: &Path, key: &str) -> Option<String> {
     None
 }
 
-/// Resolve one config key for `config get`: the profile
-/// `config.yaml` document first, then (single-segment
-/// UPPER_SNAKE keys only) the profile `.env`. The returned
-/// value already has credential masking applied unless
+/// Resolve one config key for `config get`: the EFFECTIVE document
+/// (managed overlay applied) first, then (single-segment
+/// UPPER_SNAKE keys only) the effective `.env` (managed wins).
+/// Administrator values mask to `[managed]` in every mode including
+/// `--raw`; credential masking still applies to user values unless
 /// `raw`; absent keys error by name.
 fn config_get_value(home: &Path, key: &str, raw: bool) -> Result<serde_json::Value, String> {
     let segments = config_key_segments(key)?;
-    let doc = tui::read_profile_config(home)?;
+    let raw_doc = tui::read_profile_config(home)?;
+    let scope = config_read_scope();
+    let process = |name: &str| std::env::var(name).ok();
+    let doc = match &scope {
+        Some(scope) => scope.apply(&raw_doc, &process),
+        None => raw_doc,
+    };
     if let Some(value) = config_lookup(&doc, &segments) {
-        return Ok(config_display_value(key, value, raw));
+        let shown = config_display_value(key, value, raw);
+        return Ok(match &scope {
+            Some(scope) => {
+                config_mask_managed(&shown, &scope.locked_config_paths(), &segments.join("."))
+            }
+            None => shown,
+        });
     }
     if segments.len() == 1
         && segments[0]
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        && let Some(env_value) = config_env_value(home, &segments[0])
     {
-        let value = serde_json::Value::String(env_value);
-        return Ok(config_display_value(key, &value, raw));
+        if let Some(scope) = &scope
+            && scope.env().contains_key(&segments[0])
+        {
+            return Ok(serde_json::Value::String(MANAGED_VALUE_MASK.to_owned()));
+        }
+        if let Some(env_value) = config_env_value(home, &segments[0]) {
+            let value = serde_json::Value::String(env_value);
+            return Ok(config_display_value(key, &value, raw));
+        }
     }
     Err(format!("Config key not set: {key}"))
 }
@@ -20279,14 +20438,35 @@ fn run_config_at_home(home: &Path, args: ConfigArgs) -> ExitCode {
     let config_path = home.join("config.yaml");
     let show = |raw: bool| -> ExitCode {
         match tui::read_profile_config(home) {
-            Ok(doc) => {
+            Ok(raw_doc) => {
+                let scope = config_read_scope();
+                let process = |name: &str| std::env::var(name).ok();
+                let doc = match &scope {
+                    Some(scope) => scope.apply(&raw_doc, &process),
+                    None => raw_doc,
+                };
+                let locks: std::collections::BTreeSet<String> = scope
+                    .as_ref()
+                    .map(|scope| scope.locked_config_paths())
+                    .unwrap_or_default();
+                if let Some(scope) = &scope
+                    && let Some(lines) = config_managed_banner_lines(scope)
+                {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
                 let mut rows = Vec::new();
                 config_flatten(&doc, "", &mut rows);
                 if rows.is_empty() || rows.iter().all(|(k, _)| k.is_empty()) {
                     println!("No configuration values set in {}.", config_path.display());
                 } else {
                     for (key, value) in &rows {
-                        let shown = config_display_value(key, value, raw);
+                        let shown = if locks.contains(key) {
+                            serde_json::Value::String(MANAGED_VALUE_MASK.to_owned())
+                        } else {
+                            config_display_value(key, value, raw)
+                        };
                         println!("{key}: {}", config_leaf_display(&shown));
                     }
                 }
@@ -20316,6 +20496,14 @@ fn run_config_at_home(home: &Path, args: ConfigArgs) -> ExitCode {
             };
             match config_get_value(home, key, get.raw) {
                 Ok(value) => {
+                    // Banner on stderr: stdout stays a pure value for scripts.
+                    if let Some(scope) = config_read_scope()
+                        && let Some(lines) = config_managed_banner_lines(&scope)
+                    {
+                        for line in lines {
+                            eprintln!("{line}");
+                        }
+                    }
                     if get.json {
                         println!("{value}");
                     } else {
@@ -36166,6 +36354,136 @@ mod tests {
         assert!(text.contains("docker"), "other keys survive unset: {text}");
         let gone = config_remove_key(&root, &["custom_top".to_owned()]).expect_err("double unset");
         assert!(gone.contains("not set"), "{gone}");
+    }
+
+    #[test]
+    fn managed_config_write_refused_atomically() {
+        // E3 RED: a batch with one locked and one unlocked path refuses
+        // atomically (both raw bytes unchanged) and exits 1; a
+        // same-value no-op attempt on the locked key refuses too.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        std::fs::write(
+            home.join("config.yaml"),
+            "e3managed:\n  locked: old\n  free: old\n",
+        )
+        .expect("seed");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).expect("mkdir");
+        std::fs::write(managed.join("config.yaml"), "e3managed:\n  locked: admin\n").expect("seed");
+        let before = std::fs::read(home.join("config.yaml")).expect("read");
+        let (_lock, _env) = ManagedEnvGuard::set(&managed);
+
+        // Batch refusal: locked + unlocked, nothing lands.
+        let err = config_write_sets(
+            &home,
+            &[
+                (
+                    vec!["e3managed".to_owned(), "locked".to_owned()],
+                    serde_json::json!("new"),
+                ),
+                (
+                    vec!["e3managed".to_owned(), "free".to_owned()],
+                    serde_json::json!("new"),
+                ),
+            ],
+            false,
+        )
+        .expect_err("batch with a locked path refuses");
+        assert!(err.contains("e3managed.locked"), "{err}");
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("read"),
+            before
+        );
+
+        // Exit 1 through the verb.
+        let args = ConfigArgs {
+            command: Some(ConfigCommand::Set(ConfigSetArgs {
+                key: Some("e3managed.locked".to_owned()),
+                value: Some("new".to_owned()),
+                force: false,
+            })),
+        };
+        assert_eq!(run_config_at_home(&home, args), ExitCode::FAILURE);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("read"),
+            before
+        );
+
+        // Same-value no-op attempt still refuses (attempted-key layer).
+        let err = config_write_sets(
+            &home,
+            &[(
+                vec!["e3managed".to_owned(), "locked".to_owned()],
+                serde_json::json!("old"),
+            )],
+            false,
+        )
+        .expect_err("no-op attempt refuses");
+        assert!(err.contains("e3managed.locked"), "{err}");
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("read"),
+            before
+        );
+
+        // Sibling writes still pass.
+        config_write_sets(
+            &home,
+            &[(
+                vec!["e3managed".to_owned(), "free".to_owned()],
+                serde_json::json!("new"),
+            )],
+            false,
+        )
+        .expect("sibling writes pass");
+    }
+
+    #[test]
+    fn managed_config_reads_mask_and_banner() {
+        // E3: reads resolve the effective document; managed leaves mask
+        // to [managed] even raw; the banner names dir and leaf names.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        std::fs::write(
+            home.join("config.yaml"),
+            "e3r:\n  locked: user-val\n  free: user-free\n",
+        )
+        .expect("seed");
+        std::fs::write(home.join(".env"), "E3R_FREE=1\n").expect("seed env");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).expect("mkdir");
+        std::fs::write(managed.join("config.yaml"), "e3r:\n  locked: admin-val\n").expect("seed");
+        std::fs::write(managed.join(".env"), "E3R_PINNED=sekrit\n").expect("seed env");
+        let (_lock, _env) = ManagedEnvGuard::set(&managed);
+
+        // Managed config leaf masks in every mode, including raw.
+        for raw in [false, true] {
+            let value = config_get_value(&home, "e3r.locked", raw).expect("get locked");
+            assert_eq!(value, serde_json::json!("[managed]"), "raw={raw}");
+        }
+        // Unpinned paths keep user-only raw output.
+        let value = config_get_value(&home, "e3r.free", true).expect("get free");
+        assert_eq!(value, serde_json::json!("user-free"));
+        // Managed env key masks; profile env key resolves.
+        let value = config_get_value(&home, "E3R_PINNED", true).expect("get pinned env");
+        assert_eq!(value, serde_json::json!("[managed]"));
+        let value = config_get_value(&home, "E3R_FREE", true).expect("get free env");
+        assert_eq!(value, serde_json::json!("1"));
+        // Banner names the scope dir and both leaf lists.
+        let scope = config_read_scope().expect("scope");
+        let lines = config_managed_banner_lines(&scope).expect("banner");
+        assert!(
+            lines[0].contains("Some settings are managed by your administrator"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(&managed.display().to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("e3r.locked")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("E3R_PINNED")), "{lines:?}");
     }
 
     #[test]

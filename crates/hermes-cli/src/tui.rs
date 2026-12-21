@@ -2016,7 +2016,7 @@ fn mouse_mode_from_env(get: &dyn Fn(&str) -> Option<String>) -> MouseTrackingMod
 /// semantics). `None` when neither key exists or the config
 /// does not parse.
 fn mouse_mode_from_config(home: &std::path::Path) -> Option<MouseTrackingMode> {
-    let config = read_profile_config_value(home).ok()?;
+    let config = read_display_config(home);
     let display = config.get("display")?.as_object()?;
     if let Some(value) = display.get("mouse_tracking") {
         return Some(normalize_mouse_tracking_value(value));
@@ -10196,9 +10196,9 @@ fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: 
 /// config supplies the recap limits; an unreadable config degrades
 /// to defaults so a broken file cannot fail a resume.
 fn append_resume_recap(app: &mut App, home: &std::path::Path, id: &str) {
-    let display = read_profile_config_value(home)
-        .ok()
-        .and_then(|config| config.get("display").cloned())
+    let display = read_display_config(home)
+        .get("display")
+        .cloned()
         .unwrap_or(serde_json::Value::Null);
     match hermes_store::ReadOnlyStore::open_read_only(&home.join("state.db")) {
         Ok(store) => match store.load_messages(&hermes_contracts::SessionId::new(id.to_owned())) {
@@ -10334,6 +10334,36 @@ pub(crate) fn read_profile_config(home: &std::path::Path) -> Result<serde_json::
     read_profile_config_value(home)
 }
 
+/// Refuse a patched candidate that touches administrator-managed
+/// paths (plan 09 E3): strict scope load (fail closed — an
+/// unreadable admin file refuses the write) plus the managed diff
+/// check. Runs inside the caller's write lock, after the patch and
+/// before anything reaches disk.
+fn ensure_config_edit_unmanaged(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Result<(), String> {
+    let scope = hermes_config::managed_scope::ManagedScope::from_process(true)
+        .map_err(|e| e.to_string())?;
+    scope
+        .ensure_config_edit(before, after)
+        .map_err(|e| e.to_string())
+}
+
+/// Effective config for native display reads: the raw profile
+/// config with the managed overlay applied (lenient scope — an
+/// unreadable admin file reads as no scope on display paths).
+/// Unreadable user config degrades to `{}` so display never fails
+/// on a broken file.
+fn read_display_config(home: &std::path::Path) -> serde_json::Value {
+    let raw = read_profile_config_value(home).unwrap_or(serde_json::json!({}));
+    let Ok(scope) = hermes_config::managed_scope::ManagedScope::from_process(false) else {
+        return raw;
+    };
+    let process = |name: &str| std::env::var(name).ok();
+    scope.apply(&raw, &process)
+}
+
 /// Read-modify-write the profile config under the shared write
 /// lock: `patch` mutates the freshly re-read document, which is
 /// then emitted and atomically written back. Unknown keys the
@@ -10362,10 +10392,12 @@ pub(crate) fn try_update_profile_config<T>(
 ) -> Result<T, String> {
     let _lock = config_write_lock(home)?;
     let mut root = read_profile_config_value(home)?;
+    let before = root.clone();
     let result = match patch(&mut root)? {
         ConfigEdit::Write(result) => result,
         ConfigEdit::Unchanged(result) => return Ok(result),
     };
+    ensure_config_edit_unmanaged(&before, &root)?;
     let emitted = hermes_yaml::emit_yaml(&root)
         .map_err(|e| format!("cannot emit {}: {e}", home.join("config.yaml").display()))?;
     let config_path = home.join("config.yaml");
@@ -25381,6 +25413,39 @@ mod tests {
     /// Prints measured numbers (rule 2.3) and bounds them with
     /// generous headroom so slow CI does not flake; tighten only
     /// with fresh measurements, never by guessing.
+    #[test]
+    fn tui_managed_config_only_locks_owned_leaf() {
+        // E3 RED: sibling edits through the shared updater pass; edits
+        // to the locked leaf refuse with the file otherwise unchanged.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profile");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        std::fs::write(
+            home.join("config.yaml"),
+            "e3tui:\n  locked: old\n  free: old\n",
+        )
+        .expect("seed");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).expect("mkdir");
+        std::fs::write(managed.join("config.yaml"), "e3tui:\n  locked: admin\n").expect("seed");
+        let (_lock, _env) = crate::ManagedEnvGuard::set(&managed);
+
+        try_update_profile_config(&home, |root| {
+            root["e3tui"]["free"] = serde_json::json!("new");
+            Ok(ConfigEdit::Write(()))
+        })
+        .expect("sibling passes");
+        let err = try_update_profile_config(&home, |root| {
+            root["e3tui"]["locked"] = serde_json::json!("evil");
+            Ok(ConfigEdit::Write(()))
+        })
+        .expect_err("locked leaf refuses");
+        assert!(err.contains("e3tui.locked"), "{err}");
+        let after = std::fs::read_to_string(home.join("config.yaml")).expect("read");
+        assert!(after.contains("new"), "{after}");
+        assert!(!after.contains("evil"), "{after}");
+    }
+
     #[test]
     fn typed_line_insert_and_render_cost_harness() {
         use std::time::Instant;
