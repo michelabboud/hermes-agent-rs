@@ -346,9 +346,13 @@ impl DaemonCronTurnPort {
             set_pair(&mut pairs, "HERMES_LLM_MODEL", &model);
         }
         let snapshot = ProcessEnvSnapshot::from_vars(pairs);
+        // The reasoning pin rides the profile-confined secrets, not
+        // the process environment: turn assembly reads it from the
+        // private pin before profile config.
         ProfileSecrets::load(&snapshot, &info.home, python_root)
             .with_provider_pin(native_provider)
             .with_base_url_pin(overrides.base_url.as_deref())
+            .with_reasoning_effort_pin(overrides.reasoning_effort.as_deref())
     }
 
     /// Refusal for a home outside the trusted enumeration: the
@@ -431,12 +435,7 @@ impl CronTurnPort for DaemonCronTurnPort {
             return Err(Self::untrusted_refusal(home));
         };
         let secrets = self.pinned_secrets(&info, overrides);
-        // The job's own reasoning pin wins over the profile
-        // default; an invalid stored pin was already warned about
-        // by the scheduler and resolves to no pin here.
-        let effort =
-            hermes_agent::turn_factory::resolve_cron_effort_pin(&overrides.reasoning_effort);
-        hermes_agent::turn_factory::run_cron_turn_with_effort(
+        hermes_agent::turn_factory::run_cron_turn(
             &info.home,
             &info.name,
             info.python_root.as_deref(),
@@ -444,7 +443,6 @@ impl CronTurnPort for DaemonCronTurnPort {
             &info.skills_roots(),
             session_id,
             prompt,
-            effort.as_deref(),
         )
         .await
     }
@@ -1397,13 +1395,13 @@ mod tests {
             model: None,
             provider: Some("deepseek".to_owned()),
             base_url: None,
-            reasoning_effort: Ok(None),
+            reasoning_effort: None,
         };
         let model_pin = CronTurnOverrides {
             model: Some("pinned-model".to_owned()),
             provider: None,
             base_url: None,
-            reasoning_effort: Ok(None),
+            reasoning_effort: None,
         };
 
         for pin in [&provider_only, &model_pin] {
@@ -1454,7 +1452,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("openai".to_owned()),
                 base_url: Some("https://proxy.example.test/v1".to_owned()),
-                reasoning_effort: Ok(None),
+                reasoning_effort: None,
             },
         );
         // The stored model id is sent as it is; env model loses to the pin.
@@ -1478,7 +1476,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("anthropic".to_owned()),
                 base_url: None,
-                reasoning_effort: Ok(None),
+                reasoning_effort: None,
             },
         );
         let refusal = hermes_agent::turn_factory::cron_preflight(root, None, &anthropic)
@@ -1502,7 +1500,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("anthropic".to_owned()),
                 base_url: Some(base_url.to_owned()),
-                reasoning_effort: Ok(None),
+                reasoning_effort: None,
             },
         );
         assert_eq!(
@@ -1522,7 +1520,7 @@ mod tests {
                 model: Some("pinned-model".to_owned()),
                 provider: Some("deepseek".to_owned()),
                 base_url: None,
-                reasoning_effort: Ok(None),
+                reasoning_effort: None,
             },
         );
         assert_eq!(
@@ -1537,7 +1535,7 @@ mod tests {
                 model: Some("anthropic/claude-x".to_owned()),
                 provider: Some("openai".to_owned()),
                 base_url: None,
-                reasoning_effort: Ok(None),
+                reasoning_effort: None,
             },
         );
         assert_eq!(slugged.get("HERMES_LLM_MODEL"), Some("anthropic/claude-x"));
@@ -1545,5 +1543,44 @@ mod tests {
         // Unpinned resolution is unchanged (env model wins).
         let base = info.secrets(&port.env_snapshot);
         assert_eq!(base.get("HERMES_LLM_MODEL"), Some("env-model"));
+
+        // A reasoning-only override attaches the pin without
+        // touching model/endpoint resolution.
+        let effort_only = port.pinned_secrets(
+            &info,
+            &CronTurnOverrides {
+                model: None,
+                provider: None,
+                base_url: None,
+                reasoning_effort: Some("low".to_owned()),
+            },
+        );
+        assert_eq!(effort_only.reasoning_effort_pin(), Some("low"));
+        assert_eq!(effort_only.get("HERMES_LLM_MODEL"), Some("env-model"));
+        assert_eq!(effort_only.get("HERMES_LLM_BASE_URL"), None);
+
+        // An unpinned adjacent profile carries no pin and keeps
+        // its own file layer.
+        let neighbor_home = dir.path().join("neighbor");
+        std::fs::create_dir_all(&neighbor_home).expect("neighbor home");
+        std::fs::write(neighbor_home.join(".env"), "OPENAI_API_KEY=neighbor-key\n")
+            .expect("neighbor env");
+        let neighbor = ProfileInfo {
+            name: "neighbor".to_owned(),
+            home: neighbor_home,
+            root: root.to_path_buf(),
+            python_root: None,
+        };
+        let neighbor_secrets = port.pinned_secrets(
+            &neighbor,
+            &CronTurnOverrides {
+                model: None,
+                provider: None,
+                base_url: None,
+                reasoning_effort: None,
+            },
+        );
+        assert_eq!(neighbor_secrets.reasoning_effort_pin(), None);
+        assert_eq!(neighbor_secrets.get("OPENAI_API_KEY"), Some("neighbor-key"));
     }
 }

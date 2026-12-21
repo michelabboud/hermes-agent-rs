@@ -2139,15 +2139,6 @@ impl AgentCronRunner {
         }
         let session_id = format!("cron-{}-{}", claim.job.id, claim.attempt_id);
         let overrides = claim.job.turn_overrides();
-        // Invalid stored effort pins (written before validation)
-        // warn once here, where the job id is at hand; the turn
-        // path ignores the pin and keeps the profile default.
-        if let Err(e) = &overrides.reasoning_effort {
-            eprintln!(
-                "hermes-agent cron: job '{}': invalid stored reasoning_effort ({e}) — ignoring the pin",
-                claim.job.id
-            );
-        }
         let turn = self
             .run_turn_guarded(
                 home,

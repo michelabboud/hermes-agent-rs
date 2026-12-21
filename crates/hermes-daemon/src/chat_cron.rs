@@ -984,13 +984,13 @@ mod tests {
             model: None,
             provider: None,
             base_url: None,
-            reasoning_effort: Ok(None),
+            reasoning_effort: None,
         };
         let pinned = CronTurnOverrides {
             model: Some("gpt-pinned".to_owned()),
             provider: Some("openai".to_owned()),
             base_url: None,
-            reasoning_effort: Ok(None),
+            reasoning_effort: None,
         };
 
         for pins in [&unpinned, &pinned] {

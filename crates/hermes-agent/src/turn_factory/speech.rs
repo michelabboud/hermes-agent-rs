@@ -1519,6 +1519,7 @@ mod tests {
                 .collect(),
             provider_pin: None,
             base_url_pin: None,
+            reasoning_effort_pin: None,
         }
     }
 
