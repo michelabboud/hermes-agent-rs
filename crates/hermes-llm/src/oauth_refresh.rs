@@ -514,7 +514,12 @@ fn parse_refresh_reply(value: &Value) -> Result<RefreshReply, RefreshError> {
             .map(Value::String)
             .unwrap_or(Value::String("Bearer".to_owned())),
     );
-    for key in ["id_token", "expires_in"] {
+    for key in [
+        "id_token",
+        "expires_in",
+        "scope",
+        "refresh_token_expires_in",
+    ] {
         if let Some(present) = value.get(key).filter(|found| !found.is_null()) {
             fields.insert(key.to_owned(), present.clone());
         }
