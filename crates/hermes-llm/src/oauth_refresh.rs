@@ -85,6 +85,19 @@ const XAI_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 /// than posting (optional trailing slash).
 const XAI_RETIRED_TOKEN_PATH: &str = "/oauth/token";
 
+/// Validate one xAI endpoint URL under the exact P2 origin
+/// rules (HTTPS, strict 443, apex `x.ai` or `.x.ai`, no
+/// userinfo/backslash/fragment) and refuse the retired token
+/// path. Device flows (06-P3b) apply this to live discovery
+/// documents, where there is no older cache to rediscover.
+pub fn validate_xai_endpoint(url: &str) -> Result<(), RefreshError> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| RefreshError::Endpoint)?;
+    if !xai_origin_ok(&parsed, url) || is_xai_retired_endpoint(&parsed) {
+        return Err(RefreshError::Endpoint);
+    }
+    Ok(())
+}
+
 /// Refresh one xAI grant, discovering the token endpoint when
 /// the cached one is missing, unparseable, or retired. An
 /// off-origin cached endpoint is rejected before any request.

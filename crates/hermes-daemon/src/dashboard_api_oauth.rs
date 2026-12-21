@@ -936,7 +936,6 @@ const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_co
 /// Nous Portal constants (`auth_constants.py`; scope is
 /// `nous_install_scope`: inference invoke plus cloud agents).
 const NOUS_PORTAL_URL: &str = "https://portal.nousresearch.com";
-const NOUS_INFERENCE_URL: &str = "https://inference-api.nousresearch.com/v1";
 const NOUS_CLIENT_ID: &str = "hermes-cli";
 const NOUS_SCOPE: &str = "inference:invoke cloud_agents:manage";
 
@@ -1700,7 +1699,10 @@ async fn submit_anthropic_pkce_with(
 // ---- provider HTTP (device-code endpoints) -----------------------------------
 
 fn oauth_http_client(timeout_s: u64) -> Result<reqwest::Client, String> {
+    // Redirects stay disabled: a vendor response that redirects
+    // a credential-bearing request is an error, never followed.
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_s))
         .build()
         .map_err(|e| e.to_string())
@@ -1862,29 +1864,22 @@ async fn poll_device_token_generic(
             }
             "expired_token" => return Err(PollError::Expired { unavailable: 0 }),
             _ => {
-                let description = payload
-                    .get("error_description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if error_code.is_empty() {
-                            text.trim().to_owned()
-                        } else {
-                            error_code.clone()
-                        }
-                    });
-                let message = if error_prefix.is_empty() {
-                    format!("{error_code}: {description}")
+                // Known OAuth reason codes and numeric status
+                // only: arbitrary vendor error payloads
+                // (descriptions, bodies) never reach status or
+                // error JSON.
+                let code = if error_code.is_empty() {
+                    "oauth_error".to_owned()
                 } else {
-                    format!("{error_prefix}{description}")
+                    error_code
+                };
+                let message = if error_prefix.is_empty() {
+                    format!("{code} (HTTP {status})")
+                } else {
+                    format!("{error_prefix}{code} (HTTP {status})")
                 };
                 return Err(PollError::Failed {
-                    reason: if error_code.is_empty() {
-                        "oauth_error".to_owned()
-                    } else {
-                        error_code
-                    },
+                    reason: code,
                     message,
                 });
             }
@@ -2117,6 +2112,32 @@ async fn minimax_request_user_code(
 
 /// xAI OIDC discovery (`_xai_oauth_discovery`): endpoints must be
 /// present https URLs (host pinning is a documented divergence).
+/// Fixed refusal for untrusted xAI discovery endpoints (never
+/// echoes the suspect URL).
+const XAI_DISCOVERY_REFUSAL: &str = "xAI OIDC discovery response carried an untrusted endpoint.";
+
+fn validate_xai_endpoint(url: &str) -> Result<(), String> {
+    hermes_llm::oauth_refresh::validate_xai_endpoint(url)
+        .map_err(|_| XAI_DISCOVERY_REFUSAL.to_owned())
+}
+
+/// Validate one xAI discovery document's endpoints under P2's
+/// exact origin rules (pure: fixtures never touch the network).
+/// Returns `(authorization_endpoint, token_endpoint)`; refusals
+/// use a fixed message that never echoes the suspect URL.
+fn validate_xai_discovery_doc(payload: &Value) -> Result<(String, String), String> {
+    let authorization = json_str(payload, "authorization_endpoint")
+        .unwrap_or("")
+        .trim();
+    let token = json_str(payload, "token_endpoint").unwrap_or("").trim();
+    if authorization.is_empty() || token.is_empty() {
+        return Err(XAI_DISCOVERY_REFUSAL.to_owned());
+    }
+    validate_xai_endpoint(authorization)?;
+    validate_xai_endpoint(token)?;
+    Ok((authorization.to_owned(), token.to_owned()))
+}
+
 async fn xai_discovery(client: &reqwest::Client) -> Result<Value, String> {
     let url = format!("{XAI_ISSUER}/.well-known/openid-configuration");
     let resp = client
@@ -2130,17 +2151,7 @@ async fn xai_discovery(client: &reqwest::Client) -> Result<Value, String> {
         return Err(format!("xAI OIDC discovery returned status {status}."));
     }
     let payload = resp_json_value(resp).await?;
-    let authorization = json_str(&payload, "authorization_endpoint")
-        .unwrap_or("")
-        .trim();
-    let token = json_str(&payload, "token_endpoint").unwrap_or("").trim();
-    if authorization.is_empty()
-        || token.is_empty()
-        || !authorization.starts_with("https://")
-        || !token.starts_with("https://")
-    {
-        return Err("xAI OIDC discovery response was missing required endpoints.".to_owned());
-    }
+    let (authorization, token) = validate_xai_discovery_doc(&payload)?;
     Ok(json!({
         "authorization_endpoint": authorization,
         "token_endpoint": token,
@@ -2717,11 +2728,13 @@ async fn nous_worker(
     // Simplified allowlist (Python validates against known Nous
     // hosts): accept an https inference URL from the token response,
     // else the registry default.
-    let inference_url = json_str(&payload, "inference_base_url")
-        .map(str::trim)
-        .filter(|u| u.starts_with("https://") && u.len() > "https://".len())
-        .map(|u| u.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| NOUS_INFERENCE_URL.to_owned());
+    // P3's strict literal match: initial login and refresh
+    // use the same two trusted inference origins; anything
+    // else heals to the paid base. Operator portal config stays
+    // independent of vendor response fields.
+    let inference_url =
+        hermes_llm::oauth_refresh::nous_inference_base(json_str(&payload, "inference_base_url"))
+            .to_owned();
     let refresh_expires_at = payload
         .get("refresh_token_expires_in")
         .and_then(json_i64)
@@ -4863,6 +4876,123 @@ mod tests {
             "{auth_url}"
         );
         assert!(auth_url.contains("user%3Ainference"), "{auth_url}");
+    }
+
+    #[tokio::test]
+    async fn dashboard_device_grants_refuse_untrusted_provenance() {
+        // Foreign discovery endpoints refuse with a fixed
+        // message that never echoes the suspect URL.
+        let foreign = serde_json::json!({
+            "authorization_endpoint": "https://auth.x.ai.evil.example.com/authorize",
+            "token_endpoint": "https://auth.x.ai/oauth2/token",
+        });
+        let err = validate_xai_discovery_doc(&foreign).expect_err("foreign auth endpoint");
+        assert!(!err.contains("evil.example.com"), "{err}");
+        let foreign_token = serde_json::json!({
+            "authorization_endpoint": "https://auth.x.ai/oauth2/authorize",
+            "token_endpoint": "https://token.evil.example.com/token",
+        });
+        let err = validate_xai_discovery_doc(&foreign_token).expect_err("foreign token endpoint");
+        assert!(!err.contains("evil.example.com"), "{err}");
+        let (auth, token) = validate_xai_discovery_doc(&serde_json::json!({
+            "authorization_endpoint": "https://auth.x.ai/oauth2/authorize",
+            "token_endpoint": "https://auth.x.ai/oauth2/token",
+        }))
+        .expect("canonical discovery validates");
+        assert_eq!(auth, "https://auth.x.ai/oauth2/authorize");
+        assert_eq!(token, "https://auth.x.ai/oauth2/token");
+        // A foreign Nous inference URL heals to the paid base.
+        assert_eq!(
+            hermes_llm::oauth_refresh::nous_inference_base(Some(
+                "https://inference.evil.example.com/v1"
+            )),
+            "https://inference-api.nousresearch.com/v1"
+        );
+        // A redirecting token URL never observes a second
+        // request, and vendor error payloads stay out of
+        // status/error JSON.
+        use std::sync::atomic::AtomicUsize;
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let hits = second_hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/token",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(reqwest::header::LOCATION.as_str(), "/second")],
+                        "",
+                    )
+                }),
+            )
+            .route(
+                "/second",
+                axum::routing::post(move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "access_token": "nope" }))
+                    }
+                }),
+            )
+            .route(
+                "/opaque",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": "MARKER-opaque-vendor-detail",
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = oauth_http_client(5).expect("client");
+        let cancelled = AtomicBool::new(false);
+        let form: [(&str, &str); 2] = [("grant_type", "refresh_token"), ("x", "y")];
+        let redirect = poll_device_token_generic(
+            &client,
+            &format!("{base}/token"),
+            &form,
+            5,
+            1,
+            &cancelled,
+            "non-json",
+            "",
+        )
+        .await;
+        assert!(
+            matches!(redirect, Err(PollError::Failed { .. })),
+            "redirect errors"
+        );
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0, "never followed");
+        match poll_device_token_generic(
+            &client,
+            &format!("{base}/opaque"),
+            &form,
+            5,
+            1,
+            &cancelled,
+            "non-json",
+            "",
+        )
+        .await
+        {
+            Err(PollError::Failed { reason, message }) => {
+                assert_eq!(reason, "invalid_grant");
+                assert!(message.contains("invalid_grant"), "{message}");
+                assert!(message.contains("400"), "{message}");
+                assert!(
+                    !message.contains("MARKER-opaque-vendor-detail"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected failed poll, got {}", other.is_ok()),
+        }
+        server.abort();
     }
 
     #[tokio::test]
