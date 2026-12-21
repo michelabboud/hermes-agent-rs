@@ -15,7 +15,7 @@
 //! Profile scoping mirrors Python: no `?profile=` means the daemon's
 //! own (default) profile; names are validated with `hermes-home`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,6 +50,77 @@ pub(crate) fn bad(detail: impl Into<String>) -> Response {
 
 fn not_found(detail: impl Into<String>) -> Response {
     err(StatusCode::NOT_FOUND, detail)
+}
+
+fn forbidden(detail: impl Into<String>) -> Response {
+    err(StatusCode::FORBIDDEN, detail)
+}
+
+/// Administrator-managed scope for settings enforcement (plan 09 E4).
+type ManagedScope = hermes_config::managed_scope::ManagedScope;
+
+/// Marker printed in place of a managed value in API display.
+const MANAGED_VALUE_MASK: &str = "[managed]";
+
+/// 403 for a managed config write (API envelope; names the key but
+/// never admin values or filesystem paths).
+fn managed_config_refusal(key: &str) -> Response {
+    forbidden(format!(
+        "Cannot change '{key}': it is managed by your administrator and cannot be changed."
+    ))
+}
+
+/// 403 for a managed env write or reveal (same envelope rules).
+fn managed_env_refusal(action: &str, key: &str) -> Response {
+    forbidden(format!(
+        "Cannot {action} {key}: it is managed by your administrator and cannot be changed."
+    ))
+}
+
+/// Mask managed leaves in an effective subtree for API display: a
+/// locked path masks whatever value sits there; objects recurse per
+/// child; everything else passes through. `prefix` is the subtree's
+/// dotted path.
+fn mask_managed_leaves(value: &Value, locks: &BTreeSet<String>, prefix: &str) -> Value {
+    if !prefix.is_empty() && locks.contains(prefix) {
+        return Value::String(MANAGED_VALUE_MASK.to_owned());
+    }
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, child)| {
+                    let path = if prefix.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    (key.clone(), mask_managed_leaves(child, locks, &path))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Dotted leaf paths a config PUT patch would write (arrays and
+/// empty objects are leaves). A parent object flattens to its
+/// leaves, so a parent update refuses only when it would touch a
+/// managed child.
+fn requested_patch_paths(patch: &Value, prefix: &str, out: &mut Vec<String>) {
+    if let Value::Object(map) = patch {
+        for (key, child) in map {
+            let dotted = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            requested_patch_paths(child, &dotted, out);
+        }
+        return;
+    }
+    if !prefix.is_empty() {
+        out.push(prefix.to_owned());
+    }
 }
 
 fn conflict(detail: impl Into<String>) -> Response {
@@ -289,13 +360,25 @@ pub(crate) fn read_config_file(home: &Path) -> ApiResult<Value> {
     }
 }
 
-/// Merged config via the owning config crate (defaults < profile).
-fn merged_config(home: &Path) -> ApiResult<Value> {
+/// Merged config via the owning config crate (defaults < profile),
+/// then the explicit managed overlay. `None` scope = user merge
+/// only. Callers pass a discovered scope (production) or an injected
+/// one (tests); the store itself stays scope-less so discovery
+/// happens exactly once per call.
+fn merged_config_with_scope(home: &Path, managed: Option<&ManagedScope>) -> ApiResult<Value> {
     use hermes_config::ConfigStore as _;
-    let store = hermes_config::FileConfigStore::new(json!({}), config_path_of(home));
-    store
+    let store =
+        hermes_config::FileConfigStore::new(json!({}), config_path_of(home)).with_managed_dir(None);
+    let user_merged = store
         .load_merged()
-        .map_err(|e| server_err(format!("config load: {e}")))
+        .map_err(|e| server_err(format!("config load: {e}")))?;
+    match managed {
+        Some(scope) => {
+            let process = |name: &str| std::env::var(name).ok();
+            Ok(scope.apply(&user_merged, &process))
+        }
+        None => Ok(user_merged),
+    }
 }
 
 fn strip_internal(value: &Value) -> Value {
@@ -876,6 +959,15 @@ fn clone_profile_from_default(
 // ---- config ----------------------------------------------------------------
 
 pub async fn get_config(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let scope = ManagedScope::from_process(false).ok();
+    get_config_with_scope(State(state), uri, scope.as_ref()).await
+}
+
+async fn get_config_with_scope(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    managed: Option<&ManagedScope>,
+) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
         Ok(home) => home,
@@ -883,7 +975,7 @@ pub async fn get_config(State(state): State<DashboardState>, uri: axum::http::Ur
     };
     let include_defaults = !uri.query().unwrap_or("").contains("include_defaults=false");
     let value = if include_defaults {
-        match merged_config(&home) {
+        match merged_config_with_scope(&home, managed) {
             Ok(v) => v,
             Err(e) => return e,
         }
@@ -893,13 +985,32 @@ pub async fn get_config(State(state): State<DashboardState>, uri: axum::http::Ur
             Err(e) => return e,
         }
     };
-    Json(strip_internal(&value)).into_response()
+    let masked = match managed {
+        Some(scope) => mask_managed_leaves(&value, &scope.locked_config_paths(), ""),
+        None => value,
+    };
+    Json(strip_internal(&masked)).into_response()
 }
 
 pub async fn put_config(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
     Json(body): Json<Value>,
+) -> Response {
+    let scope = match ManagedScope::from_process(true) {
+        Ok(scope) => scope,
+        Err(_) => {
+            return server_err("managed policy unavailable; refusing the write");
+        }
+    };
+    put_config_with_scope(State(state), uri, Json(body), Some(&scope)).await
+}
+
+async fn put_config_with_scope(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+    managed: Option<&ManagedScope>,
 ) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
@@ -910,6 +1021,29 @@ pub async fn put_config(
         Value::Object(map) => Value::Object(map),
         _ => return bad("config body must be a JSON object"),
     };
+    // Requested-path check before the lock: `_unset` entries plus the
+    // patch's leaf paths (a parent refuses only through a managed child).
+    if let Some(scope) = managed {
+        let mut requested = Vec::new();
+        if let Some(unset) = patch.get("_unset").and_then(Value::as_array) {
+            requested.extend(
+                unset
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned),
+            );
+        }
+        let mut leaf_patch = patch.clone();
+        if let Value::Object(map) = &mut leaf_patch {
+            map.remove("_unset");
+        }
+        requested_patch_paths(&leaf_patch, "", &mut requested);
+        for path in &requested {
+            if scope.is_path_locked(path) {
+                return managed_config_refusal(path);
+            }
+        }
+    }
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
     let _lock = match lock_profile_config(&home) {
@@ -934,10 +1068,27 @@ pub async fn put_config(
         }
     }
     let merged = hermes_config::deep_merge(&current, &patch);
+    // Raw before/after candidate check inside the lock: refuses diffs
+    // the requested-path pass cannot see (type changes, whole-subtree
+    // moves).
+    if let Some(scope) = managed
+        && let Err(e) = scope.ensure_config_edit(&current, &merged)
+    {
+        match e {
+            hermes_config::ConfigError::ManagedLocked { key, .. } => {
+                return managed_config_refusal(&key);
+            }
+            other => return server_err(other.to_string()),
+        }
+    }
     if let Err(e) = write_config_file_locked(&home, &merged) {
         return e;
     }
-    Json(strip_internal(&merged)).into_response()
+    let masked = match managed {
+        Some(scope) => mask_managed_leaves(&merged, &scope.locked_config_paths(), ""),
+        None => merged,
+    };
+    Json(strip_internal(&masked)).into_response()
 }
 
 /// `GET /api/config/defaults` — upstream `get_defaults`
@@ -2396,6 +2547,21 @@ pub async fn put_env(
     uri: axum::http::Uri,
     Json(body): Json<Value>,
 ) -> Response {
+    let scope = match ManagedScope::from_process(true) {
+        Ok(scope) => scope,
+        Err(_) => {
+            return server_err("managed policy unavailable; refusing the write");
+        }
+    };
+    put_env_with_scope(State(state), uri, Json(body), Some(&scope)).await
+}
+
+async fn put_env_with_scope(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+    managed: Option<&ManagedScope>,
+) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
         Ok(home) => home,
@@ -2423,6 +2589,13 @@ pub async fn put_env(
     } else {
         return bad("env body must be an object or {key, value}");
     };
+    if let Some(scope) = managed {
+        for (key, _) in &updates {
+            if scope.env().contains_key(key) {
+                return managed_env_refusal("set", key);
+            }
+        }
+    }
     // Hold the shared config flock across re-read, merge, and
     // write so a concurrent writer's edits merge, not clobber.
     let _lock = match lock_profile_config(&home) {
@@ -2447,6 +2620,20 @@ pub async fn put_env(
 }
 
 pub async fn delete_env(State(state): State<DashboardState>, uri: axum::http::Uri) -> Response {
+    let scope = match ManagedScope::from_process(true) {
+        Ok(scope) => scope,
+        Err(_) => {
+            return server_err("managed policy unavailable; refusing the write");
+        }
+    };
+    delete_env_with_scope(State(state), uri, Some(&scope)).await
+}
+
+async fn delete_env_with_scope(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    managed: Option<&ManagedScope>,
+) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
         Ok(home) => home,
@@ -2461,6 +2648,11 @@ pub async fn delete_env(State(state): State<DashboardState>, uri: axum::http::Ur
     let Some(key) = key else {
         return bad("missing key");
     };
+    if let Some(scope) = managed
+        && scope.env().contains_key(&key)
+    {
+        return managed_env_refusal("delete", &key);
+    }
     // Hold the shared config flock across re-read and write so a
     // concurrent writer's edits merge, not clobber.
     let _lock = match lock_profile_config(&home) {
@@ -2480,6 +2672,16 @@ pub async fn reveal_env(
     uri: axum::http::Uri,
     Json(body): Json<Value>,
 ) -> Response {
+    let scope = ManagedScope::from_process(false).ok();
+    reveal_env_with_scope(State(state), uri, Json(body), scope.as_ref()).await
+}
+
+async fn reveal_env_with_scope(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+    managed: Option<&ManagedScope>,
+) -> Response {
     let query = parse_query(uri.query().unwrap_or(""));
     let home = match profile_home(&state, query.profile.as_deref()) {
         Ok(home) => home,
@@ -2488,6 +2690,13 @@ pub async fn reveal_env(
     let Some(key) = body.get("key").and_then(Value::as_str) else {
         return bad("missing key");
     };
+    // Managed keys never reveal — not even a profile-file shadow of
+    // the same name. Managed env values stay confined to runtime uses.
+    if let Some(scope) = managed
+        && scope.env().contains_key(key)
+    {
+        return managed_env_refusal("reveal", key);
+    }
     let values = read_env_file(&home);
     match values.get(key) {
         Some(value) => Json(json!({ "key": key, "value": value })).into_response(),
@@ -5713,6 +5922,169 @@ mod tests {
             body_json(get_model_info(State(state.clone()), uri("/api/model/info")).await).await;
         assert_eq!(info["model"], "gpt-x");
         assert_eq!(info["provider"], "openai");
+    }
+
+    #[tokio::test]
+    async fn managed_config_put_rejects_locked_child() {
+        // E4 RED: an unrelated sibling PUT succeeds, then a PUT with
+        // `_unset` over the parent of a managed child 403s with the
+        // raw data preserved. Scope injects through the helper.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "sibling: 0\nvictim:\n  child: zz-user-9\n  other: keep\n",
+        )
+        .expect("seed");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).expect("mkdir");
+        std::fs::write(
+            managed.join("config.yaml"),
+            "victim:\n  child: zz-admin-9\n",
+        )
+        .expect("scope");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(&managed, false).expect("load");
+        let state = test_state(dir.path());
+
+        let ok = put_config_with_scope(
+            State(state.clone()),
+            uri("/api/config"),
+            Json(json!({ "sibling": 1 })),
+            Some(&scope),
+        )
+        .await;
+        assert!(ok.status().is_success(), "sibling PUT must succeed");
+
+        let refused = put_config_with_scope(
+            State(state.clone()),
+            uri("/api/config"),
+            Json(json!({ "_unset": ["victim"] })),
+            Some(&scope),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = body_json(refused).await;
+        assert_eq!(body["error"], "api_error");
+        assert!(
+            body["detail"].as_str().unwrap_or("").contains("victim"),
+            "{body}"
+        );
+        assert!(
+            !body.to_string().contains("zz-admin-9") && !body.to_string().contains("zz-user-9"),
+            "no values in refusal: {body}"
+        );
+        let raw = std::fs::read_to_string(dir.path().join("config.yaml")).expect("read");
+        assert!(
+            raw.contains("child: zz-user-9") && raw.contains("sibling: 1"),
+            "{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_config_get_masks_leaves() {
+        // E4: effective GET overlays + masks, raw GET masks leaf
+        // locations, and the PUT response masks — never admin values.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "sibling: user\nvictim:\n  child: user-val\n",
+        )
+        .expect("seed");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).expect("mkdir");
+        std::fs::write(managed.join("config.yaml"), "victim:\n  child: zz-mask-9\n")
+            .expect("scope");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(&managed, false).expect("load");
+        let state = test_state(dir.path());
+
+        let effective = body_json(
+            get_config_with_scope(State(state.clone()), uri("/api/config"), Some(&scope)).await,
+        )
+        .await;
+        assert_eq!(effective["victim"]["child"], "[managed]");
+        assert_eq!(effective["sibling"], "user");
+
+        let raw = body_json(
+            get_config_with_scope(
+                State(state.clone()),
+                uri("/api/config?include_defaults=false"),
+                Some(&scope),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(raw["victim"]["child"], "[managed]");
+
+        let put = body_json(
+            put_config_with_scope(
+                State(state.clone()),
+                uri("/api/config"),
+                Json(json!({ "sibling": "user2" })),
+                Some(&scope),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(put["victim"]["child"], "[managed]");
+        assert_eq!(put["sibling"], "user2");
+        assert!(!put.to_string().contains("zz-mask-9"));
+    }
+
+    #[tokio::test]
+    async fn managed_env_secret_is_never_revealed() {
+        // E4 RED: put/delete/reveal of a managed env key 403 with the
+        // sentinel absent from every body; the profile file is untouched.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(".env"),
+            "E4_SENTINEL=profile-shadow\nE4_FREE=1\n",
+        )
+        .expect("seed");
+        let before = std::fs::read(dir.path().join(".env")).expect("read");
+        let managed = dir.path().join("managed");
+        std::fs::create_dir(&managed).expect("mkdir");
+        std::fs::write(managed.join(".env"), "E4_SENTINEL=managed-sentinel-value\n")
+            .expect("scope");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(&managed, false).expect("load");
+        let state = test_state(dir.path());
+
+        let put = put_env_with_scope(
+            State(state.clone()),
+            uri("/api/env"),
+            Json(json!({ "key": "E4_SENTINEL", "value": "x" })),
+            Some(&scope),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::FORBIDDEN);
+        assert!(!body_json(put).await.to_string().contains("sentinel"));
+
+        let delete = delete_env_with_scope(
+            State(state.clone()),
+            uri("/api/env?key=E4_SENTINEL"),
+            Some(&scope),
+        )
+        .await;
+        assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+        assert!(!body_json(delete).await.to_string().contains("sentinel"));
+
+        let reveal = reveal_env_with_scope(
+            State(state.clone()),
+            uri("/api/env/reveal"),
+            Json(json!({ "key": "E4_SENTINEL" })),
+            Some(&scope),
+        )
+        .await;
+        assert_eq!(reveal.status(), StatusCode::FORBIDDEN);
+        let body = body_json(reveal).await;
+        assert!(!body.to_string().contains("sentinel"), "{body}");
+        assert!(!body.to_string().contains("profile-shadow"), "{body}");
+
+        assert_eq!(
+            std::fs::read(dir.path().join(".env")).expect("read"),
+            before
+        );
     }
 
     fn schema_options(body: &Value, field: &str) -> Vec<String> {
