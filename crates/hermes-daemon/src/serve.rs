@@ -2434,6 +2434,17 @@ async fn serve_listening(
     let binds = listen.addrs()?;
     binds.validate_loopback()?;
 
+    // Dashboard auth resolves before ownership: invalid or
+    // incomplete configured auth refuses listening here. Until D5
+    // guards every route, a required gate refuses startup rather
+    // than serving gated routes unguarded.
+    let dashboard_auth = crate::dashboard_auth::load_dashboard_auth(&home)?;
+    if dashboard_auth.required() {
+        return Err(DaemonError::DashboardAuthConfig(
+            "dashboard auth is configured but route guards are not installed yet",
+        ));
+    }
+
     // Ownership: refuse a second instance before binding. The
     // PID record itself publishes only once the routes are served
     // (below), so `gateway.pid` is a readiness signal and never
@@ -2451,7 +2462,9 @@ async fn serve_listening(
     if let Some(warning) = tui_warning {
         eprintln!("{warning}");
     }
-    let state = Arc::new(RuntimeState::new(std::process::id(), home.clone()));
+    let state = Arc::new(
+        RuntimeState::new(std::process::id(), home.clone()).with_dashboard_auth(dashboard_auth),
+    );
     state.set_python_root(python_root.clone());
     state.set_env_snapshot(env.clone());
 

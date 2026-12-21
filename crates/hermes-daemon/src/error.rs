@@ -91,6 +91,12 @@ pub enum DaemonError {
         #[source]
         source: std::io::Error,
     },
+
+    /// Dashboard auth settings are invalid, incomplete, or
+    /// unreadable. Fixed literal only — never formatted config
+    /// values, which may contain raw secrets.
+    #[error("dashboard auth config: {0}")]
+    DashboardAuthConfig(&'static str),
 }
 
 /// Convenience alias used across the crate.
