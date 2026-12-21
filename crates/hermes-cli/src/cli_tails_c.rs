@@ -1859,7 +1859,9 @@ pub(crate) fn portal_info_lines(home: &Path) -> Result<Vec<String>, String> {
 // proxy — local OpenAI-compatible OAuth-aggregator proxy (upstream
 // `hermes_cli/proxy/cli.py`). `providers`/`status` report the
 // adapter set and sign-in presence over the daemon OAuth catalog;
-// `start` (the credential-attaching forwarding server) refuses.
+// `start` serves the F13 router once a provider's inference
+// credential verifies (both providers stay pre-bind gated until
+// a provider-runtime task lands: presence alone never starts it).
 // ---------------------------------------------------------------------------
 
 /// `hermes proxy` arguments.
@@ -1871,7 +1873,7 @@ pub(crate) struct ProxyArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProxyCommand {
-    /// Run the proxy in the foreground (refused here)
+    /// Run the proxy in the foreground (per-provider inference gate)
     Start {
         /// Upstream provider (nous|xai)
         #[arg(long)]
@@ -1932,11 +1934,266 @@ pub(crate) fn run_proxy_at_home(home: &Path, args: ProxyArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some(ProxyCommand::Start { .. }) => refuse(
-            "proxy",
-            "start",
-            "the local OAuth-aggregator forwarding server (attaching your Nous/xAI credentials to client requests) is not ported in this build (`proxy status` reports sign-in presence only)",
-        ),
+        Some(ProxyCommand::Start {
+            provider,
+            host,
+            port,
+        }) => {
+            let stderr = std::io::stderr();
+            let mut err = stderr.lock();
+            run_proxy_start(
+                home,
+                provider.as_deref(),
+                host.as_deref(),
+                port,
+                &mut err,
+                &proxy_provider_adapter,
+                &proxy_serve_production,
+            )
+        }
+    }
+}
+
+/// Allowlisted `/v1` paths per upstream (Python
+/// `proxy/adapters/{nous_portal,xai}.py::_ALLOWED_PATHS`).
+const NOUS_PROXY_PATHS: &[&str] = &[
+    "/chat/completions",
+    "/completions",
+    "/embeddings",
+    "/models",
+];
+const XAI_PROXY_PATHS: &[&str] = &[
+    "/responses",
+    "/chat/completions",
+    "/completions",
+    "/embeddings",
+    "/models",
+];
+
+/// Production proxy adapter shell. Presence (`authenticated`)
+/// reads the active profile only; credential resolution stays
+/// gated until a provider-runtime task supplies the inference
+/// refresh contract (plan-09 F14 `If`). It always refuses rather
+/// than attach a login-only access token to inference traffic.
+struct GatedProxyAdapter {
+    display: &'static str,
+    catalog_id: &'static str,
+    allowed: &'static [&'static str],
+    home: PathBuf,
+    gate: &'static str,
+}
+
+#[async_trait::async_trait]
+impl hermes_daemon::subscription_proxy::SubscriptionProxyPort for GatedProxyAdapter {
+    fn allowed_paths(&self) -> &[&str] {
+        self.allowed
+    }
+
+    async fn credential(
+        &self,
+        _retry_status: Option<u16>,
+    ) -> Result<hermes_daemon::subscription_proxy::ProxyCredential, String> {
+        Err(self.gate.to_owned())
+    }
+
+    fn display_name(&self) -> &str {
+        self.display
+    }
+
+    fn authenticated(&self) -> bool {
+        hermes_daemon::dashboard_api_oauth::list_providers(&self.home)
+            .iter()
+            .any(|p| p.id == self.catalog_id && p.logged_in)
+    }
+}
+
+/// Adapter shell per validated provider key. `None` is
+/// unreachable past validation; it maps to the same exit-2
+/// provider error rather than panicking.
+fn proxy_provider_adapter(
+    home: &Path,
+    key: &str,
+) -> Option<std::sync::Arc<dyn hermes_daemon::subscription_proxy::SubscriptionProxyPort>> {
+    let adapter = match key {
+        "nous" => GatedProxyAdapter {
+            display: "Nous Portal",
+            catalog_id: "nous",
+            allowed: NOUS_PROXY_PATHS,
+            home: home.to_owned(),
+            gate: "Nous Portal inference is not wired in this build yet: a provider-runtime task still owns the inference refresh contract, and sign-in presence alone never authorizes inference. Not starting the proxy. Manage the sign-in itself with `hermes auth add nous`.",
+        },
+        "xai" => GatedProxyAdapter {
+            display: "xAI Grok OAuth",
+            catalog_id: "xai-oauth",
+            allowed: XAI_PROXY_PATHS,
+            home: home.to_owned(),
+            gate: "xAI pool inference is not wired in this build yet: a provider-runtime task still owns the refresh/rotation contract, and sign-in presence alone never authorizes inference. Not starting the proxy. Manage the sign-in itself with `hermes auth add xai-oauth --type oauth`.",
+        },
+        _ => return None,
+    };
+    Some(std::sync::Arc::new(adapter))
+}
+
+/// Upstream sign-in hint per provider key (Python
+/// `proxy/cli.py::cmd_proxy_start` parity).
+fn proxy_auth_hint(key: &str) -> &'static str {
+    match key {
+        "xai" => "hermes auth add xai-oauth --type oauth",
+        _ => "hermes auth add nous",
+    }
+}
+
+/// Listening report: provider, listening URL, and lifecycle
+/// status only — never upstream detail or credential material.
+fn proxy_listening_lines(display: &str, addr: std::net::SocketAddr) -> Vec<String> {
+    let mut host = addr.ip().to_string();
+    if host.contains(':') {
+        host = format!("[{host}]");
+    }
+    vec![
+        format!("Starting Hermes proxy for {display}"),
+        format!("  Listening on:  http://{host}:{}/v1", addr.port()),
+        "Press Ctrl+C to stop.".to_owned(),
+    ]
+}
+
+/// Shared proxy port handle.
+type ProxyPort = std::sync::Arc<dyn hermes_daemon::subscription_proxy::SubscriptionProxyPort>;
+/// Adapter factory seam for `run_proxy_start` (production shells
+/// or an injected fake).
+type ProxyAdapterFactory = dyn Fn(&Path, &str) -> Option<ProxyPort> + 'static;
+/// Serve-step seam: bind, report, serve until shutdown.
+type ProxyServeFn<W> =
+    dyn Fn(&tokio::runtime::Runtime, &str, u16, ProxyPort, &mut W) -> ExitCode + 'static;
+
+/// `proxy start` core: validate, prove presence, probe one
+/// inference credential, then hand the resolved bind to `serve`.
+/// Exit 2 covers unsupported providers, non-loopback binds, and
+/// absent (or ungated) credentials; the serve step owns exit 1.
+/// The adapter factory and serve step inject so tests prove the
+/// refusal paths never bind and the serve path answers health.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_proxy_start<W: Write>(
+    home: &Path,
+    provider: Option<&str>,
+    host: Option<&str>,
+    port: Option<u16>,
+    err: &mut W,
+    make_adapter: &ProxyAdapterFactory,
+    serve: &ProxyServeFn<W>,
+) -> ExitCode {
+    use hermes_daemon::subscription_proxy as proxy;
+    let raw_provider = provider.unwrap_or("nous");
+    let key = raw_provider.trim().to_ascii_lowercase();
+    let key = if key.is_empty() { "nous" } else { key.as_str() };
+    let (display, catalog_id) = match key {
+        "nous" => ("Nous Portal", "nous"),
+        "xai" => ("xAI Grok OAuth", "xai-oauth"),
+        _ => {
+            let _ = writeln!(
+                err,
+                "Error: Unknown proxy upstream provider: '{raw_provider}'. Available: nous, xai"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let host = host.unwrap_or(proxy::DEFAULT_PROXY_HOST);
+    let host = host.trim();
+    let host = if host.is_empty() {
+        proxy::DEFAULT_PROXY_HOST
+    } else {
+        host
+    };
+    if !proxy::proxy_bind_is_loopback(host) {
+        let _ = writeln!(
+            err,
+            "proxy: --host must be a loopback address (got {host}); this build binds loopback only"
+        );
+        return ExitCode::from(2);
+    }
+    // Explicit port 0 stays ephemeral (read back after bind);
+    // Python's `or`-default maps it to 8645 by falsy accident.
+    let port = port.unwrap_or(proxy::DEFAULT_PROXY_PORT);
+    let logged_in = hermes_daemon::dashboard_api_oauth::list_providers(home)
+        .iter()
+        .any(|p| p.id == catalog_id && p.logged_in);
+    if !logged_in {
+        let _ = writeln!(
+            err,
+            "Not logged into {display}. Run `{}` first.",
+            proxy_auth_hint(key)
+        );
+        return ExitCode::from(2);
+    }
+    let adapter = match make_adapter(home, key) {
+        Some(adapter) => adapter,
+        None => {
+            let _ = writeln!(
+                err,
+                "Error: Unknown proxy upstream provider: '{raw_provider}'. Available: nous, xai"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            let _ = writeln!(err, "hermes proxy: cannot start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Fail fast on the verified contract (adapter plus upstream
+    // hint), never on the mere existence of a stored token: the
+    // gated providers refuse here, before any socket opens.
+    if let Err(message) = runtime.block_on(adapter.credential(None)) {
+        let _ = writeln!(err, "{message}");
+        return ExitCode::from(2);
+    }
+    serve(&runtime, host, port, adapter, err)
+}
+
+/// Production serve step: bind, report the bound URL, serve
+/// until Ctrl+C, report the stop. Bind failures exit 1.
+fn proxy_serve_production<W: Write>(
+    runtime: &tokio::runtime::Runtime,
+    host: &str,
+    port: u16,
+    adapter: std::sync::Arc<dyn hermes_daemon::subscription_proxy::SubscriptionProxyPort>,
+    err: &mut W,
+) -> ExitCode {
+    use hermes_daemon::subscription_proxy as proxy;
+    let listener = match runtime.block_on(proxy::bind_proxy_listener(host, port)) {
+        Ok(listener) => listener,
+        Err(proxy::ProxyBindError::RefusedNonLoopback) => {
+            let _ = writeln!(err, "proxy: refusing non-loopback bind {host}");
+            return ExitCode::from(2);
+        }
+        Err(proxy::ProxyBindError::BindFailed(e)) => {
+            let _ = writeln!(err, "proxy: failed to bind {host}:{port}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            let _ = writeln!(err, "proxy: bound listener has no address: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for line in proxy_listening_lines(adapter.display_name(), addr) {
+        let _ = writeln!(err, "{line}");
+    }
+    match runtime.block_on(proxy::serve_proxy_on_listener(listener, adapter, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })) {
+        Ok(()) => {
+            let _ = writeln!(err, "\nproxy: stopped");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(err, "proxy: serve failed: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1975,7 +2232,7 @@ pub(crate) fn proxy_status_lines(home: &Path) -> Vec<String> {
     for (key, display, catalog_id) in PROXY_ADAPTERS {
         match providers.iter().find(|p| p.id == *catalog_id) {
             Some(p) if p.logged_in => {
-                lines.push(format!("  [{key:<8}] {display} — ready"));
+                lines.push(format!("  [{key:<8}] {display} — signed in"));
             }
             Some(_) => {
                 lines.push(format!("  [{key:<8}] {display} — not logged in"));
@@ -1989,7 +2246,7 @@ pub(crate) fn proxy_status_lines(home: &Path) -> Vec<String> {
     }
     lines.push("".into());
     lines.push(
-        "The forwarding server (`hermes proxy start`) is not available in this build.".into(),
+        "`hermes proxy start` stays gated per provider until a provider-runtime task verifies inference refresh.".into(),
     );
     lines
 }
@@ -5753,14 +6010,247 @@ mod tests {
 
         write_nous_auth(home);
         let joined = proxy_status_lines(home).join("\n");
-        assert!(joined.contains("Nous Portal — ready"), "{joined}");
+        assert!(joined.contains("Nous Portal — signed in"), "{joined}");
         assert!(
-            joined.contains("forwarding server (`hermes proxy start`) is not available"),
+            joined.contains(
+                "`hermes proxy start` stays gated per provider until a provider-runtime task verifies inference refresh."
+            ),
             "{joined}"
         );
         assert!(
             !joined.contains("tok-secret"),
             "token value leaked into proxy status: {joined}"
+        );
+    }
+
+    #[test]
+    fn proxy_start_bad_bind_and_missing_auth() {
+        use std::sync::atomic::Ordering;
+        // Held ephemeral port: any bind attempt would fail with
+        // addr-in-use (exit 1), so exit 2 proves no listener opens.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("hold port");
+        let port = held.local_addr().expect("held port").port();
+        let factory_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let serve_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory_calls_moved = std::sync::Arc::clone(&factory_calls);
+        let serve_calls_moved = std::sync::Arc::clone(&serve_calls);
+        let make_adapter = move |_: &Path, _: &str| {
+            factory_calls_moved.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        let serve = move |_: &tokio::runtime::Runtime,
+                          _: &str,
+                          _: u16,
+                          _: std::sync::Arc<
+            dyn hermes_daemon::subscription_proxy::SubscriptionProxyPort,
+        >,
+                          _: &mut Vec<u8>| {
+            serve_calls_moved.fetch_add(1, Ordering::SeqCst);
+            ExitCode::FAILURE
+        };
+
+        // Unsupported provider: exit 2 with the available set.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut err = Vec::new();
+        let code = run_proxy_start(
+            dir.path(),
+            Some("bogus"),
+            None,
+            Some(port),
+            &mut err,
+            &make_adapter,
+            &serve,
+        );
+        assert_eq!(code, ExitCode::from(2));
+        let err = String::from_utf8(err).expect("utf8");
+        assert!(
+            err.contains("Unknown proxy upstream provider: 'bogus'")
+                && err.contains("Available: nous, xai"),
+            "{err}"
+        );
+
+        // Non-loopback bind with a signed-in profile: exit 2.
+        let dir = tempfile::TempDir::new().unwrap();
+        write_nous_auth(dir.path());
+        let mut err = Vec::new();
+        let code = run_proxy_start(
+            dir.path(),
+            Some("nous"),
+            Some("0.0.0.0"),
+            Some(port),
+            &mut err,
+            &make_adapter,
+            &serve,
+        );
+        assert_eq!(code, ExitCode::from(2));
+        let err = String::from_utf8(err).expect("utf8");
+        assert!(err.contains("loopback"), "{err}");
+
+        // Missing auth on a loopback bind: exit 2 with the hint.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut err = Vec::new();
+        let code = run_proxy_start(
+            dir.path(),
+            Some("nous"),
+            None,
+            Some(port),
+            &mut err,
+            &make_adapter,
+            &serve,
+        );
+        assert_eq!(code, ExitCode::from(2));
+        let err = String::from_utf8(err).expect("utf8");
+        assert!(
+            err.contains("Not logged into Nous Portal") && err.contains("hermes auth add nous"),
+            "{err}"
+        );
+
+        // xAI carries its own upstream hint.
+        let mut err = Vec::new();
+        let code = run_proxy_start(
+            dir.path(),
+            Some("xai"),
+            None,
+            Some(port),
+            &mut err,
+            &make_adapter,
+            &serve,
+        );
+        assert_eq!(code, ExitCode::from(2));
+        let err = String::from_utf8(err).expect("utf8");
+        assert!(
+            err.contains("Not logged into xAI Grok OAuth")
+                && err.contains("hermes auth add xai-oauth --type oauth"),
+            "{err}"
+        );
+
+        // Nothing above reached adapter construction or serving.
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(serve_calls.load(Ordering::SeqCst), 0);
+
+        // Signed in but inference-ungated: the production probe
+        // refuses pre-bind (exit 2), so the held port is never
+        // touched and the serve step never runs.
+        let dir = tempfile::TempDir::new().unwrap();
+        write_nous_auth(dir.path());
+        let mut err = Vec::new();
+        let code = run_proxy_start(
+            dir.path(),
+            Some("nous"),
+            None,
+            Some(port),
+            &mut err,
+            &proxy_provider_adapter,
+            &serve,
+        );
+        assert_eq!(code, ExitCode::from(2));
+        let err = String::from_utf8(err).expect("utf8");
+        assert!(
+            err.contains("provider-runtime task") && err.contains("hermes auth add nous"),
+            "{err}"
+        );
+        assert_eq!(serve_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Injected fake adapter for the serve path: serving health,
+    /// never real credentials.
+    struct FakeProxyPort;
+
+    #[async_trait::async_trait]
+    impl hermes_daemon::subscription_proxy::SubscriptionProxyPort for FakeProxyPort {
+        fn allowed_paths(&self) -> &[&str] {
+            &["/chat/completions"]
+        }
+
+        async fn credential(
+            &self,
+            _retry_status: Option<u16>,
+        ) -> Result<hermes_daemon::subscription_proxy::ProxyCredential, String> {
+            Ok(hermes_daemon::subscription_proxy::ProxyCredential::new(
+                "http://127.0.0.1:1/".to_owned(),
+                "tok-fake-proxy".to_owned(),
+            ))
+        }
+
+        fn display_name(&self) -> &str {
+            "Fake proxy upstream"
+        }
+
+        fn authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn proxy_start_port_override() {
+        use hermes_daemon::subscription_proxy as proxy;
+        let dir = tempfile::TempDir::new().unwrap();
+        write_nous_auth(dir.path());
+        // Explicit port 0 stays ephemeral (never mapped to the
+        // default): the serve closure binds it, answers health,
+        // then cancels.
+        let make_adapter = |_: &Path, _: &str| {
+            Some(std::sync::Arc::new(FakeProxyPort)
+                as std::sync::Arc<dyn proxy::SubscriptionProxyPort>)
+        };
+        let serve = |runtime: &tokio::runtime::Runtime,
+                     host: &str,
+                     port: u16,
+                     adapter: std::sync::Arc<dyn proxy::SubscriptionProxyPort>,
+                     err: &mut Vec<u8>| {
+            assert_eq!(port, 0, "explicit port override honored verbatim");
+            let listener = runtime
+                .block_on(proxy::bind_proxy_listener(host, port))
+                .expect("ephemeral bind");
+            let addr = listener.local_addr().expect("bound addr");
+            assert_ne!(addr.port(), 0, "ephemeral port assigned");
+            for line in proxy_listening_lines(adapter.display_name(), addr) {
+                use std::io::Write;
+                let _ = writeln!(err, "{line}");
+            }
+            let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+            let server = runtime.spawn(proxy::serve_proxy_on_listener(
+                listener,
+                adapter,
+                async move {
+                    let _ = cancelled.await;
+                },
+            ));
+            let response = runtime
+                .block_on(
+                    reqwest::Client::new()
+                        .get(format!("http://{addr}/health"))
+                        .send(),
+                )
+                .expect("health get")
+                .error_for_status()
+                .expect("health 200");
+            let body = runtime.block_on(response.bytes()).expect("health body");
+            let health: serde_json::Value = serde_json::from_slice(&body).expect("health json");
+            assert_eq!(health["status"], "ok");
+            assert_eq!(health["upstream"], "Fake proxy upstream");
+            drop(cancel);
+            runtime
+                .block_on(server)
+                .expect("serve join")
+                .expect("serve ok");
+            ExitCode::SUCCESS
+        };
+        let mut err = Vec::new();
+        let code = run_proxy_start(
+            dir.path(),
+            Some("nous"),
+            None,
+            Some(0),
+            &mut err,
+            &make_adapter,
+            &serve,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let err = String::from_utf8(err).expect("utf8");
+        assert!(
+            err.contains("Fake proxy upstream") && err.contains("/v1"),
+            "listening lines show provider and URL only: {err}"
         );
     }
 
@@ -6029,12 +6519,13 @@ mod tests {
     fn inline_refusals_exit_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
-        // proxy start refuses (portal login/tools and moa
-        // configure are real now; see the portal_login_*,
-        // portal_tools_*, and moa_configure_* tests. Live
-        // `portal` commands stay out of this matrix: login
-        // would start a real device-code session, and tools
-        // would fetch the live account).
+        // proxy start is wired (F14): unsigned on a default
+        // loopback bind exits 2 with the upstream hint (portal
+        // login/tools and moa configure are real now; see the
+        // portal_login_*, portal_tools_*, and moa_configure_*
+        // tests. Live `portal` commands stay out of this matrix:
+        // login would start a real device-code session, and
+        // tools would fetch the live account).
         assert_eq!(
             run_proxy_at_home(
                 home,
@@ -6046,7 +6537,7 @@ mod tests {
                     })
                 }
             ),
-            ExitCode::FAILURE
+            ExitCode::from(2)
         );
     }
 

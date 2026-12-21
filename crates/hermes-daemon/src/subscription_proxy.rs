@@ -110,6 +110,84 @@ pub fn subscription_proxy_router(port: Arc<dyn SubscriptionProxyPort>) -> Router
         .with_state(port)
 }
 
+// ---- loopback-only bind plus serve (F14) ------------------------------
+
+/// Syntactic loopback rule shared by the CLI pre-bind check: a bare
+/// loopback IP literal (brackets tolerated) or the `localhost`
+/// name. Anything with a port, path, or foreign name fails.
+pub fn proxy_bind_is_loopback(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|inside| inside.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Why a proxy bind failed. The refusal carries no values; the
+/// I/O text is operator-safe (loopback bind, no credentials).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyBindError {
+    /// Fails closed before any socket opens.
+    RefusedNonLoopback,
+    /// The loopback bind itself failed (in use, denied, ...).
+    BindFailed(String),
+}
+
+/// Bind a loopback proxy listener. `port 0` stays ephemeral and
+/// the caller reads the assigned port back. Names resolve only
+/// for `localhost`, and every resolved address must be loopback.
+pub async fn bind_proxy_listener(
+    host: &str,
+    port: u16,
+) -> Result<tokio::net::TcpListener, ProxyBindError> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if !proxy_bind_is_loopback(trimmed) {
+        return Err(ProxyBindError::RefusedNonLoopback);
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|inside| inside.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.eq_ignore_ascii_case("localhost") {
+        let resolved = tokio::net::lookup_host((bare, port)).await.map_err(|e| {
+            ProxyBindError::BindFailed(format!("cannot resolve proxy bind host: {e}"))
+        })?;
+        let mut any = false;
+        for addr in resolved {
+            any = true;
+            if !addr.ip().is_loopback() {
+                return Err(ProxyBindError::RefusedNonLoopback);
+            }
+        }
+        if !any {
+            return Err(ProxyBindError::RefusedNonLoopback);
+        }
+    }
+    tokio::net::TcpListener::bind((bare, port))
+        .await
+        .map_err(|e| ProxyBindError::BindFailed(e.to_string()))
+}
+
+/// Serve the proxy router until `shutdown` completes, then drain
+/// gracefully. Shutdown owns cancellation (Ctrl+C in
+/// production, a dropped oneshot in tests).
+pub async fn serve_proxy_on_listener(
+    listener: tokio::net::TcpListener,
+    proxy: Arc<dyn SubscriptionProxyPort>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
+    axum::serve(listener, subscription_proxy_router(proxy))
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|e| format!("proxy serve failed: {e}"))
+}
+
 // ---- local-request guard (loopback-only port of Python
 // `_local_request_error`) --------------------------------------------
 
@@ -888,5 +966,55 @@ mod tests {
         run_retry_case(429, true).await;
         run_retry_case(401, true).await;
         run_retry_case(500, false).await;
+    }
+
+    #[test]
+    fn proxy_bind_loopback_rule() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "localhost",
+            "localhost.",
+            "LOCALHOST",
+        ] {
+            assert!(proxy_bind_is_loopback(host), "{host}");
+        }
+        for host in [
+            "",
+            "0.0.0.0",
+            "::",
+            "8.8.8.8",
+            "evil.example.com",
+            "localhost.evil.com",
+            "127.0.0.1:1",
+            "[::1",
+            "fe80::1",
+        ] {
+            assert!(!proxy_bind_is_loopback(host), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_bind_listener_loopback_only() {
+        let listener = bind_proxy_listener("127.0.0.1", 0)
+            .await
+            .expect("loopback bind");
+        assert!(
+            listener
+                .local_addr()
+                .expect("bound addr")
+                .ip()
+                .is_loopback()
+        );
+        let refused = bind_proxy_listener("0.0.0.0", 0).await;
+        assert!(
+            matches!(refused, Err(ProxyBindError::RefusedNonLoopback)),
+            "non-loopback refused before any bind"
+        );
+        bind_proxy_listener("localhost", 0)
+            .await
+            .expect("localhost bind");
     }
 }
