@@ -16827,6 +16827,7 @@ fallback_providers:
             model: None,
             provider: None,
             base_url: None,
+            reasoning_effort: None,
             monitor_script: None,
             monitor_url: None,
             monitor_hash: None,

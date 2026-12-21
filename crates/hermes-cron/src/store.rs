@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     model            TEXT,
     provider         TEXT,
     base_url         TEXT,
+    reasoning_effort TEXT,
     monitor_script   TEXT,
     monitor_url      TEXT,
     monitor_hash     TEXT,
@@ -215,6 +216,10 @@ pub struct Job {
     pub provider: Option<String>,
     /// Pinned base URL (Python `base_url`); `None` follows profile config.
     pub base_url: Option<String>,
+    /// Pinned reasoning effort (Python `reasoning_effort`); `None`
+    /// follows profile config. Read raw: the turn path handles
+    /// invalid stored values.
+    pub reasoning_effort: Option<String>,
     /// Cheap monitor source script under `<home>/scripts/` (Python
     /// `monitor_script`); mutually exclusive with `monitor_url`.
     pub monitor_script: Option<String>,
@@ -309,6 +314,9 @@ pub struct NewJob {
     pub provider: Option<String>,
     /// Pinned base URL (Python `base_url`); trimmed, blank -> `None`.
     pub base_url: Option<String>,
+    /// Pinned reasoning effort (Python `reasoning_effort`); spelling
+    /// validated at create, blank clears to `None`.
+    pub reasoning_effort: Option<String>,
     /// Monitor source script (Python `monitor_script`).
     pub monitor_script: Option<String>,
     /// Monitor source URL (Python `monitor_url`).
@@ -339,6 +347,7 @@ impl NewJob {
             model: None,
             provider: None,
             base_url: None,
+            reasoning_effort: None,
             monitor_script: None,
             monitor_url: None,
         }
@@ -362,6 +371,38 @@ fn normalize_optional_text(value: &Option<String>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+/// Valid per-job reasoning pins (upstream `VALID_REASONING_EFFORTS`
+/// plus `none`).
+const REASONING_EFFORT_LEVELS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// Spelling-only validation for the per-job reasoning pin (upstream
+/// `cron/jobs.py::_normalize_reasoning_effort` via
+/// `parse_reasoning_effort`): trim and lowercase; blank or absent
+/// means no pin; `false` and `disabled` map to `none`. Model
+/// capability is deliberately unchecked (unknowable at create time;
+/// transports clamp at send).
+pub fn normalize_reasoning_effort(value: Option<&str>) -> CronResult<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let text = raw.trim().to_lowercase();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if text == "false" || text == "disabled" {
+        return Ok(Some("none".to_owned()));
+    }
+    if REASONING_EFFORT_LEVELS.contains(&text.as_str()) {
+        return Ok(Some(text));
+    }
+    Err(CronError::InvalidSchedule(format!(
+        "Invalid reasoning_effort {raw:?}. Valid levels: none, minimal, low, medium, high, \
+         xhigh, max, ultra (empty string clears the override)."
+    )))
 }
 
 /// Expand a leading `~` (or `~/`) against `$HOME`. `~user` forms are
@@ -522,6 +563,9 @@ pub struct JobPatch {
     pub provider: Option<Option<String>>,
     /// `Some(Some(text))` pins the base URL; `Some(None)` unpins it.
     pub base_url: Option<Option<String>>,
+    /// `Some(Some(level))` pins the reasoning effort (spelling
+    /// validated); `Some(None)` — or a blank level — clears it.
+    pub reasoning_effort: Option<Option<String>>,
     /// `Some(Some(path))` sets the monitor script; `Some(None)` clears.
     pub monitor_script: Option<Option<String>>,
     /// `Some(Some(url))` sets the monitor URL; `Some(None)` clears.
@@ -620,6 +664,7 @@ pub fn schedule_payload_fingerprint(job: &Job) -> u64 {
     hash = mix_opt_str(hash, &job.model);
     hash = mix_opt_str(hash, &job.provider);
     hash = mix_opt_str(hash, &job.base_url);
+    hash = mix_opt_str(hash, &job.reasoning_effort);
     // Monitor sources are operator edits (a changed source must
     // re-assemble); the runtime hash stamp is deliberately excluded.
     hash = mix_opt_str(hash, &job.monitor_script);
@@ -877,7 +922,7 @@ const JOB_COLUMNS: &str = "id, name, kind, expr, interval_minutes, run_at_ts, tz
     claim_token, claim_owner, claim_expires_ts, last_run_ts, last_status, \
     repeat_times, repeat_completed, grace_minutes, catch_up, skills, \
     script, workdir, interpreter, no_agent, model, provider, base_url, \
-    monitor_script, monitor_url, monitor_hash, monitor_changed_ts";
+    reasoning_effort, monitor_script, monitor_url, monitor_hash, monitor_changed_ts";
 
 const DELEGATION_COLUMNS: &str = "id, prompt, parent_session, state, result_text, error, \
     created_ts, started_ts, finished_ts, child_session_id, goal, context, toolsets_json, \
@@ -962,6 +1007,7 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         model: row.get("model")?,
         provider: row.get("provider")?,
         base_url: row.get("base_url")?,
+        reasoning_effort: row.get("reasoning_effort")?,
         monitor_script: row.get("monitor_script")?,
         monitor_url: row.get("monitor_url")?,
         monitor_hash: row.get("monitor_hash")?,
@@ -1037,9 +1083,8 @@ impl CronReader {
             "skills" => Some("'[]'"),
             "no_agent" => Some("0"),
             "script" | "workdir" | "interpreter" | "model" | "provider" | "base_url"
-            | "monitor_script" | "monitor_url" | "monitor_hash" | "monitor_changed_ts" => {
-                Some("NULL")
-            }
+            | "reasoning_effort" | "monitor_script" | "monitor_url" | "monitor_hash"
+            | "monitor_changed_ts" => Some("NULL"),
             _ => None,
         })
     }
@@ -1375,6 +1420,7 @@ impl CronStore {
             ("model", "TEXT"),
             ("provider", "TEXT"),
             ("base_url", "TEXT"),
+            ("reasoning_effort", "TEXT"),
             ("monitor_script", "TEXT"),
             ("monitor_url", "TEXT"),
             ("monitor_hash", "TEXT"),
@@ -1533,6 +1579,7 @@ impl CronStore {
         let model = normalize_optional_text(&input.model);
         let provider = normalize_optional_text(&input.provider);
         let base_url = normalize_optional_text(&input.base_url);
+        let reasoning_effort = normalize_reasoning_effort(input.reasoning_effort.as_deref())?;
         let monitor_script = normalize_optional_text(&input.monitor_script);
         let monitor_url = normalize_optional_text(&input.monitor_url);
         // Execution-mode invariants (upstream `_validate_job_mode_invariants`,
@@ -1601,9 +1648,9 @@ impl CronStore {
             "INSERT INTO jobs (id, name, kind, expr, interval_minutes, run_at_ts, tz, \
              payload_kind, payload, platform, target, next_due_ts, enabled, state, \
              repeat_times, grace_minutes, catch_up, skills, script, workdir, \
-             interpreter, no_agent, model, provider, base_url, monitor_script, \
-             monitor_url, created_ts, updated_ts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?28)",
+             interpreter, no_agent, model, provider, base_url, reasoning_effort, \
+             monitor_script, monitor_url, created_ts, updated_ts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?29)",
             params![
                 id,
                 input.name,
@@ -1630,6 +1677,7 @@ impl CronStore {
                 model,
                 provider,
                 base_url,
+                reasoning_effort,
                 monitor_script,
                 monitor_url,
                 now_s,
@@ -1893,6 +1941,10 @@ impl CronStore {
             Some(v) => normalize_optional_text(v),
             None => job.base_url.clone(),
         };
+        let reasoning_effort = match &patch.reasoning_effort {
+            Some(v) => normalize_reasoning_effort(v.as_deref())?,
+            None => job.reasoning_effort.clone(),
+        };
         let monitor_script = match &patch.monitor_script {
             Some(v) => normalize_optional_text(v),
             None => job.monitor_script.clone(),
@@ -2006,8 +2058,8 @@ impl CronStore {
              next_due_ts = ?11, enabled = ?12, state = ?13, repeat_times = ?14, \
              grace_minutes = ?15, catch_up = ?16, skills = ?17, script = ?18, \
              workdir = ?19, interpreter = ?20, no_agent = ?21, model = ?22, \
-             provider = ?23, base_url = ?24, monitor_script = ?25, \
-             monitor_url = ?26, updated_ts = ?27 \
+             provider = ?23, base_url = ?24, reasoning_effort = ?25, \
+             monitor_script = ?26, monitor_url = ?27, updated_ts = ?28 \
              WHERE id = ?1",
             params![
                 id,
@@ -2034,6 +2086,7 @@ impl CronStore {
                 model,
                 provider,
                 base_url,
+                reasoning_effort,
                 monitor_script,
                 monitor_url,
                 now_s,
@@ -3995,6 +4048,156 @@ mod tests {
             )
             .expect_err("clearing script under no_agent refused");
         assert!(err.to_string().contains("no_agent"), "{err}");
+    }
+
+    /// The per-job reasoning pin round-trips normalized (trimmed,
+    /// lowercased), survives a read-only reopen, is preserved by an
+    /// untouched edit, clears with whitespace, and rejects a bad
+    /// level without touching the row. An effort edit moves the
+    /// fingerprint; a read does not.
+    #[test]
+    fn job_effort_round_trips_and_clears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = temp_store(dir.path());
+        let mut input = NewJob::prompt(Schedule::interval(30).expect("interval"), "hello");
+        input.reasoning_effort = Some(" HIGH ".to_owned());
+        let created = store.create_job(&input, &at(T0)).expect("create");
+        assert_eq!(created.reasoning_effort.as_deref(), Some("high"));
+
+        let reader = CronReader::open(&dir.path().join("cron.db")).expect("reader");
+        let reread = reader.get_job(&created.id).expect("read").expect("row");
+        assert_eq!(reread.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            schedule_payload_fingerprint(&created),
+            schedule_payload_fingerprint(&reread)
+        );
+
+        let untouched = store
+            .update_job(
+                &created.id,
+                &JobPatch {
+                    name: Some("greeter".to_owned()),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 10),
+            )
+            .expect("untouched edit");
+        assert_eq!(untouched.reasoning_effort.as_deref(), Some("high"));
+
+        let edited = store
+            .update_job(
+                &created.id,
+                &JobPatch {
+                    reasoning_effort: Some(Some("low".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 20),
+            )
+            .expect("effort edit");
+        assert_eq!(edited.reasoning_effort.as_deref(), Some("low"));
+        assert_ne!(
+            schedule_payload_fingerprint(&created),
+            schedule_payload_fingerprint(&edited)
+        );
+
+        let cleared = store
+            .update_job(
+                &created.id,
+                &JobPatch {
+                    reasoning_effort: Some(Some("   ".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 30),
+            )
+            .expect("whitespace clears");
+        assert_eq!(cleared.reasoning_effort, None);
+
+        let err = store
+            .update_job(
+                &created.id,
+                &JobPatch {
+                    reasoning_effort: Some(Some("hgih".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 40),
+            )
+            .expect_err("bad level refused");
+        assert!(matches!(err, CronError::InvalidSchedule(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("Invalid reasoning_effort"),
+            "{err}"
+        );
+        let same = store.get_job(&created.id).expect("read").expect("row");
+        assert_eq!(same.reasoning_effort, None);
+
+        let mut bad = NewJob::prompt(Schedule::interval(30).expect("interval"), "hello");
+        bad.reasoning_effort = Some("hgih".to_owned());
+        let err = store
+            .create_job(&bad, &at(T0))
+            .expect_err("bad create refused");
+        assert!(matches!(err, CronError::InvalidSchedule(_)), "{err:?}");
+    }
+
+    /// A database whose `jobs` table predates the effort column reads
+    /// through the reader (NULL projection, no error) before the
+    /// writer migrates it, and accepts the pin after migration.
+    #[test]
+    fn legacy_reader_projects_no_effort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        {
+            let conn = Connection::open(&db).expect("raw conn");
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, name TEXT,
+                    kind TEXT NOT NULL, expr TEXT, interval_minutes INTEGER,
+                    run_at_ts INTEGER, tz TEXT NOT NULL,
+                    payload_kind TEXT NOT NULL, payload TEXT NOT NULL,
+                    platform TEXT NOT NULL, target TEXT NOT NULL,
+                    next_due_ts INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
+                    state TEXT NOT NULL DEFAULT 'scheduled',
+                    claim_token TEXT, claim_owner TEXT, claim_at_ts INTEGER,
+                    claim_expires_ts INTEGER, last_run_ts INTEGER,
+                    last_status TEXT, repeat_times INTEGER,
+                    repeat_completed INTEGER NOT NULL DEFAULT 0,
+                    grace_minutes INTEGER, catch_up INTEGER,
+                    skills TEXT NOT NULL DEFAULT '[]',
+                    script TEXT, workdir TEXT, interpreter TEXT,
+                    no_agent INTEGER NOT NULL DEFAULT 0,
+                    model TEXT, provider TEXT, base_url TEXT,
+                    monitor_script TEXT, monitor_url TEXT,
+                    monitor_hash TEXT, monitor_changed_ts INTEGER,
+                    created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL
+                );",
+            )
+            .expect("pre-effort schema");
+            conn.execute(
+                "INSERT INTO jobs (id, kind, interval_minutes, tz, payload_kind, \
+                 payload, platform, target, next_due_ts, created_ts, updated_ts) \
+                 VALUES ('legacy-effort', 'interval', 5, 'UTC', 'prompt', 'do it', \
+                 'local', '', 1767225600, 1767225600, 1767225600)",
+                [],
+            )
+            .expect("legacy row");
+        }
+        let reader = CronReader::open(&db).expect("reader");
+        let before = reader.get_job("legacy-effort").expect("read").expect("row");
+        assert_eq!(before.reasoning_effort, None);
+
+        let store = temp_store(dir.path());
+        let after = store.get_job("legacy-effort").expect("read").expect("row");
+        assert_eq!(after.reasoning_effort, None);
+        let updated = store
+            .update_job(
+                "legacy-effort",
+                &JobPatch {
+                    reasoning_effort: Some(Some("HIGH".to_owned())),
+                    ..JobPatch::default()
+                },
+                &at(T0),
+            )
+            .expect("pin after migration");
+        assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
     }
 
     /// Create-time invariants for the script/pin fields (upstream
