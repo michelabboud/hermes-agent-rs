@@ -75,6 +75,7 @@ mod native_service;
 mod pairing;
 mod pets;
 mod plugin_inventory;
+mod plugin_pack;
 mod portal_accounts;
 mod relay_plugin_migrate;
 mod tui;

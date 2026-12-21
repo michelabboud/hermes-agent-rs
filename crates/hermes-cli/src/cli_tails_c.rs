@@ -4422,6 +4422,16 @@ pub(crate) fn run_plugins(profile: &str, args: PluginsArgs) -> ExitCode {
         Some(PluginsCommand::Pack(pack)) if pack.command.is_none() => {
             return refuse("plugins", "pack", PLUGINS_PACK_BARE_REASON);
         }
+        // Read-only preview: resolved from the source alone, no
+        // profile touch. Install/export keep refusing below.
+        Some(PluginsCommand::Pack(PluginPackArgs {
+            command: Some(PluginPackCommand::Show { source }),
+        })) => {
+            return print_inventory_lines(
+                crate::plugin_pack::plugins_pack_show_lines(source),
+                "pack show",
+            );
+        }
         Some(
             PluginsCommand::List { .. }
             | PluginsCommand::Show { .. }
@@ -4593,6 +4603,74 @@ mod tests {
             r#"{"providers":{"nous":{"access_token":"tok-secret-abcdef123456","portal_base_url":"https://portal.example.com"}},"active_provider":"nous"}"#,
         )
         .expect("seed auth.json");
+    }
+
+    const PACK_SHOW_YAML: &str = "name: demo-pack
+description: Demo pack for preview tests
+version: \"1.2\"
+plugins:
+- repo: owner/repo
+  ref: abcdef0123456789abcdef0123456789abcdef01
+  subdir: plugins/cool
+config:
+  owner/repo:
+    retries: 3
+skills:
+- skill-alpha
+";
+
+    #[test]
+    fn plugins_pack_show_read_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pack = dir.path().join("pack.yaml");
+        std::fs::write(&pack, PACK_SHOW_YAML).expect("seed pack");
+        let lines =
+            crate::plugin_pack::plugins_pack_show_lines(pack.to_str().unwrap()).expect("preview");
+        let text = lines.join("\n");
+        assert!(text.contains("demo-pack"), "{text}");
+        assert!(text.contains("owner/repo/plugins/cool"), "{text}");
+        assert!(
+            text.contains("abcdef0123456789abcdef0123456789abcdef01"),
+            "{text}"
+        );
+        assert!(text.contains("owner/repo.retries"), "{text}");
+        assert!(text.contains("NOT auto-installed yet"), "{text}");
+        assert!(text.contains("skill-alpha"), "{text}");
+        assert!(text.contains("Dry run only"), "{text}");
+        // Read-only: the pack file is byte-identical and no
+        // sibling file appeared.
+        assert_eq!(
+            std::fs::read_to_string(&pack).expect("reread"),
+            PACK_SHOW_YAML
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .collect::<Result<_, _>>()
+            .expect("entries");
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn plugins_pack_show_rejects_secret_seed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pack = dir.path().join("sneaky.yaml");
+        std::fs::write(
+            &pack,
+            "name: sneaky-pack
+plugins:
+- name: some-plugin
+  ref: abcdef0123456789abcdef0123456789abcdef01
+config:
+  some-plugin:
+    nested:
+      api_token: SENTINEL-41XQ-VALUE
+",
+        )
+        .expect("seed pack");
+        let error = crate::plugin_pack::plugins_pack_show_lines(pack.to_str().unwrap())
+            .expect_err("secret seed refuses");
+        assert!(error.contains("nested.api_token"), "{error}");
+        assert!(!error.contains("SENTINEL-41XQ-VALUE"), "{error}");
     }
 
     #[test]
@@ -6314,7 +6392,6 @@ mod tests {
             ("plugins", "pack"),
             ("plugins", "pack install"),
             ("plugins", "pack export"),
-            ("plugins", "pack show"),
             ("plugins", "config"),
         ];
         for (cmd, verb) in refused {
@@ -6786,9 +6863,6 @@ mod tests {
                 enabled_only: false,
                 name: "my-hermes-pack".into(),
             },
-            PluginPackCommand::Show {
-                source: "pack.yaml".into(),
-            },
         ] {
             assert_eq!(
                 run_plugins(
@@ -6815,6 +6889,40 @@ mod tests {
                         mode: Some("kitty".into()),
                         scale: Some(1.5),
                     })
+                }
+            ),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn plugins_pack_show_routes_through_run_plugins() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pack = dir.path().join("pack.yaml");
+        std::fs::write(&pack, PACK_SHOW_YAML).expect("seed pack");
+        assert_eq!(
+            run_plugins(
+                "default",
+                PluginsArgs {
+                    command: Some(PluginsCommand::Pack(PluginPackArgs {
+                        command: Some(PluginPackCommand::Show {
+                            source: pack.to_str().unwrap().to_owned(),
+                        })
+                    }))
+                }
+            ),
+            ExitCode::SUCCESS
+        );
+        // A missing file still fails (by load, not by refusal).
+        assert_eq!(
+            run_plugins(
+                "default",
+                PluginsArgs {
+                    command: Some(PluginsCommand::Pack(PluginPackArgs {
+                        command: Some(PluginPackCommand::Show {
+                            source: dir.path().join("missing.yaml").to_str().unwrap().to_owned(),
+                        })
+                    }))
                 }
             ),
             ExitCode::FAILURE
