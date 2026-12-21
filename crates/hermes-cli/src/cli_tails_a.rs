@@ -3640,6 +3640,41 @@ fn run_bare_migrate(args: &[String], home: &Path) -> ExitCode {
             }
             migrate_xai(home, apply, backup)
         }
+        Some("relay") => {
+            let mut all_profiles = false;
+            let mut no_validate = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--all-profiles" => all_profiles = true,
+                    "--no-validate" => no_validate = true,
+                    other => {
+                        eprintln!(
+                            "hermes migrate relay: unknown flag {other}. Nothing was changed."
+                        );
+                        return fail();
+                    }
+                }
+            }
+            let scope = match hermes_config::managed_scope::ManagedScope::from_process(true) {
+                Ok(scope) => scope,
+                Err(e) => {
+                    eprintln!(
+                        "hermes migrate relay: cannot load managed scope: {e}. Nothing was changed."
+                    );
+                    return fail();
+                }
+            };
+            let (code, lines) = crate::relay_plugin_migrate::run_relay_migrate(
+                home,
+                all_profiles,
+                !no_validate,
+                &scope,
+            );
+            for line in lines {
+                println!("{line}");
+            }
+            code
+        }
         Some(other) if !other.starts_with('-') => {
             eprintln!(
                 "hermes migrate {other}: not available in this build: agent-to-agent import \
@@ -4346,6 +4381,96 @@ mod tests {
     use hermes_agent::turn_factory::ProcessEnvSnapshot;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    fn empty_managed_scope() -> (
+        tempfile::TempDir,
+        hermes_config::managed_scope::ManagedScope,
+    ) {
+        let dir = tempfile::TempDir::new().expect("managed dir");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(dir.path(), true).expect("scope");
+        (dir, scope)
+    }
+
+    #[test]
+    fn relay_migrate_cmd_flags_report_and_noop() {
+        // Unknown flag refuses before touching anything.
+        let dir = tempfile::TempDir::new().unwrap();
+        let code = run_bare_migrate(&["relay".to_owned(), "--bogus".to_owned()], dir.path());
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // --no-validate migrates and reports the TOML.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "HERMES_NEMO_RELAY_ATIF_ENABLED=1\nUNRELATED=x\n",
+        )
+        .unwrap();
+        let (_scope_dir, scope) = empty_managed_scope();
+        let (code, lines) =
+            crate::relay_plugin_migrate::run_relay_migrate(dir.path(), false, false, &scope);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let report = lines.join("\n");
+        assert!(report.contains("relay-plugins.toml"), "{report}");
+        assert!(report.contains("- default: "), "{report}");
+
+        // Default validation is unavailable: reported failure.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "HERMES_NEMO_RELAY_ATIF_ENABLED=1\n",
+        )
+        .unwrap();
+        let (code, lines) =
+            crate::relay_plugin_migrate::run_relay_migrate(dir.path(), false, true, &scope);
+        assert_eq!(code, ExitCode::FAILURE);
+        let report = lines.join("\n");
+        assert!(report.contains("could not migrate"), "{report}");
+        assert!(report.contains("--no-validate"), "{report}");
+    }
+
+    #[test]
+    fn relay_migrate_cmd_all_profiles() {
+        let root = tempfile::TempDir::new().unwrap();
+        let root = root.path();
+        std::fs::create_dir_all(root.join("profiles").join("a")).unwrap();
+        std::fs::write(
+            root.join("profiles").join("a").join(".env"),
+            "HERMES_NEMO_RELAY_ATOF_ENABLED=true\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("profiles").join("b")).unwrap();
+        std::fs::write(
+            root.join("profiles").join("b").join(".env"),
+            "UNRELATED=x\n",
+        )
+        .unwrap();
+        let (_scope_dir, scope) = empty_managed_scope();
+        let (code, lines) =
+            crate::relay_plugin_migrate::run_relay_migrate(root, true, false, &scope);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let report = lines.join("\n");
+        assert!(report.contains("- a: "), "{report}");
+        assert!(
+            report.contains("nothing to migrate (no legacy exporter variables)"),
+            "{report}"
+        );
+        assert!(
+            root.join("profiles")
+                .join("a")
+                .join("relay-plugins.toml")
+                .exists(),
+            "profile a migrated"
+        );
+        assert!(
+            !root
+                .join("profiles")
+                .join("b")
+                .join("relay-plugins.toml")
+                .exists(),
+            "profile b untouched"
+        );
+    }
 
     fn words(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

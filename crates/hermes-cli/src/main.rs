@@ -76,6 +76,7 @@ mod pairing;
 mod pets;
 mod plugin_inventory;
 mod portal_accounts;
+mod relay_plugin_migrate;
 mod tui;
 mod tui_desktop;
 mod worktree_archive;
