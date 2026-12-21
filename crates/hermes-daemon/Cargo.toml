@@ -61,6 +61,13 @@ futures = "0.3.34"
 hmac = "0.13.0"
 portable-pty = "0.9.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
+# Dashboard auth (D1): fail-closed CSPRNG + SHA-256/HMAC-verify
+# now, JWT verification later.
+ring = "0.17.14"
+# Dashboard auth (D1): Python-format scrypt password verifier.
+# Reviewed 2026-12-21: RustCrypto 0.12, MIT/Apache-2.0, no build
+# script, no default features; raw KDF only (salt from ring).
+scrypt = { version = "0.12.0", default-features = false }
 sha2 = "0.11.3"
 tokio-tungstenite = "0.30.0"
 hermes-context = { path = "../hermes-context" }

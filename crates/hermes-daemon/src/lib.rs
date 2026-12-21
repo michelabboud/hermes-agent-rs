@@ -53,6 +53,7 @@ pub mod dashboard_api_ops;
 pub mod dashboard_api_ops2;
 pub mod dashboard_api_stubs;
 pub mod dashboard_api_targets;
+pub(crate) mod dashboard_auth;
 pub mod delivery;
 pub mod error;
 pub mod goals_watcher;
