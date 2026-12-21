@@ -124,6 +124,21 @@ impl ConfigWriteLock {
     /// Acquire the same lock with a caller-selected contention budget.
     /// This blocks the calling thread while waiting.
     pub fn acquire_with_timeout(home: &Path, patience: Duration) -> Result<Self, ConfigError> {
+        Self::acquire_with_patience(home, Some(patience))
+    }
+
+    /// Acquire the same lock waiting indefinitely for a live holder
+    /// to release it. For rotations that must not be discarded by a
+    /// timeout (a rotated grant is single-use; dropping the install
+    /// revokes the family). Only WouldBlock and Interrupted retry at
+    /// the usual cadence; every other I/O or recovery failure
+    /// returns immediately, as in the bounded path. This blocks the
+    /// calling thread while waiting.
+    pub fn acquire_waiting_for_writer(home: &Path) -> Result<Self, ConfigError> {
+        Self::acquire_with_patience(home, None)
+    }
+
+    fn acquire_with_patience(home: &Path, patience: Option<Duration>) -> Result<Self, ConfigError> {
         std::fs::create_dir_all(home).map_err(|e| io_err(home, &e))?;
         let path = config_write_lock_path(home);
         let mut options = OpenOptions::new();
@@ -150,7 +165,7 @@ impl ConfigWriteLock {
                     return Ok(guard);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if started.elapsed() >= patience {
+                    if patience.is_some_and(|budget| started.elapsed() >= budget) {
                         let holder = read_holder_pid(&path)
                             .map(|pid| format!(" held by pid {pid}"))
                             .unwrap_or_default();
@@ -166,7 +181,8 @@ impl ConfigWriteLock {
                     std::thread::sleep(LOCK_POLL);
                 }
                 Err(e)
-                    if e.kind() == io::ErrorKind::Interrupted && started.elapsed() < patience =>
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && patience.is_none_or(|budget| started.elapsed() < budget) =>
                 {
                     continue;
                 }

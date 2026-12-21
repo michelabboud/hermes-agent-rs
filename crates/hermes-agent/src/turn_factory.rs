@@ -1593,7 +1593,17 @@ fn install_refreshed_codex_tokens(
     old_access: Option<&str>,
     tokens: Option<hermes_llm::CodexRefreshTokens>,
 ) -> std::io::Result<Option<String>> {
-    let _lock = if tokens.is_some() {
+    // A rotated grant is single-use: once the endpoint answers with
+    // a different nonempty refresh token, the install waits out the
+    // writer instead of letting a timeout discard the rotation. No
+    // exchange and unchanged grants keep bounded acquisition.
+    let rotated = tokens
+        .as_ref()
+        .and_then(|t| t.refresh_token.as_deref())
+        .is_some_and(|refresh| !refresh.is_empty() && refresh != old_refresh);
+    let _lock = if rotated {
+        hermes_config::ConfigWriteLock::acquire_waiting_for_writer(profile_home)
+    } else if tokens.is_some() {
         hermes_config::ConfigWriteLock::acquire_with_timeout(
             profile_home,
             CODEX_REFRESH_INSTALL_TIMEOUT,
@@ -12712,13 +12722,15 @@ mod tests {
             .await
         });
         exchange_seen.await.unwrap();
-        let started = std::time::Instant::now();
+        // Hold the writer past the installer's old 30-second
+        // patience: a rotation must stay pending while held, then
+        // persist both new values after release. The pre-fix code
+        // returns None at 30 seconds and trips the panic arm.
         tokio::select! {
             biased;
             _ = &mut refresh => panic!("refresh gave up while the writer was held"),
-            () = tokio::time::sleep(Duration::from_millis(2300)) => {}
+            () = tokio::time::sleep(Duration::from_secs(31)) => {}
         }
-        assert!(started.elapsed() < Duration::from_secs(5));
         drop(held);
 
         let access = tokio::time::timeout(Duration::from_secs(5), refresh)
