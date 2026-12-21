@@ -907,10 +907,14 @@ pub fn resolved_route_provider_at(home: &Path, model: &str) -> String {
     {
         return route.wire.label().to_owned();
     }
+    let configured = config_model_provider_at(home);
+    if let Some(oauth) = oauth_route_provider(None, model, configured.as_deref()) {
+        return oauth.slug().to_owned();
+    }
     if let Some(slug) = explicit_known_prefix_slug(model) {
         return slug.to_owned();
     }
-    if let Some(provider) = config_model_provider_at(home) {
+    if let Some(provider) = configured {
         let slug = provider.trim().to_lowercase();
         if !slug.is_empty() && slug != "auto" {
             return native_provider_slug(&slug).map_or(slug, str::to_owned);
@@ -3684,9 +3688,59 @@ fn append_fallback_rungs(
 ) -> Vec<PoolServingRungs> {
     let mut fallbacks = Vec::new();
     let mut pools = HashMap::new();
+    let mut oauth_pools: HashMap<String, Arc<PoolServingState>> = HashMap::new();
     let mut ephemeral_ids = HashMap::new();
     let (chain, mut skipped) = fallback_chain_at(profile_home, secrets);
     for entry in &chain {
+        // OAuth fallback rung: its own canonical credential and
+        // pool state, separate from the OpenAI/manual pool. Model
+        // ID, order, and skip-with-notice policy match the
+        // ordinary entries below.
+        if let Some(oauth) = oauth_provider_from_slug(&entry.provider) {
+            match build_oauth_fallback_rung(profile_home, secrets, oauth, entry) {
+                Ok((transport, base)) => {
+                    let slug = oauth.slug();
+                    let dedup_key = (slug.to_owned(), entry.model.clone(), String::new(), base);
+                    if seen.contains(&dedup_key) {
+                        continue;
+                    }
+                    seen.insert(dedup_key);
+                    let ladder_index = entries.len();
+                    entries.push(
+                        hermes_providers::PoolEntry::new(slug, transport)
+                            .with_model(entry.model.clone()),
+                    );
+                    let pool = oauth_pools.entry(slug.to_owned()).or_insert_with(|| {
+                        Arc::new(PoolServingState {
+                            profile_home: profile_home.to_path_buf(),
+                            slug: slug.to_owned(),
+                            strategy: pool_strategy_at(profile_home, slug),
+                            states: std::sync::Mutex::new(Vec::new()),
+                            row_identities: std::sync::Mutex::new(HashMap::new()),
+                        })
+                    });
+                    let mut states = pool
+                        .states
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let mut id = format!("oauth-fallback-{slug}-{ladder_index}");
+                    while states.iter().any(|state| state.id == id) {
+                        id.push('_');
+                    }
+                    states.push(PoolEntryState::new(id.clone(), 0));
+                    drop(states);
+                    fallbacks.push(PoolServingRungs {
+                        pool: Arc::clone(pool),
+                        model: Some(entry.model.clone()),
+                        rung_map: vec![(ladder_index, id)],
+                    });
+                }
+                Err(reason) => {
+                    skipped.push(format!("{}/{}: {reason}", entry.provider, entry.model));
+                }
+            }
+            continue;
+        }
         let wire = match named_chat_wire(Some(&entry.provider)) {
             Ok(Some(wire)) => wire,
             Ok(None) => {
@@ -4117,6 +4171,93 @@ pub fn make_transport(
     )
 }
 
+use crate::provider_refresh::{Provider as OAuthProvider, initial_base as oauth_canonical_base};
+use crate::provider_refresh_transport::build as build_oauth_transport;
+
+/// Exact OAuth slug match: only `nous`, `xai-oauth`,
+/// `qwen-oauth` (trimmed, case-insensitive) select renewable
+/// logins. Aliases and near-misses never do.
+fn oauth_provider_from_slug(slug: &str) -> Option<OAuthProvider> {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "nous" => Some(OAuthProvider::Nous),
+        "xai-oauth" => Some(OAuthProvider::Xai),
+        "qwen-oauth" => Some(OAuthProvider::Qwen),
+        _ => None,
+    }
+}
+
+/// Provider-aware OAuth route selection: explicit provider, then
+/// matching model prefix, then configured provider. At each tier
+/// a real non-OAuth selection ends OAuth resolution; empty and
+/// `auto` abstain. Unknown model heads abstain (inference
+/// territory, as in [`explicit_prefix_wire`]).
+fn oauth_route_provider(
+    explicit: Option<&str>,
+    model: &str,
+    configured: Option<&str>,
+) -> Option<OAuthProvider> {
+    if let Some(name) = explicit.map(str::trim).filter(|name| !name.is_empty())
+        && !name.eq_ignore_ascii_case("auto")
+    {
+        return oauth_provider_from_slug(name);
+    }
+    if let Some((head, _)) = split_model_prefix(model) {
+        if let Some(provider) = oauth_provider_from_slug(head) {
+            return Some(provider);
+        }
+        if native_provider_slug(head).is_some() {
+            return None;
+        }
+    }
+    if let Some(name) = configured.map(str::trim).filter(|name| !name.is_empty())
+        && !name.eq_ignore_ascii_case("auto")
+    {
+        return oauth_provider_from_slug(name);
+    }
+    None
+}
+
+/// Refusal for a user-pinned foreign base on an OAuth route:
+/// the pin must validate through the P6 factory or the vendor
+/// token is never borrowed. `None` when no pin is set or the
+/// pin is canonical.
+fn oauth_foreign_pin_refusal(provider: OAuthProvider, pin: Option<&str>) -> Option<String> {
+    let pin = pin.map(str::trim).filter(|pin| !pin.is_empty())?;
+    let canonical = hermes_llm::oauth_refresh::oauth_chat_transport(
+        provider.slug(),
+        pin,
+        String::new(),
+        "pin-probe",
+    )
+    .is_ok();
+    if canonical {
+        return None;
+    }
+    Some(format!(
+        "{} OAuth login requires the canonical provider endpoint; unpin the base URL override",
+        provider.display_name()
+    ))
+}
+
+/// One OAuth fallback rung: canonical base with a P7a transport.
+/// The entry's own base pin must be canonical and the login must
+/// exist; anything else is a skip reason, never a hard failure.
+fn build_oauth_fallback_rung(
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    oauth: OAuthProvider,
+    entry: &FallbackChainEntry,
+) -> Result<(Arc<dyn Transport>, String), String> {
+    if let Some(refusal) = oauth_foreign_pin_refusal(oauth, secrets.base_url_pin.as_deref())
+        .or_else(|| oauth_foreign_pin_refusal(oauth, entry.base_url.as_deref()))
+    {
+        return Err(refusal);
+    }
+    let transport = build_oauth_transport(profile_home, oauth, &entry.model)?;
+    let base = oauth_canonical_base(profile_home, oauth).unwrap_or_default();
+    Ok((transport, base))
+}
+
 struct ChatRoute {
     wire: JudgeWire,
     base_url: String,
@@ -4214,6 +4355,16 @@ pub fn effective_primary_endpoint_digest(
     secrets: &ProfileSecrets,
     provider_override: Option<&str>,
 ) -> Option<String> {
+    if let Some(oauth) = oauth_route_provider(
+        provider_override,
+        model,
+        config_model_provider_at(profile_home).as_deref(),
+    ) {
+        // Canonical resolver identity; an unreadable store yields
+        // no digest (callers fall back to nominal).
+        let base = oauth_canonical_base(profile_home, oauth).ok()?;
+        return Some(hermes_cron::delegate::sha256_hex(base.as_bytes()));
+    }
     let ChatRoute { wire, base_url, .. } =
         chat_route_at(model, profile_home, secrets, provider_override).ok()?;
     if wire == JudgeWire::Codex {
@@ -4284,6 +4435,23 @@ pub fn make_transport_with_provider(
     secrets: &ProfileSecrets,
     provider_override: Option<&str>,
 ) -> Result<Arc<dyn Transport>, String> {
+    // The OAuth branch splits off before ordinary pool
+    // construction: renewable logins never share a pool with
+    // API-key credentials, and a relay pin can never borrow the
+    // vendor token.
+    if let Some(oauth) = oauth_route_provider(
+        provider_override,
+        model,
+        config_model_provider_at(profile_home).as_deref(),
+    ) {
+        return make_oauth_transport_with_fallbacks(
+            model,
+            profile_home,
+            secrets,
+            provider_override,
+            oauth,
+        );
+    }
     let ChatRoute {
         wire,
         base_url,
@@ -4451,6 +4619,20 @@ pub fn make_transport_with_provider(
                 .map(|rungs| (rungs, primary_pool_rows.as_slice())),
         );
     }
+    assemble_serving_transport(entries, primary_missing, primary_serving, fallback_servings)
+}
+
+/// Assemble the serving transport from primary and fallback
+/// rungs, shared by the legacy and OAuth constructors: an empty
+/// ladder reports the primary's missing-credential error,
+/// pooled ladders run through `PoolTransport` with serving
+/// state, and a lone unpooled rung serves bare.
+fn assemble_serving_transport(
+    entries: Vec<hermes_providers::PoolEntry>,
+    primary_missing: String,
+    primary_serving: Option<PoolServingRungs>,
+    fallback_servings: Vec<PoolServingRungs>,
+) -> Result<Arc<dyn Transport>, String> {
     if entries.is_empty() {
         return Err(primary_missing);
     }
@@ -4475,6 +4657,56 @@ pub fn make_transport_with_provider(
     hermes_providers::PoolTransport::new(entries)
         .map(|pool| Arc::new(pool) as Arc<dyn Transport>)
         .map_err(|error| error.to_string())
+}
+
+/// OAuth-routed chat turn: one P7a primary rung on the canonical
+/// base (no network at construction), then the normal configured
+/// fallback ladder — which may itself hold OAuth rungs. A
+/// missing login skips the primary rung; configured fallbacks
+/// still serve, and the missing-login error propagates when no
+/// rung can serve. Fallback entries never inherit the OAuth
+/// canonical base across providers.
+fn make_oauth_transport_with_fallbacks(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    provider_override: Option<&str>,
+    oauth: OAuthProvider,
+) -> Result<Arc<dyn Transport>, String> {
+    if let Some(refusal) = oauth_foreign_pin_refusal(oauth, secrets.base_url_pin.as_deref()) {
+        return Err(refusal);
+    }
+    let slug = oauth.slug();
+    let mut entries: Vec<hermes_providers::PoolEntry> = Vec::new();
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    let primary_missing = match build_oauth_transport(profile_home, oauth, model) {
+        Ok(transport) => {
+            let base = oauth_canonical_base(profile_home, oauth).unwrap_or_default();
+            seen.insert((slug.to_owned(), model.to_owned(), String::new(), base));
+            entries.push(
+                hermes_providers::PoolEntry::new(slug, transport).with_model(model.to_owned()),
+            );
+            String::new()
+        }
+        Err(missing) => missing,
+    };
+    let explicit_override = provider_override
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("auto"))
+        .is_some();
+    let mut fallback_servings = Vec::new();
+    if !explicit_override {
+        fallback_servings = append_fallback_rungs(
+            &mut entries,
+            &mut seen,
+            profile_home,
+            secrets,
+            JudgeWire::OpenAi,
+            "",
+            None,
+        );
+    }
+    assemble_serving_transport(entries, primary_missing, None, fallback_servings)
 }
 
 /// Whether a `terminal.backend` value permits registering the
@@ -17817,6 +18049,202 @@ fallback_providers:
             fixture.mutations(),
             1,
             "unattended dispatch must not reach REST"
+        );
+    }
+
+    fn write_oauth_auth(home: &Path, store: &serde_json::Value) {
+        hermes_config::atomic_write_with_mode(
+            &home.join("auth.json"),
+            &serde_json::to_vec_pretty(store).expect("json"),
+            0o600,
+        )
+        .expect("write auth");
+    }
+
+    fn oauth_missing_login(error: Result<Arc<dyn Transport>, String>) -> String {
+        let Err(error) = error else {
+            panic!("expected a missing-login refusal");
+        };
+        error
+    }
+
+    #[test]
+    fn oauth_runtime_routes_by_slug() {
+        // Explicit override beats a conflicting OAuth model prefix:
+        // the legacy missing-key error proves OAuth did not capture.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let error = oauth_missing_login(make_transport_with_provider(
+            "nous/hermes-3",
+            dir.path(),
+            &ProfileSecrets::default(),
+            Some("openai"),
+        ));
+        assert!(
+            error.contains("no LLM API key configured"),
+            "legacy path, got {error}"
+        );
+
+        // OAuth prefix beats YAML-configured provider.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: openai\n",
+        )
+        .expect("write config");
+        let error = oauth_missing_login(make_transport_with_provider(
+            "xai-oauth/grok-4",
+            dir.path(),
+            &ProfileSecrets::default(),
+            None,
+        ));
+        assert_eq!(error, "xAI OAuth login is not connected");
+
+        // YAML provider on a bare model routes to the login.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), "model:\n  provider: nous\n")
+            .expect("write config");
+        write_oauth_auth(
+            dir.path(),
+            &serde_json::json!({
+                "providers": {"nous": {
+                    "access_token": "a",
+                    "refresh_token": "g",
+                }},
+            }),
+        );
+        assert!(
+            make_transport_with_provider("hermes-3", dir.path(), &ProfileSecrets::default(), None)
+                .is_ok(),
+            "yaml nous routes to its login"
+        );
+
+        // Usable configured fallback serves when the OAuth login
+        // is missing.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: xai-oauth\nfallback_providers:\n  - provider: openai\n    model: gpt-fallback\n    api_key: test-key-1\n",
+        )
+        .expect("write config");
+        assert!(
+            make_transport_with_provider("grok-4", dir.path(), &ProfileSecrets::default(), None)
+                .is_ok(),
+            "fallback serves past a missing login"
+        );
+        // ... and the missing-login error propagates when no rung
+        // can serve.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  provider: xai-oauth\n",
+        )
+        .expect("write config");
+        let error = oauth_missing_login(make_transport_with_provider(
+            "grok-4",
+            dir.path(),
+            &ProfileSecrets::default(),
+            None,
+        ));
+        assert_eq!(error, "xAI OAuth login is not connected");
+
+        // Canonical digest from the canonical resolver, and no
+        // OAuth capture on an unrelated provider.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_oauth_auth(
+            dir.path(),
+            &serde_json::json!({
+                "providers": {"nous": {
+                    "access_token": "a",
+                    "refresh_token": "g",
+                }},
+            }),
+        );
+        let digest = effective_primary_endpoint_digest(
+            "nous/hermes-3",
+            dir.path(),
+            &ProfileSecrets::default(),
+            None,
+        );
+        assert_eq!(
+            digest,
+            Some(hermes_cron::delegate::sha256_hex(
+                "https://inference-api.nousresearch.com/v1".as_bytes()
+            ))
+        );
+        assert_eq!(
+            effective_primary_endpoint_digest(
+                "openai/gpt-4o",
+                dir.path(),
+                &ProfileSecrets::default(),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "openai/gpt-4o"),
+            "openai"
+        );
+
+        // Route identity follows the same tiers: prefix beats
+        // YAML, unknown heads and aliases abstain to YAML.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), "model:\n  provider: nous\n")
+            .expect("write config");
+        assert_eq!(resolved_route_provider_at(dir.path(), "hermes-3"), "nous");
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "xai-oauth/grok-4"),
+            "xai-oauth"
+        );
+        assert_eq!(
+            resolved_route_provider_at(dir.path(), "bogus/model"),
+            "nous"
+        );
+        assert_eq!(resolved_route_provider_at(dir.path(), "xai/grok-4"), "nous");
+        let bare = tempfile::tempdir().expect("tempdir");
+        assert_eq!(resolved_route_provider_at(bare.path(), "xai/grok-4"), "xai");
+    }
+
+    #[test]
+    fn oauth_runtime_refuses_missing_or_foreign_base() {
+        // Prefix-selected Qwen with no legacy file refuses.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let error = oauth_missing_login(make_transport_with_provider(
+            "qwen-oauth/qwen3",
+            dir.path(),
+            &ProfileSecrets::default(),
+            None,
+        ));
+        assert_eq!(error, "Qwen OAuth login is not connected");
+
+        // A pinned foreign base refuses before the vendor token
+        // is borrowed; a canonical pin is tolerated.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_oauth_auth(
+            dir.path(),
+            &serde_json::json!({
+                "providers": {"nous": {
+                    "access_token": "a",
+                    "refresh_token": "g",
+                }},
+            }),
+        );
+        let secrets =
+            ProfileSecrets::default().with_base_url_pin(Some("https://relay.example.com/v1"));
+        let error = oauth_missing_login(make_transport_with_provider(
+            "nous/hermes-3",
+            dir.path(),
+            &secrets,
+            None,
+        ));
+        assert!(
+            error.contains("unpin the base URL override"),
+            "pin refusal, got {error}"
+        );
+        let secrets = ProfileSecrets::default()
+            .with_base_url_pin(Some("https://inference-api.nousresearch.com/v1/"));
+        assert!(
+            make_transport_with_provider("nous/hermes-3", dir.path(), &secrets, None).is_ok(),
+            "canonical pin tolerated"
         );
     }
 }
