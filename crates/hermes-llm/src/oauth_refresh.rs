@@ -531,6 +531,150 @@ fn parse_refresh_reply(value: &Value) -> Result<RefreshReply, RefreshError> {
     })
 }
 
+/// Canonical xAI OAuth inference proxy: the only xAI base.
+const XAI_OAUTH_PROXY_BASE: &str = "https://cli-chat-proxy.grok.com/v1";
+/// Canonical Qwen OAuth inference base: the only Qwen base.
+const QWEN_OAUTH_PORTAL_BASE: &str = "https://portal.qwen.ai/v1";
+/// Refusal when OAuth credentials meet a non-provider base.
+const OAUTH_BASE_REFUSAL: &str = "OAuth credentials require a provider endpoint";
+
+/// Inference wire for an OAuth login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthWire {
+    Chat,
+    Codex,
+}
+
+/// Validated OAuth inference parts. No `Debug`: carries the bearer.
+pub(crate) struct OAuthParts {
+    pub base: String,
+    pub wire: OAuthWire,
+    pub headers: Option<reqwest::header::HeaderMap>,
+    pub bearer: secrecy::SecretString,
+    pub model: String,
+}
+
+/// Authenticated inference transport for an OAuth login.
+/// Only the canonical provider bases are accepted (trailing
+/// slash and default HTTPS port tolerated); anything else —
+/// relays, foreign origins, userinfo, extra paths, odd ports —
+/// is refused before the vendor token is borrowed. Nous and
+/// Qwen ride OpenAI Chat Completions; xAI rides the Codex
+/// Responses wire with the Grok client headers. The model
+/// passes through unchanged (routing prefixes are stripped by
+/// the caller on the way out).
+pub fn oauth_chat_transport(
+    provider: &str,
+    base: &str,
+    access: String,
+    model: &str,
+) -> Result<std::sync::Arc<dyn crate::Transport>, crate::TransportError> {
+    let parts = oauth_chat_parts(provider, base, &access, model)?;
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(headers) = parts.headers {
+        builder = builder.default_headers(headers);
+    }
+    let client = builder.build().map_err(|_| {
+        crate::TransportError::Transport("oauth inference client failed to build".to_owned())
+    })?;
+    Ok(match parts.wire {
+        OAuthWire::Chat => std::sync::Arc::new(crate::client::OpenAiChatTransport::with_client(
+            crate::client::OpenAiChatConfig::new(parts.base, Some(parts.bearer), Some(parts.model)),
+            client,
+        )),
+        OAuthWire::Codex => std::sync::Arc::new(crate::codex::CodexTransport::with_client(
+            crate::codex::CodexConfig::new(parts.base, Some(parts.bearer), Some(parts.model)),
+            client,
+        )),
+    })
+}
+
+/// Validate one OAuth inference route and wrap its parts. The
+/// key travels only in the bearer field, never in headers.
+pub(crate) fn oauth_chat_parts(
+    provider: &str,
+    base: &str,
+    access: &str,
+    model: &str,
+) -> Result<OAuthParts, crate::TransportError> {
+    let route = oauth_route(provider, base)
+        .ok_or_else(|| crate::TransportError::Provider(OAUTH_BASE_REFUSAL.to_owned()))?;
+    Ok(OAuthParts {
+        base: route.base.to_owned(),
+        wire: route.wire,
+        headers: if provider == "xai-oauth" {
+            Some(grok_default_headers())
+        } else {
+            None
+        },
+        bearer: secrecy::SecretString::from(access),
+        model: model.to_owned(),
+    })
+}
+
+struct OAuthRoute {
+    base: &'static str,
+    wire: OAuthWire,
+}
+
+/// Strict canonical match: HTTPS, effective port 443, no
+/// userinfo/query/fragment, and at most a `/v1` path on the
+/// provider's own host. Returns the canonical literal.
+fn oauth_route(provider: &str, base: &str) -> Option<OAuthRoute> {
+    let url = reqwest::Url::parse(base.trim()).ok()?;
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/" | "/v1" | "/v1/")
+    {
+        return None;
+    }
+    let host = url.host_str().map(str::to_ascii_lowercase);
+    match (provider, host.as_deref()) {
+        ("nous", Some("inference-api.nousresearch.com")) => Some(OAuthRoute {
+            base: NOUS_PAID_BASE,
+            wire: OAuthWire::Chat,
+        }),
+        ("nous", Some("welcome-api.nousresearch.com")) => Some(OAuthRoute {
+            base: NOUS_WELCOME_BASE,
+            wire: OAuthWire::Chat,
+        }),
+        ("xai-oauth", Some("cli-chat-proxy.grok.com")) => Some(OAuthRoute {
+            base: XAI_OAUTH_PROXY_BASE,
+            wire: OAuthWire::Codex,
+        }),
+        ("qwen-oauth", Some("portal.qwen.ai")) => Some(OAuthRoute {
+            base: QWEN_OAUTH_PORTAL_BASE,
+            wire: OAuthWire::Chat,
+        }),
+        _ => None,
+    }
+}
+
+/// Grok client headers for the xAI OAuth proxy. Installed as
+/// client defaults on OAuth routes only.
+fn grok_default_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    const HEADERS: &[(&str, &str)] = &[
+        ("x-xai-token-auth", "xai-grok-cli"),
+        ("x-authenticateresponse", "authenticate-response"),
+        ("x-grok-client-mode", "headless"),
+        ("x-grok-client-version", "1.0.67"),
+        ("x-grok-client-identifier", "grok-shell"),
+    ];
+    let mut headers = HeaderMap::with_capacity(HEADERS.len());
+    for (name, value) in HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,5 +1033,150 @@ mod tests {
             let _ = socket.write_all(response.as_bytes());
         });
         url
+    }
+
+    const XAI_PROXY: &str = "https://cli-chat-proxy.grok.com/v1";
+    const QWEN_PORTAL: &str = "https://portal.qwen.ai/v1";
+
+    fn refused(provider: &str, base: &str) {
+        let result = oauth_chat_transport(provider, base, "k".to_owned(), "m");
+        let Err(error) = result else {
+            panic!("relay base accepted for {provider}: {base}");
+        };
+        assert_eq!(
+            error.to_string(),
+            "provider error: OAuth credentials require a provider endpoint",
+            "base {base}"
+        );
+    }
+
+    #[test]
+    fn oauth_inference_never_sends_to_relay() {
+        for base in [
+            "http://portal.qwen.ai/v1",
+            "https://relay.example.com/v1",
+            "https://user:pw@portal.qwen.ai/v1",
+            "https://portal.qwen.ai/v1/extra",
+            "https://portal.qwen.ai:8443/v1",
+            "https://portal.qwen.ai/v1?x=1",
+            "https://portal.qwen.ai/v1#frag",
+            "not a url",
+            "",
+        ] {
+            for provider in ["nous", "xai-oauth", "qwen-oauth"] {
+                refused(provider, base);
+            }
+        }
+        // Unknown providers and cross-provider bases refuse too.
+        refused("relays", NOUS_PAID);
+        refused("nous", XAI_PROXY);
+        refused("xai-oauth", NOUS_PAID);
+        refused("qwen-oauth", XAI_PROXY);
+        refused("xai", XAI_PROXY);
+        // An API-key relay URL on a real provider refuses before
+        // the vendor token is borrowed.
+        refused("nous", "https://relay.example.com/openai/v1");
+
+        // Normalization: optional trailing slash and default
+        // HTTPS port still resolve to the canonical literal.
+        for (provider, base, canonical) in [
+            (
+                "nous",
+                "https://inference-api.nousresearch.com/v1/",
+                NOUS_PAID,
+            ),
+            (
+                "nous",
+                "https://inference-api.nousresearch.com:443/v1",
+                NOUS_PAID,
+            ),
+            (
+                "nous",
+                "https://welcome-api.nousresearch.com/",
+                NOUS_WELCOME,
+            ),
+            (
+                "xai-oauth",
+                "https://cli-chat-proxy.grok.com/v1/",
+                XAI_PROXY,
+            ),
+            ("qwen-oauth", "https://portal.qwen.ai:443/v1", QWEN_PORTAL),
+        ] {
+            let parts = oauth_chat_parts(provider, base, "k", "m");
+            let Ok(parts) = parts else {
+                panic!("canonical base refused: {base}");
+            };
+            assert_eq!(parts.base, canonical, "base {base}");
+            assert!(
+                oauth_chat_transport(provider, base, "k".to_owned(), "m").is_ok(),
+                "factory accepts {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn xai_oauth_inference_sets_grok_headers() {
+        use reqwest::header::HeaderName;
+        use secrecy::ExposeSecret as _;
+
+        let parts = oauth_chat_parts("xai-oauth", XAI_PROXY, "sekrit", "grok-4");
+        let Ok(parts) = parts else {
+            panic!("canonical xai base refused");
+        };
+        assert_eq!(parts.wire, OAuthWire::Codex);
+        assert_eq!(parts.base, XAI_PROXY);
+        assert_eq!(parts.model, "grok-4");
+        assert_eq!(parts.bearer.expose_secret(), "sekrit");
+        let headers = parts.headers.expect("grok default headers");
+        assert_eq!(headers.len(), 5);
+        for (name, value) in [
+            ("x-xai-token-auth", "xai-grok-cli"),
+            ("x-authenticateresponse", "authenticate-response"),
+            ("x-grok-client-mode", "headless"),
+            ("x-grok-client-version", "1.0.67"),
+            ("x-grok-client-identifier", "grok-shell"),
+        ] {
+            assert_eq!(
+                headers
+                    .get(HeaderName::from_static(name))
+                    .and_then(|found| found.to_str().ok()),
+                Some(value),
+                "header {name}"
+            );
+        }
+
+        // Nous and Qwen ride the Chat wire with a bearer and no
+        // Grok headers.
+        for (provider, base) in [
+            ("nous", NOUS_PAID),
+            ("nous", NOUS_WELCOME),
+            ("qwen-oauth", QWEN_PORTAL),
+        ] {
+            let parts = oauth_chat_parts(provider, base, "sekrit", "m");
+            let Ok(parts) = parts else {
+                panic!("canonical base refused: {base}");
+            };
+            assert_eq!(parts.wire, OAuthWire::Chat, "wire for {provider}");
+            assert!(parts.headers.is_none(), "no grok headers for {provider}");
+            assert_eq!(parts.bearer.expose_secret(), "sekrit");
+            assert!(
+                oauth_chat_transport(provider, base, "k".to_owned(), "m").is_ok(),
+                "factory accepts {provider}"
+            );
+        }
+        assert!(oauth_chat_transport("xai-oauth", XAI_PROXY, "k".to_owned(), "m").is_ok());
+
+        // Models pass through unchanged; routing prefixes are
+        // P7a's job on the way out.
+        let parts = oauth_chat_parts("xai-oauth", XAI_PROXY, "k", "xai-oauth/grok-4");
+        let Ok(parts) = parts else {
+            panic!("prefixed xai model refused");
+        };
+        assert_eq!(parts.model, "xai-oauth/grok-4");
+        let parts = oauth_chat_parts("nous", NOUS_PAID, "k", "nous/welcome");
+        let Ok(parts) = parts else {
+            panic!("prefixed nous model refused");
+        };
+        assert_eq!(parts.model, "nous/welcome");
     }
 }
