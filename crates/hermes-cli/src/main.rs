@@ -13417,17 +13417,17 @@ fn guard_doctor_paths(paths: &EffectivePaths) -> Result<(), String> {
 
 /// One bare-`doctor` check verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DoctorVerdict {
+pub(crate) enum DoctorVerdict {
     Pass,
     Fail,
     Skip,
 }
 
 /// One bare-`doctor` check outcome (name, verdict, detail line).
-struct DoctorCheck {
-    name: &'static str,
-    verdict: DoctorVerdict,
-    detail: String,
+pub(crate) struct DoctorCheck {
+    pub(crate) name: &'static str,
+    pub(crate) verdict: DoctorVerdict,
+    pub(crate) detail: String,
 }
 
 /// First malformed `.env` line (1-based), if any: blank lines and
@@ -13866,6 +13866,11 @@ fn doctor_checks(paths: &EffectivePaths) -> Vec<DoctorCheck> {
             format!("cannot locate the running executable: {e}; skipped"),
         ),
     });
+
+    // Native login services (read-only status observation): the
+    // `autostart` row plus, on Linux with an installed service,
+    // `systemd_linger`.
+    checks.extend(native_service::service_checks(paths));
 
     checks
 }

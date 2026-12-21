@@ -1478,6 +1478,442 @@ async fn probe_health(
     Ok(())
 }
 
+/// Tri-state linger for the `systemd_linger` doctor row: enabled,
+/// disabled, or unrecognized (reported as unknown, never as yes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(unix)]
+enum LingerState {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Parse the `Linger=<yes|no|unknown>` token hermes-installer
+/// embeds in the gateway status row's detail. Anything else —
+/// including no token at all — is unknown.
+#[cfg(unix)]
+fn parse_linger_detail(detail: &str) -> LingerState {
+    detail
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("Linger="))
+        .map(|value| match value {
+            "yes" => LingerState::Yes,
+            "no" => LingerState::No,
+            _ => LingerState::Unknown,
+        })
+        .unwrap_or(LingerState::Unknown)
+}
+
+/// What the service verdict mapper needs: the platform's gateway
+/// unit name, whether a linger row applies (Linux with an
+/// installed service), the install-file state, the manager's rows
+/// (or its error), and the login uid for remedial actions.
+#[cfg(unix)]
+struct ServiceObservation<'a> {
+    gateway_unit: &'a str,
+    linger_applies: bool,
+    files: &'a hermes_installer::service_files::ServiceFilesStatus,
+    rows: Result<&'a [ServiceStatus], String>,
+    uid: u32,
+}
+
+fn doctor_check(
+    name: &'static str,
+    verdict: super::DoctorVerdict,
+    detail: String,
+) -> super::DoctorCheck {
+    super::DoctorCheck {
+        name,
+        verdict,
+        detail,
+    }
+}
+
+/// Pure verdict mapper (test seam): install-file state, manager
+/// rows or the manager's error, and linger state in; `autostart`
+/// plus (on Linux with an installed service) `systemd_linger`
+/// doctor rows out. Read-only: every failure names one of
+/// `gateway service-status --deep`, `gateway start`, or
+/// `loginctl enable-linger <uid>`.
+#[cfg(unix)]
+fn service_check_rows(obs: &ServiceObservation<'_>) -> Vec<super::DoctorCheck> {
+    use hermes_installer::service_files::ServiceFilesStatus;
+
+    match obs.files {
+        ServiceFilesStatus::Absent => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Skip,
+                "no hermes-rs gateway services installed; skipped (run gateway install to manage login services)".to_owned(),
+            )];
+        }
+        ServiceFilesStatus::Incomplete { missing, .. } => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                format!(
+                    "service definitions incomplete (missing: {}); run gateway service-status --deep",
+                    missing.join(", ")
+                ),
+            )];
+        }
+        ServiceFilesStatus::Interrupted { .. } => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                "service definition publication was interrupted; run gateway service-status --deep"
+                    .to_owned(),
+            )];
+        }
+        ServiceFilesStatus::Installed(_) => {}
+    }
+
+    let rows = match &obs.rows {
+        Err(error) => {
+            let mut out = vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                format!("service manager error: {error}; run gateway service-status --deep"),
+            )];
+            if obs.linger_applies {
+                out.push(doctor_check(
+                    "systemd_linger",
+                    super::DoctorVerdict::Skip,
+                    "linger state unknown (manager error); skipped".to_owned(),
+                ));
+            }
+            return out;
+        }
+        Ok(rows) => *rows,
+    };
+
+    let mut out = Vec::new();
+    match rows.iter().find(|row| row.name == obs.gateway_unit) {
+        None => out.push(doctor_check(
+            "autostart",
+            super::DoctorVerdict::Fail,
+            format!(
+                "{} is installed but the manager does not list it (stale definition); run gateway service-status --deep",
+                obs.gateway_unit
+            ),
+        )),
+        Some(gateway) if !gateway.installed => out.push(doctor_check(
+            "autostart",
+            super::DoctorVerdict::Fail,
+            format!(
+                "{} unit file missing (stale definition); run gateway service-status --deep",
+                obs.gateway_unit
+            ),
+        )),
+        Some(gateway) if gateway.enabled.is_none() => out.push(doctor_check(
+            "autostart",
+            super::DoctorVerdict::Fail,
+            format!(
+                "{} enabled state unknown (foreign or unreadable definition); run gateway service-status --deep",
+                obs.gateway_unit
+            ),
+        )),
+        Some(gateway) if gateway.enabled == Some(false) => out.push(doctor_check(
+            "autostart",
+            super::DoctorVerdict::Fail,
+            format!(
+                "{} is installed but disabled{}; run gateway service-status --deep",
+                obs.gateway_unit,
+                if gateway.running {
+                    " (running now; will not autostart)"
+                } else {
+                    " (stopped)"
+                }
+            ),
+        )),
+        Some(gateway) if gateway.running => out.push(doctor_check(
+            "autostart",
+            super::DoctorVerdict::Pass,
+            match gateway.pid {
+                Some(pid) => format!(
+                    "{} is installed, enabled and running (pid {pid})",
+                    obs.gateway_unit
+                ),
+                None => format!(
+                    "{} is installed, enabled and running",
+                    obs.gateway_unit
+                ),
+            },
+        )),
+        Some(_) => out.push(doctor_check(
+            "autostart",
+            super::DoctorVerdict::Fail,
+            format!(
+                "{} is enabled but stopped; run gateway start",
+                obs.gateway_unit
+            ),
+        )),
+    }
+
+    if obs.linger_applies {
+        let linger = rows
+            .iter()
+            .find_map(|row| match parse_linger_detail(&row.detail) {
+                LingerState::Unknown => None,
+                known => Some(known),
+            })
+            .unwrap_or(LingerState::Unknown);
+        out.push(match linger {
+            LingerState::Yes => doctor_check(
+                "systemd_linger",
+                super::DoctorVerdict::Pass,
+                "linger enabled (user services start at boot without login)".to_owned(),
+            ),
+            LingerState::No => doctor_check(
+                "systemd_linger",
+                super::DoctorVerdict::Fail,
+                format!("Linger is disabled; run loginctl enable-linger {}", obs.uid),
+            ),
+            LingerState::Unknown => doctor_check(
+                "systemd_linger",
+                super::DoctorVerdict::Skip,
+                "linger state unknown; skipped".to_owned(),
+            ),
+        });
+    }
+    out
+}
+
+/// Windows service observation for doctor: registration and
+/// process lines as reported, never managed. Unknown
+/// registration and a fresh machine skip; a stale launcher
+/// fails; a clean registration passes.
+#[cfg_attr(unix, allow(dead_code))]
+fn windows_service_checks(
+    status: &hermes_installer::service_windows::WindowsStatus,
+) -> Vec<super::DoctorCheck> {
+    if !status.registration_known {
+        return vec![doctor_check(
+            "autostart",
+            super::DoctorVerdict::Skip,
+            "Windows gateway registration is unknown (the Scheduled Task query failed); skipped"
+                .to_owned(),
+        )];
+    }
+    if status
+        .lines
+        .iter()
+        .any(|line| line.contains("not installed"))
+    {
+        return vec![doctor_check(
+            "autostart",
+            super::DoctorVerdict::Skip,
+            "no hermes-rs gateway services installed; skipped".to_owned(),
+        )];
+    }
+    match status.lines.iter().find(|line| line.starts_with('✗')) {
+        Some(problem) => vec![doctor_check(
+            "autostart",
+            super::DoctorVerdict::Fail,
+            format!("{problem}; run gateway service-status --deep"),
+        )],
+        None => vec![doctor_check(
+            "autostart",
+            super::DoctorVerdict::Pass,
+            format!(
+                "Windows gateway service present ({})",
+                status.lines.join("; ")
+            ),
+        )],
+    }
+}
+
+/// Doctor rows for the native login services: `autostart` plus,
+/// on Linux with an installed service, `systemd_linger`.
+/// Read-only throughout — status queries and directory reads; a
+/// failing manager or unreadable directory fails the row, it
+/// never installs, enables, or starts anything.
+pub(crate) fn service_checks(paths: &EffectivePaths) -> Vec<super::DoctorCheck> {
+    #[cfg(unix)]
+    {
+        service_checks_unix(paths)
+    }
+    #[cfg(not(unix))]
+    {
+        service_checks_non_unix(paths)
+    }
+}
+
+#[cfg(not(unix))]
+fn service_checks_non_unix(paths: &EffectivePaths) -> Vec<super::DoctorCheck> {
+    let env = |key: &str| std::env::var_os(key);
+    if Backend::host() != Backend::Windows {
+        return vec![doctor_check(
+            "autostart",
+            super::DoctorVerdict::Skip,
+            UNSUPPORTED_PLATFORM.to_owned(),
+        )];
+    }
+    let dir = match windows_startup_dir(&env) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                format!("cannot resolve the Startup folder: {error}"),
+            )];
+        }
+    };
+    let root = match canonical_root(&paths.root, paths.python_root.as_deref()) {
+        Ok(root) => root,
+        Err(error) => {
+            return vec![doctor_check("autostart", super::DoctorVerdict::Fail, error)];
+        }
+    };
+    let pid = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::canonicalize(exe).ok())
+        .and_then(|exe| verified_record_pid(&root, &exe));
+    let status = hermes_installer::windows_status(&ProcessManager, &dir, &root, pid, false);
+    windows_service_checks(&status)
+}
+
+#[cfg(unix)]
+fn service_checks_unix(paths: &EffectivePaths) -> Vec<super::DoctorCheck> {
+    use hermes_installer::service_files::{ServiceFilesStatus, service_files_status};
+    use hermes_installer::service_manager::ServiceAction;
+    use hermes_installer::units::ServicePlatform;
+
+    let env = |key: &str| std::env::var_os(key);
+    let (platform, service_platform) = match Backend::host() {
+        Backend::Systemd => (UnixPlatform::Systemd, ServicePlatform::Systemd),
+        Backend::Launchd => (UnixPlatform::Launchd, ServicePlatform::Launchd),
+        Backend::Windows | Backend::Unsupported => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Skip,
+                UNSUPPORTED_PLATFORM.to_owned(),
+            )];
+        }
+    };
+    let dir = match platform {
+        UnixPlatform::Systemd => systemd_user_dir(&env),
+        UnixPlatform::Launchd => launch_agents_dir(&env),
+    };
+    let dir = match dir {
+        Ok(dir) => dir,
+        Err(error) => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                format!("cannot resolve the service directory: {error}"),
+            )];
+        }
+    };
+    // Ownership is read from the directory the manager resolves,
+    // mirroring the status verb (a symlinked unit directory reads
+    // through its target for observation).
+    let probe_dir = match std::fs::canonicalize(&dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => dir.clone(),
+        Err(error) => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                format!("cannot read service directory {}: {error}", dir.display()),
+            )];
+        }
+    };
+    let files = match service_files_status(&probe_dir, service_platform) {
+        Ok(files) => files,
+        Err(error) => {
+            return vec![doctor_check(
+                "autostart",
+                super::DoctorVerdict::Fail,
+                format!(
+                    "cannot read service definitions in {}: {error}; run gateway service-status --deep",
+                    probe_dir.display()
+                ),
+            )];
+        }
+    };
+    let gateway_unit: &str = match platform {
+        UnixPlatform::Systemd => hermes_installer::units::NATIVE_GATEWAY_SERVICE,
+        UnixPlatform::Launchd => hermes_installer::units::NATIVE_GATEWAY_LABEL,
+    };
+    let linger_applies = platform == UnixPlatform::Systemd;
+    let spec = match &files {
+        ServiceFilesStatus::Installed(spec) => spec,
+        _ => {
+            return service_check_rows(&ServiceObservation {
+                gateway_unit,
+                linger_applies,
+                files: &files,
+                rows: Ok(&[]),
+                uid: 0,
+            });
+        }
+    };
+    let root = match canonical_root(&paths.root, paths.python_root.as_deref()) {
+        Ok(root) => root,
+        Err(error) => {
+            return vec![doctor_check("autostart", super::DoctorVerdict::Fail, error)];
+        }
+    };
+    if spec.home != root {
+        return vec![doctor_check(
+            "autostart",
+            super::DoctorVerdict::Skip,
+            format!(
+                "the hermes-rs gateway services in {} belong to Hermes root {}; skipped (this command uses root {})",
+                dir.display(),
+                spec.home.display(),
+                root.display()
+            ),
+        )];
+    }
+    let manager = &ProcessManager;
+    let uid = match login_uid(manager) {
+        Ok(uid) => uid,
+        Err(error) => {
+            return service_check_rows(&ServiceObservation {
+                gateway_unit,
+                linger_applies,
+                files: &files,
+                rows: Err(error),
+                uid: 0,
+            });
+        }
+    };
+    let rows = match platform {
+        UnixPlatform::Systemd => hermes_installer::service_systemd::systemd(
+            manager,
+            &dir,
+            uid,
+            spec,
+            ServiceAction::Status,
+        ),
+        UnixPlatform::Launchd => hermes_installer::service_launchd::launchd(
+            manager,
+            &dir,
+            uid,
+            spec,
+            ServiceAction::Status,
+        ),
+    };
+    match rows {
+        Ok(rows) => service_check_rows(&ServiceObservation {
+            gateway_unit,
+            linger_applies,
+            files: &files,
+            rows: Ok(&rows),
+            uid,
+        }),
+        Err(error) => service_check_rows(&ServiceObservation {
+            gateway_unit,
+            linger_applies,
+            files: &files,
+            rows: Err(error.to_string()),
+            uid,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2183,6 +2619,168 @@ mod tests {
             snapshot_with(&manager, UnixPlatform::Launchd, &fixture.units, &other)
                 .expect("snapshot"),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    fn doctor_verdict(checks: &[crate::DoctorCheck], name: &str) -> crate::DoctorVerdict {
+        checks
+            .iter()
+            .find(|check| check.name == name)
+            .expect("check present")
+            .verdict
+    }
+
+    #[cfg(unix)]
+    fn doctor_detail<'a>(checks: &'a [crate::DoctorCheck], name: &str) -> &'a str {
+        checks
+            .iter()
+            .find(|check| check.name == name)
+            .expect("check present")
+            .detail
+            .as_str()
+    }
+
+    #[cfg(unix)]
+    fn fake_service_row(installed: bool, enabled: Option<bool>, running: bool) -> ServiceStatus {
+        use hermes_installer::units::NATIVE_GATEWAY_SERVICE;
+        ServiceStatus {
+            name: NATIVE_GATEWAY_SERVICE.to_owned(),
+            installed,
+            enabled,
+            running,
+            pid: running.then_some(4242),
+            detail: "LoadState=loaded ActiveState=active Linger=yes".to_owned(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_service_reports_disabled_linger_and_stopped_service() {
+        use hermes_installer::service_files::ServiceFilesStatus;
+        use hermes_installer::units::NATIVE_GATEWAY_SERVICE;
+
+        fn observe<'a>(
+            files: &'a ServiceFilesStatus,
+            rows: Result<&'a [ServiceStatus], String>,
+        ) -> ServiceObservation<'a> {
+            ServiceObservation {
+                gateway_unit: NATIVE_GATEWAY_SERVICE,
+                linger_applies: true,
+                files,
+                rows,
+                uid: 1000,
+            }
+        }
+        let files = ServiceFilesStatus::Installed(spec_for(Path::new("/opt/hermes")));
+
+        // Installed, enabled and running, but linger disabled: the
+        // linger row fails with the exact remedial command.
+        let running = [ServiceStatus {
+            detail: "LoadState=loaded ActiveState=active Linger=no".to_owned(),
+            ..fake_service_row(true, Some(true), true)
+        }];
+        let checks = service_check_rows(&observe(&files, Ok(&running)));
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Pass
+        );
+        assert_eq!(
+            doctor_verdict(&checks, "systemd_linger"),
+            crate::DoctorVerdict::Fail
+        );
+        assert!(
+            doctor_detail(&checks, "systemd_linger").contains("loginctl enable-linger 1000"),
+            "{}",
+            doctor_detail(&checks, "systemd_linger")
+        );
+
+        // Enabled but stopped: names the component, points at start.
+        let stopped = [fake_service_row(true, Some(true), false)];
+        let checks = service_check_rows(&observe(&files, Ok(&stopped)));
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Fail
+        );
+        let detail = doctor_detail(&checks, "autostart");
+        assert!(
+            detail.contains(NATIVE_GATEWAY_SERVICE) && detail.contains("gateway start"),
+            "{detail}"
+        );
+        assert_eq!(
+            doctor_verdict(&checks, "systemd_linger"),
+            crate::DoctorVerdict::Pass
+        );
+
+        // Fresh uninstalled system: one SKIP row, no linger row.
+        let absent = ServiceFilesStatus::Absent;
+        let checks = service_check_rows(&ServiceObservation {
+            gateway_unit: NATIVE_GATEWAY_SERVICE,
+            linger_applies: true,
+            files: &absent,
+            rows: Ok(&[]),
+            uid: 1000,
+        });
+        assert_eq!(checks.len(), 1);
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Skip
+        );
+
+        // Unknown backend error: autostart FAILs with the deep
+        // inspection action, linger is explicit unknown.
+        let checks = service_check_rows(&observe(
+            &files,
+            Err("systemctl --user show failed: bus unavailable".to_owned()),
+        ));
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Fail
+        );
+        assert!(
+            doctor_detail(&checks, "autostart").contains("gateway service-status --deep"),
+            "{}",
+            doctor_detail(&checks, "autostart")
+        );
+        assert_eq!(
+            doctor_verdict(&checks, "systemd_linger"),
+            crate::DoctorVerdict::Skip
+        );
+
+        // Windows observation: unknown registration skips, a
+        // missing launcher fails, a clean registration passes.
+        let status = hermes_installer::service_windows::WindowsStatus {
+            lines: vec!["✗ Windows service registration unavailable".to_owned()],
+            registration_known: false,
+        };
+        let checks = windows_service_checks(&status);
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Skip
+        );
+        let status = hermes_installer::service_windows::WindowsStatus {
+            lines: vec![
+                "✓ Scheduled Task registered: Hermes_Gateway".to_owned(),
+                "✗ Auto-start at sign-in cannot start the gateway: launcher missing".to_owned(),
+            ],
+            registration_known: true,
+        };
+        let checks = windows_service_checks(&status);
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Fail
+        );
+        let status = hermes_installer::service_windows::WindowsStatus {
+            lines: vec![
+                "✓ Scheduled Task registered: Hermes_Gateway".to_owned(),
+                "✓ Gateway process running (PID: 4242)".to_owned(),
+            ],
+            registration_known: true,
+        };
+        let checks = windows_service_checks(&status);
+        assert_eq!(
+            doctor_verdict(&checks, "autostart"),
+            crate::DoctorVerdict::Pass
         );
     }
 }
