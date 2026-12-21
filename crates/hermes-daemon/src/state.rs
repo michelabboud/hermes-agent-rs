@@ -116,6 +116,11 @@ pub struct RuntimeState {
     /// Absent in dashboard-only state and whenever unattended drivers
     /// were refused at startup; the driver closes its end at shutdown.
     kanban_nudges: Mutex<Option<tokio::sync::mpsc::Sender<crate::kanban_driver::DispatchNudge>>>,
+    /// Dashboard login sessions. Off until startup installs the
+    /// configured ledger explicitly.
+    // Wired by D3+; exercised by tests until then.
+    #[allow(dead_code)]
+    dashboard_auth: crate::dashboard_auth::DashboardAuth,
 }
 
 impl RuntimeState {
@@ -146,7 +151,27 @@ impl RuntimeState {
             backpressured: AtomicUsize::new(0),
             inflight_sessions: Mutex::new(BTreeMap::new()),
             kanban_nudges: Mutex::new(None),
+            dashboard_auth: crate::dashboard_auth::DashboardAuth::disabled(),
         }
+    }
+
+    /// Explicit startup installation of the configured dashboard
+    /// session ledger, replacing the off state from [`Self::new`].
+    // Wired by D3+; exercised by tests until then.
+    #[allow(dead_code)]
+    pub(crate) fn with_dashboard_auth(
+        mut self,
+        auth: crate::dashboard_auth::DashboardAuth,
+    ) -> Self {
+        self.dashboard_auth = auth;
+        self
+    }
+
+    /// The dashboard session ledger.
+    // Wired by D3+; exercised by tests until then.
+    #[allow(dead_code)]
+    pub(crate) fn dashboard_auth(&self) -> &crate::dashboard_auth::DashboardAuth {
+        &self.dashboard_auth
     }
 
     /// Register the running kanban driver's nudge queue. Called by
@@ -932,6 +957,26 @@ mod tests {
 
     fn state() -> RuntimeState {
         RuntimeState::new(4242, PathBuf::from("/tmp/hermes-test-home"))
+    }
+
+    #[test]
+    fn dashboard_auth_installs_explicitly_over_off() {
+        use crate::dashboard_auth::{Channel, DashboardAuth};
+
+        let off = state();
+        assert!(
+            off.dashboard_auth()
+                .verify("anything", Channel::Browser)
+                .is_none(),
+            "off ledger verifies nothing"
+        );
+        let installed = state().with_dashboard_auth(DashboardAuth::disabled());
+        assert!(
+            installed
+                .dashboard_auth()
+                .verify("anything", Channel::Browser)
+                .is_none()
+        );
     }
 
     #[test]
