@@ -4151,10 +4151,10 @@ struct DashboardArgs {
 #[derive(Args, Debug, Default)]
 struct DoctorArgs {
     /// Attempt automatic repairs (directory structure + SOUL.md +
-    /// config drift + .env; every other repair item is reported as not available)
+    /// config drift + .env + state.db derived indexes)
     #[arg(
         long = "fix",
-        help = "repair what this build can repair (missing directories, SOUL.md template, config drift, .env file)"
+        help = "repair what this build can repair (missing directories, SOUL.md template, config drift, .env file, state.db indexes)"
     )]
     fix: bool,
     /// Probe the configured provider endpoint with one bounded,
@@ -13402,10 +13402,10 @@ const KNOWN_ADVISORY_IDS: &[&str] = &["shai-hulud-2026-05"];
 /// Timeout for one `doctor --live` provider probe.
 const DOCTOR_LIVE_TIMEOUT_SECS: u64 = 15;
 
-/// `doctor --fix` UNAVAILABLE items: repairs upstream performs
-/// that have no backing operation in this build. Each prints one
-/// `doctor --fix: <item> is not available...` line.
-const DOCTOR_FIX_UNAVAILABLE: &[&str] = &["state.db repair"];
+// Historical note: every `doctor --fix` repair item has a real backing
+// operation since plan 09 D3, so the old unconditional
+// `DOCTOR_FIX_UNAVAILABLE` refusal list is gone (a state.db repair
+// that cannot run fails the command with its reason instead).
 
 /// Doctor report: resolve and print the selected profile's
 /// effective Rust paths (the same defaults every other command
@@ -14352,14 +14352,60 @@ fn doctor_fix_env_existing(home: &Path, env_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `doctor --fix` state repair (plan 09 D3): rebuild drifted derived
+/// FTS indexes and checkpoint a large WAL through the owned store
+/// writer. Only a pre-existing guarded database is ever opened — a
+/// missing `state.db` skips with a message and creates nothing.
+/// Ownership was validated by [`guard_doctor_paths`] before
+/// [`doctor_fix`] runs, so no second ownership probe happens here.
+fn doctor_fix_state(paths: &EffectivePaths) -> Result<(), String> {
+    let db_path = &paths.state_db;
+    match std::fs::symlink_metadata(db_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "doctor --fix: {} absent; state repair skipped",
+                db_path.display()
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot stat {}: {e}; nothing was changed",
+                db_path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let holder = hermes_store::StoreHolder::open_own_db(db_path).map_err(|e| e.to_string())?;
+    let (rebuilt, log_frames, checkpointed_frames) = holder
+        .repair_session_indexes_and_wal()
+        .map_err(|e| e.to_string())?;
+    if rebuilt {
+        println!("doctor --fix: rebuilt stale derived FTS indexes");
+    }
+    if log_frames > 0 || checkpointed_frames > 0 {
+        if log_frames > checkpointed_frames {
+            println!(
+                "doctor --fix: state WAL checkpoint partial (busy): \
+                 {checkpointed_frames}/{log_frames} frames"
+            );
+        } else {
+            println!(
+                "doctor --fix: state WAL checkpointed ({checkpointed_frames}/{log_frames} frames)"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `doctor --fix`: run only the repairs with real backing
 /// operations — create the profile directory structure and the
 /// SOUL.md template (upstream `_check_directory_structure`), plus
-/// the config drift repair ([`doctor_fix_config`]) and the dotenv
-/// repair ([`doctor_fix_env`]).
-/// Every other upstream repair item prints its honest
-/// not-available line. Returns false when anything remains
-/// unrepaired (the caller then exits 1).
+/// the config drift repair ([`doctor_fix_config`]), the dotenv
+/// repair ([`doctor_fix_env`]), and the state repair
+/// ([`doctor_fix_state`]). Every upstream repair item has a real
+/// backing operation now. Returns false when any repair fails (the
+/// caller then exits 1).
 fn doctor_fix(paths: &EffectivePaths) -> bool {
     let home = &paths.profile_home;
     let mut ok = true;
@@ -14416,8 +14462,8 @@ fn doctor_fix(paths: &EffectivePaths) -> bool {
         println!("doctor --fix: {e}");
         ok = false;
     }
-    for item in DOCTOR_FIX_UNAVAILABLE {
-        println!("doctor --fix: {item} is not available in this build");
+    if let Err(e) = doctor_fix_state(paths) {
+        println!("doctor --fix: {e}");
         ok = false;
     }
     ok
@@ -24994,6 +25040,23 @@ mod tests {
             before.as_bytes(),
             "refused repair leaves exact bytes"
         );
+    }
+
+    #[test]
+    fn doctor_repair_state_skips_missing_database() {
+        // D3 RED: no state.db, no repair, no new file. `doctor_fix_state` is new.
+        let base = tempfile::tempdir().expect("tempdir");
+        let home = base.path().join("profile");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let paths = EffectivePaths {
+            root: base.path().to_path_buf(),
+            profile_home: home.clone(),
+            config: home.join("config.yaml"),
+            state_db: home.join("state.db"),
+            python_root: None,
+        };
+        super::doctor_fix_state(&paths).expect("missing db must skip");
+        assert!(!home.join("state.db").exists(), "skip must create nothing");
     }
 
     #[test]

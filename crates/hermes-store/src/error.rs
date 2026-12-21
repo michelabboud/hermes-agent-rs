@@ -66,6 +66,22 @@ pub enum StoreError {
         /// Seconds spent retrying before giving up.
         waited_s: f64,
     },
+
+    /// Canonical (non-derived) data or the schema itself is corrupt —
+    /// inconsistency that survives a derived-index rebuild, or a
+    /// corrupt read during repair. Automatic repair covers derived
+    /// data only; the operator restores from backup. Never a license
+    /// to delete the database, replace a live file, or write
+    /// `sqlite_schema` directly.
+    #[error(
+        "state database {path} has canonical corruption ({detail}); restore from a backup or recover manually — automatic repair covers derived indexes only"
+    )]
+    Corruption {
+        /// Display path of the database holding the corruption.
+        path: String,
+        /// Table and operation classification plus the SQLite detail.
+        detail: String,
+    },
 }
 
 /// Result alias used across this crate.

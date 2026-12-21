@@ -2451,6 +2451,167 @@ fn stored_fts_form(sql: &str) -> String {
     compact
 }
 
+/// Derived FTS indexes the doctor repair checks and rebuilds.
+/// Constant names only — never interpolated from database content.
+const REPAIRABLE_FTS_TABLES: [&str; 2] = ["messages_fts", "messages_fts_trigram"];
+
+/// WAL size above which the repair checkpoints (50 MiB).
+const REPAIR_WAL_CHECKPOINT_MIN_BYTES: u64 = 50 * 1024 * 1024;
+
+/// One derived index's health under the rank-1 integrity check.
+enum FtsIndexHealth {
+    /// Present and consistent; nothing to do.
+    Clean,
+    /// Present but inconsistent with its content table; rebuild it.
+    Drifted,
+    /// Absent, or unusable without its tokenizer; not drift, skip it.
+    Skipped,
+}
+
+/// Whether a rusqlite failure reports database corruption
+/// (`SQLITE_CORRUPT` — what a rank-1 integrity check raises on drift).
+fn is_corruption_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, _) => ffi.code == ErrorCode::DatabaseCorrupt,
+        _ => {
+            let msg = err.to_string().to_lowercase();
+            msg.contains("malformed") || msg.contains("database disk image")
+        }
+    }
+}
+
+/// Whether a rusqlite failure is a missing FTS tokenizer (the trigram
+/// index on a build without trigram support): environmental, never drift.
+fn is_missing_tokenizer_error(err: &rusqlite::Error) -> bool {
+    err.to_string().contains("no such tokenizer")
+}
+
+/// Run the FTS5 `integrity-check` at rank 1 over `table` (one of
+/// [`REPAIRABLE_FTS_TABLES`]), collecting any inconsistency rows.
+/// Rank 1 is the deep form: the plain check misses content drift on
+/// external-content tables while rank 1 fails on it (probed against
+/// SQLite 3.45: drifted rank-1 raises `database disk image is
+/// malformed`, plain returns no rows).
+fn fts_integrity_rank1(conn: &Connection, table: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!(
+        "INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)"
+    ))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Health of one derived index: absent tables and missing-tokenizer
+/// failures skip (not drift); a corruption failure or any returned
+/// row means drift; anything else propagates to the caller.
+fn fts_index_health(conn: &Connection, table: &str) -> StoreResult<FtsIndexHealth> {
+    let present: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    if present == 0 {
+        return Ok(FtsIndexHealth::Skipped);
+    }
+    match fts_integrity_rank1(conn, table) {
+        Ok(rows) if rows.is_empty() => Ok(FtsIndexHealth::Clean),
+        Ok(_) => Ok(FtsIndexHealth::Drifted),
+        Err(err) if is_missing_tokenizer_error(&err) => Ok(FtsIndexHealth::Skipped),
+        Err(err) if is_corruption_error(&err) => Ok(FtsIndexHealth::Drifted),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Wrap a repair-step SQLite failure with its table and operation:
+/// corruption becomes [`StoreError::Corruption`] carrying the path
+/// and restore guidance; busy errors pass through untouched so the
+/// write retry still recognizes them.
+fn classify_repair_error(
+    db_path: &Path,
+    table: &str,
+    operation: &str,
+    err: rusqlite::Error,
+) -> StoreError {
+    if is_busy_error(&err) || !is_corruption_error(&err) {
+        return StoreError::Sqlite(err);
+    }
+    StoreError::Corruption {
+        path: db_path.display().to_string(),
+        detail: format!("{table} {operation}: {err}"),
+    }
+}
+
+impl StoreHolder {
+    /// Doctor repair (plan 09 D3): check both derived FTS indexes with
+    /// the FTS5 rank-1 `integrity-check`, rebuild just the affected
+    /// ones in one transaction, recheck, then checkpoint a large WAL.
+    /// Returns (rebuilt_any, WAL log frames, WAL checkpointed frames);
+    /// frames are (0, 0) when the WAL sits below the 50 MiB
+    /// checkpoint threshold.
+    ///
+    /// Runs on the owned writer under its mutex with lock retry.
+    /// Schema healing stays in [`init_schema`]: absent indexes are
+    /// not drift. Inconsistency surviving a rebuild, or any
+    /// canonical/schema corruption, returns [`StoreError::Corruption`]
+    /// with the path and restore guidance — automatic repair never
+    /// deletes, replaces, or rewrites canonical state.
+    pub fn repair_session_indexes_and_wal(&self) -> StoreResult<(bool, i64, i64)> {
+        let rebuilt = self.run_write(WRITE_PATIENCE_S, |conn| {
+            let mut affected: Vec<&str> = Vec::new();
+            for table in REPAIRABLE_FTS_TABLES {
+                match fts_index_health(conn, table)? {
+                    FtsIndexHealth::Clean | FtsIndexHealth::Skipped => {}
+                    FtsIndexHealth::Drifted => affected.push(table),
+                }
+            }
+            for table in &affected {
+                conn.execute(
+                    &format!("INSERT INTO {table}({table}) VALUES('rebuild')"),
+                    [],
+                )
+                .map_err(|err| classify_repair_error(&self.path, table, "rebuild", err))?;
+            }
+            for table in &affected {
+                match fts_integrity_rank1(conn, table) {
+                    Ok(rows) if rows.is_empty() => {}
+                    Ok(rows) => {
+                        let detail: Vec<&str> = rows.iter().take(3).map(String::as_str).collect();
+                        return Err(StoreError::Corruption {
+                            path: self.path.display().to_string(),
+                            detail: format!("{table} recheck after rebuild: {}", detail.join("; ")),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(classify_repair_error(&self.path, table, "recheck", err));
+                    }
+                }
+            }
+            Ok(!affected.is_empty())
+        })?;
+        // WAL checkpoint after the transaction, only above threshold.
+        // PASSIVE never truncates; a partial checkpoint (log frames
+        // beyond checkpointed frames) means readers still pin the WAL —
+        // the caller reports that as busy from the returned frames.
+        let wal_bytes = std::fs::metadata(PathBuf::from(format!("{}-wal", self.path.display())))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if wal_bytes <= REPAIR_WAL_CHECKPOINT_MIN_BYTES {
+            return Ok((rebuilt, 0, 0));
+        }
+        let (log_frames, checkpointed_frames) = self.with_connection(|conn| {
+            let (_busy, log, checkpointed): (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            Ok((log, checkpointed))
+        })?;
+        Ok((rebuilt, log_frames, checkpointed_frames))
+    }
+}
+
 /// FTS tables on an older release's definition that only the opt-in
 /// optimize-storage transition replaces (upstream `fts_layout_drift`):
 /// BOTH indexes are checked against the layout registry, absent
@@ -3878,6 +4039,123 @@ mod tests {
                 Ok(())
             })
             .expect("trigram assertions");
+    }
+
+    #[test]
+    fn doctor_rebuilds_fts_without_changing_messages() {
+        // D3 RED: one message row, its FTS entries deleted behind the
+        // triggers' back in valid SQLite. Repair must rebuild the
+        // derived indexes (search works again) without touching the
+        // message row. `repair_session_indexes_and_wal` is new.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let _holder = StoreHolder::open_own_db(&path).expect("fresh holder");
+        }
+        let raw = Connection::open(&path).expect("raw conn");
+        raw.execute_batch(
+            "INSERT INTO sessions (id, source, started_at) VALUES ('fts-sess', 'cli', 1.0);\
+             INSERT INTO messages (session_id, role, content, timestamp) \
+             VALUES ('fts-sess', 'user', 'needle-in-base-index', 1.0);",
+        )
+        .expect("seed message");
+        let row_id: i64 = raw
+            .query_row("SELECT id FROM messages", [], |row| row.get(0))
+            .expect("row id");
+        let trigram_present: bool = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name = 'messages_fts_trigram'",
+                [],
+                |row| {
+                    let count: i64 = row.get(0)?;
+                    Ok(count > 0)
+                },
+            )
+            .expect("trigram probe");
+        raw.execute("DELETE FROM messages_fts WHERE rowid = ?1", [row_id])
+            .expect("drop base entry");
+        if trigram_present {
+            raw.execute(
+                "DELETE FROM messages_fts_trigram WHERE rowid = ?1",
+                [row_id],
+            )
+            .expect("drop trigram entry");
+        }
+        let hits: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'needle'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("pre count");
+        assert_eq!(hits, 0, "sabotage must remove the index entry");
+        drop(raw);
+
+        let holder = StoreHolder::open_own_db(&path).expect("reopen");
+        let (rebuilt, log_frames, ckpt_frames) =
+            holder.repair_session_indexes_and_wal().expect("repair");
+        assert!(rebuilt, "drifted indexes must rebuild");
+        assert_eq!(
+            (log_frames, ckpt_frames),
+            (0, 0),
+            "small WAL skips the checkpoint"
+        );
+        holder
+            .with_connection(|conn| {
+                let hits: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'needle'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(hits, 1, "base search works after repair");
+                if trigram_present {
+                    let hits: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM messages_fts_trigram \
+                         WHERE messages_fts_trigram MATCH 'needle'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(hits, 1, "trigram search works after repair");
+                }
+                let (count, content): (i64, String) =
+                    conn.query_row("SELECT COUNT(*), MAX(content) FROM messages", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+                assert_eq!((count, content.as_str()), (1, "needle-in-base-index"));
+                Ok(())
+            })
+            .expect("post assertions");
+        let (rebuilt, _, _) = holder.repair_session_indexes_and_wal().expect("repeat");
+        assert!(!rebuilt, "healthy indexes must not rebuild");
+    }
+
+    #[test]
+    fn doctor_repair_retries_through_writer_busy() {
+        // D3 RED: a sibling connection holds BEGIN IMMEDIATE past the
+        // 1s SQLite busy_timeout; the repair's lock retry must ride
+        // through instead of failing. (A full WriteBusy would burn the
+        // 20s patience; retry-success proves the busy path fast.)
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let holder = StoreHolder::open_own_db(&path).expect("holder");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let blocker_path = path.clone();
+        let blocker_barrier = barrier.clone();
+        let blocker = std::thread::spawn(move || {
+            let raw = Connection::open(&blocker_path).expect("raw conn");
+            raw.execute_batch("BEGIN IMMEDIATE")
+                .expect("take write lock");
+            blocker_barrier.wait();
+            std::thread::sleep(Duration::from_secs(2));
+            raw.execute_batch("ROLLBACK").expect("release");
+        });
+        barrier.wait();
+        let (rebuilt, _, _) = holder
+            .repair_session_indexes_and_wal()
+            .expect("repair rides through busy");
+        assert!(!rebuilt, "fresh db has no drift");
+        blocker.join().expect("blocker done");
     }
 
     /// Stored `display_metadata` text (or NULL) for one message row.

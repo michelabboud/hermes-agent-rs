@@ -684,6 +684,9 @@ fn to_contracts(err: StoreError) -> ContractsError {
             }
         }
         StoreError::Io(inner) => ContractsError::Backend(format!("io: {inner}")),
+        StoreError::Corruption { path, detail } => ContractsError::Backend(format!(
+            "state database {path} has canonical corruption ({detail}); restore from a backup or recover manually — automatic repair covers derived indexes only"
+        )),
     }
 }
 

@@ -1390,27 +1390,21 @@ fn refused_flag_family_exits_1_and_changes_nothing() {
 }
 
 #[test]
-fn doctor_fix_creates_dirs_and_soul_but_reports_unavailable() {
+fn doctor_fix_repairs_backed_items_and_skips_absent_state() {
     let home = tempfile::tempdir().unwrap();
     let out = run(home.path(), &["doctor", "--fix"]);
-    // Backed repairs ran; the unbacked items keep the exit honest.
-    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    // D3: every repair item is backed now, so a fresh home fully succeeds.
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("doctor --fix: created"), "got: {text}");
     assert!(text.contains("SOUL.md (basic template)"), "got: {text}");
-    // D1: the drift refusal is a real repair now — an absent config skips
-    // with a message instead, and the remaining items still refuse honestly.
+    // D1: an absent config skips with a message instead of refusing.
     assert!(text.contains("config repair skipped"), "got: {text}");
     assert!(
         !text.contains("config drift repair is not available in this build"),
         "got: {text}"
     );
-    assert!(
-        text.contains("state.db repair is not available in this build"),
-        "got: {text}"
-    );
-    // D2: the env refusal is a real repair now — a missing .env is
-    // created empty, and the old refusal line is gone.
+    // D2: a missing .env is created empty, and the old refusal line is gone.
     assert!(text.contains("Created empty"), "got: {text}");
     assert!(
         !text.contains("env file repair is not available in this build"),
@@ -1421,13 +1415,24 @@ fn doctor_fix_creates_dirs_and_soul_but_reports_unavailable() {
         b"",
         ".env must be created empty"
     );
+    // D3: a missing state.db skips without creating one, and the last
+    // refusal line is gone with the unavailable list.
+    assert!(text.contains("state repair skipped"), "got: {text}");
+    assert!(
+        !text.contains("is not available in this build"),
+        "got: {text}"
+    );
+    assert!(
+        !home.path().join("state.db").exists(),
+        "skip must not create state.db"
+    );
     for dir in ["cron", "sessions", "logs", "skills", "memories"] {
         assert!(home.path().join(dir).is_dir(), "{dir} must be created");
     }
     assert!(home.path().join("SOUL.md").is_file());
-    // Second run: everything backed already exists.
+    // Second run: everything backed already exists; still green.
     let out = run(home.path(), &["doctor", "--fix"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("exists"), "got: {}", stdout(&out));
     // --ack: unknown id is exit 2 naming the catalog; known persists.
     let out = run(home.path(), &["doctor", "--ack", "bogus-id"]);
