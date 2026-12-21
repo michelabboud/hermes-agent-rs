@@ -1398,8 +1398,15 @@ fn doctor_fix_creates_dirs_and_soul_but_reports_unavailable() {
     let text = stdout(&out);
     assert!(text.contains("doctor --fix: created"), "got: {text}");
     assert!(text.contains("SOUL.md (basic template)"), "got: {text}");
+    // D1: the drift refusal is a real repair now — an absent config skips
+    // with a message instead, and the remaining items still refuse honestly.
+    assert!(text.contains("config repair skipped"), "got: {text}");
     assert!(
-        text.contains("config drift repair is not available in this build"),
+        !text.contains("config drift repair is not available in this build"),
+        "got: {text}"
+    );
+    assert!(
+        text.contains("state.db repair is not available in this build"),
         "got: {text}"
     );
     for dir in ["cron", "sessions", "logs", "skills", "memories"] {

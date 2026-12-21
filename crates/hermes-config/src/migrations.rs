@@ -5,7 +5,8 @@
 //! private clone; a step's queued effects run only after *every* due step
 //! has succeeded, and [`migrate_config_file`] writes the document back at
 //! most once (atomic tempfile rewrite in the same directory, previous
-//! bytes backed up to `<file>.bak-v<from_version>` first). The whole
+//! bytes backed up to `<file>.bak-v<from_version>` — or the first free
+//! `<file>.bak-v<from_version>.<n>` — first). The whole
 //! pass — initial read through publication — runs under the shared
 //! [`ConfigWriteLock`](crate::ConfigWriteLock), and the backup is taken
 //! BEFORE any queued effect runs (validate → backup → effects →
@@ -120,7 +121,8 @@ pub struct MigrateFileOutcome {
     pub applied_steps: Vec<u32>,
     /// True when the file was rewritten (document or stamp changed).
     pub wrote: bool,
-    /// Backup path (`<file>.bak-v<from>`) when [`wrote`](Self::wrote).
+    /// Backup path actually written (`<file>.bak-v<from>`, or the first
+    /// free `<file>.bak-v<from>.<n>`) when [`wrote`](Self::wrote).
     pub backup_path: Option<PathBuf>,
     /// Effect failure warnings (effects run before the write; a failure
     /// never blocks the commit, per Python semantics).
@@ -321,6 +323,61 @@ pub fn migrate_config_file_with_steps(
     migrate_config_file_locked(path, steps, &original_text)
 }
 
+/// Write `original_text` to the first free backup name beside the
+/// config: the base `<file>.bak-v<from>` when unoccupied, else
+/// `<file>.bak-v<from>.<n>` for the smallest free `n` — a prior
+/// backup is never replaced. Creation is `create_new` (an existing
+/// file, symlink included, is never opened for write) with Unix
+/// mode `0600`: backups hold exact config bytes, which may sit next
+/// to secrets. Returns the path actually written.
+fn write_numbered_backup(
+    dir: &Path,
+    file_name: &str,
+    from_version: u32,
+    original_text: &str,
+) -> Result<PathBuf, ConfigError> {
+    let base = format!("{file_name}.bak-v{from_version}");
+    let mut suffix: u32 = 0;
+    loop {
+        let name = if suffix == 0 {
+            base.clone()
+        } else {
+            format!("{base}.{suffix}")
+        };
+        let candidate = dir.join(&name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(original_text.as_bytes())
+                    .map_err(|e| ConfigError::Io {
+                        path: candidate.display().to_string(),
+                        message: e.to_string(),
+                    })?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.checked_add(1).ok_or_else(|| ConfigError::Io {
+                    path: candidate.display().to_string(),
+                    message: "backup suffix space exhausted".to_owned(),
+                })?;
+            }
+            Err(e) => {
+                return Err(ConfigError::Io {
+                    path: candidate.display().to_string(),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+}
+
 /// Validate → backup → effects → publish, entirely under the
 /// caller's [`ConfigWriteLock`]: the pure ladder runs on a clone
 /// (a failing step touches nothing and runs no effect); the exact
@@ -363,19 +420,21 @@ fn migrate_config_file_locked(
 
     // Backup of the exact original bytes BEFORE effects run (only
     // when a publication will follow — an unchanged document
-    // writes nothing and needs no backup).
+    // writes nothing and needs no backup). The backup never
+    // replaces an existing file (first free numeric suffix) and is
+    // private from birth.
     let backup_path = if changed {
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "config.yaml".to_string());
-        let backup_path = dir.join(format!("{file_name}.bak-v{}", report.from_version));
-        std::fs::write(&backup_path, original_text).map_err(|e| ConfigError::Io {
-            path: backup_path.display().to_string(),
-            message: e.to_string(),
-        })?;
-        Some(backup_path)
+        Some(write_numbered_backup(
+            dir,
+            &file_name,
+            report.from_version,
+            original_text,
+        )?)
     } else {
         None
     };
@@ -1716,6 +1775,45 @@ mod tests {
             hermes_yaml::parse_yaml_to_value(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["touched"], json!(true));
         assert_eq!(doc["keep"], json!(1));
+    }
+
+    #[test]
+    fn migration_does_not_replace_existing_backup() {
+        // D1 RED: a prior backup at the base name survives byte-identical;
+        // the new backup lands on the first free numeric suffix, private.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        let original = "_config_version: 30\nkeep: 1\n";
+        std::fs::write(&path, original).unwrap();
+        let base_backup = dir.path().join("config.yaml.bak-v30");
+        std::fs::write(&base_backup, "prior backup bytes\n").unwrap();
+        let outcome = migrate_config_file(&path).unwrap();
+        assert!(outcome.wrote, "v30 fixture must migrate and write");
+        assert_eq!(
+            std::fs::read(&base_backup).unwrap(),
+            b"prior backup bytes\n",
+            "seeded backup must survive byte-identical"
+        );
+        let backup_path = outcome.backup_path.clone().expect("backup recorded");
+        assert_ne!(
+            backup_path, base_backup,
+            "must not reuse the occupied base name"
+        );
+        assert_eq!(
+            std::fs::read(&backup_path).unwrap(),
+            original.as_bytes(),
+            "new backup must hold the exact original bytes"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "backup must be private");
+        }
     }
 
     #[test]

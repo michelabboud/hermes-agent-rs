@@ -4150,11 +4150,11 @@ struct DashboardArgs {
 /// persists a security-advisory acknowledgement.
 #[derive(Args, Debug, Default)]
 struct DoctorArgs {
-    /// Attempt automatic repairs (directory structure + SOUL.md;
-    /// every other repair item is reported as not available)
+    /// Attempt automatic repairs (directory structure + SOUL.md +
+    /// config drift; every other repair item is reported as not available)
     #[arg(
         long = "fix",
-        help = "repair what this build can repair (missing directories, SOUL.md template)"
+        help = "repair what this build can repair (missing directories, SOUL.md template, config drift)"
     )]
     fix: bool,
     /// Probe the configured provider endpoint with one bounded,
@@ -13405,8 +13405,7 @@ const DOCTOR_LIVE_TIMEOUT_SECS: u64 = 15;
 /// `doctor --fix` UNAVAILABLE items: repairs upstream performs
 /// that have no backing operation in this build. Each prints one
 /// `doctor --fix: <item> is not available...` line.
-const DOCTOR_FIX_UNAVAILABLE: &[&str] =
-    &["config drift repair", "state.db repair", "env file repair"];
+const DOCTOR_FIX_UNAVAILABLE: &[&str] = &["state.db repair", "env file repair"];
 
 /// Doctor report: resolve and print the selected profile's
 /// effective Rust paths (the same defaults every other command
@@ -13922,6 +13921,10 @@ async fn run_doctor(profile: &str, args: &DoctorArgs) -> Result<ExitCode, String
     let mut failed = !doctor_print_checks(&paths);
     if args.fix {
         failed |= !doctor_fix(&paths);
+        // Post-repair report: re-run the local checks so the verdicts
+        // reflect the repaired state; a repair failure or a still-failing
+        // check fails the command.
+        failed |= !doctor_print_checks(&paths);
     }
     if args.live {
         failed |= !doctor_live(&paths).await;
@@ -14024,9 +14027,162 @@ fn config_memory_any_enabled(home: &Path) -> bool {
     flag("memory_enabled") || flag("user_profile_enabled")
 }
 
+/// Whether a nested `model` value yields to a stale root key moving
+/// in: absent, null, or an empty/whitespace-only string. Any other
+/// present value wins and the displaced root key is dropped.
+fn nested_model_value_yields(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None => true,
+        Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Fold stale root-level model keys into the `model` mapping
+/// (upstream `_drift_stale_root_keys`): a bare-string `model` is
+/// trimmed and preserved as `model.default`; string root `provider`/
+/// `base_url` move into `model` when the nested value is absent or
+/// falsey, otherwise the nonempty nested value wins. The displaced
+/// root key is removed either way. Non-string root values stay
+/// intact — they need a manual conversion. A present `model` that is
+/// neither a mapping, a string, nor null cannot receive keys, so the
+/// document is left untouched. Returns true when anything changed.
+fn fold_stale_root_model_keys(root: &mut serde_json::Value) -> bool {
+    let Some(map) = root.as_object_mut() else {
+        return false;
+    };
+    let model_usable = match map.get("model") {
+        None => true,
+        Some(value) => value.is_object() || value.is_string() || value.is_null(),
+    };
+    if !model_usable {
+        return false;
+    }
+    let bare_default = match map.get("model") {
+        Some(serde_json::Value::String(bare)) => Some(bare.trim().to_owned()),
+        _ => None,
+    };
+    let mut moves: Vec<(&str, String)> = Vec::new();
+    let mut drops: Vec<&str> = Vec::new();
+    for key in ["provider", "base_url"] {
+        let Some(root_value) = map.get(key) else {
+            continue;
+        };
+        let Some(text) = root_value.as_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        let nested = if bare_default.is_some() {
+            None
+        } else {
+            map.get("model").and_then(|model| model.get(key))
+        };
+        if nested_model_value_yields(nested) && !trimmed.is_empty() {
+            moves.push((key, trimmed.to_owned()));
+        }
+        drops.push(key);
+    }
+    if bare_default.is_none() && moves.is_empty() && drops.is_empty() {
+        return false;
+    }
+    if let Some(default) = bare_default {
+        map.insert(
+            "model".to_owned(),
+            serde_json::json!({ "default": default }),
+        );
+    }
+    if !moves.is_empty() && !map.get("model").is_some_and(|model| model.is_object()) {
+        map.insert("model".to_owned(), serde_json::json!({}));
+    }
+    if !moves.is_empty() {
+        let model = map
+            .get_mut("model")
+            .and_then(|model| model.as_object_mut())
+            .expect("model mapping ensured");
+        for (key, value) in moves {
+            model.insert(key.to_owned(), serde_json::Value::String(value));
+        }
+    }
+    for key in drops {
+        map.remove(key);
+    }
+    true
+}
+
+/// `doctor --fix` config repair (plan 09 D1): migrate an existing
+/// regular, non-symlink config through the version ladder, then fold
+/// stale root-level model keys into `model` under the shared write
+/// lock. Returns true when a config write happened. An absent config,
+/// a symlink, or a non-regular file skips with a message; an
+/// unparseable or refused-stamp config errors with the file
+/// byte-identical (the ladder never writes those).
+fn doctor_fix_config(home: &Path) -> Result<bool, String> {
+    let config_path = home.join("config.yaml");
+    match std::fs::symlink_metadata(&config_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "doctor --fix: {} absent; config repair skipped",
+                config_path.display()
+            );
+            return Ok(false);
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot stat {}: {e}; nothing was changed",
+                config_path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            println!(
+                "doctor --fix: {} is a symlink; config repair skipped",
+                config_path.display()
+            );
+            return Ok(false);
+        }
+        Ok(meta) if !meta.is_file() => {
+            println!(
+                "doctor --fix: {} is not a regular file; config repair skipped",
+                config_path.display()
+            );
+            return Ok(false);
+        }
+        Ok(_) => {}
+    }
+    let outcome = hermes_config::migrate_config_file(&config_path).map_err(|e| {
+        format!(
+            "cannot repair {}: {e}; nothing was changed",
+            config_path.display()
+        )
+    })?;
+    let mut wrote = outcome.wrote;
+    if outcome.wrote {
+        match &outcome.backup_path {
+            Some(backup) => println!(
+                "Config migrated to latest version (backup: {})",
+                backup.display()
+            ),
+            None => println!("Config migrated to latest version"),
+        }
+    }
+    let folded = tui::try_update_profile_config(home, |root| {
+        Ok(if fold_stale_root_model_keys(root) {
+            tui::ConfigEdit::Write(true)
+        } else {
+            tui::ConfigEdit::Unchanged(false)
+        })
+    })?;
+    if folded {
+        println!("Migrated stale root-level keys into model section");
+    }
+    wrote |= folded;
+    Ok(wrote)
+}
+
 /// `doctor --fix`: run only the repairs with real backing
 /// operations — create the profile directory structure and the
-/// SOUL.md template (upstream `_check_directory_structure`).
+/// SOUL.md template (upstream `_check_directory_structure`), plus
+/// the config drift repair ([`doctor_fix_config`]).
 /// Every other upstream repair item prints its honest
 /// not-available line. Returns false when anything remains
 /// unrepaired (the caller then exits 1).
@@ -14073,6 +14229,13 @@ fn doctor_fix(paths: &EffectivePaths) -> bool {
                 );
                 ok = false;
             }
+        }
+    }
+    match doctor_fix_config(home) {
+        Ok(_) => {}
+        Err(e) => {
+            println!("doctor --fix: {e}");
+            ok = false;
         }
     }
     for item in DOCTOR_FIX_UNAVAILABLE {
@@ -24435,6 +24598,73 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!home.exists(), "bare checks create nothing");
+    }
+
+    #[test]
+    fn doctor_repair_config_ladder_and_nested_precedence() {
+        // Old config with a bare model plus root values: the ladder
+        // migrates the stamp, the bare model survives as
+        // model.default, and the root keys fold into model.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "_config_version: 30\nmodel: bare-model\nprovider: root-provider\nbase_url: https://root.example/v1\n",
+        )
+        .expect("seed");
+        assert!(doctor_fix_config(home).expect("repair"));
+        let doc: serde_json::Value = hermes_yaml::parse_yaml_to_value(
+            &std::fs::read_to_string(home.join("config.yaml")).expect("read"),
+        )
+        .expect("parse");
+        assert_eq!(doc["_config_version"], 57);
+        assert_eq!(doc["model"]["default"], "bare-model");
+        assert_eq!(doc["model"]["provider"], "root-provider");
+        assert_eq!(doc["model"]["base_url"], "https://root.example/v1");
+        assert!(doc.get("provider").is_none(), "{doc}");
+        assert!(doc.get("base_url").is_none(), "{doc}");
+        // A repeat run finds no legacy keys and writes nothing.
+        assert!(!doctor_fix_config(home).expect("repeat"));
+        let doc: serde_json::Value = hermes_yaml::parse_yaml_to_value(
+            &std::fs::read_to_string(home.join("config.yaml")).expect("read"),
+        )
+        .expect("parse");
+        assert!(doc.get("provider").is_none(), "{doc}");
+        assert!(doc.get("base_url").is_none(), "{doc}");
+
+        // A nonempty nested value wins over the displaced root key.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "_config_version: 30\nmodel:\n  default: m\n  provider: nested-wins\nprovider: root-loses\n",
+        )
+        .expect("seed");
+        assert!(doctor_fix_config(home).expect("repair"));
+        let doc: serde_json::Value = hermes_yaml::parse_yaml_to_value(
+            &std::fs::read_to_string(home.join("config.yaml")).expect("read"),
+        )
+        .expect("parse");
+        assert_eq!(doc["_config_version"], 57);
+        assert_eq!(doc["model"]["provider"], "nested-wins");
+        assert!(doc.get("provider").is_none(), "{doc}");
+    }
+
+    #[test]
+    fn doctor_repair_config_rejects_unparseable() {
+        for garbage in ["key: [unclosed\n", ":\n- [\n"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path();
+            std::fs::write(home.join("config.yaml"), garbage).expect("seed");
+            let before = std::fs::read(home.join("config.yaml")).expect("read");
+            let err = doctor_fix_config(home).expect_err("malformed refused");
+            assert!(!err.is_empty(), "names the failure");
+            assert_eq!(
+                std::fs::read(home.join("config.yaml")).expect("read"),
+                before,
+                "refused repair leaves exact bytes"
+            );
+        }
     }
 
     #[test]
