@@ -4561,14 +4561,12 @@ struct CronCreateArgs {
         help = "inference provider paired with --model"
     )]
     provider: Option<String>,
-    /// Refused at create (exit 1 by name): the cron store has no
-    /// reasoning-effort column in this build. Defined so the
-    /// refusal names the flag instead of clap's unknown-flag
-    /// exit 2; never stored silently.
+    /// Pin this job's reasoning effort (spelling validated; the
+    /// store normalizes to lowercase).
     #[arg(
         long = "reasoning-effort",
         value_name = "LEVEL",
-        help = "pin reasoning effort (not available in this build: refused)"
+        help = "pin reasoning effort (none, minimal, low, medium, high, xhigh, max, ultra)"
     )]
     reasoning_effort: Option<String>,
     /// Pre-run script under `<home>/scripts/` (upstream `--script`):
@@ -4753,12 +4751,12 @@ struct CronEditArgs {
         help = "inference provider paired with --model (empty clears)"
     )]
     provider: Option<String>,
-    /// Refused at edit (see [`CronCreateArgs::reasoning_effort`]):
-    /// no backing column in this build.
+    /// Pin this job's reasoning effort (spelling validated; empty
+    /// string clears back to profile config).
     #[arg(
         long = "reasoning-effort",
         value_name = "LEVEL",
-        help = "pin reasoning effort (not available in this build: refused)"
+        help = "pin reasoning effort (none, minimal, low, medium, high, xhigh, max, ultra; empty clears)"
     )]
     reasoning_effort: Option<String>,
     /// Replace the pre-run script; empty string clears it.
@@ -8347,6 +8345,20 @@ impl CronTurnRunner for ContextCronTurnRunner {
         if job.base_url.is_some() {
             let secrets = ctx.secrets.as_ref().clone();
             ctx.secrets = Arc::new(secrets.with_base_url_pin(job.base_url.as_deref()));
+        }
+        // The job's own reasoning pin wins over the profile default;
+        // an explicit `none` travels intact. Invalid stored data
+        // (written before validation) warns and retains the profile
+        // value instead of failing the run.
+        if let Some(pin) = job.reasoning_effort.as_deref() {
+            match hermes_cron::store::normalize_reasoning_effort(Some(pin)) {
+                Ok(Some(level)) => ctx.reasoning_effort = Some(level),
+                Ok(None) => {}
+                Err(_) => eprintln!(
+                    "Job '{}': invalid stored reasoning_effort — ignoring the pin",
+                    job.id
+                ),
+            }
         }
         run_one_turn_inner_ex(
             &ctx,
@@ -15413,6 +15425,7 @@ pub(crate) fn cron_add_job(
 struct CronCreatePins {
     model: Option<String>,
     provider: Option<String>,
+    reasoning_effort: Option<String>,
     script: Option<String>,
     no_agent: bool,
     monitor_script: Option<String>,
@@ -15452,6 +15465,7 @@ fn cron_add_job_full(
     job.grace_minutes = grace_minutes;
     job.model = pins.model.clone();
     job.provider = pins.provider.clone();
+    job.reasoning_effort = pins.reasoning_effort.clone();
     job.script = pins.script.clone();
     job.no_agent = pins.no_agent;
     job.monitor_script = pins.monitor_script.clone();
@@ -15472,21 +15486,15 @@ fn resolve_cron_pin(home: &Path) -> Option<(String, Option<String>)> {
     Some((model, config_model_provider_at(home)))
 }
 
-/// The one cron create/edit pin this build still cannot honor:
-/// `--reasoning-effort` (the store has no reasoning-effort column).
-/// Every other upstream pin flag (`--model`/`--provider`/`--pin`/
-/// `--script`/`--no-agent`/`--monitor-*`/`--workdir`/
-/// `--interpreter`) is wired into the store fields and the runner.
-/// Refusing by name (exit 1) beats clap's unknown-flag exit 2 and
-/// beats silently storing a pin nothing honors.
-fn cron_reasoning_refusal(surface: &str, reasoning_effort: &Option<String>) -> Option<String> {
-    reasoning_effort.as_ref().map(|_| {
-        format!(
-            "hermes cron {surface} --reasoning-effort: not available in this build: \
-             the cron store has no reasoning-effort column, so a reasoning pin cannot be honored. \
-             Nothing was changed."
-        )
-    })
+/// Validate a `--reasoning-effort` flag before the cron writer
+/// opens (shared by create and edit): `None` reads as unset.
+/// Returns the refusal line on a bad spelling.
+fn refuse_bad_reasoning_effort(reasoning_effort: &Option<String>) -> Option<String> {
+    let raw = reasoning_effort.as_deref()?;
+    match hermes_cron::store::normalize_reasoning_effort(Some(raw)) {
+        Ok(_) => None,
+        Err(e) => Some(format!("{e}. Nothing was changed.")),
+    }
 }
 
 /// Parse an edit `--grace-minutes` raw value: empty clears to the
@@ -15586,6 +15594,10 @@ pub(crate) struct CronEditSpec {
     pub interpreter: Option<Option<String>>,
     pub model: Option<Option<String>>,
     pub provider: Option<Option<String>>,
+    /// Reasoning pin: outer `None` = untouched, `Some(None)` =
+    /// cleared (empty string at the CLI surface); a set level is
+    /// spelling-validated by the store.
+    pub reasoning_effort: Option<Option<String>>,
     pub monitor_script: Option<Option<String>>,
     pub monitor_url: Option<Option<String>>,
     /// `Some(true)` = `--no-agent`, `Some(false)` = `--agent`.
@@ -15612,6 +15624,7 @@ impl CronEditSpec {
             || self.interpreter.is_some()
             || self.model.is_some()
             || self.provider.is_some()
+            || self.reasoning_effort.is_some()
             || self.monitor_script.is_some()
             || self.monitor_url.is_some()
             || self.no_agent.is_some()
@@ -15662,6 +15675,7 @@ pub(crate) fn cron_update_job(
         interpreter: spec.interpreter.clone(),
         model: spec.model.clone(),
         provider: spec.provider.clone(),
+        reasoning_effort: spec.reasoning_effort.clone(),
         monitor_script: spec.monitor_script.clone(),
         monitor_url: spec.monitor_url.clone(),
         no_agent: spec.no_agent,
@@ -18785,7 +18799,7 @@ fn split_cron_deliver(deliver: Option<&str>) -> Result<(String, String), String>
 /// the prompt is required (clap collects the words, the
 /// parser refuses a schedule with no prompt text).
 fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
-    if let Some(line) = cron_reasoning_refusal("create", &args.reasoning_effort) {
+    if let Some(line) = refuse_bad_reasoning_effort(&args.reasoning_effort) {
         eprintln!("{line}");
         return ExitCode::FAILURE;
     }
@@ -18809,6 +18823,7 @@ fn run_cron_create(home: &Path, args: CronCreateArgs) -> ExitCode {
     let pins = CronCreatePins {
         model: args.model.clone().or(pin_model),
         provider: args.provider.clone().or(pin_provider),
+        reasoning_effort: args.reasoning_effort.clone(),
         script: args.script.clone(),
         no_agent: args.no_agent,
         monitor_script: args.monitor_script.clone(),
@@ -19122,7 +19137,7 @@ fn report_cron_run(job: &hermes_cron::Job, result: Result<CronRunReport, String>
 /// `hermes cron edit <id> [flags]`: patch through the shared
 /// `cron_update_job` core (TUI `/cron edit` uses the same core).
 fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
-    if let Some(line) = cron_reasoning_refusal("edit", &args.reasoning_effort) {
+    if let Some(line) = refuse_bad_reasoning_effort(&args.reasoning_effort) {
         eprintln!("{line}");
         return ExitCode::FAILURE;
     }
@@ -19230,6 +19245,7 @@ fn run_cron_edit(home: &Path, args: CronEditArgs) -> ExitCode {
         } else {
             args.provider.clone().map(Some)
         },
+        reasoning_effort: args.reasoning_effort.clone().map(Some),
         monitor_script: args.monitor_script.clone().map(Some),
         monitor_url: args.monitor_url.clone().map(Some),
         no_agent: if args.no_agent {
@@ -33122,22 +33138,51 @@ mod tests {
     }
 
     #[test]
-    fn cron_reasoning_refusal_names_only_reasoning_effort() {
-        assert!(cron_reasoning_refusal("create", &None).is_none());
-        assert!(cron_reasoning_refusal("edit", &None).is_none());
-        let line = cron_reasoning_refusal("create", &Some("high".to_owned()))
-            .expect("reasoning pin refused");
-        assert!(
-            line.contains("hermes cron create --reasoning-effort"),
-            "{line}"
+    fn cron_edit_reasoning_effort_keeps_or_clears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let job_id = {
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            let mut input = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(60).expect("interval"),
+                "ping",
+            );
+            input.reasoning_effort = Some("high".to_owned());
+            store
+                .create_job(&input, &jiff::ZonedDateTime::now())
+                .expect("job")
+                .id
+        };
+        let edit = |home: &Path, argv: &[&str]| {
+            let mut full = vec!["hermes-agent", "cron", "edit"];
+            full.extend(argv.iter());
+            let cli = Cli::try_parse_from(full).expect("parse edit");
+            let Some(Command::Cron(CronArgs {
+                command: Some(CronCommand::Edit(args)),
+            })) = cli.command
+            else {
+                panic!("expected cron edit: {:?}", cli.command);
+            };
+            assert_eq!(run_cron_edit(home, args), ExitCode::SUCCESS);
+            let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+            store
+                .get_job(&job_id)
+                .expect("get")
+                .expect("row")
+                .reasoning_effort
+        };
+        // An edit that never mentions the flag keeps the pin.
+        assert_eq!(
+            edit(home, &[&job_id, "--name", "renamed"]).as_deref(),
+            Some("high")
         );
-        assert!(line.contains("Nothing was changed"), "{line}");
-        let line = cron_reasoning_refusal("edit", &Some("low".to_owned()))
-            .expect("reasoning pin refused at edit");
-        assert!(
-            line.contains("hermes cron edit --reasoning-effort"),
-            "{line}"
+        // `disabled` normalizes to the `none` pin.
+        assert_eq!(
+            edit(home, &[&job_id, "--reasoning-effort", "disabled"]).as_deref(),
+            Some("none")
         );
+        // Empty string clears back to SQL NULL.
+        assert_eq!(edit(home, &[&job_id, "--reasoning-effort", ""]), None);
     }
 
     #[test]
@@ -33693,7 +33738,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_create_reasoning_effort_refuses_and_stores_nothing() {
+    fn cron_create_reasoning_effort_stores_validates() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
         let cli = Cli::try_parse_from([
@@ -33713,8 +33758,35 @@ mod tests {
         else {
             panic!("expected cron create: {:?}", cli.command);
         };
+        assert_eq!(run_cron_create(home, args), ExitCode::SUCCESS);
+        let store = hermes_cron::CronStore::open(&home.join("cron.db")).expect("store");
+        let jobs = store.list_jobs().expect("list");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].reasoning_effort.as_deref(), Some("high"));
+
+        // A bad spelling fails before the writer opens: no row, not
+        // even the database file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "cron",
+            "create",
+            "every",
+            "1h",
+            "ping",
+            "--reasoning-effort",
+            "hgih",
+        ])
+        .expect("parse");
+        let Some(Command::Cron(CronArgs {
+            command: Some(CronCommand::Create(args)),
+        })) = cli.command
+        else {
+            panic!("expected cron create: {:?}", cli.command);
+        };
         assert_eq!(run_cron_create(home, args), ExitCode::FAILURE);
-        assert!(!home.join("cron.db").exists(), "refusal creates nothing");
+        assert!(!home.join("cron.db").exists(), "bad level creates nothing");
     }
 
     #[test]
@@ -33866,6 +33938,100 @@ mod tests {
             socket.read_exact(&mut bytes).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["model"], model);
+            let body = concat!(
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Cron completed."}}"#,
+                "\n\n",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                "\n\n",
+                r#"data: {"type":"message_stop"}"#,
+                "\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            runner.run_job_turn(&job.payload, &job),
+        )
+        .await
+        .expect("cron turn timeout")
+        .unwrap();
+        assert_eq!(reply, "Cron completed.");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_cron_reasoning_effort_wins() {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "model:\n  provider: openai\n  base_url: https://profile.example.invalid/v1\n",
+        )
+        .unwrap();
+        let mut request = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::Interval { minutes: 10 },
+            "Summarize the fixture.",
+        );
+        request.model = Some("claude-sonnet-4-5".to_owned());
+        request.provider = Some("anthropic".to_owned());
+        request.base_url = Some(base_url);
+        request.reasoning_effort = Some("low".to_owned());
+        let job = hermes_cron::CronStore::open_interactive(&home.path().join("cron.db"))
+            .unwrap()
+            .create_job(&request, &jiff::ZonedDateTime::now())
+            .unwrap();
+        let mut ctx = seed_test_context(home.path());
+        ctx.reasoning_effort = Some("high".to_owned());
+        ctx.secrets = Arc::new(ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([
+                ("ANTHROPIC_API_KEY", "fixture-anthropic"),
+                ("OPENAI_API_KEY", "fixture-openai"),
+            ]),
+            home.path(),
+            None,
+        ));
+        let runner = ContextCronTurnRunner {
+            ctx,
+            depth: 0,
+            overrides: ChatOverrides::default(),
+            unattended: true,
+        };
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/messages "), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            socket.read_exact(&mut bytes).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["output_config"]["effort"], "low");
             let body = concat!(
                 r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Cron completed."}}"#,
                 "\n\n",
