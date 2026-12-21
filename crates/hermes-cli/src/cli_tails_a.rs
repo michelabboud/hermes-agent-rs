@@ -1622,6 +1622,7 @@ struct SendPlatform {
     home_env: &'static str,
     base_env: &'static str,
     default_base: &'static str,
+    extra_envs: &'static [&'static str],
 }
 
 const SEND_PLATFORMS: &[SendPlatform] = &[
@@ -1631,6 +1632,7 @@ const SEND_PLATFORMS: &[SendPlatform] = &[
         home_env: "TELEGRAM_HOME_CHANNEL",
         base_env: "TELEGRAM_API_BASE",
         default_base: "https://api.telegram.org",
+        extra_envs: &[],
     },
     SendPlatform {
         id: "discord",
@@ -1638,6 +1640,7 @@ const SEND_PLATFORMS: &[SendPlatform] = &[
         home_env: "DISCORD_HOME_CHANNEL",
         base_env: "DISCORD_API_BASE",
         default_base: "https://discord.com/api/v10",
+        extra_envs: &[],
     },
     SendPlatform {
         id: "slack",
@@ -1645,6 +1648,15 @@ const SEND_PLATFORMS: &[SendPlatform] = &[
         home_env: "SLACK_HOME_CHANNEL",
         base_env: "SLACK_API_BASE",
         default_base: "https://slack.com/api",
+        extra_envs: &[],
+    },
+    SendPlatform {
+        id: "whatsapp",
+        token_env: "WHATSAPP_BRIDGE_TOKEN",
+        home_env: "WHATSAPP_HOME_CHAT",
+        base_env: "WHATSAPP_BRIDGE_URL",
+        default_base: "http://127.0.0.1:3000",
+        extra_envs: &["WHATSAPP_BRIDGE_PORT"],
     },
 ];
 
@@ -1652,7 +1664,11 @@ const SEND_PLATFORMS: &[SendPlatform] = &[
 pub(crate) fn load_send_secrets(home: &Path, python_root: Option<&Path>) -> ProfileSecrets {
     let vars = SEND_PLATFORMS
         .iter()
-        .flat_map(|platform| [platform.token_env, platform.home_env, platform.base_env])
+        .flat_map(|platform| {
+            [platform.token_env, platform.home_env, platform.base_env]
+                .into_iter()
+                .chain(platform.extra_envs.iter().copied())
+        })
         .filter_map(|key| {
             std::env::var_os(key).map(|value| (key, value.into_string().unwrap_or_default()))
         });
@@ -1780,6 +1796,13 @@ struct SendPlan {
     text: String,
     skipped_media: Vec<String>,
     token: String,
+    /// Normalized WhatsApp mention JIDs (empty for other
+    /// platforms); resolved once in `run_send`.
+    mentions: Vec<String>,
+    /// Profile home and config doc, for adapter factories (the
+    /// WhatsApp bridge reads both).
+    home: PathBuf,
+    doc: Value,
 }
 
 /// Split `platform[:chat[:thread]]` (upstream send_cmd.py:254-259).
@@ -1833,6 +1856,7 @@ fn resolve_send_plan(
     message: &str,
     home: &Path,
     secrets: &ProfileSecrets,
+    mentions: Vec<String>,
 ) -> Result<SendPlan, (String, bool)> {
     // Err((message, is_usage))
     let (platform_id, chat_seg, thread) = parse_send_target(target).map_err(|e| (e, true))?;
@@ -1862,16 +1886,23 @@ fn resolve_send_plan(
         .get(platform.token_env)
         .filter(|t| !t.trim().is_empty())
         .map(ToOwned::to_owned);
-    let Some(token) = token else {
-        return Err((
-            format!(
-                "no {} configured for platform '{}' (set it in {} or the environment)",
-                platform.token_env,
-                platform.id,
-                home.join(".env").display()
-            ),
-            false,
-        ));
+    // WhatsApp credentials resolve later, in the bridge factory
+    // (config, secrets, or the `.bridge-token` file); every other
+    // platform needs its token up front.
+    let token = match token {
+        Some(token) => token,
+        None if platform.id == "whatsapp" => String::new(),
+        None => {
+            return Err((
+                format!(
+                    "no {} configured for platform '{}' (set it in {} or the environment)",
+                    platform.token_env,
+                    platform.id,
+                    home.join(".env").display()
+                ),
+                false,
+            ));
+        }
     };
     let chat = match chat_seg {
         // `#name` resolves within the target platform's cached
@@ -1955,6 +1986,9 @@ fn resolve_send_plan(
         text,
         skipped_media,
         token,
+        mentions,
+        home: home.to_owned(),
+        doc,
     })
 }
 
@@ -2236,6 +2270,27 @@ async fn deliver_send(plan: &SendPlan, secrets: &ProfileSecrets) -> Result<Strin
                 .unwrap_or("unknown")
                 .to_owned())
         }
+        "whatsapp" => {
+            let transport = hermes_platforms::transport::ReqwestTransport::new()
+                .map_err(|e| format!("whatsapp send failed: cannot build HTTP transport: {e}"))?;
+            let secret = |key: &str| secrets.get(key).map(str::to_owned);
+            let adapter = hermes_platforms::whatsapp::WhatsAppConfig::from_profile(
+                &plan.home,
+                &plan.doc,
+                &secret,
+                std::sync::Arc::new(transport),
+            )
+            .map_err(|e| format!("whatsapp send failed: {e}; nothing was sent"))?;
+            let msg = hermes_gateway::OutboundMessage {
+                chat_id: plan.chat.clone(),
+                text: plan.text.clone(),
+                reply_to: plan.thread.clone(),
+            };
+            adapter
+                .send_with_mentions(&msg, &plan.mentions)
+                .await
+                .map_err(|e| scrub_send_error(&format!("whatsapp send failed: {e}"), &plan.token))
+        }
         other => Err(format!("unknown platform '{other}'")),
     }
 }
@@ -2422,13 +2477,31 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
         );
         return usage();
     };
-    if !mentions.is_empty() {
-        eprintln!(
-            "hermes send: --mention is only supported for WhatsApp targets, and WhatsApp \
-             send is not available in this build."
-        );
-        return usage();
-    }
+    // Mentions are WhatsApp-only and validated before anything
+    // else runs (upstream send_cmd.py:216-224).
+    let mentions = if mentions.is_empty() {
+        Vec::new()
+    } else {
+        let platform_id = target
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if platform_id != "whatsapp" {
+            eprintln!("hermes send: --mention is only supported for WhatsApp targets.");
+            return usage();
+        }
+        let invalid = hermes_platforms::whatsapp::invalid_whatsapp_mentions(&mentions);
+        if !invalid.is_empty() {
+            eprintln!(
+                "hermes send: invalid --mention value(s): {}. Use a phone number or participant JID.",
+                invalid.join(", ")
+            );
+            return usage();
+        }
+        hermes_platforms::whatsapp::normalize_outbound_mentions(&mentions)
+    };
     // Message body: positional words, then --file, then piped stdin.
     let positional = if message_words.is_empty() {
         None
@@ -2482,7 +2555,7 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
         message = format!("{subject}\n\n{}", message.trim_start());
     }
 
-    let plan = match resolve_send_plan(&target, &message, home, secrets) {
+    let plan = match resolve_send_plan(&target, &message, home, secrets, mentions) {
         Ok(plan) => plan,
         Err((msg, is_usage)) => {
             eprintln!("hermes send: {msg}");
@@ -2498,7 +2571,7 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
         );
     }
     if dry_run {
-        let payload = json!({
+        let mut payload = json!({
             "dry_run": true,
             "platform": plan.platform.id,
             "chat_id": plan.chat,
@@ -2506,6 +2579,9 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
             "text": plan.text,
             "skipped_media": plan.skipped_media,
         });
+        if !plan.mentions.is_empty() {
+            payload["mentions"] = json!(plan.mentions);
+        }
         if as_json {
             println!("{payload}");
         } else if !quiet {
@@ -2515,6 +2591,9 @@ async fn run_send(args: &[String], home: &Path, secrets: &ProfileSecrets) -> Exi
                 plan.chat,
                 plan.text.chars().take(120).collect::<String>()
             );
+            if !plan.mentions.is_empty() {
+                println!("mentions: {}", plan.mentions.join(", "));
+            }
         }
         return ok();
     }
@@ -4675,7 +4754,7 @@ mod tests {
         assert!(parse_send_target("telegram:a:b:c").is_err());
         let home = seeded_home();
         let secrets = secrets_for(home.path(), &[]);
-        let err = match resolve_send_plan("carrier-pigeon:1", "hi", home.path(), &secrets) {
+        let err = match resolve_send_plan("carrier-pigeon:1", "hi", home.path(), &secrets, vec![]) {
             Ok(_) => panic!("unknown platform must be refused"),
             Err(e) => e,
         };
@@ -4709,11 +4788,12 @@ mod tests {
         let secrets = secrets_for(home, &[]);
 
         // Valid Telegram name resolves to the exact numeric target.
-        let plan = resolve_send_plan("telegram:#general", "hi", home, &secrets).expect("resolve");
+        let plan =
+            resolve_send_plan("telegram:#general", "hi", home, &secrets, vec![]).expect("resolve");
         assert_eq!(plan.chat, "-10012345");
         // Topic/thread selection survives name resolution.
-        let plan =
-            resolve_send_plan("telegram:#general:42", "hi", home, &secrets).expect("resolve");
+        let plan = resolve_send_plan("telegram:#general:42", "hi", home, &secrets, vec![])
+            .expect("resolve");
         assert_eq!(plan.chat, "-10012345");
         assert_eq!(plan.thread.as_deref(), Some("42"));
         // Dry run reports success for the resolved name.
@@ -4726,13 +4806,20 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
 
         // Unknown name and missing cache both hint numeric IDs.
-        let err = resolve_send_plan("telegram:#nope", "hi", home, &secrets).expect_err("unknown");
+        let err =
+            resolve_send_plan("telegram:#nope", "hi", home, &secrets, vec![]).expect_err("unknown");
         assert!(err.0.contains("numeric channel id"), "{}", err.0);
         let bare = tempfile::TempDir::new().expect("tempdir");
         std::fs::write(bare.path().join(".env"), "TELEGRAM_BOT_TOKEN=x\n").expect("env");
         let bare_secrets = secrets_for(bare.path(), &[]);
-        let err = resolve_send_plan("telegram:#general", "hi", bare.path(), &bare_secrets)
-            .expect_err("nocache");
+        let err = resolve_send_plan(
+            "telegram:#general",
+            "hi",
+            bare.path(),
+            &bare_secrets,
+            vec![],
+        )
+        .expect_err("nocache");
         assert!(err.0.contains("numeric channel id"), "{}", err.0);
 
         // Colliding Discord rows fail the real send path with no
@@ -4927,8 +5014,14 @@ mod tests {
         let home = seeded_home();
         let api_base = format!("http://{}", closed_loopback_addr());
         let secrets = secrets_for(home.path(), &[("TELEGRAM_API_BASE", &api_base)]);
-        let plan = resolve_send_plan("telegram:-100123", "deploy ok", home.path(), &secrets)
-            .expect("plan");
+        let plan = resolve_send_plan(
+            "telegram:-100123",
+            "deploy ok",
+            home.path(),
+            &secrets,
+            vec![],
+        )
+        .expect("plan");
         let err = deliver_send(&plan, &secrets)
             .await
             .expect_err("closed port must fail");
@@ -4964,7 +5057,8 @@ mod tests {
             // Userinfo in the configured base must not leak either.
             let api_base = format!("http://baseuser:basepass-secret@{}", closed_loopback_addr());
             let secrets = secrets_for(home.path(), &[(base_env, &api_base)]);
-            let plan = resolve_send_plan(target, "deploy ok", home.path(), &secrets).expect("plan");
+            let plan = resolve_send_plan(target, "deploy ok", home.path(), &secrets, vec![])
+                .expect("plan");
             let err = deliver_send(&plan, &secrets)
                 .await
                 .expect_err("closed port must fail");
@@ -5018,8 +5112,14 @@ mod tests {
         let home = seeded_home();
         let api_base = format!("http://{addr}");
         let secrets = secrets_for(home.path(), &[("TELEGRAM_API_BASE", &api_base)]);
-        let plan = resolve_send_plan("telegram:-100123", "deploy ok", home.path(), &secrets)
-            .expect("plan");
+        let plan = resolve_send_plan(
+            "telegram:-100123",
+            "deploy ok",
+            home.path(),
+            &secrets,
+            vec![],
+        )
+        .expect("plan");
         let err = deliver_send(&plan, &secrets)
             .await
             .expect_err("401 must fail");
@@ -6456,6 +6556,142 @@ mod tests {
             )
             .await,
             Some(ExitCode::SUCCESS)
+        );
+    }
+
+    #[tokio::test]
+    async fn whatsapp_mentions_first_chunk_validated() {
+        use hermes_gateway::{OutboundMessage, sign_hmac_sha256_hex};
+        use hermes_platforms::transport::{FakeTransport, HttpResponse};
+        use hermes_platforms::whatsapp::{WhatsAppAdapter, WhatsAppConfig};
+        use std::sync::Arc;
+
+        const TOKEN: &str = "bridge-token-mentions";
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if req.url.ends_with("/auth-proof") {
+                let challenge = req
+                    .header_value("x-hermes-bridge-challenge")
+                    .expect("challenge header");
+                let proof = sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+                return HttpResponse::json(200, &json!({"authProof": proof}));
+            }
+            HttpResponse::json(200, &json!({"messageId": "BAE5M"}))
+        }));
+        let adapter = WhatsAppAdapter::new(
+            fake.clone(),
+            WhatsAppConfig {
+                bridge_url: Some("http://127.0.0.1:3000".to_owned()),
+                bridge_port: None,
+                bridge_token: Some(TOKEN.to_owned()),
+            },
+        );
+        let receipt = adapter
+            .send_with_mentions(
+                &OutboundMessage {
+                    chat_id: "15550102030".to_owned(),
+                    text: "x".repeat(5000),
+                    reply_to: Some("wamid.1".to_owned()),
+                },
+                &[
+                    "+1 555 010 2030".to_owned(),
+                    "6012:47@s.whatsapp.net".to_owned(),
+                    "120363@g.us".to_owned(),
+                    "+15550102030".to_owned(),
+                    "bogus!!".to_owned(),
+                    "12345@lid".to_owned(),
+                ],
+            )
+            .await
+            .expect("send ok");
+        assert_eq!(receipt, "BAE5M");
+        let posts: Vec<_> = fake
+            .requests()
+            .into_iter()
+            .filter(|req| req.url.ends_with("/send"))
+            .collect();
+        assert_eq!(posts.len(), 2, "two chunks posted");
+        let first = posts[0].body_json().expect("json");
+        assert_eq!(
+            first["mentions"],
+            json!([
+                "15550102030@s.whatsapp.net",
+                "6012@s.whatsapp.net",
+                "12345@lid",
+            ]),
+            "validated, deduped, group refused: {first}"
+        );
+        assert_eq!(first["replyTo"], "wamid.1");
+        let second = posts[1].body_json().expect("json");
+        assert!(second.get("mentions").is_none(), "never repeats: {second}");
+        assert!(second.get("replyTo").is_none(), "reply rides first only");
+    }
+
+    #[tokio::test]
+    async fn send_whatsapp_mentions_dry_run_or_refuse() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "platforms:\n  whatsapp:\n    enabled: true\n",
+        )
+        .expect("seed config");
+        let secrets = secrets_for(home, &[]);
+        // Foreign platform + mentions: usage refusal.
+        assert_eq!(
+            run_send(
+                &words(&["--to", "telegram:123", "--mention", "+15550102030", "hi"]),
+                home,
+                &secrets,
+            )
+            .await,
+            ExitCode::from(2)
+        );
+        // Invalid mentions: usage refusal, including group JIDs.
+        for bad in ["bogus!!", "120363@g.us", "not a jid"] {
+            assert_eq!(
+                run_send(
+                    &words(&["--to", "whatsapp:15550102030", "--mention", bad, "hi"]),
+                    home,
+                    &secrets,
+                )
+                .await,
+                ExitCode::from(2),
+                "{bad} refuses"
+            );
+        }
+        // Dry run resolves without posting: no bridge is configured
+        // and none listens, so any post would fail.
+        assert_eq!(
+            run_send(
+                &words(&[
+                    "--to",
+                    "whatsapp:15550102030",
+                    "--mention",
+                    "+15550102030",
+                    "--dry-run",
+                    "hi",
+                ]),
+                home,
+                &secrets,
+            )
+            .await,
+            ExitCode::SUCCESS
+        );
+        // Missing bridge: honest failure, never invented success.
+        assert_eq!(
+            run_send(
+                &words(&[
+                    "--to",
+                    "whatsapp:15550102030",
+                    "--mention",
+                    "+15550102030",
+                    "hi"
+                ]),
+                home,
+                &secrets,
+            )
+            .await,
+            ExitCode::FAILURE
         );
     }
 }

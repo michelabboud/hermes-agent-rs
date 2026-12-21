@@ -889,40 +889,12 @@ fn register_wave113_platforms(
             "hermes-agent gateway: whatsapp platform absent: \
              platforms.whatsapp.enabled is false in config.yaml"
         );
-    } else {
-        let bridge_port = secret_or_cfg(
-            &doc,
-            &["platforms", "whatsapp", "extra", "bridge_port"],
-            &secrets,
-            "WHATSAPP_BRIDGE_PORT",
-        )
-        .and_then(|v| v.trim().parse::<u16>().ok());
-        let bridge_token = secret_or_cfg(
-            &doc,
-            &["platforms", "whatsapp", "extra", "bridge_token"],
-            &secrets,
-            "WHATSAPP_BRIDGE_TOKEN",
-        )
-        .or_else(|| {
-            std::fs::read_to_string(home.join(".bridge-token"))
-                .ok()
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty())
-        });
-        let cfg = whatsapp::WhatsAppConfig {
-            bridge_url: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp", "extra", "bridge_url"],
-                &secrets,
-                "WHATSAPP_BRIDGE_URL",
-            ),
-            bridge_port,
-            bridge_token,
-        };
-        if (cfg.bridge_url.is_some() || cfg.bridge_port.is_some()) && cfg.bridge_token.is_some() {
-            if let Some(transport) = platform_transport(whatsapp::PLATFORM) {
+    } else if let Some(transport) = platform_transport(whatsapp::PLATFORM) {
+        let secret = |key: &str| secrets.get(key).map(str::to_owned);
+        match whatsapp::WhatsAppConfig::from_profile(home, &doc, &secret, transport) {
+            Ok(adapter) => {
                 adapters.push(Box::new(WhatsAppBridgeAdapter {
-                    inner: whatsapp::WhatsAppAdapter::new(transport, cfg),
+                    inner: adapter,
                     closed: std::sync::atomic::AtomicBool::new(false),
                     last_poll_error: std::sync::Mutex::new(None),
                 }));
@@ -934,14 +906,9 @@ fn register_wave113_platforms(
                         .unwrap_or_default()
                 );
             }
-        } else {
-            eprintln!(
-                "hermes-agent gateway: whatsapp platform absent: configure a bridge \
-                 address + token (platforms.whatsapp.extra.bridge_url/bridge_port + \
-                 bridge_token, WHATSAPP_BRIDGE_URL/WHATSAPP_BRIDGE_PORT/\
-                 WHATSAPP_BRIDGE_TOKEN in the profile .env, or a `.bridge-token` file \
-                 beside the profile)"
-            );
+            Err(e) => {
+                eprintln!("hermes-agent gateway: whatsapp platform absent: {e}");
+            }
         }
     }
 

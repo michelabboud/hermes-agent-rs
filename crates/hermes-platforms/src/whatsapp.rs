@@ -44,6 +44,7 @@ use hermes_gateway::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -229,6 +230,67 @@ impl WhatsAppConfig {
         self.configured_bridge().err()
     }
 
+    /// Profile-scoped adapter factory, extracted from the daemon
+    /// boot wiring so one-shot senders share it: config values win
+    /// over secrets, the token additionally falls back to the
+    /// `.bridge-token` file beside the profile, and a missing
+    /// address or token is an honest error (a bridge is never
+    /// spawned or its absence papered over).
+    pub fn from_profile(
+        home: &Path,
+        doc: &Value,
+        secret: &dyn Fn(&str) -> Option<String>,
+        transport: Arc<dyn HttpTransport>,
+    ) -> Result<WhatsAppAdapter, String> {
+        let cfg_str = |path: &[&str]| {
+            let mut cur = doc;
+            for seg in path {
+                cur = cur.get(*seg)?;
+            }
+            cur.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let secret_or_cfg = |path: &[&str], env_key: &str| {
+            cfg_str(path).or_else(|| {
+                secret(env_key)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+        };
+        let cfg = WhatsAppConfig {
+            bridge_url: secret_or_cfg(
+                &["platforms", "whatsapp", "extra", "bridge_url"],
+                "WHATSAPP_BRIDGE_URL",
+            ),
+            bridge_port: secret_or_cfg(
+                &["platforms", "whatsapp", "extra", "bridge_port"],
+                "WHATSAPP_BRIDGE_PORT",
+            )
+            .and_then(|v| v.trim().parse::<u16>().ok()),
+            bridge_token: secret_or_cfg(
+                &["platforms", "whatsapp", "extra", "bridge_token"],
+                "WHATSAPP_BRIDGE_TOKEN",
+            )
+            .or_else(|| {
+                std::fs::read_to_string(home.join(".bridge-token"))
+                    .ok()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+            }),
+        };
+        if (cfg.bridge_url.is_some() || cfg.bridge_port.is_some()) && cfg.bridge_token.is_some() {
+            Ok(WhatsAppAdapter::new(transport, cfg))
+        } else {
+            Err("configure a bridge address + token \
+                 (platforms.whatsapp.extra.bridge_url/bridge_port + bridge_token, \
+                 WHATSAPP_BRIDGE_URL/WHATSAPP_BRIDGE_PORT/WHATSAPP_BRIDGE_TOKEN in the profile \
+                 .env, or a `.bridge-token` file beside the profile)"
+                .to_owned())
+        }
+    }
+
     fn configured_bridge(&self) -> Result<reqwest::Url, String> {
         let base_url = self.resolved_base_url();
         if base_url.is_empty() {
@@ -288,6 +350,49 @@ fn is_bare_phone(value: &str) -> bool {
         && rest
             .chars()
             .all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '(' | ')' | '.' | '-'))
+}
+
+/// Normalize one mention to a participant JID, or `""` when it
+/// cannot identify one (upstream
+/// `normalize_whatsapp_mention_jid`): digits-only user plus an
+/// `s.whatsapp.net`/`lid` domain. Group JIDs and blank values
+/// refuse.
+pub fn normalize_whatsapp_mention_jid(value: &str) -> String {
+    let jid = to_whatsapp_jid(value);
+    let Some((user, domain)) = jid.split_once('@') else {
+        return String::new();
+    };
+    if user.is_empty() || !user.bytes().all(|b| b.is_ascii_digit()) {
+        return String::new();
+    }
+    if domain != "s.whatsapp.net" && domain != "lid" {
+        return String::new();
+    }
+    jid
+}
+
+/// Valid mentions in first-occurrence order (upstream
+/// `_normalize_outbound_mentions`).
+pub fn normalize_outbound_mentions(mentions: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for mention in mentions {
+        let normalized = normalize_whatsapp_mention_jid(mention);
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Mention values that cannot identify a participant (upstream
+/// `_invalid_whatsapp_mentions`).
+pub fn invalid_whatsapp_mentions(mentions: &[String]) -> Vec<String> {
+    mentions
+        .iter()
+        .filter(|mention| normalize_whatsapp_mention_jid(mention).is_empty())
+        .cloned()
+        .collect()
 }
 
 /// Build a `/send` payload (upstream `send` per-chunk shape).
@@ -370,6 +475,12 @@ impl WhatsAppAdapter {
         Self::with_resolver(transport, config, std_bridge_resolver())
     }
 
+    /// Borrow the resolved bridge configuration (the seam tests use
+    /// to assert factory precedence without touching the network).
+    pub fn config(&self) -> &WhatsAppConfig {
+        &self.config
+    }
+
     /// Adapter with an injected bridge-host resolver (the seam
     /// tests use to flip DNS answers between proof and send).
     pub fn with_resolver(
@@ -390,6 +501,47 @@ impl WhatsAppAdapter {
     /// Shared inbox handle (for a future poll-loop task).
     pub fn inbox(&self) -> Arc<Inbox> {
         self.inbox.clone()
+    }
+
+    /// Send one message with native mentions: the validated JIDs
+    /// ride as a `mentions` addition on the first chunk's payload
+    /// only (upstream `_mention_first_payload`), alongside the
+    /// existing fields `build_send_payload` emits. Later chunks
+    /// never repeat them.
+    pub async fn send_with_mentions(
+        &self,
+        msg: &OutboundMessage,
+        mentions: &[String],
+    ) -> Result<ReceiptId, AdapterError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(AdapterError::Unavailable(
+                "whatsapp adapter shut down".to_owned(),
+            ));
+        }
+        if let Some(reason) = self.config.unavailable_reason() {
+            return Err(AdapterError::Unavailable(reason));
+        }
+        if msg.text.trim().is_empty() {
+            // Upstream returns success with no message id.
+            return Ok(String::new());
+        }
+        let mentions = normalize_outbound_mentions(mentions);
+        let chat_jid = to_whatsapp_jid(&msg.chat_id);
+        let mut last_receipt = String::new();
+        for (idx, chunk) in chunk_text(&msg.text, 4096).into_iter().enumerate() {
+            // Reply-to and mentions ride on the first chunk only (upstream).
+            let reply_to = if idx == 0 {
+                msg.reply_to.as_deref()
+            } else {
+                None
+            };
+            let mut payload = build_send_payload(&chat_jid, &chunk, reply_to);
+            if idx == 0 && !mentions.is_empty() {
+                payload["mentions"] = json!(mentions);
+            }
+            last_receipt = self.post_bridge("send", &payload).await?;
+        }
+        Ok(last_receipt)
     }
 
     fn token(&self) -> String {
@@ -750,31 +902,7 @@ impl PlatformAdapter for WhatsAppAdapter {
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(AdapterError::Unavailable(
-                "whatsapp adapter shut down".to_owned(),
-            ));
-        }
-        if let Some(reason) = self.config.unavailable_reason() {
-            return Err(AdapterError::Unavailable(reason));
-        }
-        if msg.text.trim().is_empty() {
-            // Upstream returns success with no message id.
-            return Ok(String::new());
-        }
-        let chat_jid = to_whatsapp_jid(&msg.chat_id);
-        let mut last_receipt = String::new();
-        for (idx, chunk) in chunk_text(&msg.text, 4096).into_iter().enumerate() {
-            // Reply-to rides on the first chunk only (upstream).
-            let reply_to = if idx == 0 {
-                msg.reply_to.as_deref()
-            } else {
-                None
-            };
-            let payload = build_send_payload(&chat_jid, &chunk, reply_to);
-            last_receipt = self.post_bridge("send", &payload).await?;
-        }
-        Ok(last_receipt)
+        self.send_with_mentions(msg, &[]).await
     }
 
     async fn next_inbound(&self) -> Option<InboundMessage> {
@@ -1879,6 +2007,145 @@ mod tests {
                 (vec![available], false),
                 (vec![available], true),
             ]
+        );
+    }
+
+    #[test]
+    fn normalize_mention_jid_table() {
+        for (raw, expected) in [
+            ("15551230001", "15551230001@s.whatsapp.net"),
+            ("+1 555-123-0001", "15551230001@s.whatsapp.net"),
+            ("15551230001@s.whatsapp.net", "15551230001@s.whatsapp.net"),
+            ("@15551230001", ""),
+            ("15551230001@c.us", ""),
+            ("ab", ""),
+            ("", ""),
+            ("no-digits-here!", ""),
+        ] {
+            assert_eq!(
+                normalize_whatsapp_mention_jid(raw).as_str(),
+                expected,
+                "raw: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_mentions_lists_every_bad_value() {
+        assert_eq!(
+            invalid_whatsapp_mentions(&[
+                "15551230001".to_string(),
+                "ab".to_string(),
+                String::new()
+            ]),
+            vec!["ab".to_string(), String::new()]
+        );
+        let empty: Vec<String> = Vec::new();
+        assert!(invalid_whatsapp_mentions(&empty).is_empty());
+    }
+
+    #[test]
+    fn normalize_outbound_dedupes_and_preserves_order() {
+        assert_eq!(
+            normalize_outbound_mentions(&[
+                "15551230001".to_string(),
+                "+1 555-123-0001".to_string(),
+                "15559990002@s.whatsapp.net".to_string(),
+            ]),
+            vec![
+                "15551230001@s.whatsapp.net".to_string(),
+                "15559990002@s.whatsapp.net".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn whatsapp_mentions_plain_send_posts_no_mentions_key() {
+        let fake = Arc::new(FakeTransport::with_handler(|req| {
+            if is_auth_proof(req) {
+                correct_proof_response(req)
+            } else {
+                HttpResponse::json(200, &json!({"messageId": "BAE5PLAIN"}))
+            }
+        }));
+        let adapter = WhatsAppAdapter::new(fake.clone(), cfg());
+        let receipt = adapter
+            .send(&outbound("1555", "plain hello", None))
+            .await
+            .expect("send ok");
+        assert_eq!(receipt, "BAE5PLAIN");
+        let posts: Vec<_> = fake
+            .requests()
+            .into_iter()
+            .filter(|req| req.url.ends_with("/send"))
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let body = posts[0].body_json().expect("json");
+        assert!(
+            body.get("mentions").is_none(),
+            "plain send delegates with no mentions: {body}"
+        );
+    }
+
+    #[test]
+    fn config_factory_config_wins_over_secret() {
+        let home =
+            std::env::temp_dir().join(format!("hermes-wa-factory-{}-cfg-wins", std::process::id()));
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let doc: Value = serde_json::json!({
+            "platforms": {
+                "whatsapp": {
+                    "extra": {
+                        "bridge_url": "http://cfg:1111",
+                        "bridge_token": "cfg-token",
+                    }
+                }
+            }
+        });
+        let transport: Arc<dyn HttpTransport> = Arc::new(FakeTransport::from_responses(Vec::new()));
+        let adapter = WhatsAppConfig::from_profile(
+            &home,
+            &doc,
+            &|_| Some("secret-value".to_owned()),
+            transport,
+        )
+        .expect("from_profile");
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(
+            adapter.config().bridge_url.as_deref(),
+            Some("http://cfg:1111")
+        );
+        assert_eq!(adapter.config().bridge_token.as_deref(), Some("cfg-token"));
+    }
+
+    #[test]
+    fn config_factory_secret_used_when_config_absent() {
+        let home = std::env::temp_dir().join(format!(
+            "hermes-wa-factory-{}-secret-fallback",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let doc: Value = serde_json::json!({});
+        let transport: Arc<dyn HttpTransport> = Arc::new(FakeTransport::from_responses(Vec::new()));
+        let adapter = WhatsAppConfig::from_profile(
+            &home,
+            &doc,
+            &|key| match key {
+                "WHATSAPP_BRIDGE_URL" => Some("http://secret:2222".to_owned()),
+                "WHATSAPP_BRIDGE_TOKEN" => Some("secret-token".to_owned()),
+                _ => None,
+            },
+            transport,
+        )
+        .expect("from_profile");
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(
+            adapter.config().bridge_url.as_deref(),
+            Some("http://secret:2222")
+        );
+        assert_eq!(
+            adapter.config().bridge_token.as_deref(),
+            Some("secret-token")
         );
     }
 }

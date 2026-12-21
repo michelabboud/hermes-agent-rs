@@ -45,6 +45,12 @@ hermes-cron = { path = "../hermes-cron" }
 # First-party workspace member at its existing 0.1.0; adds no
 # third-party crate (its deps are already locked workspace-wide).
 hermes-browser = { path = "../hermes-browser" }
+# `hermes send --to whatsapp` (F26): the Baileys bridge adapter,
+# its profile factory, and the gateway message types. Both are
+# first-party workspace members at existing locked versions; no
+# third-party crate is added.
+hermes-platforms = { path = "../hermes-platforms" }
+hermes-gateway = { path = "../hermes-gateway" }
 # `/wake` listener (feature `wake`, off by default): first-party
 # path deps; their native backends (cpal, sherpa-onnx, whisper-rs)
 # stay behind the voice/media features below. Vetting record:
