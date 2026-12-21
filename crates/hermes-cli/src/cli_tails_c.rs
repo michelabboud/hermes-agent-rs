@@ -23,11 +23,13 @@
 //! pets,proxy_cli}.py`, `hermes_cli/proxy/cli.py`, `agent/estop.py`.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use hermes_agent::turn_factory::ProfileSecrets;
+use hermes_daemon::dashboard_api_oauth::{DeviceLoginError, DeviceLoginStart, DeviceLoginStatus};
 use serde_json::Value;
 
 use crate::{cli_command_paths, longtail_unavailable};
@@ -1279,7 +1281,7 @@ pub(crate) struct PortalArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum PortalCommand {
-    /// Log in to Nous Portal + set it up (default upstream; refused here)
+    /// Log in to Nous Portal + pick a default model (upstream default)
     Login,
     /// Show Portal auth + Tool Gateway routing summary
     Info,
@@ -1305,14 +1307,54 @@ pub(crate) fn run_portal(profile: &str, args: PortalArgs) -> ExitCode {
 }
 
 /// `hermes portal` over one profile home. Bare `portal` is the
-/// upstream login default, so it takes the login refusal.
+/// upstream login default, so it runs the same interactive
+/// preflight as `portal login`.
 pub(crate) fn run_portal_at_home(home: &Path, args: PortalArgs) -> ExitCode {
     match args.command {
-        None | Some(PortalCommand::Login) => refuse(
-            "portal",
-            "login",
-            "interactive Nous Portal onboarding (OAuth sign-in + model/tool setup) is not wired into this CLI in this build (inspect sign-in with `hermes auth list` or `hermes portal info`)",
-        ),
+        None | Some(PortalCommand::Login) => {
+            // A live multi-thread runtime: the daemon's Nous
+            // worker (timers + network) runs on it for the
+            // whole interactive wait.
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("hermes portal login: cannot start runtime: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            // Stdin reader: blocking lines in, channel out (a
+            // blocking stdin read cannot live in the wait's
+            // select). The thread parks on stdin past the
+            // flow's return; the process exits right after.
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    match line {
+                        Ok(text) => {
+                            if tx.send(text).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let mut lines = ChannelPortalLines { rx };
+            let device = DaemonPortalDevice {
+                home: home.to_owned(),
+            };
+            let secrets = ProfileSecrets::load_from_process_env(home, None);
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            runtime.block_on(portal_login_flow(
+                home,
+                &mut lines,
+                &mut out,
+                &device,
+                &|| portal_route_options(home, &secrets),
+            ))
+        }
         Some(PortalCommand::Info | PortalCommand::Status) => match portal_info_lines(home) {
             Ok(lines) => {
                 for line in &lines {
@@ -1332,6 +1374,248 @@ pub(crate) fn run_portal_at_home(home: &Path, args: PortalArgs) -> ExitCode {
             "Tool Gateway routing resolution (subscription feature state) is not ported in this build, so routing cannot be reported honestly here",
         ),
     }
+}
+
+/// One selectable route from the profile's own Nous model
+/// listing: display label plus the `model.default` /
+/// `model.provider` values a pick commits.
+struct PortalRouteOption {
+    label: String,
+    model: String,
+    provider: String,
+}
+
+/// Route options plus the listing notice (the fail-soft
+/// curated warning when there is one).
+type PortalRouteOptions = Result<(Vec<PortalRouteOption>, Option<String>), String>;
+
+/// Injected device-code driver (production: the daemon OAuth
+/// API over the supplied home; tests: a script).
+trait PortalDeviceDriver {
+    async fn start(&self) -> Result<DeviceLoginStart, DeviceLoginError>;
+    fn poll(&self, session_id: &str) -> Option<DeviceLoginStatus>;
+    fn cancel(&self, session_id: &str);
+}
+
+/// Production driver: the Nous device flow at one profile
+/// home. `profile_name` stays `None` (the caller's own
+/// profile): the daemon saves tokens into the supplied home,
+/// and profile-name session comparison only matters to the
+/// HTTP routes.
+struct DaemonPortalDevice {
+    home: PathBuf,
+}
+
+impl PortalDeviceDriver for DaemonPortalDevice {
+    async fn start(&self) -> Result<DeviceLoginStart, DeviceLoginError> {
+        hermes_daemon::dashboard_api_oauth::start_device_login("nous", None, self.home.clone())
+            .await
+    }
+
+    fn poll(&self, session_id: &str) -> Option<DeviceLoginStatus> {
+        hermes_daemon::dashboard_api_oauth::poll_device_login(session_id)
+    }
+
+    fn cancel(&self, session_id: &str) {
+        hermes_daemon::dashboard_api_oauth::cancel_device_login(session_id);
+    }
+}
+
+/// Injected line source for the login wait and the route pick
+/// (production: the stdin reader thread; tests: a script).
+/// `None` is EOF / a closed stdin.
+trait PortalLineSource {
+    async fn next_line(&mut self) -> Option<String>;
+}
+
+/// Production line source: lines forwarded by the stdin
+/// reader thread. The sender drops on EOF or read error, so
+/// `None` always means the user went away.
+struct ChannelPortalLines {
+    rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+impl PortalLineSource for ChannelPortalLines {
+    async fn next_line(&mut self) -> Option<String> {
+        self.rx.recv().await
+    }
+}
+
+/// `hermes portal` / `hermes portal login`: interactive Nous
+/// Portal preflight (upstream `_cmd_login` plus the login and
+/// model legs of `_run_portal_one_shot`; the Tool Gateway
+/// opt-in stays with F12): run the Nous device flow against
+/// the supplied home, show its verification URL and code,
+/// then offer provider/model setup through the profile's own
+/// route picker with a locked config write.
+///
+/// EOF, a cancel line, Ctrl-C, expiry, or a provider refusal
+/// cancels the owning device session; a user cancel reports
+/// `Portal setup cancelled.` A saved token alone never
+/// short-circuits the flow. No access token is printed, no
+/// other profile is touched, and no tool activation is
+/// claimed (F12 reports entitlement and route).
+async fn portal_login_flow<W: Write, D: PortalDeviceDriver, L: PortalLineSource>(
+    home: &Path,
+    lines: &mut L,
+    out: &mut W,
+    device: &D,
+    route_options: &dyn Fn() -> PortalRouteOptions,
+) -> ExitCode {
+    let start = match device.start().await {
+        Ok(start) => start,
+        Err(e) => {
+            let _ = writeln!(out, "Connect failed ({}): {}", e.code, e.message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = writeln!(
+        out,
+        "Device login for Nous Portal: open {} and enter code {} (expires in {}m). Waiting…",
+        start.verification_url,
+        start.user_code,
+        start.expires_in / 60
+    );
+    let _ = writeln!(out, "Type `cancel` + Enter or press Ctrl-C to abort.");
+    // Polling shape shared with the TUI's device login: the
+    // deadline floors at 60s, the status interval at 2s.
+    let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(60));
+    let interval = Duration::from_secs(start.poll_interval.max(2));
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {
+                match device.poll(&start.session_id) {
+                    None => {
+                        device.cancel(&start.session_id);
+                        let _ = writeln!(out, "Login session ended.");
+                        return ExitCode::FAILURE;
+                    }
+                    Some(status) if status.status == "approved" => break,
+                    Some(status) if status.status == "pending" => {
+                        if Instant::now() >= deadline {
+                            device.cancel(&start.session_id);
+                            let _ = writeln!(out, "Device code expired — run `hermes portal` again.");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Some(status) => {
+                        device.cancel(&start.session_id);
+                        let detail = status.message.unwrap_or_default();
+                        let _ = writeln!(out, "Login {}: {detail}", status.status);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            line = lines.next_line() => {
+                let cancel = match line.as_deref().map(str::trim) {
+                    None | Some("") => true,
+                    Some(word) => {
+                        word.eq_ignore_ascii_case("cancel")
+                            || word.eq_ignore_ascii_case("q")
+                            || word.eq_ignore_ascii_case("quit")
+                    }
+                };
+                if cancel {
+                    device.cancel(&start.session_id);
+                    let _ = writeln!(out, "Portal setup cancelled.");
+                    return ExitCode::FAILURE;
+                }
+                let _ = writeln!(out, "Waiting… (type `cancel` + Enter or press Ctrl-C to abort)");
+            }
+            _ = tokio::signal::ctrl_c() => {
+                device.cancel(&start.session_id);
+                let _ = writeln!(out, "Portal setup cancelled.");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let _ = writeln!(out, "Connected to Nous Portal.");
+    // The route picker runs only after approval, over the
+    // profile's own listing; the commit goes through the
+    // wizard's locked model writer (the If-clause split: the
+    // wizard owns model selection, the OAuth module owns
+    // durable token writes).
+    let (options, notice) = match route_options() {
+        Ok((options, notice)) if !options.is_empty() => (options, notice),
+        Ok(_) => {
+            let _ = writeln!(out, "No Nous models available to select.");
+            let _ = writeln!(out, "No change.");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Model list unavailable: {e}.");
+            let _ = writeln!(out, "No change.");
+            return ExitCode::SUCCESS;
+        }
+    };
+    if let Some(notice) = notice {
+        let _ = writeln!(out, "{notice}");
+    }
+    // Numbered pick with the house `choose_numbered` UX, over
+    // the line source (single shot; blank/cancel/0/EOF keeps
+    // the current model).
+    let _ = writeln!(out, "Select a default model (provider nous):");
+    for (i, option) in options.iter().enumerate() {
+        let _ = writeln!(out, "  {}. {}", i + 1, option.label);
+    }
+    let _ = writeln!(out, "  0. Cancel");
+    let _ = write!(out, "Enter number: ");
+    let _ = out.flush();
+    let choice = lines.next_line().await.unwrap_or_default();
+    let choice = choice.trim();
+    let picked = if choice.is_empty() || choice.eq_ignore_ascii_case("cancel") || choice == "0" {
+        None
+    } else {
+        choice
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=options.len()).contains(n))
+            .map(|n| n - 1)
+    };
+    let Some(picked) = picked else {
+        let _ = writeln!(out, "No change.");
+        return ExitCode::SUCCESS;
+    };
+    let selected = &options[picked];
+    match crate::tui::write_model_config(home, Some(&selected.model), Some(&selected.provider)) {
+        Ok(()) => {
+            let _ = writeln!(
+                out,
+                "Default model set to: {} (via Nous Portal)",
+                selected.model
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Cannot save model default: {e}. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The profile's own Nous route options: the shared model
+/// listing at `home` (live when a key is configured, fail-soft
+/// curated otherwise) plus its notice. Blocking (sync HTTP
+/// with a timeout): called only after the device worker has
+/// settled, on a runtime with threads to spare. Reads config
+/// and credentials; writes neither.
+fn portal_route_options(home: &Path, secrets: &ProfileSecrets) -> PortalRouteOptions {
+    let doc = crate::tui::read_profile_config(home)?;
+    let effective = moa_effective_model(&doc);
+    let listing = crate::tui::setup_model_listing_for_provider(home, secrets, "nous", &effective);
+    let mut options = Vec::with_capacity(listing.values.len());
+    for (value, label) in listing.values.iter().zip(listing.labels.iter()) {
+        let model = value.strip_prefix("nous/").unwrap_or(value).trim();
+        if model.is_empty() {
+            continue;
+        }
+        options.push(PortalRouteOption {
+            label: label.clone(),
+            model: model.to_owned(),
+            provider: "nous".to_owned(),
+        });
+    }
+    Ok((options, listing.notice))
 }
 
 /// Fixed Portal subscription page (upstream
@@ -3472,6 +3756,214 @@ mod tests {
         );
     }
 
+    use hermes_daemon::dashboard_api_oauth::{
+        DeviceLoginError, DeviceLoginStart, DeviceLoginStatus,
+    };
+
+    /// Scripted device driver: canned start, a poll script, and a
+    /// record of cancelled sessions.
+    struct FakePortalDevice {
+        start: Result<DeviceLoginStart, DeviceLoginError>,
+        polls: std::cell::RefCell<std::collections::VecDeque<DeviceLoginStatus>>,
+        cancelled: std::cell::RefCell<Vec<String>>,
+        approved: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl PortalDeviceDriver for FakePortalDevice {
+        async fn start(&self) -> Result<DeviceLoginStart, DeviceLoginError> {
+            self.start.clone()
+        }
+
+        fn poll(&self, _session_id: &str) -> Option<DeviceLoginStatus> {
+            let status = self
+                .polls
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(DeviceLoginStatus {
+                    status: "pending".to_owned(),
+                    message: None,
+                });
+            if status.status == "approved" {
+                self.approved.set(true);
+            }
+            Some(status)
+        }
+
+        fn cancel(&self, session_id: &str) {
+            self.cancelled.borrow_mut().push(session_id.to_owned());
+        }
+    }
+
+    /// Scripted line source: wait-phase lines, then pick-phase
+    /// lines once the device reports approval. An empty wait
+    /// script pends (the real stdin blocks); an empty pick
+    /// script is EOF.
+    struct ScriptPortalLines {
+        wait: std::cell::RefCell<std::collections::VecDeque<String>>,
+        pick: std::cell::RefCell<std::collections::VecDeque<String>>,
+        approved: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl PortalLineSource for ScriptPortalLines {
+        async fn next_line(&mut self) -> Option<String> {
+            if self.approved.get() {
+                self.pick.borrow_mut().pop_front()
+            } else {
+                // Bind before the match: the borrow must drop
+                // before the pending await below.
+                let next = self.wait.borrow_mut().pop_front();
+                match next {
+                    Some(line) => Some(line),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    }
+
+    fn fake_portal_start() -> DeviceLoginStart {
+        DeviceLoginStart {
+            session_id: "sess-1".to_owned(),
+            user_code: "ABCD-1234".to_owned(),
+            verification_url: "https://portal.example.com/device".to_owned(),
+            expires_in: 900,
+            poll_interval: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn portal_login_cancel_cancels_device_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_config(home, "model:\n  provider: openai\n  default: gpt-old\n");
+        let before = std::fs::read(home.join("config.yaml")).unwrap();
+        let approved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let device = FakePortalDevice {
+            start: Ok(fake_portal_start()),
+            polls: std::cell::RefCell::new(Default::default()),
+            cancelled: std::cell::RefCell::new(Vec::new()),
+            approved: approved.clone(),
+        };
+        let mut lines = ScriptPortalLines {
+            wait: std::cell::RefCell::new(["hello".to_owned(), "cancel".to_owned()].into()),
+            pick: std::cell::RefCell::new(Default::default()),
+            approved,
+        };
+        let routes_called = std::cell::Cell::new(false);
+        let mut out = Vec::new();
+        let code = portal_login_flow(home, &mut lines, &mut out, &device, &|| {
+            routes_called.set(true);
+            Ok((Vec::new(), None))
+        })
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("https://portal.example.com/device"), "{text}");
+        assert!(text.contains("ABCD-1234"), "{text}");
+        assert!(text.contains("Portal setup cancelled."), "{text}");
+        assert_eq!(*device.cancelled.borrow(), vec!["sess-1".to_owned()]);
+        assert!(!routes_called.get(), "route picker ran after cancel");
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).unwrap(),
+            before,
+            "cancelled login mutated config"
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_login_refusal_cancels_device_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_config(home, "model:\n  provider: openai\n  default: gpt-old\n");
+        let before = std::fs::read(home.join("config.yaml")).unwrap();
+        let approved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let device = FakePortalDevice {
+            start: Ok(fake_portal_start()),
+            polls: std::cell::RefCell::new(
+                [DeviceLoginStatus {
+                    status: "error".to_owned(),
+                    message: Some("access_denied".to_owned()),
+                }]
+                .into(),
+            ),
+            cancelled: std::cell::RefCell::new(Vec::new()),
+            approved: approved.clone(),
+        };
+        let mut lines = ScriptPortalLines {
+            wait: std::cell::RefCell::new(Default::default()),
+            pick: std::cell::RefCell::new(Default::default()),
+            approved,
+        };
+        let mut out = Vec::new();
+        let code = portal_login_flow(home, &mut lines, &mut out, &device, &|| {
+            Ok((Vec::new(), None))
+        })
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Login error: access_denied"), "{text}");
+        assert_eq!(*device.cancelled.borrow(), vec!["sess-1".to_owned()]);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).unwrap(),
+            before,
+            "refused login mutated config"
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_login_commits_selected_route() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        write_config(home, "model:\n  provider: openai\n  default: gpt-old\n");
+        let approved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let device = FakePortalDevice {
+            start: Ok(fake_portal_start()),
+            polls: std::cell::RefCell::new(
+                [DeviceLoginStatus {
+                    status: "approved".to_owned(),
+                    message: None,
+                }]
+                .into(),
+            ),
+            cancelled: std::cell::RefCell::new(Vec::new()),
+            approved: approved.clone(),
+        };
+        let mut lines = ScriptPortalLines {
+            wait: std::cell::RefCell::new(Default::default()),
+            pick: std::cell::RefCell::new(["2".to_owned()].into()),
+            approved,
+        };
+        let mut out = Vec::new();
+        let code = portal_login_flow(home, &mut lines, &mut out, &device, &|| {
+            Ok((
+                vec![
+                    PortalRouteOption {
+                        label: "Model One".to_owned(),
+                        model: "model-one".to_owned(),
+                        provider: "nous".to_owned(),
+                    },
+                    PortalRouteOption {
+                        label: "Model Two".to_owned(),
+                        model: "model-two".to_owned(),
+                        provider: "nous".to_owned(),
+                    },
+                ],
+                None,
+            ))
+        })
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("Connected to Nous Portal."), "{text}");
+        assert!(
+            text.contains("Default model set to: model-two (via Nous Portal)"),
+            "{text}"
+        );
+        assert!(device.cancelled.borrow().is_empty());
+        let doc = crate::tui::read_profile_config(home).expect("read back");
+        assert_eq!(doc["model"]["default"].as_str(), Some("model-two"), "{doc}");
+        assert_eq!(doc["model"]["provider"].as_str(), Some("nous"), "{doc}");
+    }
+
     #[test]
     fn proxy_providers_and_status_without_token_leak() {
         let lines = proxy_provider_lines();
@@ -3773,12 +4265,11 @@ mod tests {
     fn inline_refusals_exit_failure() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
-        // portal login/tools and proxy start refuse (moa configure
-        // is real now; see the moa_configure_* tests).
-        assert_eq!(
-            run_portal_at_home(home, PortalArgs { command: None }),
-            ExitCode::FAILURE
-        );
+        // portal tools and proxy start refuse (portal login and
+        // moa configure are real now; see the portal_login_* and
+        // moa_configure_* tests. A live `portal login` here would
+        // start a real device-code session, so it stays out of
+        // this matrix).
         assert_eq!(
             run_portal_at_home(
                 home,
