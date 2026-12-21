@@ -1409,6 +1409,18 @@ fn doctor_fix_creates_dirs_and_soul_but_reports_unavailable() {
         text.contains("state.db repair is not available in this build"),
         "got: {text}"
     );
+    // D2: the env refusal is a real repair now — a missing .env is
+    // created empty, and the old refusal line is gone.
+    assert!(text.contains("Created empty"), "got: {text}");
+    assert!(
+        !text.contains("env file repair is not available in this build"),
+        "got: {text}"
+    );
+    assert_eq!(
+        std::fs::read(home.path().join(".env")).unwrap(),
+        b"",
+        ".env must be created empty"
+    );
     for dir in ["cron", "sessions", "logs", "skills", "memories"] {
         assert!(home.path().join(dir).is_dir(), "{dir} must be created");
     }

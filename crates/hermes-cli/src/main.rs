@@ -4151,10 +4151,10 @@ struct DashboardArgs {
 #[derive(Args, Debug, Default)]
 struct DoctorArgs {
     /// Attempt automatic repairs (directory structure + SOUL.md +
-    /// config drift; every other repair item is reported as not available)
+    /// config drift + .env; every other repair item is reported as not available)
     #[arg(
         long = "fix",
-        help = "repair what this build can repair (missing directories, SOUL.md template, config drift)"
+        help = "repair what this build can repair (missing directories, SOUL.md template, config drift, .env file)"
     )]
     fix: bool,
     /// Probe the configured provider endpoint with one bounded,
@@ -13405,7 +13405,7 @@ const DOCTOR_LIVE_TIMEOUT_SECS: u64 = 15;
 /// `doctor --fix` UNAVAILABLE items: repairs upstream performs
 /// that have no backing operation in this build. Each prints one
 /// `doctor --fix: <item> is not available...` line.
-const DOCTOR_FIX_UNAVAILABLE: &[&str] = &["state.db repair", "env file repair"];
+const DOCTOR_FIX_UNAVAILABLE: &[&str] = &["state.db repair"];
 
 /// Doctor report: resolve and print the selected profile's
 /// effective Rust paths (the same defaults every other command
@@ -13450,15 +13450,7 @@ fn doctor_env_malformed_line(text: &str) -> Option<usize> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let assignment = line.strip_prefix("export ").unwrap_or(line).trim_start();
-        let Some(eq) = assignment.find('=') else {
-            return Some(index + 1);
-        };
-        let key = assignment[..eq].trim();
-        let key_ok = !key.is_empty()
-            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !key.chars().next().is_some_and(|c| c.is_ascii_digit());
-        if !key_ok {
+        if doctor_env_assignment(raw_line).is_none() {
             return Some(index + 1);
         }
     }
@@ -14179,10 +14171,192 @@ fn doctor_fix_config(home: &Path) -> Result<bool, String> {
     Ok(wrote)
 }
 
+/// Configured turn budget for the `.env` ghost check (plan 09 D2):
+/// nested `agent.max_turns` first, legacy root `max_turns` second.
+/// `None` when unset or the config cannot be read — without a
+/// configured value the ghost cannot be proven stale, so it stays.
+fn doctor_env_configured_max_turns(home: &Path) -> Option<u64> {
+    if let Some(nested) = config_max_turns_at(home) {
+        return Some(nested as u64);
+    }
+    tui::read_profile_config(home)
+        .ok()?
+        .get("max_turns")?
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+/// Parse one `.env` line into (KEY, value) under the grammar
+/// [`doctor_env_malformed_line`] enforces: blank lines and `#`
+/// comments are not assignments; otherwise `[export ]KEY=value` with
+/// a shell-style key. `None` for non-assignment lines.
+fn doctor_env_assignment(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let assignment = trimmed
+        .strip_prefix("export ")
+        .unwrap_or(trimmed)
+        .trim_start();
+    let eq = assignment.find('=')?;
+    let key = assignment[..eq].trim();
+    let key_ok = !key.is_empty()
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !key.chars().next().is_some_and(|c| c.is_ascii_digit());
+    if !key_ok {
+        return None;
+    }
+    Some((key, assignment[eq + 1..].trim()))
+}
+
+/// Whether a raw `.env` value spells the configured budget:
+/// surrounding whitespace and one layer of matching quotes are
+/// ignored, then the remainder must equal the number either
+/// textually or numerically.
+fn doctor_env_value_matches_configured(raw: &str, configured: u64) -> bool {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    unquoted == configured.to_string() || unquoted.parse::<u64>().is_ok_and(|n| n == configured)
+}
+
+/// `doctor --fix` dotenv repair (plan 09 D2): create a missing `.env`
+/// empty and private, else drop stale `HERMES_MAX_ITERATIONS`
+/// assignments when they differ from the configured turn budget.
+/// Runs under the shared config write lock. Symlinks, non-regular
+/// files, and malformed input are refused without echoing contents; a
+/// malformed file reports its first bad line number only. A rewrite
+/// keeps every other byte, the line endings, and the existing mode.
+fn doctor_fix_env(home: &Path) -> Result<(), String> {
+    let _lock = hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())?;
+    let env_path = home.join(".env");
+    match std::fs::symlink_metadata(&env_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot stat {}: {e}; nothing was changed",
+                env_path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "cannot repair {}: refusing to write through a symlink; nothing was changed",
+                env_path.display()
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "cannot repair {}: not a regular file; nothing was changed",
+                env_path.display()
+            ));
+        }
+        Ok(_) => return doctor_fix_env_existing(home, &env_path),
+    }
+    // Absent: create empty and private. A concurrent creator winning
+    // the race funnels into the existing-file pass below.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(&env_path) {
+        Ok(_) => {
+            println!("Created empty {}", env_path.display());
+            println!("Run 'hermes setup' to configure API keys");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            doctor_fix_env_existing(home, &env_path)
+        }
+        Err(e) => Err(format!(
+            "cannot create {}: {e}; nothing was changed",
+            env_path.display()
+        )),
+    }
+}
+
+/// Repair pass over a `.env` that exists (the create race funnels here
+/// too): re-stat (never write through a fresh symlink), refuse
+/// malformed input naming its first bad line only, and drop every
+/// exact `HERMES_MAX_ITERATIONS` assignment when any of them differs
+/// from the configured budget. The caller holds the config write lock.
+fn doctor_fix_env_existing(home: &Path, env_path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(env_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "cannot repair {}: refusing to write through a symlink; nothing was changed",
+                env_path.display()
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!(
+                "cannot repair {}: not a regular file; nothing was changed",
+                env_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot stat {}: {e}; nothing was changed",
+                env_path.display()
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(env_path).map_err(|e| {
+        format!(
+            "cannot read {}: {e}; nothing was changed",
+            env_path.display()
+        )
+    })?;
+    if let Some(line) = doctor_env_malformed_line(&text) {
+        return Err(format!(
+            "cannot repair {}: malformed line {line} (fix it by hand); nothing was changed",
+            env_path.display()
+        ));
+    }
+    let Some(configured) = doctor_env_configured_max_turns(home) else {
+        return Ok(());
+    };
+    let mut keep: Vec<&str> = Vec::new();
+    let mut ghost_lines: usize = 0;
+    let mut stale = false;
+    for segment in text.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        match doctor_env_assignment(line) {
+            Some(("HERMES_MAX_ITERATIONS", value)) => {
+                ghost_lines += 1;
+                stale |= !doctor_env_value_matches_configured(value, configured);
+            }
+            _ => keep.push(segment),
+        }
+    }
+    if ghost_lines == 0 || !stale {
+        return Ok(());
+    }
+    let rewritten: String = keep.concat();
+    hermes_config::atomic_write_preserving_mode(env_path, rewritten.as_bytes(), 0o600)
+        .map_err(|e| format!("{e}; nothing was changed"))?;
+    println!("Removed stale HERMES_MAX_ITERATIONS from .env");
+    Ok(())
+}
+
 /// `doctor --fix`: run only the repairs with real backing
 /// operations — create the profile directory structure and the
 /// SOUL.md template (upstream `_check_directory_structure`), plus
-/// the config drift repair ([`doctor_fix_config`]).
+/// the config drift repair ([`doctor_fix_config`]) and the dotenv
+/// repair ([`doctor_fix_env`]).
 /// Every other upstream repair item prints its honest
 /// not-available line. Returns false when anything remains
 /// unrepaired (the caller then exits 1).
@@ -14237,6 +14411,10 @@ fn doctor_fix(paths: &EffectivePaths) -> bool {
             println!("doctor --fix: {e}");
             ok = false;
         }
+    }
+    if let Err(e) = doctor_fix_env(home) {
+        println!("doctor --fix: {e}");
+        ok = false;
     }
     for item in DOCTOR_FIX_UNAVAILABLE {
         println!("doctor --fix: {item} is not available in this build");
@@ -24665,6 +24843,157 @@ mod tests {
                 "refused repair leaves exact bytes"
             );
         }
+    }
+
+    #[test]
+    fn doctor_repair_env_creates_private_file() {
+        // D2 RED: a missing .env is created empty and private; a second
+        // run succeeds without touching it. `doctor_fix_env` is new.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        doctor_fix_env(home).expect("create");
+        let env_path = home.join(".env");
+        assert_eq!(
+            std::fs::read(&env_path).expect("read"),
+            b"",
+            "created .env must be empty"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&env_path)
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "created .env must be private");
+        }
+        doctor_fix_env(home).expect("second run succeeds");
+        assert_eq!(
+            std::fs::read(&env_path).expect("read"),
+            b"",
+            "repeat run must not touch the file"
+        );
+    }
+
+    #[test]
+    fn doctor_repair_env_only_removes_stale_budget() {
+        // Configured 25 against ghost 10s: every exact assignment goes
+        // (plain, export, duplicate); every other byte stays, CRLF included.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "_config_version: 57\nagent:\n  max_turns: 25\n",
+        )
+        .expect("seed config");
+        let before = "# keep me\nHERMES_MAX_ITERATIONS=10\nexport HERMES_MAX_ITERATIONS=10\nOTHER=1\r\nHERMES_MAX_ITERATIONS=10\r\nTAIL=yes\n";
+        std::fs::write(home.join(".env"), before).expect("seed env");
+        doctor_fix_env(home).expect("repair");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".env")).expect("read"),
+            "# keep me\nOTHER=1\r\nTAIL=yes\n",
+            "only the stale assignments go; CRLF and comments persist"
+        );
+    }
+
+    #[test]
+    fn doctor_repair_env_keeps_matching_budget() {
+        // A ghost that already equals the configured value is not stale.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "_config_version: 57\nagent:\n  max_turns: 10\n",
+        )
+        .expect("seed config");
+        let before = "HERMES_MAX_ITERATIONS=10\nOTHER=1\n";
+        std::fs::write(home.join(".env"), before).expect("seed env");
+        doctor_fix_env(home).expect("no-op repair");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".env")).expect("read"),
+            before,
+            "matching budget must stay byte-identical"
+        );
+    }
+
+    #[test]
+    fn doctor_repair_env_uses_legacy_root_max_turns() {
+        // Legacy root max_turns drives the comparison when agent.max_turns
+        // is absent; agent.max_turns wins when both are present.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "_config_version: 57\nmax_turns: 25\n",
+        )
+        .expect("seed config");
+        std::fs::write(home.join(".env"), "HERMES_MAX_ITERATIONS=10\nOTHER=1\n").expect("seed env");
+        doctor_fix_env(home).expect("repair");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".env")).expect("read"),
+            "OTHER=1\n",
+            "legacy root max_turns must drive the stale check"
+        );
+        // Nested wins: ghost 10 equals agent.max_turns 10, root 25 loses.
+        std::fs::write(
+            home.join("config.yaml"),
+            "_config_version: 57\nmax_turns: 25\nagent:\n  max_turns: 10\n",
+        )
+        .expect("seed config");
+        let before = "HERMES_MAX_ITERATIONS=10\nOTHER=1\n";
+        std::fs::write(home.join(".env"), before).expect("seed env");
+        doctor_fix_env(home).expect("no-op repair");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".env")).expect("read"),
+            before,
+            "agent.max_turns must beat legacy root max_turns"
+        );
+    }
+
+    #[test]
+    fn doctor_repair_env_rejects_symlink() {
+        // A symlinked .env is refused; link and target both survive.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let target = dir.path().join("real.env");
+        std::fs::write(&target, "HERMES_MAX_ITERATIONS=10\n").expect("seed target");
+        std::os::unix::fs::symlink(&target, home.join(".env")).expect("symlink");
+        let err = doctor_fix_env(home).expect_err("symlink refused");
+        assert!(!err.is_empty(), "names the refusal");
+        assert!(
+            std::fs::symlink_metadata(home.join(".env"))
+                .expect("stat")
+                .file_type()
+                .is_symlink(),
+            "link must survive the refusal"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "HERMES_MAX_ITERATIONS=10\n",
+            "target must survive the refusal"
+        );
+    }
+
+    #[test]
+    fn doctor_repair_env_rejects_malformed_with_line_number() {
+        // Malformed input fails naming the line number only — values are
+        // never echoed — and the file stays byte-identical.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let before = "GOOD=1\nSTILL_GOOD=2\n9BAD=oops\n";
+        std::fs::write(home.join(".env"), before).expect("seed env");
+        let err = doctor_fix_env(home).expect_err("malformed refused");
+        assert!(err.contains("line 3"), "must name line 3: {err}");
+        assert!(
+            !err.contains("oops") && !err.contains("9BAD"),
+            "must not echo contents: {err}"
+        );
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("read"),
+            before.as_bytes(),
+            "refused repair leaves exact bytes"
+        );
     }
 
     #[test]
