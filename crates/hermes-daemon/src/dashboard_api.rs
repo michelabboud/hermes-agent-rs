@@ -538,9 +538,17 @@ pub fn status_json(state: &DashboardState) -> Value {
                 )
         ),
     );
-    obj.insert("auth_required".into(), json!(false));
-    obj.insert("auth_providers".into(), json!([]));
-    obj.insert("auth_flows".into(), json!(["cookie"]));
+    let gated = state.dashboard_auth().required();
+    let (auth_providers, auth_flows) = if gated {
+        let (providers, flows) =
+            crate::dashboard_auth_routes::auth_discovery(state.dashboard_auth());
+        (json!(providers), json!(flows))
+    } else {
+        (json!([]), json!(["cookie"]))
+    };
+    obj.insert("auth_required".into(), json!(gated));
+    obj.insert("auth_providers".into(), auth_providers);
+    obj.insert("auth_flows".into(), auth_flows);
     obj.insert("nous_session_valid".into(), json!(false));
     obj.insert("gateway_exit_reason".into(), Value::Null);
     obj.insert("gateway_updated_at".into(), json!(updated));
@@ -580,7 +588,25 @@ pub fn status_json(state: &DashboardState) -> Value {
     Value::Object(obj)
 }
 
-pub async fn get_status(State(state): State<DashboardState>) -> Response {
+pub async fn get_status(State(state): State<DashboardState>, request: Request) -> Response {
+    // Gated anonymous callers see discovery metadata only: no
+    // profile lookup, database calls, or other status probes.
+    if state.dashboard_auth().required()
+        && request
+            .extensions()
+            .get::<crate::dashboard_auth_routes::VerifiedDashboard>()
+            .is_none()
+    {
+        let (providers, flows) =
+            crate::dashboard_auth_routes::auth_discovery(state.dashboard_auth());
+        return Json(json!({
+            "version": state.status_payload().version,
+            "auth_required": true,
+            "auth_providers": providers,
+            "auth_flows": flows,
+        }))
+        .into_response();
+    }
     Json(status_json(&state)).into_response()
 }
 
@@ -2706,17 +2732,15 @@ async fn reveal_env_with_scope(
 
 /// `GET /api/auth/me` response for a given peer address.
 ///
-/// Mirrors Python `api_auth_me` (`hermes_cli/dashboard_auth/routes.py`):
-/// in gated mode (`auth_required`) a request without a verified
-/// session is 401; in loopback mode the synthetic loopback identity
-/// `{user_id: "local", email: "", display_name: "Local", org_id: "",
-/// provider: "loopback", expires_at: 0}` is returned instead. This
-/// daemon never engages the gate (`/api/status` reports
-/// `auth_required: false` and no session credential exists to verify),
-/// so the only 401 left is a non-loopback peer: no gated session could
-/// be presented to it here. The SPA's `AuthWidget` hides itself for
-/// `provider == "loopback"` (`auth-widget-visibility.ts`) and on 401,
-/// so neither branch renders a logout affordance on this host.
+/// Mirrors Python `api_auth_me` (`hermes_cli/dashboard_auth/routes.py`)
+/// in off mode: the synthetic loopback identity `{user_id: "local",
+/// email: "", display_name: "Local", org_id: "", provider:
+/// "loopback", expires_at: 0}` is returned, and the only 401 left is
+/// a non-loopback peer. In gated mode the handler serves the
+/// guard-verified identity instead (see `auth_me`). The SPA's
+/// `AuthWidget` hides itself for `provider == "loopback"`
+/// (`auth-widget-visibility.ts`) and on 401, so neither off-mode
+/// branch renders a logout affordance on this host.
 fn auth_me_response(peer: Option<SocketAddr>) -> Response {
     match peer {
         Some(addr) if !addr.ip().is_loopback() => err(StatusCode::UNAUTHORIZED, "Unauthorized"),
@@ -2741,7 +2765,34 @@ fn auth_me_response(peer: Option<SocketAddr>) -> Response {
 /// applies, matching this daemon's loopback binds. Reading extensions
 /// directly (instead of the `ConnectInfo` extractor) keeps the
 /// handler reject-free under either serving setup.
-pub async fn auth_me(request: Request) -> Response {
+pub async fn auth_me(State(state): State<DashboardState>, request: Request) -> Response {
+    // Gated mode serves the guard-verified identity, or 401.
+    if state.dashboard_auth().required() {
+        match request
+            .extensions()
+            .get::<crate::dashboard_auth_routes::VerifiedDashboard>()
+        {
+            Some(verified) => {
+                let identity = &verified.identity;
+                return Json(json!({
+                    "user_id": identity.user_id,
+                    "email": identity.email,
+                    "display_name": identity.display_name,
+                    "org_id": identity.org_id,
+                    "provider": identity.provider,
+                    "expires_at": verified.expires_at,
+                }))
+                .into_response();
+            }
+            None => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"detail": "Unauthorized"})),
+                )
+                    .into_response();
+            }
+        }
+    }
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -5894,7 +5945,11 @@ mod tests {
     async fn status_has_spa_shape_and_daemon_fields() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
-        let body = body_json(get_status(State(state)).await).await;
+        let request = Request::builder()
+            .uri("/api/status")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let body = body_json(get_status(State(state), request).await).await;
         assert_eq!(body["gateway_running"], true);
         assert_eq!(body["gateway_pid"], 4242);
         assert_eq!(body["auth_required"], false);

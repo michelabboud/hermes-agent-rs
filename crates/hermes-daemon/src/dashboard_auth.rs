@@ -1043,6 +1043,19 @@ impl DashboardAuth {
     pub(crate) fn oauth(&self) -> Option<&OAuthSettings> {
         self.oauth.as_ref()
     }
+
+    /// Whether a provisioned bearer is configured. The D5 guard
+    /// lists `session-token` and verifies native bearers against it.
+    pub(crate) fn has_session_token(&self) -> bool {
+        self.session_token_digest.is_some()
+    }
+
+    /// Verify a provisioned bearer by constant-time digest
+    /// comparison. Never true when no token is provisioned.
+    pub(crate) fn verify_session_token(&self, token: &str) -> bool {
+        self.session_token_digest
+            .is_some_and(|digest| ct_equal(&token_digest(token), &digest))
+    }
 }
 
 /// Load dashboard auth from the profile config and the process

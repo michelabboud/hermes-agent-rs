@@ -2435,13 +2435,13 @@ async fn serve_listening(
     binds.validate_loopback()?;
 
     // Dashboard auth resolves before ownership: invalid or
-    // incomplete configured auth refuses listening here. Until D5
-    // guards every route, a required gate refuses startup rather
-    // than serving gated routes unguarded.
+    // incomplete configured auth refuses listening here. Only
+    // Basic and provisioned-token auth activate for now; OAuth
+    // stays refused until D7c wires its exchange.
     let dashboard_auth = crate::dashboard_auth::load_dashboard_auth(&home)?;
-    if dashboard_auth.required() {
+    if dashboard_auth.oauth().is_some() {
         return Err(DaemonError::DashboardAuthConfig(
-            "dashboard auth is configured but route guards are not installed yet",
+            "dashboard OAuth login is not available yet",
         ));
     }
 

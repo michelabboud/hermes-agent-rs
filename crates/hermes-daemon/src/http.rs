@@ -265,6 +265,29 @@ fn dashboard_index_response(state: &RuntimeState) -> Response {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let html = String::from_utf8_lossy(&file.data).into_owned();
+    // Gated mode flags auth required, blanks the boot token, and
+    // omits the legacy cookie: sessions ride the login cookies.
+    if state.dashboard_auth().required() {
+        let bootstrap = "<script>window.__HERMES_SESSION_TOKEN__=\"\";\
+             window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=true;\
+             window.__HERMES_BASE_PATH__=\"\";\
+             window.__HERMES_AUTH_REQUIRED__=true;\
+             window.__HERMES_INITIAL_PROFILE__=\"\";\
+             window.__HERMES_DASHBOARD_PROFILE__=\"default\";</script>";
+        let body = if html.contains("</head>") {
+            html.replacen("</head>", &format!("{bootstrap}</head>"), 1)
+        } else {
+            format!("{bootstrap}{html}")
+        };
+        return (
+            [
+                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response();
+    }
     let bootstrap = format!(
         "<script>window.__HERMES_SESSION_TOKEN__={};\
          window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=true;\
@@ -501,6 +524,129 @@ fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
     false
 }
 
+/// Split an authority into lowercase host and optional port:
+/// `host`, `host:port`, `[::1]:port`. Mirrors the strictness of
+/// [`authority_host`] (bracketed form must be IPv6, one port at
+/// most) and additionally reports the port.
+fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        let port = match after.strip_prefix(':') {
+            None if after.is_empty() => None,
+            Some(port) if valid_port_suffix(port) => {
+                Some(port.parse::<u16>().expect("validated port"))
+            }
+            _ => return None,
+        };
+        let host = &rest[..end];
+        return host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .filter(|ip| ip.is_ipv6())
+            .map(|_| (host.to_ascii_lowercase(), port));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if valid_port_suffix(port) => {
+            (host, Some(port.parse::<u16>().expect("validated port")))
+        }
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    if host.is_empty() || host.contains(':') || host.contains('/') || host.contains('@') {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// Lowercase unbracketed host of a configured URL, for
+/// comparison against split authorities.
+fn config_host(origin: &reqwest::Url) -> Option<String> {
+    origin.host_str().map(|host| {
+        host.trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase()
+    })
+}
+
+/// Whether a Host value names the configured origin authority:
+/// host case-insensitively with an explicit port matching the
+/// origin's effective port (an absent port takes the origin's).
+/// A loopback Host never substitutes for a configured host.
+fn host_matches_origin(host_value: &str, origin: &reqwest::Url) -> bool {
+    let Some((host, port)) = split_authority(host_value) else {
+        return false;
+    };
+    if Some(host) != config_host(origin) {
+        return false;
+    }
+    let effective = origin.port_or_known_default();
+    port.or(effective) == effective
+}
+
+/// Split an Origin value into lowercase scheme, host, and
+/// optional port. Only http(s) origins with a bare authority
+/// parse; opaque (`null`) and anything else is invalid.
+fn split_origin(origin: &str) -> Option<(String, String, Option<u16>)> {
+    let (scheme, authority) = origin.trim().split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    let (host, port) = split_authority(authority)?;
+    Some((scheme.to_ascii_lowercase(), host, port))
+}
+
+/// Whether an Origin value is exactly the configured origin:
+/// same scheme and authority, effective ports compared.
+fn origin_matches_config(origin_value: &str, config: &reqwest::Url) -> bool {
+    let Some((scheme, host, port)) = split_origin(origin_value) else {
+        return false;
+    };
+    if scheme != config.scheme() {
+        return false;
+    }
+    if Some(host) != config_host(config) {
+        return false;
+    }
+    let effective = config.port_or_known_default();
+    port.or(effective) == effective
+}
+
+/// Gated socket upgrade paths refused until D9b wires verified
+/// subjects (temporary safety refusal).
+fn gated_socket_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/ws" | "/api/pty" | "/api/pub" | "/api/events" | "/api/plugins/kanban/events"
+    )
+}
+
+/// Gated public static assets: exact handler-backed paths plus
+/// loaded files under `/assets/` and `fonts-terminal/`. The SPA
+/// shell itself (`/`, `index.html`) is never public.
+fn gated_public_asset(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/');
+    if matches!(
+        trimmed,
+        "assets/dashboard.css" | "assets/dashboard.js" | "favicon.svg" | "favicon.ico"
+    ) {
+        return true;
+    }
+    (trimmed.starts_with("assets/") || trimmed.starts_with("fonts-terminal/"))
+        && WebAssets::get(trimmed).is_some()
+}
+
+/// Dashboard guard state: the runtime handle plus the
+/// rotation-dedup window shared by one listener's guard.
+#[derive(Clone)]
+struct GuardState {
+    http: HttpState,
+    rotations: crate::dashboard_auth_routes::RotationCache,
+}
+
 /// Authorization layer for the dashboard listener (router layer
 /// only; handlers are unchanged and direct handler tests never see
 /// it):
@@ -530,7 +676,18 @@ fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
 ///    must not trigger.
 ///    Other read-only GETs stay open on loopback, like the Python
 ///    dashboard's loopback mode.
-async fn dashboard_guard(State(state): State<HttpState>, request: Request, next: Next) -> Response {
+async fn dashboard_guard(
+    State(guard): State<GuardState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if guard.http.dashboard_auth().required() {
+        return gated_dashboard_guard(&guard, request, next).await;
+    }
+    ungated_dashboard_guard(&guard.http, request, next).await
+}
+
+async fn ungated_dashboard_guard(state: &HttpState, request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
     let Some(host_authority) = headers
         .get(axum::http::header::HOST)
@@ -575,7 +732,7 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
     {
         return guard_refusal(StatusCode::FORBIDDEN, detail);
     }
-    if mutating_api && !request_token_matches(&state, &headers) {
+    if mutating_api && !request_token_matches(state, &headers) {
         return guard_refusal(
             StatusCode::UNAUTHORIZED,
             "missing or invalid dashboard token; \
@@ -589,7 +746,7 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
         path.as_str(),
         "/api/model/options" | "/api/plugins/kanban/model-options"
     ) && matches!(method, Method::GET | Method::HEAD)
-        && !request_token_matches(&state, &headers)
+        && !request_token_matches(state, &headers)
     {
         return guard_refusal(
             StatusCode::UNAUTHORIZED,
@@ -602,7 +759,7 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
     // a mutating API.
     if path == "/api/tools/toolsets"
         && matches!(method, Method::GET | Method::HEAD)
-        && !request_token_matches(&state, &headers)
+        && !request_token_matches(state, &headers)
     {
         return guard_refusal(
             StatusCode::UNAUTHORIZED,
@@ -610,6 +767,196 @@ async fn dashboard_guard(State(state): State<HttpState>, request: Request, next:
         );
     }
     next.run(request).await
+}
+
+/// Authorization layer for the gated dashboard listener: every
+/// request names the configured origin Host, present Origins
+/// match it exactly, and identity is required for everything but
+/// the login GETs, loaded assets, the Origin-checked login POST,
+/// and the two self-deciding probes (`/api/status`,
+/// `/api/auth/me`). Browser cookie writes and password login
+/// require the exact Origin; native bearers without cookies may
+/// omit it. Forwarding headers are never read. Sockets and the
+/// ticket mint refuse until D9b.
+async fn gated_dashboard_guard(guard: &GuardState, request: Request, next: Next) -> Response {
+    let auth = guard.http.dashboard_auth();
+    let headers = request.headers().clone();
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+
+    // Exactly one Host: the configured authority, or loopback
+    // when no origin is configured (token-only mode).
+    let hosts: Vec<_> = headers.get_all(axum::http::header::HOST).iter().collect();
+    let host_value = hosts
+        .first()
+        .filter(|_| hosts.len() == 1)
+        .and_then(|value| value.to_str().ok());
+    let Some(host_value) = host_value else {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "missing, duplicate, or invalid Host header",
+        );
+    };
+    match auth.origin() {
+        Some(origin) if !host_matches_origin(host_value, origin) => {
+            return guard_refusal(
+                StatusCode::FORBIDDEN,
+                "Host header does not match the configured dashboard origin",
+            );
+        }
+        None if !authority_host(host_value).is_some_and(|host| is_loopback_host(&host)) => {
+            return guard_refusal(
+                StatusCode::FORBIDDEN,
+                "Host header is not a loopback host; refusing (DNS-rebinding defense)",
+            );
+        }
+        _ => {}
+    }
+
+    // At most one Origin, valid and exact when an origin is
+    // configured. Token-only mode skips Origin checks: no
+    // browser session can exist there, so no ambient credential
+    // needs them.
+    let origins: Vec<_> = headers.get_all(axum::http::header::ORIGIN).iter().collect();
+    if origins.len() > 1 {
+        return guard_refusal(StatusCode::FORBIDDEN, "duplicate Origin header");
+    }
+    if let Some(configured) = auth.origin()
+        && let Some(present) = origins.first()
+        && present
+            .to_str()
+            .ok()
+            .is_none_or(|text| !origin_matches_config(text, configured))
+    {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "Origin header does not match the configured dashboard origin",
+        );
+    }
+    let exact_origin = auth.origin().is_some_and(|configured| {
+        origins
+            .first()
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|text| origin_matches_config(text, configured))
+    });
+
+    // Cross-site fetch metadata refuses writes. Top-level GET
+    // navigation (login, IdP callback in D7b) stays exempt.
+    let write = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if write && let Some(site) = headers.get("sec-fetch-site") {
+        let refused = site.to_str().ok().is_some_and(|value| {
+            let value = value.trim();
+            value.eq_ignore_ascii_case("cross-site") || value.eq_ignore_ascii_case("same-site")
+        });
+        if refused || site.to_str().is_err() {
+            return guard_refusal(
+                StatusCode::FORBIDDEN,
+                "cross-site or same-site Sec-Fetch-Site; refusing dashboard request",
+            );
+        }
+    }
+
+    // Sockets and the ticket mint refuse until D9b wires
+    // verified subjects (temporary safety refusal).
+    if matches!(method, Method::GET | Method::HEAD) && gated_socket_path(&path) {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "socket upgrades are unavailable while dashboard auth is gated",
+        );
+    }
+    if path == "/api/auth/ws-ticket" {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "ws tickets are unavailable while dashboard auth is gated",
+        );
+    }
+
+    // Public routes: the login GETs and loaded static assets.
+    if crate::dashboard_auth_routes::is_public(&method, &path) {
+        return next.run(request).await;
+    }
+    if matches!(method, Method::GET | Method::HEAD) && gated_public_asset(&path) {
+        return next.run(request).await;
+    }
+
+    // Password login passes its exact-Origin check only.
+    if method == Method::POST && path == "/auth/password-login" {
+        if exact_origin {
+            return next.run(request).await;
+        }
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "password login requires the configured Origin",
+        );
+    }
+
+    // Logout admits bearer sessions, else the exact-Origin
+    // path so an expired access cookie still reaches the
+    // handler beside a live refresh cookie. The guard never
+    // rotates here: the handler revokes through the cookies.
+    if method == Method::POST && path == "/auth/logout" {
+        if let Some(verified) = crate::dashboard_auth_routes::verify_gated_bearer(auth, &headers) {
+            let mut request = request;
+            request.extensions_mut().insert(verified);
+            return next.run(request).await;
+        }
+        if exact_origin {
+            return next.run(request).await;
+        }
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "logout requires the configured Origin",
+        );
+    }
+
+    // One verification: provisioned bearer, native ledger
+    // bearer, then browser cookies with rotation.
+    let identity =
+        crate::dashboard_auth_routes::verify_gated_request(auth, &headers, &guard.rotations);
+
+    // Cookie writes require the exact Origin even when verified.
+    if write && crate::dashboard_auth_routes::has_session_cookies(&headers) && !exact_origin {
+        return guard_refusal(
+            StatusCode::FORBIDDEN,
+            "cookie requests require the configured Origin",
+        );
+    }
+
+    // Verified requests attach identity, plus any rotation
+    // replacements (set only, never cleared).
+    if let crate::dashboard_auth_routes::GatedIdentity::Verified(verified, cookies) = identity {
+        let mut request = request;
+        request.extensions_mut().insert(verified);
+        let mut response = next.run(request).await;
+        for cookie in &cookies {
+            response.headers_mut().append(
+                axum::http::header::SET_COOKIE,
+                axum::http::HeaderValue::from_str(cookie).expect("ascii rotation cookie"),
+            );
+        }
+        return response;
+    }
+
+    // Status and the identity probe decide for themselves.
+    if matches!(method, Method::GET | Method::HEAD)
+        && (path == "/api/status" || path == "/api/auth/me")
+    {
+        return next.run(request).await;
+    }
+
+    // Protected HTML navigates to login; anything else 401s.
+    if matches!(method, Method::GET | Method::HEAD)
+        && !path.starts_with("/api/")
+        && path != "/health"
+    {
+        let target = request
+            .uri()
+            .path_and_query()
+            .map(|query| query.as_str())
+            .unwrap_or("/");
+        return crate::dashboard_auth_routes::login_redirect(target);
+    }
+    crate::dashboard_auth_routes::gated_unauthorized()
 }
 
 /// Router for the dashboard listener.
@@ -621,6 +968,7 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .route("/favicon.ico", get(dashboard_favicon))
         .route("/health", get(dashboard_health))
         .route("/api/health", get(dashboard_health))
+        .merge(crate::dashboard_auth_routes::routes())
         .merge(crate::dashboard_api::dashboard_api_routes())
         .merge(crate::dashboard_api_chat::routes())
         .merge(crate::dashboard_api_files::routes())
@@ -638,7 +986,13 @@ pub fn dashboard_router(state: HttpState) -> Router {
         .merge(crate::dashboard_api_kanban::routes())
         .fallback(dashboard_spa)
         .with_state(state.clone())
-        .layer(middleware::from_fn_with_state(state, dashboard_guard))
+        .layer(middleware::from_fn_with_state(
+            GuardState {
+                http: state,
+                rotations: crate::dashboard_auth_routes::RotationCache::new(),
+            },
+            dashboard_guard,
+        ))
 }
 
 #[cfg(test)]
@@ -1502,5 +1856,633 @@ mod tests {
             .await
             .expect("tokened kanban model options transport");
         assert_ne!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // ---- gated dashboard (D5) ----
+
+    const GATED_BASIC_YAML: &str = "dashboard:\n  public_url: https://dash.example.com\n  basic_auth:\n    username: op\n    password: s3cret!\n";
+    const GATED_TOKEN: &str = "provisioned-bearer-token-0123456789abcdef";
+    const GATED_HOST: &str = "dash.example.com";
+    const GATED_ORIGIN: &str = "https://dash.example.com";
+
+    fn gated_state(auth_yaml: &str) -> (tempfile::TempDir, HttpState) {
+        gated_state_with_env(auth_yaml, std::collections::HashMap::new())
+    }
+
+    fn gated_state_with_env(
+        auth_yaml: &str,
+        env: std::collections::HashMap<String, String>,
+    ) -> (tempfile::TempDir, HttpState) {
+        let dir = tempfile::tempdir().expect("tempdir home");
+        std::fs::write(dir.path().join("config.yaml"), auth_yaml).expect("write config");
+        let auth = crate::dashboard_auth::load_with_env(dir.path(), &env).expect("auth loads");
+        let state =
+            Arc::new(RuntimeState::new(31337, dir.path().to_path_buf()).with_dashboard_auth(auth));
+        (dir, state)
+    }
+
+    /// Basic plus a provisioned bearer (env literal): the token
+    /// is env-only, YAML carries just the on/off flag.
+    fn gated_basic_token_state() -> (tempfile::TempDir, HttpState) {
+        gated_state_with_env(
+            GATED_BASIC_YAML,
+            std::collections::HashMap::from([(
+                "HERMES_DASHBOARD_SESSION_TOKEN".to_owned(),
+                GATED_TOKEN.to_owned(),
+            )]),
+        )
+    }
+
+    /// One parsed raw HTTP response: status, multi-value headers
+    /// by lowercase name, and the body text.
+    struct RawResponse {
+        status: u16,
+        headers: std::collections::HashMap<String, Vec<String>>,
+        body: String,
+    }
+
+    impl RawResponse {
+        fn header(&self, name: &str) -> Vec<String> {
+            self.headers.get(name).cloned().unwrap_or_default()
+        }
+
+        fn json(&self) -> serde_json::Value {
+            serde_json::from_str(&self.body).expect("json body")
+        }
+    }
+
+    fn parse_raw_response(text: &str) -> RawResponse {
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .expect("status code");
+        let mut headers = std::collections::HashMap::new();
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            headers
+                .entry(name.trim().to_ascii_lowercase())
+                .or_insert_with(Vec::new)
+                .push(value.trim().to_owned());
+        }
+        RawResponse {
+            status,
+            headers,
+            body: body.to_owned(),
+        }
+    }
+
+    /// Build one raw HTTP/1.1 request with an explicit Host.
+    fn raw_request(
+        method: &str,
+        path: &str,
+        host: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> String {
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !body.is_empty() {
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        request.push_str(body);
+        request
+    }
+
+    async fn raw_exchange(addr: &str, request: &str) -> RawResponse {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("raw connect");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("raw write");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf)).await;
+        parse_raw_response(&String::from_utf8_lossy(&buf))
+    }
+
+    fn cookie_header(set_cookies: &[String]) -> String {
+        set_cookies
+            .iter()
+            .map(|cookie| cookie.split(';').next().expect("pair").to_owned())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Password login over raw transport with an explicit Host
+    /// and optional Origin (the ephemeral loopback transport
+    /// carries the public HTTPS Host/Origin instead of TLS).
+    async fn raw_login(
+        addr: &str,
+        host: &str,
+        origin: Option<&str>,
+        username: &str,
+        password: &str,
+    ) -> RawResponse {
+        let mut headers = vec![("Content-Type", "application/json")];
+        if let Some(origin) = origin {
+            headers.push(("Origin", origin));
+        }
+        let body = serde_json::json!({
+            "provider": "basic",
+            "username": username,
+            "password": password,
+        })
+        .to_string();
+        raw_exchange(
+            addr,
+            &raw_request("POST", "/auth/password-login", host, &headers, &body),
+        )
+        .await
+    }
+
+    #[test]
+    fn gated_host_and_origin_match_is_exact() {
+        let origin: reqwest::Url = "https://dash.example.com".parse().expect("origin");
+        for host in [
+            "dash.example.com",
+            "dash.example.com:443",
+            "DASH.EXAMPLE.COM",
+            " dash.example.com ",
+        ] {
+            assert!(host_matches_origin(host, &origin), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "dash.example.com:8443",
+            "dash.example.com:0",
+            "localhost",
+            "127.0.0.1",
+            "dash.example.com.evil.example",
+            "[::1]",
+            "dash.example.com:443:443",
+            "",
+            "dash.example.com/bad",
+        ] {
+            assert!(!host_matches_origin(host, &origin), "{host}");
+        }
+        let v6: reqwest::Url = "https://[::1]:8443".parse().expect("v6 origin");
+        assert!(host_matches_origin("[::1]:8443", &v6));
+        assert!(host_matches_origin("[::1]", &v6));
+        assert!(!host_matches_origin("[::1]:443", &v6));
+        assert!(!host_matches_origin("::1", &v6));
+
+        for good in [
+            "https://dash.example.com",
+            "https://dash.example.com:443",
+            "HTTPS://DASH.EXAMPLE.COM",
+        ] {
+            assert!(origin_matches_config(good, &origin), "{good}");
+        }
+        for bad in [
+            "http://dash.example.com",
+            "https://evil.example",
+            "https://dash.example.com:8443",
+            "https://dash.example.com/",
+            "null",
+            "not a url",
+            "ftp://dash.example.com",
+            "",
+        ] {
+            assert!(!origin_matches_config(bad, &origin), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn public_dashboard_requires_login_for_every_data_route() {
+        let (_dir, state) = gated_state(GATED_BASIC_YAML);
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+        let legacy = state.dashboard_session_token().to_owned();
+
+        // Data reads, fallback, plugins, and a mutation: 401 with
+        // the correct Host and the pinned shape.
+        for (method, path, body) in [
+            ("GET", "/api/config", ""),
+            ("GET", "/api/does-not-exist", ""),
+            ("GET", "/api/plugins/kanban/model-options", ""),
+            ("PUT", "/api/config", "{}"),
+            ("GET", "/health", ""),
+            ("GET", "/api/health", ""),
+        ] {
+            let response =
+                raw_exchange(addr, &raw_request(method, path, GATED_HOST, &[], body)).await;
+            assert_eq!(response.status, 401, "{method} {path}");
+            assert_eq!(
+                response.json(),
+                serde_json::json!({"error": "unauthorized", "Detail": "Unauthorized"}),
+                "{method} {path}"
+            );
+        }
+
+        // Sockets and the ticket mint stay refused until D9b.
+        for path in ["/api/ws", "/api/pty", "/api/pub", "/api/events"] {
+            let response = raw_exchange(addr, &raw_request("GET", path, GATED_HOST, &[], "")).await;
+            assert_eq!(response.status, 403, "{path}");
+        }
+        let response = raw_exchange(
+            addr,
+            &raw_request("POST", "/api/auth/ws-ticket", GATED_HOST, &[], ""),
+        )
+        .await;
+        assert_eq!(response.status, 403);
+
+        // Protected HTML navigation 302s to the login page.
+        let response = raw_exchange(addr, &raw_request("GET", "/", GATED_HOST, &[], "")).await;
+        assert_eq!(response.status, 302);
+        assert_eq!(
+            response.header("location"),
+            vec!["/login?next=%2F".to_owned()]
+        );
+
+        // Untrusted Host: 403, and forged forwarding headers
+        // change nothing.
+        let response = raw_exchange(
+            addr,
+            &raw_request("GET", "/api/config", "evil.example", &[], ""),
+        )
+        .await;
+        assert_eq!(response.status, 403);
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "GET",
+                "/api/config",
+                "evil.example",
+                &[
+                    ("X-Forwarded-Host", GATED_HOST),
+                    ("X-Forwarded-Proto", "https"),
+                    ("X-Forwarded-Prefix", "/"),
+                ],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 403);
+
+        // Legacy credentials grant no access in gated mode.
+        for headers in [
+            vec![("Authorization", format!("Bearer {legacy}"))],
+            vec![("X-Hermes-Token", legacy.clone())],
+            vec![("Cookie", format!("{DASHBOARD_TOKEN_COOKIE}={legacy}"))],
+        ] {
+            let borrowed: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            let response = raw_exchange(
+                addr,
+                &raw_request("GET", "/api/config", GATED_HOST, &borrowed, ""),
+            )
+            .await;
+            assert_eq!(response.status, 401, "{borrowed:?}");
+        }
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "GET",
+                &format!("/api/config?token={legacy}"),
+                GATED_HOST,
+                &[],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 401);
+
+        // Anonymous status carries discovery metadata only, even
+        // with a profile query.
+        for path in ["/api/status", "/api/status?profile=default"] {
+            let response = raw_exchange(addr, &raw_request("GET", path, GATED_HOST, &[], "")).await;
+            assert_eq!(response.status, 200, "{path}");
+            let body = response.json();
+            let mut keys: Vec<&str> = body
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["auth_flows", "auth_providers", "auth_required", "version"],
+                "{path}"
+            );
+            assert_eq!(body["auth_required"], true);
+            assert_eq!(body["auth_providers"], serde_json::json!(["basic"]));
+            assert_eq!(body["auth_flows"], serde_json::json!(["cookie"]));
+        }
+
+        // The identity probe refuses anonymously with its own shape.
+        let response = raw_exchange(
+            addr,
+            &raw_request("GET", "/api/auth/me", GATED_HOST, &[], ""),
+        )
+        .await;
+        assert_eq!(response.status, 401);
+        assert_eq!(
+            response.json(),
+            serde_json::json!({"detail": "Unauthorized"})
+        );
+
+        // Public login routes stay open.
+        for path in [
+            "/login",
+            "/api/auth/providers",
+            "/auth/login?provider=basic",
+        ] {
+            let response = raw_exchange(addr, &raw_request("GET", path, GATED_HOST, &[], "")).await;
+            assert!(
+                response.status == 200 || response.status == 302,
+                "{path}: {}",
+                response.status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_dashboard_origin_is_exact() {
+        let (_dir, state) = gated_basic_token_state();
+        let base = serve_on_ephemeral(dashboard_router(state)).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+
+        // Password login without an exact Origin refuses.
+        let denied = raw_login(addr, GATED_HOST, None, "op", "s3cret!").await;
+        assert_eq!(denied.status, 403);
+        let denied = raw_login(
+            addr,
+            GATED_HOST,
+            Some("http://evil.example"),
+            "op",
+            "s3cret!",
+        )
+        .await;
+        assert_eq!(denied.status, 403);
+
+        // Foreign, malformed, and doubled Origins refuse everywhere.
+        for origins in [
+            vec!["http://evil.example"],
+            vec!["null"],
+            vec!["not a url"],
+            vec![GATED_ORIGIN, GATED_ORIGIN],
+        ] {
+            let headers: Vec<(&str, &str)> =
+                origins.iter().map(|origin| ("Origin", *origin)).collect();
+            let response = raw_exchange(
+                addr,
+                &raw_request("GET", "/api/config", GATED_HOST, &headers, ""),
+            )
+            .await;
+            assert_eq!(response.status, 403, "{origins:?}");
+        }
+
+        // Cross-site fetch metadata refuses writes, not reads
+        // (reads still need identity: 401, not 403).
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "PUT",
+                "/api/config",
+                GATED_HOST,
+                &[("Sec-Fetch-Site", "cross-site")],
+                "{}",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 403);
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "GET",
+                "/api/config",
+                GATED_HOST,
+                &[("Sec-Fetch-Site", "cross-site")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 401);
+
+        // A legitimate cookie session reads data.
+        let login = raw_login(addr, GATED_HOST, Some(GATED_ORIGIN), "op", "s3cret!").await;
+        assert_eq!(login.status, 200);
+        let cookies = cookie_header(&login.header("set-cookie"));
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "GET",
+                "/api/config",
+                GATED_HOST,
+                &[("Cookie", &cookies)],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+
+        // A native provisioned bearer reads data and logs out
+        // without an Origin.
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "GET",
+                "/api/config",
+                GATED_HOST,
+                &[("Authorization", &format!("Bearer {GATED_TOKEN}"))],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "POST",
+                "/auth/logout",
+                GATED_HOST,
+                &[("Authorization", &format!("Bearer {GATED_TOKEN}"))],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 302);
+    }
+
+    #[tokio::test]
+    async fn gated_index_has_no_boot_token() {
+        let (_dir, state) = gated_state(GATED_BASIC_YAML);
+        let base = serve_on_ephemeral(dashboard_router(state)).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+
+        let login = raw_login(addr, GATED_HOST, Some(GATED_ORIGIN), "op", "s3cret!").await;
+        assert_eq!(login.status, 200);
+        let cookies = cookie_header(&login.header("set-cookie"));
+        let response = raw_exchange(
+            addr,
+            &raw_request("GET", "/", GATED_HOST, &[("Cookie", &cookies)], ""),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert!(
+            response.body.contains("__HERMES_AUTH_REQUIRED__=true"),
+            "gated flag set"
+        );
+        assert!(
+            response.body.contains("__HERMES_SESSION_TOKEN__=\"\""),
+            "boot token empty"
+        );
+        assert_eq!(
+            response.header("cache-control"),
+            vec!["no-store".to_owned()]
+        );
+        assert!(
+            response.header("set-cookie").is_empty(),
+            "no cookies on gated index: {:?}",
+            response.header("set-cookie")
+        );
+    }
+
+    #[tokio::test]
+    async fn public_dashboard_concurrent_refresh_reuses_winner_cookies() {
+        use crate::dashboard_auth::Channel;
+
+        let (_dir, state) = gated_state(GATED_BASIC_YAML);
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+
+        // Expire the presented access out of band: the old access
+        // dies while the fresh refresh stays redeemable.
+        let login = raw_login(addr, GATED_HOST, Some(GATED_ORIGIN), "op", "s3cret!").await;
+        assert_eq!(login.status, 200);
+        let set = login.header("set-cookie");
+        let pair = |name: &str| {
+            set.iter()
+                .find(|cookie| cookie.starts_with(&format!("{name}=")))
+                .expect("cookie set")
+                .split(';')
+                .next()
+                .expect("pair")
+                .to_owned()
+        };
+        let stale_access = pair("hermes_session_at");
+        let old_refresh = pair("hermes_session_rt")
+            .split_once('=')
+            .expect("pair")
+            .1
+            .to_owned();
+        let rotated = state
+            .dashboard_auth()
+            .rotate(&old_refresh, Channel::Browser, None)
+            .expect("out-of-band rotation");
+        let cookies = format!(
+            "{stale_access}; hermes_session_rt={}",
+            rotated.refresh_token
+        );
+
+        // Two parallel requests share one refresh: both attach
+        // the winner's replacement pair, byte-identical.
+        let request = raw_request(
+            "GET",
+            "/api/status",
+            GATED_HOST,
+            &[("Cookie", &cookies)],
+            "",
+        );
+        let (first, second) =
+            tokio::join!(raw_exchange(addr, &request), raw_exchange(addr, &request));
+        assert_eq!(first.status, 200);
+        assert_eq!(second.status, 200);
+        let first_cookies = first.header("set-cookie");
+        let second_cookies = second.header("set-cookie");
+        assert_eq!(first_cookies.len(), 2);
+        assert_eq!(first_cookies, second_cookies, "identical winner cookies");
+        for cookie in first_cookies.iter().chain(second_cookies.iter()) {
+            assert!(!cookie.contains("Max-Age=0"), "never cleared: {cookie}");
+        }
+        assert!(
+            first.body.contains("gateway_platforms"),
+            "rotated identity attached: full status served"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_dashboard_logout_allows_expired_access_with_origin() {
+        use crate::dashboard_auth::Channel;
+
+        let (_dir, state) = gated_state(GATED_BASIC_YAML);
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+
+        let login = raw_login(addr, GATED_HOST, Some(GATED_ORIGIN), "op", "s3cret!").await;
+        assert_eq!(login.status, 200);
+        let set = login.header("set-cookie");
+        let value = |name: &str| {
+            set.iter()
+                .find(|cookie| cookie.starts_with(&format!("{name}=")))
+                .expect("cookie set")
+                .split(';')
+                .next()
+                .expect("pair")
+                .split_once('=')
+                .expect("pair")
+                .1
+                .to_owned()
+        };
+        let stale_access = value("hermes_session_at");
+        let old_refresh = value("hermes_session_rt");
+        let rotated = state
+            .dashboard_auth()
+            .rotate(&old_refresh, Channel::Browser, None)
+            .expect("out-of-band rotation");
+
+        // Expired access plus a live refresh passes the exact-Origin
+        // path and revokes the family.
+        let cookies = format!(
+            "hermes_session_at={stale_access}; hermes_session_rt={}",
+            rotated.refresh_token
+        );
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "POST",
+                "/auth/logout",
+                GATED_HOST,
+                &[("Cookie", &cookies), ("Origin", GATED_ORIGIN)],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 302);
+        assert!(
+            state
+                .dashboard_auth()
+                .verify(&rotated.access_token, Channel::Browser)
+                .is_none(),
+            "logged-out family revoked"
+        );
+
+        // Without the Origin the same request refuses.
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "POST",
+                "/auth/logout",
+                GATED_HOST,
+                &[("Cookie", &cookies)],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 403);
     }
 }

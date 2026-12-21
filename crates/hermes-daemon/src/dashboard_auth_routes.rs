@@ -10,18 +10,24 @@
 #![allow(dead_code)]
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{
     HeaderMap, Method, Request, StatusCode,
-    header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE},
+    header::{
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE,
+    },
 };
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
-use crate::dashboard_auth::{AuthError, Channel, Identity, OAuthSettings};
+use crate::dashboard_auth::{
+    AuthError, Channel, DashboardAuth, Identity, OAuthSettings, SessionGrant, token_digest,
+};
 use crate::http::HttpState;
 
 /// Browser session cookies: access and refresh. Always Secure,
@@ -578,6 +584,250 @@ fn access_explanation_html() -> String {
      <p>Dashboard login is not configured on this server: no sign-in \
      provider is available.</p></body></html>"
         .to_owned()
+}
+
+// ---- guard helpers (D5) ----
+
+/// Whether native PKCE login is available. D8b flips this when a
+/// native broker exists; until then cookie flows only.
+pub(crate) fn native_enabled(_auth: &DashboardAuth) -> bool {
+    false
+}
+
+/// Auth discovery for gated status: registered provider IDs in
+/// fixed order, plus the cookie flow (and native PKCE in D8b).
+pub(crate) fn auth_discovery(auth: &DashboardAuth) -> (Vec<String>, Vec<String>) {
+    let mut providers = Vec::new();
+    if matches!(auth.interactive(), Some(("basic", _, _))) {
+        providers.push("basic".to_owned());
+    }
+    match auth.oauth() {
+        Some(OAuthSettings::Nous { .. }) => providers.push("nous".to_owned()),
+        Some(OAuthSettings::SelfHosted { .. }) => providers.push("self-hosted".to_owned()),
+        None => {}
+    }
+    if auth.has_session_token() {
+        providers.push("session-token".to_owned());
+    }
+    let mut flows = vec!["cookie".to_owned()];
+    if native_enabled(auth) {
+        flows.push("native_pkce".to_owned());
+    }
+    (providers, flows)
+}
+
+/// Gated identity refusal: the D5-pinned API shape.
+pub(crate) fn gated_unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"error": "unauthorized", "Detail": "Unauthorized"})),
+    )
+        .into_response()
+}
+
+/// Protected-HTML redirect: 302 to the login page with the
+/// encoded safe path, root on unsafe input.
+pub(crate) fn login_redirect(path_and_query: &str) -> Response {
+    let next = safe_next_path(path_and_query).unwrap_or_else(|| "/".to_owned());
+    let location = format!("/login?next={}", percent_encode(&next));
+    (StatusCode::FOUND, [(LOCATION, location)]).into_response()
+}
+
+/// Short identical-result window for concurrent browser
+/// rotations, seconds. Parallel requests sharing one refresh
+/// redeem the same replacement pair instead of racing the
+/// ledger: losers re-attach the winner's grant and set the same
+/// cookies, so no response ever clears a winner's cookies.
+const ROTATION_WINDOW_SECS: u64 = 5;
+
+/// Live rotation window: presented-refresh digests to their
+/// replacement grants and rotation instants.
+type RotationWindow = std::collections::HashMap<[u8; 32], (SessionGrant, Instant)>;
+
+/// Concurrent-rotation dedup, shared by one listener's guard.
+/// No `Debug`: holds live session grants.
+#[derive(Clone)]
+pub(crate) struct RotationCache {
+    inner: std::sync::Arc<Mutex<RotationWindow>>,
+}
+
+impl RotationCache {
+    pub(crate) fn new() -> Self {
+        RotationCache {
+            inner: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// Record a fresh rotation under the presented refresh's
+    /// digest, sweeping stale entries.
+    fn store(&self, refresh_digest: [u8; 32], grant: &SessionGrant) {
+        let mut window = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        window.retain(|_, (_, at)| at.elapsed().as_secs() < ROTATION_WINDOW_SECS);
+        window.insert(refresh_digest, (grant.clone(), Instant::now()));
+    }
+
+    /// Replay a still-fresh rotation for a consumed refresh.
+    fn replay(&self, refresh_digest: [u8; 32]) -> Option<SessionGrant> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&refresh_digest)
+            .filter(|(_, at)| at.elapsed().as_secs() < ROTATION_WINDOW_SECS)
+            .map(|(grant, _)| grant.clone())
+    }
+}
+
+impl Default for RotationCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Guard verification outcome: a verified identity with any
+/// replacement cookies, or anonymous. Replacement cookies are
+/// only ever set — never cleared — so concurrent rotations
+/// cannot clobber each other.
+pub(crate) enum GatedIdentity {
+    Verified(VerifiedDashboard, Vec<String>),
+    Anonymous,
+}
+
+/// Verify one gated request: a provisioned bearer first, then a
+/// native ledger bearer, then browser cookies with rotation. An
+/// explicit bearer that verifies nothing ends the search — no
+/// fallthrough to cookies. The legacy dashboard secret is never
+/// consulted here: no query, legacy cookie, or `X-Hermes-Token`.
+/// Verify an explicit bearer only: provisioned token, then
+/// native ledger session. `None` when absent or unverified. The
+/// logout path uses this so it never rotates: the handler
+/// revokes through the presented cookies instead.
+pub(crate) fn verify_gated_bearer(
+    auth: &DashboardAuth,
+    headers: &HeaderMap,
+) -> Option<VerifiedDashboard> {
+    let token = bearer_token(headers)?;
+    if auth.verify_session_token(&token) {
+        return Some(provisioned_identity());
+    }
+    auth.verify(&token, Channel::Native)
+        .map(|grant| native_verified(&grant))
+}
+
+pub(crate) fn verify_gated_request(
+    auth: &DashboardAuth,
+    headers: &HeaderMap,
+    rotations: &RotationCache,
+) -> GatedIdentity {
+    if bearer_token(headers).is_some() {
+        return match verify_gated_bearer(auth, headers) {
+            Some(verified) => GatedIdentity::Verified(verified, Vec::new()),
+            None => GatedIdentity::Anonymous,
+        };
+    }
+    let cookies = match request_cookies(headers) {
+        Ok(cookies) => cookies,
+        Err(_) => return GatedIdentity::Anonymous,
+    };
+    let access = cookies.get(ACCESS_COOKIE).map(String::as_str);
+    let refresh = cookies.get(REFRESH_COOKIE).map(String::as_str);
+    if let Some(token) = access
+        && let Some(grant) = auth.verify(token, Channel::Browser)
+    {
+        return GatedIdentity::Verified(browser_verified(&grant), Vec::new());
+    }
+    let Some(refresh) = refresh else {
+        return GatedIdentity::Anonymous;
+    };
+    match auth.rotate(refresh, Channel::Browser, None) {
+        Ok(grant) => {
+            rotations.store(token_digest(refresh), &grant);
+            GatedIdentity::Verified(browser_verified(&grant), grant_cookies(&grant))
+        }
+        Err(_) => match rotations.replay(token_digest(refresh)) {
+            Some(grant) => GatedIdentity::Verified(browser_verified(&grant), grant_cookies(&grant)),
+            None => GatedIdentity::Anonymous,
+        },
+    }
+}
+
+/// Synthetic identity for provisioned-bearer requests: fixed
+/// fields, no family, never expiring.
+fn provisioned_identity() -> VerifiedDashboard {
+    VerifiedDashboard {
+        identity: Identity {
+            user_id: "session-token".to_owned(),
+            email: String::new(),
+            display_name: "Session token".to_owned(),
+            org_id: String::new(),
+            provider: "session-token".to_owned(),
+        },
+        expires_at: 0,
+        family: None,
+        channel: None,
+    }
+}
+
+fn browser_verified(grant: &SessionGrant) -> VerifiedDashboard {
+    VerifiedDashboard {
+        identity: grant.identity.clone(),
+        expires_at: grant.expires_at,
+        family: Some(grant.family.clone()),
+        channel: Some(Channel::Browser),
+    }
+}
+
+fn native_verified(grant: &SessionGrant) -> VerifiedDashboard {
+    VerifiedDashboard {
+        identity: grant.identity.clone(),
+        expires_at: grant.expires_at,
+        family: Some(grant.family.clone()),
+        channel: Some(Channel::Native),
+    }
+}
+
+fn grant_cookies(grant: &SessionGrant) -> Vec<String> {
+    let now = epoch_now();
+    vec![
+        session_cookie(
+            ACCESS_COOKIE,
+            &grant.access_token,
+            grant.expires_at.saturating_sub(now),
+        ),
+        session_cookie(
+            REFRESH_COOKIE,
+            &grant.refresh_token,
+            grant.refresh_expires_at.saturating_sub(now),
+        ),
+    ]
+}
+
+/// `Authorization: Bearer` credential, either scheme case. Empty
+/// values count as absent.
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?.trim().to_owned();
+    let token = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// Whether session cookies are presented (valid or not). Cookie
+/// writes require an exact Origin on that basis alone.
+pub(crate) fn has_session_cookies(headers: &HeaderMap) -> bool {
+    headers.get_all(COOKIE).iter().any(|value| {
+        value.to_str().is_ok_and(|text| {
+            text.split(';').any(|pair| {
+                matches!(
+                    pair.split_once('=').map(|(name, _)| name.trim()),
+                    Some(ACCESS_COOKIE | REFRESH_COOKIE)
+                )
+            })
+        })
+    })
 }
 
 #[cfg(test)]
