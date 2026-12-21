@@ -2577,15 +2577,54 @@ fn run_worktree(args: &[String], home: &Path) -> ExitCode {
         "create" | "add" => worktree_create(&flags, home),
         "remove" | "rm" => worktree_remove(&flags, home),
         "prune" => worktree_prune(&flags),
-        "restore" => {
-            eprintln!(
-                "hermes worktree restore: not available in this build: the archive/restore \
-                 sweep is not wired in this build. Nothing was changed."
-            );
-            fail()
-        }
+        "restore" => worktree_restore(&flags),
         other => {
             eprintln!("Unknown worktree action: {other}");
+            fail()
+        }
+    }
+}
+
+fn worktree_restore(flags: &RepoFlag) -> ExitCode {
+    let Some(name) = flags.positional.first() else {
+        eprintln!("Usage: hermes worktree restore <name> [--path DIR]");
+        return fail();
+    };
+    let root = match resolve_repo(flags) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e} (or pass --repo <path>). Nothing was changed.");
+            return fail();
+        }
+    };
+    match crate::worktree_archive::restore_archive(&root, name, flags.path_override.as_deref()) {
+        Ok(restored) => {
+            println!(
+                "✓ Restored {} → {}",
+                restored.ref_name,
+                restored.target.display()
+            );
+            if restored.detached {
+                let head12: String = restored.head.chars().take(12).collect();
+                println!(
+                    "  Detached at {head12} (branch {} moved or is checked out elsewhere); \
+                     create a branch with `git switch -c <name>`.",
+                    restored.branch.as_deref().unwrap_or("-")
+                );
+            } else {
+                println!("  Branch: {}", restored.branch.as_deref().unwrap_or("-"));
+            }
+            for item in &restored.omitted {
+                println!(
+                    "  Not captured (over the size cap): {} ({} MB)",
+                    item.path,
+                    item.bytes / 1024 / 1024
+                );
+            }
+            ok()
+        }
+        Err(e) => {
+            eprintln!("hermes worktree restore: {e}");
             fail()
         }
     }
@@ -4364,6 +4403,20 @@ mod tests {
         );
     }
 
+    fn git_out(dir: &Path, argv: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(argv)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     #[test]
     fn worktree_create_list_remove_in_temp_repo() {
         let repo = tempfile::TempDir::new().expect("repo");
@@ -4429,6 +4482,100 @@ mod tests {
             ),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn worktree_restore_roundtrip_reports_branch() {
+        // Usage first: restore without a name changes nothing.
+        let home = tempfile::TempDir::new().expect("home");
+        assert_eq!(
+            run_worktree(&words(&["restore"]), home.path()),
+            ExitCode::FAILURE
+        );
+
+        let repo = tempfile::TempDir::new().expect("repo");
+        git_ok(repo.path(), &["init", "-q"]);
+        git_ok(repo.path(), &["config", "user.email", "t@example.test"]);
+        git_ok(repo.path(), &["config", "user.name", "Tester"]);
+        std::fs::write(repo.path().join("f.txt"), "base\n").expect("file");
+        git_ok(repo.path(), &["add", "."]);
+        git_ok(repo.path(), &["commit", "-qm", "init"]);
+        let head = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let head = head.trim();
+        git_ok(repo.path(), &["branch", "saved-br", head]);
+        std::fs::write(repo.path().join("f.txt"), "staged\n").expect("staged");
+        git_ok(repo.path(), &["add", "f.txt"]);
+        let index_tree = git_out(repo.path(), &["write-tree"]);
+        let index_commit = git_out(
+            repo.path(),
+            &[
+                "commit-tree",
+                index_tree.trim(),
+                "-p",
+                head,
+                "-m",
+                "index of cli",
+            ],
+        );
+        // The real index ends at the working state (this fixture
+        // never reads it back); the archived states stay exact.
+        std::fs::write(repo.path().join("f.txt"), "working\n").expect("working");
+        git_ok(repo.path(), &["add", "-A"]);
+        let work_tree = git_out(repo.path(), &["write-tree"]);
+        let meta = serde_json::json!({
+            "version": 1,
+            "name": "cli",
+            "path": repo.path().to_string_lossy(),
+            "repo_root": repo.path().to_string_lossy(),
+            "branch": "saved-br",
+            "head": head,
+            "index_commit": index_commit.trim(),
+            "created": 1700000000,
+            "reason": "cli test",
+            "skipped_untracked": [],
+        });
+        let message = format!("hermes worktree archive: cli\n\n{meta}\n");
+        let w = git_out(
+            repo.path(),
+            &[
+                "commit-tree",
+                work_tree.trim(),
+                "-p",
+                head,
+                "-p",
+                index_commit.trim(),
+                "-m",
+                &message,
+            ],
+        );
+        git_ok(
+            repo.path(),
+            &["update-ref", "refs/hermes/archive/cli", w.trim()],
+        );
+        let repo_arg = repo.path().to_string_lossy().into_owned();
+        assert_eq!(
+            run_worktree(
+                &words(&["restore", "nope", "--repo", &repo_arg]),
+                home.path()
+            ),
+            ExitCode::FAILURE
+        );
+        let dest = home.path().join("restored-cli");
+        assert_eq!(
+            run_worktree(
+                &words(&[
+                    "restore",
+                    "cli",
+                    "--path",
+                    dest.to_str().expect("utf8 dest"),
+                    "--repo",
+                    &repo_arg
+                ]),
+                home.path()
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(std::fs::read(dest.join("f.txt")).expect("f"), b"working\n");
     }
 
     #[test]

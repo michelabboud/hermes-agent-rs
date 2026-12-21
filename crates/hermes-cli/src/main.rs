@@ -77,6 +77,7 @@ mod pets;
 mod plugin_inventory;
 mod tui;
 mod tui_desktop;
+mod worktree_archive;
 
 use legacy_query::{LegacyClapFields, LegacyRunOptions};
 
