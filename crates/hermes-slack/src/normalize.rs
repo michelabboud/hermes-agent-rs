@@ -48,6 +48,39 @@ pub fn ack_payload(envelope_id: &str) -> String {
     serde_json::json!({"envelope_id": envelope_id}).to_string()
 }
 
+/// Raw `type` of one Socket Mode frame (`hello`, `disconnect`,
+/// `events_api`, `slash_commands`, `ping`/`pong`, …). `None` for
+/// undecodable JSON or frames without a string `type`.
+pub fn frame_type_of(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+/// True for Socket Mode `hello` frames (connection established).
+pub fn is_hello_frame(raw: &str) -> bool {
+    frame_type_of(raw).as_deref() == Some("hello")
+}
+
+/// True for Socket Mode `disconnect` frames (the server is dropping
+/// this connection; redial on a fresh URL).
+pub fn is_disconnect_frame(raw: &str) -> bool {
+    frame_type_of(raw).as_deref() == Some("disconnect")
+}
+
+/// True for keepalive ping frames (JSON `{"type":"ping"}` or a bare
+/// `ping` text frame). Pings are answered, never normalized.
+pub fn is_ping_frame(raw: &str) -> bool {
+    raw.trim() == "ping" || frame_type_of(raw).as_deref() == Some("ping")
+}
+
+/// True for keepalive pong frames. Pongs only refresh activity.
+pub fn is_pong_frame(raw: &str) -> bool {
+    raw.trim() == "pong" || frame_type_of(raw).as_deref() == Some("pong")
+}
+
 fn str_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value
         .get(field)

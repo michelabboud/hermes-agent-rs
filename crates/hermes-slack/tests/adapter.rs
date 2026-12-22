@@ -201,6 +201,183 @@ async fn malformed_frames_are_dropped_and_counted_not_fatal() {
     adapter.shutdown().await;
 }
 
+fn managed_live(team: &str) -> hermes_slack::SlackLive {
+    hermes_slack::SlackLive {
+        mode: hermes_slack::SlackMode::Socket,
+        team: team.to_owned(),
+        checkpoint: std::path::PathBuf::from("slack-T1.json"),
+        require_mention: true,
+        thread_require_mention: false,
+        strict_mention: false,
+        ignore_other_user_mentions: false,
+        thread_followup_silence: false,
+        disable_dms: false,
+        reply_in_thread: true,
+        dm_top_level_threads_as_sessions: true,
+        allowed_channels: Vec::new(),
+        ignored_channels: Vec::new(),
+        free_response_channels: Vec::new(),
+        require_mention_channels: Vec::new(),
+        commands: Vec::new(),
+    }
+}
+
+fn managed_frame(envelope_id: &str, ts: &str, text: &str) -> String {
+    serde_json::json!({
+        "envelope_id": envelope_id,
+        "type": "events_api",
+        "accepts_response_payload": false,
+        "payload": {
+            "type": "event_callback",
+            "team_id": "T1",
+            "event_id": "Ev1",
+            "event": {
+                "type": "app_mention", "user": "U1", "channel": "C1",
+                "text": text, "ts": ts, "channel_type": "channel",
+            },
+        },
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn managed_socket_ack_follows_settlement() {
+    let fake = Arc::new(FakeTransport::new());
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true, "team_id": "T1", "user_id": "UBOT",
+        "team": "t1", "user": "bot",
+    })));
+    let adapter =
+        SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(managed_live("T1"));
+    // Resolved by auth.test in the managed path; preset here so the RED run
+    // against the legacy ack-first loop reaches intake at all.
+    adapter.set_bot_user_id("UBOT");
+    // Hello first: the managed socket waits up to 30 s for it.
+    fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
+    adapter.start().await.expect("managed start ok");
+
+    fake.push_socket_frame(managed_frame("e1", "1.000001", "<@UBOT> hi"));
+    let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+        .await
+        .expect("managed event within timeout")
+        .expect("one managed event");
+    assert_eq!(event.event_id, "1.000001");
+
+    // Settlement-driven ACK: nothing is acknowledged before settlement.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        fake.sent_frames().iter().all(|f| !f.contains("e1")),
+        "no ACK before settlement, got: {:?}",
+        fake.sent_frames()
+    );
+
+    adapter.settled(&event.event_id, true).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fake.sent_frames().iter().any(|f| f.contains("e1")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ACK never sent after settled(true)"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        fake.sent_frames()
+            .iter()
+            .filter(|f| f.contains("e1"))
+            .count(),
+        1,
+        "exactly one ACK, got: {:?}",
+        fake.sent_frames()
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_disconnect_cancels_old_reader() {
+    use hermes_gateway::messaging::LiveState;
+
+    let fake = Arc::new(FakeTransport::new());
+    fake.queue_api_result(Ok(serde_json::json!({
+        "ok": true, "team_id": "T1", "user_id": "UBOT",
+        "team": "t1", "user": "bot",
+    })));
+    let adapter =
+        SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(managed_live("T1"));
+    adapter.set_bot_user_id("UBOT");
+    fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
+    adapter.start().await.expect("managed start ok");
+    assert_eq!(adapter.live_state(), Some(LiveState::Running));
+    assert_eq!(fake.dial_urls().len(), 1);
+
+    // Server-side disconnect: the managed lifecycle must cancel the
+    // old reader, close the old socket, and redial a fresh URL.
+    fake.set_socket_url("wss://wss-backup.slack.com/link/?ticket=fake2");
+    fake.push_socket_frame(r#"{"type":"disconnect","reason":"test"}"#.to_owned());
+
+    // Wait for the redial's fresh dial, then feed its hello + traffic.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if fake.dial_urls().len() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no redial after disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
+    fake.push_socket_frame(managed_frame("e2", "2.000002", "<@UBOT> after redial"));
+
+    let event = tokio::time::timeout(Duration::from_secs(10), adapter.next_event())
+        .await
+        .expect("event after redial within timeout")
+        .expect("one event after redial");
+    assert_eq!(event.event_id, "2.000002");
+
+    // Fresh URL dialed, old socket closed before the new reader ran,
+    // and the lifecycle is Running again.
+    let dials = fake.dial_urls();
+    assert_eq!(dials.len(), 2, "exactly one redial, got: {dials:?}");
+    assert_eq!(dials[1], "wss://wss-backup.slack.com/link/?ticket=fake2");
+    assert!(fake.close_count() >= 1, "old socket must close");
+    let events = fake.events();
+    let close_at = events
+        .iter()
+        .position(|e| e == "close")
+        .expect("a close event");
+    let redial_at = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| *e == "dial")
+        .map(|(i, _)| i)
+        .nth(1)
+        .expect("a second dial event");
+    assert!(
+        close_at < redial_at,
+        "old socket must close before the new reader dials, got: {events:?}"
+    );
+    assert_eq!(adapter.live_state(), Some(LiveState::Running));
+
+    // Settlement still ACKs on the new connection.
+    adapter.settled(&event.event_id, true).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fake.sent_frames().iter().any(|f| f.contains("e2")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no ACK on new connection"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    adapter.shutdown().await;
+}
+
 #[tokio::test]
 async fn shutdown_is_cancel_before_close_and_idempotent() {
     let (adapter, fake) = fake_adapter();

@@ -113,22 +113,62 @@ impl HttpTransport {
 
 const API_BASE: &str = "https://slack.com/api";
 
+/// Socket Mode websocket hosts Slack may return from
+/// `apps.connections.open`. Anything else is rejected before dialing;
+/// frame URLs are secret-bearing, so the rejection is a fixed error
+/// that never echoes the URL.
+const PINNED_SOCKET_HOSTS: &[&str] = &["wss-primary.slack.com", "wss-backup.slack.com"];
+
+/// Bound on authenticated transport round trips (`auth.test`,
+/// `apps.connections.open`, socket dial, hello wait). Timeouts are
+/// reported distinctly from closures so the lifecycle can back off
+/// instead of failing.
+const TRANSPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Validate a Socket Mode URL before dialing: `wss` on a pinned host.
+/// Fixed error, never echoes the secret-bearing URL.
+pub(crate) fn validate_socket_url(url: &str) -> Result<(), TransportError> {
+    let parsed =
+        Url::parse(url).map_err(|_| TransportError::Malformed("socket url rejected".into()))?;
+    if parsed.scheme() != "wss" {
+        return Err(TransportError::Malformed("socket url rejected".into()));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !PINNED_SOCKET_HOSTS.contains(&host) {
+        return Err(TransportError::Malformed("socket url rejected".into()));
+    }
+    Ok(())
+}
+
+impl HttpTransport {
+    /// POST with a fixed 30 s bound. Raw reqwest errors can carry the
+    /// request URL, so they map to fixed messages: timeouts distinctly
+    /// from other I/O failures.
+    async fn post_json(
+        &self,
+        url: &str,
+        token: &str,
+        payload: Option<&Value>,
+    ) -> Result<Value, TransportError> {
+        let mut req = self.client.post(url).bearer_auth(token);
+        if let Some(payload) = payload {
+            req = req.json(payload);
+        }
+        let resp = tokio::time::timeout(TRANSPORT_TIMEOUT, req.send())
+            .await
+            .map_err(|_| TransportError::Io("transport timeout".into()))?
+            .map_err(|_| TransportError::Io("transport io error".into()))?;
+        resp.json()
+            .await
+            .map_err(|_| TransportError::Malformed("malformed transport payload".into()))
+    }
+}
+
 #[async_trait]
 impl SlackTransport for HttpTransport {
     async fn api_call(&self, method: &str, payload: &Value) -> Result<Value, TransportError> {
         let url = format!("{API_BASE}/{method}");
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.bot_token)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| TransportError::Malformed(e.to_string()))?;
+        let body = self.post_json(&url, &self.bot_token, Some(payload)).await?;
         if body.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(body)
         } else {
@@ -139,14 +179,17 @@ impl SlackTransport for HttpTransport {
     async fn put_bytes(&self, url: &str, bytes: &[u8]) -> Result<(), TransportError> {
         // Pre-signed Slack upload URL: no Authorization header (the
         // URL itself is the capability); never log the URL.
-        let resp = self
-            .client
-            .put(url)
-            .header("Content-Type", "application/octet-stream")
-            .body(bytes.to_vec())
-            .send()
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let resp = tokio::time::timeout(
+            TRANSPORT_TIMEOUT,
+            self.client
+                .put(url)
+                .header("Content-Type", "application/octet-stream")
+                .body(bytes.to_vec())
+                .send(),
+        )
+        .await
+        .map_err(|_| TransportError::Io("transport timeout".into()))?
+        .map_err(|_| TransportError::Io("transport io error".into()))?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
@@ -156,33 +199,24 @@ impl SlackTransport for HttpTransport {
     }
 
     async fn post_message(&self, payload: &Value) -> Result<String, TransportError> {
-        let resp = self
-            .client
-            .post("https://slack.com/api/chat.postMessage")
-            .bearer_auth(&self.bot_token)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| TransportError::Malformed(e.to_string()))?;
+        let body = self
+            .post_json(
+                "https://slack.com/api/chat.postMessage",
+                &self.bot_token,
+                Some(payload),
+            )
+            .await?;
         slack_api_ts(&body)
     }
 
     async fn open_socket_url(&self) -> Result<String, TransportError> {
-        let resp = self
-            .client
-            .post("https://slack.com/api/apps.connections.open")
-            .bearer_auth(&self.app_token)
-            .send()
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| TransportError::Malformed(e.to_string()))?;
+        let body = self
+            .post_json(
+                "https://slack.com/api/apps.connections.open",
+                &self.app_token,
+                None,
+            )
+            .await?;
         if body.get("ok").and_then(Value::as_bool) == Some(true) {
             body.get("url")
                 .and_then(Value::as_str)
@@ -195,9 +229,15 @@ impl SlackTransport for HttpTransport {
 
     async fn dial_socket(&self, url: &str) -> Result<Arc<dyn SocketStream>, TransportError> {
         use futures::StreamExt;
-        let (ws, _resp) = tokio_tungstenite::connect_async(url)
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        validate_socket_url(url)?;
+        let url_owned = url.to_owned();
+        let (ws, _resp) = tokio::time::timeout(
+            TRANSPORT_TIMEOUT,
+            tokio_tungstenite::connect_async(url_owned),
+        )
+        .await
+        .map_err(|_| TransportError::Io("socket dial timeout".into()))?
+        .map_err(|_| TransportError::Io("socket dial failed".into()))?;
         let (sink, stream) = ws.split();
         Ok(Arc::new(TungsteniteSocketStream {
             sink: AsyncMutex::new(Box::pin(sink)),
@@ -212,14 +252,13 @@ impl SlackTransport for HttpTransport {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+            .map_err(|_| TransportError::Io("transport io error".into()))?;
         let mut current = url.clone();
         for _hop in 0..=3 {
-            let resp = client
-                .get(current.clone())
-                .send()
+            let resp = tokio::time::timeout(TRANSPORT_TIMEOUT, client.get(current.clone()).send())
                 .await
-                .map_err(|e| TransportError::Io(e.to_string()))?;
+                .map_err(|_| TransportError::Io("transport timeout".into()))?
+                .map_err(|_| TransportError::Io("transport io error".into()))?;
             let status = resp.status();
             if status.is_redirection() {
                 let location = resp
@@ -229,7 +268,7 @@ impl SlackTransport for HttpTransport {
                     .ok_or_else(|| TransportError::Api("redirect without location".into()))?;
                 let next = current
                     .join(location)
-                    .map_err(|e| TransportError::Malformed(e.to_string()))?;
+                    .map_err(|_| TransportError::Malformed("malformed redirect".into()))?;
                 ssrf::assert_safe_media_url(next.as_str())
                     .map_err(|e| TransportError::Api(format!("unsafe redirect: {e}")))?;
                 current = next;
@@ -241,7 +280,7 @@ impl SlackTransport for HttpTransport {
             let bytes = resp
                 .bytes()
                 .await
-                .map_err(|e| TransportError::Io(e.to_string()))?;
+                .map_err(|_| TransportError::Io("transport io error".into()))?;
             return Ok(bytes.to_vec());
         }
         Err(TransportError::Api("too many redirects".into()))
@@ -296,8 +335,14 @@ impl SocketStream for TungsteniteSocketStream {
                 Some(Ok(tokio_tungstenite::tungstenite::protocol::Message::Text(text))) => {
                     return Some(text.to_string());
                 }
+                // Surface keepalives as JSON markers so the adapter can
+                // touch its activity clock on ping/pong as well as on
+                // JSON frames (tungstenite still auto-pongs underneath).
                 Some(Ok(tokio_tungstenite::tungstenite::protocol::Message::Ping(_))) => {
-                    continue; // tungstenite auto-pongs on poll; activity only
+                    return Some("{\"type\":\"ping\"}".to_owned());
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::protocol::Message::Pong(_))) => {
+                    return Some("{\"type\":\"pong\"}".to_owned());
                 }
                 Some(Ok(_)) => continue,
                 Some(Err(_)) | None => return None,
@@ -325,7 +370,13 @@ struct FakeSocketState {
     to_adapter: AsyncMutex<mpsc::Receiver<String>>,
     from_adapter: mpsc::Sender<String>,
     sent: Arc<Mutex<Vec<String>>>,
+    /// Per-socket gate: only this socket's own close fails its sends,
+    /// so a redialed socket stays usable after the old one closed.
     closed: Arc<AtomicBool>,
+    /// Shared legacy flag: any close marks it (shutdown proofs).
+    shared_closed: Arc<AtomicBool>,
+    close_count: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<String>>>,
 }
 
 struct FakeSocketStream {
@@ -354,6 +405,13 @@ impl SocketStream for FakeSocketStream {
 
     async fn close(&self) -> Result<(), TransportError> {
         self.state.closed.store(true, Ordering::SeqCst);
+        self.state.shared_closed.store(true, Ordering::SeqCst);
+        self.state.close_count.fetch_add(1, Ordering::SeqCst);
+        self.state
+            .events
+            .lock()
+            .expect("events lock")
+            .push("close".to_owned());
         Ok(())
     }
 }
@@ -374,9 +432,13 @@ pub struct FakeTransport {
     post_counter: Arc<AtomicUsize>,
     sent_frames: Arc<Mutex<Vec<String>>>,
     socket_closed: Arc<AtomicBool>,
+    close_count: Arc<AtomicUsize>,
+    open_count: Arc<AtomicUsize>,
+    dial_urls: Arc<Mutex<Vec<String>>>,
+    events: Arc<Mutex<Vec<String>>>,
     fetch_calls: Arc<Mutex<Vec<String>>>,
     fetch_result: Arc<Mutex<Result<Vec<u8>, TransportError>>>,
-    socket_url: String,
+    socket_url: Arc<Mutex<String>>,
     /// Live (sender, receiver) pair feeding the next dialed socket.
     inbound_pair: Arc<Mutex<Option<FakeChannelPair>>>,
     /// Sender of the currently dialed socket, once dialed.
@@ -401,9 +463,17 @@ impl FakeTransport {
             post_counter: Arc::new(AtomicUsize::new(0)),
             sent_frames: Arc::new(Mutex::new(Vec::new())),
             socket_closed: Arc::new(AtomicBool::new(false)),
+            close_count: Arc::new(AtomicUsize::new(0)),
+            open_count: Arc::new(AtomicUsize::new(0)),
+            dial_urls: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(Vec::new())),
             fetch_calls: Arc::new(Mutex::new(Vec::new())),
             fetch_result: Arc::new(Mutex::new(Ok(Vec::new()))),
-            socket_url: "wss://fake.slack.test/socket".to_owned(),
+            // Pinned-host default so the managed lifecycle's `wss`
+            // allowlist accepts the fake URL without special-casing.
+            socket_url: Arc::new(Mutex::new(
+                "wss://wss-primary.slack.com/link/?ticket=fake".to_owned(),
+            )),
             inbound_pair: Arc::new(Mutex::new(Some((tx, rx)))),
             live_tx: Arc::new(Mutex::new(None)),
         }
@@ -468,6 +538,34 @@ impl FakeTransport {
         self.socket_closed.load(Ordering::SeqCst)
     }
 
+    /// Replace the URL returned by the next `open_socket_url` (each
+    /// redial opens a fresh URL; tests observe the new address).
+    pub fn set_socket_url(&self, url: &str) {
+        *self.socket_url.lock().expect("socket url lock") = url.to_owned();
+    }
+
+    /// How many times `open_socket_url` was called.
+    pub fn open_count(&self) -> usize {
+        self.open_count.load(Ordering::SeqCst)
+    }
+
+    /// Every URL passed to `dial_socket`, in order.
+    pub fn dial_urls(&self) -> Vec<String> {
+        self.dial_urls.lock().expect("dial urls lock").clone()
+    }
+
+    /// How many times any fake socket was closed (per-socket closes;
+    /// the shared `socket_closed` flag stays for legacy callers).
+    pub fn close_count(&self) -> usize {
+        self.close_count.load(Ordering::SeqCst)
+    }
+
+    /// Ordered connection events (`open`, `dial`, `close`) proving,
+    /// e.g., that the old socket closed before the redial.
+    pub fn events(&self) -> Vec<String> {
+        self.events.lock().expect("events lock").clone()
+    }
+
     pub fn fetch_calls(&self) -> Vec<String> {
         self.fetch_calls.lock().expect("fetch lock").clone()
     }
@@ -507,10 +605,23 @@ impl SlackTransport for FakeTransport {
     }
 
     async fn open_socket_url(&self) -> Result<String, TransportError> {
-        Ok(self.socket_url.clone())
+        self.open_count.fetch_add(1, Ordering::SeqCst);
+        self.events
+            .lock()
+            .expect("events lock")
+            .push("open".to_owned());
+        Ok(self.socket_url.lock().expect("socket url lock").clone())
     }
 
-    async fn dial_socket(&self, _url: &str) -> Result<Arc<dyn SocketStream>, TransportError> {
+    async fn dial_socket(&self, url: &str) -> Result<Arc<dyn SocketStream>, TransportError> {
+        self.dial_urls
+            .lock()
+            .expect("dial urls lock")
+            .push(url.to_owned());
+        self.events
+            .lock()
+            .expect("events lock")
+            .push("dial".to_owned());
         let (tx, rx) = {
             let mut guard = self.inbound_pair.lock().expect("inbound pair lock");
             if guard.is_none() {
@@ -533,7 +644,10 @@ impl SlackTransport for FakeTransport {
             to_adapter: AsyncMutex::new(rx),
             from_adapter: sink_tx,
             sent: Arc::clone(&self.sent_frames),
-            closed: Arc::clone(&self.socket_closed),
+            closed: Arc::new(AtomicBool::new(false)),
+            shared_closed: Arc::clone(&self.socket_closed),
+            close_count: Arc::clone(&self.close_count),
+            events: Arc::clone(&self.events),
         });
         Ok(Arc::new(FakeSocketStream { state }))
     }
