@@ -1638,7 +1638,7 @@ fn toolset_tools(name: &str, registry_names: &BTreeSet<String>) -> Vec<String> {
     // groups this build registers, intersected with the profile
     // builder's actual specs below: a mapped name the registry
     // does not provide never reaches a row, so groups the core
-    // builder does not register (x_search, tts, memory, ...) stay
+    // builder does not register (x_search, memory, ...) stay
     // unlisted and un-enableable until a builder provides them.
     let wanted: &[&str] = match name {
         "web" => &["web_search", "web_extract"],
@@ -8107,8 +8107,9 @@ mod tests {
 
     /// Wave B6-1/C7: the toolset catalog lists only toolsets whose
     /// tools the normal profile builder can actually dispatch
-    /// (web, browser, terminal, file, code execution, image/video
-    /// generation, skills, kanban, connections) plus the
+    /// (web, browser, terminal, file, code execution, tts (plan 07
+    /// S13b: the builder registers `text_to_speech` unconditionally),
+    /// image/video generation, skills, kanban, connections) plus the
     /// config-only `stt`; enabling a still-absent toolset
     /// (`x_search`, which the core builder never registers) is a
     /// named refusal that changes nothing, while disabling one
@@ -8135,6 +8136,7 @@ mod tests {
                 "skills",
                 "stt",
                 "terminal",
+                "tts",
                 "video_gen",
                 "web",
             ],
@@ -8209,6 +8211,66 @@ mod tests {
         .await;
         assert_eq!(disabled["ok"], true, "disable cleanup: {disabled}");
         assert_eq!(disabled["enabled"], false);
+    }
+
+    /// Plan 07 S13b: the dashboard inventory lists `text_to_speech`
+    /// under the `tts` toolset. The core builder registers the tool
+    /// unconditionally (S13: schema follows the configured provider,
+    /// missing config is a typed error on invocation), so the
+    /// profile inventory always contains it; `toolset_tools`
+    /// intersects the static `tts` mapping with that inventory, so a
+    /// stock (empty) registry yields no tools while the real
+    /// inventory yields exactly `text_to_speech`. Previously
+    /// unsupported names (`x_search`) still refuse, and `stt` stays
+    /// config-only (dispatchable with no registered tools).
+    #[tokio::test]
+    async fn tts_toolset_lists_registered_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let rows =
+            body_json(list_toolsets(State(state.clone()), uri("/api/tools/toolsets")).await).await;
+        let rows = rows.as_array().expect("toolsets array").clone();
+        let tts = rows
+            .iter()
+            .find(|r| r["name"] == "tts")
+            .expect("tts toolset listed from the profile builder inventory");
+        assert_eq!(
+            tts["tools"],
+            json!(["text_to_speech"]),
+            "tts row lists exactly the registered tool: {tts}"
+        );
+
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::load(
+            &hermes_agent::turn_factory::ProcessEnvSnapshot::capture(),
+            dir.path(),
+            None,
+        );
+        let inventory = registry_tool_names_at(dir.path(), &secrets, &[dir.path().join("skills")])
+            .expect("inventory builds");
+        assert!(
+            inventory.contains("text_to_speech"),
+            "inventory includes text_to_speech"
+        );
+        assert_eq!(
+            toolset_tools("tts", &inventory),
+            ["text_to_speech".to_owned()],
+            "tts mapping resolves against the real inventory"
+        );
+        assert!(toolset_dispatchable("tts", &inventory));
+
+        // Stock registry: no registered tools, so the intersection
+        // is empty and `tts` is not dispatchable (plan 07 S13b:
+        // stock `toolset_tools("tts", ...)` returns an empty vector).
+        let stock = BTreeSet::new();
+        assert!(toolset_tools("tts", &stock).is_empty());
+        assert!(!toolset_dispatchable("tts", &stock));
+
+        // Previous unsupported names still refuse on the same
+        // inventory; STT stays config-only.
+        assert!(!toolset_dispatchable("x_search", &inventory));
+        assert!(toolset_tools("x_search", &inventory).is_empty());
+        assert!(toolset_dispatchable("stt", &stock));
+        assert!(toolset_tools("stt", &inventory).is_empty());
     }
 
     /// C7: the catalogue reflects the normal profile builder's
