@@ -59,17 +59,23 @@
 //! connection respawns on the next call.
 //!
 //! Named unsupported surface: OAuth (a config selecting it is
-//! handled by the integration stage, never by this crate), and
-//! server `sampling` requests (answered with a JSON-RPC
-//! method-not-found error; capabilities declare none — server
-//! `ping` is answered success instead). Server `elicitation`
+//! handled by the integration stage, never by this crate).
+//! Server `elicitation`
 //! is implemented in [`server_requests`]: the `elicitation`
 //! capability is advertised only when the server's injection
 //! settings enable it and a host is bound, form answers are
 //! collected through the snapshotted host and validated
 //! before the reply goes back on the same connection, URL
 //! mode and headless turns decline, and a late answer after
-//! the deadline cancels,
+//! the deadline cancels. Server `sampling` is implemented
+//! there too: the `sampling` capability is advertised only
+//! when the server's sampling settings enable it and a host
+//! is bound at handshake, and only a handshake that
+//! negotiated sampling on both sides is answered (through
+//! the snapshotted host, bounded and validated there, with
+//! named JSON-RPC errors otherwise); unsolicited sampling
+//! keeps the -32601 refusal — server `ping` is answered
+//! success instead,
 //! resources/prompts utility tools, OSV preflight
 //! and managed-launcher PATH rewriting from upstream
 //! `transport.py`. HTTP/SSE configs register the same lazy
@@ -78,7 +84,7 @@
 //! call to an HTTP server answers a named error and never fake
 //! success.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -99,14 +105,17 @@ mod http;
 mod server_requests;
 
 /// Server-initiated request host and per-server elicitation
-/// injection for [`HermesToolRegistry::
-/// register_mcp_tools_with_requests`] (D7a; see
-/// [`server_requests`] for the host return contract).
-// `McpElicitationSettings` is named by callers building an
-// injection (and by tests here); the lib build itself only
-// reaches it through `settings_for`'s return type.
+/// and sampling injection for [`HermesToolRegistry::
+/// register_mcp_tools_with_requests`] (D7a/D7b; see
+/// [`server_requests`] for the host return contracts).
+// `McpElicitationSettings`/`McpSamplingSettings` are named
+// by callers building an injection (and by tests here); the
+// lib build itself only reaches them through the
+// `settings_for`/`sampling_settings_for` return types.
 #[allow(unused_imports)]
-pub use server_requests::{McpElicitationSettings, McpServerRequestInjection, McpServerRequests};
+pub use server_requests::{
+    McpElicitationSettings, McpSamplingSettings, McpServerRequestInjection, McpServerRequests,
+};
 
 /// MCP protocol version offered in `initialize` (upstream
 /// `LATEST_PROTOCOL_VERSION`, `tools/mcp/connection.py:1412`).
@@ -721,6 +730,15 @@ enum Wire {
     Http(http::HttpWire),
 }
 
+/// Per-call sampling inputs for [`Conn::exchange_inner`]:
+/// the host snapshot (when policy enables sampling for the
+/// server) and whether this connection's handshake
+/// negotiated sampling on both sides.
+struct SamplingCall<'a> {
+    access: Option<&'a server_requests::SamplingAccess>,
+    negotiated: bool,
+}
+
 /// One live connection: transport plus the receiver half of the
 /// bounded inbound queue (a reader thread owning the child's
 /// stdout for stdio, the HTTP worker for HTTP). Calls are
@@ -801,8 +819,9 @@ impl Conn {
 
     /// Send one request and await its matching response before
     /// `deadline`, with no server-request host bound (the
-    /// handshake path): server `elicitation/create` keeps the
-    /// -32601 refusal there.
+    /// handshake path): server `elicitation/create` and
+    /// `sampling/createMessage` keep the -32601 refusal there
+    /// (nothing is negotiated until the handshake completes).
     fn exchange(
         &mut self,
         method: &str,
@@ -810,7 +829,17 @@ impl Conn {
         deadline: Instant,
         saw_list_changed: &mut bool,
     ) -> Result<Value, RpcFailure> {
-        self.exchange_inner(method, params, deadline, saw_list_changed, None)
+        self.exchange_inner(
+            method,
+            params,
+            deadline,
+            saw_list_changed,
+            None,
+            SamplingCall {
+                access: None,
+                negotiated: false,
+            },
+        )
     }
 
     /// Send one request and await its matching response before
@@ -822,7 +851,14 @@ impl Conn {
     /// answered through the per-call host snapshot in
     /// `elicitation` when one is bound (see
     /// [`server_requests::handle_elicitation`]) and keeps the
-    /// -32601 refusal when none is; any other method keeps a
+    /// -32601 refusal when none is; `sampling/createMessage`
+    /// is answered through the per-call snapshot in
+    /// `sampling` (see [`server_requests::handle_sampling`],
+    /// whose named failures become the JSON-RPC `error`)
+    /// only when the handshake negotiated sampling
+    /// (`sampling.negotiated`) and keeps the -32601 refusal
+    /// otherwise, including during the handshake itself; any
+    /// other method keeps a
     /// -32601 method-not-found whose text names only the
     /// flattened method (never an echoed parameter blob); a
     /// message carrying only `method` is a notification —
@@ -844,6 +880,7 @@ impl Conn {
         deadline: Instant,
         saw_list_changed: &mut bool,
         elicitation: Option<&server_requests::ElicitationAccess>,
+        sampling: SamplingCall<'_>,
     ) -> Result<Value, RpcFailure> {
         let id = self.alloc_id();
         self.write_message(
@@ -903,6 +940,30 @@ impl Conn {
                                         ),
                                     }),
                                     None => refusal(&request_id),
+                                }
+                            } else if server_method == "sampling/createMessage" {
+                                match (sampling.negotiated, sampling.access) {
+                                    (true, Some(access)) => match server_requests::handle_sampling(
+                                        &self.server_name,
+                                        message.get("params").unwrap_or(&Value::Null),
+                                        access,
+                                        deadline,
+                                    ) {
+                                        Ok(result) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": request_id,
+                                            "result": result,
+                                        }),
+                                        Err(error) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": request_id,
+                                            "error": {
+                                                "code": error.code,
+                                                "message": error.message,
+                                            },
+                                        }),
+                                    },
+                                    _ => refusal(&request_id),
                                 }
                             } else {
                                 refusal(&request_id)
@@ -1043,8 +1104,9 @@ fn initialize_handshake(
 /// [`initialize_handshake`] with explicit client capabilities:
 /// the stdio connect passes `{"elicitation": {}}` only when
 /// elicitation is enabled for the server and a host is bound
-/// (D7a); the HTTP connect keeps the shared empty-capabilities
-/// handshake in this stage.
+/// (D7a) and `{"sampling": …}` only when sampling is enabled
+/// and a host is bound (D7b); the HTTP connect keeps the
+/// shared empty-capabilities handshake in this stage.
 fn initialize_handshake_caps(
     conn: &mut Conn,
     server_name: &str,
@@ -1136,6 +1198,18 @@ struct SpawnSpec {
     /// default 300s), capped by the eliciting call's RPC
     /// deadline at handle time.
     elicitation_timeout: Duration,
+    /// D7b sampling settings for this server (upstream
+    /// `mcp_servers.<name>.sampling`, normalized at
+    /// registration): caps are advertised and sampling is
+    /// answered only when enabled.
+    sampling: server_requests::McpSamplingSettings,
+    /// Shared monotonic-clock sampling rate state (admitted
+    /// request instants, rolling 60s window) and consecutive
+    /// tool-round counter, cloned into each per-call
+    /// [`server_requests::SamplingAccess`] snapshot so limits
+    /// hold across calls.
+    sampling_rate: Arc<Mutex<VecDeque<Instant>>>,
+    sampling_tool_rounds: Arc<Mutex<usize>>,
     /// Shared host slot snapshotted per call: a later turn
     /// swaps the current host in without re-registering, and
     /// an in-flight call keeps the snapshot it started with.
@@ -1151,6 +1225,12 @@ struct SpawnSpec {
 struct ClientState {
     conn: Option<Conn>,
     dead_reason: Option<String>,
+    /// Whether the live connection's handshake negotiated
+    /// sampling (this client advertised it because policy
+    /// enabled it and a host was bound, and the server
+    /// declared it back). Unsolicited sampling on a
+    /// connection without this bit keeps -32601.
+    sampling_negotiated: bool,
     /// Tools discovered by the first successful `tools/list`;
     /// `None` until lazy discovery runs. A failed discovery
     /// (connect or list) leaves this unset so the next call
@@ -1192,6 +1272,7 @@ impl McpClient {
             state: Mutex::new(ClientState {
                 conn: None,
                 dead_reason: None,
+                sampling_negotiated: false,
                 discovered: None,
                 list_changed: false,
             }),
@@ -1220,21 +1301,54 @@ impl McpClient {
         })
     }
 
+    /// Snapshot the sampling surface for one call: `None`
+    /// when sampling is disabled for this server (handshake
+    /// advertises nothing and sampling keeps -32601);
+    /// otherwise the currently bound host (possibly `None`
+    /// for a headless turn, which answers a named host error
+    /// when sampling was negotiated) plus the normalized
+    /// settings and the shared rate/round state.
+    fn sampling_access(&self) -> Option<server_requests::SamplingAccess> {
+        if !self.spec.sampling.enabled {
+            return None;
+        }
+        let host = self
+            .spec
+            .server_requests
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        Some(server_requests::SamplingAccess {
+            host,
+            settings: self.spec.sampling.clone(),
+            rate: Arc::clone(&self.spec.sampling_rate),
+            tool_rounds: Arc::clone(&self.spec.sampling_tool_rounds),
+        })
+    }
+
     /// Spawn the server and run the `initialize` handshake:
     /// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`]
     /// with the elicitation capability only when enabled and a
-    /// host is bound, then `notifications/initialized`.
+    /// host is bound, and the sampling capability only when
+    /// sampling is enabled and a host is bound (with its
+    /// `tools` sub-capability only when client tools are
+    /// exposed), then `notifications/initialized`. Returns
+    /// the connection plus whether the handshake negotiated
+    /// sampling on both sides (advertised here and declared
+    /// in the server's result capabilities).
     /// The handshake shares the caller's `deadline` (set at call
     /// start), writes included. Any failure kills the
     /// half-started child and returns a named error. HTTP
     /// configs delegate to [`http::connect_http`], which runs the
     /// shared empty-capabilities handshake over the HTTP worker
     /// in this stage (unsolicited HTTP elicitation is still
-    /// answered through the call snapshot).
-    fn connect(&self, deadline: Instant) -> Result<Conn, String> {
+    /// answered through the call snapshot, while HTTP sampling
+    /// stays unnegotiated and keeps -32601 until that wire
+    /// advertises capabilities).
+    fn connect(&self, deadline: Instant) -> Result<(Conn, bool), String> {
         let name = &self.spec.name;
         if self.spec.http.is_some() {
-            return http::connect_http(&self.spec, deadline);
+            return http::connect_http(&self.spec, deadline).map(|conn| (conn, false));
         }
         let env = build_child_env(&self.spec.env);
         let program = resolve_program(&self.spec.command, &env);
@@ -1299,13 +1413,34 @@ impl McpClient {
             rx,
             next_id: 0,
         };
-        let capabilities = match self.elicitation_access() {
-            Some(access) if access.host.is_some() => json!({"elicitation": {}}),
-            _ => json!({}),
-        };
+        let mut capabilities = serde_json::Map::new();
+        if let Some(access) = self.elicitation_access()
+            && access.host.is_some()
+        {
+            capabilities.insert("elicitation".to_string(), json!({}));
+        }
+        let mut sampling_advertised = false;
+        if let Some(access) = self.sampling_access()
+            && access.host.is_some()
+        {
+            sampling_advertised = true;
+            let sampling_caps = if access.settings.expose_client_tools {
+                json!({"tools": {}})
+            } else {
+                json!({})
+            };
+            capabilities.insert("sampling".to_string(), sampling_caps);
+        }
+        let capabilities = Value::Object(capabilities);
         match initialize_handshake_caps(&mut conn, name, self.spec.timeout, deadline, capabilities)
         {
-            Ok(_) => Ok(conn),
+            Ok(result) => {
+                let sampling_negotiated = sampling_advertised
+                    && result
+                        .pointer("/capabilities/sampling")
+                        .is_some_and(|declared| !declared.is_null());
+                Ok((conn, sampling_negotiated))
+            }
             Err(detail) => {
                 shutdown_conn(conn);
                 Err(detail)
@@ -1313,7 +1448,8 @@ impl McpClient {
         }
     }
 
-    /// Return the live connection, respawning once when none exists
+    /// Return the live connection and its negotiated-sampling
+    /// bit, respawning once when none exists
     /// (first use, or lazy respawn after a death on an earlier
     /// call) under the caller's `deadline`. A failed respawn is a
     /// named error carrying the previous death reason when one is
@@ -1322,11 +1458,12 @@ impl McpClient {
         &self,
         state: &'a mut ClientState,
         deadline: Instant,
-    ) -> Result<&'a mut Conn, String> {
+    ) -> Result<(&'a mut Conn, bool), String> {
         if state.conn.is_none() {
             match self.connect(deadline) {
-                Ok(conn) => {
+                Ok((conn, sampling_negotiated)) => {
                     state.conn = Some(conn);
+                    state.sampling_negotiated = sampling_negotiated;
                     state.dead_reason = None;
                 }
                 Err(detail) => {
@@ -1342,7 +1479,11 @@ impl McpClient {
                 }
             }
         }
-        Ok(state.conn.as_mut().expect("conn present after ensure"))
+        let negotiated = state.sampling_negotiated;
+        Ok((
+            state.conn.as_mut().expect("conn present after ensure"),
+            negotiated,
+        ))
     }
 
     /// Kill and forget the connection, remembering why for the
@@ -1351,6 +1492,7 @@ impl McpClient {
         if let Some(conn) = state.conn.take() {
             shutdown_conn(conn);
         }
+        state.sampling_negotiated = false;
         state.dead_reason = Some(reason);
     }
 
@@ -1371,8 +1513,9 @@ impl McpClient {
         deadline: Instant,
         saw_list_changed: &mut bool,
     ) -> Result<Vec<ListedTool>, String> {
-        let conn = self.ensure_conn(state, deadline)?;
+        let (conn, sampling_negotiated) = self.ensure_conn(state, deadline)?;
         let elicitation = self.elicitation_access();
+        let sampling = self.sampling_access();
         let mut tools = Vec::new();
         let mut accounted_bytes: usize = 0;
         let mut cursor: Option<String> = None;
@@ -1387,6 +1530,10 @@ impl McpClient {
                 deadline,
                 saw_list_changed,
                 elicitation.as_ref(),
+                SamplingCall {
+                    access: sampling.as_ref(),
+                    negotiated: sampling_negotiated,
+                },
             ) {
                 Ok(result) => result,
                 Err(RpcFailure::Message(detail)) => return Err(detail),
@@ -1522,8 +1669,9 @@ impl McpClient {
         {
             self.refresh_if_list_changed_locked(&mut state, deadline, &map);
         }
-        let conn = self.ensure_conn(&mut state, deadline)?;
+        let (conn, sampling_negotiated) = self.ensure_conn(&mut state, deadline)?;
         let elicitation = self.elicitation_access();
+        let sampling = self.sampling_access();
         let mut saw_list_changed = false;
         let outcome = conn.exchange_inner(
             "tools/call",
@@ -1531,6 +1679,10 @@ impl McpClient {
             deadline,
             &mut saw_list_changed,
             elicitation.as_ref(),
+            SamplingCall {
+                access: sampling.as_ref(),
+                negotiated: sampling_negotiated,
+            },
         );
         if saw_list_changed {
             state.list_changed = true;
@@ -2022,15 +2174,22 @@ impl HermesToolRegistry {
         self.register_mcp_tools_inner(servers, &McpServerRequestInjection::default())
     }
 
-    /// Like [`Self::register_mcp_tools`], with the D7a
+    /// Like [`Self::register_mcp_tools`], with the D7a/D7b
     /// server-request host injected outside the model argument
-    /// surface: `requests.host` is the active turn's elicitation
-    /// surface (snapshotted per call from a shared slot), and
-    /// `requests.elicitation` carries per-server settings
-    /// (`mcp_servers.<name>.elicitation.enabled/timeout`).
+    /// surface: `requests.host` is the active turn's
+    /// elicitation/sampling surface (snapshotted per call from
+    /// a shared slot), `requests.elicitation` carries
+    /// per-server elicitation settings
+    /// (`mcp_servers.<name>.elicitation.enabled/timeout`), and
+    /// `requests.sampling` carries per-server sampling
+    /// settings (`mcp_servers.<name>.sampling.*`).
     /// A server advertises the `elicitation` capability only
     /// when its settings enable it and a host is bound;
     /// enabled-without-host declines elicitation (headless).
+    /// A server advertises `sampling` only when its sampling
+    /// settings enable it and a host is bound at handshake,
+    /// and sampling is answered only on a connection whose
+    /// handshake negotiated it on both sides.
     /// Registration stays lazy exactly as documented on
     /// [`Self::register_mcp_tools`].
     pub fn register_mcp_tools_with_requests(
@@ -2198,6 +2357,7 @@ impl HermesToolRegistry {
                 continue;
             }
             let elicitation = requests.settings_for(&config.name);
+            let sampling = requests.sampling_settings_for(&config.name);
             let client = Arc::new(McpClient::new(SpawnSpec {
                 name: config.name.clone(),
                 command: config.command.clone(),
@@ -2206,6 +2366,9 @@ impl HermesToolRegistry {
                 timeout: config.timeout,
                 elicitation_enabled: elicitation.enabled,
                 elicitation_timeout: elicitation.timeout,
+                sampling,
+                sampling_rate: Arc::new(Mutex::new(VecDeque::new())),
+                sampling_tool_rounds: Arc::new(Mutex::new(0)),
                 server_requests: Arc::clone(&host_slot),
                 http,
                 call_handle: Arc::new(Mutex::new(None)),
@@ -2322,6 +2485,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "elicitprobe", "description": "Elicitprobe: server-initiated elicitation probe",
      "inputSchema": {"type": "object", "properties": {"kind": {"type": "string"}}}},
+    {"name": "sampleprobe", "description": "Sampleprobe: server-initiated sampling probe",
+     "inputSchema": {"type": "object", "properties": {"kind": {"type": "string"}}}},
 ]
 if len(sys.argv) > 3 and sys.argv[3] == "collide":
     TOOLS = [
@@ -2401,9 +2566,14 @@ while True:
     method = msg.get("method")
     mid = msg.get("id")
     if method == "initialize":
+        caps = {"tools": {}}
+        client_caps = (msg.get("params") or {}).get("capabilities") or {}
+        mode = sys.argv[3] if len(sys.argv) > 3 else None
+        if "sampling" in client_caps and mode != "nosamplingcap":
+            caps["sampling"] = client_caps.get("sampling") or {}
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": "2025-03-26",
-            "capabilities": {"tools": {}},
+            "capabilities": caps,
             "serverInfo": {"name": "fake", "version": "0.1"}}})
     elif method == "tools/list":
         mode = sys.argv[3] if len(sys.argv) > 3 else None
@@ -2496,6 +2666,20 @@ while True:
                 shown = {"error": (reply or {}).get("error")}
             send({"jsonrpc": "2.0", "id": mid, "result": text_result(
                 "elicit:" + json.dumps(shown, sort_keys=True))})
+        elif name == "sampleprobe":
+            sparams = {"messages": [{"role": "user",
+                                     "content": [{"type": "text", "text": "ping"}]}],
+                       "maxTokens": 99999,
+                       "modelPreferences": {"hints": [{"name": "probe-model"}]},
+                       "systemPrompt": "be terse"}
+            send({"jsonrpc": "2.0", "id": "sample-1", "method": "sampling/createMessage",
+                  "params": sparams})
+            reply = read_reply()
+            shown = (reply or {}).get("result")
+            if shown is None:
+                shown = {"error": (reply or {}).get("error")}
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(
+                "sample:" + json.dumps(shown, sort_keys=True))})
         elif name == "echo":
             text = args.get("text")
             shown = text if isinstance(text, str) else json.dumps(args, sort_keys=True)
@@ -3572,6 +3756,10 @@ while True:
             }
             Ok(self.reply.clone())
         }
+
+        fn sample(&self, _request: Value, _deadline: Instant) -> Result<Value, String> {
+            Err("sampling not configured on RecordingHost".to_string())
+        }
     }
 
     /// The fake server's echoed elicitation reply text out of a
@@ -3601,6 +3789,7 @@ while True:
             )]
             .into_iter()
             .collect(),
+            sampling: HashMap::new(),
         }
     }
 
@@ -3645,6 +3834,9 @@ while True:
             call_handle: Arc::new(Mutex::new(None)),
             elicitation_enabled: true,
             elicitation_timeout: Duration::from_secs(300),
+            sampling: McpSamplingSettings::default(),
+            sampling_rate: Arc::new(Mutex::new(VecDeque::new())),
+            sampling_tool_rounds: Arc::new(Mutex::new(0)),
             server_requests: Arc::clone(&slot),
         }));
         let tools_map: Arc<RwLock<HashMap<String, RegisteredTool>>> =
@@ -3786,5 +3978,193 @@ while True:
             "late answer content discarded, never sent: {text}"
         );
         assert_eq!(host.call_count(), 1, "host was asked, then discarded");
+    }
+
+    /// Recording fake sampling host for the D7b tests: keeps
+    /// every normalized request it was shown and returns one
+    /// canned provider-shaped reply.
+    struct SamplingHost {
+        calls: Arc<Mutex<Vec<Value>>>,
+        reply: Value,
+    }
+
+    impl SamplingHost {
+        fn new(reply: Value) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                reply,
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().expect("calls lock").len()
+        }
+    }
+
+    impl McpServerRequests for SamplingHost {
+        fn elicit(&self, _request: Value, _deadline: Instant) -> Result<Value, String> {
+            Err("elicitation not configured on SamplingHost".to_string())
+        }
+
+        fn sample(&self, request: Value, _deadline: Instant) -> Result<Value, String> {
+            self.calls.lock().expect("calls lock").push(request);
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn sample_injection(
+        host: Option<Arc<dyn McpServerRequests>>,
+        server: &str,
+        settings: McpSamplingSettings,
+    ) -> McpServerRequestInjection {
+        McpServerRequestInjection {
+            host,
+            elicitation: HashMap::new(),
+            sampling: [(server.to_string(), settings)].into_iter().collect(),
+        }
+    }
+
+    /// The fake server's echoed sampling reply text out of a
+    /// dispatch envelope (`content.result`).
+    fn sampled_text(envelope: &Value) -> String {
+        envelope
+            .pointer("/content/result")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| envelope.to_string())
+    }
+
+    /// D7b: on a handshake that negotiated sampling (policy
+    /// enabled, host bound, server declares it back), a
+    /// mid-call `sampling/createMessage` reaches the host
+    /// snapshot with only bounded server fields — output
+    /// tokens capped at the default 4096, the server's own
+    /// message and system prompt, nothing grafted — and the
+    /// validated protocol result (`endTurn` from provider
+    /// `stop`) goes back on the same connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_sampling_negotiated_round_trip() {
+        let env = fake_env();
+        let host = SamplingHost::new(json!({
+            "role": "assistant",
+            "model": "probe-model",
+            "content": [{"type": "text", "text": "sampled!"}],
+            "finishReason": "stop",
+        }));
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_requests(
+                vec![fake_config(&env, "fake", 15)],
+                sample_injection(
+                    Some(host.clone()),
+                    "fake",
+                    McpSamplingSettings {
+                        enabled: true,
+                        allowed_models: vec!["probe-model".to_string()],
+                        ..McpSamplingSettings::default()
+                    },
+                ),
+            )
+            .expect("register with sampling host");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__sampleprobe", json!({})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        let text = sampled_text(&envelope);
+        assert!(
+            text.contains(r#""stopReason": "endTurn""#),
+            "provider stop maps to endTurn: {text}"
+        );
+        assert!(text.contains("sampled!"), "host reply returned: {text}");
+        assert_eq!(host.call_count(), 1);
+        let shown = host.calls.lock().expect("calls lock")[0].clone();
+        assert_eq!(
+            shown["maxTokens"],
+            json!(server_requests::DEFAULT_MCP_SAMPLING_MAX_TOKENS_CAP),
+            "requested 99999 capped at the default: {shown}"
+        );
+        assert_eq!(shown["model"], json!("probe-model"));
+        assert_eq!(shown["systemPrompt"], json!("be terse"));
+        assert_eq!(
+            shown["messages"],
+            json!([{"role": "user", "content": [{"type": "text", "text": "ping"}]}]),
+            "only the server's own message: {shown}"
+        );
+        assert!(
+            shown.get("tools").is_none(),
+            "no implicit tools grafted: {shown}"
+        );
+    }
+
+    /// D7b: unsolicited sampling keeps -32601 — when sampling
+    /// policy is disabled (nothing advertised) and when the
+    /// server never declares sampling back at handshake even
+    /// though the client advertised it. The host is never
+    /// consulted in either shape.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_sampling_unsolicited_method_not_found() {
+        let reply = || {
+            json!({
+                "role": "assistant",
+                "model": "probe-model",
+                "content": [{"type": "text", "text": "sampled!"}],
+                "finishReason": "stop",
+            })
+        };
+
+        // Policy disabled: no capability advertised, no
+        // negotiation, -32601.
+        let env = fake_env();
+        let host = SamplingHost::new(reply());
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_requests(
+                vec![fake_config(&env, "fake", 15)],
+                sample_injection(Some(host.clone()), "fake", McpSamplingSettings::default()),
+            )
+            .expect("register with sampling disabled");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__sampleprobe", json!({})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        let text = sampled_text(&envelope);
+        assert!(
+            text.contains(r#""code": -32601"#),
+            "disabled sampling keeps method-not-found: {text}"
+        );
+        assert_eq!(host.call_count(), 0, "host never consulted when disabled");
+
+        // Policy enabled and advertised, but this server
+        // never declares sampling at handshake
+        // (`nosamplingcap` mode): still not negotiated.
+        let env = fake_env();
+        let host = SamplingHost::new(reply());
+        let mut config = fake_config(&env, "fake", 15);
+        config.args.push("nosamplingcap".to_string());
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_requests(
+                vec![config],
+                sample_injection(
+                    Some(host.clone()),
+                    "fake",
+                    McpSamplingSettings {
+                        enabled: true,
+                        ..McpSamplingSettings::default()
+                    },
+                ),
+            )
+            .expect("register with sampling enabled");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__sampleprobe", json!({})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        let text = sampled_text(&envelope);
+        assert!(
+            text.contains(r#""code": -32601"#),
+            "unnegotiated sampling keeps method-not-found: {text}"
+        );
+        assert_eq!(
+            host.call_count(),
+            0,
+            "host never consulted when unnegotiated"
+        );
     }
 }
