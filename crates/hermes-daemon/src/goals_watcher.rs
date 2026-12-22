@@ -474,6 +474,7 @@ impl hermes_goals::GateRunner for ProductionGateRunner {
             output_tail: tail,
         };
         let secrets = self.info.secrets(&self.env_snapshot);
+        // MCP host binding intentionally absent: this runner dispatches the terminal tool only, with no prompt surface.
         let registry = match hermes_agent::turn_factory::build_core_tool_registry(
             &self.info.skills_roots(),
             &self.info.home,

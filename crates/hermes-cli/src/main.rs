@@ -8475,7 +8475,40 @@ fn cli_tool_registry_with_runner_and_clarify(
     secrets: Option<&ProfileSecrets>,
     clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
-    cli_tool_registry_with_runner_and_clarify_and_base_dir(
+    let (registry, _mcp_host) = cli_tool_registry_with_runner_and_clarify_with_host(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        turn_runner,
+        delegate_turn,
+        secrets,
+        clarify_prompt,
+    )?;
+    Ok(registry)
+}
+
+/// [`cli_tool_registry_with_runner_and_clarify`] plus the core
+/// registry's D7c MCP host, for the interactive turn runner
+/// that binds it on its approval gate.
+#[allow(clippy::too_many_arguments)]
+fn cli_tool_registry_with_runner_and_clarify_with_host(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<DelegateTurnFactory>,
+    secrets: Option<&ProfileSecrets>,
+    clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<hermes_agent::turn_factory::mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
+    cli_tool_registry_with_runner_and_clarify_and_base_dir_with_host(
         skills_roots,
         profile_home,
         store,
@@ -8496,7 +8529,7 @@ fn cli_tool_registry_with_runner_and_clarify(
 /// workspace here — `delegate_replay_turn` stamped it with the
 /// child's spawn cwd — so continued terminal calls run under
 /// the stamped cwd.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)] // dropping variant kept for tests; production runners bind the with-host variant
 fn cli_tool_registry_with_runner_and_base_dir(
     skills_roots: &[PathBuf],
     profile_home: &Path,
@@ -8507,7 +8540,40 @@ fn cli_tool_registry_with_runner_and_base_dir(
     secrets: Option<&ProfileSecrets>,
     base_dir: Option<&Path>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
-    cli_tool_registry_with_runner_and_clarify_and_base_dir(
+    let (registry, _mcp_host) = cli_tool_registry_with_runner_and_base_dir_with_host(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        turn_runner,
+        delegate_turn,
+        secrets,
+        base_dir,
+    )?;
+    Ok(registry)
+}
+
+/// [`cli_tool_registry_with_runner_and_base_dir`] plus the core
+/// registry's D7c MCP host, for the child turn runner that
+/// binds it on its gate.
+#[allow(clippy::too_many_arguments)]
+fn cli_tool_registry_with_runner_and_base_dir_with_host(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<DelegateTurnFactory>,
+    secrets: Option<&ProfileSecrets>,
+    base_dir: Option<&Path>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<hermes_agent::turn_factory::mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
+    cli_tool_registry_with_runner_and_clarify_and_base_dir_with_host(
         skills_roots,
         profile_home,
         store,
@@ -8520,7 +8586,7 @@ fn cli_tool_registry_with_runner_and_base_dir(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)] // dropping variant kept for tests; production runners bind the with-host variant
 fn cli_tool_registry_with_runner_and_clarify_and_base_dir(
     skills_roots: &[PathBuf],
     profile_home: &Path,
@@ -8532,6 +8598,41 @@ fn cli_tool_registry_with_runner_and_clarify_and_base_dir(
     clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
     base_dir: Option<&Path>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    // Callers with no prompt surface drop the D7c MCP host (it
+    // stays unbound and declines fail-closed); turn runners use
+    // the with-host variant below and bind it on their gate.
+    let (registry, _mcp_host) = cli_tool_registry_with_runner_and_clarify_and_base_dir_with_host(
+        skills_roots,
+        profile_home,
+        store,
+        session_id,
+        turn_runner,
+        delegate_turn,
+        secrets,
+        clarify_prompt,
+        base_dir,
+    )?;
+    Ok(registry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_tool_registry_with_runner_and_clarify_and_base_dir_with_host(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    store: Arc<StoreHolder>,
+    session_id: &str,
+    turn_runner: Option<Arc<dyn CronTurnRunner>>,
+    delegate_turn: Option<DelegateTurnFactory>,
+    secrets: Option<&ProfileSecrets>,
+    clarify_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+    base_dir: Option<&Path>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<hermes_agent::turn_factory::mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
     // Wave 10 extraction: the core registry (file tools, search,
     // skill view, terminal) is built by the shared agent-crate
     // builder; the CLI layers its memory + cronjob tools on top.
@@ -8544,7 +8645,7 @@ fn cli_tool_registry_with_runner_and_clarify_and_base_dir(
     // gate (`approval.rs`) still classifies its Python source
     // exactly like a terminal command before dispatch, so this
     // cannot bypass terminal approvals.
-    let registry = hermes_agent::turn_factory::build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+    let (registry, mcp_host) = hermes_agent::turn_factory::build_core_tool_registry_with_kanban_identity_and_model_and_base_dir_with_host(
         skills_roots,
         profile_home,
         secrets,
@@ -8560,7 +8661,7 @@ fn cli_tool_registry_with_runner_and_clarify_and_base_dir(
     register_delegate_tool(&registry, profile_home, session_id, delegate_turn)
         .map_err(|e| e.to_string())?;
     register_clarify_tool(&registry, profile_home, clarify_prompt).map_err(|e| e.to_string())?;
-    Ok(registry)
+    Ok((registry, mcp_host))
 }
 
 /// Register `clarify` with the turn's prompt surface (or the
@@ -12370,10 +12471,12 @@ fn gated_registry(
     let base_dir = inner.base_dir().to_path_buf();
     // Legacy runner: no prompt surface, so never an admitted
     // Discord scope (the DenyPrompt gate would refuse mutations
-    // without asking anyway).
-    gated_registry_dyn(ctx, inner, base_dir, prompt, cancel, None)
+    // without asking anyway) and no MCP host (its registry
+    // registers no MCP tools).
+    gated_registry_dyn(ctx, inner, base_dir, prompt, cancel, None, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gated_registry_dyn(
     ctx: &ChatContext,
     inner: Arc<dyn hermes_contracts::ToolRegistry>,
@@ -12381,6 +12484,8 @@ fn gated_registry_dyn(
     prompt: Arc<dyn hermes_security::ApprovalPrompt>,
     cancel: Option<hermes_agent::CancellationToken>,
     discord: Option<hermes_agent::turn_factory::DiscordGateContext>,
+    mcp_host: Option<Arc<hermes_agent::turn_factory::mcp_requests::TurnMcpHost>>,
+    mcp_form_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
     let mut registry = approval::GatedRegistry::new(
         inner,
@@ -12396,6 +12501,18 @@ fn gated_registry_dyn(
     }
     if let Some(judge) = &ctx.smart_judge {
         registry = registry.with_judge(judge.clone());
+    }
+    // D7c: bind this turn's MCP host with its form surface and
+    // the production auxiliary sampler (the gate captures its
+    // own approval prompt as the consent surface and its turn
+    // cancellation at dispatch, mirroring `run_common_turn`).
+    if let Some(host) = mcp_host {
+        let sampler = hermes_agent::turn_factory::aux_mcp_sampler(
+            &ctx.profile_home,
+            &ctx.secrets,
+            Some(ctx.model.clone()),
+        );
+        registry = registry.with_mcp_host(host, mcp_form_prompt, Some(sampler));
     }
     Arc::new(registry)
 }
@@ -12535,6 +12652,7 @@ fn child_turn_registry_dyn(
     base_dir: PathBuf,
     unattended: bool,
     cancel: Option<hermes_agent::CancellationToken>,
+    mcp_host: Option<Arc<hermes_agent::turn_factory::mcp_requests::TurnMcpHost>>,
 ) -> Arc<dyn hermes_contracts::ToolRegistry> {
     if unattended {
         let mut gate = hermes_agent::turn_factory::DenyPromptRegistry::new_with_secrets(
@@ -12545,8 +12663,20 @@ fn child_turn_registry_dyn(
         );
         // The child's gate honours the parent turn's token at
         // every dispatch, exactly like the interactive gate.
-        if let Some(token) = cancel {
-            gate = gate.with_cancel_token(token);
+        if let Some(token) = &cancel {
+            gate = gate.with_cancel_token(token.clone());
+        }
+        // D7c: bind the child's MCP host with the shared turn
+        // binding construction (no consent surface unattended).
+        if let Some(host) = mcp_host {
+            let binding = hermes_agent::turn_factory::turn_mcp_binding(
+                cancel.clone().unwrap_or_default(),
+                None,
+                &ctx.profile_home,
+                &ctx.secrets,
+                Some(ctx.model.clone()),
+            );
+            gate = gate.with_mcp_host(host, binding);
         }
         Arc::new(gate)
     } else {
@@ -12556,6 +12686,8 @@ fn child_turn_registry_dyn(
             base_dir,
             Arc::new(hermes_security::DenyPrompt),
             cancel,
+            None,
+            mcp_host,
             None,
         )
     }
@@ -12634,7 +12766,7 @@ async fn run_one_turn_inner_ex_result(
     // The child's own nested runners inherit THIS turn's posture
     // (`unattended`), so gate inheritance holds at every depth,
     // not just the first hop.
-    let concrete = cli_tool_registry_with_runner_and_base_dir(
+    let (concrete, mcp_host) = cli_tool_registry_with_runner_and_base_dir_with_host(
         &ctx.skills_roots,
         &ctx.profile_home,
         ctx.store.clone(),
@@ -12656,6 +12788,7 @@ async fn run_one_turn_inner_ex_result(
         base_dir,
         unattended,
         None,
+        mcp_host,
     );
     let registry: Arc<dyn hermes_contracts::ToolRegistry> = match &overrides.toolsets {
         Some(selected) => wrap_toolset_filter(gated, selected),
@@ -13007,7 +13140,14 @@ async fn run_one_turn_with_usage_depth(
     // Clarify prompt surface: interactive TUI turns present real
     // cards; unattended turns never inherit one (headless
     // undelivered, exactly like the deny-prompt gate posture).
-    let concrete = cli_tool_registry_with_runner_and_clarify(
+    // D7c form surface for MCP elicitation: the interactive
+    // clarify prompt (unattended turns never inherit one).
+    let mcp_form_prompt = if unattended_gate {
+        None
+    } else {
+        clarify_prompt.clone()
+    };
+    let (concrete, mcp_host) = cli_tool_registry_with_runner_and_clarify_with_host(
         &ctx.skills_roots,
         &ctx.profile_home,
         ctx.store.clone(),
@@ -13056,6 +13196,18 @@ async fn run_one_turn_with_usage_depth(
         if let Some(token) = &cancel {
             gate = gate.with_cancel_token(token.clone());
         }
+        // D7c: bind this turn's MCP host with the shared turn
+        // binding construction (no consent surface unattended).
+        if let Some(host) = mcp_host {
+            let binding = hermes_agent::turn_factory::turn_mcp_binding(
+                cancel.clone().unwrap_or_default(),
+                None,
+                &ctx.profile_home,
+                &ctx.secrets,
+                Some(ctx.model.clone()),
+            );
+            gate = gate.with_mcp_host(host, binding);
+        }
         let gate = Arc::new(gate);
         let registry: Arc<dyn hermes_contracts::ToolRegistry> = gate.clone();
         (registry, Some(gate))
@@ -13068,7 +13220,11 @@ async fn run_one_turn_with_usage_depth(
                 prompt,
                 cancel.clone(),
                 discord_context,
+                mcp_host,
+                mcp_form_prompt,
             ),
+            // No approval prompt (headless): no gate owns prompt
+            // surfaces, so the MCP host stays unbound fail-closed.
             None => concrete,
         };
         (registry, None)
@@ -27556,7 +27712,7 @@ mod tests {
         )
         .expect("concrete registry");
         let base_dir = concrete.base_dir().to_path_buf();
-        let registry = child_turn_registry_dyn(&ctx, concrete, base_dir, true, None);
+        let registry = child_turn_registry_dyn(&ctx, concrete, base_dir, true, None, None);
         let call = |name: &str, arguments: serde_json::Value| hermes_contracts::ToolCall {
             name: name.to_owned(),
             arguments,

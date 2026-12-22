@@ -5234,6 +5234,44 @@ impl mcp_requests::McpSampler for AuxMcpSampler {
     }
 }
 
+/// The production auxiliary MCP sampler for one profile turn
+/// (see [`AuxMcpSampler`]): the shared `auxiliary.mcp` route
+/// against the captured secret snapshot, falling back to the
+/// turn model. Turn runners outside this crate (the CLI gates)
+/// install it through their own `with_mcp_host` builders.
+pub fn aux_mcp_sampler(
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    fallback_model: Option<String>,
+) -> Arc<dyn mcp_requests::McpSampler> {
+    Arc::new(AuxMcpSampler {
+        profile_home: profile_home.to_path_buf(),
+        secrets: secrets.clone(),
+        fallback_model,
+        config: profile_config_value_with_secrets_at(profile_home, secrets),
+    })
+}
+
+/// One turn's D7c MCP binding, constructed exactly as the
+/// shared turn runner constructs it (`run_common_turn`): the
+/// turn cancellation and current runtime captured now, the
+/// caller's consent surface when it has one (a chat gate on
+/// agent-crate turns; `None` unattended), and the production
+/// auxiliary sampler for this profile and turn model.
+pub fn turn_mcp_binding(
+    cancel: crate::CancellationToken,
+    consent_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>>,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    fallback_model: Option<String>,
+) -> mcp_requests::TurnMcpBinding {
+    let mut binding = mcp_requests::TurnMcpBinding::capture(cancel);
+    if let Some(prompt) = consent_prompt {
+        binding = binding.with_consent_prompt(prompt);
+    }
+    binding.with_sampler(aux_mcp_sampler(profile_home, secrets, fallback_model))
+}
+
 /// Wire for the auxiliary vision model: the slot's explicit
 /// `provider` wins (tier 1 of [`chat_wire_for_at`]); with no
 /// explicit provider the model's prefix decides
@@ -6684,6 +6722,35 @@ pub fn build_core_tool_registry(
     build_core_tool_registry_with_kanban_identity(skills_roots, profile_home, secrets, None)
 }
 
+/// [`build_core_tool_registry`] plus the registry's D7c MCP
+/// server-request host (`Some` exactly when the profile
+/// configures at least one MCP server): a turn runner that owns
+/// prompt surfaces binds it with
+/// [`DenyPromptRegistry::with_mcp_host`] (or the CLI approval
+/// gate's equivalent) around each `mcp__*` dispatch. Callers
+/// with no prompt surface keep [`build_core_tool_registry`],
+/// whose host stays unbound and declines fail-closed.
+pub fn build_core_tool_registry_with_host(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
+    build_core_tool_registry_with_kanban_identity_and_model_and_base_dir_with_host(
+        skills_roots,
+        profile_home,
+        secrets,
+        None,
+        None,
+        None,
+    )
+}
+
 /// [`build_core_tool_registry`] plus an optional dispatcher worker
 /// grant for the kanban tools (`Some` only on driver-spawned
 /// worker turns; see [`KanbanWorkerIdentityResolver`]).
@@ -6745,24 +6812,58 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
     turn_model: Option<&str>,
     base_dir: Option<&Path>,
 ) -> Result<Arc<HermesToolRegistry>, String> {
+    // The D7c MCP host handle is dropped on this public path:
+    // the registered delegator starts unbound and declines
+    // fail-closed. Turn runners that own prompt surfaces use
+    // the with-host variants instead
+    // ([`build_core_tool_registry_with_host`] and
+    // [`build_core_tool_registry_with_kanban_identity_and_model_and_base_dir_with_host`]);
+    // the shared turn runner binds internally (see
+    // `run_common_turn`).
+    let (registry, _mcp_host) =
+        build_core_tool_registry_with_kanban_identity_and_model_and_base_dir_with_host(
+            skills_roots,
+            profile_home,
+            secrets,
+            kanban_identity,
+            turn_model,
+            base_dir,
+        )?;
+    Ok(registry)
+}
+
+/// [`build_core_tool_registry_with_kanban_identity_and_model_and_base_dir`]
+/// plus the registry's D7c MCP server-request host (`Some`
+/// exactly when the profile configures at least one MCP
+/// server), for turn runners that own prompt surfaces: bind it
+/// with [`DenyPromptRegistry::with_mcp_host`] and a
+/// [`turn_mcp_binding`] around each `mcp__*` dispatch.
+pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir_with_host(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    turn_model: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
     let grant = match kanban_identity {
         Some(identity) => KanbanToolGrant::Worker(identity),
         None => KanbanToolGrant::Orchestrator,
     };
-    // The D7c MCP host handle is dropped on this public path:
-    // the registered delegator starts unbound and declines
-    // fail-closed until a turn runner that owns prompt
-    // surfaces binds it (the shared turn runner returns the
-    // handle internally; see `run_common_turn`).
-    let (registry, _mcp_host) = build_core_tool_registry_with_grant(
+    build_core_tool_registry_with_grant(
         skills_roots,
         profile_home,
         secrets,
         grant,
         turn_model,
         base_dir,
-    )?;
-    Ok(registry)
+    )
 }
 
 /// How a turn's `kanban_*` tools are registered.
@@ -9873,18 +9974,18 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // form surface, so elicitation takes upstream's consent
     // fallback), and the aux sampling route for this profile.
     let gate_registry = if let Some(host) = &mcp_host {
-        let mut binding = mcp_requests::TurnMcpBinding::capture(cancel.clone());
-        if let Some(gate) = &chat_gate_for_mcp {
-            binding = binding.with_consent_prompt(Arc::new(
-                mcp_requests::ChatGateConsentPrompt::new(gate.clone()),
-            ));
-        }
-        binding = binding.with_sampler(Arc::new(AuxMcpSampler {
-            profile_home: profile_home.to_path_buf(),
-            secrets: secrets.clone(),
-            fallback_model: Some(model.clone()),
-            config: profile_config_value_with_secrets_at(profile_home, secrets),
-        }));
+        let consent_prompt: Option<Arc<dyn hermes_security::ApprovalPrompt>> =
+            chat_gate_for_mcp.as_ref().map(|gate| {
+                Arc::new(mcp_requests::ChatGateConsentPrompt::new(gate.clone()))
+                    as Arc<dyn hermes_security::ApprovalPrompt>
+            });
+        let binding = turn_mcp_binding(
+            cancel.clone(),
+            consent_prompt,
+            profile_home,
+            secrets,
+            Some(model.clone()),
+        );
         gate_registry.with_mcp_host(host.clone(), binding)
     } else {
         gate_registry
@@ -10960,6 +11061,37 @@ mod tests {
             "lazy HTTP placeholder registered: {names:?}"
         );
         assert!(names.contains(&"web_extract".to_owned()), "{names:?}");
+    }
+
+    #[test]
+    fn mcp_host_returned_by_public_builder_when_servers_configured() {
+        // D7c host threading: the public with-host builder yields
+        // the delegator host exactly when the profile configures
+        // at least one MCP server (an HTTP entry registers its
+        // lazy placeholder with no spawn or network activity, so
+        // host construction stays observable without a server),
+        // and `None` when no server is configured.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "mcp_servers:\n  notion:\n    url: https://example.invalid/mcp\n",
+        )
+        .expect("seed config");
+        let (_registry, host) =
+            build_core_tool_registry_with_host(&[], dir.path(), None).expect("registry builds");
+        let host = host.expect("configured MCP server must yield a host");
+        assert!(
+            host.snapshot().is_none(),
+            "a fresh host starts unbound until a turn runner binds it"
+        );
+
+        let empty = tempfile::tempdir().expect("tempdir");
+        let (_registry, host) =
+            build_core_tool_registry_with_host(&[], empty.path(), None).expect("registry builds");
+        assert!(
+            host.is_none(),
+            "no MCP servers configured must yield no host"
+        );
     }
 
     #[tokio::test]

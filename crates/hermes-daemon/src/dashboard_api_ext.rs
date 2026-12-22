@@ -1613,6 +1613,7 @@ fn registry_tool_names_at(
     skills_roots: &[PathBuf],
 ) -> Result<BTreeSet<String>, String> {
     use hermes_contracts::ToolRegistry as _;
+    // MCP host binding intentionally absent: this inventory only lists tool names and never dispatches.
     let registry =
         hermes_agent::turn_factory::build_core_tool_registry(skills_roots, home, Some(secrets))
             .map_err(|e| {

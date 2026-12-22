@@ -6257,6 +6257,7 @@ fn prompt_breakdown(
     // todo_list, delegate_task, clarify) register on top of this in
     // chat and are NOT included — their schema bytes are excluded by
     // name in the notes so the total never reads as the full wire.
+    // MCP host binding intentionally absent: this surface only reads definitions for prompt-budget accounting, so no turn runs here.
     let registry = hermes_agent::turn_factory::build_core_tool_registry(roots, home, None)?;
     let definitions = registry.definitions();
     let tool_names: Vec<String> = definitions
