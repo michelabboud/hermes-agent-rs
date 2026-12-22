@@ -217,10 +217,16 @@ fn query_home(state: &DashboardState, uri: &axum::http::Uri) -> ApiResult<PathBu
 // ---- .env helpers (profile's own file) ------------------------------------
 
 fn read_env_map(home: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
     let Ok(text) = std::fs::read_to_string(env_path_of(home)) else {
-        return out;
+        return BTreeMap::new();
     };
+    parse_env_text(&text)
+}
+
+/// Parse `.env` text with the same rules as [`read_env_map`]; strict
+/// readers load the bytes themselves so only `NotFound` reads as empty.
+fn parse_env_text(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -250,16 +256,6 @@ fn env_value(home: &Path, name: &str) -> String {
         return v.clone();
     }
     std::env::var(name).unwrap_or_default()
-}
-
-fn set_env_value(home: &Path, key: &str, value: &str) -> ApiResult<()> {
-    let mut map = read_env_map(home);
-    map.insert(key.to_owned(), value.to_owned());
-    let mut text = String::new();
-    for (k, v) in &map {
-        text.push_str(&format!("{k}={v}\n"));
-    }
-    atomic_write(&env_path_of(home), text.as_bytes())
 }
 
 // ---- MCP servers ------------------------------------------------------------
@@ -631,31 +627,70 @@ pub async fn add_mcp_server(
         Ok(v) => v,
         Err(e) => return e,
     };
-    // Duplicate check and persist under one config rewrite.
-    let existing = match read_config(&home) {
-        Ok(c) => mcp_servers_of(&c),
+    // Bearer validation before the guard: the token must be a single
+    // line, and it is never echoed back in an error.
+    let bearer_token = match bearer_token {
+        Some(token) => {
+            let normalized = strip_bearer_prefix(&token);
+            if normalized.contains(['\r', '\n', '\0']) {
+                return bad("Bearer token must be a single-line string");
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    // Duplicate check and persist under one guard: the journaled pair
+    // publishes `.env` and `config.yaml` together or neither does, so a
+    // blocked recovery can never leave a half-applied bearer behind.
+    let lock = match lock_profile_config(&home) {
+        Ok(lock) => lock,
         Err(e) => return e,
     };
-    if existing.contains_key(&name) {
+    let mut config = match read_config(&home) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if mcp_servers_of(&config).contains_key(&name) {
         return err(
             StatusCode::CONFLICT,
             format!("Server '{name}' already exists"),
         );
     }
-    if let Some(token) = &bearer_token {
-        let normalized = strip_bearer_prefix(token);
-        if let Err(e) = set_env_value(&home, &mcp_env_key_for_server(&name), &normalized) {
+    section_mut(&mut config, "mcp_servers").insert(name.clone(), server_config.clone());
+    let Some(normalized) = bearer_token else {
+        if let Err(e) = write_config_locked(&home, &config) {
             return e;
         }
+        return Json(mcp_summary(&name, &server_config, None)).into_response();
+    };
+    let env_path = env_path_of(&home);
+    let config_path = config_path_of(&home);
+    let env_before = match std::fs::read_to_string(&env_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return server_err(format!(".env read: {e}")),
+    };
+    let mut env = parse_env_text(&env_before);
+    env.insert(mcp_env_key_for_server(&name), normalized);
+    let mut env_text = String::new();
+    for (key, value) in &env {
+        env_text.push_str(&format!("{key}={value}\n"));
     }
-    let cfg_value = server_config.clone();
-    let written = mutate_config(&home, |config| {
-        section_mut(config, "mcp_servers").insert(name.clone(), server_config);
-    });
-    if let Err(e) = written {
-        return e;
+    let yaml_text = match hermes_yaml::emit_yaml(&Value::Object(config)) {
+        Ok(text) => text,
+        Err(e) => return server_err(format!("config.yaml emit: {e}")),
+    };
+    let env_mode = hermes_config::config_mode_for_write(&env_path);
+    let config_mode = hermes_config::config_mode_for_write(&config_path);
+    if let Err(e) = lock.publish_aux_pair_with_modes(
+        env_text.as_bytes(),
+        yaml_text.as_bytes(),
+        env_mode,
+        config_mode,
+    ) {
+        return server_err(e.to_string());
     }
-    Json(mcp_summary(&name, &cfg_value, None)).into_response()
+    Json(mcp_summary(&name, &server_config, None)).into_response()
 }
 
 pub async fn replace_mcp_servers(
@@ -7392,6 +7427,69 @@ mod tests {
         )
         .await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_create_bearer_keeps_env_when_recovery_fails() {
+        // A blocked journal recovery must fail before either file moves:
+        // the bearer must not land in `.env` while `config.yaml` stays
+        // untouched.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        let yaml_before = "model: m\n";
+        let env_before = "EXISTING=keep\n";
+        std::fs::write(home.join("config.yaml"), yaml_before).expect("seed config");
+        std::fs::write(home.join(".env"), env_before).expect("seed env");
+        // A directory where the journal stages its manifest replacement
+        // makes recovery cleanup fail.
+        std::fs::create_dir(home.join(hermes_config::AUX_MANIFEST_TEMP)).expect("blocker");
+        let fixture = json!({
+            "name": "remote",
+            "url": "https://mcp.example.com/sse",
+            "auth": "header",
+            "bearer_token": "Bearer fixture-token-value",
+        });
+        let blocked = add_mcp_server(
+            State(state.clone()),
+            uri("/api/mcp/servers"),
+            Json(fixture.clone()),
+        )
+        .await;
+        assert_eq!(blocked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("config bytes"),
+            yaml_before.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("env bytes"),
+            env_before.as_bytes()
+        );
+
+        // Recovery unblocked: the same create publishes the journaled
+        // pair, interpolates the env key, and never echoes the token.
+        std::fs::remove_dir(home.join(hermes_config::AUX_MANIFEST_TEMP)).expect("unblock");
+        let created_resp =
+            add_mcp_server(State(state.clone()), uri("/api/mcp/servers"), Json(fixture)).await;
+        assert_eq!(created_resp.status(), StatusCode::OK);
+        let created = body_json(created_resp).await;
+        assert_eq!(created["name"], "remote");
+        assert_eq!(created["auth"], "header");
+        assert!(
+            !created.to_string().contains("fixture-token-value"),
+            "token leaked in response: {created}"
+        );
+        let env_text = std::fs::read_to_string(home.join(".env")).expect(".env written");
+        assert!(
+            env_text.contains("MCP_REMOTE_API_KEY=fixture-token-value"),
+            "{env_text}"
+        );
+        let cfg_text = std::fs::read_to_string(home.join("config.yaml")).expect("config");
+        assert!(cfg_text.contains("${MCP_REMOTE_API_KEY}"), "{cfg_text}");
+        assert!(
+            !cfg_text.contains("fixture-token-value"),
+            "secret leaked into config: {cfg_text}"
+        );
     }
 
     #[tokio::test]
