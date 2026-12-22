@@ -124,17 +124,24 @@ impl Default for DiscordRouting {
 /// Discord implementation of the F3a contract.
 pub struct DiscordAdapter {
     config: DiscordConfig,
-    routing: DiscordRouting,
+    // Shared with the live-gateway task so routing edits apply to
+    // in-flight dispatch without restarting the shard.
+    routing: Arc<StdMutex<DiscordRouting>>,
     transport: Arc<dyn RestTransport>,
     // std mutex: only ever held for synchronous bucket bookkeeping,
     // never across an await (see transport::request_paced).
     pacer: StdMutex<BucketPacer>,
     dedup: Mutex<DedupSet>,
     closed: AtomicBool,
-    inbox_tx: Mutex<Option<mpsc::Sender<InboundMessage>>>,
+    // Shared with the live-gateway task so a Failed gateway can close
+    // the intake it feeds.
+    inbox_tx: Arc<Mutex<Option<mpsc::Sender<InboundMessage>>>>,
     inbox_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
-    event_tx: Mutex<Option<mpsc::Sender<Event>>>,
+    event_tx: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
     event_rx: Mutex<Option<mpsc::Receiver<Event>>>,
+    /// Attached live gateway, if any (`live-gateway` feature only).
+    #[cfg(feature = "live-gateway")]
+    live: StdMutex<Option<Arc<crate::live::GatewayRuntime>>>,
 }
 
 impl DiscordAdapter {
@@ -145,22 +152,116 @@ impl DiscordAdapter {
         let dedup = DedupSet::new(config.dedup_capacity);
         Self {
             config,
-            routing: DiscordRouting::default(),
+            routing: Arc::new(StdMutex::new(DiscordRouting::default())),
             transport,
             pacer: StdMutex::new(BucketPacer::new()),
             dedup: Mutex::new(dedup),
             closed: AtomicBool::new(false),
-            inbox_tx: Mutex::new(Some(tx)),
+            inbox_tx: Arc::new(Mutex::new(Some(tx))),
             inbox_rx: Mutex::new(Some(rx)),
-            event_tx: Mutex::new(Some(event_tx)),
+            event_tx: Arc::new(Mutex::new(Some(event_tx))),
             event_rx: Mutex::new(Some(event_rx)),
+            #[cfg(feature = "live-gateway")]
+            live: StdMutex::new(None),
         }
     }
 
     /// Replace the routing policy used by [`Self::ingest_message`].
-    pub fn with_routing(mut self, routing: DiscordRouting) -> Self {
-        self.routing = routing;
+    /// The live-gateway task shares the policy, so edits apply to
+    /// in-flight dispatch without restarting the shard.
+    pub fn with_routing(self, routing: DiscordRouting) -> Self {
+        *self
+            .routing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = routing;
         self
+    }
+
+    /// Attach a live gateway shard and start its single reader task
+    /// under the lifecycle lock. A second call while the first task
+    /// still runs keeps the first task (one sender, one task). The
+    /// runner waits up to 30 seconds for READY naming
+    /// [`DiscordGateway::account_id`](crate::live::DiscordGateway::account_id).
+    /// Attach a live gateway shard and start its single reader task
+    /// under the lifecycle lock. A second call while the first task
+    /// still runs keeps the first task (one sender, one task). The
+    /// runner waits up to 30 seconds for READY naming
+    /// [`DiscordGateway::account_id`](crate::live::DiscordGateway::account_id).
+    #[cfg(feature = "live-gateway")]
+    pub fn with_gateway(self, gateway: crate::live::DiscordGateway) -> Self {
+        let connector = crate::live::twilight_connector(
+            gateway.token.clone(),
+            &gateway.allowed_users,
+            &gateway.allowed_roles,
+        );
+        self.with_gateway_impl(
+            gateway,
+            connector,
+            crate::live::GatewayRetryConfig::default(),
+        )
+    }
+
+    /// Attach a live gateway with an injected event source connector
+    /// and retry tuning (tests). Production callers use
+    /// [`Self::with_gateway`].
+    #[cfg(feature = "live-gateway")]
+    pub(crate) fn with_gateway_impl(
+        self,
+        gateway: crate::live::DiscordGateway,
+        connector: Arc<dyn crate::live::GatewayConnector>,
+        retry: crate::live::GatewayRetryConfig,
+    ) -> Self {
+        use crate::live::{GatewayRuntime, run_gateway};
+        use tokio::sync::watch;
+
+        let already_running = self
+            .live
+            .lock()
+            .map(|live| live.as_ref().is_some_and(|runtime| !runtime.task_done()))
+            .unwrap_or(false);
+        if already_running {
+            return self;
+        }
+        let (state_tx, _state_rx) = watch::channel(hermes_gateway::messaging::LiveState::Starting);
+        let runtime = Arc::new(GatewayRuntime::new(
+            gateway,
+            connector,
+            retry,
+            Arc::clone(&self.transport),
+            self.config.bot_user_id.clone(),
+            Arc::clone(&self.routing),
+            Arc::clone(&self.inbox_tx),
+            Arc::clone(&self.event_tx),
+            state_tx,
+        ));
+        let task = tokio::spawn(run_gateway(Arc::clone(&runtime)));
+        runtime.set_task(task);
+        if let Ok(mut live) = self.live.lock() {
+            *live = Some(runtime);
+        }
+        self
+    }
+
+    /// Public handle to the attached live gateway, if any.
+    #[cfg(feature = "live-gateway")]
+    pub fn gateway_handle(&self) -> Option<crate::live::GatewayHandle> {
+        self.live.lock().ok().and_then(|live| {
+            live.as_ref()
+                .map(|runtime| crate::live::GatewayHandle::new(Arc::clone(runtime)))
+        })
+    }
+
+    /// Stop network intake: abort the reader task and mark the
+    /// gateway Closed (a Failed diagnostic survives). Receivers stay
+    /// open so queued events still drain; [`PlatformAdapter::shutdown`]
+    /// closes them afterwards.
+    #[cfg(feature = "live-gateway")]
+    pub fn quiesce(&self) {
+        if let Ok(live) = self.live.lock() {
+            if let Some(runtime) = live.as_ref() {
+                runtime.begin_stop();
+            }
+        }
     }
 
     /// Build an adapter with the production reqwest transport for
@@ -281,6 +382,32 @@ impl DiscordAdapter {
         parent: Option<&str>,
         known_thread: bool,
     ) -> Result<Option<Event>, AdapterError> {
+        let routing = self
+            .routing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Self::ingest_with(
+            &routing,
+            self.config.bot_user_id.as_deref(),
+            value,
+            parent,
+            known_thread,
+        )
+        .await
+    }
+
+    /// Admission and normalization core behind [`DiscordAdapter::ingest_message`],
+    /// shared with the live-gateway task so shard dispatch runs the exact
+    /// D1 routing (same mentions, channel lists, thread mapping). Like
+    /// the method, it only normalizes: no enqueue, no HTTP calls.
+    pub(crate) async fn ingest_with(
+        routing: &DiscordRouting,
+        bot_id: Option<&str>,
+        value: &Value,
+        parent: Option<&str>,
+        known_thread: bool,
+    ) -> Result<Option<Event>, AdapterError> {
         if let Some(kind) = value.get("type").and_then(Value::as_u64)
             && kind != 0
             && kind != 19
@@ -291,7 +418,6 @@ impl DiscordAdapter {
         let object = value
             .as_object()
             .ok_or_else(|| malformed("inbound payload is not a JSON object"))?;
-        let bot_id = self.config.bot_user_id.as_deref();
         let mut msg = normalize_inbound_value(value, bot_id)?;
         if bot_id.is_some_and(|bot| msg.user_id == bot) {
             return Ok(None); // self-authored: dropped even if allowed
@@ -319,7 +445,7 @@ impl DiscordAdapter {
             None => {
                 // Absence of guild: DM. DMs bypass the mention gate
                 // unless disabled; guild channel lists do not apply.
-                if self.routing.disable_dms {
+                if routing.disable_dms {
                     return Ok(None);
                 }
                 Route {
@@ -352,25 +478,24 @@ impl DiscordAdapter {
                     list.iter()
                         .any(|entry| entry == "*" || keys.iter().any(|key| key == entry))
                 };
-                if list_matches(&self.routing.ignored_channels) {
+                if list_matches(&routing.ignored_channels) {
                     return Ok(None);
                 }
-                if !self.routing.allowed_channels.is_empty()
-                    && !list_matches(&self.routing.allowed_channels)
+                if !routing.allowed_channels.is_empty() && !list_matches(&routing.allowed_channels)
                 {
                     return Ok(None);
                 }
-                let free = list_matches(&self.routing.free_response_channels);
+                let free = list_matches(&routing.free_response_channels);
                 let explicit_tag = bot_id.is_some_and(|bot| {
                     raw_content.contains(&format!("<@{bot}>"))
                         || raw_content.contains(&format!("<@!{bot}>"))
                 });
-                let addressed = if known_thread && self.routing.thread_require_mention {
-                    !self.routing.require_mention || explicit_tag || free
+                let addressed = if known_thread && routing.thread_require_mention {
+                    !routing.require_mention || explicit_tag || free
                 } else if known_thread {
                     true
                 } else {
-                    !self.routing.require_mention || explicit_tag || free
+                    !routing.require_mention || explicit_tag || free
                 };
                 if !addressed {
                     return Ok(None);
@@ -790,11 +915,18 @@ impl PlatformAdapter for DiscordAdapter {
     /// accepted ids join the shared bounded dedup set (replays are
     /// then dropped at poll time); unaccepted deliveries stay
     /// claimable so a redelivery can be polled again. Nothing is
-    /// recorded on enqueue.
+    /// recorded on enqueue. Accepted ids also advance the live
+    /// gateway's recovery cursor, retained across reconnects for D7.
     async fn settled(&self, event_id: &str, accepted: bool) {
         if accepted && !event_id.is_empty() {
             let mut dedup = self.dedup.lock().await;
             dedup.claim(event_id);
+            #[cfg(feature = "live-gateway")]
+            if let Ok(live) = self.live.lock() {
+                if let Some(runtime) = live.as_ref() {
+                    runtime.record_settled(event_id);
+                }
+            }
         }
     }
 
@@ -1011,6 +1143,14 @@ impl PlatformAdapter for DiscordAdapter {
 
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Stop the live reader first so it cannot recreate intake
+        // senders or tasks while receivers drain.
+        #[cfg(feature = "live-gateway")]
+        if let Ok(live) = self.live.lock() {
+            if let Some(runtime) = live.as_ref() {
+                runtime.begin_stop();
+            }
+        }
         // Dropping the stored senders lets next_inbound/next_event
         // drain queued messages and then observe closure as None.
         let mut guard = self.inbox_tx.lock().await;
