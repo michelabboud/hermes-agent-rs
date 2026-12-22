@@ -81,6 +81,8 @@ mod meta;
 mod openrouter;
 pub(crate) mod xai;
 
+use self::xai::XaiStorageConfig;
+
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
@@ -420,6 +422,9 @@ pub struct ImageGenToolConfig {
     /// refusal, never a direct-key fallback). Set through
     /// [`ImageGenToolConfig::with_nous_managed`].
     pub nous: Option<NousManagedConfig>,
+    /// Resolved xAI Imagine public-storage opt-in
+    /// (`image_gen.xai.storage`); default disabled (privacy).
+    pub xai_storage: XaiStorageConfig,
 }
 
 impl ImageGenToolConfig {
@@ -440,6 +445,7 @@ impl ImageGenToolConfig {
             max_polls: FAL_MAX_POLLS,
             dns_resolver: None,
             nous: None,
+            xai_storage: XaiStorageConfig::default(),
         }
     }
 
@@ -2334,6 +2340,7 @@ mod tests {
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
             nous: None,
+            xai_storage: XaiStorageConfig::default(),
         }
     }
 
@@ -3393,6 +3400,7 @@ mod tests {
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
             nous: None,
+            xai_storage: XaiStorageConfig::default(),
         };
         let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
             .await

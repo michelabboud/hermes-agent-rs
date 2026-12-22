@@ -6014,6 +6014,9 @@ fn image_gen_config(
         Some(selection) if use_gateway && selection == "fal" => Some("nous".to_string()),
         selection => selection.or_else(|| use_gateway.then(|| "nous".to_string())),
     };
+    // xAI public storage (F7b): opt-in only (`image_gen.xai.storage`),
+    // privacy default off inside the resolver.
+    tool_config.xai_storage = hermes_tools::read_xai_imagine_storage_config(config, "image_gen");
     tool_config
 }
 
@@ -15866,6 +15869,38 @@ fallback_providers:
         let secrets = secrets_with(&[], dir.path());
         let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport);
         assert!(!cfg.providers.contains_key("xai"));
+    }
+
+    #[test]
+    fn xai_storage_image_gen_resolves_from_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport: std::sync::Arc<dyn hermes_media::HttpTransport> =
+            std::sync::Arc::new(hermes_media::ReqwestTransport::new());
+
+        // `image_gen.xai.storage` opt-in lands in the tool config
+        // (privacy default off inside the resolver).
+        let secrets = secrets_with(&[("XAI_API_KEY", "xai-key")], dir.path());
+        let config = serde_json::json!({
+            "image_gen": {
+                "xai": {"storage": {
+                    "enabled": true, "public_url": false, "expires_after": 7200
+                }}
+            }
+        });
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport.clone());
+        assert_eq!(
+            cfg.xai_storage,
+            hermes_tools::XaiStorageConfig {
+                enabled: true,
+                public_url: false,
+                expires_after: Some(7200),
+            }
+        );
+
+        // No storage section keeps the disabled privacy default.
+        let cfg = image_gen_config(dir.path(), None, Some(&secrets), transport);
+        assert_eq!(cfg.xai_storage, hermes_tools::XaiStorageConfig::default());
+        assert!(!cfg.xai_storage.enabled);
     }
 
     #[test]

@@ -175,6 +175,15 @@ pub(crate) async fn ensure_xai_storage_first_use_notice(
             file.write_all(text.as_bytes())
                 .await
                 .map_err(|error| format!("could not write xAI storage notice: {error}"))?;
+            // Flush + sync before returning: without this the write can
+            // still be buffered when callers proceed, leaving an empty
+            // notice file that the AlreadyExists branch never rewrites.
+            file.flush()
+                .await
+                .map_err(|error| format!("could not write xAI storage notice: {error}"))?;
+            file.sync_all()
+                .await
+                .map_err(|error| format!("could not write xAI storage notice: {error}"))?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -518,7 +527,7 @@ pub(super) async fn generate_xai(
     // Public storage is opt-in (plan decision F): with the default
     // config this sends nothing. The first opted-in send leaves
     // the one-time public-storage notice in the profile.
-    let storage_config = XaiStorageConfig::default();
+    let storage_config = config.xai_storage;
     if storage_config.enabled
         && let Err(message) =
             ensure_xai_storage_first_use_notice(&config.profile_home, "image_gen").await
@@ -720,6 +729,8 @@ mod tests {
         ImageGenToolConfig, ProviderEndpoint, encode_base64, image_generate_handler,
     };
 
+    use super::XaiStorageConfig;
+
     struct ScriptedTransport {
         responses: StdMutex<VecDeque<HttpResponse>>,
         requests: Arc<StdMutex<Vec<HttpRequest>>>,
@@ -819,6 +830,7 @@ mod tests {
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
             nous: None,
+            xai_storage: XaiStorageConfig::default(),
         }
     }
 
@@ -1116,5 +1128,66 @@ mod tests {
             "public_url wins over b64 and ephemeral url"
         );
         assert_no_bearer(&captured[1]);
+    }
+
+    #[tokio::test]
+    async fn xai_storage_image_options_reach_wire_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Opted-in config: `storage_options` rides the wire with
+        // the configured public-url flag and TTL, filename in the
+        // upstream shape, and the first-use notice lands.
+        let fake = ScriptedTransport::new(vec![json_resp(
+            200,
+            json!({"data": [{"b64_json": encode_base64(&png_bytes())}]}),
+        )]);
+        let mut cfg = xai_config(fake.clone(), dir.path(), None);
+        cfg.xai_storage = XaiStorageConfig {
+            enabled: true,
+            public_url: true,
+            expires_after: Some(3600),
+        };
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "xai", "{out}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let body = json_body(&captured[0]).clone();
+        let opts = &body["storage_options"];
+        assert_eq!(opts["public_url"], true, "{body}");
+        assert_eq!(opts["expires_after"], 3600, "{body}");
+        let filename = opts["filename"].as_str().expect("filename");
+        assert!(filename.starts_with("hermes-xai-image-"), "{filename}");
+        assert!(filename.ends_with(".png"), "{filename}");
+        let notice_text = std::fs::read_to_string(dir.path().join(".xai-storage-notice"))
+            .expect("first-use notice written");
+        assert!(notice_text.contains("image_gen"), "{notice_text}");
+        assert!(notice_text.contains("public URL"), "{notice_text}");
+        assert!(notice_text.contains("billed"), "{notice_text}");
+
+        // Default config: nothing sent and no notice (privacy
+        // default stays disabled until explicitly opted in).
+        let bare = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![json_resp(
+            200,
+            json!({"data": [{"b64_json": encode_base64(&png_bytes())}]}),
+        )]);
+        let cfg = xai_config(fake.clone(), bare.path(), None);
+        assert_eq!(cfg.xai_storage, XaiStorageConfig::default());
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        let body = json_body(&fake.captured()[0]).clone();
+        assert!(
+            body.get("storage_options").is_none(),
+            "public storage is opt-in, never sent by default: {body}"
+        );
+        assert!(
+            !bare.path().join(".xai-storage-notice").exists(),
+            "no first-use notice without opt-in"
+        );
     }
 }

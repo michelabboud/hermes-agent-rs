@@ -978,6 +978,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
+    use crate::image_generate::xai::XaiStorageConfig;
     use crate::image_generate::{
         ImageGenToolConfig, ProviderEndpoint, encode_base64, image_generate_handler,
     };
@@ -1075,6 +1076,7 @@ mod tests {
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
             nous: None,
+            xai_storage: XaiStorageConfig::default(),
         }
     }
 
