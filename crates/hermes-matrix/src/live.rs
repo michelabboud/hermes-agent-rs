@@ -49,6 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+pub mod catch_up;
 pub mod sync;
 
 pub use sync::ENCRYPTED_ROOM_DIAGNOSTIC;
@@ -85,8 +86,14 @@ pub enum LiveConnectError {
 /// persistence; M2 only carries the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixLive {
-    /// Profile-owned checkpoint path (M5).
+    /// Profile-owned checkpoint path (M5). Empty means unconfigured:
+    /// no checkpoint is loaded or persisted and the loop behaves as
+    /// in M2.
     pub checkpoint: PathBuf,
+    /// Profile home the checkpoint is confined to via
+    /// `validate_state_path` (M5). Empty (or a checkpoint outside
+    /// it) starts clean.
+    pub profile_home: PathBuf,
     /// Catch-up window in seconds, 0–86400 (M5; default 0).
     pub catch_up_window_seconds: u32,
     /// Inbound media cap in bytes (M4; minimum 1).
@@ -99,6 +106,7 @@ impl Default for MatrixLive {
     fn default() -> Self {
         Self {
             checkpoint: PathBuf::new(),
+            profile_home: PathBuf::new(),
             catch_up_window_seconds: 0,
             max_media_bytes: 100 * 1024 * 1024,
             reactions: true,
@@ -123,8 +131,17 @@ pub struct LiveMatrixClient {
     strict_room_state: bool,
     /// Joined rooms tracked by the sync loop (member counts, encryption).
     room_state: StdMutex<HashMap<String, sync::RoomState>>,
+    /// Rooms whose resume-sync timeline was `limited`: the server
+    /// reports a gap catch-up does not recover (M5 gap diagnostic).
+    catch_up_gaps: StdMutex<Vec<String>>,
     /// Current sync-loop lifecycle status.
     sync_status: StdMutex<SyncLoopStatus>,
+    /// Profile-owned checkpoint path (M5; empty = unconfigured).
+    checkpoint: PathBuf,
+    /// Profile home the checkpoint is confined to (M5).
+    profile_home: PathBuf,
+    /// Catch-up window in seconds, clamped to 0–86400 (M5).
+    catch_up_window_seconds: u32,
 }
 
 impl std::fmt::Debug for LiveMatrixClient {
@@ -191,7 +208,11 @@ impl LiveMatrixClient {
             txn_counter: AtomicU64::new(1),
             strict_room_state: false,
             room_state: StdMutex::new(HashMap::new()),
+            catch_up_gaps: StdMutex::new(Vec::new()),
             sync_status: StdMutex::new(SyncLoopStatus::Unsupported),
+            checkpoint: PathBuf::new(),
+            profile_home: PathBuf::new(),
+            catch_up_window_seconds: 0,
         })
     }
 
@@ -204,7 +225,7 @@ impl LiveMatrixClient {
         homeserver_url: &str,
         access_token: &str,
         user: &str,
-        _opts: MatrixLive,
+        opts: MatrixLive,
     ) -> Result<Self, LiveConnectError> {
         let homeserver_url = validate_setup_homeserver(homeserver_url)
             .map_err(|_| LiveConnectError::InvalidHomeserver(homeserver_url.to_owned()))?;
@@ -226,7 +247,11 @@ impl LiveMatrixClient {
             txn_counter: AtomicU64::new(1),
             strict_room_state: true,
             room_state: StdMutex::new(HashMap::new()),
+            catch_up_gaps: StdMutex::new(Vec::new()),
             sync_status: StdMutex::new(SyncLoopStatus::Idle),
+            checkpoint: opts.checkpoint,
+            profile_home: opts.profile_home,
+            catch_up_window_seconds: catch_up::clamp_catch_up_window(opts.catch_up_window_seconds),
         })
     }
 
@@ -261,6 +286,23 @@ impl LiveMatrixClient {
             Err(MatrixClientError::Unavailable(
                 ENCRYPTED_ROOM_DIAGNOSTIC.to_owned(),
             ))
+        }
+    }
+
+    /// Rooms whose latest resume-sync timeline was `limited`: the
+    /// server reports a gap catch-up does not recover. Empty when no
+    /// resume ran or no timeline was limited.
+    pub fn catch_up_gap_rooms(&self) -> Vec<String> {
+        self.catch_up_gaps
+            .lock()
+            .map(|gaps| gaps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Record the gap rooms from the latest resume sync (M5).
+    pub(crate) fn set_catch_up_gaps(&self, rooms: Vec<String>) {
+        if let Ok(mut gaps) = self.catch_up_gaps.lock() {
+            *gaps = rooms;
         }
     }
 
