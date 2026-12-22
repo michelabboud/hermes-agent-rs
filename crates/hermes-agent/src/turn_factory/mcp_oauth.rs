@@ -37,8 +37,14 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use hermes_media::transport::PinnedResolutions;
-use hermes_media::{HttpBody, HttpRequest, HttpTransport};
+/// HTTP wire types re-exported for the dashboard OAuth routes
+/// (plan 08 D5b): hermes-daemon has no direct hermes-media
+/// dependency, so the production transport construction and
+/// the dashboard test fakes build against these paths.
+pub use hermes_media::transport::PinnedResolutions;
+pub use hermes_media::{
+    HttpBody, HttpRequest, HttpResponse, HttpTransport, MediaError, ReqwestTransport,
+};
 use hermes_providers::oauth_pkce::{PkceConfig, SecretString};
 use serde_json::{Map, Value};
 
@@ -48,23 +54,23 @@ use serde_json::{Map, Value};
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 pub(crate) mod discovery;
-pub(crate) mod flow;
+pub mod flow;
 pub(crate) mod storage;
 #[allow(unused_imports)]
 pub(crate) use discovery::{OAuthMetadata, discover_oauth};
 #[allow(unused_imports)]
-pub(crate) use flow::McpOAuthFlows;
+pub use flow::McpOAuthFlows;
 
 /// DNS resolution seam for discovery pinning: host name in,
 /// resolved addresses out (error text on failure). Production
 /// uses [`system_host_resolver`]; tests inject fixed answers so
 /// the pinning rules run fully offline.
-pub(crate) type HostResolver = dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>>
+pub type HostResolver = dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send>>
     + Send
     + Sync;
 
 /// System-DNS resolver for [`HostResolver`] seams.
-pub(crate) fn system_host_resolver() -> Arc<HostResolver> {
+pub fn system_host_resolver() -> Arc<HostResolver> {
     Arc::new(|host: String| {
         Box::pin(async move {
             match tokio::net::lookup_host((host.as_str(), 443u16)).await {

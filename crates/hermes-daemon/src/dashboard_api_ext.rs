@@ -24,8 +24,9 @@
 //! run the same manifest validation, tree hashing, install sidecar, and
 //! atomic publish; update/update-all re-stage from the recorded source.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
 use axum::extract::{Path as AxPath, State};
@@ -35,6 +36,9 @@ use serde_json::{Map, Value, json};
 
 use crate::dashboard_api::{DashboardState, iso_from_unix, parse_query, profile_home};
 use crate::dashboard_api_models::lock_profile_config;
+use hermes_agent::turn_factory::mcp_oauth::{
+    McpOAuthFlows, ReqwestTransport, system_host_resolver,
+};
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -919,10 +923,312 @@ pub async fn test_mcp_server(
     .into_response()
 }
 
+/// Process-wide MCP OAuth flow service (plan 08 D5a) shared
+/// by all four dashboard routes: one instance keyed by
+/// (profile home, flow id), built once with the production
+/// HTTP wire and system DNS pinning.
+fn oauth_flows() -> Arc<McpOAuthFlows> {
+    static FLOWS: OnceLock<Arc<McpOAuthFlows>> = OnceLock::new();
+    FLOWS
+        .get_or_init(|| {
+            Arc::new(McpOAuthFlows::new(
+                Arc::new(ReqwestTransport::new()),
+                system_host_resolver(),
+            ))
+        })
+        .clone()
+}
+
+/// Cap on simultaneously live dashboard OAuth flows
+/// (upstream `_MAX_PENDING_MCP_OAUTH_FLOWS`).
+const MAX_PENDING_MCP_OAUTH_FLOWS: usize = 8;
+
+/// One dashboard-started flow's callback identity: the
+/// owning profile and server from the start snapshot, plus
+/// the CSRF state parsed out of its authorization URL
+/// (never rendered to any client; the callback uses it to
+/// tell an unknown callback (404) from a duplicate one
+/// (409), which the shared service's errors alone cannot
+/// distinguish).
+struct TrackedFlow {
+    profile: PathBuf,
+    server_name: String,
+    state: String,
+}
+
+fn tracked_flows() -> &'static Mutex<HashMap<String, TrackedFlow>> {
+    static TRACKED: OnceLock<Mutex<HashMap<String, TrackedFlow>>> = OnceLock::new();
+    TRACKED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_tracked<R>(f: impl FnOnce(&mut HashMap<String, TrackedFlow>) -> R) -> R {
+    let mut map = tracked_flows()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut map)
+}
+
+/// Drop tracked flows the shared service no longer reports
+/// as `authorization_required` (settled, cancelled, or
+/// expired), so the live-flow cap counts only real pending
+/// authorizations. Daemon-side counting: the service has no
+/// live-count surface, and its per-server single-flight
+/// rule stays the source of truth for overlap.
+fn prune_tracked_flows(flows: &McpOAuthFlows) {
+    let entries: Vec<(String, PathBuf)> = with_tracked(|map| {
+        map.iter()
+            .map(|(id, tracked)| (id.clone(), tracked.profile.clone()))
+            .collect()
+    });
+    for (flow_id, profile) in entries {
+        let live = matches!(
+            flows.status(&profile, &flow_id),
+            Ok(snap) if snap.get("status").and_then(Value::as_str) == Some("authorization_required")
+        );
+        if !live {
+            with_tracked(|map| {
+                map.remove(&flow_id);
+            });
+        }
+    }
+}
+
+fn untrack_flow(flow_id: &str) {
+    with_tracked(|map| {
+        map.remove(flow_id);
+    });
+}
+
+fn tracked_flow_for_state(server_name: &str, state: &str) -> Option<String> {
+    with_tracked(|map| {
+        map.iter()
+            .find(|(_, tracked)| tracked.server_name == server_name && tracked.state == state)
+            .map(|(flow_id, _)| flow_id.clone())
+    })
+}
+
+/// Snapshot wire shaping: POST omits `tools` (upstream
+/// `snapshot()` plus the GET-only `tools` key), and an
+/// empty `discovery_error` is omitted on both (upstream
+/// adds it only when non-empty).
+fn flow_wire(snapshot: &Value, include_tools: bool) -> Value {
+    let mut out = snapshot.as_object().cloned().unwrap_or_default();
+    if !include_tools {
+        out.remove("tools");
+    }
+    if out
+        .get("discovery_error")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.is_empty())
+    {
+        out.remove("discovery_error");
+    }
+    Value::Object(out)
+}
+
+/// Percent-encode one path segment (RFC 3986 unreserved
+/// set kept verbatim), matching upstream
+/// `quote(server_name, safe='')` for the callback URL.
+fn percent_encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Percent-decode one query component (`+` is a space),
+/// mirroring `dashboard_api::url_decode`.
+fn url_decode_component(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Callback query parameters `(code, state, error, iss)`:
+/// first occurrence wins, empty values read as absent
+/// (upstream FastAPI optionals are falsy when empty).
+fn callback_params(
+    query: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let mut found: HashMap<String, String> = HashMap::new();
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        found
+            .entry(url_decode_component(key))
+            .or_insert_with(|| url_decode_component(value));
+    }
+    let take = |key: &str| found.get(key).filter(|value| !value.is_empty()).cloned();
+    (take("code"), take("state"), take("error"), take("iss"))
+}
+
+/// The `state` query value of a service authorization URL
+/// (empty when absent); recorded daemon-side at start so
+/// the callback can classify duplicates. Never rendered.
+fn authorization_state(url: &str) -> String {
+    let Some((_, query)) = url.split_once('?') else {
+        return String::new();
+    };
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=')
+            && url_decode_component(key) == "state"
+        {
+            return url_decode_component(value);
+        }
+    }
+    String::new()
+}
+
+/// Lowercase scheme of a configured URI (`None` without
+/// a `scheme://` prefix).
+fn configured_scheme(uri: &str) -> Option<String> {
+    uri.split_once("://")
+        .map(|(scheme, _)| scheme.trim().to_ascii_lowercase())
+}
+
+/// Redirect URI supplied to a dashboard start (`None`
+/// lets the service apply the server's configured
+/// `oauth.redirect_uri`, then its pinned loopback):
+/// a configured `oauth.redirect_uri` wins (upstream),
+/// unless it downgrades http under a configured trusted
+/// HTTPS dashboard origin; otherwise the callback URL is
+/// built from that trusted origin only — arbitrary
+/// forwarded or request hosts are never consulted.
+fn dashboard_redirect_uri(
+    state: &DashboardState,
+    cfg: &Value,
+    server: &str,
+) -> Result<Option<String>, Response> {
+    let configured = cfg
+        .get("oauth")
+        .and_then(Value::as_object)
+        .and_then(|oauth| oauth.get("redirect_uri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uri| !uri.is_empty());
+    let origin = state
+        .dashboard_auth()
+        .origin()
+        .map(|url| url.as_str().trim_end_matches('/').to_owned());
+    if let Some(configured) = configured {
+        if origin.is_some() && configured_scheme(configured).as_deref() == Some("http") {
+            return Err(bad(
+                "Refusing OAuth start: the server redirect_uri uses http while a trusted HTTPS dashboard origin is configured (scheme downgrade)",
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(origin) = origin {
+        if !origin.starts_with("https://") {
+            return Err(bad(
+                "Refusing OAuth start: the trusted dashboard origin is not https",
+            ));
+        }
+        return Ok(Some(format!(
+            "{origin}/api/mcp/oauth/callback/{}",
+            percent_encode_segment(server)
+        )));
+    }
+    Ok(None)
+}
+
+/// Map a shared-service start failure onto the dashboard
+/// error envelope. Known service refusals are fixed-shape
+/// templates (sanitized server name, operation and HTTP
+/// status only) and pass through; anything else is
+/// flattened and capped before it can reach a client.
+fn oauth_start_error(error: String) -> Response {
+    if error.contains("already in progress") {
+        return err(StatusCode::CONFLICT, error);
+    }
+    if error.contains("is not a configured MCP server") {
+        return err(StatusCode::NOT_FOUND, error);
+    }
+    if error.contains("no OAuth redirect URI is available") {
+        return bad(format!(
+            "{error}; configure dashboard.public_url or the server's oauth.redirect_uri or oauth.redirect_port, or use the CLI loopback login"
+        ));
+    }
+    if error.contains("not configured for OAuth")
+        || error.contains("stdio server")
+        || error.contains("invalid OAuth redirect URI")
+    {
+        return bad(error);
+    }
+    bad(flatten_detail(&error))
+}
+
+/// Static callback page (upstream bodies verbatim). Query
+/// values, upstream messages, and token text never reach
+/// this HTML.
+fn oauth_html(status: StatusCode, body: &'static str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    (status, headers, body).into_response()
+}
+
+const OAUTH_HTML_RECEIVED: &str =
+    "<h1>Authorization received</h1><p>You can close this tab and return to Hermes.</p>";
+const OAUTH_HTML_FAILED: &str = "<h1>Authorization failed</h1><p>Return to Hermes for details.</p>";
+const OAUTH_HTML_REJECTED: &str =
+    "<h1>OAuth callback rejected</h1><p>The callback was invalid or already used.</p>";
+const OAUTH_HTML_EXPIRED: &str =
+    "<h1>OAuth flow expired</h1><p>Return to Hermes and try again.</p>";
+
 pub async fn auth_mcp_server(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
     AxPath(name): AxPath<String>,
+) -> Response {
+    auth_mcp_server_with_flows(state, uri, name, oauth_flows()).await
+}
+
+async fn auth_mcp_server_with_flows(
+    state: DashboardState,
+    uri: axum::http::Uri,
+    name: String,
+    flows: Arc<McpOAuthFlows>,
 ) -> Response {
     let home = match query_home(&state, &uri) {
         Ok(h) => h,
@@ -936,6 +1242,7 @@ pub async fn auth_mcp_server(
     let Some(cfg) = servers.get(&name) else {
         return not_found(format!("Server '{name}' not found"));
     };
+    let cfg = cfg.clone();
     if cfg
         .get("url")
         .and_then(Value::as_str)
@@ -950,32 +1257,214 @@ pub async fn auth_mcp_server(
     if has_headers && cfg.get("auth").and_then(Value::as_str) != Some("oauth") {
         return bad("This server uses header/API-key auth, not OAuth");
     }
-    unavailable(
-        "MCP OAuth flows run in the Python dashboard's OAuth worker, which the Rust daemon does not host; add the server again after completing OAuth in a Python-served dashboard or the CLI",
-    )
+    let supplied = match dashboard_redirect_uri(&state, &cfg, &name) {
+        Ok(supplied) => supplied,
+        Err(e) => return e,
+    };
+    prune_tracked_flows(&flows);
+    if with_tracked(|map| map.len()) >= MAX_PENDING_MCP_OAUTH_FLOWS {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many MCP OAuth flows are already in progress",
+        );
+    }
+    let overlap = with_tracked(|map| {
+        map.values()
+            .any(|tracked| tracked.profile == home && tracked.server_name == name)
+    });
+    if overlap {
+        return err(
+            StatusCode::CONFLICT,
+            format!("MCP OAuth for '{name}' is already in progress"),
+        );
+    }
+    match flows
+        .start(&home, &name, supplied.as_deref().unwrap_or(""))
+        .await
+    {
+        Ok(snapshot) => {
+            let flow_id = snapshot
+                .get("flow_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !flow_id.is_empty() {
+                let state_value = authorization_state(
+                    snapshot
+                        .get("authorization_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
+                with_tracked(|map| {
+                    map.insert(
+                        flow_id.clone(),
+                        TrackedFlow {
+                            profile: home.clone(),
+                            server_name: name.clone(),
+                            state: state_value,
+                        },
+                    );
+                });
+            }
+            Json(flow_wire(&snapshot, false)).into_response()
+        }
+        Err(error) => oauth_start_error(error),
+    }
 }
 
-pub async fn mcp_oauth_flow_status(AxPath(_flow_id): AxPath<String>) -> Response {
-    // No OAuth flows are ever started by this daemon.
-    not_found("OAuth flow not found or expired")
+pub async fn mcp_oauth_flow_status(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(flow_id): AxPath<String>,
+) -> Response {
+    mcp_oauth_flow_status_with_flows(state, uri, flow_id, oauth_flows()).await
 }
 
-pub async fn cancel_mcp_oauth_flow(AxPath(_flow_id): AxPath<String>) -> Response {
-    Json(json!({ "ok": true, "status": "expired" })).into_response()
+async fn mcp_oauth_flow_status_with_flows(
+    state: DashboardState,
+    uri: axum::http::Uri,
+    flow_id: String,
+    flows: Arc<McpOAuthFlows>,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    // Status polls never start a flow: only the shared
+    // service snapshot for this profile reads back.
+    match flows.status(&home, &flow_id) {
+        Ok(snapshot) => {
+            if snapshot.get("status").and_then(Value::as_str) != Some("authorization_required") {
+                untrack_flow(&flow_id);
+            }
+            Json(flow_wire(&snapshot, true)).into_response()
+        }
+        Err(_) => not_found("OAuth flow not found or expired"),
+    }
 }
 
-pub async fn mcp_oauth_callback(AxPath(_server_name): AxPath<String>) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    (
-        StatusCode::NOT_FOUND,
-        headers,
-        "<h1>OAuth flow expired</h1><p>Return to Hermes and try again.</p>",
-    )
-        .into_response()
+pub async fn cancel_mcp_oauth_flow(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+    AxPath(flow_id): AxPath<String>,
+) -> Response {
+    cancel_mcp_oauth_flow_with_flows(state, uri, flow_id, oauth_flows()).await
+}
+
+async fn cancel_mcp_oauth_flow_with_flows(
+    state: DashboardState,
+    uri: axum::http::Uri,
+    flow_id: String,
+    flows: Arc<McpOAuthFlows>,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    match flows.cancel(&home, &flow_id) {
+        Ok(snapshot) => {
+            untrack_flow(&flow_id);
+            Json(json!({
+                "ok": true,
+                "status": snapshot.get("status").cloned().unwrap_or(Value::Null),
+            }))
+            .into_response()
+        }
+        // Absent or another profile's flow: expired, and
+        // the other profile's flow is never cancelled.
+        Err(_) => Json(json!({ "ok": true, "status": "expired" })).into_response(),
+    }
+}
+
+pub async fn mcp_oauth_callback(
+    uri: axum::http::Uri,
+    AxPath(server_name): AxPath<String>,
+) -> Response {
+    mcp_oauth_callback_with_flows(uri, server_name, oauth_flows()).await
+}
+
+async fn mcp_oauth_callback_with_flows(
+    uri: axum::http::Uri,
+    server_name: String,
+    flows: Arc<McpOAuthFlows>,
+) -> Response {
+    let (code, state_param, error_param, iss) = callback_params(uri.query().unwrap_or(""));
+    let Some(callback_state) = state_param else {
+        return oauth_html(StatusCode::NOT_FOUND, OAUTH_HTML_EXPIRED);
+    };
+    let tracked_match = tracked_flow_for_state(&server_name, &callback_state);
+    let untrack_matched = |tracked_match: &Option<String>| {
+        if let Some(flow_id) = tracked_match {
+            untrack_flow(flow_id);
+        }
+    };
+    if let Some(callback_error) = error_param {
+        return match flows.fail_by_state(&server_name, &callback_state, &callback_error) {
+            Ok(_) => {
+                untrack_matched(&tracked_match);
+                oauth_html(StatusCode::BAD_REQUEST, OAUTH_HTML_FAILED)
+            }
+            Err(_) => {
+                if tracked_match.is_some() {
+                    oauth_html(StatusCode::CONFLICT, OAUTH_HTML_REJECTED)
+                } else {
+                    oauth_html(StatusCode::NOT_FOUND, OAUTH_HTML_EXPIRED)
+                }
+            }
+        };
+    }
+    if let Some(callback_code) = code {
+        return match flows
+            .complete(
+                &server_name,
+                &callback_state,
+                &callback_code,
+                iss.as_deref(),
+            )
+            .await
+        {
+            Ok(_) => {
+                untrack_matched(&tracked_match);
+                oauth_html(StatusCode::OK, OAUTH_HTML_RECEIVED)
+            }
+            Err(error) => {
+                if error.contains("issuer mismatch") {
+                    // Checked before consumption: the pending
+                    // flow stays alive for a correct retry.
+                    oauth_html(StatusCode::BAD_REQUEST, OAUTH_HTML_REJECTED)
+                } else if error.contains("expired") {
+                    untrack_matched(&tracked_match);
+                    oauth_html(StatusCode::NOT_FOUND, OAUTH_HTML_EXPIRED)
+                } else if error.contains("canceled") {
+                    untrack_matched(&tracked_match);
+                    oauth_html(StatusCode::CONFLICT, OAUTH_HTML_REJECTED)
+                } else if error.contains("state mismatch") {
+                    if tracked_match.is_some() {
+                        oauth_html(StatusCode::CONFLICT, OAUTH_HTML_REJECTED)
+                    } else {
+                        oauth_html(StatusCode::NOT_FOUND, OAUTH_HTML_EXPIRED)
+                    }
+                } else {
+                    untrack_matched(&tracked_match);
+                    oauth_html(StatusCode::BAD_REQUEST, OAUTH_HTML_REJECTED)
+                }
+            }
+        };
+    }
+    if tracked_match.is_none() {
+        return oauth_html(StatusCode::NOT_FOUND, OAUTH_HTML_EXPIRED);
+    }
+    match flows.fail_by_state(
+        &server_name,
+        &callback_state,
+        "OAuth callback did not include code or error",
+    ) {
+        Ok(_) => {
+            untrack_matched(&tracked_match);
+            oauth_html(StatusCode::BAD_REQUEST, OAUTH_HTML_REJECTED)
+        }
+        Err(_) => oauth_html(StatusCode::CONFLICT, OAUTH_HTML_REJECTED),
+    }
 }
 
 pub async fn mcp_catalog() -> Response {
@@ -9342,6 +9831,275 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(home.join("plugins/gitcat/hello.txt")).expect("hello"),
             "v1\n"
+        );
+    }
+
+    // ---- Plan 08 D5b: MCP OAuth dashboard routes ----
+
+    use hermes_agent::turn_factory::mcp_oauth::{
+        HostResolver, HttpRequest, HttpResponse, HttpTransport, MediaError, PinnedResolutions,
+    };
+
+    const D5B_RESOURCE: &str = "https://mcp.example.com/mcp";
+    const D5B_ISSUER: &str = "https://auth.example.com";
+
+    fn d5b_json_response(status: u16, body: Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: serde_json::to_vec(&body).expect("json body"),
+        }
+    }
+
+    /// Fake IdP wire for dashboard OAuth tests: protected-resource
+    /// and authorization-server documents by exact URL, plus a
+    /// happy-path token grant. No network, no DNS.
+    struct FakeDashboardOauthTransport {
+        resource: String,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for FakeDashboardOauthTransport {
+        async fn execute(&self, req: &HttpRequest) -> Result<HttpResponse, MediaError> {
+            let origin = self.resource.strip_suffix("/mcp").unwrap_or(&self.resource);
+            let prm_url = format!("{origin}/.well-known/oauth-protected-resource/mcp");
+            if req.url == prm_url {
+                return Ok(d5b_json_response(
+                    200,
+                    json!({
+                        "resource": self.resource,
+                        "authorization_servers": [D5B_ISSUER],
+                        "scopes_supported": ["tools:read"],
+                    }),
+                ));
+            }
+            if req.url == format!("{D5B_ISSUER}/.well-known/oauth-authorization-server") {
+                return Ok(d5b_json_response(
+                    200,
+                    json!({
+                        "issuer": D5B_ISSUER,
+                        "authorization_endpoint": format!("{D5B_ISSUER}/authorize"),
+                        "token_endpoint": format!("{D5B_ISSUER}/token"),
+                        "scopes_supported": ["tools:read"],
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"],
+                    }),
+                ));
+            }
+            if req.url == format!("{D5B_ISSUER}/token") {
+                return Ok(d5b_json_response(
+                    200,
+                    json!({
+                        "access_token": "d5b-access",
+                        "refresh_token": "d5b-refresh",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }),
+                ));
+            }
+            Ok(d5b_json_response(404, json!({"error": "not_found"})))
+        }
+
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            _resolutions: PinnedResolutions,
+        ) -> Result<HttpResponse, MediaError> {
+            self.execute(req).await
+        }
+    }
+
+    fn d5b_flows() -> Arc<McpOAuthFlows> {
+        let transport: Arc<dyn HttpTransport> = Arc::new(FakeDashboardOauthTransport {
+            resource: D5B_RESOURCE.to_owned(),
+        });
+        let resolver: Arc<HostResolver> = Arc::new(|_host: String| {
+            Box::pin(async move { Ok(vec!["93.184.216.34".parse().expect("public ip")]) })
+        });
+        Arc::new(McpOAuthFlows::new(transport, resolver))
+    }
+
+    fn seed_dashboard_oauth_server(home: &Path, server: &str) {
+        let yaml = format!(
+            "mcp_servers:\n  {server}:\n    url: {D5B_RESOURCE}\n    auth: oauth\n    oauth:\n      client_id: test-client\n      redirect_uri: https://dash.example.com/api/mcp/oauth/callback/{server}\n"
+        );
+        std::fs::write(home.join("config.yaml"), yaml).expect("seed oauth server config");
+    }
+
+    #[tokio::test]
+    async fn mcp_oauth_routes_return_real_flow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_dashboard_oauth_server(dir.path(), "fake");
+        let state = test_state(dir.path());
+        let flows = d5b_flows();
+        let resp = auth_mcp_server_with_flows(
+            state.clone(),
+            uri("/api/mcp/servers/fake/auth"),
+            "fake".to_owned(),
+            flows,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["status"], "authorization_required", "{body}");
+        assert_eq!(body["server_name"], "fake");
+        let flow_id = body["flow_id"].as_str().expect("flow_id");
+        assert!(!flow_id.is_empty(), "{body}");
+        let authorize = body["authorization_url"]
+            .as_str()
+            .expect("authorization_url");
+        assert!(
+            authorize.starts_with("https://auth.example.com/authorize"),
+            "{authorize}"
+        );
+        assert!(authorize.contains("state="), "{authorize}");
+        assert!(authorize.contains("code_challenge="), "{authorize}");
+        assert!(authorize.contains("redirect_uri="), "{authorize}");
+        assert!(body["error"].is_null(), "{body}");
+        assert!(body.get("tools").is_none(), "POST wire omits tools: {body}");
+        assert!(
+            body.get("discovery_error").is_none(),
+            "empty discovery_error omitted: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_oauth_routes_scope_status_and_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_dashboard_oauth_server(dir.path(), "fake");
+        let state = test_state(dir.path());
+        let flows = d5b_flows();
+
+        let started = auth_mcp_server_with_flows(
+            state.clone(),
+            uri("/api/mcp/servers/fake/auth"),
+            "fake".to_owned(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(started.status(), StatusCode::OK);
+        let started = body_json(started).await;
+        let flow_id = started["flow_id"].as_str().expect("flow_id").to_owned();
+        assert_eq!(started["status"], "authorization_required");
+
+        // Own profile polls the live flow; tools ride the GET wire.
+        let own = mcp_oauth_flow_status_with_flows(
+            state.clone(),
+            uri(&format!("/api/mcp/oauth/flows/{flow_id}")),
+            flow_id.clone(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(own.status(), StatusCode::OK);
+        let own = body_json(own).await;
+        assert_eq!(own["status"], "authorization_required");
+        assert_eq!(own["tools"], json!([]), "{own}");
+
+        // Another profile cannot see the flow.
+        let other = mcp_oauth_flow_status_with_flows(
+            state.clone(),
+            uri(&format!("/api/mcp/oauth/flows/{flow_id}?profile=other")),
+            flow_id.clone(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
+
+        // Another profile's cancel reads as expired and changes nothing.
+        let other_cancel = cancel_mcp_oauth_flow_with_flows(
+            state.clone(),
+            uri(&format!("/api/mcp/oauth/flows/{flow_id}?profile=other")),
+            flow_id.clone(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(other_cancel.status(), StatusCode::OK);
+        let other_cancel = body_json(other_cancel).await;
+        assert_eq!(other_cancel, json!({"ok": true, "status": "expired"}));
+        let still_live = mcp_oauth_flow_status_with_flows(
+            state.clone(),
+            uri(&format!("/api/mcp/oauth/flows/{flow_id}")),
+            flow_id.clone(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(still_live.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(still_live).await["status"],
+            "authorization_required"
+        );
+
+        // Callback without state is a static 404; sentinels never render.
+        let no_state = mcp_oauth_callback_with_flows(
+            uri("/api/mcp/oauth/callback/fake"),
+            "fake".to_owned(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(no_state.status(), StatusCode::NOT_FOUND);
+        let text = String::from_utf8_lossy(
+            &axum::body::to_bytes(no_state.into_body(), usize::MAX)
+                .await
+                .expect("callback bytes"),
+        )
+        .into_owned();
+        assert!(text.contains("OAuth flow expired"), "{text}");
+
+        let bogus = mcp_oauth_callback_with_flows(
+            uri("/api/mcp/oauth/callback/fake?code=SENTINELCODE&state=SENTINELSTATE"),
+            "fake".to_owned(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(bogus.status(), StatusCode::NOT_FOUND);
+        let text = String::from_utf8_lossy(
+            &axum::body::to_bytes(bogus.into_body(), usize::MAX)
+                .await
+                .expect("callback bytes"),
+        )
+        .into_owned();
+        assert!(!text.contains("SENTINELCODE"), "code leaked: {text}");
+        assert!(!text.contains("SENTINELSTATE"), "state leaked: {text}");
+
+        // Own-profile cancel reports the flow's current status.
+        let own_cancel = cancel_mcp_oauth_flow_with_flows(
+            state.clone(),
+            uri(&format!("/api/mcp/oauth/flows/{flow_id}")),
+            flow_id.clone(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(own_cancel.status(), StatusCode::OK);
+        let own_cancel = body_json(own_cancel).await;
+        assert_eq!(own_cancel["ok"], true);
+        let after = mcp_oauth_flow_status_with_flows(
+            state.clone(),
+            uri(&format!("/api/mcp/oauth/flows/{flow_id}")),
+            flow_id.clone(),
+            flows.clone(),
+        )
+        .await;
+        assert_eq!(after.status(), StatusCode::OK);
+        let after = body_json(after).await;
+        assert_eq!(
+            own_cancel["status"], after["status"],
+            "{own_cancel} vs {after}"
+        );
+        assert_eq!(after["status"], "error");
+        assert_eq!(after["error"], "canceled");
+
+        // Absent flows cancel as expired, never as an error.
+        let absent = cancel_mcp_oauth_flow_with_flows(
+            state.clone(),
+            uri("/api/mcp/oauth/flows/no-such-flow"),
+            "no-such-flow".to_owned(),
+            flows,
+        )
+        .await;
+        assert_eq!(absent.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(absent).await,
+            json!({"ok": true, "status": "expired"})
         );
     }
 }

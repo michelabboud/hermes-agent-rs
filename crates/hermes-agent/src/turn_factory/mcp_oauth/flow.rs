@@ -106,7 +106,7 @@ struct FlowRecord {
 /// pending authorizations behind one mutex, one reconnect
 /// hook per profile. Construction touches no files and no
 /// network.
-pub(crate) struct McpOAuthFlows {
+pub struct McpOAuthFlows {
     http: Arc<dyn HttpTransport>,
     resolver: Arc<HostResolver>,
     pending_ttl: Duration,
@@ -117,13 +117,13 @@ pub(crate) struct McpOAuthFlows {
 impl McpOAuthFlows {
     /// Production service: `http` discovery/token wire with
     /// system DNS pinning, 300-second pending authorizations.
-    pub(crate) fn new(http: Arc<dyn HttpTransport>, resolver: Arc<HostResolver>) -> Self {
+    pub fn new(http: Arc<dyn HttpTransport>, resolver: Arc<HostResolver>) -> Self {
         Self::with_pending_ttl(http, resolver, PENDING_TTL)
     }
 
     /// [`Self::new`] with an explicit pending lifetime (the
     /// expiry test seam).
-    pub(crate) fn with_pending_ttl(
+    pub fn with_pending_ttl(
         http: Arc<dyn HttpTransport>,
         resolver: Arc<HostResolver>,
         pending_ttl: Duration,
@@ -138,12 +138,12 @@ impl McpOAuthFlows {
     }
 
     /// The HTTP wire discovery and exchange run over.
-    pub(crate) fn http_transport(&self) -> Arc<dyn HttpTransport> {
+    pub fn http_transport(&self) -> Arc<dyn HttpTransport> {
         self.http.clone()
     }
 
     /// The DNS resolver seam pinning runs through.
-    pub(crate) fn host_resolver(&self) -> Arc<HostResolver> {
+    pub fn host_resolver(&self) -> Arc<HostResolver> {
         self.resolver.clone()
     }
 
@@ -160,7 +160,7 @@ impl McpOAuthFlows {
     /// Start an authorization for one registered profile
     /// server and return its snapshot (with `connect_url`
     /// material under `authorization_url`).
-    pub(crate) async fn start(
+    pub async fn start(
         &self,
         profile: &Path,
         server: &str,
@@ -263,7 +263,7 @@ impl McpOAuthFlows {
 
     /// Snapshot one flow by profile and flow id. Another
     /// profile's flow reads exactly like an absent one.
-    pub(crate) fn status(&self, profile: &Path, id: &str) -> Result<Value, String> {
+    pub fn status(&self, profile: &Path, id: &str) -> Result<Value, String> {
         let mut flows = self.flows.lock().expect("oauth flows lock poisoned");
         prune_expired_pending(&mut flows);
         match flows.get(&(profile.to_path_buf(), id.to_owned())) {
@@ -276,7 +276,7 @@ impl McpOAuthFlows {
     /// pending flow can never store tokens afterward; a
     /// committed authorization stays committed (upstream
     /// `cancel_attempt` answers the same way).
-    pub(crate) fn cancel(&self, profile: &Path, id: &str) -> Result<Value, String> {
+    pub fn cancel(&self, profile: &Path, id: &str) -> Result<Value, String> {
         let mut flows = self.flows.lock().expect("oauth flows lock poisoned");
         prune_expired_pending(&mut flows);
         let Some(record) = flows.get_mut(&(profile.to_path_buf(), id.to_owned())) else {
@@ -296,12 +296,7 @@ impl McpOAuthFlows {
     /// callback's error arm; upstream `deliver_callback`
     /// stores the error against the state-matched flow).
     /// A state mismatch refuses without touching the flow.
-    pub(crate) fn fail_by_state(
-        &self,
-        server: &str,
-        state: &str,
-        error: &str,
-    ) -> Result<Value, String> {
+    pub fn fail_by_state(&self, server: &str, state: &str, error: &str) -> Result<Value, String> {
         let mut flows = self.flows.lock().expect("oauth flows lock poisoned");
         let key = flows
             .iter()
@@ -329,7 +324,7 @@ impl McpOAuthFlows {
     /// callback leaves the pending flow alive; a matching
     /// callback claims it exactly once and a duplicate finds
     /// no pending state.
-    pub(crate) async fn complete(
+    pub async fn complete(
         &self,
         server: &str,
         state: &str,

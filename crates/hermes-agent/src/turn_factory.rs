@@ -41,7 +41,7 @@ mod mcp_connections;
 /// Plan 08 D4a MCP OAuth metadata discovery and client binding
 /// (protected-resource + authorization-server metadata, issuer
 /// binding, dynamic-registration request shape, PKCE config).
-mod mcp_oauth;
+pub mod mcp_oauth;
 /// Plan 08 D7c turn-bound MCP server-request hosts: the active
 /// turn's prompt surfaces, cancellation, and auxiliary model
 /// route captured before RPC dispatch and injected as the
