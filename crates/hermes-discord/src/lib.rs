@@ -22,6 +22,7 @@
 
 pub mod adapter;
 pub mod dedup;
+pub mod download;
 pub mod interactions;
 pub mod pacing;
 pub mod payload;

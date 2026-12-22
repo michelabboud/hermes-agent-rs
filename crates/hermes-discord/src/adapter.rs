@@ -19,8 +19,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_gateway::messaging::Choice;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Kind, Limits, MediaMessage,
-    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+    AdapterCapabilities, AdapterError, ChatInfo, Download, Event, InboundMessage, Kind, Limits,
+    MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, RemoteFile, Route,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
@@ -304,6 +304,10 @@ pub struct DiscordAdapter {
     // std mutex: only ever held for synchronous bucket bookkeeping,
     // never across an await (see transport::request_paced).
     pacer: StdMutex<BucketPacer>,
+    /// Per-attachment download cap in bytes (G1 configurable via
+    /// [`Self::with_attachment_cap`]); zero is rejected at the
+    /// builder, never treated as unlimited.
+    attachment_cap: usize,
     dedup: Mutex<DedupSet>,
     closed: AtomicBool,
     // Shared with the live-gateway task so a Failed gateway can close
@@ -337,6 +341,7 @@ impl DiscordAdapter {
             interactions,
             transport,
             pacer: StdMutex::new(BucketPacer::new()),
+            attachment_cap: crate::download::DEFAULT_ATTACHMENT_CAP,
             dedup: Mutex::new(dedup),
             closed: AtomicBool::new(false),
             inbox_tx: Arc::new(Mutex::new(Some(tx))),
@@ -356,6 +361,17 @@ impl DiscordAdapter {
             .routing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = routing;
+        self
+    }
+
+    /// Set the per-attachment download cap in bytes. Zero is rejected
+    /// with a panic: unlike the Python port (where 0 means unlimited),
+    /// this port never performs an unbounded download.
+    pub fn with_attachment_cap(mut self, bytes: usize) -> Self {
+        if bytes == 0 {
+            panic!("Discord attachment cap must be positive (0 is not unlimited)");
+        }
+        self.attachment_cap = bytes;
         self
     }
 
@@ -644,6 +660,9 @@ impl DiscordAdapter {
             .as_object()
             .ok_or_else(|| malformed("inbound payload is not a JSON object"))?;
         let mut msg = normalize_inbound_value(value, bot_id)?;
+        // Native channel before thread re-rooting below: attachment
+        // refs persist this id, never the parent.
+        let native_channel = msg.chat_id.clone();
         if bot_id.is_some_and(|bot| msg.user_id == bot) {
             return Ok(None); // self-authored: dropped even if allowed
         }
@@ -757,8 +776,8 @@ impl DiscordAdapter {
         Ok(Some(Event {
             msg,
             route,
-            event_id,
-            files: Vec::new(),
+            event_id: event_id.clone(),
+            files: crate::download::message_files(object, &native_channel, &event_id),
             addressed: true,
             callback: None,
             bot: is_bot,
@@ -1412,6 +1431,21 @@ impl PlatformAdapter for DiscordAdapter {
     async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
         let target = self.thread_send_target(route)?;
         self.send_typing(&target).await
+    }
+
+    /// Download a referenced attachment via [`crate::download::fetch`]:
+    /// the ref resolves through a fresh bot-REST metadata lookup and
+    /// the bytes come only from the Discord CDN under the caller's cap.
+    /// Every failure is the fixed unavailable error.
+    async fn download(&self, file: &RemoteFile, max: usize) -> Result<Download, AdapterError> {
+        crate::download::fetch(
+            self.transport.as_ref(),
+            &self.pacer,
+            self.attachment_cap,
+            file,
+            max,
+        )
+        .await
     }
 
     /// Record a rich event id only when core accepted the delivery:
