@@ -68,6 +68,9 @@ use tokio_tungstenite::tungstenite;
 
 use crate::dashboard_api::{DashboardState, profile_home};
 use crate::dashboard_auth::token_digest;
+use crate::dashboard_socket_auth::{
+    SOCKET_REVOKED_CLOSE_CODE, SOCKET_REVOKED_CLOSE_REASON, SocketLease,
+};
 
 /// Ticket lifetime, matching Python `ws_tickets.TTL_SECONDS` and the
 /// SPA's `getWsTicket` contract.
@@ -458,6 +461,22 @@ fn err_response(status: StatusCode, detail: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// Final close frame for a socket whose lease fired (logout,
+/// terminal refresh failure, expiry): 4401 `Unauthorized`.
+fn revoked_close() -> AxCloseFrame {
+    AxCloseFrame {
+        code: SOCKET_REVOKED_CLOSE_CODE,
+        reason: SOCKET_REVOKED_CLOSE_REASON.to_string().into(),
+    }
+}
+
+/// Bind a revocation lease to a redeemed grant: a family watch
+/// in gated mode, a provisioned-cap timer for provisioned
+/// grants, perpetually live off mode.
+fn lease_for(state: &DashboardState, grant: &SocketGrant) -> SocketLease {
+    SocketLease::for_grant(state.dashboard_auth(), grant)
+}
+
 // ---- query + credential helpers ------------------------------------------
 
 fn url_decode(value: &str) -> String {
@@ -510,7 +529,14 @@ pub(crate) fn parse_query_map(query: &str) -> HashMap<String, String> {
     out
 }
 
+/// Verdict-only credential classifier. Test-only since D9b:
+/// every production call site needs the redeemed grant (its
+/// subject and family for the bus key and the revocation
+/// lease), and single-use tickets cannot be redeemed twice, so
+/// production calls `authenticate_subject` once and keeps the
+/// grant instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 enum Credential {
     Ticket,
     LoopbackToken,
@@ -525,6 +551,7 @@ enum Credential {
 /// alone authenticates nothing. `?internal=` is rejected: this
 /// daemon mints no internal credential. An external PTY child can
 /// attach to the tui-gateway directly via `HERMES_TUI_GATEWAY_URL`.
+#[cfg(test)]
 fn ws_credential(state: &DashboardState, query: &HashMap<String, String>) -> Credential {
     if query.contains_key("ticket") {
         if authenticate_subject(state, query).is_some() {
@@ -970,7 +997,15 @@ async fn proxy_socket(
     attach_id: String,
     replay: Vec<String>,
     fence: FenceRegistration,
+    mut lease: SocketLease,
 ) {
+    // A lease dead before pump setup never dials upstream: the
+    // fence registration drops with the return and unregisters.
+    if !lease.is_live() {
+        let mut socket = socket;
+        let _ = socket.send(AxMessage::Close(Some(revoked_close()))).await;
+        return;
+    }
     let (ws_stream, _resp) = match tokio_tungstenite::connect_async(&upstream).await {
         Ok(pair) => pair,
         Err(e) => {
@@ -991,6 +1026,16 @@ async fn proxy_socket(
     };
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut upstream_tx, mut upstream_rx) = ws_stream.split();
+
+    // A revocation that landed during the upstream dial must not
+    // serve the replay backlog: close before the first frame.
+    if !lease.is_live() {
+        let _ = client_tx
+            .send(AxMessage::Close(Some(revoked_close())))
+            .await;
+        let _ = upstream_tx.send(tungstenite::Message::Close(None)).await;
+        return;
+    }
 
     // Reattach replay first, before any live upstream frame is pumped.
     for frame in &replay {
@@ -1040,11 +1085,24 @@ async fn proxy_socket(
             }
         }
     };
+    let mut revoked = false;
     tokio::select! {
         _ = client_to_upstream => {}
         _ = upstream_to_client => {}
+        _ = lease.wait() => {
+            revoked = true;
+        }
     }
-    let _ = client_tx.send(AxMessage::Close(None)).await;
+    // Revocation ends with the 4401 as the final client frame —
+    // never a trailing `Close(None)` after it. The fence drops
+    // with the return and unregisters either way.
+    if revoked {
+        let _ = client_tx
+            .send(AxMessage::Close(Some(revoked_close())))
+            .await;
+    } else {
+        let _ = client_tx.send(AxMessage::Close(None)).await;
+    }
     let _ = upstream_tx.send(tungstenite::Message::Close(None)).await;
 }
 
@@ -1065,6 +1123,15 @@ async fn ws_with_upstream(
             "invalid or missing websocket ticket",
         );
     };
+    // A lease dead between redemption and setup never reaches
+    // the pump: no attach entry, no replay, no dial.
+    let lease = lease_for(state, &grant);
+    if !lease.is_live() {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "dashboard session ended; sign in again",
+        );
+    }
     let subject = grant.subject;
     let Some(upstream) = upstream else {
         return err_response(
@@ -1098,8 +1165,10 @@ async fn ws_with_upstream(
         Instant::now(),
         fence_ctx,
     );
-    ws.on_upgrade(move |socket| proxy_socket(socket, upstream, subject, attach_id, replay, fence))
-        .into_response()
+    ws.on_upgrade(move |socket| {
+        proxy_socket(socket, upstream, subject, attach_id, replay, fence, lease)
+    })
+    .into_response()
 }
 
 /// `GET /api/ws` — proxy to the Rust tui-gateway (`PORT_TUI_WS`).
@@ -1281,7 +1350,14 @@ fn fail_close() -> AxMessage {
 /// frames; WS input → PTY bytes; resize frames consumed locally.
 /// Socket end or child EOF tears down both directions and kills the
 /// child (writer thread owns the child handle and kills on exit).
-async fn handle_pty_socket(socket: WebSocket, plan: PtyPlan) {
+async fn handle_pty_socket(socket: WebSocket, plan: PtyPlan, mut lease: SocketLease) {
+    // A lease dead before setup never spawns: browser-facing
+    // auth failure never starts a child.
+    if !lease.is_live() {
+        let mut socket = socket;
+        let _ = socket.send(AxMessage::Close(Some(revoked_close()))).await;
+        return;
+    }
     let spawned = match plan {
         PtyPlan::Fail(detail) => {
             let mut socket = socket;
@@ -1364,6 +1440,7 @@ async fn handle_pty_socket(socket: WebSocket, plan: PtyPlan) {
     });
 
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut revoked = false;
     loop {
         tokio::select! {
             chunk = out_rx.recv() => {
@@ -1395,9 +1472,19 @@ async fn handle_pty_socket(socket: WebSocket, plan: PtyPlan) {
                     Some(Err(_)) => break,
                 }
             }
+            _ = lease.wait() => {
+                revoked = true;
+                break;
+            }
         }
     }
-    let _ = ws_tx.send(AxMessage::Close(None)).await;
+    // Revocation ends with the 4401 as the final frame — never a
+    // trailing `Close(None)` after it.
+    if revoked {
+        let _ = ws_tx.send(AxMessage::Close(Some(revoked_close()))).await;
+    } else {
+        let _ = ws_tx.send(AxMessage::Close(None)).await;
+    }
     // Dropping in_tx ends the writer thread, which kills the child;
     // the reader then hits EOF and the read thread exits.
 }
@@ -1529,14 +1616,24 @@ async fn get_pty_with_program(
         return refusal;
     }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    if ws_credential(&state, &query) == Credential::Rejected {
+    // One redemption: the verdict-only classifier would consume
+    // the single-use ticket and discard the grant the lease
+    // needs, so authenticate once and keep the grant.
+    let Some(grant) = authenticate_subject(&state, &query) else {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
         );
+    };
+    let lease = lease_for(&state, &grant);
+    if !lease.is_live() {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "dashboard session ended; sign in again",
+        );
     }
     let plan = pty_plan(&state, &query, command);
-    ws.on_upgrade(move |socket| handle_pty_socket(socket, plan))
+    ws.on_upgrade(move |socket| handle_pty_socket(socket, plan, lease))
         .into_response()
 }
 
@@ -1552,47 +1649,86 @@ pub async fn get_pty(
 
 // ---- /api/pub + /api/events ------------------------------------------------
 
-/// Resolve `(subject, channel)` for a pub/events request, or the
+/// Resolve `(grant, channel)` for a pub/events request, or the
 /// pre-upgrade error response (401 bad credential, 400 bad channel).
+/// The full grant travels on: subscribers key the bus by its
+/// subject and bind their revocation lease to its family.
 fn pub_events_key(
     state: &DashboardState,
     query: &HashMap<String, String>,
-) -> Result<(String, String), Response> {
+) -> Result<(SocketGrant, String), Response> {
     let Some(grant) = authenticate_subject(state, query) else {
         return Err(err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
         ));
     };
-    let subject = grant.subject;
     let channel = query.get("channel").map(String::as_str).unwrap_or("");
     if !valid_channel(channel) {
         return Err(err_response(StatusCode::BAD_REQUEST, "invalid channel"));
     }
-    Ok((subject, channel.to_owned()))
+    Ok((grant, channel.to_owned()))
 }
 
 /// `POST /api/pub?channel=<id>` — publish one raw-text event into the
 /// `(subject, channel)` bus. Returns `202 {id, channel}`.
-pub async fn post_pub(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    uri: Uri,
-    body: String,
-) -> Response {
-    if let Some(refusal) = ws_browser_refusal(&headers) {
+///
+/// Gated mode publishes as the verified extension the guard
+/// inserted: sessions publish under `{user_id}:{family}` —
+/// identical to the D9a socket-ticket derivation, so publisher
+/// and subscriber key the same bus entry — and provisioned
+/// bearers under the process-scoped provisioned subject. There
+/// is no profile scoping on this path: subject plus channel is
+/// the whole bus key. Off mode keeps the query-credential path
+/// below byte-for-byte.
+pub async fn post_pub(State(state): State<DashboardState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Some(refusal) = ws_browser_refusal(&parts.headers) {
         return refusal;
     }
-    let query = parse_query_map(uri.query().unwrap_or(""));
-    let (subject, channel) = match pub_events_key(&state, &query) {
-        Ok(key) => key,
-        Err(resp) => return resp,
+    let query = parse_query_map(parts.uri.query().unwrap_or(""));
+    let (subject, channel) = if state.dashboard_auth().required() {
+        let Some(verified) = parts
+            .extensions
+            .get::<crate::dashboard_auth_routes::VerifiedDashboard>()
+        else {
+            return err_response(StatusCode::UNAUTHORIZED, "authentication required");
+        };
+        let subject = match &verified.family {
+            Some(family) => {
+                if !state.dashboard_auth().family_active(family) {
+                    return err_response(
+                        StatusCode::UNAUTHORIZED,
+                        "dashboard session ended; sign in again",
+                    );
+                }
+                format!("{}:{}", verified.identity.user_id, family)
+            }
+            None => SOCKET_PROVISIONED_SUBJECT.to_owned(),
+        };
+        let channel = query.get("channel").map(String::as_str).unwrap_or("");
+        if !valid_channel(channel) {
+            return err_response(StatusCode::BAD_REQUEST, "invalid channel");
+        }
+        (subject, channel.to_owned())
+    } else {
+        match pub_events_key(&state, &query) {
+            Ok((grant, channel)) => (grant.subject, channel),
+            Err(resp) => return resp,
+        }
+    };
+    let body = match axum::body::to_bytes(body, MAX_EVENT_PAYLOAD_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return err_response(StatusCode::PAYLOAD_TOO_LARGE, "event payload too large");
+        }
+    };
+    let body = match String::from_utf8(body.to_vec()) {
+        Ok(body) => body,
+        Err(_) => return err_response(StatusCode::BAD_REQUEST, "invalid event payload"),
     };
     if body.is_empty() {
         return err_response(StatusCode::BAD_REQUEST, "empty event payload");
-    }
-    if body.len() > MAX_EVENT_PAYLOAD_BYTES {
-        return err_response(StatusCode::PAYLOAD_TOO_LARGE, "event payload too large");
     }
     let id = bus_publish(&subject, &channel, body);
     (
@@ -1615,28 +1751,47 @@ pub async fn get_pub_ws(
         return refusal;
     }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    let (subject, channel) = match pub_events_key(&state, &query) {
+    let (grant, channel) = match pub_events_key(&state, &query) {
         Ok(key) => key,
         Err(resp) => return resp,
     };
+    let lease = lease_for(&state, &grant);
+    if !lease.is_live() {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "dashboard session ended; sign in again",
+        );
+    }
+    let subject = grant.subject;
     ws.on_upgrade(move |mut socket| async move {
-        while let Some(Ok(msg)) = socket.next().await {
-            match msg {
-                AxMessage::Text(text) => {
-                    let payload = text.to_string();
-                    if payload.len() <= MAX_EVENT_PAYLOAD_BYTES {
-                        bus_publish(&subject, &channel, payload);
+        let mut lease = lease;
+        loop {
+            tokio::select! {
+                msg = socket.next() => {
+                    match msg {
+                        Some(Ok(AxMessage::Text(text))) => {
+                            let payload = text.to_string();
+                            if payload.len() <= MAX_EVENT_PAYLOAD_BYTES {
+                                bus_publish(&subject, &channel, payload);
+                            }
+                        }
+                        Some(Ok(AxMessage::Binary(bytes))) => {
+                            bus_publish(
+                                &subject,
+                                &channel,
+                                String::from_utf8_lossy(&bytes).into_owned(),
+                            );
+                        }
+                        Some(Ok(AxMessage::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
                     }
                 }
-                AxMessage::Binary(bytes) => {
-                    bus_publish(
-                        &subject,
-                        &channel,
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    );
+                _ = lease.wait() => {
+                    let _ = socket
+                        .send(AxMessage::Close(Some(revoked_close())))
+                        .await;
+                    break;
                 }
-                AxMessage::Close(_) => break,
-                _ => {}
             }
         }
     })
@@ -1645,13 +1800,15 @@ pub async fn get_pub_ws(
 
 /// SSE stream state: replay backlog first, then live events, with a
 /// heartbeat comment whenever the bus is idle. Owns the subscriber
-/// registration; dropping the stream unsubscribes.
+/// registration; dropping the stream unsubscribes. The lease ends
+/// the stream when the session family dies.
 struct EventsStreamState {
     subject: String,
     channel: String,
     token: u64,
     rx: mpsc::Receiver<BusEvent>,
     replay: VecDeque<BusEvent>,
+    lease: SocketLease,
 }
 
 impl Drop for EventsStreamState {
@@ -1681,10 +1838,18 @@ pub async fn get_events(
         return refusal;
     }
     let query = parse_query_map(req.uri().query().unwrap_or(""));
-    let (subject, channel) = match pub_events_key(&state, &query) {
+    let (grant, channel) = match pub_events_key(&state, &query) {
         Ok(key) => key,
         Err(resp) => return resp,
     };
+    let lease = lease_for(&state, &grant);
+    if !lease.is_live() {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "dashboard session ended; sign in again",
+        );
+    }
+    let subject = grant.subject;
     let is_ws_upgrade = headers
         .get("upgrade")
         .and_then(|v| v.to_str().ok())
@@ -1698,7 +1863,15 @@ pub async fn get_events(
         };
         return ws
             .on_upgrade(move |mut socket| async move {
+                let mut lease = lease;
+                if !lease.is_live() {
+                    let _ = socket
+                        .send(AxMessage::Close(Some(revoked_close())))
+                        .await;
+                    return;
+                }
                 let (token, mut rx, _history) = bus_subscribe(&subject, &channel);
+                let mut revoked = false;
                 loop {
                     tokio::select! {
                         event = rx.recv() => {
@@ -1718,7 +1891,16 @@ pub async fn get_events(
                                 Some(Ok(_)) => {}
                             }
                         }
+                        _ = lease.wait() => {
+                            revoked = true;
+                            break;
+                        }
                     }
+                }
+                if revoked {
+                    let _ = socket
+                        .send(AxMessage::Close(Some(revoked_close())))
+                        .await;
                 }
                 bus_unsubscribe(&subject, &channel, token);
             })
@@ -1745,16 +1927,34 @@ pub async fn get_events(
         token,
         rx,
         replay,
+        lease,
     };
     let stream = futures::stream::unfold(state, |mut st| async move {
+        // A revocation between subscribe and this poll ends the
+        // stream before the first replayed event; dropping the
+        // state unsubscribes.
+        if !st.lease.is_live() {
+            return None;
+        }
         if let Some(event) = st.replay.pop_front() {
             return Some((bus_event_to_sse(&event), st));
         }
-        tokio::select! {
-            event = st.rx.recv() => event.map(|event| (bus_event_to_sse(&event), st)),
-            _ = tokio::time::sleep(SSE_HEARTBEAT_INTERVAL) => {
-                Some((Ok(SseEvent::default().comment("heartbeat")), st))
-            }
+        enum Next {
+            Event(BusEvent),
+            Heartbeat,
+            End,
+        }
+        let next = tokio::select! {
+            event = st.rx.recv() => event.map(Next::Event).unwrap_or(Next::End),
+            _ = tokio::time::sleep(SSE_HEARTBEAT_INTERVAL) => Next::Heartbeat,
+            _ = st.lease.wait() => Next::End,
+        };
+        match next {
+            Next::Event(event) => Some((bus_event_to_sse(&event), st)),
+            Next::Heartbeat => Some((Ok(SseEvent::default().comment("heartbeat")), st)),
+            // Revocation (or a dropped bus) ends the stream: no
+            // error page, and the state drop unsubscribes.
+            Next::End => None,
         }
     });
     Sse::new(stream)
@@ -3402,5 +3602,464 @@ mod tests {
             }
             PtyPlan::Spawn { .. } => panic!("unknown session must be rejected"),
         }
+    }
+
+    // ---- D9b live revocation -------------------------------------------------
+
+    use crate::dashboard_socket_auth::SocketLease;
+
+    /// Mint one socket ticket behind a verified session family.
+    async fn mint_socket_ticket(state: &DashboardState, grant: &SessionGrant) -> String {
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_json(resp).await["ticket"]
+            .as_str()
+            .expect("ticket string")
+            .to_owned()
+    }
+
+    /// Expect a revocation close: 4401 `Unauthorized`, the final
+    /// frame on a socket whose family died.
+    async fn expect_revoked_close(client: &mut TestWsClient, what: &str) {
+        let close = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: close in time"))
+            .expect("close frame present")
+            .expect("close frame ok");
+        match close {
+            tungstenite::Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 4401, "{what}: close code");
+                assert_eq!(
+                    frame.reason.to_string(),
+                    "Unauthorized",
+                    "{what}: close reason"
+                );
+            }
+            other => panic!("{what}: expected close 4401, got {other:?}"),
+        }
+    }
+
+    /// Raw HTTP/1.1 exchange with content-length framing (no EOF
+    /// wait, so upgrade requests work): returns status + body.
+    async fn raw_http_exchange(addr: &SocketAddr, request: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(*addr)
+            .await
+            .expect("raw connect");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("raw write");
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+                .await
+                .expect("raw head in time")
+                .expect("raw read");
+            assert!(n > 0, "eof before response head");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            assert!(buf.len() < 64 * 1024, "response head too large");
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status code");
+        let content_length: usize = head
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse().ok())
+            .unwrap_or(0);
+        while buf.len() < head_end + content_length {
+            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+                .await
+                .expect("raw body in time")
+                .expect("raw read");
+            assert!(n > 0, "eof before response body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        (
+            status,
+            String::from_utf8_lossy(&buf[head_end..head_end + content_length]).into_owned(),
+        )
+    }
+
+    /// D9b: live sockets die with the session family. Lease-level:
+    /// redeem → live lease, logout → lease fires, outstanding and
+    /// fresh tickets fail. Handler-level: the events WS and proxy
+    /// and publisher sockets close 4401, the SSE stream ends, and
+    /// the PTY child is torn down (a refused PTY dial never spawns).
+    #[tokio::test]
+    async fn gated_live_ws_and_events_close_on_logout() {
+        let _lock = SOCKET_TICKETS_TEST_LOCK.lock().await;
+        let now = Arc::new(AtomicU64::new(1_700_000_000));
+        socket_tickets().test_reset(socket_test_clock(&now));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profiles").join("default");
+        std::fs::create_dir_all(&home).expect("home");
+        let state = gated_test_state(&home, &now);
+        let addr = serve_on_ephemeral(routes().with_state(state.clone())).await;
+
+        // Lease-level subscription plus a live events WS loop.
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+        let subject = format!("d9a-op:{family}");
+        let lease_ticket = mint_socket_ticket(&state, &grant).await;
+        let ws_ticket = mint_socket_ticket(&state, &grant).await;
+        let spare_ticket = mint_socket_ticket(&state, &grant).await;
+        let mut query = HashMap::new();
+        query.insert("ticket".to_string(), lease_ticket);
+        let socket_grant = authenticate_subject(&state, &query).expect("lease ticket redeems");
+        assert_eq!(socket_grant.family, Some(family.clone()));
+        let mut lease = SocketLease::for_grant(state.dashboard_auth(), &socket_grant);
+        assert!(lease.is_live(), "lease live before logout");
+        let channel = "d9b-live-ws";
+        let (mut subscriber, _resp) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/events?channel={channel}&ticket={ws_ticket}"
+        ))
+        .await
+        .expect("events ws connects");
+        bus_publish(&subject, channel, "live-before-logout".to_string());
+        let frame = tokio::time::timeout(Duration::from_secs(10), subscriber.next())
+            .await
+            .expect("live frame in time")
+            .expect("live frame present")
+            .expect("live frame ok");
+        assert!(
+            matches!(frame, tungstenite::Message::Text(ref t) if t.contains("live-before-logout")),
+            "live payload: {frame:?}"
+        );
+
+        state.dashboard_auth().revoke_family(&family);
+
+        assert!(!lease.is_live(), "lease dead after logout");
+        tokio::time::timeout(Duration::from_secs(5), lease.wait())
+            .await
+            .expect("lease fires on logout");
+        expect_revoked_close(&mut subscriber, "events ws").await;
+        let mut query = HashMap::new();
+        query.insert("ticket".to_string(), spare_ticket);
+        assert!(
+            authenticate_subject(&state, &query).is_none(),
+            "outstanding ticket dies with the family"
+        );
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(&grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // SSE: live event arrives, logout ends the stream.
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+        let subject = format!("d9a-op:{family}");
+        let sse_ticket = mint_socket_ticket(&state, &grant).await;
+        let channel = "d9b-live-sse";
+        let client = reqwest::Client::new();
+        let sse = client
+            .get(format!(
+                "http://{addr}/api/events?channel={channel}&ticket={sse_ticket}"
+            ))
+            .send()
+            .await
+            .expect("sse connect");
+        assert_eq!(sse.status(), reqwest::StatusCode::OK);
+        let mut stream = sse.bytes_stream();
+        bus_publish(&subject, channel, "sse-live-payload".to_string());
+        let chunk = read_sse_until(&mut stream, "sse-live-payload").await;
+        assert!(
+            chunk.contains("data: sse-live-payload"),
+            "live sse data: {chunk:?}"
+        );
+        state.dashboard_auth().revoke_family(&family);
+        let end = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("sse ends in time");
+        assert!(end.is_none(), "sse stream ends on logout, got {end:?}");
+
+        // PTY: output proves the child runs, logout closes 4401 and
+        // the teardown tail kills the child (ticks stop).
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+        let ticks = dir.path().join("d9b-pty-ticks.log");
+        let program = (
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!(
+                    "while true; do echo tick >> '{}'; sleep 0.1; done",
+                    ticks.display()
+                ),
+            ],
+        );
+        let pty_addr = serve_on_ephemeral(pty_test_router(state.clone(), program)).await;
+        let pty_ticket = mint_socket_ticket(&state, &grant).await;
+        let (mut pty_client, _resp) = tokio_tungstenite::connect_async(format!(
+            "ws://{pty_addr}/api/pty?ticket={pty_ticket}"
+        ))
+        .await
+        .expect("pty connects");
+        let started = tokio::time::Instant::now();
+        loop {
+            let len = std::fs::metadata(&ticks).map(|m| m.len()).unwrap_or(0);
+            if len > 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "pty child never wrote ticks"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        state.dashboard_auth().revoke_family(&family);
+        expect_revoked_close(&mut pty_client, "pty").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let len_before = std::fs::metadata(&ticks).map(|m| m.len()).unwrap_or(0);
+        assert!(len_before > 0, "child ran before logout");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let len_after = std::fs::metadata(&ticks).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            len_before, len_after,
+            "pty child keeps writing after the logout close"
+        );
+
+        // A refused PTY dial never spawns a child.
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+        let marker = dir.path().join("d9b-pty-never-spawned");
+        let program = (
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!("echo spawned > '{}'; sleep 30", marker.display()),
+            ],
+        );
+        let pty_addr = serve_on_ephemeral(pty_test_router(state.clone(), program)).await;
+        let dead_ticket = mint_socket_ticket(&state, &grant).await;
+        state.dashboard_auth().revoke_family(&family);
+        assert!(
+            tokio_tungstenite::connect_async(format!(
+                "ws://{pty_addr}/api/pty?ticket={dead_ticket}"
+            ))
+            .await
+            .is_err(),
+            "dead family refuses before upgrade"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !marker.exists(),
+            "refused pty dial must never spawn a child"
+        );
+
+        // Proxy: echo proves the pump runs, logout closes 4401.
+        let upstream_addr =
+            serve_on_ephemeral(Router::new().route("/ws", get(echo_ws_handler))).await;
+        let upstream_url = format!("ws://{upstream_addr}/ws");
+        let proxy_addr = serve_on_ephemeral(
+            Router::new()
+                .route("/api/ws", get(proxy_test_handler))
+                .layer(axum::extract::Extension(upstream_url))
+                .with_state(state.clone()),
+        )
+        .await;
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+        let proxy_ticket = mint_socket_ticket(&state, &grant).await;
+        let (mut client, _resp) = tokio_tungstenite::connect_async(format!(
+            "ws://{proxy_addr}/api/ws?ticket={proxy_ticket}"
+        ))
+        .await
+        .expect("proxy connects");
+        client
+            .send(tungstenite::Message::Text("pre-logout-ping".into()))
+            .await
+            .expect("send ping");
+        let echo = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .expect("echo in time")
+            .expect("echo present")
+            .expect("echo ok");
+        assert_eq!(echo, tungstenite::Message::Text("pre-logout-ping".into()));
+        state.dashboard_auth().revoke_family(&family);
+        expect_revoked_close(&mut client, "proxy").await;
+
+        // Publisher: logout closes 4401.
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+        let pub_ticket = mint_socket_ticket(&state, &grant).await;
+        let (mut publisher, _resp) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/pub?channel=d9b-pub&ticket={pub_ticket}"
+        ))
+        .await
+        .expect("publisher connects");
+        state.dashboard_auth().revoke_family(&family);
+        expect_revoked_close(&mut publisher, "publisher").await;
+    }
+
+    /// D9b: socket admission through the REAL dashboard router
+    /// (guard included). A mismatched Origin and a wrong Host are
+    /// refused before the upgrade; an invalid query passes the
+    /// guard and is refused by handler ticket auth; a valid ticket
+    /// with the exact Host/Origin upgrades.
+    #[tokio::test]
+    async fn gated_socket_origin_refuses_before_upgrade() {
+        let _lock = SOCKET_TICKETS_TEST_LOCK.lock().await;
+        let now = Arc::new(AtomicU64::new(1_700_000_100));
+        socket_tickets().test_reset(socket_test_clock(&now));
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "dashboard:\n  public_url: https://dash.example.com\n  basic_auth:\n    username: op\n    password: s3cret!\n",
+        )
+        .expect("config");
+        let auth =
+            crate::dashboard_auth::load_with_env(dir.path(), &std::collections::HashMap::new())
+                .expect("auth loads");
+        assert!(auth.required(), "gated fixture must require auth");
+        assert!(auth.origin().is_some(), "gated fixture pins an origin");
+        let state: DashboardState =
+            Arc::new(RuntimeState::new(4242, dir.path().to_path_buf()).with_dashboard_auth(auth));
+        let addr = serve_on_ephemeral(crate::http::dashboard_router(state.clone())).await;
+        let host = "dash.example.com";
+        let origin = "https://dash.example.com";
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+
+        const WS_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+        let handshake = |path: &str, host: &str, extra: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+        };
+        let upgrade_request = |uri: String| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header("host", host)
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("sec-websocket-key", WS_KEY)
+                .header("sec-websocket-version", "13")
+        };
+
+        // Mismatched Origin: guard 403 before the upgrade, even
+        // with a valid ticket.
+        let ticket = mint_socket_ticket(&state, &grant).await;
+        let (status, body) = raw_http_exchange(
+            &addr,
+            &handshake(
+                &format!("/api/ws?ticket={ticket}"),
+                host,
+                "Origin: https://evil.example\r\n",
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "mismatched origin refuses: {body}");
+        assert!(body.contains("forbidden"), "guard refusal shape: {body}");
+        let bad_origin = upgrade_request(format!("ws://{addr}/api/ws?ticket={ticket}"))
+            .header("origin", "https://evil.example")
+            .body(())
+            .expect("request");
+        assert!(
+            tokio_tungstenite::connect_async(bad_origin).await.is_err(),
+            "mismatched origin never upgrades"
+        );
+
+        // Wrong Host: guard 403 before the upgrade.
+        let ticket = mint_socket_ticket(&state, &grant).await;
+        let (status, body) = raw_http_exchange(
+            &addr,
+            &handshake(
+                &format!("/api/ws?ticket={ticket}"),
+                "evil.example",
+                &format!("Origin: {origin}\r\n"),
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "wrong host refuses: {body}");
+        assert!(body.contains("forbidden"), "guard refusal shape: {body}");
+
+        // Invalid query: passes the guard, refused by handler
+        // ticket auth (the chat 401 shape, not the guard's).
+        let (status, body) = raw_http_exchange(
+            &addr,
+            &handshake("/api/ws?ticket=not-a-socket-ticket", host, ""),
+        )
+        .await;
+        assert_eq!(status, 401, "invalid ticket refuses: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).expect("json body"),
+            serde_json::json!({"detail": "invalid or missing websocket ticket", "error": "api_error"}),
+            "handler refusal shape: {body}"
+        );
+        let (status, _) = raw_http_exchange(
+            &addr,
+            &format!(
+                "GET /api/events?channel=d9b-x&ticket=garbage HTTP/1.1\r\nHost: {host}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 401, "invalid events query refuses");
+
+        // The kanban stream stays refused in gated mode: no plan-06
+        // task wires its family binding.
+        let (status, _) = raw_http_exchange(
+            &addr,
+            &format!("GET /api/plugins/kanban/events HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 403, "kanban stream stays refused");
+
+        // Positive control: valid ticket plus exact Host/Origin
+        // upgrades through the guard.
+        let ticket = mint_socket_ticket(&state, &grant).await;
+        let good = upgrade_request(format!(
+            "ws://{addr}/api/events?channel=d9b-ok&ticket={ticket}"
+        ))
+        .header("origin", origin)
+        .body(())
+        .expect("request");
+        let (mut client, _resp) = tokio_tungstenite::connect_async(good)
+            .await
+            .expect("valid socket upgrades through the guard");
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+        let ticket = mint_socket_ticket(&state, &grant).await;
+        let (status, _) = raw_http_exchange(
+            &addr,
+            &format!("GET /api/events?channel=d9b-ok&ticket={ticket} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 200, "valid sse passes the guard");
     }
 }

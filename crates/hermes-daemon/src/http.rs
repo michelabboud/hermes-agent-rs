@@ -617,13 +617,21 @@ fn origin_matches_config(origin_value: &str, config: &reqwest::Url) -> bool {
     port.or(effective) == effective
 }
 
-/// Gated socket upgrade paths refused until D9b wires verified
-/// subjects (temporary safety refusal).
-fn gated_socket_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/ws" | "/api/pty" | "/api/pub" | "/api/events" | "/api/plugins/kanban/events"
-    )
+/// Gated socket upgrade paths still refused: only the kanban
+/// live stream. The four chat sockets pass to query-ticket auth
+/// in their handlers (D9b leases bind them to the session
+/// family); the kanban stream keeps its refusal because no
+/// plan-06 task wires its family binding (plan 05 K27 owns the
+/// route only), so gated mode can neither scope nor revoke it.
+fn gated_refused_socket_path(path: &str) -> bool {
+    matches!(path, "/api/plugins/kanban/events")
+}
+
+/// Gated chat socket paths: exact `GET` upgrades that proceed
+/// from the guard to query-ticket authentication in their
+/// handlers, after the Host/Origin/Sec-Fetch checks above.
+fn gated_chat_socket_path(path: &str) -> bool {
+    matches!(path, "/api/ws" | "/api/pty" | "/api/pub" | "/api/events")
 }
 
 /// Gated public static assets: exact handler-backed paths plus
@@ -880,8 +888,9 @@ async fn ungated_dashboard_guard(state: &HttpState, request: Request, next: Next
 /// and the two self-deciding probes (`/api/status`,
 /// `/api/auth/me`). Browser cookie writes and password login
 /// require the exact Origin; native bearers without cookies may
-/// omit it. Forwarding headers are never read. Sockets and the
-/// ticket mint refuse until D9b.
+/// omit it. Forwarding headers are never read. The four chat
+/// sockets pass to handler query-ticket auth; only the kanban
+/// stream still refuses.
 async fn gated_dashboard_guard(guard: &GuardState, request: Request, next: Next) -> Response {
     let auth = guard.http.dashboard_auth();
     let headers = request.headers().clone();
@@ -960,19 +969,24 @@ async fn gated_dashboard_guard(guard: &GuardState, request: Request, next: Next)
         }
     }
 
-    // Sockets and the ticket mint refuse until D9b wires
-    // verified subjects (temporary safety refusal).
-    if matches!(method, Method::GET | Method::HEAD) && gated_socket_path(&path) {
+    // The kanban stream stays refused: no family binding wires
+    // it (see `gated_refused_socket_path`).
+    if matches!(method, Method::GET | Method::HEAD) && gated_refused_socket_path(&path) {
         return guard_refusal(
             StatusCode::FORBIDDEN,
-            "socket upgrades are unavailable while dashboard auth is gated",
+            "kanban event stream is unavailable while dashboard auth is gated",
         );
     }
-    if path == "/api/auth/ws-ticket" {
-        return guard_refusal(
-            StatusCode::FORBIDDEN,
-            "ws tickets are unavailable while dashboard auth is gated",
-        );
+    // The four chat sockets proceed to query-ticket auth in
+    // their handlers: the Host/Origin/Sec-Fetch checks above
+    // already ran, and a browser `Authorization` header cannot
+    // reach a websocket handshake, so the minted ticket (bound
+    // to the session family by a D9b lease) is the credential.
+    // `POST /api/auth/ws-ticket` is not passed here: it falls
+    // through to the standard verification below (verified →
+    // extension inserted → handler; unverified → 401).
+    if matches!(method, Method::GET | Method::HEAD) && gated_chat_socket_path(&path) {
+        return next.run(request).await;
     }
 
     // Public routes: the login GETs and loaded static assets.
@@ -2196,17 +2210,39 @@ mod tests {
             );
         }
 
-        // Sockets and the ticket mint stay refused until D9b.
+        // D9b: the four chat sockets pass the guard to handler
+        // query-ticket auth — a handshake without a ticket is the
+        // handler's 401, not the guard's 403.
+        let upgrade = [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+        ];
         for path in ["/api/ws", "/api/pty", "/api/pub", "/api/events"] {
-            let response = raw_exchange(addr, &raw_request("GET", path, GATED_HOST, &[], "")).await;
-            assert_eq!(response.status, 403, "{path}");
+            let response =
+                raw_exchange(addr, &raw_request("GET", path, GATED_HOST, &upgrade, "")).await;
+            assert_eq!(response.status, 401, "{path}");
         }
+        // Only the kanban stream still refuses.
+        let response = raw_exchange(
+            addr,
+            &raw_request("GET", "/api/plugins/kanban/events", GATED_HOST, &[], ""),
+        )
+        .await;
+        assert_eq!(response.status, 403);
+        // The ticket mint takes the standard gate now: 401
+        // without auth, in the pinned shape.
         let response = raw_exchange(
             addr,
             &raw_request("POST", "/api/auth/ws-ticket", GATED_HOST, &[], ""),
         )
         .await;
-        assert_eq!(response.status, 403);
+        assert_eq!(response.status, 401);
+        assert_eq!(
+            response.json(),
+            serde_json::json!({"error": "unauthorized", "Detail": "Unauthorized"}),
+        );
 
         // Protected HTML navigation 302s to the login page.
         let response = raw_exchange(addr, &raw_request("GET", "/", GATED_HOST, &[], "")).await;

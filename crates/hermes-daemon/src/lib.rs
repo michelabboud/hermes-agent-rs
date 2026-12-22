@@ -57,6 +57,7 @@ pub(crate) mod dashboard_auth;
 pub(crate) mod dashboard_auth_jwt;
 pub(crate) mod dashboard_auth_oidc;
 pub(crate) mod dashboard_auth_routes;
+pub(crate) mod dashboard_socket_auth;
 pub mod delivery;
 pub mod error;
 pub mod goals_watcher;

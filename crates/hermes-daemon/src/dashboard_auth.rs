@@ -227,12 +227,18 @@ struct Family {
 /// by kind and channel, plus recently renewed refresh digests so
 /// concurrent waiters share one renewal. The renewal commit and
 /// the recent insert land under one lock hold, so a waiter never
-/// sees a committed rotation without its linger entry. No `Debug`.
+/// sees a committed rotation without its linger entry. Live
+/// dashboard sockets also hold `watch` receivers off
+/// `family_watchers` (one channel per family, `true` = live);
+/// `drop_family` flips the channel to `false` under this same
+/// lock, so a socket either subscribes to a live family or is
+/// refused — never silently orphaned. No `Debug`.
 struct Ledger {
     families: std::collections::HashMap<String, Family>,
     by_access: std::collections::HashMap<(Channel, [u8; 32]), String>,
     by_refresh: std::collections::HashMap<(Channel, [u8; 32]), String>,
     recent: std::collections::HashMap<(Channel, [u8; 32]), (SessionGrant, std::time::Instant)>,
+    family_watchers: std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
 }
 
 /// One renewal outcome, shared with every waiter on the flight.
@@ -778,6 +784,7 @@ impl DashboardAuth {
                 by_access: std::collections::HashMap::new(),
                 by_refresh: std::collections::HashMap::new(),
                 recent: std::collections::HashMap::new(),
+                family_watchers: std::collections::HashMap::new(),
             })),
             flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -933,6 +940,42 @@ impl DashboardAuth {
             .families
             .get(id)
             .is_some_and(|family| family.refresh_expires_at > now)
+    }
+
+    /// Subscribe a live dashboard socket to one family's
+    /// lifetime: `None` unless the family exists with a live
+    /// refresh (the same liveness predicate as
+    /// [`Self::family_active`]). The check and the subscription
+    /// land under the one ledger lock, so revocation
+    /// ([`drop_family`]) can neither slip between them nor
+    /// strand a new receiver: a family dropped first refuses
+    /// here, and a subscribed receiver always observes the
+    /// drop. Concurrent sockets on one family share its
+    /// channel; a receiverless (stale) sender is replaced with
+    /// a fresh channel. Rotation never touches the channel, so
+    /// live families keep their watchers across rotation.
+    pub(crate) fn subscribe_family(&self, id: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let mut ledger = lock_ledger(&self.ledger);
+        let now = (self.clock)();
+        if !ledger
+            .families
+            .get(id)
+            .is_some_and(|family| family.refresh_expires_at > now)
+        {
+            return None;
+        }
+        if ledger
+            .family_watchers
+            .get(id)
+            .is_none_or(|sender| sender.is_closed())
+        {
+            let (sender, _) = tokio::sync::watch::channel(true);
+            ledger.family_watchers.insert(id.to_owned(), sender);
+        }
+        ledger
+            .family_watchers
+            .get(id)
+            .map(|sender| sender.subscribe())
     }
 
     /// Drop one family by ID. Unknown IDs are a no-op. The logout
@@ -1329,6 +1372,13 @@ fn drop_family(ledger: &mut Ledger, family_id: &str) {
         ledger
             .by_refresh
             .remove(&(family.channel, family.refresh_digest));
+    }
+    // The single revocation funnel (logout, terminal refresh
+    // failure, expiry purge): live sockets subscribed via
+    // `subscribe_family` observe `false` and close. Send errors
+    // (no receivers) are ignored; the sender is removed either way.
+    if let Some(sender) = ledger.family_watchers.remove(family_id) {
+        let _ = sender.send(false);
     }
 }
 
@@ -1983,6 +2033,7 @@ pub(crate) fn load_with_env(
             by_access: std::collections::HashMap::new(),
             by_refresh: std::collections::HashMap::new(),
             recent: std::collections::HashMap::new(),
+            family_watchers: std::collections::HashMap::new(),
         })),
         flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
