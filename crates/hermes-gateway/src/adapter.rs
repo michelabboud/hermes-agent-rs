@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::messaging::{Download, Event, Limits, RemoteFile, Route};
+use crate::messaging::{Download, Event, Kind, Limits, RemoteFile, Route};
 
 /// Provider acknowledgement for one delivered message.
 pub type ReceiptId = String;
@@ -360,6 +360,26 @@ pub trait PlatformAdapter: Send + Sync {
         Err(AdapterError::unsupported(self.platform(), "download"))
     }
 
+    /// Read a stored delivery target in this platform's own syntax.
+    /// Default: the whole target is one opaque chat id with no thread,
+    /// kept exactly as written: an id may itself contain separators (a
+    /// Matrix room id has a colon), so nothing is split off it. A blank
+    /// target is refused.
+    fn parse_target(&self, target: &str) -> Result<Route, AdapterError> {
+        if target.trim().is_empty() {
+            return Err(AdapterError::Malformed {
+                platform: self.platform().to_owned(),
+                detail: "the delivery target is blank".to_owned(),
+            });
+        }
+        Ok(Route {
+            chat: target.to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        })
+    }
+
     /// Answer a callback query. Default: named refusal.
     async fn answer_callback(&self, _id: &str, _text: &str) -> Result<(), AdapterError> {
         Err(AdapterError::unsupported(
@@ -664,6 +684,30 @@ mod tests {
                 .expect_err("a threaded document is refused by name"),
             "media_to",
         );
+    }
+
+    #[test]
+    fn parse_target_default_is_one_opaque_chat() {
+        let fake = Fake::new(vec![]);
+        let adapter: &dyn PlatformAdapter = &fake;
+        for target in ["c1", "-8:7", "!room:example.org", "@name"] {
+            assert_eq!(
+                adapter.parse_target(target).expect("an opaque chat"),
+                Route {
+                    chat: target.to_owned(),
+                    kind: Kind::Group,
+                    thread: None,
+                    scope: None,
+                }
+            );
+        }
+        for blank in ["", "  ", "\t\n"] {
+            let err = adapter.parse_target(blank).expect_err("blank refused");
+            assert!(
+                matches!(&err, AdapterError::Malformed { platform, .. } if platform == "fake"),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

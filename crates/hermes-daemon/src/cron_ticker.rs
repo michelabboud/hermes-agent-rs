@@ -20,17 +20,18 @@
 //! (the caller logs a startup warning and serves without a
 //! ticker) rather than ever opening the Python DB.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hermes_cron::{
     AgentCronRunner, CronDeliveryRegistry, CronTurnOverrides, CronTurnPort, Job as CronJob,
-    TICK_INTERVAL_SECS,
+    TICK_INTERVAL_SECS, WEBHOOK_PLATFORM,
 };
 use jiff::ZonedDateTime as Zoned;
 
 use crate::ShutdownReceiver;
+use crate::platforms::isolated_secrets;
 
 /// One enumerated profile home for a tick cycle.
 #[derive(Debug, Clone)]
@@ -244,8 +245,9 @@ pub fn effective_home(home: &Path) -> Result<(PathBuf, Option<PathBuf>), String>
 /// a rejected alias through this port.
 pub struct DaemonCronTurnPort {
     profiles: HashMap<PathBuf, ProfileInfo>,
-    /// Process env captured once at daemon startup; every turn
-    /// and preflight resolves its profile secrets against this.
+    /// Process env captured once at daemon startup. It feeds the
+    /// turns and preflights of the default profile only
+    /// ([`isolated_secrets`]).
     env_snapshot: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
 }
 
@@ -270,10 +272,12 @@ impl DaemonCronTurnPort {
     }
 
     /// Profile secrets with the job's model/provider/base-url pins
-    /// applied (Wave 11.4 B6-9): the captured process env is rebuilt
-    /// pair-by-pair from the public captured-key list, pin overrides
-    /// win over it, and the profile `.env` layer still applies under
-    /// the snapshot exactly as an unpinned turn resolves. The model
+    /// applied (Wave 11.4 B6-9): the pins win over every layer, and the
+    /// layers below them are those of [`isolated_secrets`], exactly as
+    /// an unpinned turn resolves. For the default profile the captured
+    /// process env is rebuilt pair-by-pair from the public captured-key
+    /// list; a named profile starts from no pairs, and reads no Python
+    /// home, so only its own `.env` lies under the pins. The model
     /// pin lands in `HERMES_LLM_MODEL`, which `resolve_chat_model`
     /// reads first; a provider pin selects the wire and leaves the
     /// model id as stored, because a relay receives that id verbatim;
@@ -286,14 +290,16 @@ impl DaemonCronTurnPort {
         overrides: &CronTurnOverrides,
     ) -> hermes_agent::turn_factory::ProfileSecrets {
         use hermes_agent::turn_factory::{CAPTURED_ENV_KEYS, ProcessEnvSnapshot, ProfileSecrets};
-        let mut pairs: Vec<(String, String)> = CAPTURED_ENV_KEYS
-            .iter()
-            .filter_map(|key| {
+        let is_default = info.name == hermes_home::DEFAULT_PROFILE;
+        let python_root = info.python_root.as_deref().filter(|_| is_default);
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        if is_default {
+            pairs.extend(CAPTURED_ENV_KEYS.iter().filter_map(|key| {
                 self.env_snapshot
                     .get(key)
                     .map(|v| ((*key).to_owned(), v.to_owned()))
-            })
-            .collect();
+            }));
+        }
         let set_pair = |pairs: &mut Vec<(String, String)>, key: &str, value: &str| {
             if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) {
                 slot.1 = value.to_owned();
@@ -322,14 +328,10 @@ impl DaemonCronTurnPort {
                 (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
                 (None, Some(model)) => Some(model.to_owned()),
                 (Some(provider), None) if native_provider.is_none() => {
-                    let base = ProfileSecrets::load(
-                        &self.env_snapshot,
-                        &info.home,
-                        info.python_root.as_deref(),
-                    );
+                    let base = isolated_secrets(info, &self.env_snapshot);
                     let resolved = hermes_agent::turn_factory::resolve_chat_model(
                         &info.home,
-                        info.python_root.as_deref(),
+                        python_root,
                         &base,
                     );
                     Some(if resolved.contains('/') {
@@ -344,7 +346,7 @@ impl DaemonCronTurnPort {
             set_pair(&mut pairs, "HERMES_LLM_MODEL", &model);
         }
         let snapshot = ProcessEnvSnapshot::from_vars(pairs);
-        ProfileSecrets::load(&snapshot, &info.home, info.python_root.as_deref())
+        ProfileSecrets::load(&snapshot, &info.home, python_root)
             .with_provider_pin(native_provider)
             .with_base_url_pin(overrides.base_url.as_deref())
     }
@@ -390,7 +392,7 @@ impl CronTurnPort for DaemonCronTurnPort {
         let Some(info) = self.info_for(home) else {
             return Err(Self::untrusted_refusal(home));
         };
-        let secrets = info.secrets(&self.env_snapshot);
+        let secrets = isolated_secrets(&info, &self.env_snapshot);
         hermes_agent::turn_factory::run_cron_turn(
             &info.home,
             &info.name,
@@ -407,7 +409,7 @@ impl CronTurnPort for DaemonCronTurnPort {
         let Some(info) = self.info_for(home) else {
             return Err(Self::untrusted_refusal(home));
         };
-        let secrets = info.secrets(&self.env_snapshot);
+        let secrets = isolated_secrets(&info, &self.env_snapshot);
         hermes_agent::turn_factory::cron_preflight(
             &info.home,
             info.python_root.as_deref(),
@@ -494,6 +496,9 @@ pub struct CronTicker {
     /// `None` (tests) leaves every non-local platform unwired, which
     /// settles failed honestly before any turn.
     delivery_registry: Option<Arc<CronDeliveryRegistry>>,
+    /// Delivery lanes per canonical profile home, when boot built them.
+    /// `None` gives every profile [`Self::delivery_registry`].
+    profile_registries: Option<BTreeMap<PathBuf, Arc<CronDeliveryRegistry>>>,
     runner_owner: String,
     /// Homes already warned about in this process (missing key
     /// or corrupt store): one line per home, never per cycle.
@@ -526,6 +531,7 @@ impl CronTicker {
             port_override: None,
             now_fn: None,
             delivery_registry: Some(Arc::new(CronDeliveryRegistry::with_default_webhook())),
+            profile_registries: None,
             runner_owner: format!("hermes-cron-ticker-{}", std::process::id()),
             warned: HashSet::new(),
         }
@@ -544,6 +550,7 @@ impl CronTicker {
             port_override: Some(port),
             now_fn: None,
             delivery_registry: None,
+            profile_registries: None,
             runner_owner: "hermes-cron-ticker-test".to_owned(),
             warned: HashSet::new(),
         }
@@ -563,6 +570,45 @@ impl CronTicker {
     pub fn with_delivery_registry(mut self, registry: Arc<CronDeliveryRegistry>) -> Self {
         self.delivery_registry = Some(registry);
         self
+    }
+
+    /// Builder: the delivery lanes of each profile, keyed by its
+    /// canonical home. A profile listed here uses its own registry; one
+    /// that is not (created after boot) keeps only the webhook lane of
+    /// the shared registry, so its chat jobs settle failed until a
+    /// restart builds its lanes rather than going out through another
+    /// profile's bot.
+    pub fn with_profile_registries(
+        mut self,
+        map: BTreeMap<PathBuf, Arc<CronDeliveryRegistry>>,
+    ) -> Self {
+        self.profile_registries = Some(
+            map.into_iter()
+                .map(|(home, registry)| (home.canonicalize().unwrap_or(home), registry))
+                .collect(),
+        );
+        self
+    }
+
+    /// The delivery lanes for the profile at `home`: exactly its own when
+    /// profiles have their own, otherwise the shared ones.
+    fn registry_for_home(&self, home: &Path) -> Option<Arc<CronDeliveryRegistry>> {
+        let Some(profiles) = &self.profile_registries else {
+            return self.delivery_registry.clone();
+        };
+        // A home that cannot be resolved matches no profile.
+        let own = home
+            .canonicalize()
+            .ok()
+            .and_then(|canonical| profiles.get(&canonical));
+        match own {
+            Some(registry) => Some(registry.clone()),
+            None => self
+                .delivery_registry
+                .as_deref()
+                .and_then(|shared| shared.adapter_for(WEBHOOK_PLATFORM))
+                .map(|webhook| Arc::new(CronDeliveryRegistry::new().with_adapter(webhook))),
+        }
     }
 
     /// Fresh now for one profile tick: the injected clock when
@@ -625,8 +671,8 @@ impl CronTicker {
                     hermes_agent::turn_factory::config_catch_up_missed_at(&info.home)
                         .unwrap_or(true),
                 );
-            let runner = match &self.delivery_registry {
-                Some(registry) => runner.with_delivery_registry(registry.clone()),
+            let runner = match self.registry_for_home(&info.home) {
+                Some(registry) => runner.with_delivery_registry(registry),
                 None => runner,
             };
             if let Err(error) = port.preflight(&info.home).await {
@@ -1181,6 +1227,172 @@ mod tests {
             alpha_attempts[0].claimed_ts,
             T0 + 3600 + 600,
             "later profile stamped fresh at its own tick start, not the shared cycle ts"
+        );
+    }
+
+    /// Delivery lane that counts what it was handed.
+    struct FakeLane {
+        platform: &'static str,
+        sent: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeLane {
+        fn new(platform: &'static str) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let lane = Arc::new(Self {
+                platform,
+                sent: sent.clone(),
+            });
+            (lane, sent)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_cron::CronDelivery for FakeLane {
+        fn platform(&self) -> &str {
+            self.platform
+        }
+        async fn deliver(
+            &self,
+            job: &CronJob,
+            _text: &str,
+            _attempt_id: &str,
+        ) -> Result<String, String> {
+            self.sent.lock().unwrap().push(job.id.clone());
+            Ok(format!("{}-receipt", self.platform))
+        }
+    }
+
+    fn seed_due_job_for(home: &Path, platform: &str) -> String {
+        std::fs::create_dir_all(home).unwrap();
+        let mut job = NewJob::prompt(Schedule::interval(60).unwrap(), "due job");
+        job.platform = platform.to_owned();
+        job.target = "target".to_owned();
+        CronStore::open(&home.join("cron.db"))
+            .unwrap()
+            .create_job(&job, &at(T0))
+            .unwrap()
+            .id
+    }
+
+    fn only_attempt(home: &Path, job: &str) -> hermes_cron::Attempt {
+        let store = CronStore::open(&home.join("cron.db")).unwrap();
+        let mut attempts = store.list_attempts(job).unwrap();
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        attempts.remove(0)
+    }
+
+    /// A profile with its own registry uses that one. A profile without
+    /// one keeps the shared webhook lane and nothing else, even when the
+    /// shared registry holds a chat bot.
+    #[tokio::test]
+    async fn tick_cycle_prefers_the_registry_of_the_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let alpha_home = root.join("profiles").join("alpha");
+        let new_home = root.join("profiles").join("newcomer");
+        let alpha_chat = seed_due_job_for(&alpha_home, "telegram");
+        let new_chat = seed_due_job_for(&new_home, "telegram");
+        let new_hook = seed_due_job_for(&new_home, "webhook");
+
+        let (shared_bot, shared_chats) = FakeLane::new("telegram");
+        let (shared_hook, shared_hooks) = FakeLane::new("webhook");
+        let (alpha_bot, alpha_chats) = FakeLane::new("telegram");
+        let shared = CronDeliveryRegistry::new()
+            .with_adapter(shared_bot)
+            .with_adapter(shared_hook);
+        let own = CronDeliveryRegistry::new().with_adapter(alpha_bot);
+        let port: Arc<dyn CronTurnPort> = Arc::new(FakePort {
+            preflight_error: None,
+            turns: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut ticker = CronTicker::with_port(root.clone(), None, port)
+            .with_profile_registries(BTreeMap::from([(
+                alpha_home.canonicalize().unwrap(),
+                Arc::new(own),
+            )]))
+            .with_delivery_registry(Arc::new(shared));
+        ticker.tick_cycle_at(&at(T0 + 3600)).await;
+
+        assert_eq!(*alpha_chats.lock().unwrap(), vec![alpha_chat.clone()]);
+        assert_eq!(only_attempt(&alpha_home, &alpha_chat).status, "delivered");
+        assert!(
+            shared_chats.lock().unwrap().is_empty(),
+            "the shared bot never serves a profile that did not register it"
+        );
+        let refused = only_attempt(&new_home, &new_chat);
+        assert_eq!(refused.status, "failed");
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("telegram")),
+            "{:?}",
+            refused.error
+        );
+        assert_eq!(*shared_hooks.lock().unwrap(), vec![new_hook.clone()]);
+        assert_eq!(only_attempt(&new_home, &new_hook).status, "delivered");
+    }
+
+    /// A pin never opens another layer: a named profile's pinned view has
+    /// its own `.env` and the job's pins, and no process value and no file
+    /// of the Python home. The default profile keeps its process layer.
+    #[test]
+    fn pinned_secrets_of_a_named_profile_see_only_its_own_file() {
+        use hermes_agent::turn_factory::ProcessEnvSnapshot;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        let home = root.join("profiles").join("work");
+        let python = dir.path().join("python");
+        for path in [&home, &python] {
+            std::fs::create_dir_all(path).expect("home");
+        }
+        std::fs::write(python.join(".env"), "GEMINI_API_KEY=python-file-key\n").expect("env");
+        std::fs::write(home.join(".env"), "ANTHROPIC_API_KEY=work-file-key\n").expect("env");
+        let port = DaemonCronTurnPort::new(
+            &root,
+            Some(&python),
+            Arc::new(ProcessEnvSnapshot::from_vars([
+                ("OPENAI_API_KEY", "default-process-key"),
+                ("HERMES_LLM_MODEL", "default-process-model"),
+                ("HERMES_LLM_BASE_URL", "https://default.example.test/v1"),
+            ])),
+        );
+        let info = |name: &str, home: &Path| ProfileInfo {
+            name: name.to_owned(),
+            home: home.to_path_buf(),
+            root: root.clone(),
+            python_root: Some(python.clone()),
+        };
+        // An unroutable provider alone makes the port resolve the
+        // profile's own model first.
+        let provider_only = CronTurnOverrides {
+            model: None,
+            provider: Some("deepseek".to_owned()),
+            base_url: None,
+        };
+        let model_pin = CronTurnOverrides {
+            model: Some("pinned-model".to_owned()),
+            provider: None,
+            base_url: None,
+        };
+
+        for pin in [&provider_only, &model_pin] {
+            let named = port.pinned_secrets(&info("work", &home), pin);
+            assert_eq!(named.get("OPENAI_API_KEY"), None);
+            assert_eq!(named.get("HERMES_LLM_BASE_URL"), None);
+            assert_eq!(named.get("GEMINI_API_KEY"), None);
+            assert_eq!(named.get("ANTHROPIC_API_KEY"), Some("work-file-key"));
+            let model = named.get("HERMES_LLM_MODEL").expect("pinned model");
+            assert!(!model.contains("default-process-model"), "{model}");
+        }
+
+        let default = port.pinned_secrets(&info("default", &root), &provider_only);
+        assert_eq!(default.get("OPENAI_API_KEY"), Some("default-process-key"));
+        assert_eq!(default.get("GEMINI_API_KEY"), Some("python-file-key"));
+        assert_eq!(
+            default.get("HERMES_LLM_MODEL"),
+            Some("deepseek/default-process-model")
         );
     }
 
