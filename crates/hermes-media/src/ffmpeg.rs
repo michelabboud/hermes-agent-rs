@@ -605,6 +605,41 @@ async fn check_speech_output(output: &Path) -> Result<()> {
     require_private_parent(output, "output").await
 }
 
+/// Basename allowed in a speech concat list: a generated ASCII name
+/// (`[A-Za-z0-9._-]`, never leading `.`/`-`, never `..`, with a non-empty
+/// alphanumeric extension). Anything else — a caller path, a remote name,
+/// a name with quotes or controls — is refused before a list is written,
+/// so list lines are always `file '<basename>'` with nothing to escape.
+fn concat_list_basename(path: &Path) -> Result<String> {
+    let name = speech_name(path);
+    let invalid = || {
+        MediaError::InvalidArgument(format!(
+            "speech concat file is not a generated scratch file: {name}"
+        ))
+    };
+    let raw = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+    let charset_ok = raw.is_ascii()
+        && raw.len() <= 128
+        && !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !raw.starts_with('.')
+        && !raw.starts_with('-')
+        && !raw.contains("..");
+    let (stem, ext) = raw.rsplit_once('.').unwrap_or(("", ""));
+    let suffix_ok =
+        !stem.is_empty() && !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    if charset_ok && suffix_ok {
+        Ok(raw.to_string())
+    } else {
+        Err(invalid())
+    }
+}
+
 impl Ffmpeg {
     /// ffprobe argv for the speech boundary: local `file:` protocol and the
     /// speech demuxer list set before the single `-i` input.
@@ -785,6 +820,153 @@ impl Ffmpeg {
                 detail: format!("output {name} is not valid audio: {e}"),
             })?;
         Ok(())
+    }
+
+    /// ffmpeg argv for speech concatenation of owned scratch files: the
+    /// concat demuxer over one generated list file, safe mode on, local
+    /// `file:` protocol only, stream copy, `-fs` output cap. The demuxer
+    /// allowlist is the speech list plus `concat` alone; the list itself
+    /// is written by [`Ffmpeg::concat_speech_audio`] from validated
+    /// basenames, never from caller-supplied paths.
+    pub fn speech_concat_args(
+        list_file: &Path,
+        output: &Path,
+        max_output_bytes: u64,
+    ) -> Result<Vec<String>> {
+        if max_output_bytes == 0 {
+            return Err(MediaError::InvalidArgument(
+                "speech concat output cap must be at least 1 byte".into(),
+            ));
+        }
+        if output == list_file {
+            return Err(MediaError::InvalidArgument(
+                "speech concat output must differ from its list file".into(),
+            ));
+        }
+        let formats = format!("{SPEECH_DEMUXER_WHITELIST},concat");
+        Ok(vec![
+            "-nostdin".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+            "-protocol_whitelist".into(),
+            SPEECH_PROTOCOL_WHITELIST.into(),
+            "-format_whitelist".into(),
+            formats,
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "1".into(),
+            "-i".into(),
+            speech_file_arg(list_file, "input")?,
+            "-c:a".into(),
+            "copy".into(),
+            "-map_metadata".into(),
+            "-1".into(),
+            "-vn".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-fs".into(),
+            max_output_bytes.to_string(),
+            speech_file_arg(output, "output")?,
+        ])
+    }
+
+    /// Concatenate owned speech files already staged under `scratch`
+    /// (plan 07 S11b). Every input and the output must be a direct child
+    /// of `scratch` with a generated ASCII basename
+    /// ([`concat_list_basename`]); anything else is refused before any
+    /// spawn. The relative concat list is generated in `scratch`, used
+    /// once, and removed; a failed run also removes the partial output.
+    /// Output is stream-copied under `max_output_bytes` (at most
+    /// [`SPEECH_OUTPUT_MAX_BYTES`]); success means the output exists as a
+    /// non-empty regular file under the cap. Verifying the container
+    /// still matches the inputs is the caller's job (`pack_speech_audio`
+    /// re-sniffs before marking anything combined).
+    pub async fn concat_speech_audio(
+        &self,
+        scratch: &Path,
+        inputs: &[PathBuf],
+        output: &Path,
+        max_output_bytes: u64,
+    ) -> Result<()> {
+        if max_output_bytes == 0 {
+            return Err(MediaError::InvalidArgument(
+                "speech concat output cap must be at least 1 byte".into(),
+            ));
+        }
+        let cap = max_output_bytes.min(SPEECH_OUTPUT_MAX_BYTES);
+        if inputs.len() < 2 {
+            return Err(MediaError::InvalidArgument(
+                "speech concat needs at least two inputs".into(),
+            ));
+        }
+        if output.parent() != Some(scratch) {
+            return Err(MediaError::InvalidArgument(format!(
+                "speech concat output is not in the scratch directory: {}",
+                speech_name(output)
+            )));
+        }
+        concat_list_basename(output)?;
+        let mut names: Vec<String> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if input == output || input.parent() != Some(scratch) {
+                return Err(MediaError::InvalidArgument(format!(
+                    "speech concat input is not a scratch file: {}",
+                    speech_name(input)
+                )));
+            }
+            names.push(concat_list_basename(input)?);
+            check_speech_input(input).await?;
+        }
+        check_speech_output(output).await?;
+
+        let list_file = crate::media_files::generated_path(scratch, "concat", "txt")?;
+        let mut list = String::new();
+        for name in &names {
+            list.push_str(&format!("file '{name}'\n"));
+        }
+        tokio::fs::write(&list_file, &list).await.map_err(|e| {
+            MediaError::Io(format!(
+                "write speech concat list {}: {}",
+                speech_name(&list_file),
+                e.kind()
+            ))
+        })?;
+
+        let program = self.ffmpeg_bin.to_string_lossy().into_owned();
+        let name = speech_name(output);
+        let mut outcome: Result<()> = match Self::speech_concat_args(&list_file, output, cap) {
+            Ok(args) => self
+                .run_bounded(&self.ffmpeg_bin, &args, None)
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if outcome.is_ok() {
+            outcome = match tokio::fs::symlink_metadata(output).await {
+                Ok(meta) if meta.file_type().is_file() && meta.len() > 0 && meta.len() < cap => {
+                    Ok(())
+                }
+                Ok(meta) => Err(MediaError::SidecarFailed {
+                    program: program.clone(),
+                    detail: format!(
+                        "output {name} is empty, invalid, or reached the {cap}-byte cap ({} bytes)",
+                        meta.len()
+                    ),
+                }),
+                Err(e) => Err(MediaError::SidecarFailed {
+                    program: program.clone(),
+                    detail: format!("no output {name}: {}", e.kind()),
+                }),
+            };
+        }
+        let _ = tokio::fs::remove_file(&list_file).await;
+        if outcome.is_err() {
+            let _ = tokio::fs::remove_file(output).await;
+        }
+        outcome
     }
 
     /// Spawn with null stdin and stderr, optionally capture at most

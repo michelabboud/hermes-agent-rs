@@ -2,7 +2,8 @@
 //! container by magic bytes, stage it under an honest extension inside a
 //! caller-owned private scratch directory, and convert it to voice-ready
 //! Ogg Opus (or to a requested format) through the constrained speech
-//! ffmpeg boundary when wanted.
+//! ffmpeg boundary when wanted. Plan 07 S11b adds platform delivery
+//! profiles and packing of the final staged parts under those caps.
 //!
 //! Reconstruction note: the Python references this task names
 //! (`speech/audio_container.py::sniff_container`,
@@ -16,9 +17,11 @@
 //! voice only when its beginning-of-stream packet is an OpusHead packet,
 //! and unknown or empty audio fails closed.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 use crate::error::{MediaError, Result, reject_foreign_db_path};
@@ -83,6 +86,122 @@ pub struct StagedAudio {
     pub path: PathBuf,
     /// Verified Ogg Opus suitable for voice delivery.
     pub voice: bool,
+}
+
+/// Per-platform size budget for final speech delivery (plan 07 S11b):
+/// no delivered file may exceed `max_file_bytes`, and packing groups
+/// parts only up to `target_file_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeliveryProfile {
+    /// Normalized platform name (`telegram`, `discord`, `default`, ...).
+    pub platform: String,
+    /// Hard per-file delivery limit in bytes.
+    pub max_file_bytes: usize,
+    /// Packing target in bytes (a fraction of the hard limit).
+    pub target_file_bytes: usize,
+}
+
+const MIB: usize = 1024 * 1024;
+/// Telegram delivery default (plan Interfaces).
+const TELEGRAM_MAX_FILE_BYTES: usize = 50 * MIB;
+/// Discord and every other platform's delivery default.
+const DEFAULT_MAX_FILE_BYTES: usize = 10 * MIB;
+/// Default packing ratio of the hard limit.
+const DEFAULT_SAFETY_RATIO: f64 = 0.85;
+
+/// Resolve the delivery profile for `platform` from the `tts` config
+/// section (plan 07 S11b). Defaults: Telegram 50 MiB, Discord and
+/// everything else 10 MiB, target ratio 0.85. An override at
+/// `tts.delivery_profiles.<platform>.{max_file_bytes,safety_ratio}`
+/// (falling back to a `default` entry) is accepted field by field: the
+/// cap must be a positive integer and the ratio finite in (0, 1];
+/// anything else is ignored. A configured cap is clamped to the
+/// platform default ceiling — no adapter upload maximum lives in this
+/// crate, so the platform default itself is the ceiling an override
+/// may not exceed.
+pub fn delivery_profile(platform: &str, tts: &Value) -> AudioDeliveryProfile {
+    let normalized = platform.trim().to_ascii_lowercase();
+    let platform_name = if normalized.is_empty() {
+        "default".to_string()
+    } else {
+        normalized
+    };
+    let ceiling = if platform_name == "telegram" {
+        TELEGRAM_MAX_FILE_BYTES
+    } else {
+        DEFAULT_MAX_FILE_BYTES
+    };
+    let mut max_file_bytes = ceiling;
+    let mut ratio = DEFAULT_SAFETY_RATIO;
+    if let Some(section) = delivery_section(tts, &platform_name) {
+        if let Some(configured) = positive_int(section.get("max_file_bytes")) {
+            max_file_bytes = configured.min(ceiling);
+        }
+        if let Some(configured) = valid_ratio(section.get("safety_ratio")) {
+            ratio = configured;
+        }
+    }
+    let target_file_bytes = delivery_target(max_file_bytes, ratio);
+    AudioDeliveryProfile {
+        platform: platform_name,
+        max_file_bytes,
+        target_file_bytes,
+    }
+}
+
+/// The `delivery_profiles.<platform>` object (exact key, then a trimmed
+/// case-insensitive match, then the same for `default`), if present.
+fn delivery_section<'a>(
+    tts: &'a Value,
+    platform: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    let profiles = tts.get("delivery_profiles")?.as_object()?;
+    for key in [platform, "default"] {
+        if let Some(section) = get_ci(profiles, key).and_then(Value::as_object) {
+            return Some(section);
+        }
+    }
+    None
+}
+
+fn get_ci<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+    object.get(key).or_else(|| {
+        object
+            .iter()
+            .find(|(candidate, _)| candidate.trim().eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    })
+}
+
+/// A positive JSON integer as `usize` (floats, strings, bools, zero and
+/// negatives are not accepted).
+fn positive_int(value: Option<&Value>) -> Option<usize> {
+    let number = value?.as_u64()?;
+    if number == 0 {
+        return None;
+    }
+    usize::try_from(number).ok()
+}
+
+/// A finite JSON number in (0, 1].
+fn valid_ratio(value: Option<&Value>) -> Option<f64> {
+    let ratio = value?.as_f64()?;
+    if ratio.is_finite() && ratio > 0.0 && ratio <= 1.0 {
+        Some(ratio)
+    } else {
+        None
+    }
+}
+
+fn delivery_target(max_file_bytes: usize, ratio: f64) -> usize {
+    let target = (max_file_bytes as f64 * ratio) as usize;
+    if max_file_bytes == 0 {
+        0
+    } else if target == 0 {
+        1
+    } else {
+        target.min(max_file_bytes)
+    }
 }
 
 /// Bytes read from the head of a staged file for revalidation. An OpusHead
@@ -555,6 +674,214 @@ pub async fn stage_speech_audio(
     )
 }
 
+/// Outcome of one packing attempt over a same-suffix, same-voice group.
+enum PackOutcome {
+    /// Members combined into one verified file within the target.
+    Combined(StagedAudio),
+    /// Concat verified but the output exceeds the target: split the
+    /// group in half and retry each half.
+    Oversize,
+    /// Concat unavailable, ineligible, or unverifiable: keep members.
+    Keep,
+}
+
+/// Pack final staged speech parts under a delivery profile (plan 07 S11b).
+///
+/// Empty input is refused, and every part is measured before any
+/// concatenation: a part above the hard limit stops the whole invocation
+/// with a `Final-encoded TTS chunk exceeds ... delivery limit` error and
+/// delivers no paths. Adjacent parts with the same suffix and voice flag
+/// are greedily grouped under the target; a group is concatenated through
+/// [`Ffmpeg::concat_speech_audio`] (owned scratch files only) and the
+/// output is rechecked by magic bytes and size before it replaces its
+/// members. A failed or unverifiable concat keeps the members; a verified
+/// but oversize concat splits the group in half and retries each half
+/// through a work queue, preserving order. The returned flag is true
+/// only when at least one group actually combined. Consumed member files
+/// are removed from `scratch` on a successful combine; `scratch` itself
+/// stays caller-owned.
+pub async fn pack_speech_audio(
+    scratch: &Path,
+    chunks: Vec<StagedAudio>,
+    profile: &AudioDeliveryProfile,
+    ffmpeg: &Ffmpeg,
+) -> Result<(Vec<StagedAudio>, bool)> {
+    if chunks.is_empty() {
+        return Err(MediaError::InvalidArgument(
+            "no staged speech audio to pack".into(),
+        ));
+    }
+    if profile.max_file_bytes == 0 {
+        return Err(MediaError::InvalidArgument(
+            "speech delivery limit must be at least 1 byte".into(),
+        ));
+    }
+    let hard = profile.max_file_bytes as u64;
+    let target = if profile.target_file_bytes == 0 {
+        hard
+    } else {
+        (profile.target_file_bytes as u64).min(hard)
+    };
+    ensure_scratch(scratch).await?;
+
+    // Measure and reject over-limit parts before any concatenation, so a
+    // failed invocation delivers no paths at all.
+    let mut sized: Vec<(StagedAudio, u64)> = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let meta = tokio::fs::metadata(&chunk.path).await.map_err(|e| {
+            MediaError::Io(format!(
+                "inspect staged speech audio {}: {}",
+                display_name(&chunk.path),
+                e.kind()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(MediaError::InvalidArgument(format!(
+                "staged speech audio is not a regular file: {}",
+                display_name(&chunk.path)
+            )));
+        }
+        if meta.len() > hard {
+            return Err(MediaError::InvalidArgument(format!(
+                "Final-encoded TTS chunk exceeds the delivery limit: {} is {} bytes (limit {} bytes)",
+                display_name(&chunk.path),
+                meta.len(),
+                hard
+            )));
+        }
+        if meta.len() == 0 {
+            return Err(MediaError::InvalidArgument(format!(
+                "staged speech audio is empty: {}",
+                display_name(&chunk.path)
+            )));
+        }
+        sized.push((chunk, meta.len()));
+    }
+
+    // Greedy adjacent grouping by (suffix, voice) under the target.
+    let mut queue: VecDeque<Vec<(StagedAudio, u64)>> = VecDeque::new();
+    let mut iter = sized.into_iter();
+    if let Some(first) = iter.next() {
+        let mut group = vec![first];
+        let mut total = group[0].1;
+        for part in iter {
+            let same_kind = suffix_key(&part.0.path) == suffix_key(&group[0].0.path)
+                && part.0.voice == group[0].0.voice;
+            if same_kind && total.saturating_add(part.1) <= target {
+                total = total.saturating_add(part.1);
+                group.push(part);
+            } else {
+                queue.push_back(std::mem::take(&mut group));
+                total = part.1;
+                group = vec![part];
+            }
+        }
+        queue.push_back(group);
+    }
+
+    let mut packed: Vec<StagedAudio> = Vec::new();
+    let mut combined_any = false;
+    while let Some(group) = queue.pop_front() {
+        if group.len() == 1 {
+            if let Some((staged, _)) = group.into_iter().next() {
+                packed.push(staged);
+            }
+            continue;
+        }
+        match try_pack_group(scratch, &group, hard, target, ffmpeg).await {
+            PackOutcome::Combined(staged) => {
+                combined_any = true;
+                packed.push(staged);
+            }
+            PackOutcome::Oversize => {
+                let mid = group.len() / 2;
+                let (left, right) = group.split_at(mid);
+                queue.push_front(right.to_vec());
+                queue.push_front(left.to_vec());
+            }
+            PackOutcome::Keep => {
+                packed.extend(group.into_iter().map(|(staged, _)| staged));
+            }
+        }
+    }
+    Ok((packed, combined_any))
+}
+
+fn suffix_key(path: &Path) -> Option<String> {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+}
+
+/// Attempt to combine one group through the owned-scratch concat
+/// boundary, then verify the output by container magic and size.
+async fn try_pack_group(
+    scratch: &Path,
+    group: &[(StagedAudio, u64)],
+    hard: u64,
+    target: u64,
+    ffmpeg: &Ffmpeg,
+) -> PackOutcome {
+    let Some(suffix) = suffix_key(&group[0].0.path) else {
+        return PackOutcome::Keep;
+    };
+    let first_head = match read_head(&group[0].0.path).await {
+        Ok(head) if !head.is_empty() => head,
+        _ => return PackOutcome::Keep,
+    };
+    let expected = sniff_audio(&first_head);
+    if expected == AudioContainer::Unknown {
+        return PackOutcome::Keep;
+    }
+    for (staged, _) in &group[1..] {
+        match read_head(&staged.path).await {
+            Ok(head) if sniff_audio(&head) == expected => {}
+            _ => return PackOutcome::Keep,
+        }
+    }
+    let output = match generated_path(scratch, "speech", &suffix) {
+        Ok(path) => path,
+        Err(_) => return PackOutcome::Keep,
+    };
+    let inputs: Vec<PathBuf> = group
+        .iter()
+        .map(|(staged, _)| staged.path.clone())
+        .collect();
+    if ffmpeg
+        .concat_speech_audio(scratch, &inputs, &output, hard)
+        .await
+        .is_err()
+    {
+        remove_staged(&output).await;
+        return PackOutcome::Keep;
+    }
+    let verified = match tokio::fs::metadata(&output).await {
+        Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() <= hard => {
+            match read_head(&output).await {
+                Ok(head) => {
+                    (!head.is_empty() && sniff_audio(&head) == expected).then_some(meta.len())
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    let Some(output_len) = verified else {
+        remove_staged(&output).await;
+        return PackOutcome::Keep;
+    };
+    if output_len > target {
+        remove_staged(&output).await;
+        return PackOutcome::Oversize;
+    }
+    for staged_path in &inputs {
+        remove_staged(staged_path).await;
+    }
+    PackOutcome::Combined(StagedAudio {
+        path: output,
+        voice: group[0].0.voice,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +1187,277 @@ mod tests {
         assert_ne!(
             sniff_audio(b"OggS\x00\x02OpusHead"),
             AudioContainer::OggOpus
+        );
+    }
+
+    fn pack_profile(max_file_bytes: usize, target_file_bytes: usize) -> AudioDeliveryProfile {
+        AudioDeliveryProfile {
+            platform: "discord".to_string(),
+            max_file_bytes,
+            target_file_bytes,
+        }
+    }
+
+    fn fixture(dir: &Path, name: &str, bytes: &[u8]) -> StagedAudio {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        StagedAudio { path, voice: false }
+    }
+
+    fn host_ffmpeg() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[tokio::test]
+    async fn speech_rejects_hard_cap_and_packs_in_order() {
+        let dir = private_tempdir();
+        let profile = pack_profile(10, 8);
+
+        // An 11-byte singleton over the 10-byte hard cap stops the whole
+        // invocation: the error names the delivery limit and no paths are
+        // delivered from the failed call.
+        let big = fixture(dir.path(), "big.wav", &[0u8; 11]);
+        let small = fixture(dir.path(), "small.wav", b"RIFF");
+        let err = pack_speech_audio(
+            dir.path(),
+            vec![big.clone(), small.clone()],
+            &profile,
+            &missing_ffmpeg(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Final-encoded TTS chunk exceeds"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("delivery limit"), "{err}");
+
+        // Empty input is refused outright.
+        assert!(
+            pack_speech_audio(dir.path(), Vec::new(), &profile, &missing_ffmpeg())
+                .await
+                .is_err()
+        );
+
+        // Three tiny parts in order: two same-suffix parts that fit the
+        // target group together, a mixed-suffix part never joins them.
+        // With no converter the group keeps its members, in order.
+        let a = fixture(dir.path(), "part_a.wav", b"RIFF");
+        let b = fixture(dir.path(), "part_b.wav", b"RIFF");
+        let c = fixture(dir.path(), "part_c.mp3", b"ID3\x00");
+        let inputs = vec![a.clone(), b.clone(), c.clone()];
+        let (packed, combined) =
+            pack_speech_audio(dir.path(), inputs.clone(), &profile, &missing_ffmpeg())
+                .await
+                .unwrap();
+        assert!(!combined, "no converter means nothing combined");
+        let got: Vec<PathBuf> = packed.iter().map(|s| s.path.clone()).collect();
+        let want: Vec<PathBuf> = inputs.iter().map(|s| s.path.clone()).collect();
+        assert_eq!(got, want, "order and membership preserved on failure");
+
+        // When the host ffmpeg can really concat, two same-format parts
+        // combine into one verified file; mixed suffixes never combine.
+        if host_ffmpeg() {
+            for name in ["tone1.wav", "tone2.wav"] {
+                let out = dir.path().join(name);
+                Ffmpeg::default()
+                    .run_ffmpeg(&[
+                        "-y".into(),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        "sine=frequency=440:duration=0.1".into(),
+                        "-ar".into(),
+                        "8000".into(),
+                        "-ac".into(),
+                        "1".into(),
+                        out.to_string_lossy().into_owned(),
+                    ])
+                    .await
+                    .unwrap();
+            }
+            let t1 = StagedAudio {
+                path: dir.path().join("tone1.wav"),
+                voice: false,
+            };
+            let t2 = StagedAudio {
+                path: dir.path().join("tone2.wav"),
+                voice: false,
+            };
+            let total = std::fs::metadata(&t1.path).unwrap().len() as usize
+                + std::fs::metadata(&t2.path).unwrap().len() as usize;
+            let roomy = pack_profile(total + 1024, total);
+            let (packed, combined) = pack_speech_audio(
+                dir.path(),
+                vec![t1.clone(), t2.clone()],
+                &roomy,
+                &Ffmpeg::default(),
+            )
+            .await
+            .unwrap();
+            assert!(combined, "same-format parts must combine when possible");
+            assert_eq!(packed.len(), 1);
+            let bytes = std::fs::read(&packed[0].path).unwrap();
+            assert_eq!(sniff_audio(&bytes), AudioContainer::Wav);
+            assert!((bytes.len() as usize) <= total, "combined output bounded");
+
+            // Mixed suffixes stay separate even with a working converter.
+            // (The successful combine above consumed tone1.wav; remake it.)
+            if host_encoder("libmp3lame") == Some(true) {
+                Ffmpeg::default()
+                    .run_ffmpeg(&[
+                        "-y".into(),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        "sine=frequency=440:duration=0.1".into(),
+                        "-ar".into(),
+                        "8000".into(),
+                        "-ac".into(),
+                        "1".into(),
+                        t1.path.to_string_lossy().into_owned(),
+                    ])
+                    .await
+                    .unwrap();
+                let mp3_out = dir.path().join("tone3.mp3");
+                Ffmpeg::default()
+                    .run_ffmpeg(&[
+                        "-y".into(),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        "sine=frequency=440:duration=0.1".into(),
+                        "-ar".into(),
+                        "8000".into(),
+                        "-ac".into(),
+                        "1".into(),
+                        "-c:a".into(),
+                        "libmp3lame".into(),
+                        mp3_out.to_string_lossy().into_owned(),
+                    ])
+                    .await
+                    .unwrap();
+                let t3 = StagedAudio {
+                    path: mp3_out,
+                    voice: false,
+                };
+                let mixed_total = std::fs::metadata(&t1.path).unwrap().len() as usize
+                    + std::fs::metadata(&t3.path).unwrap().len() as usize;
+                let mixed_profile = pack_profile(mixed_total + 1024, mixed_total);
+                let (packed, combined) = pack_speech_audio(
+                    dir.path(),
+                    vec![t1.clone(), t3.clone()],
+                    &mixed_profile,
+                    &Ffmpeg::default(),
+                )
+                .await
+                .unwrap();
+                assert!(!combined, "mixed suffixes must never combine");
+                assert_eq!(packed.len(), 2);
+                assert_eq!(packed[0].path, t1.path);
+                assert_eq!(packed[1].path, t3.path);
+            }
+        } else {
+            eprintln!("host ffmpeg absent; real-concat assertions skipped");
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_concat_failure_returns_parts() {
+        let dir = private_tempdir();
+        let profile = pack_profile(10, 8);
+        let a = fixture(dir.path(), "chunk_a.wav", b"RIFF");
+        let b = fixture(dir.path(), "chunk_b.wav", b"RIFF");
+        let inputs = vec![a, b];
+        let (packed, combined) =
+            pack_speech_audio(dir.path(), inputs.clone(), &profile, &missing_ffmpeg())
+                .await
+                .unwrap();
+        assert!(!combined);
+        assert_eq!(packed, inputs, "returned paths equal input ordered paths");
+        for staged in &packed {
+            assert!(staged.path.is_file(), "member kept: {:?}", staged.path);
+        }
+    }
+
+    #[test]
+    fn delivery_profile_defaults_clamps_and_overrides() {
+        use serde_json::json;
+        let telegram = delivery_profile("telegram", &json!({}));
+        assert_eq!(telegram.platform, "telegram");
+        assert_eq!(telegram.max_file_bytes, 50 * 1024 * 1024);
+        assert_eq!(
+            telegram.target_file_bytes,
+            (50.0 * 1024.0 * 1024.0 * 0.85) as usize
+        );
+
+        let discord = delivery_profile("Discord", &json!({}));
+        assert_eq!(discord.platform, "discord");
+        assert_eq!(discord.max_file_bytes, 10 * 1024 * 1024);
+        assert_eq!(
+            discord.target_file_bytes,
+            (10.0 * 1024.0 * 1024.0 * 0.85) as usize
+        );
+        assert_eq!(
+            delivery_profile("unknown-platform", &json!({})).max_file_bytes,
+            10 * 1024 * 1024
+        );
+
+        // Valid overrides: smaller positive-integer cap, ratio in (0, 1].
+        let tts = json!({
+            "delivery_profiles": {
+                "telegram": {"max_file_bytes": 20 * 1024 * 1024, "safety_ratio": 0.5}
+            }
+        });
+        let custom = delivery_profile("telegram", &tts);
+        assert_eq!(custom.max_file_bytes, 20 * 1024 * 1024);
+        assert_eq!(custom.target_file_bytes, 10 * 1024 * 1024);
+
+        // A configured cap above the adapter ceiling clamps to the default.
+        let tts = json!({
+            "delivery_profiles": {
+                "telegram": {"max_file_bytes": 500 * 1024 * 1024}
+            }
+        });
+        assert_eq!(
+            delivery_profile("telegram", &tts).max_file_bytes,
+            50 * 1024 * 1024
+        );
+
+        // Invalid overrides are ignored field by field.
+        for bad in [
+            json!({"delivery_profiles": {"discord": {"max_file_bytes": 0}}}),
+            json!({"delivery_profiles": {"discord": {"max_file_bytes": -5}}}),
+            json!({"delivery_profiles": {"discord": {"max_file_bytes": 1.5}}}),
+            json!({"delivery_profiles": {"discord": {"max_file_bytes": "100"}}}),
+        ] {
+            assert_eq!(
+                delivery_profile("discord", &bad).max_file_bytes,
+                10 * 1024 * 1024,
+                "{bad}"
+            );
+        }
+        for bad_ratio in [0.0, -0.5, 1.5] {
+            let tts = json!({
+                "delivery_profiles": {"discord": {"safety_ratio": bad_ratio}}
+            });
+            assert_eq!(
+                delivery_profile("discord", &tts).target_file_bytes,
+                (10.0 * 1024.0 * 1024.0 * 0.85) as usize,
+                "ratio {bad_ratio} must be ignored"
+            );
+        }
+        let tts = json!({"delivery_profiles": {"discord": {"safety_ratio": 1}}});
+        assert_eq!(
+            delivery_profile("discord", &tts).target_file_bytes,
+            10 * 1024 * 1024,
+            "ratio 1 is valid and targets the full cap"
         );
     }
 }
