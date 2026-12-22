@@ -12,9 +12,9 @@
 //! follows the plan text and the existing Rust wake-listener shape.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -128,6 +128,17 @@ pub(super) fn parse_voice_record_key(raw: &str) -> Option<RecordKey> {
     }
 }
 
+/// Which completed turns get spoken replies while TTS is on
+/// (`voice.auto_tts_mode`, plan 07 S20b): `all` (the shipped
+/// default) speaks every completed unsuppressed turn;
+/// `voice_only` speaks only voice-origin turns. Unknown values
+/// keep `all`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AutoTtsMode {
+    All,
+    VoiceOnly,
+}
+
 /// Parsed `voice.*` terminal settings (plan 07 S20): the record
 /// key binding, transcript routing, stop phrases, the
 /// `auto_tts` default, and the recorder numeric knobs. Bogus or
@@ -142,6 +153,14 @@ pub(super) struct VoiceConfig {
     /// `voice.auto_tts` under the S15b truthiness (see
     /// [`voice_auto_tts_truthy`]); shipped default false.
     pub(super) auto_tts: bool,
+    /// Spoken-reply scope (`voice.auto_tts_mode`, S20b).
+    pub(super) auto_tts_mode: AutoTtsMode,
+    /// Synthetic capture tones (`voice.beep_enabled`, S20b);
+    /// shipped default true, bogus values keep true.
+    pub(super) beep_enabled: bool,
+    /// Capture-tone loudness (`voice.beep_volume`, S20b), clamped
+    /// to 0.0..=1.0; shipped default 0.3.
+    pub(super) beep_volume: f32,
     pub(super) silence_threshold: f64,
     pub(super) silence_duration_s: f64,
     pub(super) max_recording_seconds: f64,
@@ -154,6 +173,9 @@ impl Default for VoiceConfig {
             submit_mode_draft: false,
             stop_phrases: vec!["stop".to_owned()],
             auto_tts: false,
+            auto_tts_mode: AutoTtsMode::All,
+            beep_enabled: true,
+            beep_volume: 0.3,
             silence_threshold: 200.0,
             silence_duration_s: 3.0,
             max_recording_seconds: 120.0,
@@ -217,6 +239,22 @@ pub(super) fn voice_config_from_config(config: &serde_json::Value) -> VoiceConfi
         Some(_) => {}
     }
     parsed.auto_tts = voice_auto_tts_truthy(get("auto_tts"));
+    if get("auto_tts_mode")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("voice_only"))
+    {
+        parsed.auto_tts_mode = AutoTtsMode::VoiceOnly;
+    }
+    match get("beep_enabled") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => parsed.beep_enabled = voice_auto_tts_truthy(Some(value)),
+    }
+    if let Some(volume) = get("beep_volume")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|n| n.is_finite())
+    {
+        parsed.beep_volume = (volume as f32).clamp(0.0, 1.0);
+    }
     let positive = |key: &str| -> Option<f64> {
         get(key)
             .and_then(serde_json::Value::as_f64)
@@ -263,6 +301,43 @@ pub(super) enum VoiceEvent {
     /// Device released; the worker thread is about to exit. Sent
     /// after the device closes, never before.
     Released(u64),
+    /// Spoken-reply playback started feeding the sink (S20b).
+    /// This is the playback-phase signal S20c barge-in consumes;
+    /// generation filtering applies exactly as for capture.
+    Speaking(u64),
+    /// Playback drained naturally (S20b): every queued frame was
+    /// handed to the sink and `is_playing` reported idle. A
+    /// voice-origin chained restart waits for this event.
+    PlaybackDone(u64),
+    /// Playback was cut before completion (off, PTT, quit, or a
+    /// newer generation): queued audio was stopped, not drained.
+    PlaybackStopped(u64),
+}
+
+/// S20b spoken-reply trigger (pure): TTS on, a nonempty raw
+/// reply, the turn not failed/cancelled/suppressed (`blocked`),
+/// and the `auto_tts_mode` scope satisfied (`all` speaks every
+/// completed turn; `voice_only` only voice-origin turns).
+pub(super) fn should_speak_reply(
+    mode: AutoTtsMode,
+    tts_enabled: bool,
+    reply: Option<&str>,
+    voice_origin: bool,
+    turn_blocked: bool,
+) -> bool {
+    if turn_blocked || !tts_enabled {
+        return false;
+    }
+    let Some(text) = reply else {
+        return false;
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    match mode {
+        AutoTtsMode::All => true,
+        AutoTtsMode::VoiceOnly => voice_origin,
+    }
 }
 
 /// Silent takes in a row that end the chained voice loop (plan
@@ -273,9 +348,8 @@ pub(super) const VOICE_MAX_SILENT_TAKES: u32 = 3;
 
 /// UI-side voice state fed by [`VoiceEvent`]s (the one S20 helper
 /// living beside the config parser): live recording/processing
-/// flags for status output, plus the chained-loop slot S20b
-/// extends with playback. `speaking` is the S20b playback slot;
-/// nothing sets it in S20.
+/// flags for status output, plus the chained-loop and S20b
+/// playback slots (`speaking`, `restart_after_playback`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct VoiceUiState {
     pub(super) recording: bool,
@@ -283,12 +357,43 @@ pub(super) struct VoiceUiState {
     pub(super) speaking: bool,
     pub(super) chained_active: bool,
     pub(super) silent_takes: u32,
+    /// A voice-origin turn finished synthesis and its chained
+    /// restart is deferred until playback completes (S20b).
+    pub(super) restart_after_playback: bool,
 }
 
 impl VoiceUiState {
     pub(super) fn on_recording(&mut self) {
         self.recording = true;
         self.processing = false;
+        // Starting a take cuts any playback and its pending
+        // chained restart (PTT stops sound immediately).
+        self.speaking = false;
+        self.restart_after_playback = false;
+    }
+
+    /// Playback for a completed reply started (S20b).
+    pub(super) fn on_speaking(&mut self) {
+        self.speaking = true;
+    }
+
+    /// Arm the deferred chained restart behind playback.
+    pub(super) fn arm_restart_after_playback(&mut self) {
+        self.restart_after_playback = true;
+    }
+
+    /// Playback drained naturally: clear `speaking` and report
+    /// whether a chained restart was waiting on it.
+    pub(super) fn on_playback_done(&mut self) -> bool {
+        self.speaking = false;
+        std::mem::take(&mut self.restart_after_playback)
+    }
+
+    /// Playback was cut: clear `speaking` and drop any pending
+    /// chained restart (a later take or completion re-arms).
+    pub(super) fn on_playback_stopped(&mut self) {
+        self.speaking = false;
+        self.restart_after_playback = false;
     }
 
     pub(super) fn on_processing(&mut self) {
@@ -504,6 +609,549 @@ impl VoiceSttDriver for ProductionSttDriver {
     }
 }
 
+/// Spoken-reply synthesis seam (plan 07 S20b). Implementations
+/// synthesize `text` into audio files under the caller's private
+/// per-playback directory (`audio_root`, already created) and
+/// return their paths; the caller converts each file to 16 kHz
+/// mono PCM and plays it locally. No ledger/outbox sink attaches:
+/// files stay inside `audio_root` and are released after playback.
+pub(super) trait VoiceTtsDriver: Send + Sync {
+    fn synthesize_reply(
+        &self,
+        ctx: Option<&SttContext>,
+        text: &str,
+        audio_root: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<PathBuf>, String>;
+}
+
+/// Production TTS driver: runs the S12 `text_to_speech` handler
+/// (via the S13 `tts_tool_config` for the active profile) with
+/// the private per-playback directory as its audio root and no
+/// speech sink, then hands the published file paths back. Runs
+/// on its own current-thread runtime inside the caller thread;
+/// cancellation is checked before and after the handler call
+/// (the handler itself has no cancel seam). Artifact paths are
+/// validated against `audio_root` and never included in errors.
+struct ProductionTtsDriver;
+
+impl VoiceTtsDriver for ProductionTtsDriver {
+    fn synthesize_reply(
+        &self,
+        ctx: Option<&SttContext>,
+        text: &str,
+        audio_root: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<PathBuf>, String> {
+        #[cfg(not(feature = "voice"))]
+        {
+            let _ = (ctx, text, audio_root, cancelled);
+            Err(UNAVAILABLE_MESSAGE.to_owned())
+        }
+        #[cfg(feature = "voice")]
+        {
+            let Some(ctx) = ctx else {
+                return Err(
+                    "voice profile is not configured; enable voice with the active profile first"
+                        .to_owned(),
+                );
+            };
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("spoken reply cancelled before synthesis".to_owned());
+            }
+            let mut cfg = hermes_agent::turn_factory::speech::tts_tool_config(
+                &ctx.home,
+                &ctx.config,
+                Some(&ctx.secrets),
+                Arc::new(hermes_media::ReqwestTransport::new()),
+                "cli",
+            );
+            cfg.audio_root = audio_root.to_path_buf();
+            cfg.speech_sink = None;
+            let handler = hermes_tools::text_to_speech::text_to_speech_handler(cfg);
+            let result = block_on_stt(handler(serde_json::json!({ "text": text })))?;
+            let value = result.map_err(|err| {
+                err.get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| "text-to-speech failed".to_owned())
+            })?;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("spoken reply cancelled during synthesis".to_owned());
+            }
+            let mut paths = Vec::new();
+            if let Some(files) = value
+                .get("file_paths")
+                .and_then(serde_json::Value::as_array)
+            {
+                for file in files {
+                    let Some(raw) = file.as_str() else {
+                        continue;
+                    };
+                    let path = PathBuf::from(raw);
+                    if !path.starts_with(audio_root) {
+                        return Err(
+                            "spoken reply audio is outside the playback directory".to_owned()
+                        );
+                    }
+                    paths.push(path);
+                }
+            }
+            if paths.is_empty() {
+                let detail = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("text-to-speech returned no audio files");
+                return Err(detail.to_owned());
+            }
+            Ok(paths)
+        }
+    }
+}
+
+/// Opens one playback sink on the playback worker thread. The
+/// production factory opens the rodio device (feature `voice`);
+/// tests inject fakes so the default build needs no hardware.
+pub(super) type SinkFactory =
+    Arc<dyn Fn() -> Result<Box<dyn hermes_voice::Playback + Send>, String> + Send + Sync>;
+
+fn production_sink_factory() -> SinkFactory {
+    #[cfg(feature = "voice")]
+    {
+        Arc::new(|| {
+            hermes_voice::RodioSink::open()
+                .map(|sink| Box::new(sink) as Box<dyn hermes_voice::Playback + Send>)
+                .map_err(|e| e.to_string())
+        })
+    }
+    #[cfg(not(feature = "voice"))]
+    {
+        Arc::new(|| Err(UNAVAILABLE_MESSAGE.to_owned()))
+    }
+}
+
+/// One playback-worker command (S20b). Reply playback and the
+/// capture beeps serialize through this single queue, so a beep
+/// can never overlap a reply or a second beep.
+enum PlaybackCommand {
+    /// Play one converted reply (16 kHz mono samples) for a
+    /// capture generation; `done` is signalled on every exit.
+    Play {
+        generation: u64,
+        play_id: u64,
+        samples: Vec<i16>,
+        stop: Arc<AtomicBool>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+    },
+    /// Short synthetic tone; `ack` is signalled when the tone
+    /// finished (or was skipped: no backend, or a take became
+    /// active first).
+    Beep {
+        samples: Vec<i16>,
+        ack: Arc<(Mutex<bool>, Condvar)>,
+    },
+    Shutdown,
+}
+
+/// Handle to the single playback worker thread.
+struct PlaybackHandle {
+    tx: SyncSender<PlaybackCommand>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Send one generation-tagged event without losing it to a
+/// momentarily full channel (same retry shape as the capture
+/// worker); false when the receiver is gone or retries exhaust.
+fn send_voice_event(tx: &SyncSender<VoiceEvent>, event: &VoiceEvent) -> bool {
+    for _ in 0..200 {
+        match tx.try_send(event.clone()) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(_)) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    false
+}
+
+fn signal_done(done: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, cvar) = &**done;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *finished = true;
+    cvar.notify_all();
+}
+
+/// Playback worker (S20b): owns the sink for the voice session,
+/// feeds reply frames in bounded chunks, polls `is_playing` for
+/// actual completion, and cuts immediately when the playback
+/// stop flag is set (off, PTT, quit, stale generation). Beeps
+/// ride the same queue and are skipped while a take is active.
+fn playback_worker_run(
+    factory: SinkFactory,
+    rx: Receiver<PlaybackCommand>,
+    tx: SyncSender<VoiceEvent>,
+    speaking_token: Arc<AtomicU64>,
+    capture_active: Arc<AtomicBool>,
+) {
+    let mut sink: Option<Box<dyn hermes_voice::Playback + Send>> = None;
+    let mut sink_error: Option<String> = None;
+    while let Ok(command) = rx.recv() {
+        match command {
+            PlaybackCommand::Shutdown => break,
+            PlaybackCommand::Beep { samples, ack } => {
+                if !capture_active.load(Ordering::SeqCst) {
+                    if sink.is_none() && sink_error.is_none() {
+                        match factory() {
+                            Ok(opened) => sink = Some(opened),
+                            Err(e) => sink_error = Some(e),
+                        }
+                    }
+                    if let Some(sink) = sink.as_mut() {
+                        for frame in samples.chunks(FRAME_SAMPLES) {
+                            if sink.play_frame(frame).is_err() {
+                                break;
+                            }
+                        }
+                        while sink.is_playing() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+                signal_done(&ack);
+            }
+            PlaybackCommand::Play {
+                generation,
+                play_id,
+                samples,
+                stop,
+                done,
+            } => {
+                if sink.is_none() {
+                    if let Some(message) = &sink_error {
+                        send_voice_event(
+                            &tx,
+                            &VoiceEvent::Error(
+                                generation,
+                                format!("voice playback unavailable: {message}"),
+                            ),
+                        );
+                        signal_done(&done);
+                        continue;
+                    }
+                    match factory() {
+                        Ok(opened) => sink = Some(opened),
+                        Err(e) => {
+                            sink_error = Some(e.clone());
+                            send_voice_event(
+                                &tx,
+                                &VoiceEvent::Error(
+                                    generation,
+                                    format!("voice playback unavailable: {e}"),
+                                ),
+                            );
+                            signal_done(&done);
+                            continue;
+                        }
+                    }
+                }
+                let sink = sink.as_mut().expect("sink opened above");
+                speaking_token.store(play_id, Ordering::SeqCst);
+                send_voice_event(&tx, &VoiceEvent::Speaking(generation));
+                let mut aborted = stop.load(Ordering::SeqCst);
+                let mut failure: Option<String> = None;
+                if !aborted {
+                    for frame in samples.chunks(FRAME_SAMPLES) {
+                        if stop.load(Ordering::SeqCst) {
+                            aborted = true;
+                            break;
+                        }
+                        if let Err(e) = sink.play_frame(frame) {
+                            failure = Some(format!("voice playback failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none() && !aborted {
+                    while sink.is_playing() {
+                        if stop.load(Ordering::SeqCst) {
+                            aborted = true;
+                            break;
+                        }
+                        std::thread::sleep(POLL_PAUSE);
+                    }
+                }
+                if let Some(message) = failure {
+                    send_voice_event(&tx, &VoiceEvent::Error(generation, message));
+                    aborted = true;
+                }
+                if aborted {
+                    sink.stop();
+                    send_voice_event(&tx, &VoiceEvent::PlaybackStopped(generation));
+                } else {
+                    send_voice_event(&tx, &VoiceEvent::PlaybackDone(generation));
+                }
+                let _ =
+                    speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+                signal_done(&done);
+            }
+        }
+    }
+}
+
+/// Sentinel `done`/`ack` cell for one command.
+fn command_cell() -> Arc<(Mutex<bool>, Condvar)> {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+/// Wait for a playback command cell with a bound, so a wedged
+/// sink can never hang capture start forever. Returns false on
+/// timeout (callers treat the tone as skipped).
+fn wait_command_cell(cell: &Arc<(Mutex<bool>, Condvar)>, timeout: Duration) -> bool {
+    let (lock, cvar) = &**cell;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (guard, _) = cvar
+            .wait_timeout(finished, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+    }
+    true
+}
+
+/// Synthetic tone samples at 16 kHz mono (S20b beeps).
+fn tone_samples(freq_hz: f64, millis: u64, volume: f32) -> Vec<i16> {
+    let count = (u64::from(SAMPLE_RATE) * millis / 1000) as usize;
+    let amplitude = f64::from(f32::clamp(volume, 0.0, 1.0) * 0.5 * f32::from(i16::MAX));
+    (0..count)
+        .map(|i| {
+            (amplitude
+                * (2.0 * std::f64::consts::PI * freq_hz * i as f64 / f64::from(SAMPLE_RATE)).sin())
+                as i16
+        })
+        .collect()
+}
+
+/// Start tone: one 880 Hz pulse before the microphone opens.
+fn beep_start_samples(volume: f32) -> Vec<i16> {
+    tone_samples(880.0, 120, volume)
+}
+
+/// Stop tones: two 660 Hz pulses after the device releases.
+fn beep_stop_samples(volume: f32) -> Vec<i16> {
+    let tone = tone_samples(660.0, 90, volume);
+    let gap = vec![0_i16; (u64::from(SAMPLE_RATE) * 60 / 1000) as usize];
+    let mut out = tone.clone();
+    out.extend_from_slice(&gap);
+    out.extend_from_slice(&tone);
+    out
+}
+
+/// Strip a filesystem path (and its parent) out of an error
+/// string: artifact paths never reach the UI (S20b).
+fn sanitize_audio_error(message: &str, path: &Path) -> String {
+    let mut cleaned = message.to_owned();
+    let full = path.display().to_string();
+    if !full.is_empty() {
+        cleaned = cleaned.replace(&full, "audio file");
+    }
+    if let Some(parent) = path.parent().map(|p| p.display().to_string())
+        && !parent.is_empty()
+    {
+        cleaned = cleaned.replace(&parent, "audio directory");
+    }
+    cleaned
+}
+
+/// Convert one synthesized audio file to canonical 16 kHz mono
+/// PCM (S20b): direct decode for mono PCM WAV (resampled when
+/// the rate differs), S06 ffmpeg conversion for everything else.
+fn spoken_file_pcm(path: &Path, index: usize) -> Result<Vec<i16>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("spoken reply audio cannot be read: {e}"))?;
+    match hermes_media::speech_wav::decode_mono_wav(&bytes) {
+        Ok((rate, samples)) => {
+            if rate == SAMPLE_RATE {
+                Ok(samples)
+            } else {
+                hermes_media::audio::resample_linear_i16(&samples, rate, SAMPLE_RATE)
+                    .map_err(|e| format!("spoken reply audio cannot be played: {e}"))
+            }
+        }
+        Err(_) => {
+            let converted = path
+                .parent()
+                .map(|p| p.join(format!("converted-{index}.wav")))
+                .unwrap_or_else(|| PathBuf::from(format!("converted-{index}.wav")));
+            let mut args: Vec<String> = [
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-map_metadata",
+                "-1",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            args.push(converted.to_string_lossy().into_owned());
+            let ffmpeg = hermes_media::ffmpeg::Ffmpeg::default();
+            block_on_stt(ffmpeg.run_speech_ffmpeg(path, &args))?.map_err(|e| {
+                format!(
+                    "spoken reply audio cannot be played: unsupported codec and ffmpeg \
+                         conversion failed: {}",
+                    sanitize_audio_error(&e.to_string(), path)
+                )
+            })?;
+            let converted_bytes = std::fs::read(&converted).map_err(|e| {
+                format!("spoken reply audio cannot be played: converted audio cannot be read: {e}")
+            })?;
+            let (rate, samples) = hermes_media::speech_wav::decode_mono_wav(&converted_bytes)
+                .map_err(|e| format!("spoken reply audio cannot be played: {e}"))?;
+            if rate == SAMPLE_RATE {
+                Ok(samples)
+            } else {
+                hermes_media::audio::resample_linear_i16(&samples, rate, SAMPLE_RATE)
+                    .map_err(|e| format!("spoken reply audio cannot be played: {e}"))
+            }
+        }
+    }
+}
+
+/// Secure a fresh private per-playback directory (0700) under
+/// the profile `cache/audio` root and return it.
+fn create_playback_root(audio_cache: &Path, generation: u64) -> Result<PathBuf, String> {
+    let root = audio_cache.join(format!("voice-playback-{generation}"));
+    std::fs::create_dir_all(&root)
+        .map_err(|_| "cannot create the private spoken-reply directory".to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure the private spoken-reply directory: {e}"))?;
+    }
+    Ok(root)
+}
+
+/// Release a private playback root after playback; a removal
+/// failure warns on stderr (the S20a staged-take pattern) but
+/// never reaches the UI with a path.
+fn release_playback_root(root: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(root) {
+        eprintln!(
+            "warning: cannot remove spoken-reply directory {}: {e}",
+            root.display()
+        );
+    }
+}
+
+/// Synthesis + conversion thread body (S20b): synthesize into
+/// the private root, convert to 16 kHz mono PCM, hand the
+/// samples to the playback worker, and release the root once
+/// playback finishes or is cut. Errors surface as voice
+/// `Error` events (already rendered text is unaffected).
+#[allow(clippy::too_many_arguments)]
+fn speak_thread_run(
+    generation: u64,
+    play_id: u64,
+    text: String,
+    ctx: SttContext,
+    driver: Arc<dyn VoiceTtsDriver>,
+    playback_tx: SyncSender<PlaybackCommand>,
+    stop: Arc<AtomicBool>,
+    speaking_token: Arc<AtomicU64>,
+    tx: SyncSender<VoiceEvent>,
+) {
+    let audio_cache = ctx.home.join("cache").join("audio");
+    let root = match create_playback_root(&audio_cache, generation) {
+        Ok(root) => root,
+        Err(e) => {
+            send_voice_event(&tx, &VoiceEvent::Error(generation, e));
+            let _ = speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+            return;
+        }
+    };
+    let files = match driver.synthesize_reply(Some(&ctx), &text, &root, &stop) {
+        Ok(files) => files,
+        Err(e) => {
+            if stop.load(Ordering::SeqCst) {
+                send_voice_event(&tx, &VoiceEvent::PlaybackStopped(generation));
+            } else {
+                send_voice_event(&tx, &VoiceEvent::Error(generation, e));
+            }
+            let _ = speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+            release_playback_root(&root);
+            return;
+        }
+    };
+    if stop.load(Ordering::SeqCst) {
+        send_voice_event(&tx, &VoiceEvent::PlaybackStopped(generation));
+        let _ = speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        release_playback_root(&root);
+        return;
+    }
+    let mut samples: Vec<i16> = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        match spoken_file_pcm(file, index) {
+            Ok(mut pcm) => samples.append(&mut pcm),
+            Err(e) => {
+                send_voice_event(&tx, &VoiceEvent::Error(generation, e));
+                let _ =
+                    speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+                release_playback_root(&root);
+                return;
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            send_voice_event(&tx, &VoiceEvent::PlaybackStopped(generation));
+            let _ = speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+            release_playback_root(&root);
+            return;
+        }
+    }
+    if samples.is_empty() {
+        // Nothing audible: report completion so the speaking
+        // phase and any deferred restart still settle.
+        send_voice_event(&tx, &VoiceEvent::PlaybackDone(generation));
+        let _ = speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        release_playback_root(&root);
+        return;
+    }
+    let done = command_cell();
+    let sent = playback_tx.try_send(PlaybackCommand::Play {
+        generation,
+        play_id,
+        samples,
+        stop: Arc::clone(&stop),
+        done: Arc::clone(&done),
+    });
+    match sent {
+        Ok(()) => {
+            let (lock, cvar) = &*done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        Err(_) => {
+            send_voice_event(
+                &tx,
+                &VoiceEvent::Error(
+                    generation,
+                    "voice playback worker is unavailable".to_owned(),
+                ),
+            );
+            let _ = speaking_token.compare_exchange(play_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+    release_playback_root(&root);
+}
+
 /// One in-flight capture owned by [`TuiVoice`].
 struct ActiveCapture {
     finish: Arc<AtomicBool>,
@@ -533,6 +1181,26 @@ pub(super) struct TuiVoice {
     tx: SyncSender<VoiceEvent>,
     rx: Receiver<VoiceEvent>,
     active: Option<ActiveCapture>,
+    /// S20b spoken-reply synthesis driver (production: S12
+    /// handler; tests inject fakes).
+    tts_driver: Arc<dyn VoiceTtsDriver>,
+    sink_factory: SinkFactory,
+    /// S20b playback settings derived from the `voice` config
+    /// section at `configure()` time.
+    auto_tts_mode: AutoTtsMode,
+    beep_enabled: bool,
+    beep_volume: f32,
+    playback: Option<PlaybackHandle>,
+    /// Stop flag of the current playback (synthesis + worker);
+    /// set by `stop_playback` on off/PTT/quit/stale.
+    playback_stop: Option<Arc<AtomicBool>>,
+    /// Nonzero while the playback worker feeds/drains a reply
+    /// (the play id); the S20c playback-phase signal.
+    speaking_token: Arc<AtomicU64>,
+    play_counter: u64,
+    /// True while a capture owns the microphone; beeps are
+    /// skipped while this is set (S20b serialization guard).
+    capture_active: Arc<AtomicBool>,
 }
 
 impl TuiVoice {
@@ -554,6 +1222,16 @@ impl TuiVoice {
             tx,
             rx,
             active: None,
+            tts_driver: Arc::new(ProductionTtsDriver),
+            sink_factory: production_sink_factory(),
+            auto_tts_mode: AutoTtsMode::All,
+            beep_enabled: true,
+            beep_volume: 0.3,
+            playback: None,
+            playback_stop: None,
+            speaking_token: Arc::new(AtomicU64::new(0)),
+            play_counter: 0,
+            capture_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -580,6 +1258,16 @@ impl TuiVoice {
             tx,
             rx,
             active: None,
+            tts_driver: Arc::new(ProductionTtsDriver),
+            sink_factory: production_sink_factory(),
+            auto_tts_mode: AutoTtsMode::All,
+            beep_enabled: true,
+            beep_volume: 0.3,
+            playback: None,
+            playback_stop: None,
+            speaking_token: Arc::new(AtomicU64::new(0)),
+            play_counter: 0,
+            capture_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -637,6 +1325,10 @@ impl TuiVoice {
         secrets: ProfileSecrets,
     ) {
         self.vad_config = vad_config_from_config(&config);
+        let parsed = voice_config_from_config(&config);
+        self.auto_tts_mode = parsed.auto_tts_mode;
+        self.beep_enabled = parsed.beep_enabled;
+        self.beep_volume = parsed.beep_volume;
         self.staging_dir = home.join("cache").join("voice-takes");
         self.stt_context = Some(SttContext {
             home,
@@ -681,13 +1373,207 @@ impl TuiVoice {
         }
     }
 
-    /// Turn voice off: clears both flags, invalidates the
-    /// generation, and waits for any active capture to release the
-    /// device before returning.
+    /// Turn voice off: clears both flags, cuts any spoken-reply
+    /// playback, invalidates the generation, and waits for any
+    /// active capture to release the device before returning.
     pub(super) fn disable(&mut self) {
         self.enabled = false;
         self.tts_enabled = false;
         self.cancel();
+    }
+
+    /// Install the S20b playback seams (tests): the TTS driver
+    /// and sink factory replace all provider/hardware I/O. Any
+    /// running playback worker is shut down so the new factory
+    /// takes effect on the next command.
+    pub(super) fn set_playback_seams(
+        &mut self,
+        tts_driver: Arc<dyn VoiceTtsDriver>,
+        sink_factory: SinkFactory,
+    ) {
+        self.stop_playback();
+        self.shutdown_playback();
+        self.tts_driver = tts_driver;
+        self.sink_factory = sink_factory;
+    }
+
+    /// True while the playback worker is feeding or draining a
+    /// spoken reply (the S20c playback-phase signal; synthesis
+    /// alone does not count until frames reach the sink).
+    pub(super) fn is_speaking(&self) -> bool {
+        self.speaking_token.load(Ordering::SeqCst) != 0
+    }
+
+    /// Cut the current spoken reply (if any) immediately: the
+    /// synthesis thread and the playback worker both observe
+    /// the stop flag, the sink stops, and the late completion
+    /// is discarded under its now-stale generation. Idempotent.
+    pub(super) fn stop_playback(&mut self) {
+        if let Some(stop) = &self.playback_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.speaking_token.store(0, Ordering::SeqCst);
+    }
+
+    /// Queue one completed reply for spoken playback (S20b).
+    /// Returns true when synthesis was started; the caller then
+    /// sets `VoiceUiState::speaking` and defers any chained
+    /// restart until `PlaybackDone`. Failed, cancelled, or
+    /// suppressed turns (`reply: None` or `turn_blocked`) and
+    /// out-of-scope origins queue nothing. A previous playback
+    /// is cut first, so generations never overlap.
+    pub(super) fn speak_reply(
+        &mut self,
+        reply: Option<&str>,
+        voice_origin: bool,
+        turn_blocked: bool,
+    ) -> bool {
+        if !should_speak_reply(
+            self.auto_tts_mode,
+            self.tts_enabled,
+            reply,
+            voice_origin,
+            turn_blocked,
+        ) {
+            return false;
+        }
+        let text = reply
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .expect("should_speak_reply guarantees nonempty text")
+            .to_owned();
+        let generation = self.generation;
+        let Some(ctx) = self.stt_context.clone() else {
+            send_voice_event(
+                &self.tx,
+                &VoiceEvent::Error(
+                    generation,
+                    "voice profile is not configured; enable voice with the active profile first"
+                        .to_owned(),
+                ),
+            );
+            return false;
+        };
+        self.stop_playback();
+        let Some(playback_tx) = self.ensure_playback() else {
+            send_voice_event(
+                &self.tx,
+                &VoiceEvent::Error(generation, "voice playback worker unavailable".to_owned()),
+            );
+            return false;
+        };
+        self.play_counter = self.play_counter.wrapping_add(1).max(1);
+        let play_id = self.play_counter;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.playback_stop = Some(Arc::clone(&stop));
+        let spawned = std::thread::Builder::new()
+            .name("hermes-voice-speak".to_string())
+            .spawn({
+                let driver = Arc::clone(&self.tts_driver);
+                let speaking_token = Arc::clone(&self.speaking_token);
+                let tx = self.tx.clone();
+                move || {
+                    speak_thread_run(
+                        generation,
+                        play_id,
+                        text,
+                        ctx,
+                        driver,
+                        playback_tx,
+                        stop,
+                        speaking_token,
+                        tx,
+                    )
+                }
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                send_voice_event(
+                    &self.tx,
+                    &VoiceEvent::Error(
+                        generation,
+                        format!("cannot start spoken reply thread: {e}"),
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    /// Lazily start the single playback worker and return its
+    /// command sender. The sink opens on the worker thread at
+    /// first use, so an unavailable backend surfaces as a voice
+    /// error event (replies) or a skipped tone (beeps), never a
+    /// panic or a hang.
+    fn ensure_playback(&mut self) -> Option<SyncSender<PlaybackCommand>> {
+        if let Some(handle) = &self.playback {
+            return Some(handle.tx.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
+        let spawned = std::thread::Builder::new()
+            .name("hermes-voice-playback".to_string())
+            .spawn({
+                let factory = Arc::clone(&self.sink_factory);
+                let ev_tx = self.tx.clone();
+                let speaking_token = Arc::clone(&self.speaking_token);
+                let capture_active = Arc::clone(&self.capture_active);
+                move || playback_worker_run(factory, rx, ev_tx, speaking_token, capture_active)
+            });
+        match spawned {
+            Ok(thread) => {
+                self.playback = Some(PlaybackHandle {
+                    tx: tx.clone(),
+                    thread: Some(thread),
+                });
+                Some(tx)
+            }
+            Err(e) => {
+                eprintln!("warning: cannot start voice playback thread: {e}");
+                None
+            }
+        }
+    }
+
+    /// Shut the playback worker down and join it (Drop and seam
+    /// replacement). An in-flight reply is cut first.
+    fn shutdown_playback(&mut self) {
+        self.stop_playback();
+        if let Some(mut handle) = self.playback.take() {
+            let _ = handle.tx.try_send(PlaybackCommand::Shutdown);
+            if let Some(thread) = handle.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Play the S20b start tone before the microphone opens.
+    /// Serialized through the playback worker queue; skipped
+    /// when beeps are off, no backend answers, or another
+    /// playback is still active (the bounded wait plus the
+    /// worker's capture-active guard keep tones and takes from
+    /// ever overlapping).
+    fn beep_start(&mut self) {
+        if !self.beep_enabled || self.is_speaking() {
+            return;
+        }
+        let Some(tx) = self.ensure_playback() else {
+            return;
+        };
+        if self.capture_active.load(Ordering::SeqCst) {
+            return;
+        }
+        let ack = command_cell();
+        if tx
+            .try_send(PlaybackCommand::Beep {
+                samples: beep_start_samples(self.beep_volume),
+                ack: Arc::clone(&ack),
+            })
+            .is_err()
+        {
+            return;
+        }
+        let _ = wait_command_cell(&ack, Duration::from_secs(3));
     }
 
     /// Start one take on a new device thread and return its
@@ -698,6 +1584,12 @@ impl TuiVoice {
         if self.active.is_some() {
             self.cancel();
         }
+        // PTT cuts any spoken reply before the microphone opens
+        // (S20b), then the start tone plays (when enabled and no
+        // backend or playback generation blocks it).
+        self.stop_playback();
+        self.beep_start();
+        self.capture_active.store(true, Ordering::SeqCst);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let finish = Arc::new(AtomicBool::new(false));
@@ -713,6 +1605,17 @@ impl TuiVoice {
             finish: Arc::clone(&finish),
             cancel: Arc::clone(&cancel),
             tx: self.tx.clone(),
+            playback_tx: if self.beep_enabled {
+                self.ensure_playback()
+            } else {
+                None
+            },
+            beep_stop: if self.beep_enabled {
+                Some(beep_stop_samples(self.beep_volume))
+            } else {
+                None
+            },
+            capture_active: Arc::clone(&self.capture_active),
         };
         let handle = std::thread::Builder::new()
             .name("hermes-voice-capture".to_string())
@@ -740,6 +1643,10 @@ impl TuiVoice {
     /// the cancelled generation are dropped by the worker itself
     /// and filtered again by generation in the consumer.
     pub(super) fn cancel(&mut self) {
+        // Cancel cuts spoken replies too (off, session switch,
+        // quit): the generation bump below makes any late
+        // playback completion stale.
+        self.stop_playback();
         self.generation = self.generation.wrapping_add(1);
         self.stop_active();
     }
@@ -757,6 +1664,7 @@ impl TuiVoice {
                 let _ = handle.join();
             }
         }
+        self.capture_active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -764,6 +1672,7 @@ impl Drop for TuiVoice {
     /// A dropped voice state never leaks its device thread: signal
     /// cancel and join before the fields (and channel) go away.
     fn drop(&mut self) {
+        self.shutdown_playback();
         self.stop_active();
     }
 }
@@ -841,6 +1750,11 @@ struct CaptureWorker {
     finish: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     tx: SyncSender<VoiceEvent>,
+    /// Playback worker sender for the S20b stop tones; `None`
+    /// when beeps are disabled.
+    playback_tx: Option<SyncSender<PlaybackCommand>>,
+    beep_stop: Option<Vec<i16>>,
+    capture_active: Arc<AtomicBool>,
 }
 
 impl CaptureWorker {
@@ -863,6 +1777,7 @@ impl CaptureWorker {
         let mut source = match (self.factory)() {
             Ok(source) => source,
             Err(e) => {
+                self.capture_active.store(false, Ordering::SeqCst);
                 self.send(VoiceEvent::Error(generation, e));
                 self.send(VoiceEvent::Released(generation));
                 return;
@@ -937,6 +1852,16 @@ impl CaptureWorker {
         // Exclusive lifetime: the device closes here, before any
         // transcription work and before the release event.
         drop(source);
+        self.capture_active.store(false, Ordering::SeqCst);
+        // S20b stop tones ride the playback worker queue after
+        // release (never over an active take or reply); a
+        // cancelled take stays silent.
+        if !cancelled && let (Some(tx), Some(samples)) = (&self.playback_tx, &self.beep_stop) {
+            let _ = tx.try_send(PlaybackCommand::Beep {
+                samples: samples.clone(),
+                ack: command_cell(),
+            });
+        }
         if cancelled || self.cancel.load(Ordering::SeqCst) {
             self.send(VoiceEvent::Released(generation));
             return;
@@ -1375,6 +2300,340 @@ mod tests {
             "source closed on cancel"
         );
         assert!(shared.closed.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// Playback sink double: delegates to a shared [`FakeSink`] so
+    /// tests can inspect recorded samples, with a release gate
+    /// controlling `is_playing` (the fake never drains on its own).
+    struct SharedSink {
+        inner: Arc<Mutex<hermes_voice::FakeSink>>,
+        released: Arc<AtomicBool>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl hermes_voice::Playback for SharedSink {
+        fn sample_rate(&self) -> u32 {
+            self.inner.lock().expect("sink lock").sample_rate()
+        }
+        fn play_frame(&mut self, frame: &[i16]) -> hermes_voice::Result<()> {
+            self.inner.lock().expect("sink lock").play_frame(frame)
+        }
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            self.inner.lock().expect("sink lock").stop();
+        }
+        fn is_playing(&self) -> bool {
+            self.inner.lock().expect("sink lock").is_playing()
+                && !self.released.load(Ordering::SeqCst)
+        }
+    }
+
+    /// TTS driver double: writes one PCM WAV reply under the
+    /// private playback root, or fails when `fail` is set.
+    struct FakeTtsDriver {
+        calls: AtomicUsize,
+        samples: Vec<i16>,
+        fail: bool,
+    }
+
+    impl VoiceTtsDriver for FakeTtsDriver {
+        fn synthesize_reply(
+            &self,
+            _ctx: Option<&SttContext>,
+            _text: &str,
+            audio_root: &Path,
+            cancelled: &AtomicBool,
+        ) -> Result<Vec<PathBuf>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("spoken reply cancelled".to_owned());
+            }
+            if self.fail {
+                return Err("fake TTS provider unavailable".to_owned());
+            }
+            std::fs::create_dir_all(audio_root)
+                .map_err(|e| format!("cannot create playback directory: {e}"))?;
+            let wav = hermes_media::speech_wav::encode_mono_wav(&self.samples, SAMPLE_RATE)
+                .map_err(|e| e.to_string())?;
+            let path = audio_root.join("reply.wav");
+            std::fs::write(&path, &wav)
+                .map_err(|e| format!("cannot write spoken reply audio: {e}"))?;
+            Ok(vec![path])
+        }
+    }
+
+    fn wait_until(mut pred: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn voice_completed_reply_plays_and_off_cuts_queue() {
+        // Config parsing for the S20b knobs (defaults all/true/0.3).
+        let defaults = voice_config_from_config(&serde_json::json!({}));
+        assert_eq!(defaults.auto_tts_mode, AutoTtsMode::All);
+        assert!(defaults.beep_enabled);
+        assert_eq!(defaults.beep_volume, 0.3);
+        let parsed = voice_config_from_config(&serde_json::json!({
+            "voice": {"auto_tts_mode": "voice_only", "beep_enabled": false, "beep_volume": 0.7}
+        }));
+        assert_eq!(parsed.auto_tts_mode, AutoTtsMode::VoiceOnly);
+        assert!(!parsed.beep_enabled);
+        assert_eq!(parsed.beep_volume, 0.7);
+
+        // Pure trigger table: failed/suppressed queue none; the
+        // mode gates typed-origin turns.
+        assert!(should_speak_reply(
+            AutoTtsMode::All,
+            true,
+            Some("hi"),
+            false,
+            false
+        ));
+        assert!(should_speak_reply(
+            AutoTtsMode::VoiceOnly,
+            true,
+            Some("hi"),
+            true,
+            false
+        ));
+        assert!(!should_speak_reply(
+            AutoTtsMode::VoiceOnly,
+            true,
+            Some("hi"),
+            false,
+            false
+        ));
+        assert!(!should_speak_reply(
+            AutoTtsMode::All,
+            true,
+            None,
+            true,
+            false
+        ));
+        assert!(!should_speak_reply(
+            AutoTtsMode::All,
+            true,
+            Some("hi"),
+            true,
+            true
+        ));
+        assert!(!should_speak_reply(
+            AutoTtsMode::All,
+            false,
+            Some("hi"),
+            true,
+            false
+        ));
+        assert!(!should_speak_reply(
+            AutoTtsMode::All,
+            true,
+            Some("  "),
+            true,
+            false
+        ));
+
+        let samples: Vec<i16> = (0..480 * 4).map(|i| ((i % 7) as i16) * 100 - 300).collect();
+        let shared = Shared::with_scripts(vec![tone_frames(10)]);
+        let stt = FakeDriver::new("unused");
+        let tts = Arc::new(FakeTtsDriver {
+            calls: AtomicUsize::new(0),
+            samples: samples.clone(),
+            fail: false,
+        });
+        let sink_inner = Arc::new(Mutex::new(hermes_voice::FakeSink::new()));
+        let released = Arc::new(AtomicBool::new(false));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let sink_factory: SinkFactory = {
+            let inner = Arc::clone(&sink_inner);
+            let released = Arc::clone(&released);
+            let stops = Arc::clone(&stops);
+            Arc::new(move || {
+                Ok(Box::new(SharedSink {
+                    inner: Arc::clone(&inner),
+                    released: Arc::clone(&released),
+                    stops: Arc::clone(&stops),
+                }) as Box<dyn hermes_voice::Playback + Send>)
+            })
+        };
+        let home_dir = tempfile::tempdir().expect("tempdir");
+        let home = home_dir.path().to_path_buf();
+        let staging = tempfile::tempdir().expect("staging tempdir");
+        let mut voice = TuiVoice::with_seams(
+            tracked_factory(Arc::clone(&shared)),
+            Arc::clone(&stt) as Arc<dyn VoiceSttDriver>,
+            VadConfig::default(),
+            staging.path().to_path_buf(),
+        );
+        voice.set_playback_seams(Arc::clone(&tts) as Arc<dyn VoiceTtsDriver>, sink_factory);
+        voice
+            .enable(
+                home.clone(),
+                serde_json::json!({"voice": {"auto_tts": true, "beep_enabled": false}}),
+                ProfileSecrets::default(),
+            )
+            .expect("enable voice with fake drivers");
+        voice.set_tts_enabled(true);
+        assert!(voice.is_tts_enabled());
+        let mut seen: Vec<VoiceEvent> = Vec::new();
+        let played_suffix = |from: usize| -> Vec<i16> {
+            sink_inner
+                .lock()
+                .expect("sink lock")
+                .played_flat()
+                .split_off(from)
+        };
+
+        // Failed and suppressed turns queue nothing.
+        assert!(!voice.speak_reply(None, true, false));
+        assert!(!voice.speak_reply(Some("reply"), true, true));
+        assert_eq!(tts.calls.load(Ordering::SeqCst), 0, "no synthesis queued");
+
+        // A completed unsuppressed typed-origin turn plays in
+        // `all` mode: the fake PCM WAV reaches the sink verbatim.
+        let gen_before = voice.current_generation();
+        assert!(voice.speak_reply(Some("Hello from the terminal"), false, false));
+        wait_until(
+            || sink_inner.lock().expect("sink lock").played_flat() == samples,
+            "reply samples played",
+        );
+        assert_eq!(tts.calls.load(Ordering::SeqCst), 1);
+        assert!(voice.is_speaking(), "speaking while the sink holds audio");
+        wait_for(
+            &voice,
+            &mut seen,
+            |e| matches!(e, VoiceEvent::Speaking(g) if *g == gen_before),
+        );
+        // Natural completion once the sink drains.
+        released.store(true, Ordering::SeqCst);
+        wait_for(
+            &voice,
+            &mut seen,
+            |e| matches!(e, VoiceEvent::PlaybackDone(g) if *g == gen_before),
+        );
+        wait_until(|| !voice.is_speaking(), "speaking clears after completion");
+        // The private per-playback root is released afterwards.
+        let audio_cache = home.join("cache").join("audio");
+        wait_until(
+            || {
+                std::fs::read_dir(&audio_cache).is_ok_and(|mut entries| {
+                    entries.all(|e| {
+                        !e.expect("audio cache entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("voice-playback-")
+                    })
+                })
+            },
+            "private playback root removed",
+        );
+
+        // `voice_only` mode: a typed-origin reply queues none, a
+        // voice-origin reply still plays.
+        voice.configure(
+            home.clone(),
+            serde_json::json!({"voice": {"auto_tts_mode": "voice_only", "beep_enabled": false}}),
+            ProfileSecrets::default(),
+        );
+        let baseline = sink_inner.lock().expect("sink lock").played_flat().len();
+        assert!(!voice.speak_reply(Some("typed reply"), false, false));
+        assert_eq!(
+            tts.calls.load(Ordering::SeqCst),
+            1,
+            "typed reply not synthesized"
+        );
+        assert_eq!(played_suffix(baseline), Vec::<i16>::new());
+
+        // TTS failure surfaces as a voice error event and queues
+        // no playback (rendered text is the caller's concern).
+        let failing = Arc::new(FakeTtsDriver {
+            calls: AtomicUsize::new(0),
+            samples: Vec::new(),
+            fail: true,
+        });
+        voice.set_playback_seams(Arc::clone(&failing) as Arc<dyn VoiceTtsDriver>, {
+            let inner = Arc::clone(&sink_inner);
+            let released = Arc::clone(&released);
+            let stops = Arc::clone(&stops);
+            Arc::new(move || {
+                Ok(Box::new(SharedSink {
+                    inner: Arc::clone(&inner),
+                    released: Arc::clone(&released),
+                    stops: Arc::clone(&stops),
+                }) as Box<dyn hermes_voice::Playback + Send>)
+            })
+        });
+        let gen_fail = voice.current_generation();
+        assert!(voice.speak_reply(Some("voice reply"), true, false));
+        wait_for(
+            &voice,
+            &mut seen,
+            |e| matches!(e, VoiceEvent::Error(g, m) if *g == gen_fail && m.contains("fake TTS")),
+        );
+        assert!(!voice.is_speaking());
+
+        // Mid-playback off: the sink is stopped at once and the
+        // late completion is discarded (stale generation, no
+        // PlaybackDone for it).
+        voice.set_playback_seams(Arc::clone(&tts) as Arc<dyn VoiceTtsDriver>, {
+            let inner = Arc::clone(&sink_inner);
+            let released = Arc::clone(&released);
+            let stops = Arc::clone(&stops);
+            Arc::new(move || {
+                Ok(Box::new(SharedSink {
+                    inner: Arc::clone(&inner),
+                    released: Arc::clone(&released),
+                    stops: Arc::clone(&stops),
+                }) as Box<dyn hermes_voice::Playback + Send>)
+            })
+        });
+        voice.configure(
+            home.clone(),
+            serde_json::json!({"voice": {"auto_tts_mode": "all", "beep_enabled": false}}),
+            ProfileSecrets::default(),
+        );
+        released.store(false, Ordering::SeqCst);
+        let seen_before_off = seen.len();
+        let gen_off = voice.current_generation();
+        let baseline = sink_inner.lock().expect("sink lock").played_flat().len();
+        assert!(voice.speak_reply(Some("long spoken reply"), true, false));
+        wait_until(
+            || sink_inner.lock().expect("sink lock").played_flat().len() > baseline,
+            "playback started",
+        );
+        assert!(voice.is_speaking());
+        let stops_before = stops.load(Ordering::SeqCst);
+        voice.disable();
+        assert!(
+            voice.current_generation() > gen_off,
+            "off invalidates generation"
+        );
+        wait_until(|| !voice.is_speaking(), "speaking clears on off");
+        wait_until(
+            || stops.load(Ordering::SeqCst) > stops_before,
+            "off stops the sink immediately",
+        );
+        released.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        while let Ok(event) = voice
+            .event_receiver()
+            .recv_timeout(Duration::from_millis(50))
+        {
+            seen.push(event);
+        }
+        assert!(
+            !seen[seen_before_off..]
+                .iter()
+                .any(|e| matches!(e, VoiceEvent::PlaybackDone(g) if *g == gen_off)),
+            "late completion discarded after off: {seen:?}"
+        );
+        assert!(
+            !voice.is_enabled() && !voice.is_tts_enabled(),
+            "voice stays off after the cut"
+        );
     }
 
     #[cfg(not(feature = "voice"))]

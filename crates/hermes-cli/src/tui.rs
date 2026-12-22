@@ -25253,6 +25253,8 @@ enum VoiceApply {
     SubmitScheduled,
     Queued,
     StopDisabled,
+    /// Spoken-reply playback state changed (S20b).
+    PlaybackNoted,
 }
 
 /// Named notice when the record key is pressed while voice mode
@@ -25270,6 +25272,7 @@ fn voice_off_notice() -> String {
 /// joined, pending voice origin and chained state cleared. Used
 /// by `/voice off`, the stop phrase, and TUI quit.
 fn disable_voice(app: &mut App) {
+    app.voice.stop_playback();
     app.voice.disable();
     app.voice_ui.clear();
     app.voice_origin_pending = false;
@@ -25419,10 +25422,10 @@ fn start_voice_capture(app: &mut App) -> Result<u64, String> {
     Ok(generation)
 }
 
-/// Chained-loop restart point (S20, S20b hook): after a
-/// voice-origin completed turn — and after spoken playback once
-/// S20b inserts it at the turn-completion site — listen again,
-/// but only in the active chained loop with voice still enabled.
+/// Chained-loop restart point (S20/S20b): after a voice-origin
+/// completed turn — and after spoken playback drains when S20b
+/// started it — listen again, but only in the active chained
+/// loop with voice still enabled.
 fn restart_voice_after_turn(app: &mut App) {
     if !app.voice.is_enabled()
         || !app.voice_ui.chained_active
@@ -25515,7 +25518,10 @@ fn apply_voice_event(
         | VoiceEvent::Transcript(g, _)
         | VoiceEvent::NoSpeech(g)
         | VoiceEvent::Error(g, _)
-        | VoiceEvent::Released(g) => *g,
+        | VoiceEvent::Released(g)
+        | VoiceEvent::Speaking(g)
+        | VoiceEvent::PlaybackDone(g)
+        | VoiceEvent::PlaybackStopped(g) => *g,
     };
     if generation != app.voice.current_generation() {
         return VoiceApply::IgnoredStale;
@@ -25535,8 +25541,32 @@ fn apply_voice_event(
         }
         VoiceEvent::Error(_, message) => {
             app.voice_ui.on_released();
+            // A playback-side error (TTS/conversion/sink) also
+            // ends the speaking phase; a restart deferred behind
+            // it fires now instead of waiting for a completion
+            // that will never arrive.
+            let restart = app.voice_ui.on_playback_done();
             app.push_system(&[message]);
+            if restart {
+                restart_voice_after_turn(app);
+            }
             VoiceApply::ErrorNoted
+        }
+        VoiceEvent::Speaking(_) => {
+            app.voice_ui.on_speaking();
+            VoiceApply::PlaybackNoted
+        }
+        VoiceEvent::PlaybackDone(_) => {
+            // S20b: the deferred chained restart fires here,
+            // after playback actually drained.
+            if app.voice_ui.on_playback_done() {
+                restart_voice_after_turn(app);
+            }
+            VoiceApply::PlaybackNoted
+        }
+        VoiceEvent::PlaybackStopped(_) => {
+            app.voice_ui.on_playback_stopped();
+            VoiceApply::PlaybackNoted
         }
         VoiceEvent::NoSpeech(_) => note_voice_silence(app),
         VoiceEvent::Transcript(_, text) => {
@@ -26314,16 +26344,36 @@ async fn run_loop<W: Write>(
                         }
                     }
                 }
-                // Chained voice loop (S20; S20b hook point): a
-                // voice-origin turn that completed without
-                // interruption restarts recording here — after
-                // spoken playback once S20b adds it at this site.
-                // Interrupted/suppressed turns end the loop.
+                // Spoken reply (S20b): the raw reply text (never
+                // the runtime-footer display copy) for a completed
+                // unsuppressed turn while TTS is on. Playback
+                // completes before the chained restart below: a
+                // started voice-origin playback defers the restart
+                // to the PlaybackDone event.
+                let was_voice_origin = app.voice_origin_in_flight;
+                let mut restart_deferred = false;
+                if !suppressed
+                    && !interrupted_now
+                    && app
+                        .voice
+                        .speak_reply(driver_reply.as_deref(), was_voice_origin, false)
+                {
+                    app.voice_ui.on_speaking();
+                    if was_voice_origin {
+                        app.voice_ui.arm_restart_after_playback();
+                        restart_deferred = true;
+                    }
+                }
+                // Chained voice loop (S20): a voice-origin turn
+                // that completed without interruption restarts
+                // recording here — after spoken playback when
+                // S20b started it above. Interrupted/suppressed
+                // turns end the loop.
                 if app.voice_origin_in_flight {
                     app.voice_origin_in_flight = false;
                     if interrupted_now || suppressed {
                         app.voice_ui.end_chained();
-                    } else {
+                    } else if !restart_deferred {
                         restart_voice_after_turn(&mut app);
                     }
                 }
