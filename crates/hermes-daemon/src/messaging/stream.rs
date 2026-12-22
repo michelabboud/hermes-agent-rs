@@ -24,8 +24,11 @@
 //!    complete send. An edit whose outcome is unknown is surfaced and
 //!    never resent.
 //!
+//! [`Preview`] also notes which files the media generators of the turn say
+//! they made ([`Artifacts`]), so that the final reply can attach them.
+//!
 //! What is kept out of the preview: reasoning, tool arguments and tool
-//! results are never read; `MEDIA:` lines, `[[audio_as_voice]]` and
+//! results are never shown; `MEDIA:` lines, `[[audio_as_voice]]` and
 //! `[[as_document]]` tags, and `NO_REPLY` are cut, and a half-typed
 //! marker at the end of the text is held back until it resolves.
 //!
@@ -35,6 +38,7 @@
 //! index `n` only grows, and a failed obligation is never reused.
 
 use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +60,8 @@ const MEDIA_TAG: &str = "MEDIA:";
 const VOICE_TAG: &str = "[[audio_as_voice]]";
 /// Tag that sends an attachment as a document.
 const DOCUMENT_TAG: &str = "[[as_document]]";
+/// The result of a pump whose turn was interrupted or stopped.
+const CANCELLED: &str = "the turn was cancelled";
 /// Reply that means "say nothing".
 const SILENCE_TOKEN: &str = "NO_REPLY";
 /// Markers that may be half-typed at the end of the text.
@@ -78,16 +84,38 @@ const DEFAULT_FLOOD_BACKOFF: Duration = Duration::from_secs(2);
 /// Longest the removal of an abandoned preview may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The media generators: the tool, the field of its result that names the
+/// file, and the only directory of the profile that file may be in.
+const GENERATORS: [(&str, &str, &str); 2] = [
+    ("image_generate", "image", "cache/generated/images"),
+    ("video_generate", "video", "cache/generated/videos"),
+];
+
 /// What a turn publishes when it ends.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finish {
     /// The authoritative final reply.
     Reply(String),
+    /// The authoritative final reply with its attachments, as
+    /// [`extract`](super::media::extract) returned them. The text may be
+    /// blank.
+    Attached(String, Vec<Part>),
     /// The turn chose to stay silent.
     Silent,
     /// The turn failed; the text is the fixed public error to send once
     /// the preview is closed. Partial text is never sent in its place.
     Error(String),
+}
+
+impl std::fmt::Debug for Finish {
+    /// The kind only: the text belongs to the chat, not to a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Reply(_) => "Reply",
+            Self::Attached(..) => "Attached",
+            Self::Silent => "Silent",
+            Self::Error(_) => "Error",
+        })
+    }
 }
 
 /// Streaming settings for one pump.
@@ -112,6 +140,72 @@ impl Default for StreamConfig {
             buffer_threshold: DEFAULT_BUFFER_THRESHOLD,
             cursor: DEFAULT_CURSOR.to_owned(),
         }
+    }
+}
+
+impl StreamConfig {
+    /// The `streaming` section of a profile's `config.yaml`; what it leaves
+    /// out keeps its default. `transport: off` switches previews off, and
+    /// `auto` and `edit` both edit a message in place. Any other transport,
+    /// native drafts included, is an error, as is a value of the wrong kind.
+    pub fn of(config: &serde_json::Value) -> Result<Self, String> {
+        use serde_json::Value;
+        let section = match config.get("streaming") {
+            None | Some(Value::Null) => return Ok(Self::default()),
+            Some(Value::Object(section)) => section,
+            Some(_) => return Err("streaming is not a mapping".to_owned()),
+        };
+        let set = |key: &str| section.get(key).filter(|value| !value.is_null());
+        let mut this = Self {
+            enabled: set("enabled").is_some_and(switched_on),
+            ..Self::default()
+        };
+        match set("transport") {
+            None => {}
+            // A bare `off` is the boolean in YAML.
+            Some(Value::Bool(false)) => this.enabled = false,
+            Some(Value::String(name)) => match name.trim().to_lowercase().as_str() {
+                "auto" | "edit" => {}
+                "off" => this.enabled = false,
+                "draft" => {
+                    return Err("streaming.transport: draft is not supported; use edit".to_owned());
+                }
+                _ => return Err("streaming.transport must be auto, edit or off".to_owned()),
+            },
+            Some(_) => return Err("streaming.transport must be auto, edit or off".to_owned()),
+        }
+        if let Some(value) = set("edit_interval") {
+            this.edit_interval = value
+                .as_f64()
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .ok_or("streaming.edit_interval must be a number of seconds")?;
+        }
+        if let Some(value) = set("buffer_threshold") {
+            this.buffer_threshold = value
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or("streaming.buffer_threshold must be a whole number")?;
+        }
+        if let Some(value) = set("cursor") {
+            this.cursor = value
+                .as_str()
+                .ok_or("streaming.cursor must be text")?
+                .to_owned();
+        }
+        Ok(this)
+    }
+}
+
+/// A switch as `config.yaml` may spell it.
+fn switched_on(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(on) => *on,
+        serde_json::Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+        serde_json::Value::String(word) => {
+            let word = word.trim().to_lowercase();
+            matches!(word.as_str(), "1" | "true" | "yes" | "on")
+        }
+        _ => false,
     }
 }
 
@@ -292,7 +386,7 @@ fn safe_text(raw: &str) -> String {
 }
 
 /// Whether a final text says nothing.
-fn is_silent(text: &str) -> bool {
+pub(super) fn is_silent(text: &str) -> bool {
     let text = text.trim();
     text.is_empty() || text == SILENCE_TOKEN
 }
@@ -331,9 +425,83 @@ struct Segment {
     chars: usize,
 }
 
+/// A file a media generator of this turn made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// The path as the tool named it, which is how the model knows it.
+    pub named: String,
+    /// The same file by its canonical path.
+    pub path: PathBuf,
+}
+
+/// The files the media generators of one turn reported.
+///
+/// Only a successful result of [`GENERATORS`] is looked at, and in it only
+/// the field that names the file. Whatever any other tool returns, and
+/// whatever else a result says, never becomes an attachment.
+#[derive(Clone, Default)]
+pub struct Artifacts(Arc<Mutex<Vec<(&'static str, String)>>>);
+
+impl Artifacts {
+    /// Note the file that `result` of tool `name` claims. Nothing is opened
+    /// here: this runs inside the turn loop.
+    fn observe(&self, name: &str, is_error: bool, result: &str) {
+        let Some((_, field, directory)) = GENERATORS.iter().find(|(tool, ..)| *tool == name) else {
+            return;
+        };
+        if is_error {
+            return;
+        }
+        let Ok(result) = serde_json::from_str::<serde_json::Value>(result) else {
+            return;
+        };
+        if result.get("success") != Some(&serde_json::Value::Bool(true)) {
+            return;
+        }
+        // A provider may answer with a URL instead; only a file counts.
+        let Some(path) = result.get(field).and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        // A quote or a control character could not be written as one tag.
+        if !Path::new(path).is_absolute() || path.contains(|c: char| c == '"' || c.is_control()) {
+            return;
+        }
+        let mut claimed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !claimed.iter().any(|(_, known)| known == path) {
+            claimed.push((directory, path.to_owned()));
+        }
+    }
+
+    /// The reported files that really are regular files of the generator's
+    /// own directory under `home`, oldest first. Reads the file system, so
+    /// call it off the reactor.
+    pub fn verified(&self, home: &Path) -> Vec<Artifact> {
+        let Ok(home) = home.canonicalize() else {
+            return Vec::new();
+        };
+        let claimed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        claimed
+            .into_iter()
+            .filter_map(|(directory, named)| {
+                let path = Path::new(&named).canonicalize().ok()?;
+                let ours = path.starts_with(home.join(directory)) && path.is_file();
+                ours.then_some(Artifact { named, path })
+            })
+            .collect()
+    }
+}
+
 /// Observer that publishes the safe preview text of a running turn.
 ///
-/// Reasoning, tool arguments and tool results are never read. The text
+/// Reasoning and tool arguments are never read, and of tool results only
+/// what [`Artifacts`] notes, which is never published. The text
 /// of the current segment is cumulative; a tool call starts a new
 /// segment. Callbacks only append to a string and write one value into
 /// a `watch` channel, so a model callback never waits on I/O or on a
@@ -345,6 +513,7 @@ pub struct Preview {
     tx: watch::Sender<String>,
     cap: usize,
     receipts: SteerReceipts,
+    artifacts: Artifacts,
 }
 
 impl Preview {
@@ -361,6 +530,7 @@ impl Preview {
             tx,
             cap,
             receipts: SteerReceipts::default(),
+            artifacts: Artifacts::default(),
         };
         (preview, rx)
     }
@@ -370,6 +540,12 @@ impl Preview {
     pub fn with_receipts(mut self, receipts: SteerReceipts) -> Self {
         self.receipts = receipts;
         self
+    }
+
+    /// The files this turn's media generators report. Keep a clone: the
+    /// turn owns the preview.
+    pub fn artifacts(&self) -> Artifacts {
+        self.artifacts.clone()
     }
 
     /// Lock the segment; a panic elsewhere never silences a callback.
@@ -423,6 +599,17 @@ impl TurnObserver for Preview {
 
     fn on_tool_result(&self, _name: &str, _is_error: bool, _preview: &str) {
         // Results can carry file contents and credentials.
+    }
+
+    fn on_tool_result_full(
+        &self,
+        name: &str,
+        is_error: bool,
+        _preview: &str,
+        full_result: &str,
+        _arguments: &serde_json::Value,
+    ) {
+        self.artifacts.observe(name, is_error, full_result);
     }
 
     fn on_steer_saved(&self, count: usize) {
@@ -491,7 +678,15 @@ impl Pump {
             .shared(platform)
             .ok_or_else(|| format!("no adapter registered for platform '{platform}'"))?;
         let quiet = AtomicBool::new(false);
-        let mut run = Run::new(self, event, outbox, mode, id, adapter.clone());
+        let mut run = Run::new(
+            self,
+            event,
+            outbox,
+            mode,
+            id,
+            adapter.clone(),
+            cancel.clone(),
+        );
         // One future: typing is dropped the moment the turn's work ends.
         tokio::select! {
             biased;
@@ -544,6 +739,8 @@ struct Run<'a> {
     mode: ReplyMode,
     id: &'a str,
     adapter: Arc<dyn PlatformAdapter>,
+    /// Fires when the turn is stopped, also while its final is being sent.
+    cancel: CancellationToken,
     caps: AdapterCapabilities,
     limits: Limits,
     cadence: Cadence,
@@ -565,6 +762,7 @@ impl<'a> Run<'a> {
         mode: ReplyMode,
         id: &'a str,
         adapter: Arc<dyn PlatformAdapter>,
+        cancel: CancellationToken,
     ) -> Self {
         let caps = adapter.capabilities();
         let limits = adapter.limits();
@@ -580,6 +778,7 @@ impl<'a> Run<'a> {
             mode,
             id,
             adapter,
+            cancel,
             caps,
             limits,
             cadence: Cadence::new(pump.config.edit_interval, pump.config.buffer_threshold),
@@ -756,6 +955,7 @@ impl<'a> Run<'a> {
         quiet.store(true, Ordering::SeqCst);
         match done {
             Finish::Reply(text) => self.deliver(&text).await,
+            Finish::Attached(text, files) => self.deliver_attached(&text, files).await,
             Finish::Silent => {
                 self.remove_preview().await;
                 Ok(Vec::new())
@@ -772,13 +972,54 @@ impl<'a> Run<'a> {
     async fn cancelled(&mut self, quiet: &AtomicBool) -> Result<Vec<String>, String> {
         quiet.store(true, Ordering::SeqCst);
         self.remove_preview().await;
-        Err("the turn was cancelled".to_owned())
+        Err(CANCELLED.to_owned())
     }
 
     async fn abandoned(&mut self, quiet: &AtomicBool) -> Result<Vec<String>, String> {
         quiet.store(true, Ordering::SeqCst);
         self.remove_preview().await;
         Err("the turn ended without a final reply".to_owned())
+    }
+
+    /// Refuse to go on once the turn was stopped: what was sent stays, and
+    /// nothing more of it goes out.
+    fn still_wanted(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err(CANCELLED.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Deliver `text` and `files` as the authoritative reply: the text
+    /// replaces the preview when there is one and is the first file's
+    /// caption otherwise.
+    async fn deliver_attached(
+        &mut self,
+        text: &str,
+        files: Vec<Part>,
+    ) -> Result<Vec<String>, String> {
+        let editable = self.message.is_some() && !self.edit_dead && self.caps.media_send;
+        if !editable || is_silent(text) {
+            let receipts = self
+                .outbox
+                .reply_with_media(self.event, self.id, self.mode, text, files)
+                .await?;
+            self.remove_preview().await;
+            return Ok(receipts);
+        }
+        let mut receipts = self.deliver(text).await?;
+        self.still_wanted()?;
+        // The text already quoted the message where only the first part may.
+        let mode = match self.mode {
+            ReplyMode::All => ReplyMode::All,
+            ReplyMode::First | ReplyMode::Off => ReplyMode::Off,
+        };
+        receipts.extend(
+            self.outbox
+                .reply_with_media(self.event, self.id, mode, "", files)
+                .await?,
+        );
+        Ok(receipts)
     }
 
     /// Deliver `text` as the authoritative reply.
@@ -814,6 +1055,7 @@ impl<'a> Run<'a> {
                 let platform = self.event.msg.platform.as_str();
                 let mut receipts = vec![receipt];
                 for (index, part) in parts.into_iter().enumerate().skip(1) {
+                    self.still_wanted()?;
                     let obligation = format!("{}:final:{index}", self.id);
                     let anchor = self.anchor_for(index);
                     let sent = self
@@ -886,8 +1128,12 @@ impl<'a> Run<'a> {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use hermes_gateway::{AdapterRegistry, InboundMessage, Kind, OutboundMessage, ReceiptId};
+    use hermes_gateway::{
+        AdapterRegistry, InboundMessage, Kind, MediaMessage, MediaSource, OutboundMessage,
+        ReceiptId,
+    };
     use hermes_store::messaging::Mailbox;
+    use serde_json::json;
 
     use super::*;
 
@@ -1088,6 +1334,13 @@ mod tests {
             }
         }
 
+        async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+            let caption = msg.caption.as_deref().unwrap_or_default();
+            self.push("media", caption, None, msg.reply_to.as_deref());
+            let n = self.sends.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("m{n}"))
+        }
+
         async fn delete_message(
             &self,
             _chat_id: &str,
@@ -1186,6 +1439,41 @@ mod tests {
             addressed: true,
             callback: None,
             bot: false,
+        }
+    }
+
+    #[test]
+    fn stream_config_reads_the_profile() {
+        let of = |section: serde_json::Value| StreamConfig::of(&json!({"streaming": section}));
+        for nothing in [json!(null), json!({}), json!({"streaming": null})] {
+            assert_eq!(StreamConfig::of(&nothing), Ok(StreamConfig::default()));
+        }
+        let set = of(json!({
+            "enabled": "yes", "transport": "edit", "edit_interval": 1.5,
+            "buffer_threshold": 7, "cursor": "_",
+        }));
+        let expected = StreamConfig {
+            enabled: true,
+            edit_interval: Duration::from_millis(1500),
+            buffer_threshold: 7,
+            cursor: "_".to_owned(),
+        };
+        assert_eq!(set, Ok(expected));
+        for off in [json!("off"), json!(false)] {
+            let config = of(json!({"enabled": true, "transport": off}));
+            assert!(!config.unwrap().enabled);
+        }
+        for wrong in [
+            json!([]),
+            json!({"transport": "draft"}),
+            json!({"transport": "carrier pigeon"}),
+            json!({"transport": true}),
+            json!({"edit_interval": -1}),
+            json!({"edit_interval": "soon"}),
+            json!({"buffer_threshold": 1.5}),
+            json!({"cursor": 3}),
+        ] {
+            assert!(of(wrong.clone()).is_err(), "{wrong}");
         }
     }
 
@@ -1428,6 +1716,72 @@ mod tests {
             mailbox.send_state("t1:edit:1").unwrap(),
             Some(("delivered".to_owned(), Some("m1".to_owned())))
         );
+    }
+
+    fn picture() -> Part {
+        Part::Media(
+            MediaMessage {
+                chat_id: String::new(),
+                source: MediaSource::Bytes(b"png".to_vec()),
+                caption: None,
+                file_name: Some("cat.png".to_owned()),
+                reply_to: None,
+            },
+            false,
+        )
+    }
+
+    fn media_rig() -> Rig {
+        let caps = AdapterCapabilities {
+            media_send: true,
+            ..full_caps()
+        };
+        rig_with(caps, telegram_limits())
+    }
+
+    /// Text and files each go once, whatever became of the preview.
+    #[tokio::test]
+    async fn pump_attached_final() {
+        for edit in [EditMode::Ok, EditMode::Reject] {
+            let rig = media_rig();
+            rig.stub.set_edit(edit);
+            let stub = rig.stub.clone();
+            let result = run_pump(
+                &rig,
+                streaming(),
+                ReplyMode::First,
+                |preview, finish, _| async move {
+                    preview.on_text_delta("hel");
+                    until("preview send", || stub.count("send") == 1).await;
+                    let done = Finish::Attached("hello".to_owned(), vec![picture()]);
+                    finish.send(done).unwrap();
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap().len(), 2);
+            let media = rig.stub.of("media");
+            assert_eq!(media.len(), 1);
+            assert_eq!(media[0].text, "", "the words stand above it");
+            assert_eq!(media[0].reply_to, None, "only the first part quotes");
+            let calls = rig.stub.all().into_iter();
+            let words = calls.filter(|call| call.text == "hello" && call.verb == "send");
+            assert_eq!(words.count(), usize::from(edit == EditMode::Reject));
+        }
+
+        // Without a preview the words are the caption.
+        let rig = media_rig();
+        let result = run_pump(
+            &rig,
+            StreamConfig::default(),
+            ReplyMode::Off,
+            |_preview, finish, _| async move {
+                let done = Finish::Attached("hello".to_owned(), vec![picture()]);
+                finish.send(done).unwrap();
+            },
+        );
+        assert_eq!(result.await, Ok(vec!["m1".to_owned()]));
+        assert_eq!(rig.stub.of("media")[0].text, "hello");
+        assert_eq!(rig.stub.count("send"), 0);
     }
 
     #[tokio::test]

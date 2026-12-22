@@ -7925,7 +7925,10 @@ pub async fn run_unattended_turn_with_store(
 /// Refuse a shared holder opened for any database other than
 /// `profile_home/state.db` (canonical comparison when both paths
 /// resolve, lexical otherwise).
-fn ensure_shared_holder_matches(
+///
+/// A caller that keeps a holder for [`ChatTurn::store`] checks it here
+/// before it hands it out; every runner checks it again before use.
+pub fn ensure_shared_holder_matches(
     store: &hermes_store::StoreHolder,
     profile_home: &Path,
 ) -> Result<(), String> {
@@ -8295,8 +8298,12 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // instead return their typed outcome (`completed: false`)
     // so completion-protocol callers can book honestly from the
     // evidence; text-delivering callers refuse them via
-    // `require_completed_text`.
-    if let Some(error) = gate.all_refused_error() {
+    // `require_completed_text`. A chat is different: there a person
+    // refused the call, and the model's answer to that is the answer
+    // (upstream applies the verdict to scheduled turns only).
+    if gate.chat_gate().is_none()
+        && let Some(error) = gate.all_refused_error()
+    {
         return Err(error);
     }
     if result.failed {
