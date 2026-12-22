@@ -48,6 +48,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::chat_access::ReplyMode;
 use crate::delivery::{Outbox, Part};
+use crate::messaging::busy::SteerReceipts;
 
 /// Marker line that attaches a file to a reply.
 const MEDIA_TAG: &str = "MEDIA:";
@@ -337,11 +338,13 @@ struct Segment {
 /// segment. Callbacks only append to a string and write one value into
 /// a `watch` channel, so a model callback never waits on I/O or on a
 /// slow reader. The pump sees the newest text only, which is the
-/// coalescing the channel exists for.
+/// coalescing the channel exists for. It also counts the steers the turn
+/// saved, for [`Live`](super::busy::Live) to settle.
 pub struct Preview {
     segment: Mutex<Segment>,
     tx: watch::Sender<String>,
     cap: usize,
+    receipts: SteerReceipts,
 }
 
 impl Preview {
@@ -353,7 +356,20 @@ impl Preview {
             text: String::new(),
             chars: 0,
         });
-        (Self { segment, tx, cap }, rx)
+        let preview = Self {
+            segment,
+            tx,
+            cap,
+            receipts: SteerReceipts::default(),
+        };
+        (preview, rx)
+    }
+
+    /// Record saved steers in `receipts`, the counter of the turn this
+    /// preview observes ([`Turn::receipts`](super::busy::Turn::receipts)).
+    pub fn with_receipts(mut self, receipts: SteerReceipts) -> Self {
+        self.receipts = receipts;
+        self
     }
 
     /// Lock the segment; a panic elsewhere never silences a callback.
@@ -407,6 +423,10 @@ impl TurnObserver for Preview {
 
     fn on_tool_result(&self, _name: &str, _is_error: bool, _preview: &str) {
         // Results can carry file contents and credentials.
+    }
+
+    fn on_steer_saved(&self, count: usize) {
+        self.receipts.saved(count);
     }
 }
 
@@ -1292,6 +1312,19 @@ mod tests {
         drop(rx);
         // Still no panic and no wait with nobody listening.
         preview.on_text_delta("more");
+    }
+
+    #[test]
+    fn steer_receipts_add_up_and_stay_out_of_the_preview() {
+        let receipts = SteerReceipts::default();
+        let (preview, rx) = Preview::new(64);
+        let preview = preview.with_receipts(receipts.clone());
+        preview.on_text_delta("text");
+        preview.on_steer_saved(2);
+        preview.on_tool_call_start("t");
+        preview.on_steer_saved(1);
+        assert_eq!(receipts.count(), 3, "a new segment does not reset it");
+        assert_eq!(*rx.borrow(), "");
     }
 
     // ---- cadence --------------------------------------------------------

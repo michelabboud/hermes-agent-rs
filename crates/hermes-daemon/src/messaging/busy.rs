@@ -20,15 +20,19 @@
 //! release a newer turn. Generations are unique across the whole [`Live`],
 //! also after a slot was evicted. A lease dropped without a completion (a
 //! panicked or aborted worker) frees the K by itself: the next arrival or
-//! [`Live::reserve`] settles the abandoned turn as failed, never reruns
-//! it, and carries on with the queue.
+//! [`Live::reserve`] marks the abandoned turn uncertain, never reruns it,
+//! and carries on with the queue.
 //!
-//! Steered rows are settled with the turn. What the agent loop drained
-//! shares the turn's fate; what it never drained goes back to waiting in
-//! its original place. After a process crash the mailbox marks them
-//! uncertain instead ([`Mailbox::recover`]).
+//! Steered rows are settled with the turn, by `seq` and never by their
+//! text. The turn's observer counts the steers the agent loop saved in the
+//! session ([`SteerReceipts`]): those are consumed and share the turn's
+//! fate. What the loop never took, or put back because it was certainly
+//! not saved, goes back to waiting in its original place. A steer that was
+//! taken without a receipt may or may not be in the session: it is marked
+//! uncertain for the operator and never replayed. After a process crash
+//! the mailbox marks every steered row uncertain ([`Mailbox::recover`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -167,6 +171,21 @@ impl Outcome {
     }
 }
 
+/// The mailbox state of a row nobody can say was acted on. It is kept for
+/// the operator and never replayed.
+const STATE_UNCERTAIN: &str = "uncertain";
+
+/// What became of one steered row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Durably saved in the session: consumed.
+    Saved,
+    /// Taken by the agent loop without a receipt: it may be saved or not.
+    Unknown,
+    /// Never consumed.
+    Unread,
+}
+
 /// One message offered to [`Live::accept`].
 #[derive(Debug, Clone)]
 pub struct Arrival {
@@ -223,8 +242,12 @@ pub struct Turn {
     /// Fires on an interrupt or a stop. Already fired when the chat was
     /// stopped before the turn began.
     pub cancel: CancellationToken,
-    /// The inbox the agent loop drains. Only [`Live`] pushes into it.
+    /// The inbox the agent loop drains. Only [`Live`] adds to it; the loop
+    /// may put back what it could not save.
     pub steer: Arc<SteerInbox>,
+    /// Where the turn's observer records the steers it saved. Without a
+    /// receipt a steer the agent took is uncertain, never consumed.
+    pub receipts: SteerReceipts,
     /// Guards work an interrupt must not destroy.
     pub shield: Shield,
 }
@@ -304,6 +327,27 @@ impl Drop for Protection {
     }
 }
 
+/// Counts the steers of one turn that are durably saved in its session.
+/// The turn's observer adds to it
+/// ([`Preview::with_receipts`](super::stream::Preview::with_receipts)) and
+/// [`Live`] reads it when the turn is settled. It needs no key lock and
+/// does no I/O. Every generation has its own, so a late receipt reaches
+/// nothing but the turn it is for.
+#[derive(Debug, Clone, Default)]
+pub struct SteerReceipts(Arc<AtomicUsize>);
+
+impl SteerReceipts {
+    /// Record that the next `count` steers, in push order, are saved.
+    pub fn saved(&self, count: usize) {
+        self.0.fetch_add(count, Ordering::SeqCst);
+    }
+
+    /// The steers recorded so far.
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// The live state of one chat, guarded by its key lock.
 #[derive(Default)]
 pub struct Slot {
@@ -315,6 +359,7 @@ pub struct Slot {
     worker: Weak<()>,
     cancel: CancellationToken,
     steer: Arc<SteerInbox>,
+    receipts: SteerReceipts,
     approvals: Vec<String>,
     /// `None` while idle. [`Phase::Protected`] is derived, never stored.
     phase: Option<Phase>,
@@ -323,10 +368,16 @@ pub struct Slot {
     stopped: bool,
     /// The running row, until it is settled.
     row: Option<i64>,
-    /// Rows pushed into `steer`, in push order.
+    /// Rows pushed into `steer`, in push order, until they are accounted.
     steering: Vec<i64>,
-    /// Steered rows the agent loop never drained, waiting to be deferred.
-    leftover: VecDeque<i64>,
+    /// Steered rows still to be moved in the mailbox; once accounted, the
+    /// lowest `seq` is last.
+    settling: Vec<(i64, Fate)>,
+    /// The receipts were read and `steering` sorted into `settling`. What
+    /// arrives later no longer counts.
+    accounted: bool,
+    /// The receipts did not fit the registered rows.
+    overrun: bool,
 }
 
 impl Slot {
@@ -336,7 +387,7 @@ impl Slot {
 
     /// Whether rows are still to be settled.
     fn unsettled(&self) -> bool {
-        self.row.is_some() || !self.steering.is_empty() || !self.leftover.is_empty()
+        self.row.is_some() || !self.steering.is_empty() || !self.settling.is_empty()
     }
 
     fn current_phase(&self) -> Option<Phase> {
@@ -376,7 +427,7 @@ impl Slot {
     }
 
     /// Whether the chat is idle, after settling what a vanished worker left
-    /// behind: its turn is failed and never rerun. Callers decide on this
+    /// behind: its turn is uncertain and never rerun. Callers decide on this
     /// one answer, because a lease can be dropped at any moment; a worker
     /// that vanishes later is settled by the next call.
     fn idle(&mut self, mailbox: &Mailbox) -> StoreResult<bool> {
@@ -387,54 +438,92 @@ impl Slot {
         if self.unsettled() {
             eprintln!(
                 "hermes-daemon messaging: a chat worker ended without settling generation {}; \
-                 its turn is marked failed",
+                 its turn is marked uncertain",
                 self.generation
             );
-            self.settle(mailbox, Outcome::Failed)?;
+            self.settle(mailbox, None)?;
         }
         *self = Self::default();
         Ok(true)
     }
 
-    /// Settle every row of the current turn. Each row is forgotten only
-    /// once the mailbox has moved it, so a failed call can be repeated.
-    fn settle(&mut self, mailbox: &Mailbox, outcome: Outcome) -> StoreResult<()> {
-        self.phase = Some(Phase::Finishing);
-        let mut steered_state = outcome.state();
-        if let Some(sid) = &self.sid {
-            // Draining here, not counting, so that an agent loop that is
-            // somehow still alive cannot also consume what is deferred.
-            // The loop drains in push order: what is left is the tail.
-            let left = self.steer.drain(sid).len();
-            match self.steering.len().checked_sub(left) {
-                Some(consumed) => self.leftover.extend(self.steering.split_off(consumed)),
-                None => {
-                    eprintln!(
-                        "hermes-daemon messaging: generation {} holds {left} unread steers but \
-                         registered {}; none is replayed",
-                        self.generation,
-                        self.steering.len()
-                    );
-                    steered_state = Outcome::Failed.state();
-                }
-            }
+    /// Decide, once per generation, what became of each registered steer.
+    ///
+    /// Only counts are compared, never texts: the agent loop takes steers
+    /// in push order and reports what it saved, so the registered rows are
+    /// the saved ones, then those it took without a receipt, then the
+    /// unread ones. Counts that do not fit the registered rows prove
+    /// nothing about any of them.
+    fn account(&mut self) {
+        if self.accounted {
+            return;
         }
+        self.accounted = true;
+        // Draining here, not counting, so that an agent loop that is
+        // somehow still alive cannot also consume what is deferred. What
+        // it took before this and saves later stays unknown.
+        let unread = self
+            .sid
+            .as_deref()
+            .map_or(0, |sid| self.steer.drain(sid).len());
+        let saved = self.receipts.count();
+        let registered = self.steering.len();
+        let known = saved.saturating_add(unread);
+        self.overrun = known > registered;
+        if self.overrun {
+            eprintln!(
+                "hermes-daemon messaging: generation {} reports {saved} saved and {unread} unread \
+                 steers but registered {registered}; the turn is failed and none is replayed",
+                self.generation
+            );
+        } else if known < registered {
+            eprintln!(
+                "hermes-daemon messaging: generation {} took {} steers without saving them for \
+                 certain; they are marked uncertain",
+                self.generation,
+                registered - known
+            );
+        }
+        for (at, seq) in self.steering.drain(..).enumerate() {
+            let fate = if self.overrun {
+                Fate::Unknown
+            } else if at < saved {
+                Fate::Saved
+            } else if at < registered - unread {
+                Fate::Unknown
+            } else {
+                Fate::Unread
+            };
+            self.settling.push((seq, fate));
+        }
+        self.settling.sort_unstable_by_key(|(seq, _)| *seq);
+        self.settling.reverse();
+    }
+
+    /// Settle every row of the current turn; `outcome` is `None` when its
+    /// worker vanished and nobody knows how the turn ended. Each row is
+    /// forgotten only once the mailbox has moved it, so a failed call can
+    /// be repeated.
+    fn settle(&mut self, mailbox: &Mailbox, outcome: Option<Outcome>) -> StoreResult<()> {
+        self.phase = Some(Phase::Finishing);
+        self.account();
+        // A worker whose counts cannot be trusted did not complete.
+        let outcome = outcome.map(|o| if self.overrun { Outcome::Failed } else { o });
         if let Some(seq) = self.row {
-            settled(mailbox.finish(seq, outcome.state()))?;
+            let state = outcome.map_or(STATE_UNCERTAIN, Outcome::state);
+            settled(mailbox.finish(seq, state))?;
             self.row = None;
         }
-        while let Some(&seq) = self.steering.first() {
-            settled(mailbox.finish(seq, steered_state))?;
-            self.steering.remove(0);
-        }
-        while let Some(&seq) = self.leftover.front() {
-            // A stop covers what was steered into the stopped turn.
-            settled(if self.stopped {
-                mailbox.finish(seq, Outcome::Cancelled.state())
-            } else {
-                mailbox.defer(seq)
+        while let Some(&(seq, fate)) = self.settling.last() {
+            settled(match fate {
+                // It is in the transcript and shares the turn's fate.
+                Fate::Saved => mailbox.finish(seq, outcome.unwrap_or(Outcome::Failed).state()),
+                Fate::Unknown => mailbox.finish(seq, STATE_UNCERTAIN),
+                // A stop covers what was steered into the stopped turn.
+                Fate::Unread if self.stopped => mailbox.finish(seq, Outcome::Cancelled.state()),
+                Fate::Unread => mailbox.defer(seq),
             })?;
-            self.leftover.pop_front();
+            self.settling.pop();
         }
         Ok(())
     }
@@ -468,26 +557,39 @@ impl Slot {
             queued,
             cancel: self.cancel.clone(),
             steer: Arc::clone(&self.steer),
+            receipts: self.receipts.clone(),
             shield: self.shield.clone(),
         }
     }
 
     /// Hand the waiting row `seq` to the running turn, or leave it waiting
-    /// when it cannot be steered or the inbox is full.
+    /// when it cannot be steered or the inbox is full. A steer holds its
+    /// place until its receipt, so the agent loop always has room to put
+    /// an unsaved one back.
     fn inject(&mut self, mailbox: &Mailbox, seq: i64, queued: &Queued) -> StoreResult<Action> {
         let (Some(sid), Some(text)) = (self.sid.as_deref(), queued.steer_text()) else {
             return Ok(Action::Queued);
         };
-        if self.steer.pending(sid) >= STEER_QUEUE_CAPACITY {
+        // More receipts than rows: the count is broken, add nothing to it.
+        let Some(unsaved) = self.steering.len().checked_sub(self.receipts.count()) else {
+            return Ok(Action::Queued);
+        };
+        if unsaved >= STEER_QUEUE_CAPACITY {
             return Ok(Action::Queued);
         }
         mailbox.mark_steering(seq)?;
+        // Registered first: a receipt may arrive as soon as it is pushed.
+        self.steering.push(seq);
         if let Err(error) = self.steer.push(sid, text) {
             eprintln!("hermes-daemon messaging: a steer was refused ({error}); it waits instead");
+            // The key lock is held, so the tail is this very row. Should
+            // the mailbox fail now, the turn's settlement defers it.
+            self.steering.pop();
+            self.settling.push((seq, Fate::Unread));
             mailbox.defer(seq)?;
+            self.settling.pop();
             return Ok(Action::Queued);
         }
-        self.steering.push(seq);
         Ok(Action::Steered)
     }
 }
@@ -659,7 +761,7 @@ impl Live {
             if slot.generation != generation || !Weak::ptr_eq(&slot.worker, &alive) {
                 return Ok(Next::Stale);
             }
-            slot.settle(mailbox, outcome)?;
+            slot.settle(mailbox, Some(outcome))?;
             // The generation advances only once the next row is in hand, so
             // a failure up to here leaves this completion repeatable.
             let Some((seq, queued)) = slot.pull(mailbox, &k)? else {
@@ -1137,7 +1239,8 @@ mod tests {
         let read = turn.steer.drain(SID);
         assert_eq!(read.len(), STEER_QUEUE_CAPACITY);
         assert_eq!(read[0], "s0", "trimmed and in order");
-        // Read steers are consumed; only the 17th becomes a turn.
+        turn.receipts.saved(read.len());
+        // Saved steers are consumed; only the 17th becomes a turn.
         assert_eq!(rig.drain(&lease, turn, Outcome::Done).await, ["s16"]);
     }
 
@@ -1149,6 +1252,7 @@ mod tests {
             rig.action(Mode::Steer, message(text, 10.0)).await;
         }
         assert_eq!(turn.steer.drain(SID), ["s1", "s2"]);
+        turn.receipts.saved(2);
         rig.action(Mode::Steer, message("s3", 11.0)).await;
         rig.action(Mode::Queue, message("q", 12.0)).await;
         // The same words twice are two inputs.
@@ -1581,5 +1685,365 @@ mod tests {
         let body = queued.encode().unwrap();
         assert_eq!(serde_json::from_slice::<Queued>(&body).unwrap(), queued);
         assert!(!format!("{queued:?}").contains("private words"));
+    }
+
+    // ---- steer receipts -------------------------------------------------
+
+    use crate::messaging::stream::Preview;
+    use hermes_agent::{Agent, AgentConfig, TurnObserver};
+    use hermes_contracts::{
+        AppendMessagesRequest, ContractsResult, EnsureSessionRequest, MessageRecord, SessionId,
+        SessionPort, SessionRecord, ToolCall, ToolRegistry, ToolSpec,
+    };
+
+    /// The same words as every other one; only `event` differs.
+    fn again(event: &str) -> Queued {
+        let mut queued = message("again", 10.0);
+        queued.event.event_id = event.to_owned();
+        queued
+    }
+
+    fn observer(turn: &Turn) -> Preview {
+        Preview::new(64).0.with_receipts(turn.receipts.clone())
+    }
+
+    impl Rig {
+        /// Steer the running turn of chat A with "again" and return its row.
+        async fn steer(&self, event: &str, seq: i64) -> i64 {
+            assert_eq!(
+                self.action(Mode::Steer, again(event)).await,
+                Action::Steered
+            );
+            assert_eq!(self.state(seq), "steering");
+            seq
+        }
+
+        fn state(&self, seq: i64) -> String {
+            self.mailbox.state(seq).unwrap().expect("the row exists")
+        }
+
+        fn states<const N: usize>(&self, seqs: [i64; N]) -> [String; N] {
+            seqs.map(|seq| self.state(seq))
+        }
+    }
+
+    fn expect_turn(next: Next) -> Turn {
+        match next {
+            Next::Turn(turn) => *turn,
+            other => panic!("expected another turn, got {other:?}"),
+        }
+    }
+
+    /// A session port whose first append (the prompt) succeeds and whose
+    /// second (the steers) fails with `refusal`, if any.
+    struct Port {
+        appends: AtomicUsize,
+        refusal: Option<ContractsError>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionPort for Port {
+        async fn ensure_session(
+            &self,
+            request: EnsureSessionRequest,
+        ) -> ContractsResult<SessionRecord> {
+            Ok(SessionRecord {
+                session_id: request.session_id,
+                source: request.source,
+                parent_session_id: request.parent_session_id,
+                created: true,
+            })
+        }
+
+        async fn append_messages(&self, request: AppendMessagesRequest) -> ContractsResult<usize> {
+            match (self.appends.fetch_add(1, Ordering::SeqCst), &self.refusal) {
+                (1, Some(refusal)) => Err(refusal.clone()),
+                _ => Ok(request.messages.len()),
+            }
+        }
+
+        async fn load_messages(&self, _: &SessionId) -> ContractsResult<Vec<MessageRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoTools;
+
+    #[async_trait::async_trait]
+    impl ToolRegistry for NoTools {
+        fn register(&self, _: ToolSpec) -> ContractsResult<()> {
+            Ok(())
+        }
+
+        fn list(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+
+        fn describe(&self, _: &str) -> Option<ToolSpec> {
+            None
+        }
+
+        async fn dispatch(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+            Err(ContractsError::NotFound {
+                kind: "tool",
+                id: call.name,
+            })
+        }
+    }
+
+    /// Run `turn` through the real agent loop; whether it completed.
+    async fn run_agent(turn: &Turn, refusal: Option<ContractsError>) -> bool {
+        let transport = hermes_llm::FakeTransport::new();
+        transport.script_stream([Ok(vec![
+            hermes_llm::NormalizedEvent::TextDelta("answer".to_owned()),
+            hermes_llm::NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ])]);
+        let port = Port {
+            appends: AtomicUsize::new(0),
+            refusal,
+        };
+        let agent = Agent::new(
+            Arc::new(transport),
+            Arc::new(port),
+            Arc::new(NoTools),
+            AgentConfig::new("fake-model"),
+        )
+        .with_steer_inbox(Arc::clone(&turn.steer))
+        .with_observer(Arc::new(observer(turn)));
+        agent
+            .run_conversation(&SessionId::new(SID), text(turn))
+            .await
+            .unwrap()
+            .completed
+    }
+
+    #[tokio::test]
+    async fn steer_same_text() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let first = rig.steer("e1", 2).await;
+        assert_eq!(turn.steer.drain(SID), ["again"]);
+        observer(&turn).on_steer_saved(1);
+        let second = rig.steer("e2", 3).await;
+
+        let next = expect_turn(rig.complete(&lease, &turn, Outcome::Done).await);
+        assert_eq!((next.seq, text(&next)), (second, "again"));
+        assert_eq!(rig.states([first, second]), ["done", "running"]);
+        // Again, but now the second was taken too, without a receipt.
+        assert!(rig.live.running(&next, SID).await);
+        let mut steers = [0; 2];
+        for (n, event) in ["e3", "e4"].into_iter().enumerate() {
+            let mut steer = again(event);
+            steer.event.msg.timestamp = T + 110.0;
+            assert_eq!(rig.action(Mode::Steer, steer).await, Action::Steered);
+            steers[n] = 4 + n as i64;
+        }
+        assert_eq!(next.steer.drain(SID), ["again", "again"]);
+        observer(&next).on_steer_saved(1);
+        assert!(rig.drain(&lease, next, Outcome::Done).await.is_empty());
+        assert_eq!(rig.states(steers), ["done", "uncertain"]);
+    }
+
+    #[tokio::test]
+    async fn steer_saved_by_the_agent_is_consumed() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = [rig.steer("e1", 2).await, rig.steer("e2", 3).await];
+        assert!(run_agent(&turn, None).await);
+        assert_eq!(turn.receipts.count(), 2);
+        assert!(rig.drain(&lease, turn, Outcome::Done).await.is_empty());
+        assert_eq!(rig.states(steers), ["done", "done"]);
+    }
+
+    #[tokio::test]
+    async fn steer_append_failure() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let [first, second] = [rig.steer("e1", 2).await, rig.steer("e2", 3).await];
+        let refusal = ContractsError::Conflict("the session is closed".to_owned());
+        assert!(!run_agent(&turn, Some(refusal)).await);
+        assert_eq!(turn.receipts.count(), 0);
+
+        // Both are tried again, in order, each as its own turn.
+        let next = expect_turn(rig.complete(&lease, &turn, Outcome::Failed).await);
+        assert_eq!(next.seq, first);
+        assert_eq!(rig.states([first, second]), ["running", "waiting"]);
+        let next = expect_turn(rig.complete(&lease, &next, Outcome::Done).await);
+        assert_eq!(next.seq, second);
+        assert!(rig.drain(&lease, next, Outcome::Done).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_ambiguous_append_is_uncertain() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = [rig.steer("e1", 2).await, rig.steer("e2", 3).await];
+        let refusal = ContractsError::Backend("sqlite: disk I/O error".to_owned());
+        assert!(!run_agent(&turn, Some(refusal)).await);
+        let seq = turn.seq;
+        assert!(rig.drain(&lease, turn, Outcome::Failed).await.is_empty());
+        assert_eq!(rig.states(steers), ["uncertain", "uncertain"]);
+        assert_eq!(rig.state(seq), "failed", "the turn itself did end");
+    }
+
+    /// Steer three times: the first is saved, the second was taken without
+    /// a receipt, the third is still unread.
+    async fn one_of_each(rig: &Rig, turn: &Turn) -> [i64; 3] {
+        let saved = rig.steer("e1", 2).await;
+        turn.steer.drain(SID);
+        observer(turn).on_steer_saved(1);
+        let unknown = rig.steer("e2", 3).await;
+        turn.steer.drain(SID);
+        [saved, unknown, rig.steer("e3", 4).await]
+    }
+
+    #[tokio::test]
+    async fn steer_panicked_worker_leaves_the_unknown_uncertain() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = one_of_each(&rig, &turn).await;
+        let (seq, receipts) = (turn.seq, turn.receipts.clone());
+        let panicked = tokio::spawn(async move {
+            let _owned = (lease, turn);
+            panic!("worker bug");
+        })
+        .await;
+        assert!(panicked.is_err());
+
+        let lease = rig
+            .live
+            .reserve(&rig.mailbox, &key("A"), T + 60.0)
+            .await
+            .unwrap()
+            .expect("the chat is free");
+        assert_eq!(rig.state(seq), "uncertain", "nobody saw how it ended");
+        assert_eq!(rig.states(steers), ["failed", "uncertain", "waiting"]);
+        // A receipt that arrives now changes nothing.
+        receipts.saved(1);
+        let next = rig.begin(&lease).await.unwrap();
+        assert_eq!(next.seq, steers[2]);
+        assert!(rig.drain(&lease, next, Outcome::Done).await.is_empty());
+        assert_eq!(rig.states(steers), ["failed", "uncertain", "done"]);
+    }
+
+    #[tokio::test]
+    async fn steer_late_receipt_cannot_reach_the_next_turn() {
+        let rig = rig();
+        let (lease, old) = rig.started().await;
+        let first = rig.steer("e1", 2).await;
+        let waiting = rig.action(Mode::Queue, message("next", 11.0)).await;
+        assert_eq!(waiting, Action::Queued);
+        assert_eq!(old.steer.drain(SID), ["again"]);
+        let current = expect_turn(rig.complete(&lease, &old, Outcome::Done).await);
+        assert_eq!(rig.state(first), "uncertain");
+        assert!(rig.live.running(&current, SID).await);
+        let mut steer = again("e2");
+        steer.event.msg.timestamp = T + 110.0;
+        assert_eq!(rig.action(Mode::Steer, steer).await, Action::Steered);
+
+        observer(&old).on_steer_saved(1);
+        assert_eq!(old.steer.drain(SID), Vec::<String>::new());
+        assert_eq!(current.receipts.count(), 0);
+        // Its own steer was never read, so it runs.
+        assert_eq!(rig.drain(&lease, current, Outcome::Done).await, ["again"]);
+        assert_eq!(rig.state(first), "uncertain");
+    }
+
+    #[tokio::test]
+    async fn steer_receipts_beyond_the_registered_fail_the_worker_closed() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = [rig.steer("e1", 2).await, rig.steer("e2", 3).await];
+        turn.steer.drain(SID);
+        observer(&turn).on_steer_saved(3);
+        let more = rig.action(Mode::Steer, again("e3")).await;
+        assert_eq!(more, Action::Queued, "its count cannot be trusted");
+        let next = expect_turn(rig.complete(&lease, &turn, Outcome::Done).await);
+        assert_eq!(rig.state(turn.seq), "failed", "whatever it reported");
+        assert_eq!(rig.states(steers), ["uncertain", "uncertain"]);
+        assert_eq!(next.seq, 4, "a message it never had still runs");
+        assert!(rig.drain(&lease, next, Outcome::Done).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn steer_saved_and_unread_beyond_the_registered_replays_nothing() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = [rig.steer("e1", 2).await, rig.steer("e2", 3).await];
+        // One was saved, yet two are still unread.
+        observer(&turn).on_steer_saved(1);
+        let seq = turn.seq;
+        assert!(rig.drain(&lease, turn, Outcome::Done).await.is_empty());
+        assert_eq!(rig.state(seq), "failed");
+        assert_eq!(rig.states(steers), ["uncertain", "uncertain"]);
+    }
+
+    #[tokio::test]
+    async fn steer_refused_push_waits_instead() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        for _ in 0..STEER_QUEUE_CAPACITY {
+            turn.steer.push(SID, "not ours").unwrap();
+        }
+        assert_eq!(rig.action(Mode::Steer, again("e1")).await, Action::Queued);
+        assert_eq!(rig.state(2), "waiting");
+        // Its seq was withdrawn, so a receipt can never be taken for it.
+        turn.steer.drain(SID);
+        let next = expect_turn(rig.complete(&lease, &turn, Outcome::Done).await);
+        assert_eq!(next.seq, 2);
+        assert_eq!(rig.state(turn.seq), "done");
+    }
+
+    #[tokio::test]
+    async fn steer_room_is_freed_by_receipts_only() {
+        let rig = rig();
+        let (_lease, turn) = rig.started().await;
+        for n in 0..STEER_QUEUE_CAPACITY {
+            rig.steer(&format!("e{n}"), 2 + n as i64).await;
+        }
+        // Taken but not saved: the agent may still have to put them back.
+        turn.steer.drain(SID);
+        assert_eq!(rig.action(Mode::Steer, again("over")).await, Action::Queued);
+        observer(&turn).on_steer_saved(STEER_QUEUE_CAPACITY);
+        assert_eq!(
+            rig.action(Mode::Steer, again("fits")).await,
+            Action::Steered
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_stop_cancels_unread_but_not_the_unknown() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = one_of_each(&rig, &turn).await;
+        assert!(matches!(rig.stop("stop").await, Stop::Stopped { .. }));
+        assert!(rig.drain(&lease, turn, Outcome::Cancelled).await.is_empty());
+        assert_eq!(rig.states(steers), ["cancelled", "uncertain", "cancelled"]);
+    }
+
+    #[tokio::test]
+    async fn steer_settlement_is_decided_once() {
+        let rig = rig();
+        let (lease, turn) = rig.started().await;
+        let steers = one_of_each(&rig, &turn).await;
+        let (db, away) = (
+            rig.mailbox.path().to_owned(),
+            rig.mailbox.path().with_extension("away"),
+        );
+        std::fs::rename(&db, &away).unwrap();
+        let failed = rig
+            .live
+            .complete(&rig.mailbox, &lease, &turn, Outcome::Done, T + 20.0)
+            .await;
+        assert!(failed.is_err());
+        std::fs::rename(&away, &db).unwrap();
+        // Late, between two attempts of the same completion.
+        turn.receipts.saved(2);
+        let next = expect_turn(rig.complete(&lease, &turn, Outcome::Done).await);
+        assert_eq!(next.seq, steers[2]);
+        assert_eq!(rig.state(turn.seq), "done");
+        assert_eq!(rig.states(steers), ["done", "uncertain", "running"]);
     }
 }

@@ -195,6 +195,12 @@ pub trait TurnObserver: Send + Sync {
     ) {
         self.on_tool_result(name, is_error, preview);
     }
+    /// The next `count` steer messages taken from the turn's
+    /// [`SteerInbox`], in push order, are durably saved. Called once per
+    /// saved batch, only after the append succeeded and never for a failed
+    /// one, so a caller that counts knows exactly which of its steers were
+    /// consumed. Called from the turn loop: it must not block or do I/O.
+    fn on_steer_saved(&self, _count: usize) {}
 }
 
 /// Transport-side adapter: forwards live stream events to the
@@ -431,12 +437,15 @@ impl Agent {
     }
 
     /// Drain pending steers for `session_id`: persist each as a user
-    /// row (the durability fence) and append it to the working
-    /// transcript. Returns the delivered texts (empty when no inbox
-    /// is installed or nothing is pending). A persistence failure
-    /// returns the error before anything is appended to `messages`,
-    /// so the caller folds it into a failed turn like every other
-    /// mid-turn append.
+    /// row (the durability fence), report the saved count to the
+    /// observer and append each to the working transcript. Returns the
+    /// delivered texts (empty when no inbox is installed or nothing is
+    /// pending). A persistence failure returns the error before anything
+    /// is appended to `messages` or reported, so the caller folds it into
+    /// a failed turn like every other mid-turn append. Texts that were
+    /// certainly not saved go back into the inbox first; after an error
+    /// that leaves this open they do not, so nobody can mistake them for
+    /// unread.
     async fn drain_steer_into(
         &self,
         session_id: &SessionId,
@@ -450,12 +459,26 @@ impl Agent {
             return Ok(pending);
         }
         let records: Vec<MessageRecord> = pending.iter().map(|t| user_record(t)).collect();
-        self.session
+        let saved = self
+            .session
             .append_messages(AppendMessagesRequest {
                 session_id: session_id.clone(),
                 messages: records,
             })
-            .await?;
+            .await;
+        if let Err(err) = saved {
+            if append_not_committed(&err) {
+                for text in &pending {
+                    if let Err(refused) = inbox.push(session_id.as_str(), text) {
+                        eprintln!("warning: an unsaved steer could not be kept: {refused}");
+                    }
+                }
+            }
+            return Err(err);
+        }
+        if let Some(observer) = &self.observer {
+            observer.on_steer_saved(pending.len());
+        }
         for text in &pending {
             messages.push(user_json(text));
         }
@@ -1514,6 +1537,24 @@ pub fn build_image_content_parts(
     (serde_json::Value::Array(parts), skipped)
 }
 
+/// How the store words an append that gave up waiting for the database
+/// lock. Such a write was rolled back, or never began.
+const LOCK_WAIT_ERROR: &str = "database is locked";
+
+/// Whether a failed append certainly saved nothing: it was refused, or it
+/// never got the database lock. Any other failure may come from the commit
+/// itself, whose outcome is then unknown.
+fn append_not_committed(err: &hermes_contracts::ContractsError) -> bool {
+    use hermes_contracts::ContractsError;
+    match err {
+        ContractsError::NotFound { .. }
+        | ContractsError::Conflict(_)
+        | ContractsError::InvalidInput(_) => true,
+        ContractsError::Backend(detail) => detail.starts_with(LOCK_WAIT_ERROR),
+        ContractsError::Tool { .. } | ContractsError::Delivery(_) => false,
+    }
+}
+
 fn user_record(text: &str) -> MessageRecord {
     MessageRecord {
         role: "user".to_owned(),
@@ -1858,5 +1899,212 @@ mod tests {
             Agent::scoped_owner_fingerprint(&SessionId::new("api-owner:abc:")),
             None
         );
+    }
+
+    const STEERED: &str = "steered-1";
+
+    struct NoTools;
+
+    #[async_trait::async_trait]
+    impl ToolRegistry for NoTools {
+        fn register(
+            &self,
+            _spec: hermes_contracts::ToolSpec,
+        ) -> hermes_contracts::ContractsResult<()> {
+            Ok(())
+        }
+
+        fn list(&self) -> Vec<hermes_contracts::ToolSpec> {
+            Vec::new()
+        }
+
+        fn describe(&self, _name: &str) -> Option<hermes_contracts::ToolSpec> {
+            None
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCall,
+        ) -> hermes_contracts::ContractsResult<serde_json::Value> {
+            Err(hermes_contracts::ContractsError::NotFound {
+                kind: "tool",
+                id: call.name,
+            })
+        }
+    }
+
+    /// Records each receipt with what the store held at that moment.
+    struct SavedProbe {
+        store: Arc<hermes_store::StoreHolder>,
+        seen: std::sync::Mutex<Vec<(usize, Vec<String>)>>,
+    }
+
+    impl TurnObserver for SavedProbe {
+        fn on_text_delta(&self, _fragment: &str) {}
+        fn on_tool_call_start(&self, _name: &str) {}
+        fn on_tool_call_args(&self, _name: &str, _fragment: &str) {}
+        fn on_tool_result(&self, _name: &str, _is_error: bool, _preview: &str) {}
+
+        fn on_steer_saved(&self, count: usize) {
+            let rows = stored_texts(&self.store);
+            self.seen.lock().unwrap().push((count, rows));
+        }
+    }
+
+    fn stored_texts(store: &hermes_store::StoreHolder) -> Vec<String> {
+        hermes_store::MessageRepo::load_messages(store, &SessionId::new(STEERED))
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.content)
+            .collect()
+    }
+
+    /// A port whose appends all fail with `error`.
+    struct RefusingPort(fn() -> hermes_contracts::ContractsError);
+
+    #[async_trait::async_trait]
+    impl SessionPort for RefusingPort {
+        async fn ensure_session(
+            &self,
+            _request: EnsureSessionRequest,
+        ) -> hermes_contracts::ContractsResult<hermes_contracts::SessionRecord> {
+            Err((self.0)())
+        }
+
+        async fn append_messages(
+            &self,
+            _request: AppendMessagesRequest,
+        ) -> hermes_contracts::ContractsResult<usize> {
+            Err((self.0)())
+        }
+
+        async fn load_messages(
+            &self,
+            _session_id: &SessionId,
+        ) -> hermes_contracts::ContractsResult<Vec<MessageRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct SteerRig {
+        _home: tempfile::TempDir,
+        store: Arc<hermes_store::StoreHolder>,
+        probe: Arc<SavedProbe>,
+        inbox: Arc<SteerInbox>,
+    }
+
+    impl SteerRig {
+        /// An empty store and an inbox holding the same words twice.
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let store =
+                hermes_store::StoreHolder::open_own_db(&home.path().join("state.db")).unwrap();
+            let store = Arc::new(store);
+            let inbox = Arc::new(SteerInbox::new());
+            for text in ["again", "again"] {
+                inbox.push(STEERED, text).unwrap();
+            }
+            Self {
+                _home: home,
+                probe: Arc::new(SavedProbe {
+                    store: store.clone(),
+                    seen: std::sync::Mutex::default(),
+                }),
+                store,
+                inbox,
+            }
+        }
+
+        fn agent(&self, session: Arc<dyn SessionPort>) -> Agent {
+            Agent::new(
+                Arc::new(hermes_llm::FakeTransport::new()),
+                session,
+                Arc::new(NoTools),
+                AgentConfig::new("fake-model"),
+            )
+            .with_steer_inbox(self.inbox.clone())
+            .with_observer(self.probe.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_committed_count() {
+        let rig = SteerRig::new();
+        let session = SessionId::new(STEERED);
+        rig.store
+            .ensure_session(EnsureSessionRequest {
+                session_id: session.clone(),
+                source: "test".to_owned(),
+                model: None,
+                parent_session_id: None,
+                session_key: None,
+                user_id: None,
+            })
+            .await
+            .unwrap();
+        let agent = rig.agent(rig.store.clone());
+        let mut messages = Vec::new();
+        let delivered = agent.drain_steer_into(&session, &mut messages).await;
+        assert_eq!(delivered.unwrap(), ["again", "again"]);
+        assert_eq!(messages.len(), 2);
+        // One receipt for the batch, when both rows were already stored.
+        let both = vec!["again".to_owned(), "again".to_owned()];
+        assert_eq!(*rig.probe.seen.lock().unwrap(), [(2, both)]);
+
+        // Nothing pending, nothing reported.
+        let idle = agent.drain_steer_into(&session, &mut messages).await;
+        assert!(idle.unwrap().is_empty());
+        assert_eq!(rig.probe.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn steer_refused_append_returns_the_texts() {
+        // The store refuses the batch: this session was never created.
+        let rig = SteerRig::new();
+        let agent = rig.agent(rig.store.clone());
+        let mut messages = Vec::new();
+        let refused = agent
+            .drain_steer_into(&SessionId::new(STEERED), &mut messages)
+            .await;
+        assert!(refused.is_err());
+        assert!(messages.is_empty());
+        assert!(rig.probe.seen.lock().unwrap().is_empty(), "no receipt");
+        assert!(stored_texts(&rig.store).is_empty());
+        assert_eq!(rig.inbox.drain(STEERED), ["again", "again"]);
+    }
+
+    #[tokio::test]
+    async fn steer_append_error_returns_only_what_was_surely_not_saved() {
+        use hermes_contracts::ContractsError;
+        let cases: [(fn() -> ContractsError, usize); 5] = [
+            (|| ContractsError::Conflict("compression_closed".into()), 2),
+            (|| ContractsError::InvalidInput("role".into()), 2),
+            (
+                // The store's own wording for an exhausted lock wait.
+                || {
+                    let busy = hermes_store::StoreError::WriteBusy { waited_s: 1.0 };
+                    ContractsError::Backend(busy.to_string())
+                },
+                2,
+            ),
+            // These can come from the commit itself.
+            (
+                || ContractsError::Backend("sqlite: disk I/O error".into()),
+                0,
+            ),
+            (|| ContractsError::Delivery("timed out".into()), 0),
+        ];
+        for (error, returned) in cases {
+            let rig = SteerRig::new();
+            let agent = rig.agent(Arc::new(RefusingPort(error)));
+            let mut messages = Vec::new();
+            let failed = agent
+                .drain_steer_into(&SessionId::new(STEERED), &mut messages)
+                .await;
+            assert!(failed.is_err());
+            assert!(messages.is_empty());
+            assert!(rig.probe.seen.lock().unwrap().is_empty(), "no receipt");
+            assert_eq!(rig.inbox.pending(STEERED), returned, "{}", error());
+        }
     }
 }
