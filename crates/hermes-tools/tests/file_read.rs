@@ -230,6 +230,97 @@ async fn bom_is_stripped_on_first_line() {
     assert_eq!(out["content"], json!("1|hi"));
 }
 
+/// Minimal two-page PDF with uncompressed text: page one holds a single
+/// line, page two holds two lines. Xref byte offsets are computed from the
+/// buffer length before each object. Each text line sits in its own text
+/// block so Poppler renders line breaks deterministically.
+fn two_page_pdf() -> Vec<u8> {
+    let stream_one = "BT /F1 24 Tf 72 720 Td (First page holds one single line.) Tj ET";
+    let stream_two = "BT /F1 24 Tf 72 720 Td (Second page opens the passage.) Tj ET\n\
+         BT /F1 24 Tf 72 690 Td (Second page closes the passage.) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+         /Resources << /Font << /F1 7 0 R >> >> >>"
+            .to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R \
+         /Resources << /Font << /F1 7 0 R >> >> >>"
+            .to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{stream_one}\nendstream",
+            stream_one.len()
+        ),
+        format!(
+            "<< /Length {} >>\nstream\n{stream_two}\nendstream",
+            stream_two.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut buf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(buf.len());
+        buf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref_pos = buf.len();
+    buf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+    for offset in &offsets {
+        buf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    buf.extend_from_slice(
+        format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
+    );
+    buf
+}
+
+#[tokio::test]
+async fn pdf_uses_extracted_line_offsets() {
+    let (dir, registry) = setup();
+    let bytes = two_page_pdf();
+    let path = dir.path().join("doc.pdf");
+    std::fs::write(&path, &bytes).unwrap();
+    let target = path.to_string_lossy().into_owned();
+    let out = dispatch(&registry, "read_file", json!({"path": target})).await;
+    assert_eq!(out["is_error"], json!(false));
+    assert_eq!(out["extracted_document"], json!(true));
+    assert_eq!(out["file_size"], json!(bytes.len()));
+    assert_eq!(
+        out["content"],
+        json!(
+            "1|First page holds one single line.\n\
+             2|Second page opens the passage.\n\
+             3|Second page closes the passage."
+        )
+    );
+    // Continuation: offset addresses the extracted line numbers.
+    let out = dispatch(&registry, "read_file", json!({"path": target, "offset": 2})).await;
+    assert_eq!(
+        out["content"],
+        json!("2|Second page opens the passage.\n3|Second page closes the passage.")
+    );
+    assert_eq!(out["extracted_document"], json!(true));
+}
+
+#[tokio::test]
+async fn pdf_rejects_over_limit() {
+    let (dir, registry) = setup();
+    // Sparse: no disk blocks, reads back as zeros.
+    let path = dir.path().join("big.pdf");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(52_428_801)
+        .unwrap();
+    let target = path.to_string_lossy().into_owned();
+    let out = dispatch(&registry, "read_file", json!({"path": target})).await;
+    assert_eq!(out["is_error"], json!(true));
+    let error = out["error"].as_str().unwrap();
+    assert!(
+        error.contains("Document too large to convert (52,428,801 bytes, limit is 52,428,800)"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn long_line_is_clamped() {
     let (dir, registry) = setup();

@@ -7,7 +7,7 @@
 //!
 //! Wave 1 subset — deferred to Wave 2 with their owning subsystems:
 //! sandbox/remote terminal backends (host paths only here), document
-//! extraction (.docx/.pdf/…), secret redaction, read dedup/loop tracking,
+//! extraction for other formats (.docx/.xlsx/…), secret redaction, read dedup/loop tracking,
 //! UTF-16 transcoding, directory listing (directories are an error result
 //! here), unicode-variant filename recovery, and config-driven budgets
 //! (`file_read_max_chars`, `tool_output.max_*` — Python defaults are
@@ -19,7 +19,13 @@ use std::path::{Component, Path, PathBuf};
 use hermes_contracts::ToolSpec;
 use serde_json::{Map, Value, json};
 
+use tokio::io::AsyncReadExt;
+
 use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
+
+mod pdf;
+
+pub(crate) use pdf::extract_pdf;
 
 /// Canonical (Python) tool name.
 pub const READ_FILE_NAME: &str = "read_file";
@@ -36,18 +42,21 @@ pub const MAX_LINE_LENGTH: usize = 2000;
 pub const MAX_READ_CHARS: usize = 100_000;
 /// Python `_LARGE_FILE_HINT_BYTES`.
 pub const LARGE_FILE_HINT_BYTES: u64 = 512_000;
+/// Python `MAX_DOCUMENT_BYTES`: raw-byte cap on one document read and
+/// on the extracted text a converter may emit.
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 /// Bytes sampled for binary detection, as in Python.
 const BINARY_SAMPLE_BYTES: usize = 1000;
 /// Directory entries considered for missing-file suggestions (`ls | head -50`).
 const SIMILAR_SCAN_CAP: usize = 50;
 
 /// The hand-written JSON schema for `read_file`, ported from Python
-/// `READ_FILE_SCHEMA` with the document-extraction claim removed (this
-/// skeleton refuses binary/document files instead of extracting them).
+/// `READ_FILE_SCHEMA` (this tool extracts PDF documents and refuses other
+/// binary/document files instead of extracting them).
 pub fn read_file_spec() -> ToolSpec {
     ToolSpec {
         name: READ_FILE_NAME.to_string(),
-        description: "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
+        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext). Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -139,6 +148,13 @@ async fn read_file_payload(base_dir: &Path, args: &Value) -> Value {
         _ => {}
     }
 
+    // PDFs extract through Poppler before the binary bypass and before
+    // the unbounded read. Missing PDFs fall through to the missing-file
+    // path below.
+    if lower_suffix(&resolved.to_string_lossy()) == ".pdf" && matches!(&probe, Probe::Regular(_)) {
+        return read_pdf_payload(path_arg, &resolved, offset, limit, raw_offset).await;
+    }
+
     if has_binary_extension(&resolved.to_string_lossy()) {
         let suffix = lower_suffix(&resolved.to_string_lossy());
         return error_payload(format!(
@@ -184,6 +200,72 @@ async fn read_file_payload(base_dir: &Path, args: &Value) -> Value {
         return Value::Object(payload);
     }
     assemble_text_payload(&bytes, file_size, offset, limit, raw_offset)
+}
+
+/// Bounded `.pdf` read through Poppler extraction. Only runs for probe
+/// regular files; the payload keeps the original byte size and gains
+/// the `extracted_document` flag (Python `_read_extracted_document`).
+async fn read_pdf_payload(
+    path_arg: &str,
+    resolved: &Path,
+    offset: i64,
+    limit: i64,
+    raw_offset: i64,
+) -> Value {
+    // Open once and require a regular file again on the handle: the
+    // path may have been swapped between the metadata probe and this
+    // open, and reading a FIFO or device here could block forever.
+    let file = match tokio::fs::File::open(resolved).await {
+        Ok(file) => file,
+        Err(error) => return error_payload(format!("Failed to read file: {error}")),
+    };
+    if !file
+        .metadata()
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return error_payload(not_regular_message(path_arg));
+    }
+    // One byte past the cap tells "exactly at the limit" from oversize
+    // without a second stat.
+    let mut bytes = Vec::new();
+    if let Err(error) = file
+        .take((MAX_DOCUMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await
+    {
+        return error_payload(format!("Failed to read file: {error}"));
+    }
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return error_payload(pdf_error(
+            path_arg,
+            &format!(
+                "Document too large to convert ({} bytes, limit is {})",
+                group_thousands(bytes.len() as u64),
+                group_thousands(MAX_DOCUMENT_BYTES as u64)
+            ),
+        ));
+    }
+    let file_size = bytes.len() as u64;
+    match extract_pdf(&bytes, path_arg).await {
+        Ok(text) => {
+            let mut payload =
+                assemble_text_payload(text.as_bytes(), file_size, offset, limit, raw_offset);
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("extracted_document".to_string(), Value::Bool(true));
+            }
+            payload
+        }
+        Err(error) => error_payload(pdf_error(path_arg, &error)),
+    }
+}
+
+/// Binary conversion failure wrapper (Python `_read_extracted_document`).
+fn pdf_error(path: &str, error: &str) -> String {
+    format!(
+        "Cannot read '{path}' (.pdf): document extraction failed — {error}. \
+         Use terminal utilities to inspect or convert the file."
+    )
 }
 
 const DEFAULT_OFFSET: i64 = 1;
