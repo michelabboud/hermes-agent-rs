@@ -12,13 +12,15 @@
 //! membership, the explicit allowlist, the members intent, required
 //! parameters in manifest order, snowflake shape, and the operator guild
 //! / channel scope. Denied calls never touch the transport. Successful
-//! reads return the provider JSON with the scope filter applied
-//! (projection to the narrow Python shapes is T5's job).
+//! reads return the projected narrow shapes from [`results`] with the
+//! scope filter applied first.
 //!
 //! Security: invalid id values are never echoed, provider error bodies
 //! are never surfaced (403s map to the fixed Python guidance without the
 //! raw body), and no credential or URL input exists — the transport owns
 //! auth. Reads are parallel-safe like upstream's read-only web tools.
+
+pub mod results;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -469,10 +471,14 @@ impl DiscordTools {
             Ok(body) => body,
             Err(_) => return json!({"error": "Discord API returned an invalid result."}),
         };
-        match action {
+        let scoped = match action {
             "list_guilds" => filter_ids(body, &self.scope.guilds),
             "list_channels" => filter_ids(body, &self.scope.channels),
             _ => body,
+        };
+        match results::project(action, scoped) {
+            Ok(projected) => projected,
+            Err(message) => json!({"error": message}),
         }
     }
 
@@ -859,7 +865,10 @@ mod tests {
     async fn discord_guild_scope_filters_listings() {
         let fixture = Fixture::serve(vec![
             respond("200 OK", r#"[{"id":"1","name":"a"},{"id":"9","name":"b"}]"#),
-            respond("200 OK", r#"[{"id":"2","name":"c"},{"id":"7","name":"d"}]"#),
+            respond(
+                "200 OK",
+                r#"[{"id":"2","name":"c","type":0,"position":1},{"id":"7","name":"d","type":0,"position":2}]"#,
+            ),
             respond(
                 "200 OK",
                 r#"{"id":"1","name":"a","approximate_member_count":3}"#,
@@ -869,14 +878,22 @@ mod tests {
         let out = tools
             .execute(DiscordTool::Admin, &json!({"action": "list_guilds"}))
             .await;
-        assert_eq!(out, json!([{"id": "1", "name": "a"}]));
+        assert_eq!(
+            out,
+            json!({"guilds": [{"id": "1", "name": "a", "icon": null, "owner": false, "permissions": null}], "count": 1})
+        );
         let out = tools
             .execute(
                 DiscordTool::Admin,
                 &json!({"action": "list_channels", "guild_id": "1"}),
             )
             .await;
-        assert_eq!(out, json!([{"id": "2", "name": "c"}]));
+        assert_eq!(
+            out,
+            json!({"channel_groups": [{"category": null, "channels": [
+                {"id": "2", "name": "c", "type": "text", "position": 1, "topic": null, "nsfw": false}
+            ]}], "total_channels": 1})
+        );
         let out = tools
             .execute(
                 DiscordTool::Admin,
@@ -884,6 +901,9 @@ mod tests {
             )
             .await;
         assert_eq!(out["id"], json!("1"));
+        assert_eq!(out["member_count"], json!(3));
+        assert_eq!(out["online_count"], json!(null));
+        assert_eq!(out["features"], json!([]));
         assert!(
             fixture
                 .request(2)
@@ -911,7 +931,13 @@ mod tests {
                 &json!({"action": "fetch_messages", "channel_id": "2"}),
             )
             .await;
-        assert_eq!(out, json!([{"id": "5", "content": "hi"}]));
+        assert_eq!(
+            out,
+            json!({"messages": [{"id": "5", "content": "hi",
+                "author": {"id": null, "username": null, "display_name": null, "bot": false},
+                "timestamp": null, "edited_timestamp": null,
+                "attachments": [], "reactions": [], "pinned": false}], "count": 1})
+        );
         assert!(
             fixture.request(0).starts_with("GET /channels/2 "),
             "unexpected request: {}",
