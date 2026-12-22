@@ -73,18 +73,23 @@
 //! flow on the token-protected start/submit/poll surface (card
 //! `flow: "pkce"` when the bundled Anthropic profile carries its
 //! PKCE config); no loopback listener is bound for Anthropic.
+//!
+//! Logins started from a chat ([`ChatLogins`], `/login`) run the same
+//! device flows. The chat gets a view without the code; the code is on a
+//! page of this dashboard ([`DEVICE_LOGINS_PATH`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{StatusCode, Uri};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
@@ -3595,10 +3600,501 @@ pub fn cancel_device_login(session_id: &str) -> bool {
     true
 }
 
+// ---- device logins started from a chat (`/login`) --------------------------
+
+/// Dashboard page with the sign-in codes of logins started from a chat.
+pub const DEVICE_LOGINS_PATH: &str = "/api/providers/oauth/device-logins";
+
+/// Providers whose device flow can be started from a chat, with the sites
+/// (and their subdomains) that may appear there as a verification page.
+/// These are the providers [`start_device_login`] dispatches to.
+const CHAT_LOGIN_SITES: [(&str, &[&str]); 4] = [
+    ("openai-codex", &["auth.openai.com"]),
+    ("minimax-oauth", &["minimax.io", "minimaxi.com"]),
+    ("xai-oauth", &["x.ai"]),
+    ("nous", &["nousresearch.com"]),
+];
+
+/// The device-login functions of this module, as [`ChatLogins`] uses them.
+#[async_trait]
+pub trait DeviceBackend: Send + Sync {
+    /// [`list_providers`].
+    fn providers(&self, home: &Path) -> Vec<ProviderInfo>;
+    /// [`start_device_login`].
+    async fn start(
+        &self,
+        provider: &str,
+        profile_name: Option<String>,
+        home: PathBuf,
+    ) -> Result<DeviceLoginStart, DeviceLoginError>;
+    /// [`poll_device_login`].
+    fn poll(&self, session_id: &str) -> Option<DeviceLoginStatus>;
+    /// [`cancel_device_login`].
+    fn cancel(&self, session_id: &str) -> bool;
+}
+
+struct LiveDevices;
+
+#[async_trait]
+impl DeviceBackend for LiveDevices {
+    fn providers(&self, home: &Path) -> Vec<ProviderInfo> {
+        list_providers(home)
+    }
+
+    async fn start(
+        &self,
+        provider: &str,
+        profile_name: Option<String>,
+        home: PathBuf,
+    ) -> Result<DeviceLoginStart, DeviceLoginError> {
+        start_device_login(provider, profile_name, home).await
+    }
+
+    fn poll(&self, session_id: &str) -> Option<DeviceLoginStatus> {
+        poll_device_login(session_id)
+    }
+
+    fn cancel(&self, session_id: &str) -> bool {
+        cancel_device_login(session_id)
+    }
+}
+
+/// Whose login an attempt is: one person, in one session of one chat, for
+/// one profile. Only an equal owner can see or cancel it from a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLoginOwner {
+    /// Home of the profile that is signed in.
+    pub home: PathBuf,
+    /// Platform account the request arrived on.
+    pub account: String,
+    /// Canonical route key K.
+    pub key: String,
+    /// The route's session id.
+    pub sid: String,
+    /// The session's generation.
+    pub generation: u64,
+    /// Platform user id of the sender.
+    pub actor: String,
+}
+
+impl ChatLoginOwner {
+    /// The same person on the same account, in whatever chat or session.
+    fn same_person(&self, other: &Self) -> bool {
+        self.account == other.account && self.actor == other.actor
+    }
+}
+
+/// Where a provider can be signed in to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatLoginRoute {
+    /// From a chat, with `/login`.
+    Chat,
+    /// On the dashboard only.
+    Dashboard,
+    /// In a terminal, with this command.
+    Terminal(String),
+}
+
+/// One provider as a chat may see it. The source label and the token
+/// preview of [`ProviderInfo`] are left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatProvider {
+    /// Catalog id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Whether the profile has a login for it.
+    pub ready: bool,
+    /// How to sign in.
+    pub route: ChatLoginRoute,
+}
+
+/// How far a login started from a chat has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatLoginState {
+    /// The provider has not answered yet.
+    Starting,
+    /// Waiting for the person to confirm on the provider's page.
+    Pending,
+    /// Signed in.
+    Approved,
+    /// Refused, or the credential could not be saved.
+    Failed,
+    /// Ran out of time, or was dropped.
+    Ended,
+}
+
+/// A login started from a chat, as that chat may see it. It has no field
+/// for the device code, and `page` never contains it: the code is on the
+/// dashboard at [`DEVICE_LOGINS_PATH`] and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLogin {
+    /// Display name of the provider.
+    pub provider: String,
+    /// Progress.
+    pub state: ChatLoginState,
+    /// The provider's verification page, when it is on a site known to be
+    /// the provider's. Without one the page is on the dashboard too.
+    pub page: Option<String>,
+}
+
+/// Why no login was started. Holds nothing a provider sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatLoginRefusal {
+    /// This provider is signed in to elsewhere.
+    Elsewhere(ChatProvider),
+    /// This person is still signing in to another provider here.
+    Busy(String),
+    /// Somebody else is signing this profile in.
+    BusyElsewhere,
+    /// Cancelled before the provider answered.
+    Cancelled,
+    /// The provider did not start the login.
+    Failed(String),
+}
+
+struct ChatAttempt {
+    id: u64,
+    owner: ChatLoginOwner,
+    provider_id: String,
+    provider: String,
+    profile_name: Option<String>,
+    /// `None` until the provider has answered.
+    device: Option<DeviceLoginStart>,
+}
+
+/// Forgets an attempt that never got its answer, also when the request
+/// that was waiting for it is dropped.
+struct Reservation<'a> {
+    logins: &'a ChatLogins,
+    id: u64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.logins
+            .attempts()
+            .retain(|attempt| attempt.id != self.id || attempt.device.is_some());
+    }
+}
+
+/// The device logins started from chats: at most one per profile.
+pub struct ChatLogins {
+    backend: Arc<dyn DeviceBackend>,
+    attempts: Mutex<Vec<ChatAttempt>>,
+    next_id: AtomicU64,
+}
+
+/// The logins of this daemon.
+pub fn chat_logins() -> &'static ChatLogins {
+    static LOGINS: OnceLock<ChatLogins> = OnceLock::new();
+    LOGINS.get_or_init(|| ChatLogins::new(Arc::new(LiveDevices)))
+}
+
+impl ChatLogins {
+    /// No logins yet, with `backend` to start them.
+    pub fn new(backend: Arc<dyn DeviceBackend>) -> Self {
+        Self {
+            backend,
+            attempts: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    /// Nothing is left half-changed under this lock, so a poisoned one is
+    /// still good.
+    fn attempts(&self) -> std::sync::MutexGuard<'_, Vec<ChatAttempt>> {
+        self.attempts.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// The providers of `home` and whether each is signed in.
+    pub async fn providers(&self, home: &Path) -> Result<Vec<ChatProvider>, String> {
+        let (backend, home) = (Arc::clone(&self.backend), home.to_path_buf());
+        let infos = tokio::task::spawn_blocking(move || backend.providers(&home))
+            .await
+            .map_err(|err| format!("provider worker failed: {err}"))?;
+        let provider = |info: ProviderInfo| ChatProvider {
+            route: match info.flow.as_str() {
+                "device_code" if chat_login_sites(&info.id).is_some() => ChatLoginRoute::Chat,
+                "external" => ChatLoginRoute::Terminal(info.cli_command),
+                _ => ChatLoginRoute::Dashboard,
+            },
+            id: info.id,
+            name: info.name,
+            ready: info.logged_in,
+        };
+        Ok(infos.into_iter().map(provider).collect())
+    }
+
+    /// Start the device login of `provider` for `owner`, or return the one
+    /// they are already waiting on. Their own login from an earlier session
+    /// is dropped; somebody else's is left alone and refuses this one.
+    pub async fn start(
+        &self,
+        provider: &ChatProvider,
+        profile_name: &str,
+        owner: ChatLoginOwner,
+    ) -> Result<ChatLogin, ChatLoginRefusal> {
+        if provider.route != ChatLoginRoute::Chat {
+            return Err(ChatLoginRefusal::Elsewhere(provider.clone()));
+        }
+        let profile_name = normalized_profile_name(Some(profile_name));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut attempts = self.attempts();
+            if let Some(current) = attempts.iter().find(|a| a.owner.home == owner.home) {
+                let live = self.state(current) == ChatLoginState::Starting
+                    || self.state(current) == ChatLoginState::Pending;
+                if live && current.owner == owner {
+                    return if current.provider_id == provider.id {
+                        Ok(self.view(current))
+                    } else {
+                        Err(ChatLoginRefusal::Busy(current.provider.clone()))
+                    };
+                }
+                if live && !current.owner.same_person(&owner) {
+                    return Err(ChatLoginRefusal::BusyElsewhere);
+                }
+                if live && let Some(device) = &current.device {
+                    self.backend.cancel(&device.session_id);
+                }
+            }
+            attempts.retain(|attempt| attempt.owner.home != owner.home);
+            attempts.push(ChatAttempt {
+                id,
+                owner: owner.clone(),
+                provider_id: provider.id.clone(),
+                provider: provider.name.clone(),
+                profile_name: profile_name.clone(),
+                device: None,
+            });
+        }
+        let _reservation = Reservation { logins: self, id };
+        let device = self
+            .backend
+            .start(&provider.id, profile_name, owner.home)
+            .await
+            .map_err(|err| {
+                // The message can quote the provider's answer.
+                eprintln!(
+                    "hermes-daemon oauth: chat login to {} did not start: {}",
+                    provider.id, err.code
+                );
+                ChatLoginRefusal::Failed(provider.name.clone())
+            })?;
+        if device.user_code.is_empty() || device.verification_url.is_empty() {
+            self.backend.cancel(&device.session_id);
+            eprintln!(
+                "hermes-daemon oauth: chat login to {} did not start: no code or page in the answer",
+                provider.id
+            );
+            return Err(ChatLoginRefusal::Failed(provider.name.clone()));
+        }
+        let mut attempts = self.attempts();
+        let Some(attempt) = attempts.iter_mut().find(|attempt| attempt.id == id) else {
+            drop(attempts);
+            self.backend.cancel(&device.session_id);
+            return Err(ChatLoginRefusal::Cancelled);
+        };
+        attempt.device = Some(device);
+        Ok(self.view(attempt))
+    }
+
+    /// The login `owner` started, also after it is over.
+    pub fn status(&self, owner: &ChatLoginOwner) -> Option<ChatLogin> {
+        self.attempts()
+            .iter()
+            .find(|attempt| attempt.owner == *owner)
+            .map(|attempt| self.view(attempt))
+    }
+
+    /// Drop the login `owner` started. Returns it as it was before: only
+    /// one that was starting or pending has been cancelled.
+    pub fn cancel(&self, owner: &ChatLoginOwner) -> Option<ChatLogin> {
+        let mut attempts = self.attempts();
+        let index = attempts.iter().position(|a| a.owner == *owner)?;
+        let attempt = attempts.remove(index);
+        let before = self.view(&attempt);
+        if before.state == ChatLoginState::Pending
+            && let Some(device) = &attempt.device
+        {
+            self.backend.cancel(&device.session_id);
+        }
+        Some(before)
+    }
+
+    fn state(&self, attempt: &ChatAttempt) -> ChatLoginState {
+        let Some(device) = &attempt.device else {
+            return ChatLoginState::Starting;
+        };
+        let status = self.backend.poll(&device.session_id);
+        match status.as_ref().map(|status| status.status.as_str()) {
+            Some("pending") => ChatLoginState::Pending,
+            Some("approved") => ChatLoginState::Approved,
+            Some("error") => ChatLoginState::Failed,
+            _ => ChatLoginState::Ended,
+        }
+    }
+
+    fn view(&self, attempt: &ChatAttempt) -> ChatLogin {
+        let device = attempt.device.as_ref();
+        ChatLogin {
+            provider: attempt.provider.clone(),
+            state: self.state(attempt),
+            page: device.and_then(|device| {
+                trusted_page(
+                    &attempt.provider_id,
+                    &device.verification_url,
+                    &device.user_code,
+                )
+            }),
+        }
+    }
+
+    /// The table rows of [`show_device_logins`]. Only a pending login still
+    /// shows its code.
+    fn rows(&self) -> String {
+        let attempts = self.attempts();
+        let rows = attempts.iter().filter_map(|attempt| {
+            let device = attempt.device.as_ref()?;
+            let status = self.backend.poll(&device.session_id)?;
+            let (code, page) = if status.status == "pending" {
+                let url = html_text(&device.verification_url);
+                // Anything else could run as a script when it is clicked.
+                let page = if device.verification_url.starts_with("https://") {
+                    format!("<a href=\"{url}\" rel=\"noreferrer noopener\" target=\"_blank\">{url}</a>")
+                } else {
+                    url
+                };
+                (html_text(&device.user_code), page)
+            } else {
+                (String::new(), html_text(status.message.as_deref().unwrap_or("")))
+            };
+            Some(format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td><code>{code}</code></td><td>{page}</td></tr>",
+                html_text(&attempt.provider),
+                html_text(attempt.profile_name.as_deref().unwrap_or("default")),
+                html_text(&status.status),
+            ))
+        });
+        rows.collect()
+    }
+}
+
+fn chat_login_sites(provider: &str) -> Option<&'static [&'static str]> {
+    CHAT_LOGIN_SITES
+        .iter()
+        .find(|(id, _)| *id == provider)
+        .map(|(_, sites)| *sites)
+}
+
+/// `url` without its query and fragment, when it is an ordinary https page
+/// on a site of `provider`. `None` otherwise, and when what is left could
+/// still hold `user_code`: some providers put it in the address.
+fn trusted_page(provider: &str, url: &str, user_code: &str) -> Option<String> {
+    let mut page = reqwest::Url::parse(url).ok()?;
+    let host = page.host_str()?.to_owned();
+    let ours = chat_login_sites(provider)?.iter().any(|site| {
+        host.strip_suffix(site)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    });
+    let plain = page.scheme() == "https"
+        && page.username().is_empty()
+        && page.password().is_none()
+        && page.port().is_none()
+        // An escape could hide the code from the comparison below.
+        && !page.path().contains('%');
+    if !ours || !plain {
+        return None;
+    }
+    page.set_query(None);
+    page.set_fragment(None);
+    let letters = |text: &str| -> String {
+        let kept = text.chars().filter(char::is_ascii_alphanumeric);
+        kept.map(|c| c.to_ascii_lowercase()).collect()
+    };
+    let code = letters(user_code);
+    let page = page.to_string();
+    (!code.is_empty() && !letters(&page).contains(&code)).then_some(page)
+}
+
+/// `text` for an HTML body or a double-quoted attribute.
+fn html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A page of its own, so that it works without the dashboard's scripts.
+fn device_logins_page(state: &DashboardState, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>Hermes sign-in codes</title></head><body><h1>Sign-in codes</h1>\
+         <p>Codes for the sign-ins started with /login in a chat. Enter a code only on the \
+         provider's page, and never send one in a chat.</p>{body}\
+         <form method=\"post\" action=\"{DEVICE_LOGINS_PATH}\">\
+         <button type=\"submit\">Show codes</button></form></body></html>"
+    );
+    // The same cookie the dashboard's index sets, for who comes here first.
+    let cookie = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/",
+        crate::http::DASHBOARD_TOKEN_COOKIE,
+        state.dashboard_session_token()
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::SET_COOKIE, cookie.as_str()),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+/// `GET` [`DEVICE_LOGINS_PATH`]: the page with a button and without codes,
+/// because a `GET` needs no dashboard token.
+pub async fn device_logins_form(State(state): State<DashboardState>) -> Response {
+    device_logins_page(&state, "")
+}
+
+/// `POST` [`DEVICE_LOGINS_PATH`]: the page with the codes. The dashboard
+/// guard admits a `POST` only with the dashboard token and from this site.
+pub async fn show_device_logins(State(state): State<DashboardState>) -> Response {
+    let rows = chat_logins().rows();
+    let body = if rows.is_empty() {
+        "<p>No sign-in started from a chat is waiting.</p>".to_owned()
+    } else {
+        format!(
+            "<table><tr><th>Provider</th><th>Profile</th><th>Status</th><th>Code</th>\
+             <th>Page</th></tr>{rows}</table>"
+        )
+    };
+    device_logins_page(&state, &body)
+}
+
 /// OAuth provider routes (`/api/providers/oauth`).
 pub fn routes() -> Router<DashboardState> {
     Router::new()
         .route("/api/providers/oauth", get(list_oauth_providers))
+        .route(
+            DEVICE_LOGINS_PATH,
+            get(device_logins_form).post(show_device_logins),
+        )
         .route(
             "/api/providers/oauth/sessions/{session_id}",
             delete(cancel_oauth_session),
@@ -3661,6 +4157,151 @@ mod tests {
             user_home: None,
             now_ms: NOW_MS,
         }
+    }
+
+    /// One device login that stays pending.
+    struct OneLogin;
+
+    #[async_trait]
+    impl DeviceBackend for OneLogin {
+        fn providers(&self, _home: &Path) -> Vec<ProviderInfo> {
+            Vec::new()
+        }
+
+        async fn start(
+            &self,
+            _provider: &str,
+            _profile_name: Option<String>,
+            _home: PathBuf,
+        ) -> Result<DeviceLoginStart, DeviceLoginError> {
+            // Lets a second request in while this one waits.
+            tokio::task::yield_now().await;
+            Ok(DeviceLoginStart {
+                session_id: "one".to_owned(),
+                user_code: "WDJB-<MJHT>".to_owned(),
+                verification_url: "https://x.ai/device?a=1&user_code=WDJB-MJHT".to_owned(),
+                expires_in: 900,
+                poll_interval: 5,
+            })
+        }
+
+        fn poll(&self, _session_id: &str) -> Option<DeviceLoginStatus> {
+            Some(DeviceLoginStatus {
+                status: "pending".to_owned(),
+                message: None,
+            })
+        }
+
+        fn cancel(&self, _session_id: &str) -> bool {
+            true
+        }
+    }
+
+    fn chat_owner(home: &Path, actor: &str) -> ChatLoginOwner {
+        ChatLoginOwner {
+            home: home.to_path_buf(),
+            account: "main".to_owned(),
+            key: "k".to_owned(),
+            sid: "s".to_owned(),
+            generation: 0,
+            actor: actor.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_login_code_is_only_on_the_dashboard() {
+        let logins = ChatLogins::new(Arc::new(OneLogin));
+        let provider = ChatProvider {
+            id: "xai-oauth".to_owned(),
+            name: "xAI".to_owned(),
+            ready: false,
+            route: ChatLoginRoute::Chat,
+        };
+        let home = Path::new("/profiles/work");
+        let (mine, theirs) = tokio::join!(
+            logins.start(&provider, "work", chat_owner(home, "1")),
+            logins.start(&provider, "work", chat_owner(home, "2")),
+        );
+        let mine = mine.expect("started");
+        assert_eq!(mine.state, ChatLoginState::Pending);
+        assert_eq!(mine.page.as_deref(), Some("https://x.ai/device"));
+        assert!(!format!("{mine:?}").contains("WDJB"));
+        assert_eq!(theirs, Err(ChatLoginRefusal::BusyElsewhere));
+        // Another profile has its own.
+        let other = chat_owner(Path::new("/profiles/home"), "2");
+        logins.start(&provider, "default", other).await.unwrap();
+
+        let rows = logins.rows();
+        assert!(rows.contains("<code>WDJB-&lt;MJHT&gt;</code>"), "{rows}");
+        assert!(rows.contains("a=1&amp;user_code=WDJB-MJHT"), "{rows}");
+        assert!(rows.contains("<td>work</td>") && rows.contains("<td>default</td>"));
+        assert!(logins.cancel(&chat_owner(home, "1")).is_some());
+        assert!(!logins.rows().contains("<td>work</td>"));
+    }
+
+    #[tokio::test]
+    async fn operator_login_cancelled_while_it_starts_is_dropped() {
+        let logins = ChatLogins::new(Arc::new(OneLogin));
+        let provider = ChatProvider {
+            id: "xai-oauth".to_owned(),
+            name: "xAI".to_owned(),
+            ready: false,
+            route: ChatLoginRoute::Chat,
+        };
+        let owner = chat_owner(Path::new("/p"), "1");
+        let (started, cancelled) =
+            tokio::join!(logins.start(&provider, "default", owner.clone()), async {
+                logins.cancel(&owner)
+            },);
+        assert_eq!(started, Err(ChatLoginRefusal::Cancelled));
+        assert_eq!(cancelled.unwrap().state, ChatLoginState::Starting);
+        assert_eq!(logins.status(&owner), None);
+
+        // A request that is dropped leaves nothing behind.
+        let mut waiting = Box::pin(logins.start(&provider, "default", owner.clone()));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(logins.status(&owner).is_some());
+        drop(waiting);
+        assert_eq!(logins.status(&owner), None);
+    }
+
+    /// The page without codes is open like every other `GET`; the codes
+    /// need the dashboard token and a request from this site.
+    #[tokio::test]
+    async fn operator_login_page_needs_the_dashboard_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}{DEVICE_LOGINS_PATH}",
+            listener.local_addr().unwrap()
+        );
+        let router = crate::dashboard_router(Arc::clone(&state));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::new();
+        let cookie = format!(
+            "{}={}",
+            crate::http::DASHBOARD_TOKEN_COOKIE,
+            state.dashboard_session_token()
+        );
+
+        let form = client.get(&url).send().await.unwrap();
+        assert_eq!(form.status(), StatusCode::OK);
+        assert_eq!(form.headers()["cache-control"], "no-store");
+        let set = form.headers()["set-cookie"].to_str().unwrap();
+        assert!(set.starts_with(&cookie), "the form can be sent");
+        let form = form.text().await.unwrap();
+        assert!(form.contains("method=\"post\""), "{form}");
+        assert!(!form.contains("<table>"), "{form}");
+
+        let refused = client.post(&url).send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let post = || client.post(&url).header("cookie", &cookie);
+        let foreign = post().header("origin", "https://evil.example");
+        let foreign = foreign.send().await.unwrap();
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post().send().await.unwrap().status(), StatusCode::OK);
+        server.abort();
     }
 
     #[test]

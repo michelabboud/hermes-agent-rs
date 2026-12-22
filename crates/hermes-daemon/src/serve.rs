@@ -17,6 +17,9 @@
 //! 5. On SIGINT/SIGTERM: flip the shutdown flag — listeners stop
 //!    accepting, the supervisor stops polling, in-flight handlers
 //!    drain to their deadline, adapters close, PID lock releases.
+//!    A restart or an update that an operator confirmed in a chat takes
+//!    the same way out, and only then is its command run, from this
+//!    executable ([`run_operator_action`]).
 //!
 //! Seam (honest): [`LoggingHandler`] logs/drops inbound messages;
 //! no database is opened here (constraint 1 — sessions flow through
@@ -29,13 +32,18 @@
 //! in the boot log when unconfigured.
 
 use std::future::IntoFuture;
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_gateway::InboundMessage;
 use hermes_home::HomeResolver;
+use tokio::sync::{mpsc, watch};
 
+use crate::commands::OperatorAction;
+use crate::commands::operator::host_refusal;
 use crate::{
     BindConfig, DaemonError, InboundHandler, PidLock, RuntimeState, Supervisor, SupervisorConfig,
     dashboard_router,
@@ -1310,6 +1318,183 @@ pub(crate) fn spawn_kanban_driver(
     Some(task)
 }
 
+// ---- host actions an operator confirmed in a chat ----
+
+/// One action at a time: the first one ends this process.
+const OPERATOR_QUEUE: usize = 1;
+/// Wait for open dashboard connections before an operator action. A signal
+/// needs no limit, because the service manager has its own.
+const OPERATOR_HTTP_GRACE: Duration = Duration::from_secs(10);
+/// Longest run of the restart command. The service manager's own steps are
+/// limited to 90 s each.
+const OPERATOR_RESTART_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Longest run of the update command, which builds the new version.
+const OPERATOR_UPDATE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const OPERATOR_POLL: Duration = Duration::from_millis(100);
+
+/// The commands of this executable that carry out `action`, each with its
+/// longest run. They are fixed: nothing from a chat gets here but the value
+/// of `action`. An update ends with a restart of the whole service, so that
+/// all of it runs the new version.
+fn operator_commands(action: OperatorAction) -> &'static [(&'static [&'static str], Duration)] {
+    const RESTART: (&[&str], Duration) = (&["gateway", "restart"], OPERATOR_RESTART_TIMEOUT);
+    const UPDATE: (&[&str], Duration) = (&["update", "--background"], OPERATOR_UPDATE_TIMEOUT);
+    match action {
+        OperatorAction::Restart => &[RESTART],
+        OperatorAction::Update => &[UPDATE, RESTART],
+    }
+}
+
+/// Wait for the first action this host can do and start the shutdown for
+/// it. `None` when the daemon is stopped in another way first: that wins.
+///
+/// `refusal` is asked again here, however the action was checked before: a
+/// gateway nothing would start again must not stop itself.
+async fn receive_operator_action<F, Answer>(
+    mut requested: mpsc::Receiver<OperatorAction>,
+    shutdown: watch::Sender<bool>,
+    refusal: F,
+) -> Option<OperatorAction>
+where
+    F: Fn(OperatorAction) -> Answer,
+    Answer: Future<Output = Option<String>>,
+{
+    let mut stopping = shutdown.subscribe();
+    loop {
+        let action = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stop| *stop) => return None,
+            action = requested.recv() => action?,
+        };
+        if let Some(why) = refusal(action).await {
+            eprintln!("hermes-agent gateway: operator action {action:?} not started: {why}");
+            continue;
+        }
+        if shutdown.send_replace(true) {
+            return None;
+        }
+        eprintln!("hermes-agent gateway: operator action {action:?}: stopping first");
+        return Some(action);
+    }
+}
+
+/// [`host_refusal`] on the worker pool.
+async fn operator_refusal(root: std::path::PathBuf, action: OperatorAction) -> Option<String> {
+    tokio::task::spawn_blocking(move || host_refusal(&root, action))
+        .await
+        .unwrap_or_else(|err| Some(format!("the check failed: {err}")))
+}
+
+/// The last step of a daemon that stopped for `action`: release the PID
+/// lock, then run the commands. An error makes the process exit with a
+/// failure, after which the service manager starts the gateway again.
+async fn finish_operator_action(
+    action: OperatorAction,
+    drained_clean: bool,
+    pid_lock: PidLock,
+    executable: std::io::Result<std::path::PathBuf>,
+    home: &Path,
+    signalled: watch::Receiver<bool>,
+) -> Result<(), DaemonError> {
+    drop(pid_lock);
+    let done = if !drained_clean {
+        Err("running turns did not finish in time, so its command was not run".to_owned())
+    } else {
+        match executable {
+            Ok(executable) => run_operator_action(action, &executable, home, signalled).await,
+            Err(err) => Err(format!("this executable cannot be located: {err}")),
+        }
+    };
+    done.map_err(|why| DaemonError::Serve {
+        listener: format!("operator action {action:?}"),
+        source: std::io::Error::other(why),
+    })
+}
+
+/// Run the commands of `action` from `executable`, directly and one after
+/// the other. `Ok` only when this process is being stopped by a signal,
+/// which is what a restart of its service does to it.
+///
+/// This process waits for them: a service manager that sees it gone kills
+/// what is left of the service, the command included.
+async fn run_operator_action(
+    action: OperatorAction,
+    executable: &Path,
+    home: &Path,
+    mut signalled: watch::Receiver<bool>,
+) -> Result<(), String> {
+    for (args, limit) in operator_commands(action) {
+        if *signalled.borrow() {
+            return Ok(());
+        }
+        let name = args.join(" ");
+        let mut command = std::process::Command::new(executable);
+        command
+            .args(*args)
+            .env("HERMES_HOME", home)
+            .current_dir(home)
+            .stdin(Stdio::null());
+        if args.contains(&"update") {
+            match update_log(home) {
+                Ok((out, err)) => {
+                    command.stdout(out).stderr(err);
+                }
+                Err(err) => eprintln!(
+                    "hermes-agent gateway: {name}: its log cannot be opened, so it writes here: {err}"
+                ),
+            }
+        }
+        // launchd ends the process group of a job it removes.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        eprintln!("hermes-agent gateway: running {name}");
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("{name} cannot be started: {err}"))?;
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|err| format!("{name} cannot be waited for: {err}"))?
+            {
+                break status;
+            }
+            if started.elapsed() >= *limit {
+                let killed = child.kill().and_then(|()| child.wait());
+                return Err(match killed {
+                    Ok(_) => format!("{name} did not end within {limit:?} and was stopped"),
+                    Err(err) => {
+                        format!("{name} did not end within {limit:?} and cannot be stopped: {err}")
+                    }
+                });
+            }
+            tokio::select! {
+                biased;
+                Ok(_) = signalled.wait_for(|stop| *stop) => return Ok(()),
+                () = tokio::time::sleep(OPERATOR_POLL) => {}
+            }
+        };
+        if !status.success() {
+            return Err(format!("{name} failed ({status})"));
+        }
+    }
+    if *signalled.borrow() {
+        return Ok(());
+    }
+    Err("the restart command ended without restarting this process".to_owned())
+}
+
+/// The log of updates, opened to append, for both output streams.
+fn update_log(home: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("hermes-update.log"))?;
+    Ok((log.try_clone()?, log))
+}
+
 /// Bind both listeners and run the supervisor until shutdown.
 /// Home and binds resolve from the process environment.
 pub async fn serve_daemon() -> Result<crate::DrainReport, DaemonError> {
@@ -1378,7 +1563,7 @@ pub async fn serve_daemon_with(
     // PID record itself publishes only after both binds succeed
     // (below), so `gateway.pid` is a post-bind readiness signal
     // and never names a process that failed to start serving.
-    let _pid_lock = PidLock::acquire_locked(&home)?;
+    let pid_lock = PidLock::acquire_locked(&home)?;
     // Loud at startup, not on first chat connect: without a valid
     // tui upstream the dashboard chat socket can only 503. The
     // lease default counts (same resolution as the chat socket).
@@ -1403,6 +1588,11 @@ pub async fn serve_daemon_with(
     let env_snapshot = Arc::new(hermes_agent::turn_factory::ProcessEnvSnapshot::capture());
     state.set_env_snapshot(env_snapshot.clone());
     let (shutdown_tx, shutdown_rx) = crate::shutdown_pair();
+    // Set by a signal only, before the flag above: a daemon that is told
+    // to stop does not start itself again.
+    let (signal_tx, signalled) = watch::channel(false);
+    // Located now: an update replaces the file under a running process.
+    let executable = std::env::current_exe();
 
     let gateway_listener =
         tokio::net::TcpListener::bind(binds.gateway)
@@ -1417,7 +1607,7 @@ pub async fn serve_daemon_with(
     let dashboard_listener = dashboard_listener(binds.dashboard).await?;
     // Both listeners are bound: only now publish the PID record
     // that `gateway start`/`status` poll for readiness.
-    _pid_lock.publish_record()?;
+    pid_lock.publish_record()?;
     eprintln!(
         "hermes-agent gateway: home={} gateway={} dashboard=http://{}/",
         home.display(),
@@ -1458,9 +1648,23 @@ pub async fn serve_daemon_with(
             {
                 let _ = crate::systemd::notify_stopping();
             }
+            signal_tx.send_replace(true);
             let _ = tx.send(true);
         });
     }
+
+    // Restarts and updates confirmed in a chat. The chat handler submits
+    // them through `operator_actions` (`commands::operator`); no platform
+    // here runs chat commands yet, so it has no other holder.
+    let (operator_actions, requested) = mpsc::channel::<OperatorAction>(OPERATOR_QUEUE);
+    let operator_task = {
+        let root = home.clone();
+        tokio::spawn(receive_operator_action(
+            requested,
+            shutdown_tx.clone(),
+            move |action| operator_refusal(root.clone(), action),
+        ))
+    };
 
     // HTTP servers stop accepting on the same flag the supervisor
     // drains on, so one signal drives the whole shutdown ordering.
@@ -1588,15 +1792,37 @@ pub async fn serve_daemon_with(
         );
         Some(task)
     };
-    let gateway_task = tokio::spawn(gateway_server.into_future());
-    let dashboard_task = tokio::spawn(dashboard_server.into_future());
+    let mut gateway_task = tokio::spawn(gateway_server.into_future());
+    let mut dashboard_task = tokio::spawn(dashboard_server.into_future());
 
     let report = supervisor_task.await.map_err(|join| DaemonError::Serve {
         listener: "supervisor".to_owned(),
         source: std::io::Error::other(format!("supervisor task ended: {join}")),
     })?;
-    let _ = gateway_task.await;
-    let _ = dashboard_task.await;
+    // Ends with the shutdown flag, whoever set it.
+    let operator_action = operator_task.await.unwrap_or_else(|join| {
+        eprintln!("hermes-agent gateway: operator action receiver ended: {join}");
+        None
+    });
+    drop(operator_actions);
+    if operator_action.is_some() {
+        let servers = [
+            ("gateway", &mut gateway_task),
+            ("dashboard", &mut dashboard_task),
+        ];
+        for (name, task) in servers {
+            if tokio::time::timeout(OPERATOR_HTTP_GRACE, &mut *task)
+                .await
+                .is_err()
+            {
+                eprintln!("hermes-agent gateway: {name}: closing with connections still open");
+                task.abort();
+            }
+        }
+    } else {
+        let _ = gateway_task.await;
+        let _ = dashboard_task.await;
+    }
     if let Some(task) = kanban_task {
         // Shutdown already flipped: aborting the driver task
         // bounds the wait, but a dispatch cycle already running
@@ -1640,7 +1866,18 @@ pub async fn serve_daemon_with(
     }
 
     state.set_gateway_state(crate::state::STATE_STOPPED);
-    // _pid_lock drops here: pid file removed, flock released last.
+    if let Some(action) = operator_action {
+        finish_operator_action(
+            action,
+            report.drained_clean,
+            pid_lock,
+            executable,
+            &home,
+            signalled,
+        )
+        .await?;
+    }
+    // Otherwise pid_lock drops here: pid file removed, flock released last.
     Ok(report)
 }
 
@@ -1655,6 +1892,164 @@ mod tests {
             reason: "exit status 17".to_owned(),
         };
         assert_eq!(exit_code_for(&err), ExitCode::from(2));
+    }
+
+    /// A receiver that can do every action but those in `refused`.
+    fn receiver(
+        refused: &'static [OperatorAction],
+    ) -> (
+        mpsc::Sender<OperatorAction>,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<Option<OperatorAction>>,
+    ) {
+        let (actions, requested) = mpsc::channel(OPERATOR_QUEUE);
+        let (shutdown, _) = crate::shutdown_pair();
+        let refusal = move |action| {
+            let refusal = refused.contains(&action).then(|| "no service".to_owned());
+            std::future::ready(refusal)
+        };
+        let task = tokio::spawn(receive_operator_action(
+            requested,
+            shutdown.clone(),
+            refusal,
+        ));
+        (actions, shutdown, task)
+    }
+
+    #[tokio::test]
+    async fn operator_receiver_stops_the_daemon_for_the_first_action() {
+        let (actions, shutdown, task) = receiver(&[]);
+        actions.send(OperatorAction::Update).await.unwrap();
+        assert_eq!(task.await.unwrap(), Some(OperatorAction::Update));
+        assert!(*shutdown.borrow());
+        assert!(actions.try_send(OperatorAction::Restart).is_err(), "once");
+    }
+
+    #[tokio::test]
+    async fn operator_receiver_goes_on_serving_after_a_refusal() {
+        let (actions, shutdown, task) = receiver(&[OperatorAction::Restart]);
+        actions.send(OperatorAction::Restart).await.unwrap();
+        // Taken from the queue once there is room for another.
+        let room = actions.reserve().await.unwrap();
+        assert!(!*shutdown.borrow());
+        room.send(OperatorAction::Update);
+        assert_eq!(task.await.unwrap(), Some(OperatorAction::Update));
+    }
+
+    #[tokio::test]
+    async fn operator_receiver_gives_way_to_a_signal() {
+        let (actions, shutdown, task) = receiver(&[]);
+        shutdown.send_replace(true);
+        // Both are there when it looks.
+        let _ = actions.try_send(OperatorAction::Restart);
+        assert_eq!(task.await.unwrap(), None);
+    }
+
+    #[test]
+    fn operator_commands_are_fixed() {
+        let words = |action| -> Vec<Vec<&str>> {
+            let commands = operator_commands(action).iter();
+            commands.map(|(args, _)| args.to_vec()).collect()
+        };
+        let restart = vec!["gateway", "restart"];
+        assert_eq!(
+            words(OperatorAction::Restart),
+            std::slice::from_ref(&restart)
+        );
+        assert_eq!(
+            words(OperatorAction::Update),
+            [vec!["update", "--background"], restart]
+        );
+    }
+
+    /// A home whose "executable" is `sh`, which reads the first argument as
+    /// the script to run: `gateway` or `update` in the home. This way no
+    /// file that was just written is executed.
+    #[cfg(unix)]
+    fn scripted(gateway: &str, update: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let record = "echo \"$0 $* $HERMES_HOME\" >> calls\n";
+        std::fs::write(home.path().join("gateway"), format!("{record}{gateway}\n")).unwrap();
+        std::fs::write(home.path().join("update"), format!("{record}{update}\n")).unwrap();
+        (home, std::path::PathBuf::from("/bin/sh"))
+    }
+
+    #[cfg(unix)]
+    fn calls(home: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(home.join("calls")).unwrap_or_default();
+        let here = format!(" {}", home.display());
+        text.lines()
+            .map(|line| line.strip_suffix(&here).expect("HERMES_HOME").to_owned())
+            .collect()
+    }
+
+    /// The restart command runs while nothing holds the lock any more, and
+    /// the daemon waits for the signal it brings.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn operator_restart_runs_after_the_lock_is_released() {
+        let (home, shell) = scripted("exec sleep 30", "");
+        let lock = PidLock::acquire(home.path()).unwrap();
+        let (signal, signalled) = watch::channel(false);
+        let root = home.path().to_path_buf();
+        let finish = tokio::spawn(async move {
+            let action = OperatorAction::Restart;
+            finish_operator_action(action, true, lock, Ok(shell), &root, signalled).await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while calls(home.path()).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never run");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!finish.is_finished(), "waits for its command");
+        drop(PidLock::acquire(home.path()).expect("the lock is free"));
+        signal.send_replace(true);
+        finish.await.unwrap().expect("stopped by the restart");
+        assert_eq!(calls(home.path()), ["gateway restart"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn operator_action_that_fails_is_a_failure_of_the_daemon() {
+        let action = OperatorAction::Update;
+        let run = async |home: &Path, shell, clean, stop| {
+            let lock = PidLock::acquire(home).unwrap();
+            let (_signal, signalled) = watch::channel(stop);
+            finish_operator_action(action, clean, lock, Ok(shell), home, signalled).await
+        };
+
+        // The update fails: the restart is left to the service manager.
+        let (home, shell) = scripted("", "echo no compiler; exit 3");
+        let err = run(home.path(), shell, true, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("update --background failed"),
+            "{err}"
+        );
+        assert_eq!(exit_code_for(&err), ExitCode::from(1));
+        assert_eq!(calls(home.path()), ["update --background"]);
+        let log = std::fs::read_to_string(home.path().join("logs/hermes-update.log")).unwrap();
+        assert_eq!(log, "no compiler\n");
+
+        // Both commands end and this process still runs.
+        let (home, shell) = scripted("", "");
+        let err = run(home.path(), shell, true, false).await.unwrap_err();
+        assert!(err.to_string().contains("without restarting"), "{err}");
+        assert_eq!(
+            calls(home.path()),
+            ["update --background", "gateway restart"]
+        );
+
+        // Turns were cut off.
+        let (home, shell) = scripted("", "");
+        let err = run(home.path(), shell, false, false).await.unwrap_err();
+        assert!(err.to_string().contains("did not finish in time"), "{err}");
+        assert!(calls(home.path()).is_empty());
+        drop(PidLock::acquire(home.path()).expect("the lock is free"));
+
+        // Told to stop in the meantime.
+        let (home, shell) = scripted("", "");
+        run(home.path(), shell, true, true).await.expect("stopped");
+        assert!(calls(home.path()).is_empty());
     }
 
     #[test]
