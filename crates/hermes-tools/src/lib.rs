@@ -71,6 +71,7 @@ pub mod speech_artifact;
 pub mod speech_text;
 mod spill;
 mod terminal;
+pub mod text_to_speech;
 pub mod url_guard;
 mod video_analyze;
 mod video_generate;
