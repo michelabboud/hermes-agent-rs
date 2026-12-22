@@ -320,6 +320,32 @@ pub trait PlatformAdapter: Send + Sync {
         }
     }
 
+    /// Send an approval prompt for request `id` to `route`. The prompt
+    /// carries `msg.text` and, where the platform has them, one action
+    /// control per choice, each tied to `id`. Default: no controls, the
+    /// same as [`Self::send_to`], so the human answers with the text
+    /// command.
+    async fn approval_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+        _id: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.send_to(route, msg).await
+    }
+
+    /// Send `msg` to `route` as a document, never as a photo, video or
+    /// voice note. Default: forward to [`Self::media_to`] with `voice`
+    /// false, which already refuses a mismatched chat or a nonempty
+    /// thread by name.
+    async fn document_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.media_to(route, msg, false).await
+    }
+
     /// Show a typing indicator in `route`. Default: forward
     /// unthreaded routes to [`Self::send_typing`]; refuse a nonempty
     /// thread by name.
@@ -584,6 +610,60 @@ mod tests {
             .expect_err("threaded send refused");
         assert_unsupported(err, "send_to");
         assert!(fake.sent.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_and_document_defaults_forward_to_the_plain_verbs() {
+        let fake = Fake::new(vec![]);
+        let adapter: &dyn PlatformAdapter = &fake;
+        let route = Route {
+            chat: "c1".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        let prompt = OutboundMessage {
+            chat_id: "c1".to_owned(),
+            text: "run it?".to_owned(),
+            reply_to: None,
+        };
+        let receipt = adapter
+            .approval_to(&route, &prompt, "req-1")
+            .await
+            .expect("an unthreaded prompt forwards as plain text");
+        assert_eq!(receipt, "receipt-1");
+        assert_eq!(
+            fake.sent.lock().expect("lock").as_slice(),
+            std::slice::from_ref(&prompt)
+        );
+
+        let threaded = Route {
+            thread: Some("8".to_owned()),
+            ..route.clone()
+        };
+        assert_unsupported(
+            adapter
+                .approval_to(&threaded, &prompt, "req-1")
+                .await
+                .expect_err("a threaded prompt is refused, not sent to the parent chat"),
+            "send_to",
+        );
+        assert_eq!(fake.sent.lock().expect("lock").len(), 1);
+
+        assert_unsupported(
+            adapter
+                .document_to(&route, &media("c1"))
+                .await
+                .expect_err("document forwards to the media verb, which the fake refuses"),
+            "send_media",
+        );
+        assert_unsupported(
+            adapter
+                .document_to(&threaded, &media("c1"))
+                .await
+                .expect_err("a threaded document is refused by name"),
+            "media_to",
+        );
     }
 
     #[test]

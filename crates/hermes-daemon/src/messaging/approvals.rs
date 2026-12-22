@@ -26,6 +26,17 @@
 //! for this actor and K across sessions. That is deliberately narrower
 //! than the Python gateway's pattern grants.
 //!
+//! Platforms with action buttons (Telegram) deliver the same prompt with
+//! Once, Session, Always and Deny buttons through the adapter's
+//! `approval_to` verb. A button carries `ea:<choice>:<request id>` and
+//! nothing else. [`Requests::press`] decodes exactly that, never any
+//! other callback text, and resolves through the same
+//! [`Requests::resolve`] path as the text commands, narrowed to the
+//! one request id and to the bot message the prompt was delivered as.
+//! The delivery's message id is recorded on the pending request
+//! afterwards, so a button is refused until it is known and refused
+//! when it arrives on any other message.
+//!
 //! The prompt shows the tool name, the action with secrets redacted, the
 //! classifier's reason and the reply choices. An action that cannot be
 //! shown in full and as it is (unknown tool, invisible or control
@@ -38,7 +49,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use hermes_agent::turn_factory::ChatGate;
 use hermes_contracts::{SessionId, ToolCall};
-use hermes_gateway::Route;
+use hermes_gateway::{Event, PlatformAdapter, Route};
 use hermes_security::{RegexSecretScanner, SecretScanner};
 use hermes_store::StoreResult;
 use hermes_store::messaging::Mailbox;
@@ -72,6 +83,18 @@ pub const UNSHOWABLE_LABEL: &str = "the action cannot be shown safely in chat fo
 pub const UNDELIVERED_LABEL: &str = "the approval prompt could not be delivered to the chat";
 /// Longest tool name echoed into a log line.
 const LOG_NAME_MAX_CHARS: usize = 64;
+
+/// First field of a button's `callback_data`.
+pub const CALLBACK_PREFIX: &str = "ea";
+/// Longest request id a button may carry, in bytes. With the longest
+/// prefix (`ea:session:`) it keeps `callback_data` within the 64 bytes
+/// Telegram allows.
+pub const CALLBACK_ID_MAX_BYTES: usize = 53;
+/// What a button press is answered with when it resolved nothing: the
+/// request timed out, was answered elsewhere, or the press did not come
+/// from the prompt's own message and actor.
+pub const EXPIRED_BUTTON_TEXT: &str =
+    "⌛ Approval expired — command was not run (it already timed out or resolved elsewhere).";
 
 const APPROVE_NONE: &str = "No pending command to approve.";
 const APPROVE_EXPIRED: &str =
@@ -193,7 +216,114 @@ enum Answer {
 struct Binding {
     at: Snapshot,
     fingerprint: String,
+    /// The provider's id of the delivered prompt, once known. A button
+    /// press is accepted only on this message.
+    message: Option<String>,
     reply: oneshot::Sender<Answer>,
+}
+
+/// One request a button press may resolve: its id and the message the
+/// press arrived on.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    id: &'a str,
+    message: &'a str,
+}
+
+/// A button on an approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Approve this request only.
+    Once,
+    /// Approve the same call for this session.
+    Session,
+    /// Approve the same call for every session.
+    Always,
+    /// Deny this request.
+    Deny,
+}
+
+impl Choice {
+    /// Every button, in display order.
+    pub const ALL: [Self; 4] = [Self::Once, Self::Session, Self::Always, Self::Deny];
+
+    /// The `choice` field of `callback_data`.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Session => "session",
+            Self::Always => "always",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.token() == token)
+    }
+
+    /// The text command this button stands for. No reason is attached
+    /// to a button denial.
+    fn command(self) -> Command {
+        match self {
+            Self::Once => Command::Approve {
+                all: false,
+                scope: Scope::Once,
+            },
+            Self::Session => Command::Approve {
+                all: false,
+                scope: Scope::Session,
+            },
+            Self::Always => Command::Approve {
+                all: false,
+                scope: Scope::Always,
+            },
+            Self::Deny => Command::Deny {
+                all: false,
+                reason: None,
+            },
+        }
+    }
+}
+
+/// Whether `id` can ride in a button: nonempty ASCII letters, digits,
+/// `-` and `_`, within [`CALLBACK_ID_MAX_BYTES`], so it can neither add
+/// a field nor push the action over the platform's limit.
+fn button_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= CALLBACK_ID_MAX_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The `callback_data` of `choice` for request `id`, or `None` when the
+/// id cannot ride in a button.
+pub fn callback_data(choice: Choice, id: &str) -> Option<String> {
+    button_id(id).then(|| format!("{CALLBACK_PREFIX}:{}:{id}", choice.token()))
+}
+
+/// Decode `data` as exactly `ea:<choice>:<id>`: three fields, a known
+/// choice, and a request id that [`callback_data`] could have produced.
+/// Anything else is not an approval button, and is `None`.
+pub fn decode_callback(data: &str) -> Option<(Choice, &str)> {
+    let mut fields = data.split(':');
+    let (prefix, choice, id) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some() || prefix != CALLBACK_PREFIX {
+        return None;
+    }
+    let choice = Choice::from_token(choice)?;
+    button_id(id).then_some((choice, id))
+}
+
+/// What [`Requests::press`] did with an approval button.
+#[derive(Debug)]
+pub struct Pressed {
+    /// The resolution. A press that resolved nothing has `count` 0 and
+    /// the text the user was shown ([`EXPIRED_BUTTON_TEXT`]).
+    pub resolution: Resolution,
+    /// Whether the platform accepted the one answer to the press. A
+    /// failure here never undoes or repeats the resolution.
+    pub acknowledged: Result<(), String>,
 }
 
 /// The pending approval requests of one profile, oldest first.
@@ -245,6 +375,72 @@ impl Requests {
     /// After the lock is released, a session or always approval is
     /// persisted for each call that accepted it.
     pub async fn resolve(&self, mailbox: &Mailbox, at: &Snapshot, command: &Command) -> Resolution {
+        self.resolve_inner(mailbox, at, command, None).await
+    }
+
+    /// Handle one callback `event` on an approval prompt, for the user
+    /// at `at` (built from the event's route, as for a text command).
+    ///
+    /// `None` unless the event is a callback whose data decodes as
+    /// exactly `ea:<choice>:<id>` ([`decode_callback`]): any other
+    /// callback is not ours, is never read as a chat command, and is
+    /// not answered here. Otherwise the press resolves only request
+    /// `<id>`, and only when the event's native message id is the one
+    /// the prompt was delivered as and every identity field of the
+    /// request equals `at` and the event's sender. A press that matches
+    /// nothing (expired, replayed, on another message, from another
+    /// user or session) resolves nothing and the request stays as it
+    /// was. The press is answered through `adapter` exactly once, with
+    /// the confirmation or [`EXPIRED_BUTTON_TEXT`]; if that answer
+    /// fails, the resolution stands and nothing is retried.
+    pub async fn press(
+        &self,
+        mailbox: &Mailbox,
+        adapter: &dyn PlatformAdapter,
+        at: &Snapshot,
+        event: &Event,
+    ) -> Option<Pressed> {
+        let (query, data) = event.callback.as_ref()?;
+        let (choice, id) = decode_callback(data)?;
+        let native = event.msg.message_id.as_deref().filter(|m| !m.is_empty());
+        let sender_is_actor = ct_eq(&event.msg.user_id, &at.actor);
+        let resolution = match native {
+            Some(message) if sender_is_actor => {
+                let target = Target { id, message };
+                let resolved = self
+                    .resolve_inner(mailbox, at, &choice.command(), Some(target))
+                    .await;
+                if resolved.count > 0 {
+                    resolved
+                } else {
+                    expired()
+                }
+            }
+            _ => expired(),
+        };
+        let acknowledged = adapter
+            .answer_callback(query, &resolution.text)
+            .await
+            .map_err(|error| {
+                eprintln!(
+                    "hermes-daemon approvals: could not answer an approval button ({error}); \
+                     the result stands"
+                );
+                error.to_string()
+            });
+        Some(Pressed {
+            resolution,
+            acknowledged,
+        })
+    }
+
+    async fn resolve_inner(
+        &self,
+        mailbox: &Mailbox,
+        at: &Snapshot,
+        command: &Command,
+        target: Option<Target<'_>>,
+    ) -> Resolution {
         let (all, answer) = match command {
             Command::Approve { all, .. } => (*all, Answer::Approve),
             Command::Deny { all, reason } => (*all, Answer::Deny(reason.clone())),
@@ -255,7 +451,17 @@ impl Requests {
             let mut bindings = self.lock();
             let mut index = 0;
             while index < bindings.len() {
-                if !bindings[index].1.at.matches(at) {
+                let (id, binding) = &bindings[index];
+                let hit = binding.at.matches(at)
+                    & target.is_none_or(|target| {
+                        let id = ct_eq(id, target.id);
+                        let message = binding
+                            .message
+                            .as_deref()
+                            .is_some_and(|message| ct_eq(message, target.message));
+                        id & message
+                    });
+                if !hit {
                     index += 1;
                     continue;
                 }
@@ -320,10 +526,40 @@ impl Requests {
             Binding {
                 at,
                 fingerprint,
+                message: None,
                 reply,
             },
         ));
         (id, answer)
+    }
+
+    /// Record `message`, the provider's id of the delivered prompt, on
+    /// request `id`. `false` when the request is gone, the id is blank
+    /// or one is already recorded (the first delivery's id stands).
+    fn set_message(&self, id: &str, message: &str) -> bool {
+        if message.trim().is_empty() {
+            return false;
+        }
+        let mut bindings = self.lock();
+        match bindings
+            .iter_mut()
+            .find(|(candidate, _)| ct_eq(candidate, id))
+        {
+            Some((_, binding)) if binding.message.is_none() => {
+                binding.message = Some(message.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The message id recorded on request `id`, for tests.
+    #[cfg(test)]
+    fn registered_message(&self, id: &str) -> Option<String> {
+        self.lock()
+            .iter()
+            .find(|(candidate, _)| ct_eq(candidate, id))
+            .and_then(|(_, binding)| binding.message.clone())
     }
 
     /// Remove request `id`; `false` when it was no longer pending.
@@ -506,16 +742,25 @@ impl ChatGate for PromptGate {
         };
         self.denial().asked = Some(id.clone());
         let text = prompt_text(&action, reason);
-        if let Err(error) = self
+        match self
             .outbox
             .approval_prompt(&self.platform, &self.route, &id, &text)
             .await
         {
-            eprintln!(
-                "hermes-daemon approvals: the approval prompt was not delivered ({error}); denied"
-            );
-            self.denial().refusal = Some(UNDELIVERED_LABEL);
-            return false;
+            // Until this is recorded no button is accepted. If the
+            // request is already gone the wait below reads its closed
+            // channel as a denial.
+            Ok(message) => {
+                self.requests.set_message(&id, &message);
+            }
+            Err(error) => {
+                eprintln!(
+                    "hermes-daemon approvals: the approval prompt was not delivered ({error}); \
+                     denied"
+                );
+                self.denial().refusal = Some(UNDELIVERED_LABEL);
+                return false;
+            }
         }
         let answer = answer.await;
         drop(registered);
@@ -689,6 +934,14 @@ fn log_name(name: &str) -> String {
         .collect()
 }
 
+/// The answer to a button press that resolved nothing.
+fn expired() -> Resolution {
+    Resolution {
+        text: EXPIRED_BUTTON_TEXT.to_owned(),
+        count: 0,
+    }
+}
+
 /// Chat reply for an accepted approval (the Python `gateway.approve`
 /// strings).
 fn approved_text(scope: Scope, count: usize) -> String {
@@ -739,7 +992,7 @@ mod tests {
     use hermes_agent::turn_factory::ChatGate;
     use hermes_contracts::ToolCall;
     use hermes_gateway::{
-        AdapterCapabilities, AdapterError, AdapterRegistry, InboundMessage, Kind, Limits,
+        AdapterCapabilities, AdapterError, AdapterRegistry, Event, InboundMessage, Kind, Limits,
         OutboundMessage, PlatformAdapter, ReceiptId, Route,
     };
     use hermes_store::messaging::Mailbox;
@@ -757,6 +1010,12 @@ mod tests {
     struct Stub {
         sent: Mutex<Vec<(Option<String>, String)>>,
         refuse: AtomicBool,
+        /// Request ids the approval verb was called with.
+        approvals: Mutex<Vec<String>>,
+        /// `(query, text)` of every `answer_callback`.
+        answers: Mutex<Vec<(String, String)>>,
+        /// Makes `answer_callback` fail after recording the attempt.
+        fail_answer: AtomicBool,
     }
 
     #[async_trait]
@@ -780,6 +1039,28 @@ mod tests {
                 utf16: true,
                 max_parts: None,
             }
+        }
+        async fn approval_to(
+            &self,
+            route: &Route,
+            msg: &OutboundMessage,
+            id: &str,
+        ) -> Result<ReceiptId, AdapterError> {
+            self.approvals.lock().unwrap().push(id.to_owned());
+            self.send_to(route, msg).await
+        }
+        async fn answer_callback(&self, id: &str, text: &str) -> Result<(), AdapterError> {
+            self.answers
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), text.to_owned()));
+            if self.fail_answer.load(Ordering::SeqCst) {
+                return Err(AdapterError::Platform {
+                    platform: PLATFORM.to_owned(),
+                    message: "HTTP 400: query is too old".to_owned(),
+                });
+            }
+            Ok(())
         }
         async fn send_to(
             &self,
@@ -812,6 +1093,9 @@ mod tests {
         let stub = Arc::new(Stub {
             sent: Mutex::new(Vec::new()),
             refuse: AtomicBool::new(false),
+            approvals: Mutex::new(Vec::new()),
+            answers: Mutex::new(Vec::new()),
+            fail_answer: AtomicBool::new(false),
         });
         let mut registry = AdapterRegistry::new();
         registry.register_shared(stub.clone()).unwrap();
@@ -1313,6 +1597,312 @@ mod tests {
         pending(&rig, 1).await;
         assert_eq!(rig.requests.drain(), 1);
         assert!(!outcome(drained).await);
+        assert_eq!(rig.requests.pending(), 0);
+    }
+
+    /// A callback event from `actor` on bot message `message`.
+    fn press_event(message: Option<&str>, actor: &str, query: &str, data: &str) -> Event {
+        Event {
+            msg: InboundMessage {
+                platform: PLATFORM.to_owned(),
+                chat_id: "-100".to_owned(),
+                user_id: actor.to_owned(),
+                text: "prompt".to_owned(),
+                message_id: message.map(str::to_owned),
+                timestamp: 1.0,
+            },
+            route: route("7"),
+            event_id: "e1".to_owned(),
+            files: Vec::new(),
+            addressed: true,
+            callback: Some((query.to_owned(), data.to_owned())),
+            bot: false,
+        }
+    }
+
+    async fn press(rig: &Rig, at: &Snapshot, event: &Event) -> Option<Pressed> {
+        rig.requests
+            .press(&rig.mailbox, &*rig.stub, at, event)
+            .await
+    }
+
+    fn answers(rig: &Rig) -> Vec<(String, String)> {
+        rig.stub.answers.lock().unwrap().clone()
+    }
+
+    fn still_waiting(answer: &mut oneshot::Receiver<Answer>) -> bool {
+        matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    }
+
+    #[test]
+    fn approval_callback_decoding_is_exact() {
+        let id = "0b9f3d52-7c1e-4a58-9d2e-1f6a8b3c4d5e";
+        for (token, choice) in [
+            ("once", Choice::Once),
+            ("session", Choice::Session),
+            ("always", Choice::Always),
+            ("deny", Choice::Deny),
+        ] {
+            let data = format!("ea:{token}:{id}");
+            assert_eq!(decode_callback(&data), Some((choice, id)));
+            assert_eq!(callback_data(choice, id).as_deref(), Some(data.as_str()));
+            assert!(data.len() <= 64, "{data}");
+        }
+        let long = "a".repeat(CALLBACK_ID_MAX_BYTES + 1);
+        for bad in [
+            "",
+            "ea",
+            "ea:once",
+            "ea:once:",
+            "ea::id",
+            "ea:bogus:id",
+            "ea:ONCE:id",
+            "EA:once:id",
+            " ea:once:id",
+            "ea:once:id ",
+            "ea:once:i d",
+            "ea:once:id:extra",
+            "ea:once:id\n",
+            "/approve all always",
+            "sc:once:id",
+            "ea:once:idé",
+            &format!("ea:once:{long}"),
+        ] {
+            assert_eq!(decode_callback(bad), None, "{bad:?}");
+        }
+        assert_eq!(callback_data(Choice::Once, &long), None);
+        assert_eq!(callback_data(Choice::Once, "a:b"), None);
+        assert_eq!(callback_data(Choice::Once, ""), None);
+    }
+
+    #[tokio::test]
+    async fn approval_wrong_message() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let call = terminal("rm -rf build");
+        let (id, mut answer) = rig.requests.register(u1.clone(), fingerprint(&call));
+        let data = format!("ea:once:{id}");
+        let mut presses = 0usize;
+        let expired = |rig: &Rig, presses: usize| {
+            let seen = answers(rig);
+            assert_eq!(seen.len(), presses, "one answer per press: {seen:?}");
+            assert_eq!(seen[presses - 1].1, EXPIRED_BUTTON_TEXT);
+        };
+
+        // No button works before the prompt's message id is registered.
+        let early = press(&rig, &u1, &press_event(Some("r1"), "u1", "q", &data)).await;
+        presses += 1;
+        assert_eq!(early.expect("ours").resolution.count, 0);
+        expired(&rig, presses);
+        assert!(still_waiting(&mut answer));
+        assert!(rig.requests.set_message(&id, "r1"));
+        assert!(!rig.requests.set_message(&id, "r9"), "first id wins");
+        assert_eq!(rig.requests.registered_message(&id).as_deref(), Some("r1"));
+
+        // Another bot message, or none at all.
+        let attempts = [
+            (u1.clone(), press_event(Some("r2"), "u1", "q", &data)),
+            (u1.clone(), press_event(None, "u1", "q", &data)),
+            (u1.clone(), press_event(Some(""), "u1", "q", &data)),
+            // Another actor, in the snapshot or only in the event.
+            (
+                at(&k, &sid, 1, "u2"),
+                press_event(Some("r1"), "u2", "q", &data),
+            ),
+            (u1.clone(), press_event(Some("r1"), "u2", "q", &data)),
+            // Another generation, session or route key.
+            (
+                at(&k, &sid, 2, "u1"),
+                press_event(Some("r1"), "u1", "q", &data),
+            ),
+            (
+                at(&k, "other-sid", 1, "u1"),
+                press_event(Some("r1"), "u1", "q", &data),
+            ),
+            (
+                at(&key("8"), &sid, 1, "u1"),
+                press_event(Some("r1"), "u1", "q", &data),
+            ),
+            // Another request's id on this message.
+            (
+                u1.clone(),
+                press_event(
+                    Some("r1"),
+                    "u1",
+                    "q",
+                    "ea:once:11111111-1111-4111-8111-111111111111",
+                ),
+            ),
+        ];
+        for (snapshot, event) in &attempts {
+            let outcome = press(&rig, snapshot, event).await.expect("ours");
+            presses += 1;
+            assert_eq!(outcome.resolution.count, 0, "{event:?}");
+            expired(&rig, presses);
+        }
+        assert_eq!(rig.requests.pending(), 1);
+        assert!(still_waiting(&mut answer), "nothing was granted or denied");
+
+        // A second pending request on another message cannot be reached
+        // through the first one's button, or the first through its.
+        let other_call = terminal("rm -rf other");
+        let (other, mut other_answer) = rig.requests.register(u1.clone(), fingerprint(&other_call));
+        assert!(rig.requests.set_message(&other, "r2"));
+        let crossed = press(&rig, &u1, &press_event(Some("r2"), "u1", "q", &data)).await;
+        presses += 1;
+        assert_eq!(crossed.expect("ours").resolution.count, 0);
+        expired(&rig, presses);
+        assert!(still_waiting(&mut answer) && still_waiting(&mut other_answer));
+
+        // The right message, actor and snapshot resolves exactly it.
+        let good = press(&rig, &u1, &press_event(Some("r1"), "u1", "q-good", &data))
+            .await
+            .expect("ours");
+        presses += 1;
+        assert_eq!(good.resolution.count, 1);
+        assert_eq!(
+            good.resolution.text,
+            "✅ Command approved. The agent is resuming..."
+        );
+        assert!(good.acknowledged.is_ok());
+        assert!(matches!(answer.await, Ok(Answer::Approve)));
+        assert!(still_waiting(&mut other_answer));
+        assert_eq!(rig.requests.pending(), 1);
+        assert_eq!(answers(&rig).len(), presses);
+        assert_eq!(answers(&rig)[presses - 1].0, "q-good");
+
+        // A replay of the same button does nothing a second time.
+        let replay = press(&rig, &u1, &press_event(Some("r1"), "u1", "q-replay", &data))
+            .await
+            .expect("ours");
+        presses += 1;
+        assert_eq!(replay.resolution.count, 0);
+        expired(&rig, presses);
+        assert_eq!(rig.requests.pending(), 1);
+        assert!(still_waiting(&mut other_answer));
+
+        // Nothing durable came of any of it.
+        assert!(!granted(&rig, &u1, &call, &sid));
+        assert!(!granted(&rig, &u1, &call, ALWAYS_SCOPE));
+    }
+
+    #[tokio::test]
+    async fn approval_buttons_never_become_chat_commands() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let (id, mut answer) = rig
+            .requests
+            .register(u1.clone(), fingerprint(&terminal("rm -rf x")));
+        assert!(rig.requests.set_message(&id, "r1"));
+
+        // Text that would approve if read as a command, near misses of
+        // the button format, and a plain message are all ignored.
+        for data in [
+            "/approve all always".to_owned(),
+            format!("/approve {id}"),
+            format!("ea:once:{id}:extra"),
+            format!("ea:everything:{id}"),
+            format!("sc:once:{id}"),
+            String::new(),
+        ] {
+            let event = press_event(Some("r1"), "u1", "q", &data);
+            assert!(press(&rig, &u1, &event).await.is_none(), "{data:?}");
+        }
+        let mut plain = press_event(Some("r1"), "u1", "q", "x");
+        plain.callback = None;
+        assert!(press(&rig, &u1, &plain).await.is_none());
+        assert!(answers(&rig).is_empty(), "ignored events are not answered");
+        assert!(still_waiting(&mut answer));
+        assert_eq!(rig.requests.pending(), 1);
+    }
+
+    #[tokio::test]
+    async fn approval_buttons_resolve_through_the_gate() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let call = terminal("rm -rf build");
+        let asked = ask(&gate(&rig, "7", &u1), call.clone());
+        pending(&rig, 1).await;
+        sent(&rig, 1).await;
+        let id = rig.stub.approvals.lock().unwrap()[0].clone();
+        assert_eq!(id.len(), 36, "the prompt is tied to the request id");
+        until("the prompt's message id is registered", || {
+            rig.requests.registered_message(&id).is_some()
+        })
+        .await;
+        assert_eq!(rig.requests.registered_message(&id).as_deref(), Some("r1"));
+
+        let data = callback_data(Choice::Session, &id).expect("fits");
+        let done = press(&rig, &u1, &press_event(Some("r1"), "u1", "q1", &data))
+            .await
+            .expect("ours");
+        assert_eq!(done.resolution.count, 1);
+        assert!(done.resolution.text.contains("approved for this session"));
+        assert!(outcome(asked).await);
+        assert_eq!(
+            answers(&rig),
+            [("q1".to_owned(), done.resolution.text.clone())]
+        );
+        assert!(granted(&rig, &u1, &call, &sid));
+        assert!(!granted(&rig, &u1, &call, ALWAYS_SCOPE));
+        assert!(
+            done.resolution.text.chars().count() <= 200,
+            "fits a callback answer"
+        );
+
+        // Deny from the button is a denial, with no reason attached.
+        let gate_two = gate(&rig, "7", &u1);
+        let asked = ask(&gate_two, terminal("rm -rf other"));
+        sent(&rig, 2).await;
+        let id = rig.stub.approvals.lock().unwrap()[1].clone();
+        until("the second message id is registered", || {
+            rig.requests.registered_message(&id).is_some()
+        })
+        .await;
+        let data = callback_data(Choice::Deny, &id).expect("fits");
+        let denied = press(&rig, &u1, &press_event(Some("r2"), "u1", "q2", &data))
+            .await
+            .expect("ours");
+        assert_eq!(denied.resolution.text, "❌ Command denied.");
+        assert!(!outcome(asked).await);
+        assert_eq!(gate_two.denial_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn approval_ack_failure_keeps_the_resolution() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let asked = ask(&gate(&rig, "7", &u1), terminal("rm -rf build"));
+        sent(&rig, 1).await;
+        let id = rig.stub.approvals.lock().unwrap()[0].clone();
+        until("the message id is registered", || {
+            rig.requests.registered_message(&id).is_some()
+        })
+        .await;
+        rig.stub.fail_answer.store(true, Ordering::SeqCst);
+
+        let data = callback_data(Choice::Once, &id).expect("fits");
+        let event = press_event(Some("r1"), "u1", "q1", &data);
+        let done = press(&rig, &u1, &event).await.expect("ours");
+        assert_eq!(done.resolution.count, 1, "resolved before the answer");
+        let failure = done.acknowledged.expect_err("the answer was refused");
+        assert!(failure.contains("query is too old"), "{failure}");
+        assert!(outcome(asked).await, "the approval stands");
+
+        // Retrying the button cannot run the call again, and is answered
+        // once more with the expiry text.
+        let replay = press(&rig, &u1, &event).await.expect("ours");
+        assert_eq!(replay.resolution.count, 0);
+        assert_eq!(answers(&rig).len(), 2);
+        assert_eq!(answers(&rig)[1].1, EXPIRED_BUTTON_TEXT);
         assert_eq!(rig.requests.pending(), 0);
     }
 }

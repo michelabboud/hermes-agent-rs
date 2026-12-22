@@ -62,6 +62,8 @@ const KIND_TEXT: &str = "text";
 const KIND_EDIT: &str = "edit";
 const KIND_MEDIA: &str = "media";
 const KIND_VOICE: &str = "voice";
+const KIND_APPROVAL: &str = "approval";
+const KIND_DOCUMENT: &str = "document";
 
 const STATE_DELIVERED: &str = "delivered";
 const STATE_FAILED: &str = "failed";
@@ -93,6 +95,11 @@ pub enum Part {
     Edit(String, String),
     /// A media or voice message; the flag is `true` for voice.
     Media(MediaMessage, bool),
+    /// An approval prompt: `(text, request_id)`. Platforms with action
+    /// controls tie them to the request id; the rest send the text.
+    Approval(String, String),
+    /// A file sent as a document, never as a photo, video or voice note.
+    Document(MediaMessage),
 }
 
 /// Durable, at-most-once outbound delivery over the adapter registry.
@@ -113,6 +120,8 @@ enum Call {
         content: String,
     },
     Media(MediaMessage, bool),
+    Approval(OutboundMessage, String),
+    Document(MediaMessage),
 }
 
 impl Call {
@@ -123,6 +132,8 @@ impl Call {
             Self::Edit { .. } => KIND_EDIT,
             Self::Media(_, false) => KIND_MEDIA,
             Self::Media(_, true) => KIND_VOICE,
+            Self::Approval(..) => KIND_APPROVAL,
+            Self::Document(_) => KIND_DOCUMENT,
         }
     }
 
@@ -130,7 +141,8 @@ impl Call {
         match self {
             Self::Text(msg) => msg.reply_to.as_deref(),
             Self::Edit { .. } => None,
-            Self::Media(msg, _) => msg.reply_to.as_deref(),
+            Self::Media(msg, _) | Self::Document(msg) => msg.reply_to.as_deref(),
+            Self::Approval(msg, _) => msg.reply_to.as_deref(),
         }
     }
 
@@ -141,6 +153,8 @@ impl Call {
             Self::Edit { .. } => "edit_message",
             Self::Media(_, false) => "send_media",
             Self::Media(_, true) => "send_voice",
+            Self::Approval(..) => "send",
+            Self::Document(_) => "send_document",
         }
     }
 }
@@ -286,7 +300,7 @@ impl Outbox {
             route,
             &obligation,
             None,
-            Part::Text(text.to_owned()),
+            Part::Approval(text.to_owned(), request.to_owned()),
         )
         .await
     }
@@ -410,6 +424,20 @@ fn into_call(route: &Route, anchor: Option<String>, part: Part) -> Call {
             }
             Call::Media(msg, voice)
         }
+        Part::Approval(text, id) => Call::Approval(
+            OutboundMessage {
+                chat_id: route.chat.clone(),
+                text,
+                reply_to: anchor,
+            },
+            id,
+        ),
+        Part::Document(mut msg) => {
+            if anchor.is_some() {
+                msg.reply_to = anchor;
+            }
+            Call::Document(msg)
+        }
     }
 }
 
@@ -422,9 +450,9 @@ fn refuse_unsupported(
 ) -> Result<(), String> {
     let caps = adapter.capabilities();
     let supported = match call {
-        Call::Text(_) => caps.text_send,
+        Call::Text(_) | Call::Approval(..) => caps.text_send,
         Call::Edit { .. } => caps.edit_message,
-        Call::Media(_, false) => caps.media_send,
+        Call::Media(_, false) | Call::Document(_) => caps.media_send,
         Call::Media(_, true) => caps.voice_send,
     };
     if supported {
@@ -451,6 +479,8 @@ async fn provider_call(
             content,
         } => adapter.edit_message(chat_id, message_id, content).await,
         Call::Media(msg, voice) => adapter.media_to(route, msg, *voice).await,
+        Call::Approval(msg, id) => adapter.approval_to(route, msg, id).await,
+        Call::Document(msg) => adapter.document_to(route, msg).await,
     }
 }
 
@@ -537,6 +567,8 @@ mod tests {
         text: String,
         bytes: Option<Vec<u8>>,
         file_name: Option<String>,
+        /// Request id an approval prompt was tied to.
+        request: Option<String>,
         /// Durable state of the obligation at the moment of the call.
         state: Option<String>,
     }
@@ -627,6 +659,43 @@ mod tests {
                 verb: "edit_message",
                 reply_to: Some(message_id.to_owned()),
                 text: content.to_owned(),
+                ..Seen::default()
+            });
+            let n = self.calls().len();
+            self.answer(step, format!("r{n}")).await
+        }
+        async fn approval_to(
+            &self,
+            route: &Route,
+            msg: &OutboundMessage,
+            id: &str,
+        ) -> Result<ReceiptId, AdapterError> {
+            let step = self.record(Seen {
+                verb: "approval_to",
+                thread: route.thread.clone(),
+                reply_to: msg.reply_to.clone(),
+                text: msg.text.clone(),
+                request: Some(id.to_owned()),
+                ..Seen::default()
+            });
+            let n = self.calls().len();
+            self.answer(step, format!("r{n}")).await
+        }
+        async fn document_to(
+            &self,
+            route: &Route,
+            msg: &MediaMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            let bytes = match &msg.source {
+                MediaSource::Bytes(bytes) => Some(bytes.clone()),
+                _ => None,
+            };
+            let step = self.record(Seen {
+                verb: "document_to",
+                thread: route.thread.clone(),
+                reply_to: msg.reply_to.clone(),
+                bytes,
+                file_name: msg.file_name.clone(),
                 ..Seen::default()
             });
             let n = self.calls().len();
@@ -831,6 +900,96 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state_of(&rig, "approval:req4"), None);
+    }
+
+    #[tokio::test]
+    async fn delivery_approval_and_document_use_their_own_verbs() {
+        let full = rig(small_limits(None), all_caps(), &[]);
+        let route = event(Some("7")).route;
+        expect_ids(&full, &["a1", "d1"]);
+        let receipt = full
+            .outbox
+            .send(
+                PLATFORM,
+                &route,
+                "a1",
+                Some("m1".to_owned()),
+                Part::Approval("approve?".to_owned(), "req1".to_owned()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt, "r1");
+        let file = MediaMessage {
+            chat_id: "-8".to_owned(),
+            source: MediaSource::Bytes(b"report".to_vec()),
+            caption: None,
+            file_name: Some("report.pdf".to_owned()),
+            reply_to: None,
+        };
+        let receipt = full
+            .outbox
+            .send(PLATFORM, &route, "d1", None, Part::Document(file))
+            .await
+            .unwrap();
+        assert_eq!(receipt, "r2");
+
+        let calls = full.stub.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].verb, "approval_to");
+        assert_eq!(calls[0].request.as_deref(), Some("req1"));
+        assert_eq!(calls[0].text, "approve?");
+        assert_eq!(calls[0].thread.as_deref(), Some("7"));
+        assert_eq!(calls[0].reply_to.as_deref(), Some("m1"));
+        assert_eq!(calls[1].verb, "document_to");
+        assert_eq!(calls[1].thread.as_deref(), Some("7"));
+        assert_eq!(calls[1].bytes.as_deref(), Some(b"report".as_slice()));
+        assert_eq!(calls[1].file_name.as_deref(), Some("report.pdf"));
+        for call in &calls {
+            assert_eq!(
+                call.state.as_deref(),
+                Some("sending"),
+                "both reserve through the same ledger first"
+            );
+        }
+
+        // A replay answers from the durable row; nothing is resent.
+        let again = full
+            .outbox
+            .send(
+                PLATFORM,
+                &route,
+                "a1",
+                None,
+                Part::Approval("approve?".to_owned(), "req1".to_owned()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, "r1");
+        assert_eq!(full.stub.calls().len(), 2);
+
+        // Without media support a document is refused before any
+        // obligation is reserved, so its id stays usable elsewhere.
+        let text_only = rig(small_limits(None), AdapterCapabilities::text_only(), &[]);
+        let refused = text_only
+            .outbox
+            .send(
+                PLATFORM,
+                &route,
+                "d2",
+                None,
+                Part::Document(MediaMessage {
+                    chat_id: "-8".to_owned(),
+                    source: MediaSource::Bytes(b"x".to_vec()),
+                    caption: None,
+                    file_name: None,
+                    reply_to: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("send_document"), "{refused}");
+        assert_eq!(state_of(&text_only, "d2"), None);
+        assert!(text_only.stub.calls().is_empty());
     }
 
     #[tokio::test]

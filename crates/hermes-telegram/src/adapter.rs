@@ -217,6 +217,84 @@ fn thread_for_typing(thread: Option<&str>) -> Result<Option<i64>, AdapterError> 
     parse_thread_id(thread)
 }
 
+/// Longest `callback_data` the Bot API accepts, in bytes.
+const MAX_CALLBACK_DATA_BYTES: usize = 64;
+
+/// First field of every approval button's `callback_data`. The
+/// daemon's approval decoder owns the same `ea:<choice>:<id>` format.
+const APPROVAL_CALLBACK_PREFIX: &str = "ea";
+
+/// The approval buttons in display order: label, then the `choice`
+/// field of `callback_data`. Once, for this session, always, or deny.
+const APPROVAL_BUTTONS: [(&str, &str); 4] = [
+    ("✅ Once", "once"),
+    ("✅ Session", "session"),
+    ("✅ Always", "always"),
+    ("❌ Deny", "deny"),
+];
+
+/// Buttons per keyboard row.
+const APPROVAL_BUTTONS_PER_ROW: usize = 2;
+
+/// The `reply_markup` of an approval prompt for request `id`: four
+/// inline buttons whose `callback_data` is `ea:<choice>:<id>`, two per
+/// row.
+///
+/// The id must be nonempty ASCII letters, digits, `-` or `_`, so that
+/// it cannot add a field to the action, and every action must fit the
+/// Bot API's 64 bytes; otherwise the prompt is refused before any
+/// request is made, never sent with buttons that cannot decode or that
+/// Telegram would reject.
+fn approval_keyboard(id: &str) -> Result<Value, AdapterError> {
+    let plain = !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !plain {
+        return Err(malformed(
+            "approval request id must be nonempty ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    let mut buttons = Vec::with_capacity(APPROVAL_BUTTONS.len());
+    for (label, choice) in APPROVAL_BUTTONS {
+        let data = format!("{APPROVAL_CALLBACK_PREFIX}:{choice}:{id}");
+        if data.len() > MAX_CALLBACK_DATA_BYTES {
+            return Err(malformed(
+                "approval request id is too long for callback_data",
+            ));
+        }
+        buttons.push(json!({ "text": label, "callback_data": data }));
+    }
+    let rows: Vec<&[Value]> = buttons.chunks(APPROVAL_BUTTONS_PER_ROW).collect();
+    Ok(json!({ "inline_keyboard": rows }))
+}
+
+/// The `sendMessage` body for `msg` in `thread_id`, with `reply_markup`
+/// when given. Every text send builds its body here, so an approval
+/// prompt lands in the same chat, reply target and topic as any other.
+fn text_payload(
+    msg: &OutboundMessage,
+    thread_id: Option<i64>,
+    reply_markup: Option<Value>,
+) -> Result<Value, AdapterError> {
+    let chat = chat_id_json(&msg.chat_id)?;
+    let reply_to = parse_reply_to(msg.reply_to.as_deref())?;
+    let mut payload = json!({
+        "chat_id": chat,
+        "text": msg.text,
+    });
+    if let Some(reply_to) = reply_to {
+        payload["reply_to_message_id"] = json!(reply_to);
+    }
+    if let Some(thread_id) = thread_id {
+        payload["message_thread_id"] = json!(thread_id);
+    }
+    if let Some(reply_markup) = reply_markup {
+        payload["reply_markup"] = reply_markup;
+    }
+    Ok(payload)
+}
+
 /// Refuse a route whose chat disagrees with the message chat (or is
 /// empty or not a valid chat reference) before any request is made.
 fn ensure_route_chat(route_chat: &str, chat_id: &str) -> Result<(), AdapterError> {
@@ -1250,6 +1328,17 @@ impl TelegramAdapter {
         msg: &OutboundMessage,
         thread_id: Option<i64>,
     ) -> Result<ReceiptId, AdapterError> {
+        self.send_text_inner(msg, thread_id, None).await
+    }
+
+    /// One `sendMessage`, with an inline keyboard when `reply_markup`
+    /// is given. Callers hold the per-chat lock.
+    async fn send_text_inner(
+        &self,
+        msg: &OutboundMessage,
+        thread_id: Option<i64>,
+        reply_markup: Option<Value>,
+    ) -> Result<ReceiptId, AdapterError> {
         if msg.text.is_empty() {
             return Err(AdapterError::Platform {
                 platform: PLATFORM.to_owned(),
@@ -1264,19 +1353,7 @@ impl TelegramAdapter {
                 ),
             });
         }
-        let chat = chat_id_json(&msg.chat_id)?;
-        let reply_to = parse_reply_to(msg.reply_to.as_deref())?;
-        let mut payload = json!({
-            "chat_id": chat,
-            "text": msg.text,
-        });
-        if let Some(reply_to) = reply_to {
-            payload["reply_to_message_id"] = json!(reply_to);
-        }
-        if let Some(thread_id) = thread_id {
-            payload["message_thread_id"] = json!(thread_id);
-        }
-
+        let payload = text_payload(msg, thread_id, reply_markup)?;
         let result = self.call_with_flood("sendMessage", payload).await?;
         receipt_from_send_result(&result)
     }
@@ -1409,6 +1486,25 @@ impl PlatformAdapter for TelegramAdapter {
         let lock = self.chat_lock(&route.chat).await;
         let _guard = lock.lock().await;
         self.send_inner(msg, thread_id).await
+    }
+
+    /// Send an approval prompt to `route` with Once, Session, Always and
+    /// Deny buttons for request `id`, in the route's topic and under
+    /// exactly one per-chat lock. The keyboard is built, and the id
+    /// checked, before any request is made.
+    async fn approval_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+        id: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        ensure_route_chat(&route.chat, &msg.chat_id)?;
+        let thread_id = thread_for_send(route.thread.as_deref())?;
+        let keyboard = approval_keyboard(id)?;
+        let lock = self.chat_lock(&route.chat).await;
+        let _guard = lock.lock().await;
+        self.send_text_inner(msg, thread_id, Some(keyboard)).await
     }
 
     /// Send media or voice to `route` with its topic, under exactly
@@ -2293,6 +2389,100 @@ mod tests {
             .expect("open");
         assert_eq!(msg.chat_id, "-100123");
         assert!(submitter.await.expect("joins").expect("accepted"));
+    }
+
+    const APPROVAL_ID: &str = "0b9f3d52-7c1e-4a58-9d2e-1f6a8b3c4d5e";
+
+    /// Every button of `markup`, in order.
+    fn keyboard_buttons(markup: &Value) -> Vec<&Value> {
+        markup["inline_keyboard"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .flat_map(|row| row.as_array().expect("row").iter())
+            .collect()
+    }
+
+    #[test]
+    fn approval_buttons() {
+        let markup = approval_keyboard(APPROVAL_ID).expect("a uuid request id fits");
+        let buttons = keyboard_buttons(&markup);
+        assert_eq!(buttons.len(), 4, "once, session, always and deny");
+
+        let data: Vec<&str> = buttons
+            .iter()
+            .map(|b| b["callback_data"].as_str().expect("callback_data"))
+            .collect();
+        assert_eq!(
+            data,
+            [
+                format!("ea:once:{APPROVAL_ID}"),
+                format!("ea:session:{APPROVAL_ID}"),
+                format!("ea:always:{APPROVAL_ID}"),
+                format!("ea:deny:{APPROVAL_ID}"),
+            ]
+        );
+        let unique: std::collections::HashSet<&str> = data.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "four unique actions");
+        for action in &data {
+            assert!(
+                action.len() <= MAX_CALLBACK_DATA_BYTES,
+                "{action} is over the Bot API's 64 bytes"
+            );
+        }
+        let labels: std::collections::HashSet<&str> = buttons
+            .iter()
+            .map(|b| b["text"].as_str().expect("label"))
+            .collect();
+        assert_eq!(labels.len(), 4, "four distinct labels");
+        assert!(labels.iter().all(|label| !label.trim().is_empty()));
+        for button in &buttons {
+            assert_eq!(
+                button.as_object().expect("button").len(),
+                2,
+                "only text and callback_data"
+            );
+        }
+
+        // The longest id that still fits every action, and one over.
+        let longest = "a".repeat(MAX_CALLBACK_DATA_BYTES - "ea:session:".len());
+        let fitted = approval_keyboard(&longest).expect("fits exactly");
+        assert!(
+            keyboard_buttons(&fitted).iter().all(|b| b["callback_data"]
+                .as_str()
+                .expect("data")
+                .len()
+                <= 64)
+        );
+        assert!(approval_keyboard(&format!("{longest}a")).is_err());
+
+        // An id that could not decode back to itself is refused before
+        // any request: empty, a separator, whitespace, non-ASCII.
+        for bad in ["", "a:b", "a b", "a\nb", "idé"] {
+            assert!(approval_keyboard(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn approval_payload_carries_topic_and_keyboard() {
+        let msg = OutboundMessage {
+            chat_id: "-100123".to_owned(),
+            text: "run it?".to_owned(),
+            reply_to: None,
+        };
+        let markup = approval_keyboard(APPROVAL_ID).expect("keyboard");
+        let thread = thread_for_send(Some("7")).expect("topic");
+        let payload = text_payload(&msg, thread, Some(markup.clone())).expect("payload");
+        assert_eq!(payload["message_thread_id"], json!(7));
+        assert_eq!(payload["reply_markup"], markup);
+        assert_eq!(payload["text"], json!("run it?"));
+
+        // General is omitted exactly as for any other send, and a plain
+        // send carries no markup at all.
+        let general = thread_for_send(Some("1")).expect("general");
+        let payload = text_payload(&msg, general, None).expect("payload");
+        assert!(payload.get("message_thread_id").is_none());
+        assert!(payload.get("reply_markup").is_none());
     }
 
     #[test]
