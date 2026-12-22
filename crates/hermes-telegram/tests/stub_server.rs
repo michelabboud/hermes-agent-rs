@@ -31,7 +31,17 @@ struct StubState {
     received_texts: tokio::sync::Mutex<Vec<String>>,
     /// First `getUpdates` response payload; later calls return empty.
     first_updates: tokio::sync::Mutex<Option<Value>>,
+    /// Provider-side update queue: every `getUpdates` answers the
+    /// updates whose `update_id` is at or past the requested offset,
+    /// so an unadvanced offset redelivers exactly like Telegram.
+    queued_updates: tokio::sync::Mutex<Vec<Value>>,
+    /// `offset` of every `getUpdates` request, in arrival order.
+    requested_offsets: tokio::sync::Mutex<Vec<i64>>,
 }
+
+/// Simulated long-poll latency for an empty `getUpdates` answer, so
+/// an idle poller does not spin against the stub.
+const EMPTY_POLL_DELAY: Duration = Duration::from_millis(20);
 
 async fn handle_send_message(
     State(state): State<Arc<StubState>>,
@@ -69,13 +79,28 @@ async fn handle_send_message(
     }))
 }
 
-async fn handle_get_updates(State(state): State<Arc<StubState>>) -> Json<Value> {
+async fn handle_get_updates(
+    State(state): State<Arc<StubState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     state.poll_calls.fetch_add(1, Ordering::SeqCst);
-    let first = state.first_updates.lock().await.take();
-    match first {
-        Some(updates) => Json(json!({"ok": true, "result": updates})),
-        None => Json(json!({"ok": true, "result": []})),
+    let offset = body.get("offset").and_then(Value::as_i64).unwrap_or(0);
+    state.requested_offsets.lock().await.push(offset);
+    if let Some(updates) = state.first_updates.lock().await.take() {
+        return Json(json!({"ok": true, "result": updates}));
     }
+    let pending: Vec<Value> = state
+        .queued_updates
+        .lock()
+        .await
+        .iter()
+        .filter(|u| u.get("update_id").and_then(Value::as_i64).unwrap_or(-1) >= offset)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        tokio::time::sleep(EMPTY_POLL_DELAY).await;
+    }
+    Json(json!({"ok": true, "result": pending}))
 }
 
 async fn spawn_stub(state: Arc<StubState>) -> String {
@@ -288,4 +313,130 @@ async fn webhook_update_flows_into_next_inbound() {
         .await
         .expect_err("bad secret rejected");
     assert!(matches!(err, hermes_gateway::AdapterError::Platform { .. }));
+}
+
+fn dm_update(update_id: i64, text: &str) -> Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id * 10, "date": 1_700_000_000,
+            "chat": {"id": 555, "type": "private"},
+            "from": {"id": 555, "first_name": "Test"},
+            "text": text
+        }
+    })
+}
+
+async fn offsets(state: &StubState) -> Vec<i64> {
+    state.requested_offsets.lock().await.clone()
+}
+
+/// Wait until the stub has seen a `getUpdates` request at `offset`.
+async fn wait_for_offset(state: &StubState, offset: i64) {
+    let reached = tokio::time::timeout(Duration::from_secs(5), async {
+        while !offsets(state).await.contains(&offset) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if reached.is_err() {
+        panic!(
+            "no getUpdates at offset {offset}: {:?}",
+            offsets(state).await
+        );
+    }
+}
+
+#[tokio::test]
+async fn poll_ack_barrier() {
+    let state = Arc::new(StubState::default());
+    *state.queued_updates.lock().await = vec![dm_update(5, "five"), dm_update(6, "six")];
+    let base = spawn_stub(Arc::clone(&state)).await;
+    let adapter = adapter_for(&base);
+    adapter.start_polling();
+
+    let first = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+        .await
+        .expect("event 5 arrives")
+        .expect("adapter open");
+    assert_eq!(first.event_id, "5");
+    assert_eq!(first.msg.text, "five");
+    // Unsettled: the poller must neither advance past 5 nor queue 6.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = offsets(&state).await;
+    assert!(
+        seen.iter().all(|o| *o < 6),
+        "offset advanced past unsettled update 5: {seen:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), adapter.next_event())
+            .await
+            .is_err(),
+        "update 6 must not be queued before 5 settles"
+    );
+
+    // Negative settlement: the same offset is re-requested and 5 is
+    // delivered again, never skipped.
+    let before_retry = offsets(&state).await;
+    adapter.settled("5", false).await;
+    let retried = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+        .await
+        .expect("event 5 redelivered after rejection")
+        .expect("adapter open");
+    assert_eq!(retried.event_id, "5");
+    let after_retry = offsets(&state).await;
+    assert!(
+        after_retry.len() > before_retry.len(),
+        "rejection must re-request getUpdates: {after_retry:?}"
+    );
+    assert_eq!(
+        after_retry.last(),
+        before_retry.first(),
+        "retry must reuse the unadvanced offset: {after_retry:?}"
+    );
+    assert!(after_retry.iter().all(|o| *o < 6), "{after_retry:?}");
+
+    // Positive settlement permits 6, in provider order.
+    adapter.settled("5", true).await;
+    let second = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+        .await
+        .expect("event 6 arrives after 5 is accepted")
+        .expect("adapter open");
+    assert_eq!(second.event_id, "6");
+    assert_eq!(second.msg.text, "six");
+    adapter.settled("6", true).await;
+    wait_for_offset(&state, 7).await;
+
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_poll_keeps_event() {
+    let state = Arc::new(StubState::default());
+    let base = spawn_stub(Arc::clone(&state)).await;
+    let adapter = adapter_for(&base);
+    adapter.start_polling();
+
+    // An empty poll is cancelled by its timeout before anything arrives.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), adapter.next_event())
+            .await
+            .is_err(),
+        "no event exists yet"
+    );
+    *state.queued_updates.lock().await = vec![dm_update(11, "late")];
+    let event = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+        .await
+        .expect("the real event is still delivered after a cancelled poll")
+        .expect("adapter open");
+    assert_eq!(event.event_id, "11");
+    assert_eq!(event.msg.text, "late");
+    adapter.settled("11", true).await;
+    wait_for_offset(&state, 12).await;
+
+    adapter.shutdown().await;
+    let after = tokio::time::timeout(Duration::from_secs(2), adapter.next_event())
+        .await
+        .expect("next_event returns after shutdown");
+    assert!(after.is_none(), "closed adapter yields None");
 }
