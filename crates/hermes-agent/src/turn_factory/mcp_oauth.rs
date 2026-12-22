@@ -48,9 +48,12 @@ use serde_json::{Map, Value};
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 pub(crate) mod discovery;
+pub(crate) mod flow;
 pub(crate) mod storage;
 #[allow(unused_imports)]
 pub(crate) use discovery::{OAuthMetadata, discover_oauth};
+#[allow(unused_imports)]
+pub(crate) use flow::McpOAuthFlows;
 
 /// DNS resolution seam for discovery pinning: host name in,
 /// resolved addresses out (error text on failure). Production
@@ -722,6 +725,7 @@ pub(crate) fn token_resource_param(metadata: &OAuthMetadata) -> (&'static str, S
 /// only when all three match the record's own binding —
 /// a changed resource origin, issuer, or client refuses the
 /// old bearer instead of redirecting it.
+#[derive(Clone)]
 pub(crate) struct ServerBinding {
     pub(crate) server_name: String,
     pub(crate) metadata: OAuthMetadata,

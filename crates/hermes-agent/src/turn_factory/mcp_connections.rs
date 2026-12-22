@@ -25,16 +25,29 @@
 //! reference would cycle and keep the registry alive. Dispatch
 //! only runs while the registry lives, so the per-call upgrade
 //! succeeds on every tool path.
+//!
+//! `authorize` (D5a) starts the shared [`McpOAuthFlows`]
+//! service for each named server and settles every target at
+//! `initiated` with its `connect_url` (detached mode: the
+//! model shows the user the URL; the callback lands on the
+//! dashboard route, D5b). A server that cannot start settles
+//! `failed` with the reason as its detail, never failing the
+//! whole call. The backend registers itself as the service's
+//! reconnect hook for this profile: after a callback stores
+//! tokens, the hook rediscovers just that server through the
+//! registry with the stored bearer attached, and the new
+//! tool names ride the flow snapshot back to C5/B3.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use hermes_contracts::{ToolCall, ToolRegistry as _};
-use hermes_tools::{HermesToolRegistry, LocalMcpConnections};
+use hermes_tools::{HermesToolRegistry, LocalMcpConnections, McpHttpAuth};
 use serde_json::{Map, Value, json};
 
+use super::mcp_oauth::{McpOAuthFlows, ProfileMcpHttpAuth, ServerBinding, system_host_resolver};
 use super::{
     ProfileConfigValues, ProfileSecrets, mcp_notice_text, mcp_server_configs,
     profile_config_values_at, profile_config_values_with_secrets_at,
@@ -62,13 +75,15 @@ const LAZY_PROXY_RAW_NAME: &str = "call";
 
 /// One profile's local MCP backend: its config home, the secret
 /// view its merged config resolves through (when given), the
-/// scoped registry its enabled servers join, and the optional
-/// interactive approval hook.
+/// scoped registry its enabled servers join, the optional
+/// interactive approval hook, and the shared OAuth flow
+/// service (bound by the builder, or lazily built here).
 pub(crate) struct ProfileMcpBackend {
     profile_home: PathBuf,
     secrets: Option<ProfileSecrets>,
     registry: Weak<HermesToolRegistry>,
     approval: Option<McpApprovalHook>,
+    oauth_flows: Mutex<Option<Arc<McpOAuthFlows>>>,
 }
 
 impl ProfileMcpBackend {
@@ -83,7 +98,71 @@ impl ProfileMcpBackend {
             secrets,
             registry,
             approval,
+            oauth_flows: Mutex::new(None),
         }
+    }
+
+    /// Bind the shared OAuth flow service (the builder passes
+    /// the one instance the dashboard also serves, D5b) and
+    /// register this backend as its reconnect hook for this
+    /// profile. Staged: the builder binding lands with the
+    /// D5b dashboard wiring; until then the tests are the
+    /// callers and the lazy backend-local service serves.
+    #[allow(dead_code)]
+    pub(crate) fn bind_oauth_flows(self: &Arc<Self>, flows: Arc<McpOAuthFlows>) {
+        self.register_reconnect_hook(&flows);
+        *self.oauth_flows.lock().expect("oauth flows lock poisoned") = Some(flows);
+    }
+
+    /// The bound flow service, or a backend-local one built
+    /// on first use (production wire, system DNS). The
+    /// builder-bound instance is the sharing seam with the
+    /// dashboard; the lazy one keeps `authorize` working
+    /// until that binding lands.
+    fn oauth_flows(&self) -> Arc<McpOAuthFlows> {
+        let mut slot = self.oauth_flows.lock().expect("oauth flows lock poisoned");
+        if let Some(flows) = &*slot {
+            return Arc::clone(flows);
+        }
+        let flows = Arc::new(McpOAuthFlows::new(
+            Arc::new(hermes_media::ReqwestTransport::new()),
+            system_host_resolver(),
+        ));
+        self.register_reconnect_hook(&flows);
+        *slot = Some(Arc::clone(&flows));
+        flows
+    }
+
+    /// Register this backend's post-authorization reconnect
+    /// on `flows` for this profile: rediscover just the
+    /// authorized server through the registry, bearer
+    /// attached from the D4b store.
+    fn register_reconnect_hook(&self, flows: &Arc<McpOAuthFlows>) {
+        let registry = self.registry.clone();
+        let secrets = self.secrets.clone();
+        let hook_flows = Arc::clone(flows);
+        flows.set_reconnect_hook(
+            self.profile_home.clone(),
+            Arc::new(move |profile, server_name, binding| {
+                let registry = registry.clone();
+                let secrets = secrets.clone();
+                let flows = Arc::clone(&hook_flows);
+                Box::pin(async move {
+                    let registry = registry
+                        .upgrade()
+                        .ok_or_else(|| "MCP registry is gone; cannot rediscover".to_string())?;
+                    reconnect_oauth_target(
+                        &registry,
+                        &flows,
+                        &profile,
+                        &secrets,
+                        &server_name,
+                        &binding,
+                    )
+                    .await
+                })
+            }),
+        );
     }
 
     /// This profile's config values through the snapshot-aware
@@ -223,14 +302,46 @@ impl LocalMcpConnections for ProfileMcpBackend {
     async fn authorize(&self, names: &[String]) -> Result<Value, String> {
         let values = self.profile_values();
         Self::validate_names("authorize", names, values.as_ref())?;
-        // Until D5 installs MCP OAuth, authorize answers the
-        // named unavailable result — the same shape C3's
-        // temporary backend error used on this path.
-        Err(format!(
-            "MCP server(s) {}: 'authorize' is not available in this session: \
-             MCP OAuth authorization is not installed yet.",
-            names.join(", ")
-        ))
+        if names.is_empty() {
+            return Ok(Self::settled(Vec::new()));
+        }
+        // Detached authorize (upstream `_start_oauth`): mint
+        // each server's authorization URL and settle it at
+        // `initiated` carrying `connect_url` — no approval
+        // step (the row's verb is the consent; the URL hands
+        // the user the IdP's own consent screen). Completion
+        // arrives on the dashboard callback (D5b); tokens
+        // then publish through the flow service and this
+        // backend's reconnect hook rediscovers the server.
+        // A server that cannot start settles `failed` with
+        // the reason as detail — authorization never reopens
+        // consent on its own, and one bad target never fails
+        // the whole call.
+        let flows = self.oauth_flows();
+        let mut targets = Vec::with_capacity(names.len());
+        for name in names {
+            targets.push(match flows.start(&self.profile_home, name, "").await {
+                Ok(snapshot) => json!({
+                    "name": name,
+                    "kind": "mcp",
+                    "action": "authorize",
+                    "state": "initiated",
+                    "detail": "",
+                    "tools": [],
+                    "connect_url": snapshot.get("authorization_url").cloned().unwrap_or(Value::Null),
+                    "flow_id": snapshot.get("flow_id").cloned().unwrap_or(Value::Null),
+                }),
+                Err(error) => json!({
+                    "name": name,
+                    "kind": "mcp",
+                    "action": "authorize",
+                    "state": "failed",
+                    "detail": error,
+                    "tools": [],
+                }),
+            });
+        }
+        Ok(Self::settled(targets))
     }
 }
 
@@ -316,15 +427,69 @@ fn write_enabled_under_lock(
         .map_err(|error| error.to_string())
 }
 
+/// Post-authorization reconnect (D5a): rediscover just the
+/// authorized server through the registry with the stored
+/// bearer attached, returning its tool names. A discovery
+/// failure surfaces as the hook error (the flow keeps its
+/// authorization and reports `discovery_error`; a later
+/// enable/authorize retry re-discovers without new consent).
+async fn reconnect_oauth_target(
+    registry: &Arc<HermesToolRegistry>,
+    flows: &Arc<McpOAuthFlows>,
+    profile_home: &Path,
+    secrets: &Option<ProfileSecrets>,
+    server: &str,
+    binding: &ServerBinding,
+) -> Result<Vec<String>, String> {
+    let auth: Arc<dyn McpHttpAuth> = Arc::new(ProfileMcpHttpAuth::with_resolver(
+        profile_home.to_path_buf(),
+        vec![binding.clone()],
+        flows.http_transport(),
+        flows.host_resolver(),
+    ));
+    let values = match secrets {
+        Some(secrets) => profile_config_values_with_secrets_at(profile_home, secrets),
+        None => profile_config_values_at(profile_home),
+    };
+    let mut configs = mcp_server_configs(values.as_ref().map(|values| &values.merged));
+    let target = discover_target_with_auth(registry, &mut configs, server, Some(auth)).await;
+    if let Some(error) = target.get("discovery_error").and_then(Value::as_str) {
+        return Err(error.to_owned());
+    }
+    Ok(target
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Register one newly enabled server (idempotently) and discover
 /// it through its admitted proxy, as one settled target row. A
 /// registration or discovery failure keeps the committed config
 /// and reports `connected` with the reason as `discovery_error`
-/// and no tools, so a later proxy call retries discovery.
+/// and no tools, so a later proxy call retries discovery. With
+/// `auth` (the D5a reconnect), a fresh registration carries
+/// the OAuth bearer source; an already-registered proxy keeps
+/// its existing client.
 async fn discover_target(
     registry: &Arc<HermesToolRegistry>,
     configs: &mut [hermes_tools::McpServerConfig],
     name: &str,
+) -> Value {
+    discover_target_with_auth(registry, configs, name, None).await
+}
+
+async fn discover_target_with_auth(
+    registry: &Arc<HermesToolRegistry>,
+    configs: &mut [hermes_tools::McpServerConfig],
+    name: &str,
+    auth: Option<Arc<dyn McpHttpAuth>>,
 ) -> Value {
     let mut target = json!({
         "name": name,
@@ -344,11 +509,17 @@ async fn discover_target(
         return target;
     };
     let placeholder = hermes_tools::mcp_prefixed_tool_name(&config.name, LAZY_PROXY_RAW_NAME);
-    if registry.describe(&placeholder).is_none()
-        && let Err(error) = registry.register_mcp_tools(vec![config.clone()])
-    {
-        target["discovery_error"] = json!(error.to_string());
-        return target;
+    if registry.describe(&placeholder).is_none() {
+        let outcome = match &auth {
+            Some(auth) => {
+                registry.register_mcp_tools_with_http_auth(vec![config.clone()], Arc::clone(auth))
+            }
+            None => registry.register_mcp_tools(vec![config.clone()]),
+        };
+        if let Err(error) = outcome {
+            target["discovery_error"] = json!(error.to_string());
+            return target;
+        }
     }
     let envelope = match registry
         .dispatch(ToolCall {
@@ -398,11 +569,17 @@ async fn discover_target(
 mod tests {
     use std::sync::Arc;
 
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+
     use hermes_contracts::{ToolCall, ToolRegistry as _};
+    use hermes_media::transport::PinnedResolutions;
+    use hermes_media::{HttpRequest, HttpResponse, HttpTransport};
     use hermes_tools::{HermesToolRegistry, LocalMcpConnections};
     use serde_json::{Value, json};
 
     use super::ProfileMcpBackend;
+    use crate::turn_factory::mcp_oauth::{HostResolver, McpOAuthFlows};
 
     /// Minimal fake MCP stdio server (NDJSON framing): initialize,
     /// tools/list with one `echo` tool, and tools/call echoing the
@@ -581,8 +758,111 @@ while True:
         assert_eq!(after, before, "unknown enable must not write config bytes");
     }
 
+    /// Fake IdP metadata transport for authorize tests:
+    /// protected-resource + authorization-server documents by
+    /// exact URL, 404 elsewhere (authorize never reaches the
+    /// token endpoint).
+    struct FakeMetadataTransport {
+        routes: HashMap<String, HttpResponse>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for FakeMetadataTransport {
+        async fn execute(&self, req: &HttpRequest) -> hermes_media::Result<HttpResponse> {
+            Ok(self
+                .routes
+                .get(&req.url)
+                .cloned()
+                .unwrap_or_else(|| HttpResponse {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&json!({"error": "not_found"})).unwrap(),
+                }))
+        }
+
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            _resolutions: PinnedResolutions,
+        ) -> hermes_media::Result<HttpResponse> {
+            self.execute(req).await
+        }
+    }
+
+    fn metadata_response(body: Value) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+
+    fn public_resolver() -> Arc<HostResolver> {
+        Arc::new(|_host: String| {
+            Box::pin(async move { Ok(vec!["93.184.216.34".parse::<IpAddr>().unwrap()]) })
+        })
+    }
+
     #[tokio::test]
-    async fn authorize_mcp_returns_named_unavailable_until_d5() {
+    async fn authorize_mcp_starts_oauth_flow_and_returns_connect_url() {
+        let profile = tempfile::tempdir().expect("profile tempdir");
+        std::fs::write(
+            profile.path().join("config.yaml"),
+            "mcp_servers:\n  fake:\n    url: https://mcp.example.com/mcp\n    auth: oauth\n    oauth:\n      client_id: test-client\n      redirect_port: 8765\n",
+        )
+        .expect("write oauth profile config");
+        let mut routes = HashMap::new();
+        routes.insert(
+            "https://mcp.example.com/.well-known/oauth-protected-resource/mcp".to_owned(),
+            metadata_response(json!({
+                "resource": "https://mcp.example.com/mcp",
+                "authorization_servers": ["https://auth.example.com"],
+                "scopes_supported": ["tools:read"],
+            })),
+        );
+        routes.insert(
+            "https://auth.example.com/.well-known/oauth-authorization-server".to_owned(),
+            metadata_response(json!({
+                "issuer": "https://auth.example.com",
+                "authorization_endpoint": "https://auth.example.com/authorize",
+                "token_endpoint": "https://auth.example.com/token",
+                "scopes_supported": ["tools:read"],
+            })),
+        );
+        let http: Arc<dyn HttpTransport> = Arc::new(FakeMetadataTransport { routes });
+        let flows = Arc::new(McpOAuthFlows::new(http, public_resolver()));
+
+        let registry = Arc::new(HermesToolRegistry::new());
+        let backend = Arc::new(backend_for(profile.path(), &registry));
+        backend.bind_oauth_flows(Arc::clone(&flows));
+        let result = backend
+            .authorize(&["fake".to_string()])
+            .await
+            .expect("authorize starts the flow");
+        assert_eq!(result["status"], json!("settled"), "{result}");
+        let target = &result["targets"][0];
+        assert_eq!(target["name"], json!("fake"), "{result}");
+        assert_eq!(target["action"], json!("authorize"), "{result}");
+        assert_eq!(target["state"], json!("initiated"), "{result}");
+        let connect_url = target["connect_url"].as_str().expect("connect_url present");
+        assert!(
+            connect_url.starts_with("https://auth.example.com/authorize?"),
+            "connect_url: {connect_url}"
+        );
+        assert!(
+            connect_url.contains("code_challenge="),
+            "PKCE challenge in connect_url: {connect_url}"
+        );
+        let flow_id = target["flow_id"].as_str().expect("flow_id present");
+        assert!(!flow_id.is_empty());
+        let status = flows
+            .status(profile.path(), flow_id)
+            .expect("the bound service holds the flow");
+        assert_eq!(status["status"], json!("authorization_required"));
+    }
+
+    #[tokio::test]
+    async fn authorize_stdio_server_settles_failed_without_network() {
         let script_dir = tempfile::tempdir().expect("script tempdir");
         let script = write_fake_script(script_dir.path());
         let profile = tempfile::tempdir().expect("profile tempdir");
@@ -592,13 +872,17 @@ while True:
 
         let registry = Arc::new(HermesToolRegistry::new());
         let backend = backend_for(profile.path(), &registry);
-        let error = backend
+        let result = backend
             .authorize(&["fake".to_string()])
             .await
-            .expect_err("authorize is unavailable until D5");
+            .expect("authorize settles per-target instead of failing the call");
+        assert_eq!(result["status"], json!("settled"), "{result}");
+        let target = &result["targets"][0];
+        assert_eq!(target["state"], json!("failed"), "{result}");
+        let detail = target["detail"].as_str().expect("failure detail");
         assert!(
-            error.contains("'authorize' is not available in this session"),
-            "{error}"
+            detail.contains("stdio"),
+            "detail names the refusal: {detail}"
         );
         let after = std::fs::read(profile.path().join("config.yaml")).expect("read profile config");
         assert_eq!(after, before, "authorize must not write config bytes");
