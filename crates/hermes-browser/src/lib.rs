@@ -48,6 +48,8 @@
 
 #[cfg(feature = "cdp")]
 pub mod cdp_client;
+#[cfg(feature = "cdp")]
+pub mod cdp_session;
 pub mod cua;
 pub mod error;
 pub mod image_meta;
@@ -60,6 +62,8 @@ pub mod vault;
 
 #[cfg(feature = "cdp")]
 pub use cdp_client::{CdpClient, CdpClientError};
+#[cfg(feature = "cdp")]
+pub use cdp_session::{CdpEvent, CdpEventReceiver, CdpSession};
 pub use cua::{
     ALLOWED_MODIFIERS, ActionResult, CaptureMode, ClickParams, CuaAction, CuaChannel, CuaError,
     CuaErrorBody, CuaRequest, CuaResult, ElementInfo, KeyParams, MAX_LINE_BYTES, MouseButton,

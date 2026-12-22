@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::supervisor::CdpEndpoint;
 
 /// Failures of the raw CDP client. No variant carries the endpoint URL.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CdpClientError {
     /// Websocket handshake/connect failed (reason only, no URL).
     #[error("cdp connect failed: {0}")]
@@ -54,9 +54,18 @@ pub enum CdpClientError {
     /// `Page.navigate` reported an `errorText` (e.g. ERR_NAME_NOT_RESOLVED).
     #[error("navigation failed: {0}")]
     NavigationFailed(String),
+    /// A multiplexed call passed its deadline (method name only, never params).
+    #[error("cdp call timed out: {0}")]
+    Timeout(String),
+    /// The multiplexed command queue or pending-request table is full.
+    #[error("cdp command queue saturated")]
+    Saturated,
+    /// The event consumer fell behind; its derived snapshot is invalid.
+    #[error("cdp event consumer lagged; derived snapshot is invalid")]
+    Lagged,
 }
 
-type BoxWs = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type BoxWs = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// A connected raw-CDP session over one browser websocket.
 ///
@@ -328,7 +337,7 @@ fn js_string(s: &str) -> String {
 
 /// Short reason string for transport errors. tungstenite errors do
 /// not contain the URL; keep them single-line.
-fn reason<E: std::fmt::Display>(e: &E) -> String {
+pub(crate) fn reason<E: std::fmt::Display>(e: &E) -> String {
     let text = e.to_string();
     text.lines().next().unwrap_or("unknown").to_owned()
 }
