@@ -6,7 +6,9 @@
 //! time.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use hermes_agent::CancellationToken;
@@ -17,12 +19,15 @@ use hermes_gateway::{Event, FileKind, InboundMessage, MediaMessage, MediaSource}
 use hermes_media::ffmpeg::Ffmpeg;
 use hermes_media::stt_prepare::transcribe_file;
 use hermes_store::messaging::Mailbox;
+use hermes_tools::speech_text::prepare_spoken_text;
 use hermes_tools::text_to_speech::{
     MAX_SPEECH_ATTACHMENTS_PER_TURN, MAX_SPEECH_BYTES_PER_TURN, SpeechAttachment, SpeechSink,
+    TtsToolConfig, text_to_speech_handler,
 };
 use serde_json::Value;
 
 use crate::commands::OperatorAction;
+use crate::commands::settings::{ChatSettings, VoiceMode};
 use crate::delivery::{Outbox, Part};
 use crate::platforms::{Catalog, isolated_secrets};
 use crate::state::RuntimeState;
@@ -581,6 +586,321 @@ pub(crate) async fn echo_voice_transcripts(
     Ok(())
 }
 
+/// Obligation segment between a turn's reply id and an automatic voice
+/// reply index.
+const AUTO_VOICE_SEGMENT: &str = "voice-auto";
+
+/// Durable obligation state of a definitely refused send.
+const AUTO_VOICE_STATE_FAILED: &str = "failed";
+
+/// `voice.auto_tts` under the same truthiness `stt.enabled` uses (plan
+/// 07 S15b): missing or null is false (the shipped default), strings
+/// are true only for 1/true/yes/on.
+pub(crate) fn voice_auto_tts_config_enabled(config: &Value) -> bool {
+    let Some(voice) = config.get("voice").and_then(Value::as_object) else {
+        return false;
+    };
+    let value = voice
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("auto_tts"))
+        .map(|(_, value)| value);
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// Whether automatic voice replies are on for one chat (plan 07
+/// S15b): the per-chat `/voice` choice wins — `off` disables, `on` and
+/// `tts` enable — and a chat that never chose follows
+/// `voice.auto_tts` in the profile config.
+pub(crate) fn voice_auto_tts_enabled(config: &Value, settings: &ChatSettings) -> bool {
+    match settings.voice() {
+        Some(VoiceMode::Off) => false,
+        Some(_) => true,
+        None => voice_auto_tts_config_enabled(config),
+    }
+}
+
+/// The automatic voice reply trigger (plan 07 S15b): only an admitted
+/// voice input, a successful turn, nonempty spoken text and no
+/// explicit media may synthesize a reply. `succeeded` is the turn
+/// outcome the caller already settled; a failed or cancelled turn
+/// never reaches synthesis.
+pub(crate) fn should_auto_voice_reply(
+    enabled: bool,
+    admitted_voice: bool,
+    succeeded: bool,
+    spoken_text: &str,
+    explicit_media: bool,
+) -> bool {
+    enabled
+        && admitted_voice
+        && succeeded
+        && !explicit_media
+        && !prepare_spoken_text(spoken_text).is_empty()
+}
+
+/// How an automatic voice reply attempt ended (plan 07 S15b), so the
+/// worker can decide the final text exactly once: a confirmed caption
+/// suppresses it, a confirmed captionless voice note is followed by
+/// it, a synthesis failure or a definite delivery failure falls back
+/// to it, and an uncertain receipt neither resends media nor
+/// duplicates text — the durable ledger owns that obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoVoiceOutcome {
+    /// The first voice send carried the whole final text as its caption
+    /// and was confirmed; no duplicate text follows.
+    CaptionConfirmed,
+    /// Voice notes were confirmed without a caption (the text did not
+    /// fit); the final text still follows once.
+    VoiceConfirmed,
+    /// Synthesis produced nothing deliverable, or delivery definitely
+    /// failed; the final text follows once.
+    TextFallback,
+    /// A send's outcome is uncertain; nothing is resent or duplicated.
+    Uncertain,
+}
+
+/// The length of `text` in the units an adapter counts: UTF-16 code
+/// units where its limits say so, Unicode scalars otherwise.
+fn caption_units(text: &str, utf16: bool) -> usize {
+    if utf16 {
+        text.encode_utf16().count()
+    } else {
+        text.chars().count()
+    }
+}
+
+/// One private artifact directory for one automatic reply, under the
+/// profile `cache/audio` root `audio_root`; it expires with the turn
+/// (removed by the caller on every path out).
+fn auto_voice_artifact_root(audio_root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(audio_root).map_err(|error| {
+        format!(
+            "automatic voice reply audio root cannot be created: {}",
+            error.kind()
+        )
+    })?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    for _ in 0..16 {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = audio_root.join(format!("auto-reply-{}-{next}-{nanos}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "automatic voice reply artifacts cannot be created: {}",
+                    error.kind()
+                ));
+            }
+        }
+    }
+    Err("automatic voice reply artifacts cannot be created: name collision".to_owned())
+}
+
+/// Remove one expired automatic-reply artifact directory. A removal
+/// failure is reported in fixed words (never a path) because the
+/// directory holds private audio under the profile cache.
+fn remove_auto_voice_root(root: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(root) {
+        eprintln!(
+            "hermes-daemon messaging: automatic voice reply artifacts were not removed: {}",
+            error.kind()
+        );
+    }
+}
+
+/// The durable state of one obligation, read back after a refused
+/// send so the outcome is classified by what the ledger says, not by
+/// error text. `Err` means the state itself could not be read.
+async fn auto_voice_obligation_state(out: &Outbox, obligation: &str) -> Result<Option<String>, ()> {
+    let (mailbox, obligation) = (out.mailbox.clone(), obligation.to_owned());
+    match tokio::task::spawn_blocking(move || mailbox.send_state(&obligation)).await {
+        Ok(Ok(Some((state, _)))) => Ok(Some(state)),
+        Ok(Ok(None)) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// Synthesize one automatic voice reply and deliver it once (plan 07
+/// S15b): `spoken_text` goes through the same `text_to_speech` handler
+/// as a tool call, over `cfg` (the profile's captured TTS config), with
+/// a fresh bounded outbox bound to this event and generation and a
+/// private artifact directory under the profile `cache/audio` that
+/// expires here. No further model call is made. When the whole
+/// `caption_text` fits the adapter's caption limit, the first send
+/// carries it as its caption; a confirmed receipt of that send is
+/// [`AutoVoiceOutcome::CaptionConfirmed`]. Cancellation during
+/// synthesis discards the artifact list before any send, and the
+/// generation is rechecked with it. A definite refusal stops the
+/// attempt for the text fallback; an uncertain receipt stops it too
+/// and is never resent — the plan-01 ledger owns that obligation.
+/// Spoken text, caption text and audio never appear in any error.
+#[allow(clippy::too_many_arguments, reason = "one automatic voice reply")]
+pub(crate) async fn synthesize_and_deliver_auto_voice(
+    out: &Outbox,
+    event: &Event,
+    profile: &str,
+    generation: u64,
+    base_id: &str,
+    cancel: &CancellationToken,
+    mut cfg: TtsToolConfig,
+    spoken_text: &str,
+    caption_text: &str,
+) -> AutoVoiceOutcome {
+    let Ok(artifact_root) = auto_voice_artifact_root(&cfg.audio_root) else {
+        return AutoVoiceOutcome::TextFallback;
+    };
+    let auto_outbox = BoundedSpeechOutbox::new(
+        profile,
+        event.msg.platform.clone(),
+        event.route.chat.clone(),
+        generation,
+    );
+    cfg.audio_root = artifact_root.clone();
+    cfg.speech_sink = Some(auto_outbox.sink());
+    let handler = text_to_speech_handler(cfg);
+    let payload = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            auto_outbox.discard();
+            remove_auto_voice_root(&artifact_root);
+            return AutoVoiceOutcome::TextFallback;
+        }
+        done = handler(serde_json::json!({"text": spoken_text})) => done,
+    };
+    let synthesized = matches!(
+        &payload,
+        Ok(value) if value.get("success").and_then(Value::as_bool) == Some(true)
+    );
+    if !synthesized || cancel.is_cancelled() {
+        auto_outbox.discard();
+        remove_auto_voice_root(&artifact_root);
+        return AutoVoiceOutcome::TextFallback;
+    }
+    // Recheck the binding (profile, platform, chat, generation)
+    // before any send; a mismatch discards the artifact list whole.
+    let expected = (
+        profile.to_owned(),
+        event.msg.platform.clone(),
+        event.route.chat.clone(),
+        generation,
+    );
+    if auto_outbox.binding() != expected {
+        auto_outbox.discard();
+        remove_auto_voice_root(&artifact_root);
+        return AutoVoiceOutcome::TextFallback;
+    }
+    let Some(adapter) = out.registry.shared(event.msg.platform.as_str()) else {
+        auto_outbox.discard();
+        remove_auto_voice_root(&artifact_root);
+        return AutoVoiceOutcome::TextFallback;
+    };
+    let caps = adapter.capabilities();
+    let limits = adapter.limits();
+    let items = auto_outbox.take();
+    if items.is_empty() {
+        remove_auto_voice_root(&artifact_root);
+        return AutoVoiceOutcome::TextFallback;
+    }
+    // The caption is the whole final text or nothing: anything cut
+    // short would duplicate the remainder as visible text.
+    let caption = (!caption_text.trim().is_empty()
+        && limits.caption > 0
+        && caption_units(caption_text, limits.utf16) <= limits.caption)
+        .then(|| caption_text.to_owned());
+    let anchor = event
+        .msg
+        .message_id
+        .clone()
+        .filter(|id| !id.trim().is_empty());
+    let platform = event.msg.platform.as_str();
+    let mut completed = true;
+    let mut first_confirmed = false;
+    for (index, item) in items.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            completed = false;
+            break;
+        }
+        let Some(file_name) = speech_file_name(&item.name) else {
+            completed = false;
+            break;
+        };
+        if item.bytes.is_empty() {
+            completed = false;
+            break;
+        }
+        // Native voice only where the item qualifies and the adapter
+        // reports it; otherwise the same bytes go as plain media,
+        // within that adapter's caption support.
+        let voice = item.voice && caps.voice_send;
+        if !voice && !caps.media_send {
+            completed = false;
+            break;
+        }
+        let message = MediaMessage {
+            chat_id: event.route.chat.clone(),
+            source: MediaSource::Bytes(item.bytes),
+            caption: if index == 0 { caption.clone() } else { None },
+            file_name: Some(file_name),
+            reply_to: None,
+        };
+        let obligation = format!("{base_id}:{AUTO_VOICE_SEGMENT}:{index}");
+        match out
+            .send(
+                platform,
+                &event.route,
+                &obligation,
+                anchor.clone(),
+                Part::Media(message, voice),
+            )
+            .await
+        {
+            Ok(_) => {
+                if index == 0 {
+                    first_confirmed = true;
+                }
+            }
+            Err(_) => {
+                remove_auto_voice_root(&artifact_root);
+                return match auto_voice_obligation_state(out, &obligation).await {
+                    // Refused before reservation, or settled as refused.
+                    Ok(Some(state)) if state != AUTO_VOICE_STATE_FAILED => {
+                        AutoVoiceOutcome::Uncertain
+                    }
+                    Ok(_) => AutoVoiceOutcome::TextFallback,
+                    Err(()) => AutoVoiceOutcome::Uncertain,
+                };
+            }
+        }
+    }
+    remove_auto_voice_root(&artifact_root);
+    if !completed {
+        return if first_confirmed && caption.is_some() {
+            AutoVoiceOutcome::CaptionConfirmed
+        } else {
+            AutoVoiceOutcome::TextFallback
+        };
+    }
+    if caption.is_some() {
+        AutoVoiceOutcome::CaptionConfirmed
+    } else {
+        AutoVoiceOutcome::VoiceConfirmed
+    }
+}
+
 /// The chats of one profile. One coordinator owns all these handles; every
 /// chat of the profile works on the same ones, and so does every clone.
 #[derive(Clone)]
@@ -687,10 +1007,12 @@ mod tests {
     };
 
     use super::{
-        BoundedSpeechOutbox, VoiceMemo, deliver_speech, echo_voice_transcripts,
-        strip_speech_directives,
+        AutoVoiceOutcome, BoundedSpeechOutbox, VoiceMemo, deliver_speech, echo_voice_transcripts,
+        should_auto_voice_reply, strip_speech_directives, synthesize_and_deliver_auto_voice,
+        voice_auto_tts_enabled,
     };
-    use crate::delivery::Outbox;
+    use crate::commands::settings::ChatSettings;
+    use crate::delivery::{Outbox, Part};
     use crate::messaging::media::{self, Speech};
 
     fn attachment(name: &str, bytes: Vec<u8>) -> SpeechAttachment {
@@ -1244,5 +1566,611 @@ mod tests {
             wire.texts.lock().unwrap().is_empty(),
             "no echo on transcription failure"
         );
+    }
+
+    // --------------------------------------------- automatic voice (S15b)
+
+    /// One Ogg Opus page (OpusHead) a fake provider can return.
+    fn fake_opus() -> Vec<u8> {
+        let mut packet = b"OpusHead".to_vec();
+        packet.push(1);
+        packet.push(1);
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.extend_from_slice(&48_000u32.to_le_bytes());
+        packet.extend_from_slice(&0i16.to_le_bytes());
+        packet.push(0);
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS\x00\x02");
+        page.extend_from_slice(&[0u8; 8]);
+        page.extend_from_slice(&1u32.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.push(1);
+        page.push(packet.len() as u8);
+        page.extend_from_slice(&packet);
+        page
+    }
+
+    /// How the fake auto-reply adapter answers its next media call.
+    #[derive(Clone, Copy)]
+    enum AutoStep {
+        Ok,
+        /// The provider definitely refused: the durable row is `failed`.
+        Refuse,
+        /// The provider answered unreadably: the row is `uncertain`.
+        Garble,
+    }
+
+    /// One media send a fake adapter received.
+    #[derive(Debug, Clone, PartialEq)]
+    struct AutoMedia {
+        voice: bool,
+        caption: Option<String>,
+        file_name: Option<String>,
+    }
+
+    /// Fake Telegram adapter for automatic voice replies: records texts
+    /// and media (with captions) and answers media calls from a script.
+    #[derive(Default)]
+    struct AutoWire {
+        texts: Mutex<Vec<String>>,
+        medias: Mutex<Vec<AutoMedia>>,
+        script: Mutex<std::collections::VecDeque<AutoStep>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for AutoWire {
+        fn platform(&self) -> &str {
+            "telegram"
+        }
+
+        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            Err(AdapterError::unsupported("telegram", "send"))
+        }
+
+        async fn send_to(
+            &self,
+            _route: &Route,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            let mut texts = self.texts.lock().unwrap();
+            texts.push(msg.text.clone());
+            Ok(format!("text{}", texts.len()))
+        }
+
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                media_send: true,
+                voice_send: true,
+                ..AdapterCapabilities::text_only()
+            }
+        }
+
+        fn limits(&self) -> hermes_gateway::Limits {
+            hermes_gateway::Limits {
+                text: 4096,
+                caption: 1024,
+                utf16: true,
+                max_parts: None,
+            }
+        }
+
+        async fn media_to(
+            &self,
+            _route: &Route,
+            msg: &MediaMessage,
+            voice: bool,
+        ) -> Result<ReceiptId, AdapterError> {
+            self.medias.lock().unwrap().push(AutoMedia {
+                voice,
+                caption: msg.caption.clone(),
+                file_name: msg.file_name.clone(),
+            });
+            match self
+                .script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(AutoStep::Ok)
+            {
+                AutoStep::Ok => Ok(format!("m{}", self.medias.lock().unwrap().len())),
+                AutoStep::Refuse => Err(AdapterError::Platform {
+                    platform: "telegram".to_owned(),
+                    message: "HTTP 400: Bad Request".to_owned(),
+                }),
+                AutoStep::Garble => Err(AdapterError::Malformed {
+                    platform: "telegram".to_owned(),
+                    detail: "not json".to_owned(),
+                }),
+            }
+        }
+    }
+
+    /// Fake TTS provider counting its synthesis calls; returns one Ogg
+    /// Opus page per chunk, or fails every call when `fail` is set.
+    struct FakeAutoTts {
+        requests: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl hermes_media::TtsProvider for FakeAutoTts {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        async fn synthesize(
+            &self,
+            req: &hermes_media::TtsRequest,
+        ) -> hermes_media::Result<hermes_media::TtsResult> {
+            self.requests.lock().unwrap().push(req.text.clone());
+            if self.fail {
+                return Err(hermes_media::MediaError::InvalidArgument(
+                    "fake synthesis failure".to_owned(),
+                ));
+            }
+            Ok(hermes_media::TtsResult {
+                audio: fake_opus(),
+                format: "ogg".to_owned(),
+                provider: "fake".to_owned(),
+                model: "fake-model".to_owned(),
+            })
+        }
+    }
+
+    /// A `text_to_speech` config over the fake provider, rooted at the
+    /// profile `cache/audio` of `home`, with no chat sink attached: the
+    /// automatic-reply path binds its own bounded outbox.
+    fn auto_cfg(
+        home: &std::path::Path,
+        fake: Arc<FakeAutoTts>,
+    ) -> hermes_tools::text_to_speech::TtsToolConfig {
+        use hermes_tools::text_to_speech::TtsResolveFuture;
+        let resolve: Arc<dyn Fn() -> TtsResolveFuture + Send + Sync> = Arc::new(move || {
+            let fake = fake.clone();
+            Box::pin(async move {
+                Ok(hermes_tools::text_to_speech::TtsEngine {
+                    provider: fake,
+                    speed: None,
+                    wants_native_opus: true,
+                    voice_opt_in: true,
+                    prompt_overhead: 0,
+                    preferred_format: None,
+                })
+            })
+        });
+        hermes_tools::text_to_speech::TtsToolConfig {
+            audio_root: home.join("cache").join("audio"),
+            platform: "telegram".to_owned(),
+            tts: serde_json::json!({}),
+            elevenlabs: false,
+            resolve,
+            find_voices: None,
+            speech_sink: None,
+        }
+    }
+
+    /// The worker's text rule after an automatic voice attempt: a
+    /// confirmed caption and an uncertain receipt send no text, every
+    /// other outcome sends the final text once.
+    async fn send_fallback_text(
+        out: &Outbox,
+        event: &Event,
+        base_id: &str,
+        outcome: AutoVoiceOutcome,
+        text: &str,
+    ) {
+        if matches!(
+            outcome,
+            AutoVoiceOutcome::TextFallback | AutoVoiceOutcome::VoiceConfirmed
+        ) {
+            out.send(
+                event.msg.platform.as_str(),
+                &event.route,
+                &format!("{base_id}:final:0"),
+                event.msg.message_id.clone(),
+                Part::Text(text.to_owned()),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// Plan 07 S15b: automatic voice replies fire only for an admitted
+    /// voice input with a successful turn, nonempty text and no explicit
+    /// media — with `voice.auto_tts` on, exactly one audio reply goes
+    /// out; text-only, explicit media, off and failed turns synthesize
+    /// nothing. A per-chat `/voice off` beats the config, and `/voice
+    /// on` beats a missing config.
+    #[tokio::test]
+    async fn voice_auto_tts_only_for_voice_without_media() {
+        struct Case {
+            config: serde_json::Value,
+            settings: &'static str,
+            voice: bool,
+            succeeded: bool,
+            explicit_media: bool,
+            expect_tts: usize,
+        }
+        let on = serde_json::json!({"voice": {"auto_tts": true}});
+        let off = serde_json::json!({"voice": {"auto_tts": false}});
+        let unset = serde_json::json!({});
+        let cases = [
+            // Admitted voice + successful turn + text + no media: one reply.
+            Case {
+                config: on.clone(),
+                settings: "{}",
+                voice: true,
+                succeeded: true,
+                explicit_media: false,
+                expect_tts: 1,
+            },
+            // Text-only input: no synthesis.
+            Case {
+                config: on.clone(),
+                settings: "{}",
+                voice: false,
+                succeeded: true,
+                explicit_media: false,
+                expect_tts: 0,
+            },
+            // Explicit media in the turn: no synthesis.
+            Case {
+                config: on.clone(),
+                settings: "{}",
+                voice: true,
+                succeeded: true,
+                explicit_media: true,
+                expect_tts: 0,
+            },
+            // Config off, and unset (the false default): no synthesis.
+            Case {
+                config: off.clone(),
+                settings: "{}",
+                voice: true,
+                succeeded: true,
+                explicit_media: false,
+                expect_tts: 0,
+            },
+            Case {
+                config: unset.clone(),
+                settings: "{}",
+                voice: true,
+                succeeded: true,
+                explicit_media: false,
+                expect_tts: 0,
+            },
+            // Failed turn: no synthesis.
+            Case {
+                config: on.clone(),
+                settings: "{}",
+                voice: true,
+                succeeded: false,
+                explicit_media: false,
+                expect_tts: 0,
+            },
+            // Per-chat /voice off beats the config; /voice on beats a
+            // missing config.
+            Case {
+                config: on.clone(),
+                settings: r#"{"voice":"off"}"#,
+                voice: true,
+                succeeded: true,
+                explicit_media: false,
+                expect_tts: 0,
+            },
+            Case {
+                config: unset,
+                settings: r#"{"voice":"voice_only"}"#,
+                voice: true,
+                succeeded: true,
+                explicit_media: false,
+                expect_tts: 1,
+            },
+        ];
+        for (index, case) in cases.into_iter().enumerate() {
+            let home = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::open(home.path()).unwrap();
+            let wire = Arc::new(AutoWire::default());
+            let mut registry = AdapterRegistry::new();
+            registry.register_shared(wire.clone()).unwrap();
+            let out = Outbox::new(Arc::new(registry), mailbox);
+            let fake = Arc::new(FakeAutoTts {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                fail: false,
+            });
+            let final_text = "Here is the reply.";
+            let event = if case.voice {
+                voice_event(vec![voice_file()])
+            } else {
+                voice_event(Vec::new())
+            };
+            let settings = ChatSettings::parse(case.settings).unwrap();
+            let enabled = voice_auto_tts_enabled(&case.config, &settings);
+            let admitted_voice = super::event_has_voice_audio(&event);
+            let cancel = CancellationToken::new();
+            if should_auto_voice_reply(
+                enabled,
+                admitted_voice,
+                case.succeeded,
+                final_text,
+                case.explicit_media,
+            ) {
+                let outcome = synthesize_and_deliver_auto_voice(
+                    &out,
+                    &event,
+                    "default",
+                    7,
+                    "urn:auto-case",
+                    &cancel,
+                    auto_cfg(home.path(), fake.clone()),
+                    final_text,
+                    final_text,
+                )
+                .await;
+                send_fallback_text(&out, &event, "urn:auto-case", outcome, final_text).await;
+            }
+            assert_eq!(
+                fake.requests.lock().unwrap().len(),
+                case.expect_tts,
+                "case {index}: synthesis calls"
+            );
+            assert_eq!(
+                wire.medias.lock().unwrap().len(),
+                case.expect_tts,
+                "case {index}: exactly one audio reply for the voice case, none otherwise"
+            );
+            if case.expect_tts == 1 {
+                assert!(
+                    wire.texts.lock().unwrap().is_empty(),
+                    "case {index}: the confirmed caption suppresses duplicate text"
+                );
+                assert!(
+                    wire.medias.lock().unwrap()[0].voice,
+                    "case {index}: the audio reply is a voice note"
+                );
+            }
+        }
+    }
+
+    /// Plan 07 S15b: the first successful Telegram voice send carries
+    /// the final text as a caption of at most 1024 units and suppresses
+    /// the duplicate text; a definite voice failure, a synthesis failure
+    /// or text too long for a caption sends the text once; an uncertain
+    /// receipt is neither resent as media nor duplicated as text.
+    #[tokio::test]
+    async fn voice_reply_caption_preserves_text_on_failure() {
+        // -- Short text: caption confirmed, duplicate text suppressed.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::open(home.path()).unwrap();
+            let wire = Arc::new(AutoWire::default());
+            let mut registry = AdapterRegistry::new();
+            registry.register_shared(wire.clone()).unwrap();
+            let out = Outbox::new(Arc::new(registry), mailbox);
+            let fake = Arc::new(FakeAutoTts {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                fail: false,
+            });
+            let event = voice_event(vec![voice_file()]);
+            let text = "Here is the reply.";
+            let cancel = CancellationToken::new();
+            let outcome = synthesize_and_deliver_auto_voice(
+                &out,
+                &event,
+                "default",
+                7,
+                "urn:caption-ok",
+                &cancel,
+                auto_cfg(home.path(), fake),
+                text,
+                text,
+            )
+            .await;
+            assert_eq!(outcome, AutoVoiceOutcome::CaptionConfirmed);
+            send_fallback_text(&out, &event, "urn:caption-ok", outcome, text).await;
+            let medias = wire.medias.lock().unwrap().clone();
+            assert_eq!(medias.len(), 1, "one voice send: {medias:?}");
+            assert!(medias[0].voice, "sent as a voice note");
+            assert_eq!(
+                medias[0].caption.as_deref(),
+                Some(text),
+                "the first voice send carries the final text"
+            );
+            assert!(
+                medias[0].caption.as_ref().unwrap().encode_utf16().count() <= 1024,
+                "caption fits the 1024-unit adapter limit"
+            );
+            assert!(
+                wire.texts.lock().unwrap().is_empty(),
+                "no duplicate final text after a confirmed caption"
+            );
+            let audio_root = home.path().join("cache").join("audio");
+            let leftover = std::fs::read_dir(&audio_root)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("auto-reply-")
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(leftover, 0, "the turn artifact directory expired");
+        }
+
+        // -- Long text: voice goes out captionless, text follows once.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::open(home.path()).unwrap();
+            let wire = Arc::new(AutoWire::default());
+            let mut registry = AdapterRegistry::new();
+            registry.register_shared(wire.clone()).unwrap();
+            let out = Outbox::new(Arc::new(registry), mailbox);
+            let fake = Arc::new(FakeAutoTts {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                fail: false,
+            });
+            let event = voice_event(vec![voice_file()]);
+            let text = "word ".repeat(400);
+            let cancel = CancellationToken::new();
+            let outcome = synthesize_and_deliver_auto_voice(
+                &out,
+                &event,
+                "default",
+                7,
+                "urn:caption-long",
+                &cancel,
+                auto_cfg(home.path(), fake),
+                &text,
+                &text,
+            )
+            .await;
+            assert_eq!(outcome, AutoVoiceOutcome::VoiceConfirmed, "{text:.40}");
+            send_fallback_text(&out, &event, "urn:caption-long", outcome, &text).await;
+            let medias = wire.medias.lock().unwrap().clone();
+            assert_eq!(medias.len(), 1, "the voice reply still goes out");
+            assert_eq!(medias[0].caption, None, "no over-limit caption");
+            assert_eq!(
+                wire.texts.lock().unwrap().as_slice(),
+                [text.as_str()],
+                "the long text is sent once"
+            );
+        }
+
+        // -- Definite delivery failure: text once, no second media try.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::open(home.path()).unwrap();
+            let wire = Arc::new(AutoWire::default());
+            wire.script.lock().unwrap().push_back(AutoStep::Refuse);
+            let mut registry = AdapterRegistry::new();
+            registry.register_shared(wire.clone()).unwrap();
+            let out = Outbox::new(Arc::new(registry), mailbox);
+            let fake = Arc::new(FakeAutoTts {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                fail: false,
+            });
+            let event = voice_event(vec![voice_file()]);
+            let text = "Here is the reply.";
+            let cancel = CancellationToken::new();
+            let outcome = synthesize_and_deliver_auto_voice(
+                &out,
+                &event,
+                "default",
+                7,
+                "urn:caption-refused",
+                &cancel,
+                auto_cfg(home.path(), fake),
+                text,
+                text,
+            )
+            .await;
+            assert_eq!(outcome, AutoVoiceOutcome::TextFallback);
+            send_fallback_text(&out, &event, "urn:caption-refused", outcome, text).await;
+            assert_eq!(
+                wire.medias.lock().unwrap().len(),
+                1,
+                "one refused attempt, never resent as media"
+            );
+            assert_eq!(
+                wire.texts.lock().unwrap().as_slice(),
+                [text],
+                "fallback text sent once"
+            );
+        }
+
+        // -- Uncertain receipt: the ledger owns it; nothing duplicates.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::open(home.path()).unwrap();
+            let wire = Arc::new(AutoWire::default());
+            wire.script.lock().unwrap().push_back(AutoStep::Garble);
+            let mut registry = AdapterRegistry::new();
+            registry.register_shared(wire.clone()).unwrap();
+            let out = Outbox::new(Arc::new(registry), mailbox);
+            let fake = Arc::new(FakeAutoTts {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                fail: false,
+            });
+            let event = voice_event(vec![voice_file()]);
+            let text = "Here is the reply.";
+            let cancel = CancellationToken::new();
+            let outcome = synthesize_and_deliver_auto_voice(
+                &out,
+                &event,
+                "default",
+                7,
+                "urn:caption-uncertain",
+                &cancel,
+                auto_cfg(home.path(), fake),
+                text,
+                text,
+            )
+            .await;
+            assert_eq!(outcome, AutoVoiceOutcome::Uncertain);
+            send_fallback_text(&out, &event, "urn:caption-uncertain", outcome, text).await;
+            assert_eq!(
+                wire.medias.lock().unwrap().len(),
+                1,
+                "one uncertain attempt, never resent as media"
+            );
+            assert!(
+                wire.texts.lock().unwrap().is_empty(),
+                "no duplicate text on an uncertain receipt"
+            );
+        }
+
+        // -- Synthesis failure: no media, text once.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let mailbox = Mailbox::open(home.path()).unwrap();
+            let wire = Arc::new(AutoWire::default());
+            let mut registry = AdapterRegistry::new();
+            registry.register_shared(wire.clone()).unwrap();
+            let out = Outbox::new(Arc::new(registry), mailbox);
+            let fake = Arc::new(FakeAutoTts {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                fail: true,
+            });
+            let event = voice_event(vec![voice_file()]);
+            let text = "Here is the reply.";
+            let cancel = CancellationToken::new();
+            let outcome = synthesize_and_deliver_auto_voice(
+                &out,
+                &event,
+                "default",
+                7,
+                "urn:caption-synth-fail",
+                &cancel,
+                auto_cfg(home.path(), fake.clone()),
+                text,
+                text,
+            )
+            .await;
+            assert_eq!(outcome, AutoVoiceOutcome::TextFallback);
+            assert_eq!(
+                fake.requests.lock().unwrap().len(),
+                1,
+                "synthesis was attempted once"
+            );
+            send_fallback_text(&out, &event, "urn:caption-synth-fail", outcome, text).await;
+            assert!(
+                wire.medias.lock().unwrap().is_empty(),
+                "no media on synthesis failure"
+            );
+            assert_eq!(
+                wire.texts.lock().unwrap().as_slice(),
+                [text],
+                "fallback text sent once"
+            );
+        }
     }
 }

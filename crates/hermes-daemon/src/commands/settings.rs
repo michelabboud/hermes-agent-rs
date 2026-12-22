@@ -553,7 +553,15 @@ async fn voice(cx: &Context<'_>, args: &str) -> Result<String, String> {
     let speech = speech(cx);
     let wanted = match args.to_lowercase().as_str() {
         "status" => {
-            let mode = settings(cx).await?.voice().unwrap_or(VoiceMode::Off);
+            // Effective mode: the chat's own choice wins, else the
+            // `voice.auto_tts` config default (plan 07 S15b), else Off.
+            let mode = settings(cx).await?.voice().unwrap_or_else(|| {
+                if crate::messaging::voice_auto_tts_config_enabled(cx.config) {
+                    VoiceMode::VoiceOnly
+                } else {
+                    VoiceMode::Off
+                }
+            });
             let mut reply = format!("Voice mode: {}", mode.label());
             if let Err(reason) = speech {
                 reply.push_str(&format!("\n⚠️ {}", voice_unavailable(&reason)));

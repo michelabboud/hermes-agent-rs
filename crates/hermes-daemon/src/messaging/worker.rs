@@ -52,10 +52,12 @@ use super::approvals::{PromptGate, Snapshot};
 use super::busy::{Child, Lease, Next, Outcome, Queued, SteerReceipts, Turn};
 use super::media;
 use super::stream::{Artifact, Artifacts, Finish, Preview, Pump, StreamConfig, is_silent};
+use hermes_agent::turn_factory::speech::tts_tool_config_with_chat_speech;
+
 use super::{
-    BoundedSpeechOutbox, ChatHandler, deliver_speech, echo_voice_transcripts,
-    event_has_voice_audio, resolve_voice_speech, strip_speech_directives,
-    voice_transcription_echo_enabled,
+    AutoVoiceOutcome, BoundedSpeechOutbox, ChatHandler, deliver_speech, echo_voice_transcripts,
+    event_has_voice_audio, resolve_voice_speech, should_auto_voice_reply, strip_speech_directives,
+    synthesize_and_deliver_auto_voice, voice_auto_tts_enabled, voice_transcription_echo_enabled,
 };
 use crate::chat_access::{DmRule, Policy, ReplyMode, Verdict, check};
 use crate::commands::Context;
@@ -449,14 +451,23 @@ impl ChatHandler {
             let (preview, _) = Preview::new(binding.adapter.limits().text);
             let preview = preview.with_receipts(work.receipts.clone());
             let id = work.obligation(&binding.account);
-            let answer = self
+            let (answer, auto_text) = match self
                 .answer(work, &fresh, preview, permit, &speech_outbox)
-                .await;
-            let (finish, result) = self.conclude(work, &fresh, answer).await;
-            if let Some(finish) = finish
-                && let Err(error) = self.deliver_finish(event, binding.reply, &id, finish).await
+                .await
             {
-                log("an answer was not delivered", &error);
+                Ok((finish, auto_text)) => (Ok(finish), auto_text),
+                Err(error) => (Err(error), None),
+            };
+            let (finish, result) = self.conclude(work, &fresh, answer).await;
+            if let Some(finish) = finish {
+                let suppress = self
+                    .auto_voice_finish(work, &fresh, &id, &finish, &auto_text)
+                    .await;
+                if !suppress
+                    && let Err(error) = self.deliver_finish(event, binding.reply, &id, finish).await
+                {
+                    log("an answer was not delivered", &error);
+                }
             }
             settle_speech_outbox(
                 &self.out,
@@ -495,10 +506,24 @@ impl ChatHandler {
             finish,
         );
         let answered = async {
-            let answer = self
+            let (answer, auto_text) = match self
                 .answer(work, &fresh, preview, permit, &speech_outbox)
-                .await;
-            let (finish, result) = self.conclude(work, &fresh, answer).await;
+                .await
+            {
+                Ok((finish, auto_text)) => (Ok(finish), auto_text),
+                Err(error) => (Err(error), None),
+            };
+            let (mut finish, result) = self.conclude(work, &fresh, answer).await;
+            let suppress = match &finish {
+                Some(current) => {
+                    self.auto_voice_finish(work, &fresh, &id, current, &auto_text)
+                        .await
+                }
+                None => false,
+            };
+            if suppress {
+                finish = Some(Finish::Silent);
+            }
             match finish {
                 // The pump has already failed when nobody takes it.
                 Some(finish) => drop(done.send(finish)),
@@ -681,7 +706,97 @@ impl ChatHandler {
         }
     }
 
-    /// Run the agent and make its answer deliverable.
+    /// Try the automatic voice reply for one finished plain-text reply
+    /// of a chat turn (plan 07 S15b) and say whether the final text
+    /// must then be withheld: withheld only when a caption carrying
+    /// the whole text was confirmed, or when a send's outcome is
+    /// uncertain (the delivery ledger owns that obligation and nothing
+    /// may duplicate it). Every other outcome — no candidate, a
+    /// failed or hushed turn (never a plain `Reply`), a child beside
+    /// the chat, synthesis or definite delivery failure — leaves the
+    /// final text to be sent once by the caller. The spoken candidate
+    /// comes from [`answer`](Self::answer); no model call is made here.
+    async fn auto_voice_finish(
+        &self,
+        work: &Work<'_>,
+        fresh: &Fresh,
+        base_id: &str,
+        finish: &Finish,
+        auto_text: &Option<String>,
+    ) -> bool {
+        if !matches!(work.place, Place::Chat(_)) {
+            return false;
+        }
+        let (Some(spoken), Finish::Reply(caption_text)) = (auto_text, finish) else {
+            return false;
+        };
+        let outcome = self
+            .auto_voice_reply(work, fresh, base_id, spoken, caption_text)
+            .await;
+        match outcome {
+            AutoVoiceOutcome::CaptionConfirmed => true,
+            AutoVoiceOutcome::Uncertain => {
+                log(
+                    "an automatic voice reply is uncertain; nothing is resent",
+                    "the delivery ledger owns the outcome",
+                );
+                true
+            }
+            AutoVoiceOutcome::VoiceConfirmed => false,
+            AutoVoiceOutcome::TextFallback => {
+                log(
+                    "an automatic voice reply was not sent; text follows",
+                    "synthesis or delivery failed",
+                );
+                false
+            }
+        }
+    }
+
+    /// Synthesize and deliver one automatic voice reply over this
+    /// profile's captured TTS config (plan 07 S15b, via S13
+    /// `tts_tool_config`): the same handler a `text_to_speech` tool
+    /// call runs, with the bounded typed outbox and the private
+    /// artifact root bound inside
+    /// [`synthesize_and_deliver_auto_voice`].
+    async fn auto_voice_reply(
+        &self,
+        work: &Work<'_>,
+        fresh: &Fresh,
+        base_id: &str,
+        spoken_text: &str,
+        caption_text: &str,
+    ) -> AutoVoiceOutcome {
+        let transport: Arc<dyn hermes_media::HttpTransport> =
+            Arc::new(hermes_media::ReqwestTransport::new());
+        let cfg = tts_tool_config_with_chat_speech(
+            &self.catalog.profile.home,
+            &fresh.config,
+            Some(&fresh.secrets),
+            transport,
+            &work.queued.event.msg.platform,
+            None,
+        );
+        synthesize_and_deliver_auto_voice(
+            &self.out,
+            &work.queued.event,
+            &self.catalog.profile.name,
+            work.generation(),
+            base_id,
+            work.cancel,
+            cfg,
+            spoken_text,
+            caption_text,
+        )
+        .await
+    }
+
+    /// Run the agent and make its answer deliverable. Alongside the
+    /// finish, the spoken candidate of an automatic voice reply (plan
+    /// 07 S15b) when this turn qualifies for one: an admitted voice
+    /// input (the S15 speech scope above resolved), automatic replies
+    /// on for the chat, a successful turn, nonempty text and no
+    /// explicit media. `None` on every other path.
     async fn answer(
         &self,
         work: &Work<'_>,
@@ -689,7 +804,7 @@ impl ChatHandler {
         preview: Preview,
         permit: Result<Permit, Failure>,
         speech_outbox: &BoundedSpeechOutbox,
-    ) -> Result<Finish, Failure> {
+    ) -> Result<(Finish, Option<String>), Failure> {
         let _permit = permit?;
         let home = self.catalog.profile.home.as_path();
         let paused = {
@@ -795,6 +910,18 @@ impl ChatHandler {
         let header = work.header(true);
         let home = home.to_path_buf();
         let speech_pending = speech_outbox.pending_media();
+        // Plan 07 S15b: the S15 scope above resolved exactly when this
+        // turn's input was admitted voice (its memo holds whatever was
+        // transcribed; nothing is transcribed again here). The chat's
+        // `/voice` choice wins over `voice.auto_tts`.
+        let admitted_voice = voice_speech.is_some();
+        let auto_enabled = match ChatSettings::parse(&fresh.settings) {
+            Ok(settings) => voice_auto_tts_enabled(&fresh.config, &settings),
+            Err(error) => {
+                log("automatic voice replies are off for this turn", &error);
+                false
+            }
+        };
         let finish = blocking(move || {
             let (text, files) = deliverable(&outcome, &artifacts, &home)?;
             // Speech goes typed at settlement; drop only its own
@@ -802,9 +929,17 @@ impl ChatHandler {
             // would degrade them. Speech alone is not a blank answer.
             let text = strip_speech_directives(&text, &speech_pending);
             if text.trim().is_empty() && files.is_empty() && !speech_pending.is_empty() {
-                return Ok(Finish::Silent);
+                return Ok((Finish::Silent, None));
             }
-            compose(&home, text, &files, footer.as_deref(), header.as_deref())
+            // Explicit media is a generated attachment of this turn or
+            // speech the model already asked for; either speaks for
+            // itself and must not be answered twice.
+            let explicit_media = !files.is_empty() || !speech_pending.is_empty();
+            let candidate =
+                should_auto_voice_reply(auto_enabled, admitted_voice, true, &text, explicit_media)
+                    .then(|| text.clone());
+            let finish = compose(&home, text, &files, footer.as_deref(), header.as_deref())?;
+            Ok((finish, candidate))
         });
         finish.await
     }
