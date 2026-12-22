@@ -86,6 +86,9 @@ use crate::registry::{
 };
 use crate::spill::{sha256_hex, truncate_head_tail};
 
+#[path = "mcp_tools/http.rs"]
+mod http;
+
 /// MCP protocol version offered in `initialize` (upstream
 /// `LATEST_PROTOCOL_VERSION`, `tools/mcp/connection.py:1412`).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -365,6 +368,18 @@ fn http_header_is_valid(name: &str, value: &str) -> bool {
         .bytes()
         .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f));
     name_ok && value_ok
+}
+
+/// Whether a configured header name collides with a
+/// protocol-managed header: the session, protocol-version, and
+/// host headers are set by the HTTP wire itself, so owner config
+/// must not override them (matched case-insensitively,
+/// ignoring surrounding whitespace).
+fn http_header_is_reserved(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "mcp-session-id" | "mcp-protocol-version" | "host"
+    )
 }
 
 /// Registration-time shape check for an HTTP endpoint: an
@@ -666,15 +681,28 @@ enum RpcFailure {
     Timeout,
 }
 
-/// One live stdio connection: child process, line writer, and the
-/// receiver half of a reader thread that owns the child's stdout.
-/// Calls are serialized by [`McpClient`]'s state lock, so at most
-/// one exchange is outstanding per connection (upstream holds an
-/// RPC lock per server for stdio too).
+/// One live connection's transport: a spawned stdio child with
+/// its line writer, or an HTTP worker on the serving runtime (see
+/// [`http`]). Both share the bounded inbound queue and the
+/// ID-matching [`Conn::exchange`] below. No `Debug`: the HTTP half
+/// holds the endpoint URL and configured credentials.
+enum Wire {
+    Stdio {
+        child: Option<Child>,
+        writer: Option<Arc<Mutex<BufWriter<ChildStdin>>>>,
+    },
+    Http(http::HttpWire),
+}
+
+/// One live connection: transport plus the receiver half of the
+/// bounded inbound queue (a reader thread owning the child's
+/// stdout for stdio, the HTTP worker for HTTP). Calls are
+/// serialized by [`McpClient`]'s state lock, so at most one
+/// exchange is outstanding per connection (upstream holds an RPC
+/// lock per server for stdio too).
 struct Conn {
     server_name: String,
-    child: Option<Child>,
-    writer: Option<Arc<Mutex<BufWriter<ChildStdin>>>>,
+    wire: Wire,
     rx: Receiver<Result<Value, String>>,
     next_id: u64,
 }
@@ -691,10 +719,18 @@ impl Conn {
     /// its stdin cannot hold a call past its deadline on the
     /// write side either. On timeout the caller kills the
     /// connection, which breaks the pipe and frees the writer
-    /// thread with an error.
+    /// thread with an error. The HTTP wire instead admits the
+    /// message into its bounded outbound queue (waiting at most
+    /// the same remaining budget); the reply arrives on the
+    /// shared inbound queue `exchange` drains.
     fn write_message(&mut self, value: &Value, deadline: Instant) -> Result<(), RpcFailure> {
-        let writer = self
-            .writer
+        if let Wire::Http(http) = &self.wire {
+            return http.send(value, deadline, &self.server_name);
+        }
+        let Wire::Stdio { writer, .. } = &self.wire else {
+            unreachable!("http wire returned above");
+        };
+        let writer = writer
             .clone()
             .ok_or_else(|| RpcFailure::Died("stdin writer missing".to_string()))?;
         let line = value.to_string();
@@ -870,12 +906,73 @@ fn read_line_capped<R: BufRead>(
 /// Close stdin (the server sees EOF), kill, and reap the child.
 /// After SIGKILL the direct child cannot linger; a grandchild
 /// holding the pipes keeps only the detached reader thread, which
-/// exits at EOF.
-fn shutdown_conn(mut conn: Conn) {
-    drop(conn.writer.take());
-    if let Some(mut child) = conn.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+/// exits at EOF. For HTTP, stop the worker (dropping the wire
+/// then fires the once-only farewell session DELETE).
+fn shutdown_conn(conn: Conn) {
+    match conn.wire {
+        Wire::Http(mut http) => http.shutdown(),
+        Wire::Stdio { child, writer } => {
+            drop(writer);
+            if let Some(mut child) = child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// Run the `initialize` handshake shared by both transports: an
+/// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`] with
+/// empty capabilities, then a `notifications/initialized`
+/// notification, all under the caller's `deadline` (writes
+/// included). Returns the initialize result; any failure carries
+/// the fully named error and the caller drops the half-open
+/// connection.
+fn initialize_handshake(
+    conn: &mut Conn,
+    server_name: &str,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let outcome = conn
+        .exchange(
+            "initialize",
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "hermes-agent",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            }),
+            deadline,
+        )
+        .and_then(|result| {
+            if result.is_object() {
+                conn.write_message(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/initialized",
+                    }),
+                    deadline,
+                )
+                .map(|()| result)
+            } else {
+                Err(RpcFailure::Message(format!(
+                    "mcp server '{server_name}' initialize returned a non-object result: {}",
+                    short_error(&result.to_string())
+                )))
+            }
+        });
+    match outcome {
+        Ok(result) => Ok(result),
+        Err(RpcFailure::Message(detail)) => Err(detail),
+        Err(RpcFailure::Died(detail)) => Err(format!(
+            "mcp server '{server_name}' died during initialize handshake: {detail}"
+        )),
+        Err(RpcFailure::Timeout) => Err(format!(
+            "mcp server '{server_name}' initialize timed out after {timeout:?}"
+        )),
     }
 }
 
@@ -884,17 +981,16 @@ fn shutdown_conn(mut conn: Conn) {
 /// stage consumes these settings when it opens the connection.
 #[derive(Clone)]
 struct HttpSettings {
-    #[allow(dead_code)]
     url: String,
     /// Effective transport name (`http` default, `sse`, or a
     /// streamable-HTTP spelling).
     transport: String,
-    #[allow(dead_code)]
     headers: BTreeMap<String, String>,
-    #[allow(dead_code)]
     connect_timeout: Duration,
-    #[allow(dead_code)]
     read_timeout: Duration,
+    /// Trivially satisfied in D1: the wire never follows
+    /// redirects at all, so configured headers can never leak
+    /// across origins. D4's OAuth flows consume the flag.
     #[allow(dead_code)]
     strict_redirect_headers: bool,
 }
@@ -911,6 +1007,11 @@ struct SpawnSpec {
     env: BTreeMap<String, String>,
     timeout: Duration,
     http: Option<HttpSettings>,
+    /// Tokio handle of the runtime serving the current call,
+    /// captured by the async handlers before they hop to
+    /// `spawn_blocking` (which runs without a runtime context).
+    /// The HTTP wire spawns its worker on it; stdio ignores it.
+    call_handle: Arc<Mutex<Option<tokio::runtime::Handle>>>,
 }
 
 struct ClientState {
@@ -960,20 +1061,13 @@ impl McpClient {
     /// with empty capabilities, then `notifications/initialized`.
     /// The handshake shares the caller's `deadline` (set at call
     /// start), writes included. Any failure kills the
-    /// half-started child and returns a named error.
+    /// half-started child and returns a named error. HTTP
+    /// configs delegate to [`http::connect_http`], which runs the
+    /// same handshake over the HTTP worker.
     fn connect(&self, deadline: Instant) -> Result<Conn, String> {
         let name = &self.spec.name;
-        if let Some(http) = &self.spec.http {
-            // Registration is lazy and connects nothing; the HTTP
-            // wire stage is separate from this stdio client, so a
-            // first call answers this named error instead of
-            // silently spawning `command` or faking success. No
-            // network activity happens here.
-            return Err(format!(
-                "mcp server '{name}' HTTP transport ({}) is not connected \
-                 in this build; no connection was attempted",
-                http.transport
-            ));
+        if self.spec.http.is_some() {
+            return http::connect_http(&self.spec, deadline);
         }
         let env = build_child_env(&self.spec.env);
         let program = resolve_program(&self.spec.command, &env);
@@ -1031,58 +1125,18 @@ impl McpClient {
             .map_err(|e| format!("mcp server '{name}' failed to start reader thread: {e}"))?;
         let mut conn = Conn {
             server_name: name.clone(),
-            child: Some(child),
-            writer: Some(Arc::new(Mutex::new(BufWriter::new(stdin)))),
+            wire: Wire::Stdio {
+                child: Some(child),
+                writer: Some(Arc::new(Mutex::new(BufWriter::new(stdin)))),
+            },
             rx,
             next_id: 0,
         };
-        let handshake = conn
-            .exchange(
-                "initialize",
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "hermes-agent",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                }),
-                deadline,
-            )
-            .and_then(|result| {
-                if result.is_object() {
-                    conn.write_message(
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/initialized",
-                        }),
-                        deadline,
-                    )
-                } else {
-                    Err(RpcFailure::Message(format!(
-                        "mcp server '{name}' initialize returned a non-object result: {}",
-                        short_error(&result.to_string())
-                    )))
-                }
-            });
-        match handshake {
-            Ok(()) => Ok(conn),
-            Err(RpcFailure::Message(detail)) => {
+        match initialize_handshake(&mut conn, name, self.spec.timeout, deadline) {
+            Ok(_) => Ok(conn),
+            Err(detail) => {
                 shutdown_conn(conn);
                 Err(detail)
-            }
-            Err(RpcFailure::Died(detail)) => {
-                shutdown_conn(conn);
-                Err(format!(
-                    "mcp server '{name}' died during initialize handshake: {detail}"
-                ))
-            }
-            Err(RpcFailure::Timeout) => {
-                shutdown_conn(conn);
-                Err(format!(
-                    "mcp server '{name}' initialize timed out after {:?}",
-                    self.spec.timeout
-                ))
             }
         }
     }
@@ -1562,6 +1616,12 @@ fn mcp_proxy_handler(
         let tools_map = tools_map.clone();
         let label = placeholder_name.clone();
         async move {
+            // The HTTP wire's worker runs on this runtime: capture
+            // its handle before hopping off-context (stdio ignores
+            // the slot). A poisoned slot keeps its previous value.
+            if let Ok(mut slot) = client.spec.call_handle.lock() {
+                *slot = tokio::runtime::Handle::try_current().ok();
+            }
             let outcome =
                 tokio::task::spawn_blocking(move || client.proxy_blocking(&args, &tools_map)).await;
             Ok(match outcome {
@@ -1585,6 +1645,11 @@ fn mcp_tool_handler(client: Arc<McpClient>, raw_tool: String) -> ToolHandler {
         let raw_tool = raw_tool.clone();
         async move {
             let label = raw_tool.clone();
+            // See `mcp_proxy_handler`: the HTTP wire needs this
+            // runtime's handle before the blocking hop.
+            if let Ok(mut slot) = client.spec.call_handle.lock() {
+                *slot = tokio::runtime::Handle::try_current().ok();
+            }
             let outcome =
                 tokio::task::spawn_blocking(move || client.call_blocking(&raw_tool, &args)).await;
             Ok(match outcome {
@@ -1621,8 +1686,9 @@ impl HermesToolRegistry {
     /// TLS posture (`ssl_verify: false`), carries unsupported
     /// custom certificates (`client_cert`/`client_key`), selects
     /// HTTP without a valid `url`, names an unknown transport,
-    /// carries an invalid header or a non-positive timeout, has
-    /// no command (stdio), or whose placeholder name collides
+    /// carries an invalid or reserved header or a non-positive
+    /// timeout, has no command (stdio), or whose placeholder name
+    /// collides
     /// with an existing tool contributes a named failure:
     /// healthy servers still register, and the returned
     /// [`ContractsError::Backend`] names every failed server and
@@ -1709,6 +1775,21 @@ impl HermesToolRegistry {
                     ));
                     continue;
                 }
+                if let Some(name) = config
+                    .headers
+                    .keys()
+                    .find(|name| http_header_is_reserved(name))
+                {
+                    failures.push(format!(
+                        "mcp server '{}' carries reserved header '{}' \
+                         (mcp-session-id, mcp-protocol-version and host \
+                         are managed by the client); nothing was \
+                         registered for it",
+                        notice_name,
+                        mcp_notice_text(name)
+                    ));
+                    continue;
+                }
                 if let Some((name, _)) = config
                     .headers
                     .iter()
@@ -1727,6 +1808,14 @@ impl HermesToolRegistry {
                 if config.connect_timeout.is_zero() {
                     failures.push(format!(
                         "mcp server '{}' connect_timeout must be positive; \
+                         nothing was registered for it",
+                        notice_name
+                    ));
+                    continue;
+                }
+                if config.read_timeout.is_zero() {
+                    failures.push(format!(
+                        "mcp server '{}' read_timeout must be positive; \
                          nothing was registered for it",
                         notice_name
                     ));
@@ -1764,6 +1853,7 @@ impl HermesToolRegistry {
                 env: config.env.clone(),
                 timeout: config.timeout,
                 http,
+                call_handle: Arc::new(Mutex::new(None)),
             }));
             let placeholder_name = mcp_prefixed_tool_name(&config.name, LAZY_PROXY_RAW_NAME);
             if self.describe(&placeholder_name).is_some() {
@@ -2367,6 +2457,50 @@ for line in sys.stdin:
             message.contains("client_cert"),
             "names the refused field: {message}"
         );
+        assert!(registry.list().is_empty(), "nothing registered");
+    }
+
+    #[test]
+    fn http_config_with_reserved_or_controlled_header_is_named() {
+        // Protocol-managed headers (session, protocol version,
+        // host) cannot be overridden by owner config: the wire
+        // sets them itself.
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("webby", "");
+        config.url = Some("https://example.invalid/mcp".to_string());
+        config
+            .headers
+            .insert("MCP-Session-Id".to_string(), "hijack".to_string());
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("reserved header override must be refused");
+        let message = error.to_string();
+        assert!(message.contains("webby"), "names the server: {message}");
+        assert!(
+            message.contains("reserved header"),
+            "names the refusal: {message}"
+        );
+        assert!(!message.contains("hijack"), "value never echoed: {message}");
+        assert!(registry.list().is_empty(), "nothing registered");
+
+        // Control characters in a header value are refused, and
+        // the echoed name is flattened.
+        let registry = HermesToolRegistry::new();
+        let mut config = McpServerConfig::new("webby", "");
+        config.url = Some("https://example.invalid/mcp".to_string());
+        config
+            .headers
+            .insert("X-Ok".to_string(), "bad\r\nvalue".to_string());
+        let error = registry
+            .register_mcp_tools(vec![config])
+            .expect_err("control characters must be refused");
+        let message = error.to_string();
+        assert!(message.contains("webby"), "names the server: {message}");
+        assert!(
+            message.contains("invalid header"),
+            "names the refusal: {message}"
+        );
+        assert!(!message.contains("bad"), "value never echoed: {message}");
         assert!(registry.list().is_empty(), "nothing registered");
     }
 

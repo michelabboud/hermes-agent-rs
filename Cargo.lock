@@ -3680,6 +3680,7 @@ dependencies = [
  "ignore",
  "image",
  "regex",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",
