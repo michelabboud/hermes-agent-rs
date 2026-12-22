@@ -7416,6 +7416,42 @@ pub async fn run_desktop_turn(turn: DesktopTurn<'_>) -> Result<UnattendedTurnOut
     .await
 }
 
+/// Live chat-turn holders by profile `state.db` path. `Weak`
+/// entries only: the registry never keeps a holder (or its
+/// writer lock) alive past the last running turn.
+static LIVE_CHAT_HOLDERS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<PathBuf, std::sync::Weak<hermes_store::StoreHolder>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Take the profile's already-open chat holder while any chat
+/// turn of that profile is live in this process, else open it.
+/// Concurrent chats therefore never contend on the exclusive
+/// writer lock, and the holder (hence the lock) is released the
+/// moment the last live turn drops it, so cron ticks and other
+/// processes never find an idle handle. The map lock is held
+/// across the open so two first turns cannot both open.
+fn shared_live_chat_holder(profile_home: &Path) -> Result<Arc<hermes_store::StoreHolder>, String> {
+    let db_path = profile_home.join("state.db");
+    let key = profile_home
+        .canonicalize()
+        .map(|home| home.join("state.db"))
+        .unwrap_or_else(|_| db_path.clone());
+    let registry = LIVE_CHAT_HOLDERS.get_or_init(Default::default);
+    let mut live = registry
+        .lock()
+        .map_err(|_| "chat holder registry is poisoned".to_owned())?;
+    live.retain(|_, holder| holder.strong_count() > 0);
+    if let Some(holder) = live.get(&key).and_then(std::sync::Weak::upgrade) {
+        return Ok(holder);
+    }
+    let holder =
+        Arc::new(hermes_store::StoreHolder::open_own_db(&db_path).map_err(|e| e.to_string())?);
+    live.insert(key, Arc::downgrade(&holder));
+    Ok(holder)
+}
+
 /// One turn through the shared runner: the unattended
 /// pipeline plus the interactive options only `run_chat_turn`
 /// supplies (`None`/`&[]` on every unattended path).
@@ -7478,6 +7514,15 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     if crate::policy::estop_is_engaged(profile_home) {
         return Err(crate::policy::estop_paused_notice(profile_home));
     }
+    // A caller-shared holder is validated before any model,
+    // transport, or session work: a holder open on another
+    // database must never receive this profile's transcript, and
+    // the refusal must not depend on credentials being present.
+    // The holder stays caller-owned and is released when the
+    // caller drops it.
+    if let Some(store) = &shared_store {
+        ensure_shared_holder_matches(store, profile_home)?;
+    }
     // The explicit chat model is selected before transport,
     // registry, session seed, and agent config are built, so
     // every one of them sees the same model. A blank explicit
@@ -7491,16 +7536,14 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // (missing-key refusal opens nothing); only then take the
     // shared holder or open the profile's own.
     let store = match shared_store {
-        Some(store) => {
-            // Validate before any session work: a holder open on
-            // another database must never receive this profile's
-            // transcript. The holder stays caller-owned and is
-            // released when the caller drops it; a runner-opened
-            // holder below drops with this function, never an
-            // idle handle held across ticks.
-            ensure_shared_holder_matches(&store, profile_home)?;
-            store
-        }
+        Some(store) => store,
+        // Chat turns of one profile share the live holder: the
+        // exclusive opener would make a second concurrent chat
+        // wait out the writer-lock patience and fail. The
+        // registry holds only a `Weak`, so the handle drops with
+        // the last live turn and is never held idle. Unattended
+        // turns keep their own per-turn holder, unchanged.
+        None if chat_gate.is_some() => shared_live_chat_holder(profile_home)?,
         None => Arc::new(
             hermes_store::StoreHolder::open_own_db(&profile_home.join("state.db"))
                 .map_err(|e| e.to_string())?,
@@ -14002,6 +14045,229 @@ fallback_providers:
             !last.contains("other session prompt"),
             "turn two must not leak the other session's prompt"
         );
+    }
+
+    /// Profile home with a loopback `.env` pointing at `base`,
+    /// plus its secrets snapshot (chat-turn fixtures).
+    fn chat_home(base: &str) -> (tempfile::TempDir, ProfileSecrets) {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join(".env"),
+            format!("OPENAI_API_KEY=chat-test-key\nHERMES_LLM_BASE_URL={base}\n"),
+        )
+        .expect("seed .env");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+        (home, secrets)
+    }
+
+    /// Run one plain chat turn (no images, no store) for the
+    /// holder/seed/refusal fixtures below.
+    async fn plain_chat_turn(
+        home: &Path,
+        secrets: &ProfileSecrets,
+        session: &str,
+        prompt: &str,
+        store: Option<Arc<hermes_store::StoreHolder>>,
+        cancel: crate::CancellationToken,
+    ) -> Result<UnattendedTurnOutcome, String> {
+        let (gate, _calls) = recording_chat_gate();
+        let preferences = serde_json::json!({});
+        run_chat_turn(ChatTurn {
+            home,
+            profile: "default",
+            python_root: None,
+            secrets,
+            skills: &[],
+            session,
+            source: "telegram",
+            prompt,
+            images: &[],
+            model: Some("chat-model"),
+            cancel,
+            store,
+            preferences: &preferences,
+            steer: Arc::new(crate::SteerInbox::new()),
+            observer: Arc::new(RecordingTurnObserver {
+                texts: Arc::new(StdMutex::new(Vec::new())),
+                tool_names: Arc::new(StdMutex::new(Vec::new())),
+            }),
+            gate,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn chat_turn_concurrent_chats_share_one_live_holder() {
+        // Two chats of one profile in one process: the exclusive
+        // opener would make the second wait out the writer-lock
+        // patience and fail. Within a profile the live holder is
+        // shared instead.
+        let (base, _captured) = fake_openai_server("shared reply");
+        let (home, secrets) = chat_home(&base);
+        let (a, b) = tokio::join!(
+            plain_chat_turn(
+                home.path(),
+                &secrets,
+                "chat-share-a",
+                "first chat",
+                None,
+                crate::CancellationToken::new(),
+            ),
+            plain_chat_turn(
+                home.path(),
+                &secrets,
+                "chat-share-b",
+                "second chat",
+                None,
+                crate::CancellationToken::new(),
+            ),
+        );
+        let a = a.expect("first concurrent chat runs");
+        let b = b.expect("second concurrent chat runs");
+        assert!(a.completed && b.completed, "{a:?} {b:?}");
+    }
+
+    #[tokio::test]
+    async fn chat_turn_releases_holder_after_turn() {
+        // No idle handle survives the turn: the profile's writer
+        // lock is free again, so an exclusive opener (cron tick,
+        // dashboard) succeeds right after.
+        let (base, _captured) = fake_openai_server("release reply");
+        let (home, secrets) = chat_home(&base);
+        let outcome = plain_chat_turn(
+            home.path(),
+            &secrets,
+            "chat-release",
+            "hello",
+            None,
+            crate::CancellationToken::new(),
+        )
+        .await
+        .expect("chat turn runs");
+        assert!(outcome.completed, "{outcome:?}");
+        hermes_store::StoreHolder::open_own_db(&home.path().join("state.db"))
+            .expect("holder released: exclusive open succeeds after the turn");
+    }
+
+    #[tokio::test]
+    async fn chat_turn_wrong_profile_store_refused_without_echo() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        let wrong = Arc::new(
+            hermes_store::StoreHolder::open_own_db(&other.path().join("state.db"))
+                .expect("holder opens"),
+        );
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>()),
+            home.path(),
+            None,
+        );
+        let error = plain_chat_turn(
+            home.path(),
+            &secrets,
+            "chat-wrong-store",
+            "private request text",
+            Some(wrong),
+            crate::CancellationToken::new(),
+        )
+        .await
+        .expect_err("mismatched holder must refuse the chat turn");
+        assert!(error.contains("does not match"), "{error}");
+        assert!(!error.contains("private request text"), "{error}");
+        assert!(
+            !home.path().join("state.db").exists(),
+            "refused turn must not create this profile's state.db"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_turn_seeds_system_row_once_per_session() {
+        let (base, _captured) = fake_openai_server("seed reply");
+        let (home, secrets) = chat_home(&base);
+        for prompt in ["first", "second"] {
+            let out = plain_chat_turn(
+                home.path(),
+                &secrets,
+                "chat-seed-once",
+                prompt,
+                None,
+                crate::CancellationToken::new(),
+            )
+            .await
+            .expect("chat turn runs");
+            assert!(out.completed, "{out:?}");
+        }
+        let store = hermes_store::ReadOnlyStore::open_read_only(&home.path().join("state.db"))
+            .expect("reopen state.db read-only");
+        let sid = hermes_contracts::SessionId::new("chat-seed-once".to_owned());
+        let messages = store.load_messages(&sid).expect("load messages");
+        let system_rows = messages.iter().filter(|m| m.role == "system").count();
+        assert!(
+            system_rows <= 1,
+            "the system seed is written once per session, saw {system_rows}"
+        );
+        assert_eq!(
+            messages.iter().filter(|m| m.role == "user").count(),
+            2,
+            "one user row per turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_turn_interrupted_is_never_complete_nor_echoed() {
+        let (base, _captured) = fake_openai_server("never delivered");
+        let (home, secrets) = chat_home(&base);
+        let cancel = crate::CancellationToken::new();
+        cancel.cancel();
+        let result = plain_chat_turn(
+            home.path(),
+            &secrets,
+            "chat-cancelled",
+            "private request text",
+            None,
+            cancel,
+        )
+        .await;
+        match result {
+            Ok(outcome) => {
+                assert!(!outcome.completed, "cancelled turn must not complete");
+                assert!(outcome.require_completed_text().is_err());
+            }
+            Err(error) => assert!(!error.contains("private request text"), "{error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_turn_gate_never_grants_ask_class_calls_yet() {
+        // The chat gate rides on the deny-prompt registry but the
+        // policy still denies Ask: the gate is never consulted and
+        // the inner registry never sees the call (the next task
+        // wires the prompt).
+        let (chat_gate, gate_calls) = recording_chat_gate();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let inner: Arc<dyn ToolRegistry> = Arc::new(RecordingRegistry { seen: seen.clone() });
+        let home = tempfile::tempdir().expect("tempdir");
+        let gate =
+            DenyPromptRegistry::new(inner, home.path().to_path_buf(), home.path().to_path_buf())
+                .with_chat_gate(chat_gate);
+        let out = gate
+            .dispatch(call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": "print('hello')"}),
+            ))
+            .await
+            .expect("dispatch returns a denial value");
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(
+            out["content"].as_str().unwrap().contains("BLOCKED"),
+            "{out}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "inner never dispatched");
+        assert!(gate_calls.lock().unwrap().is_empty(), "gate not consulted");
     }
 
     fn turn_result(
