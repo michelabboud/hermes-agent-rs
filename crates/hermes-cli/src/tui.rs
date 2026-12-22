@@ -100,6 +100,12 @@ use theme::*;
 #[allow(dead_code)]
 mod voice_text;
 
+/// Terminal voice capture worker (S20a): exclusive microphone
+/// lifetime on a blocking thread, generation-tagged events, and the
+/// injected source/STT seams; UI arbitration lives in S20.
+#[allow(dead_code)]
+mod voice_mode;
+
 /// Collapsible multiline paste chips (09-G3): span binding,
 /// labels, rebasing, and folded display construction.
 mod paste;

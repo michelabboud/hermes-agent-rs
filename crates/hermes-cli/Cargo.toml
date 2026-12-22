@@ -94,6 +94,11 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 # `<profile>/cache/whisper/`; without the feature `/wake` is an
 # honest notice and changes nothing.
 wake = ["hermes-voice/audio-capture", "hermes-voice/wake-sherpa", "hermes-media/local-stt"]
+# Terminal voice mode (S20a): microphone capture + spoken-reply
+# playback backends and the native local Whisper engine. Off by
+# default: without it voice reports a static unavailable notice and
+# changes nothing.
+voice = ["hermes-voice/audio-capture", "hermes-voice/playback-rodio", "hermes-agent/local-stt"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
