@@ -262,6 +262,21 @@ impl ImportRollback {
         install
     }
 
+    /// Captured prior bytes for one member, read back from its
+    /// private preimage copy (never the live file). `None` when the
+    /// member was absent at capture.
+    fn captured_old_member(member: &ImportRollback) -> Result<Option<(Vec<u8>, u32)>, String> {
+        let Some(preimage) = member.preimages.first() else {
+            return Err("pair rollback is missing a captured member".to_owned());
+        };
+        let Some(copy) = &preimage.copy else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(copy)
+            .map_err(|e| format!("cannot read rollback copy {}: {e}", copy.display()))?;
+        Ok(Some((bytes, preimage.mode.unwrap_or(0o600))))
+    }
+
     /// Remove this entry's preimage copies after its rollback
     /// succeeded (post-commit cleanup warns only). Missing copies
     /// are already gone and read as success.
@@ -284,6 +299,126 @@ impl ImportRollback {
                 self.target.display(),
                 failures.join(", ")
             ))
+        }
+    }
+}
+
+/// Grouped rollback ledger for one journaled settings pair
+/// (`.env` + `config.yaml`) at a profile home (plan-11 11.07c).
+/// Both members snapshot exactly like single entries (never
+/// databases, so no siblings). Which rollback the caller runs
+/// depends on what existed at capture: both old files present
+/// means the pair republishes journaled through its retained
+/// guard; partial or absent means exact-presence restore from
+/// these preimages under that guard.
+pub(crate) struct PairRollback {
+    home: PathBuf,
+    members: [ImportRollback; 2],
+}
+
+impl PairRollback {
+    /// Snapshot both pair files. A second-member capture failure
+    /// discards the first member's copies before refusing, so no
+    /// preimage leaks past a refused capture.
+    pub(crate) fn capture(home: &Path) -> Result<Self, String> {
+        let env = ImportRollback::capture(&home.join(".env"), false)?;
+        match ImportRollback::capture(&home.join("config.yaml"), false) {
+            Ok(config) => Ok(Self {
+                home: home.to_path_buf(),
+                members: [env, config],
+            }),
+            Err(error) => {
+                if let Err(warning) = env.discard() {
+                    return Err(format!("{error}; {warning}"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether both old files existed at capture (journaled
+    /// republish path) as opposed to partial or absent
+    /// (exact-presence ledger path).
+    pub(crate) fn both_old_present(&self) -> bool {
+        self.members.iter().all(|member| {
+            member
+                .preimages
+                .iter()
+                .all(|preimage| preimage.copy.is_some())
+        })
+    }
+
+    /// Captured prior bytes and modes in (`.env`, `config.yaml`)
+    /// order, for journaled republish. Errors when either member
+    /// was absent at capture (the caller takes the ledger path
+    /// instead) or a copy is unreadable.
+    pub(crate) fn captured_old_pair(&self) -> Result<[(Vec<u8>, u32); 2], String> {
+        let mut olds = Vec::with_capacity(2);
+        for member in &self.members {
+            match ImportRollback::captured_old_member(member)? {
+                Some(old) => olds.push(old),
+                None => {
+                    return Err(format!(
+                        "no preimage for {}: it was absent at capture",
+                        member.target.display()
+                    ));
+                }
+            }
+        }
+        olds.try_into().map_err(|_| {
+            format!(
+                "pair rollback for {} captured an unexpected member count",
+                self.home.display()
+            )
+        })
+    }
+
+    /// Exact-presence restore of both members (partial/absent
+    /// path): existing originals regain bytes and modes, newly
+    /// published paths are removed. Every path is attempted even
+    /// after failures. Copies are kept either way.
+    pub(crate) fn restore(&self) -> Result<(), String> {
+        let mut unrestored = Vec::new();
+        for member in self.members.iter().rev() {
+            for preimage in member.preimages.iter().rev() {
+                if let Err(e) = ImportRollback::restore_one(preimage) {
+                    let copy = preimage
+                        .copy
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "no copy (was absent at capture)".to_owned());
+                    unrestored.push(format!(
+                        "{} ({e}; usable copy {copy})",
+                        preimage.live.display()
+                    ));
+                }
+            }
+        }
+        if unrestored.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "rollback is INCOMPLETE for {}: unrestored paths {}; recover them manually before restarting Hermes processes",
+                self.home.display(),
+                unrestored.join("; ")
+            ))
+        }
+    }
+
+    /// Remove both members' copies after a successful rollback or
+    /// commit (warn only). Missing copies read as success.
+    pub(crate) fn discard(self) -> Result<(), String> {
+        let [env, config] = self.members;
+        let mut failures = Vec::new();
+        for member in [env, config] {
+            if let Err(e) = member.discard() {
+                failures.push(e);
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
         }
     }
 }

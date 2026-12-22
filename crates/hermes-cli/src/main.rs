@@ -15618,18 +15618,138 @@ fn remove_publish_temps(temps: &[(PathBuf, PathBuf)]) -> Vec<String> {
     failures
 }
 
-/// Roll back attempted publish entries in reverse after `error`.
-/// `ledgers` parallels `temps`; `attempted` holds attempted member
-/// indices in install order; `skip` is the failed member to leave
+/// One publishable unit: a lone file installed by rename, or a
+/// settings pair (`.env` + `config.yaml` at one profile home)
+/// installed journaled as a single attempt under its retained
+/// guard. Pairs classify only at root and direct named profile
+/// homes; arbitrary nested files and single members stay singles.
+enum PublishUnit {
+    Single {
+        tmp: PathBuf,
+        target: PathBuf,
+    },
+    Pair {
+        home: PathBuf,
+        env_tmp: PathBuf,
+        config_tmp: PathBuf,
+    },
+}
+
+/// Rollback ledger per [`PublishUnit`]: the single entry's file
+/// ledger, or the pair's grouped ledger.
+enum UnitLedger {
+    Single(Option<import_rollback::ImportRollback>),
+    Pair(Option<import_rollback::PairRollback>),
+}
+
+/// Discard one unit's preimage copies (post-commit or post-rollback
+/// cleanup, warn only). Missing copies read as success.
+fn discard_unit_ledger(ledger: UnitLedger) -> Result<(), String> {
+    match ledger {
+        UnitLedger::Single(slot) => match slot {
+            Some(ledger) => ledger.discard(),
+            None => Ok(()),
+        },
+        UnitLedger::Pair(slot) => match slot {
+            Some(ledger) => ledger.discard(),
+            None => Ok(()),
+        },
+    }
+}
+
+/// The retained write guard for a canonical pair home, if that
+/// home was locked.
+fn guard_for<'a>(
+    guards: &'a [(PathBuf, hermes_config::ConfigWriteLock)],
+    home: &Path,
+) -> Option<&'a hermes_config::ConfigWriteLock> {
+    guards
+        .iter()
+        .find(|(guarded, _)| guarded == home)
+        .map(|(_, guard)| guard)
+}
+
+/// Roll back one attempted pair unit in reverse order. With both
+/// old files present the journal is resolved first and the
+/// captured bytes and modes republish journaled; with a partial or
+/// absent old pair the exact presence restores from the ledger
+/// under the retained guard. A journal recovery failure retains
+/// that pair's artifacts, avoids raw overwrites of the pair, and
+/// reports incomplete; the ledger copies stay for manual recovery.
+fn rollback_pair_unit(
+    home: &Path,
+    ledger: import_rollback::PairRollback,
+    guard: Option<&hermes_config::ConfigWriteLock>,
+    restored: &mut usize,
+    incomplete: &mut Vec<String>,
+    cleanup_warnings: &mut Vec<String>,
+) {
+    let Some(guard) = guard else {
+        incomplete.push(format!(
+            "{}: no retained write guard, so the pair was left untouched; rollback is INCOMPLETE",
+            home.display()
+        ));
+        return;
+    };
+    if let Err(e) = guard.recover_aux_pair_while_locked() {
+        incomplete.push(format!(
+            "{}: journal recovery failed ({e}); pair artifacts retained, live pair untouched; rollback is INCOMPLETE",
+            home.display()
+        ));
+        return;
+    }
+    if ledger.both_old_present() {
+        let olds = match ledger.captured_old_pair() {
+            Ok(olds) => olds,
+            Err(e) => {
+                incomplete.push(e);
+                return;
+            }
+        };
+        let [(env_bytes, env_mode), (config_bytes, config_mode)] = olds;
+        match guard.publish_aux_pair_while_locked(&env_bytes, &config_bytes, env_mode, config_mode)
+        {
+            Ok(()) => {
+                *restored += 1;
+                if let Err(e) = ledger.discard() {
+                    cleanup_warnings.push(e);
+                }
+            }
+            Err(e) => incomplete.push(format!(
+                "{}: cannot republish preimages ({e}); journal artifacts retained; rollback is INCOMPLETE",
+                home.display()
+            )),
+        }
+        return;
+    }
+    match ledger.restore() {
+        Ok(()) => {
+            *restored += 1;
+            if let Err(e) = ledger.discard() {
+                cleanup_warnings.push(e);
+            }
+        }
+        // Copies stay: restore only borrows, so dropping the
+        // ledger here keeps them for manual recovery.
+        Err(e) => incomplete.push(e),
+    }
+}
+
+/// Roll back attempted publish units in reverse after `error`.
+/// `ledgers` parallels `units`; `attempted` holds attempted unit
+/// indices in install order; `skip` is the failed unit to leave
 /// alone when its leaf may be foreign (first-board link blocked by
 /// an appeared board). Staged temps are removed (unique to this
 /// run). Returns the full report: the original error plus
 /// full-vs-incomplete rollback status with every unrestored path
 /// and usable copy. The caller drops private SQLite handles first;
-/// live advisory locks stay held through the rollback.
+/// live advisory locks and config guards stay held through the
+/// rollback.
 fn rollback_publish(
-    mut ledgers: Vec<Option<import_rollback::ImportRollback>>,
+    units: &[PublishUnit],
+    mut ledgers: Vec<UnitLedger>,
     temps: &[(PathBuf, PathBuf)],
+    guards: &[(PathBuf, hermes_config::ConfigWriteLock)],
     attempted: &[usize],
     skip: Option<usize>,
     error: String,
@@ -15640,38 +15760,67 @@ fn rollback_publish(
     let mut cleanup_warnings = Vec::new();
     for &index in attempted.iter().rev() {
         if Some(index) == skip {
+            let where_ = match &units[index] {
+                PublishUnit::Single { target, .. } => target.display().to_string(),
+                PublishUnit::Pair { home, .. } => home.display().to_string(),
+            };
             incomplete.push(format!(
-                "{} (retained: its leaf may belong to an uncooperating process, so it was never unlinked; sidecars stay aside as reported above)",
-                temps[index].1.display()
+                "{where_} (retained: its leaf may belong to an uncooperating process, so it was never unlinked; sidecars stay aside as reported above)"
             ));
             // The retained `.import-old*` asides stay the reported
             // recovery path; the redundant ledger copies go.
-            if let Some(ledger) = ledgers[index].take()
-                && let Err(e) = ledger.discard()
+            let ledger = match &mut ledgers[index] {
+                UnitLedger::Single(slot) => {
+                    slot.take().map(|ledger| UnitLedger::Single(Some(ledger)))
+                }
+                UnitLedger::Pair(slot) => slot.take().map(|ledger| UnitLedger::Pair(Some(ledger))),
+            };
+            if let Some(ledger) = ledger
+                && let Err(e) = discard_unit_ledger(ledger)
             {
                 cleanup_warnings.push(e);
             }
             continue;
         }
-        let Some(ledger) = ledgers[index].take() else {
-            continue;
-        };
-        match ledger.restore() {
-            Ok(()) => {
-                restored += 1;
-                if let Err(e) = ledger.discard() {
-                    cleanup_warnings.push(e);
+        match &mut ledgers[index] {
+            UnitLedger::Single(slot) => {
+                let Some(ledger) = slot.take() else {
+                    continue;
+                };
+                match ledger.restore() {
+                    Ok(()) => {
+                        restored += 1;
+                        if let Err(e) = ledger.discard() {
+                            cleanup_warnings.push(e);
+                        }
+                    }
+                    // Copies stay: restore only borrows, so dropping
+                    // the ledger here keeps them for manual recovery.
+                    Err(e) => incomplete.push(e),
                 }
             }
-            // Copies stay: restore only borrows, so dropping the
-            // ledger here keeps them for manual recovery.
-            Err(e) => incomplete.push(e),
+            UnitLedger::Pair(slot) => {
+                let Some(ledger) = slot.take() else {
+                    continue;
+                };
+                let PublishUnit::Pair { home, .. } = &units[index] else {
+                    unreachable!("pair ledger parallels a pair unit");
+                };
+                rollback_pair_unit(
+                    home,
+                    ledger,
+                    guard_for(guards, home),
+                    &mut restored,
+                    &mut incomplete,
+                    &mut cleanup_warnings,
+                );
+            }
         }
     }
-    // Unattempted members installed nothing: discard their preimage
+    // Unattempted units installed nothing: discard their preimage
     // copies (warn only).
-    for ledger in ledgers.into_iter().flatten() {
-        if let Err(e) = ledger.discard() {
+    for ledger in ledgers.into_iter() {
+        if let Err(e) = discard_unit_ledger(ledger) {
             cleanup_warnings.push(e);
         }
     }
@@ -16078,19 +16227,54 @@ fn publish_staged_import_with_fault(
     // Backups can contain named profiles. Always take the root lock
     // first and the affected profile locks in sorted order. Recovery
     // can restore a file that --keep-host needs to check for.
-    let mut homes = std::collections::BTreeSet::from([profile_home.to_path_buf()]);
+    let mut nominal_homes = std::collections::BTreeSet::from([profile_home.to_path_buf()]);
     for rel in &members {
         if let Ok(under_profiles) = rel.strip_prefix("profiles") {
             let mut parts = under_profiles.components();
             if let (Some(name), Some(_)) = (parts.next(), parts.next()) {
-                homes.insert(profile_home.join("profiles").join(name));
+                nominal_homes.insert(profile_home.join("profiles").join(name));
             }
         }
     }
-    let _config_locks = homes
-        .iter()
-        .map(|home| hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string()))
+    // Create missing profile homes (as acquisition does),
+    // canonicalize, and deduplicate aliases so guards are keyed by
+    // canonical parent. Acquire root first, then distinct named
+    // homes in sorted order; acquisition recovers each home's
+    // pending pair journal before anything publishes.
+    let mut canonical_homes: Vec<PathBuf> = Vec::new();
+    for home in &nominal_homes {
+        std::fs::create_dir_all(home)
+            .map_err(|e| format!("cannot create profile directory {}: {e}", home.display()))?;
+        let canonical = home
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve profile directory {}: {e}", home.display()))?;
+        if !canonical_homes.contains(&canonical) {
+            canonical_homes.push(canonical);
+        }
+    }
+    let root_canonical = profile_home.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve profile directory {}: {e}",
+            profile_home.display()
+        )
+    })?;
+    let mut ordered_homes = vec![root_canonical];
+    let mut rest: Vec<PathBuf> = canonical_homes
+        .into_iter()
+        .filter(|home| *home != ordered_homes[0])
+        .collect();
+    rest.sort();
+    ordered_homes.extend(rest);
+    let config_locks: Vec<(PathBuf, hermes_config::ConfigWriteLock)> = ordered_homes
+        .into_iter()
+        .map(|home| {
+            hermes_config::ConfigWriteLock::acquire(&home)
+                .map(|guard| (home, guard))
+                .map_err(|e| e.to_string())
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    // `config_locks` stays alive through publish, any rollback,
+    // and private-file disposal; the guards drop only at the end.
     let mut kept_host_files = Vec::new();
     if keep_host {
         let names = KEEP_HOST_FILES
@@ -16285,15 +16469,76 @@ fn publish_staged_import_with_fault(
             return Err(error);
         }
     };
+    // Group staged files into publish units: a `.env` + `config.yaml`
+    // pair at a locked home (root or a direct named profile home)
+    // publishes journaled as one attempt; everything else stays a
+    // single rename. Grouping follows canonical targets, so the
+    // alias refusal above still fires before any live publication.
+    let mut units: Vec<PublishUnit> = Vec::new();
+    let mut consumed = vec![false; temps.len()];
+    for (index, (tmp, target)) in temps.iter().enumerate() {
+        if consumed[index] {
+            continue;
+        }
+        let sibling = match target.file_name().and_then(|name| name.to_str()) {
+            Some(".env") => Some("config.yaml"),
+            Some("config.yaml") => Some(".env"),
+            _ => None,
+        };
+        let parent = target.parent();
+        let pair_home = match (sibling, parent) {
+            (Some(sibling), Some(parent))
+                if config_locks
+                    .iter()
+                    .any(|(home, _)| home.as_path() == parent) =>
+            {
+                temps
+                    .iter()
+                    .position(|(_, other)| {
+                        other.parent() == Some(parent)
+                            && other.file_name().is_some_and(|name| name == sibling)
+                    })
+                    .map(|sibling_index| (parent.to_path_buf(), sibling_index))
+            }
+            _ => None,
+        };
+        if let Some((home, sibling_index)) = pair_home {
+            consumed[index] = true;
+            consumed[sibling_index] = true;
+            let (env_tmp, config_tmp) = if target.file_name().is_some_and(|name| name == ".env") {
+                (tmp.clone(), temps[sibling_index].0.clone())
+            } else {
+                (temps[sibling_index].0.clone(), tmp.clone())
+            };
+            units.push(PublishUnit::Pair {
+                home,
+                env_tmp,
+                config_tmp,
+            });
+            continue;
+        }
+        units.push(PublishUnit::Single {
+            tmp: tmp.clone(),
+            target: target.clone(),
+        });
+    }
     // Rollback ledger (11.07b): snapshot every live target after
     // preparation and lock acquisition, before the first mutation.
-    // Import locks are held from here through publish and any
-    // rollback, so absence recorded now means this publish created
-    // whatever appears later.
-    let mut ledgers: Vec<Option<import_rollback::ImportRollback>> = Vec::new();
-    for (_tmp, target) in &temps {
-        match import_rollback::ImportRollback::capture(target, import_target_is_db(target)) {
-            Ok(ledger) => ledgers.push(Some(ledger)),
+    // Import locks and config guards are held from here through
+    // publish and any rollback, so absence recorded now means this
+    // publish created whatever appears later.
+    let mut ledgers: Vec<UnitLedger> = Vec::new();
+    for unit in &units {
+        let ledger = match unit {
+            PublishUnit::Single { target, .. } => {
+                import_rollback::ImportRollback::capture(target, import_target_is_db(target))
+                    .map(|ledger| UnitLedger::Single(Some(ledger)))
+            }
+            PublishUnit::Pair { home, .. } => import_rollback::PairRollback::capture(home)
+                .map(|ledger| UnitLedger::Pair(Some(ledger))),
+        };
+        match ledger {
+            Ok(ledger) => ledgers.push(ledger),
             Err(e) => {
                 let mut error = format!("{e}; nothing was published");
                 for failure in remove_publish_temps(&temps) {
@@ -16304,47 +16549,142 @@ fn publish_staged_import_with_fault(
         }
     }
     let mut published = 0usize;
-    // Attempted entries, tracked before their first mutation.
+    // Attempted units, tracked before their first mutation. A pair
+    // is one attempt and counts two files.
     let mut attempted: Vec<usize> = Vec::new();
-    for (index, (tmp, target)) in temps.iter().enumerate() {
+    for (index, unit) in units.iter().enumerate() {
         attempted.push(index);
-        if let Some(inject) = fault.as_deref_mut()
-            && let Err(e) = inject(target, PublishFaultPoint::BeforeInstall)
-        {
-            drop(new_kanban_locks);
-            return Err(rollback_publish(ledgers, &temps, &attempted, None, e));
-        }
-        let installed = if is_db_target(target).is_some() {
-            publish_db_locked(tmp, target, new_kanban_locks.contains_key(tmp))
-        } else {
-            std::fs::rename(tmp, target)
-                .map_err(|e| format!("cannot publish {} ({e})", target.display()))
+        // The preinstall seam fires for ordinary and pair entries
+        // alike; pairs report their journal temp so tests can block
+        // pair staging without touching live files.
+        let fault_target: PathBuf = match unit {
+            PublishUnit::Single { target, .. } => target.clone(),
+            PublishUnit::Pair { home, .. } => home.join(hermes_config::AUX_MANIFEST_TEMP),
         };
-        if let Err(e) = installed {
-            // A first-board link blocked by an appeared board leaves
-            // a possibly foreign leaf: never unlink it — skip that
-            // entry's restore and report incomplete.
-            let skip = if e.contains(APPEARED_BOARD_MARKER) && new_kanban_locks.contains_key(tmp) {
-                Some(index)
-            } else {
-                None
-            };
-            drop(new_kanban_locks);
-            return Err(rollback_publish(ledgers, &temps, &attempted, skip, e));
-        }
         if let Some(inject) = fault.as_deref_mut()
-            && let Err(e) = inject(target, PublishFaultPoint::AfterInstall)
+            && let Err(e) = inject(&fault_target, PublishFaultPoint::BeforeInstall)
         {
             drop(new_kanban_locks);
-            return Err(rollback_publish(ledgers, &temps, &attempted, None, e));
+            return Err(rollback_publish(
+                &units,
+                ledgers,
+                &temps,
+                &config_locks,
+                &attempted,
+                None,
+                e,
+            ));
         }
-        published += 1;
+        match unit {
+            PublishUnit::Single { tmp, target } => {
+                let installed = if is_db_target(target).is_some() {
+                    publish_db_locked(tmp, target, new_kanban_locks.contains_key(tmp))
+                } else {
+                    std::fs::rename(tmp, target)
+                        .map_err(|e| format!("cannot publish {} ({e})", target.display()))
+                };
+                if let Err(e) = installed {
+                    // A first-board link blocked by an appeared board
+                    // leaves a possibly foreign leaf: never unlink
+                    // it — skip that unit's restore and report
+                    // incomplete.
+                    let skip = if e.contains(APPEARED_BOARD_MARKER)
+                        && new_kanban_locks.contains_key(tmp)
+                    {
+                        Some(index)
+                    } else {
+                        None
+                    };
+                    drop(new_kanban_locks);
+                    return Err(rollback_publish(
+                        &units,
+                        ledgers,
+                        &temps,
+                        &config_locks,
+                        &attempted,
+                        skip,
+                        e,
+                    ));
+                }
+            }
+            PublishUnit::Pair {
+                home,
+                env_tmp,
+                config_tmp,
+            } => {
+                // Read the two prepared 0600 temp payloads and
+                // publish both journaled under the retained guard.
+                let read_payload = |tmp: &Path| {
+                    std::fs::read(tmp).map_err(|e| {
+                        format!("cannot read prepared payload {} ({e})", tmp.display())
+                    })
+                };
+                let pair_error = (|| {
+                    let guard = guard_for(&config_locks, home)
+                        .ok_or_else(|| format!("no retained write guard for {}", home.display()))?;
+                    let env_bytes = read_payload(env_tmp)?;
+                    let config_bytes = read_payload(config_tmp)?;
+                    guard
+                        .publish_aux_pair_while_locked(&env_bytes, &config_bytes, 0o600, 0o600)
+                        .map_err(|e| e.to_string())
+                })();
+                if let Err(e) = pair_error {
+                    drop(new_kanban_locks);
+                    return Err(rollback_publish(
+                        &units,
+                        ledgers,
+                        &temps,
+                        &config_locks,
+                        &attempted,
+                        None,
+                        e,
+                    ));
+                }
+            }
+        }
+        if let Some(inject) = fault.as_deref_mut()
+            && let Err(e) = inject(&fault_target, PublishFaultPoint::AfterInstall)
+        {
+            drop(new_kanban_locks);
+            return Err(rollback_publish(
+                &units,
+                ledgers,
+                &temps,
+                &config_locks,
+                &attempted,
+                None,
+                e,
+            ));
+        }
+        published += match unit {
+            PublishUnit::Single { .. } => 1,
+            PublishUnit::Pair { .. } => 2,
+        };
     }
     // Post-commit preimage cleanup warns only: it must never turn a
     // committed restore into a failure.
-    for ledger in ledgers.into_iter().flatten() {
-        if let Err(e) = ledger.discard() {
+    for ledger in ledgers.into_iter() {
+        if let Err(e) = discard_unit_ledger(ledger) {
             eprintln!("warning: {e}");
+        }
+    }
+    // Pair temps were read, not renamed: remove the private 0600
+    // payloads before the guards drop.
+    for unit in &units {
+        if let PublishUnit::Pair {
+            env_tmp,
+            config_tmp,
+            ..
+        } = unit
+        {
+            for tmp in [env_tmp, config_tmp] {
+                if let Err(e) = remove_import_temp(tmp) {
+                    eprintln!(
+                        "warning: cannot remove publish temp {} ({e})",
+                        tmp.display()
+                    );
+                }
+            }
         }
     }
     // Close the SQLite locks on linked kanban installs before removing
@@ -28117,6 +28457,192 @@ mod tests {
             "imported"
         );
         for profile in [home.path(), &named] {
+            assert!(!hermes_config::ConfigWriteLock::recovery_pending(profile).unwrap());
+        }
+    }
+
+    /// Forced import publishes each settings pair (`.env` +
+    /// `config.yaml`) journaled as one attempt counting two files.
+    /// Blocking the named pair's staging after recovery leaves the
+    /// failed pair intact while earlier databases and pairs regain
+    /// their preimages.
+    #[test]
+    fn force_import_pairs_root_and_named_profile_settings() {
+        fn write_pair(home: &Path, env: &[u8], config: &[u8]) {
+            std::fs::write(home.join(".env"), env).expect("seed env");
+            std::fs::write(home.join("config.yaml"), config).expect("seed config");
+        }
+
+        // Phase 1: root pair, named pair, and a config-only member
+        // for a second named profile publish as five files; the
+        // config-only profile gains no `.env`.
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let named_a = home.path().join("profiles/a");
+        let named_b = home.path().join("profiles/b");
+        std::fs::create_dir_all(&named_a).unwrap();
+        std::fs::create_dir_all(&named_b).unwrap();
+        write_pair(home.path(), b"live-root-env\n", b"model: live-root\n");
+        write_pair(&named_a, b"live-a-env\n", b"model: live-a\n");
+        std::fs::write(named_b.join("config.yaml"), "model: live-b\n").unwrap();
+        let staged_a = staging.path().join("profiles/a");
+        let staged_b = staging.path().join("profiles/b");
+        std::fs::create_dir_all(&staged_a).unwrap();
+        std::fs::create_dir_all(&staged_b).unwrap();
+        write_pair(
+            staging.path(),
+            b"staged-root-env\n",
+            b"model: staged-root\n",
+        );
+        write_pair(&staged_a, b"staged-a-env\n", b"model: staged-a\n");
+        std::fs::write(staged_b.join("config.yaml"), "model: staged-b\n").unwrap();
+
+        let published = publish_staged_import(home.path(), staging.path(), false, false).unwrap();
+        assert_eq!(published.files, 5);
+        assert_eq!(
+            std::fs::read(home.path().join(".env")).unwrap(),
+            b"staged-root-env\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("config.yaml")).unwrap(),
+            "model: staged-root\n"
+        );
+        assert_eq!(
+            std::fs::read(named_a.join(".env")).unwrap(),
+            b"staged-a-env\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(named_a.join("config.yaml")).unwrap(),
+            "model: staged-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(named_b.join("config.yaml")).unwrap(),
+            "model: staged-b\n"
+        );
+        assert!(
+            !named_b.join(".env").exists(),
+            "config-only profile gains no .env"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [
+                home.path().join(".env"),
+                home.path().join("config.yaml"),
+                named_a.join(".env"),
+                named_a.join("config.yaml"),
+            ] {
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{} publishes 0600",
+                    path.display()
+                );
+            }
+        }
+        for profile in [home.path(), &named_a, &named_b] {
+            assert!(!hermes_config::ConfigWriteLock::recovery_pending(profile).unwrap());
+        }
+
+        // Phase 2: block the named pair's staging via its journal
+        // temp after lock-acquire recovery. The failed pair stays
+        // intact and earlier databases and pairs regain preimages.
+        let home2 = tempfile::tempdir().unwrap();
+        let staging2 = tempfile::tempdir().unwrap();
+        let live_a = home2.path().join("profiles/a");
+        let live_b = home2.path().join("profiles/b");
+        std::fs::create_dir_all(&live_a).unwrap();
+        std::fs::create_dir_all(&live_b).unwrap();
+        write_pair(home2.path(), b"live-root-env\n", b"model: live-root\n");
+        write_pair(&live_a, b"live-a-env\n", b"model: live-a\n");
+        std::fs::write(live_b.join("config.yaml"), "model: live-b\n").unwrap();
+        seed_holder_db(&home2.path().join("state.db"), "live-session");
+        {
+            let store =
+                hermes_cron::CronStore::open(&home2.path().join("cron.db")).expect("seed cron");
+            store.wal_checkpoint_truncate().expect("checkpoint");
+        }
+        // A leftover staging-phase journal at the named home must be
+        // recovered at lock acquisition, before the blocked staging.
+        std::fs::write(
+            live_a.join(hermes_config::AUX_MANIFEST_NAME),
+            serde_json::json!({
+                "generation": "pair-test-recovery",
+                "state": "staging",
+                "env_existed": false,
+                "config_existed": false,
+            })
+            .to_string(),
+        )
+        .expect("seed staging journal");
+        let staged_a2 = staging2.path().join("profiles/a");
+        let staged_b2 = staging2.path().join("profiles/b");
+        std::fs::create_dir_all(&staged_a2).unwrap();
+        std::fs::create_dir_all(&staged_b2).unwrap();
+        write_pair(
+            staging2.path(),
+            b"staged-root-env\n",
+            b"model: staged-root\n",
+        );
+        write_pair(&staged_a2, b"staged-a-env\n", b"model: staged-a\n");
+        std::fs::write(staged_b2.join("config.yaml"), "model: staged-b\n").unwrap();
+        seed_holder_db(&staging2.path().join("state.db"), "staged-session");
+        {
+            let store =
+                hermes_cron::CronStore::open(&staging2.path().join("cron.db")).expect("stage cron");
+            store.wal_checkpoint_truncate().expect("checkpoint");
+        }
+        let live_bytes: Vec<(PathBuf, Vec<u8>)> = [
+            PathBuf::from(".env"),
+            PathBuf::from("config.yaml"),
+            PathBuf::from("profiles/a/.env"),
+            PathBuf::from("profiles/a/config.yaml"),
+            PathBuf::from("profiles/b/config.yaml"),
+            PathBuf::from("state.db"),
+            PathBuf::from("cron.db"),
+        ]
+        .into_iter()
+        .map(|rel| {
+            let bytes = std::fs::read(home2.path().join(&rel)).unwrap();
+            (rel, bytes)
+        })
+        .collect();
+        let mut fault = |target: &Path, point: PublishFaultPoint| -> Result<(), String> {
+            // Match by trailing components: the publish path joins
+            // the journal temp onto the canonical home, which may
+            // resolve symlinks above the tempdir.
+            let blocks_named_pair = target
+                .file_name()
+                .is_some_and(|name| name == hermes_config::AUX_MANIFEST_TEMP)
+                && target
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with("profiles/a"));
+            if point == PublishFaultPoint::BeforeInstall && blocks_named_pair {
+                return Err("injected failure before named-pair staging".to_owned());
+            }
+            Ok(())
+        };
+        let error = publish_staged_import_with_fault(
+            home2.path(),
+            staging2.path(),
+            false,
+            false,
+            Some(&mut fault),
+        )
+        .unwrap_err();
+        assert!(error.contains("rollback"), "{error}");
+        for (rel, bytes) in &live_bytes {
+            assert_eq!(
+                &std::fs::read(home2.path().join(rel)).unwrap(),
+                bytes,
+                "{rel:?} keeps its preimage"
+            );
+        }
+        assert!(
+            !live_a.join(hermes_config::AUX_MANIFEST_NAME).exists(),
+            "named-pair journal recovered before the block, never republished"
+        );
+        for profile in [home2.path(), &live_a, &live_b] {
             assert!(!hermes_config::ConfigWriteLock::recovery_pending(profile).unwrap());
         }
     }
