@@ -3232,6 +3232,7 @@ dependencies = [
  "async-trait",
  "croner",
  "hermes-contracts",
+ "hermes-skills",
  "jiff",
  "libc",
  "regex",

@@ -34,6 +34,9 @@ use crate::delegate::DelegateRequest;
 use crate::schedule::{MAX_COUNTED_SLOTS, Schedule, job_catches_up, resolve_zone, zoned_at};
 use crate::{CronError, CronResult};
 
+#[path = "archived_skills.rs"]
+mod archived_skills;
+
 /// File basenames owned by sibling crates; opening one here is a violation.
 /// Lease for preparing a resumed turn. Inserting the new generation
 /// consumes the claim, and the new row then guards the active run.
@@ -1589,6 +1592,9 @@ impl CronStore {
             JobState::Paused
         };
         let conn = self.conn.lock().unwrap();
+        // Archived-skill gate (plan 11.10a): under the held writer
+        // ownership so the check and the insert cannot interleave.
+        archived_skills::check_new_skill_links(&self.path, &skills)?;
         let skills_json = serde_json::to_string(&skills)
             .map_err(|e| CronError::InvalidSchedule(format!("skills: {e}")))?;
         conn.execute(
@@ -1831,6 +1837,18 @@ impl CronStore {
             Some(list) => canonical_skill_names(list),
             None => job.skills.clone(),
         };
+        // Archived-skill gate (plan 11.10a): only newly added names
+        // after canonicalization; existing links are untouched. Runs
+        // inside the held write transaction (no TOCTOU).
+        {
+            let previous = canonical_skill_names(&job.skills);
+            let added: Vec<String> = skills
+                .iter()
+                .filter(|name| !previous.contains(name))
+                .cloned()
+                .collect();
+            archived_skills::check_new_skill_links(&self.path, &added)?;
+        }
         let payload = patch.payload.clone().unwrap_or_else(|| job.payload.clone());
         // Script/pin fields merge over the stored row (outer `None` =
         // untouched; `Some(None)` clears), then the merged record is
@@ -4950,5 +4968,102 @@ mod tests {
             )
             .expect_err("update-door mutual exclusion");
         assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    /// 11.10a: attaching an archived skill name is refused on create and
+    /// on edit (newly added names only), while a live replacement with
+    /// the same name keeps the link and unrelated edits still succeed.
+    #[test]
+    fn create_and_edit_refuse_new_archived_skill_links() {
+        const ARCHIVED: &str = "nebula-nine";
+        const REFUSAL: &str = "Skill 'nebula-nine' is archived; restore it before scheduling it.";
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Archived fixture: canonical declared name lives in a directory
+        // whose basename deliberately differs.
+        let archived_dir = dir
+            .path()
+            .join("skills")
+            .join(".archive")
+            .join("nebula-nine-20240101000000");
+        std::fs::create_dir_all(&archived_dir).expect("archive dir");
+        std::fs::write(
+            archived_dir.join("SKILL.md"),
+            "---\nname: nebula-nine\ndescription: archived fixture skill\n---\n\n# Nebula Nine\n",
+        )
+        .expect("archived SKILL.md");
+        let store = temp_store(dir.path());
+
+        // Create attaching the archived name refuses with the exact
+        // message and inserts nothing.
+        let mut archived_job = one_minute_job();
+        archived_job.skills = vec![ARCHIVED.to_owned()];
+        let err = store
+            .create_job(&archived_job, &at(T0))
+            .expect_err("archived skill attach must refuse");
+        match err {
+            CronError::InvalidSchedule(message) => assert_eq!(message, REFUSAL),
+            other => panic!("expected InvalidSchedule, got {other:?}"),
+        }
+        assert!(
+            store.list_jobs().expect("list").is_empty(),
+            "refused create must insert nothing"
+        );
+
+        // A skill-free job creates fine; editing it to add the archived
+        // name (with padding, proving canonicalization) refuses and
+        // leaves the stored skills untouched.
+        let plain = store.create_job(&one_minute_job(), &at(T0)).expect("job");
+        let err = store
+            .update_job(
+                &plain.id,
+                &JobPatch {
+                    skills: Some(vec![format!("  {ARCHIVED}  ")]),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 60),
+            )
+            .expect_err("archived skill edit must refuse");
+        match err {
+            CronError::InvalidSchedule(message) => assert_eq!(message, REFUSAL),
+            other => panic!("expected InvalidSchedule, got {other:?}"),
+        }
+        assert!(
+            store
+                .get_job(&plain.id)
+                .expect("row")
+                .expect("row")
+                .skills
+                .is_empty(),
+            "refused edit must not update skills"
+        );
+
+        // A live replacement with the same name keeps the link.
+        let live_dir = dir.path().join("skills").join(ARCHIVED);
+        std::fs::create_dir_all(&live_dir).expect("live dir");
+        std::fs::write(
+            live_dir.join("SKILL.md"),
+            "---\nname: nebula-nine\ndescription: restored fixture skill\n---\n\n# Nebula Nine\n",
+        )
+        .expect("live SKILL.md");
+        let mut restored = one_minute_job();
+        restored.skills = vec![ARCHIVED.to_owned()];
+        let kept = store
+            .create_job(&restored, &at(T0 + 120))
+            .expect("live link");
+        assert_eq!(kept.skills, vec![ARCHIVED.to_owned()]);
+
+        // An unrelated legacy job edit (no skill changes) still succeeds.
+        let edited = store
+            .update_job(
+                &plain.id,
+                &JobPatch {
+                    payload: Some("hello again".to_owned()),
+                    ..JobPatch::default()
+                },
+                &at(T0 + 180),
+            )
+            .expect("unrelated edit");
+        assert_eq!(edited.payload, "hello again");
+        assert!(edited.skills.is_empty());
     }
 }
