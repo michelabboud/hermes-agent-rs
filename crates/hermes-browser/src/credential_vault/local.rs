@@ -1,0 +1,1325 @@
+//! Durable local credential vault (Plan 08 G2b).
+//!
+//! An explicitly versioned Rust store at `<profile>/vault/vault-rs.json.enc`
+//! (the Python encrypted vault `vault.json.enc` is never read or written
+//! here; import stays a separate concern because formats and keychain
+//! ownership differ). The file is a small JSON envelope — format tag,
+//! version, hex nonce, hex ciphertext — around an AES-256-GCM payload.
+//! The format/version plus the canonical vault directory are bound as
+//! AAD, so ciphertext copied to another profile does not authenticate.
+//!
+//! The 32-byte key lives either in the distinct 0600 Rust key file
+//! `vault-rs.key` (`key_storage: file`, the default) or in an injected
+//! OS keychain (`keychain` mode) behind the profile-owned pointer file
+//! `vault-rs.keyref`, mirroring Python `agent/vault_keychain.py`
+//! (service name, random `vault-<hex>` account, `vault_dir` ownership).
+//! There is no plaintext fallback: keychain mode without an injected
+//! store, or with a store that errors, refuses before writing anything.
+//! A key is never minted over a ciphertext that cannot be opened.
+//!
+//! Every operation runs under an exclusive cross-process flock on
+//! `vault-rs.lock` covering load/decrypt/update/write; publication uses
+//! hermes-config's same-directory atomic write (0600 from birth) plus a
+//! directory fsync. Malformed, unknown-version, oversized, symlinked or
+//! wrong-key files are rejected before any write, with diagnostics that
+//! name the problem class only — never raw records, keys or ciphertext.
+
+use super::{
+    CredentialVaultBackend, CredentialVaultError, VaultItemMeta, VaultKind, VaultSecret,
+    normalize_origin,
+};
+use hermes_security::CredentialStore;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
+use secrecy::{ExposeSecret, SecretBox, SecretString};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Envelope format tag written into every vault file.
+const FORMAT: &str = "hermes-vault-rs";
+/// Envelope and payload version. Unknown versions are refused, never rewritten.
+const VERSION: u32 = 1;
+/// Vault ciphertext file name inside `<profile>/vault`.
+const VAULT_FILE: &str = "vault-rs.json.enc";
+/// Rust key file name (distinct from Python's `vault.key`).
+const KEY_FILE: &str = "vault-rs.key";
+/// Keychain pointer file name (distinct from Python's `vault.keyref`).
+const REF_FILE: &str = "vault-rs.keyref";
+/// Cross-process lock file name (distinct from Python's `.vault.lock`).
+const LOCK_FILE: &str = "vault-rs.lock";
+/// Keychain service name, shared with Python `vault_keychain.SERVICE`.
+/// Accounts are random per profile, so entries never collide.
+const KEYCHAIN_SERVICE: &str = "Hermes Agent vault key";
+const KEY_LEN: usize = 32;
+const NONCE_LEN: usize = 12;
+/// Refuse vault files larger than this before reading them into memory.
+const MAX_VAULT_BYTES: u64 = 16 * 1024 * 1024;
+/// Key files hold 64 hex chars plus whitespace; anything bigger is malformed.
+const MAX_KEY_FILE_BYTES: u64 = 1024;
+const MAX_REF_BYTES: u64 = 64 * 1024;
+/// How long a writer waits for the cross-process lock before refusing.
+const LOCK_PATIENCE: Duration = Duration::from_secs(10);
+const LOCK_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyStorage {
+    File,
+    Keychain,
+}
+
+impl KeyStorage {
+    fn parse(raw: &str) -> Result<Self, CredentialVaultError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "file" => Ok(Self::File),
+            "keychain" => Ok(Self::Keychain),
+            other => Err(CredentialVaultError::Backend(format!(
+                "vault.key_storage must be \"file\" or \"keychain\" (got {other:?})"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Keychain => "keychain",
+        }
+    }
+}
+
+/// One stored login record (the encrypted payload shape).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredRecord {
+    id: String,
+    kind: String,
+    label: String,
+    origin: Option<String>,
+    #[serde(default)]
+    allowed_origins: Vec<String>,
+    identifier_type: Option<String>,
+    identifier: Option<String>,
+    created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    secret: BTreeMap<String, String>,
+}
+
+/// Encrypted payload: versioned record list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Payload {
+    version: u32,
+    items: Vec<StoredRecord>,
+}
+
+/// On-disk envelope. Only format/version/nonce/ciphertext — no plaintext records.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Envelope {
+    format: String,
+    version: u32,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// Durable encrypted vault for one profile. Construct with
+/// [`LocalCredentialVault::open`]; the key is loaded (or, for a fresh
+/// profile with no ciphertext, generated) at open and verified against
+/// any existing ciphertext before the handle is returned, so a corrupt
+/// or wrong-key vault fails here instead of at first write.
+pub struct LocalCredentialVault {
+    vault_dir: PathBuf,
+    vault_path: PathBuf,
+    key_path: PathBuf,
+    ref_path: PathBuf,
+    lock_path: PathBuf,
+    keychain: Option<Arc<dyn CredentialStore>>,
+    key_storage: KeyStorage,
+    aad: Vec<u8>,
+    key: SecretBox<[u8; KEY_LEN]>,
+}
+
+impl std::fmt::Debug for LocalCredentialVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalCredentialVault")
+            .field("vault_dir", &self.vault_dir)
+            .field("key_storage", &self.key_storage.as_str())
+            .field("keychain_injected", &self.keychain.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalCredentialVault {
+    /// Open the vault under `profile` (`<profile>/vault/`), loading or
+    /// creating the key per `key_storage` (`"file"` default, or
+    /// `"keychain"`). Keychain mode requires an injected
+    /// [`CredentialStore`]; there is no plaintext fallback. Existing
+    /// ciphertext is decrypted once here so corruption, an unknown
+    /// version or a wrong key refuses the open without touching the file.
+    pub fn open(
+        profile: &Path,
+        keychain: Option<Arc<dyn CredentialStore>>,
+        key_storage: &str,
+    ) -> Result<Self, CredentialVaultError> {
+        let key_storage = KeyStorage::parse(key_storage)?;
+        if key_storage == KeyStorage::Keychain && keychain.is_none() {
+            return Err(CredentialVaultError::Backend(
+                "vault.key_storage is keychain but no OS keychain provider was injected; \
+                 refusing to fall back to a key file"
+                    .to_string(),
+            ));
+        }
+        let vault_dir = ensure_owner_only_dir(&profile.join("vault"))?;
+        let vault = Self {
+            vault_path: vault_dir.join(VAULT_FILE),
+            key_path: vault_dir.join(KEY_FILE),
+            ref_path: vault_dir.join(REF_FILE),
+            lock_path: vault_dir.join(LOCK_FILE),
+            aad: format!("{FORMAT}:v{VERSION}:{}", vault_dir.display()).into_bytes(),
+            vault_dir,
+            keychain,
+            key_storage,
+            key: SecretBox::new(Box::new([0u8; KEY_LEN])),
+        };
+        let _lock = vault.acquire_lock()?;
+        vault.check_paths()?;
+        let key = load_or_create_key(&vault)?;
+        let vault = Self {
+            key: SecretBox::new(Box::new(key)),
+            ..vault
+        };
+        // Verify any existing ciphertext opens before handing out the store.
+        vault.read_records_locked()?;
+        Ok(vault)
+    }
+
+    /// Validate one login, append it as a new record under the lock, and
+    /// return its metadata. The password never leaves this call except
+    /// into the encrypted payload.
+    pub fn add_login(
+        &self,
+        origin: &str,
+        label: &str,
+        identifier: &str,
+        password: SecretString,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(CredentialVaultError::InvalidItem(
+                "label is required".to_string(),
+            ));
+        }
+        let identifier = identifier.trim();
+        // Reuse the G2a login validation (non-empty password) before any I/O.
+        let validated = VaultSecret::login(password, None)?;
+        if identifier.is_empty() {
+            return Err(CredentialVaultError::InvalidItem(
+                "login items require identifier and password".to_string(),
+            ));
+        }
+        let origin = normalize_origin(origin)?;
+        let mut secret = BTreeMap::new();
+        if let Some(pw) = validated.get("password") {
+            secret.insert("password".to_string(), pw.expose_secret().to_string());
+        }
+
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        let mut records = self.read_records_locked()?;
+        let id = self.allocate_handle(&records)?;
+        let record = StoredRecord {
+            id,
+            kind: VaultKind::Login.as_str().to_string(),
+            label: label.to_string(),
+            origin: Some(origin),
+            allowed_origins: Vec::new(),
+            identifier_type: Some(infer_identifier_type(identifier).to_string()),
+            identifier: Some(identifier.to_string()),
+            created_at: rfc3339_now(),
+            updated_at: None,
+            secret,
+        };
+        let meta = record_meta(&record);
+        records.push(record);
+        self.write_records_locked(&records)?;
+        Ok(meta)
+    }
+
+    fn allocate_handle(&self, records: &[StoredRecord]) -> Result<String, CredentialVaultError> {
+        for _ in 0..16 {
+            let handle = format!("vault_{}", hex_encode(&random_bytes::<6>()?));
+            if !records.iter().any(|r| r.id == handle) {
+                return Ok(handle);
+            }
+        }
+        Err(CredentialVaultError::Backend(
+            "could not allocate a unique vault handle".to_string(),
+        ))
+    }
+
+    /// Refuse symlinked vault/key/ref/lock paths. Callers hold the lock
+    /// (except the lock file itself, checked again inside acquire).
+    fn check_paths(&self) -> Result<(), CredentialVaultError> {
+        reject_symlink(&self.vault_path)?;
+        reject_symlink(&self.key_path)?;
+        reject_symlink(&self.ref_path)?;
+        reject_symlink(&self.lock_path)
+    }
+
+    fn acquire_lock(&self) -> Result<VaultLock, CredentialVaultError> {
+        reject_symlink(&self.lock_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&self.lock_path)
+            .map_err(|e| io_backend(&self.lock_path, &e))?;
+        let started = Instant::now();
+        loop {
+            match lock_exclusive_nb(&file) {
+                Ok(()) => return Ok(VaultLock { file }),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if started.elapsed() >= LOCK_PATIENCE {
+                        return Err(CredentialVaultError::Locked);
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_backend(&self.lock_path, &e)),
+            }
+        }
+    }
+
+    fn key_bytes(&self) -> &[u8] {
+        self.key.expose_secret()
+    }
+
+    /// Load and decrypt the record list. Caller must hold the vault lock.
+    /// A missing vault file is an empty vault; anything present must be a
+    /// well-formed current-version envelope that decrypts under our key.
+    fn read_records_locked(&self) -> Result<Vec<StoredRecord>, CredentialVaultError> {
+        let meta = match std::fs::symlink_metadata(&self.vault_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_backend(&self.vault_path, &e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(symlink_error(&self.vault_path));
+        }
+        if !meta.is_file() {
+            return Err(CredentialVaultError::Corrupt(format!(
+                "{} is not a regular file",
+                self.vault_path.display()
+            )));
+        }
+        if meta.len() > MAX_VAULT_BYTES {
+            return Err(CredentialVaultError::Corrupt(format!(
+                "vault file exceeds the {}-byte size limit; refusing to read it",
+                MAX_VAULT_BYTES
+            )));
+        }
+        let bytes = read_bounded(&self.vault_path, MAX_VAULT_BYTES)?;
+        let envelope: Envelope = serde_json::from_slice(&bytes)
+            .map_err(|_| CredentialVaultError::Corrupt("vault file is malformed".to_string()))?;
+        if envelope.format != FORMAT {
+            return Err(CredentialVaultError::Corrupt(
+                "vault file is malformed (unknown format)".to_string(),
+            ));
+        }
+        if envelope.version != VERSION {
+            return Err(CredentialVaultError::Corrupt(format!(
+                "unknown vault format version {}",
+                envelope.version
+            )));
+        }
+        let nonce = hex_decode(&envelope.nonce)
+            .filter(|v| v.len() == NONCE_LEN)
+            .ok_or_else(|| {
+                CredentialVaultError::Corrupt("vault file is malformed (bad nonce)".to_string())
+            })?;
+        let mut ciphertext = hex_decode(&envelope.ciphertext).ok_or_else(|| {
+            CredentialVaultError::Corrupt("vault file is malformed (bad ciphertext)".to_string())
+        })?;
+        let unbound = UnboundKey::new(&AES_256_GCM, self.key_bytes()).map_err(|_| {
+            CredentialVaultError::Corrupt(
+                "vault file could not be decrypted (key mismatch or corruption)".to_string(),
+            )
+        })?;
+        let key = LessSafeKey::new(unbound);
+        let nonce = Nonce::assume_unique_for_key(
+            nonce.as_slice().try_into().expect("nonce length checked"),
+        );
+        let plaintext = key
+            .open_in_place(nonce, Aad::from(self.aad.as_slice()), &mut ciphertext)
+            .map_err(|_| {
+                CredentialVaultError::Corrupt(
+                    "vault file could not be decrypted (key mismatch or corruption)".to_string(),
+                )
+            })?;
+        let payload: Payload = serde_json::from_slice(plaintext)
+            .map_err(|_| CredentialVaultError::Corrupt("vault payload is malformed".to_string()))?;
+        if payload.version != VERSION {
+            return Err(CredentialVaultError::Corrupt(format!(
+                "unknown vault payload version {}",
+                payload.version
+            )));
+        }
+        for record in &payload.items {
+            validate_record(record)?;
+        }
+        Ok(payload.items)
+    }
+
+    /// Encrypt and atomically publish the full record list (0600,
+    /// directory fsynced). Caller must hold the vault lock and must have
+    /// just read the records it is replacing.
+    fn write_records_locked(&self, records: &[StoredRecord]) -> Result<(), CredentialVaultError> {
+        let payload = Payload {
+            version: VERSION,
+            items: records.to_vec(),
+        };
+        let plaintext = serde_json::to_vec(&payload).map_err(|e| {
+            CredentialVaultError::Backend(format!("serializing vault payload: {e}"))
+        })?;
+        let unbound = UnboundKey::new(&AES_256_GCM, self.key_bytes()).map_err(|_| {
+            CredentialVaultError::Backend("vault encryption key is invalid".to_string())
+        })?;
+        let key = LessSafeKey::new(unbound);
+        let nonce_bytes = random_bytes::<NONCE_LEN>()?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut ciphertext = plaintext;
+        key.seal_in_place_append_tag(nonce, Aad::from(self.aad.as_slice()), &mut ciphertext)
+            .map_err(|_| CredentialVaultError::Backend("vault encryption failed".to_string()))?;
+        let envelope = Envelope {
+            format: FORMAT.to_string(),
+            version: VERSION,
+            nonce: hex_encode(&nonce_bytes),
+            ciphertext: hex_encode(&ciphertext),
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(|e| {
+            CredentialVaultError::Backend(format!("serializing vault envelope: {e}"))
+        })?;
+        hermes_config::atomic_write_with_mode(&self.vault_path, &bytes, 0o600)
+            .map_err(|e| CredentialVaultError::Backend(format!("writing vault file: {e}")))?;
+        fsync_dir(&self.vault_dir)
+    }
+}
+
+impl CredentialVaultBackend for LocalCredentialVault {
+    fn list(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        Ok(self
+            .read_records_locked()?
+            .iter()
+            .map(record_meta)
+            .collect())
+    }
+
+    fn metadata(&self, handle: &str) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        Ok(self
+            .read_records_locked()?
+            .iter()
+            .find(|r| r.id == handle)
+            .map(record_meta))
+    }
+
+    fn resolve(&self, handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        let records = self.read_records_locked()?;
+        let record = records
+            .iter()
+            .find(|r| r.id == handle)
+            .ok_or_else(|| CredentialVaultError::NotFound(handle.to_string()))?;
+        let password = record.secret.get("password").ok_or_else(|| {
+            CredentialVaultError::Corrupt("vault record is malformed".to_string())
+        })?;
+        let otp = record
+            .secret
+            .get("otp_secret")
+            .map(|v| SecretString::new(v.clone().into_boxed_str()));
+        VaultSecret::login(SecretString::new(password.clone().into_boxed_str()), otp)
+    }
+
+    fn is_unlocked(&self) -> bool {
+        true
+    }
+}
+
+fn record_meta(record: &StoredRecord) -> VaultItemMeta {
+    VaultItemMeta {
+        handle: record.id.clone(),
+        label: record.label.clone(),
+        kind: VaultKind::Login,
+        origin: record.origin.clone(),
+        allowed_origins: record.allowed_origins.clone(),
+        identifier: record.identifier.clone(),
+        identifier_type: record.identifier_type.clone(),
+        has_otp: record.secret.contains_key("otp_secret"),
+    }
+}
+
+fn validate_record(record: &StoredRecord) -> Result<(), CredentialVaultError> {
+    let malformed = || CredentialVaultError::Corrupt("vault record is malformed".to_string());
+    if record.id.is_empty() || record.kind != VaultKind::Login.as_str() {
+        return Err(malformed());
+    }
+    match record.secret.get("password") {
+        Some(pw) if !pw.is_empty() => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+/// Python `browser_vault_save_login` inference: email if it contains `@`,
+/// else phone when it looks like one, else username.
+fn infer_identifier_type(identifier: &str) -> &'static str {
+    if identifier.contains('@') {
+        "email"
+    } else if looks_like_phone(identifier) {
+        "phone"
+    } else {
+        "username"
+    }
+}
+
+/// Mirror of Python `_looks_like_phone`: optional `(`, optional `+`, then
+/// digits and phone separators only, with at least seven digits.
+fn looks_like_phone(identifier: &str) -> bool {
+    let mut rest = identifier;
+    if let Some(stripped) = rest.strip_prefix('(') {
+        rest = stripped.trim_start_matches([' ', '\t']);
+    }
+    if let Some(stripped) = rest.strip_prefix('+') {
+        rest = stripped;
+    }
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '(' | ')' | '.' | '-'))
+        && identifier.chars().filter(|c| c.is_ascii_digit()).count() >= 7
+}
+
+/// Resolve the vault key. Caller holds the lock and has symlink-checked
+/// the paths. Precedence mirrors Python `_key`: an existing key file
+/// wins, then the keychain entry the ref names. Creation happens only
+/// when no ciphertext exists, in the configured `key_storage` mode —
+/// never over an existing encrypted file, never as a plaintext fallback
+/// for an unavailable keychain.
+fn load_or_create_key(vault: &LocalCredentialVault) -> Result<[u8; KEY_LEN], CredentialVaultError> {
+    if path_exists(&vault.key_path) {
+        let bytes = read_bounded(&vault.key_path, MAX_KEY_FILE_BYTES)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| malformed_key_file())?;
+        return parse_key_hex(text.trim()).ok_or_else(malformed_key_file);
+    }
+    if path_exists(&vault.ref_path) {
+        let keyref = read_keyref(vault)?;
+        return load_keychain_key(vault, &keyref);
+    }
+    if has_ciphertext(&vault.vault_path) {
+        return Err(missing_key_error(vault));
+    }
+    let key = random_bytes::<KEY_LEN>()?;
+    match vault.key_storage {
+        KeyStorage::File => {
+            write_key_file(&vault.key_path, &key)?;
+            fsync_dir(&vault.vault_dir)?;
+            Ok(key)
+        }
+        KeyStorage::Keychain => {
+            let store = vault.keychain.as_deref().ok_or_else(|| {
+                CredentialVaultError::Backend(
+                    "vault.key_storage is keychain but no OS keychain provider was injected; \
+                     refusing to fall back to a key file"
+                        .to_string(),
+                )
+            })?;
+            let account = format!("vault-{}", hex_encode(&random_bytes::<16>()?));
+            store_keychain_key(store, KEYCHAIN_SERVICE, &account, &key)?;
+            let keyref = Keyref {
+                service: KEYCHAIN_SERVICE.to_string(),
+                account,
+            };
+            if let Err(e) = write_keyref(vault, &keyref) {
+                // No pointer landed: drop the orphaned entry so a later
+                // retry starts clean (best effort, like Python).
+                let _ = store.delete(KEYCHAIN_SERVICE, &keyref.account);
+                return Err(e);
+            }
+            Ok(key)
+        }
+    }
+}
+
+fn malformed_key_file() -> CredentialVaultError {
+    CredentialVaultError::Corrupt("vault key file is malformed".to_string())
+}
+
+fn missing_key_error(vault: &LocalCredentialVault) -> CredentialVaultError {
+    CredentialVaultError::Backend(format!(
+        "the vault key could not be found (no key file and no usable keychain entry). \
+         {} in {} was left untouched. Restore the key (copy vault-rs.key back next to it, \
+         or restore the keychain entry from a keychain backup) before retrying; \
+         to start over instead, delete {} (its saved items are lost).",
+        vault.vault_path.display(),
+        vault.vault_dir.display(),
+        vault.vault_path.display()
+    ))
+}
+
+/// Non-secret pointer to a keychain entry, owned by one vault directory.
+struct Keyref {
+    service: String,
+    account: String,
+}
+
+fn read_keyref(vault: &LocalCredentialVault) -> Result<Keyref, CredentialVaultError> {
+    let malformed = || {
+        CredentialVaultError::Corrupt(
+            "vault-rs.keyref does not describe a keychain entry".to_string(),
+        )
+    };
+    let bytes = read_bounded(&vault.ref_path, MAX_REF_BYTES)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    if value.get("storage").and_then(|v| v.as_str()) != Some("keychain") {
+        return Err(malformed());
+    }
+    let account = value
+        .get("account")
+        .and_then(|v| v.as_str())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(malformed)?;
+    let owner = value
+        .get("vault_dir")
+        .and_then(|v| v.as_str())
+        .ok_or_else(malformed)?;
+    if owner != vault.vault_dir.display().to_string() {
+        return Err(CredentialVaultError::Backend(
+            "the keychain entry named by vault-rs.keyref belongs to another profile \
+             directory; refusing to overwrite or repoint it"
+                .to_string(),
+        ));
+    }
+    Ok(Keyref {
+        service: value
+            .get("service")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(KEYCHAIN_SERVICE)
+            .to_string(),
+        account: account.to_string(),
+    })
+}
+
+fn load_keychain_key(
+    vault: &LocalCredentialVault,
+    keyref: &Keyref,
+) -> Result<[u8; KEY_LEN], CredentialVaultError> {
+    let store = vault.keychain.as_deref().ok_or_else(|| {
+        CredentialVaultError::Backend(
+            "the vault key is in the OS keychain but no keychain provider was injected; \
+             refusing to fall back to a key file"
+                .to_string(),
+        )
+    })?;
+    let found = store.get(&keyref.service, &keyref.account).map_err(|e| {
+        CredentialVaultError::Backend(format!("the OS keychain did not answer: {e}"))
+    })?;
+    match found {
+        Some(encoded) => parse_key_hex(encoded.trim()).ok_or_else(|| {
+            CredentialVaultError::Corrupt(
+                "keychain entry does not hold a valid vault key".to_string(),
+            )
+        }),
+        None => {
+            if has_ciphertext(&vault.vault_path) {
+                Err(missing_key_error(vault))
+            } else {
+                // Pointer exists but the entry is gone and nothing is
+                // encrypted yet: recreate the entry under the same account.
+                let key = random_bytes::<KEY_LEN>()?;
+                store_keychain_key(store, &keyref.service, &keyref.account, &key)?;
+                Ok(key)
+            }
+        }
+    }
+}
+
+/// Store and read back: a keychain that accepts a write it cannot
+/// return is unusable (Python `store_key` parity).
+fn store_keychain_key(
+    store: &dyn CredentialStore,
+    service: &str,
+    account: &str,
+    key: &[u8; KEY_LEN],
+) -> Result<(), CredentialVaultError> {
+    let encoded = hex_encode(key);
+    store.set(service, account, &encoded).map_err(|e| {
+        CredentialVaultError::Backend(format!("the OS keychain refused the vault key: {e}"))
+    })?;
+    match store.get(service, account) {
+        Ok(Some(back)) if back.trim() == encoded => Ok(()),
+        Ok(_) => Err(CredentialVaultError::Backend(
+            "the OS keychain did not return the vault key it was given".to_string(),
+        )),
+        Err(e) => Err(CredentialVaultError::Backend(format!(
+            "the OS keychain did not answer: {e}"
+        ))),
+    }
+}
+
+fn write_key_file(path: &Path, key: &[u8; KEY_LEN]) -> Result<(), CredentialVaultError> {
+    let text = format!("{}\n", hex_encode(key));
+    hermes_config::atomic_write_with_mode(path, text.as_bytes(), 0o600)
+        .map_err(|e| CredentialVaultError::Backend(format!("writing vault key file: {e}")))
+}
+
+fn write_keyref(vault: &LocalCredentialVault, keyref: &Keyref) -> Result<(), CredentialVaultError> {
+    let value = serde_json::json!({
+        "storage": "keychain",
+        "service": keyref.service,
+        "account": keyref.account,
+        "vault_dir": vault.vault_dir.display().to_string(),
+    });
+    let bytes = serde_json::to_vec(&value)
+        .map_err(|e| CredentialVaultError::Backend(format!("serializing vault keyref: {e}")))?;
+    hermes_config::atomic_write_with_mode(&vault.ref_path, &bytes, 0o600)
+        .map_err(|e| CredentialVaultError::Backend(format!("writing vault keyref: {e}")))?;
+    fsync_dir(&vault.vault_dir)
+}
+
+fn parse_key_hex(text: &str) -> Option<[u8; KEY_LEN]> {
+    let decoded = hex_decode(text)?;
+    decoded.as_slice().try_into().ok()
+}
+
+/// Create `<profile>/vault` owner-only (0700) and return its canonical
+/// path, which doubles as the profile binding in the AAD and the
+/// keychain-ref ownership check.
+fn ensure_owner_only_dir(raw: &Path) -> Result<PathBuf, CredentialVaultError> {
+    reject_symlink(raw)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(raw)
+            .map_err(|e| io_backend(raw, &e))?;
+        use std::os::unix::fs::PermissionsExt as _;
+        // Best effort, mirroring Python's chmod in _ensure_dir: a fresh
+        // directory is already 0700; this only tightens a pre-existing one.
+        let _ = std::fs::set_permissions(raw, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(raw).map_err(|e| io_backend(raw, &e))?;
+    }
+    std::fs::canonicalize(raw).map_err(|e| io_backend(raw, &e))
+}
+
+fn symlink_error(path: &Path) -> CredentialVaultError {
+    CredentialVaultError::Backend(format!(
+        "{} is a symlink; refusing to follow it",
+        path.display()
+    ))
+}
+
+fn reject_symlink(path: &Path) -> Result<(), CredentialVaultError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(symlink_error(path)),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_backend(path, &e)),
+    }
+}
+
+fn path_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn has_ciphertext(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn io_backend(path: &Path, e: &io::Error) -> CredentialVaultError {
+    CredentialVaultError::Backend(format!("{}: {e}", path.display()))
+}
+
+/// Read at most `max + 1` bytes; oversize fails rather than truncating.
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, CredentialVaultError> {
+    let file = File::open(path).map_err(|e| io_backend(path, &e))?;
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_backend(path, &e))?;
+    if bytes.len() as u64 > max {
+        return Err(CredentialVaultError::Corrupt(format!(
+            "{} exceeds the {}-byte size limit; refusing to read it",
+            path.display(),
+            max
+        )));
+    }
+    Ok(bytes)
+}
+
+fn fsync_dir(dir: &Path) -> Result<(), CredentialVaultError> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| io_backend(dir, &e))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], CredentialVaultError> {
+    let mut out = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut out)
+        .map_err(|_| CredentialVaultError::Backend("system random source failed".to_string()))?;
+    Ok(out)
+}
+
+/// Current UTC time as RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac]+00:00`),
+/// matching Python's `datetime.now(UTC).isoformat()` shape.
+fn rfc3339_now() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let (days, seconds_of_day) = ((now.as_secs() / 86_400) as i64, now.as_secs() % 86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (
+        seconds_of_day / 3600,
+        (seconds_of_day % 3600) / 60,
+        seconds_of_day % 60,
+    );
+    let nanos = now.subsec_nanos();
+    if nanos == 0 {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
+    } else {
+        let frac = format!("{nanos:09}").trim_end_matches('0').to_string();
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{frac}+00:00")
+    }
+}
+
+/// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// Exclusive cross-process vault lock owning its lock file. Dropping it
+/// unlocks; the kernel also releases it when the holder dies, so the
+/// persistent lock file needs no stale cleanup. Same shape as
+/// hermes-config's `ConfigWriteLock`, scoped to the vault directory.
+struct VaultLock {
+    file: File,
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        unlock(&self.file);
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive_nb(file: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: `flock` on a valid owned fd; the lock state lives in the
+    // kernel keyed by this open file description, and we hold the only fd.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn lock_exclusive_nb(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(Into::into)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_exclusive_nb(_file: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "exclusive vault locks require Unix or Windows; refusing to write unlocked",
+    ))
+}
+
+#[cfg(unix)]
+fn unlock(file: &File) {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: valid owned fd (see `lock_exclusive_nb`).
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(windows)]
+fn unlock(file: &File) {
+    let _ = file.unlock();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock(_file: &File) {}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::credential_vault::local::LocalCredentialVault;
+    use hermes_security::{CredentialError, CredentialStore, InMemoryCredentialStore};
+    use secrecy::{ExposeSecret, SecretString};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn secret(value: &str) -> SecretString {
+        SecretString::new(value.to_owned().into_boxed_str())
+    }
+
+    fn vault_dir(profile: &Path) -> PathBuf {
+        profile.join("vault")
+    }
+
+    fn vault_file(profile: &Path) -> PathBuf {
+        vault_dir(profile).join("vault-rs.json.enc")
+    }
+
+    fn key_file(profile: &Path) -> PathBuf {
+        vault_dir(profile).join("vault-rs.key")
+    }
+
+    fn ref_file(profile: &Path) -> PathBuf {
+        vault_dir(profile).join("vault-rs.keyref")
+    }
+
+    fn open_file(profile: &Path) -> LocalCredentialVault {
+        LocalCredentialVault::open(profile, None, "file").expect("open file-mode vault")
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn vault_local_round_trip_with_generated_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let vault = open_file(&profile);
+        let meta = vault
+            .add_login(
+                "https://Example.com/login?next=1",
+                "  Example  ",
+                "  user@example.com ",
+                secret("s3cr3t-Local-9917"),
+            )
+            .expect("add login");
+        assert!(meta.handle.starts_with("vault_"), "handle: {}", meta.handle);
+        let suffix = &meta.handle["vault_".len()..];
+        assert_eq!(suffix.len(), 12, "handle: {}", meta.handle);
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "handle suffix must be lowercase hex: {}",
+            meta.handle
+        );
+        assert_eq!(meta.origin.as_deref(), Some("https://example.com"));
+        assert_eq!(meta.label, "Example");
+        assert_eq!(meta.identifier.as_deref(), Some("user@example.com"));
+        assert_eq!(meta.identifier_type.as_deref(), Some("email"));
+        assert_eq!(meta.kind, VaultKind::Login);
+        assert!(!meta.has_otp);
+        assert!(meta.fill_available());
+
+        // Generated key file + encrypted vault exist; Python files untouched.
+        assert!(key_file(&profile).exists(), "rust key file created");
+        assert!(vault_file(&profile).exists(), "rust vault file created");
+        assert!(!vault_dir(&profile).join("vault.json.enc").exists());
+        assert!(!vault_dir(&profile).join("vault.key").exists());
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&key_file(&profile)), 0o600);
+            assert_eq!(mode_of(&vault_file(&profile)), 0o600);
+            assert_eq!(mode_of(&vault_dir(&profile)), 0o700);
+        }
+        // Ciphertext only on disk: neither password nor identifier in clear.
+        let on_disk = std::fs::read(vault_file(&profile)).expect("read vault file");
+        assert!(
+            !on_disk
+                .windows(b"s3cr3t-Local-9917".len())
+                .any(|w| w == b"s3cr3t-Local-9917"),
+            "password must not appear in vault file"
+        );
+        assert!(
+            !String::from_utf8_lossy(&on_disk).contains("user@example.com"),
+            "records must be encrypted, not plaintext metadata"
+        );
+
+        // Reopen (key reused, not regenerated) and resolve the secret back.
+        let reopened = open_file(&profile);
+        let listed = reopened.list().expect("list after reopen");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], meta);
+        let resolved = reopened.resolve(&meta.handle).expect("resolve");
+        assert_eq!(
+            resolved
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Local-9917"
+        );
+        assert_eq!(
+            reopened.metadata(&meta.handle).expect("metadata"),
+            Some(meta)
+        );
+        assert!(reopened.is_unlocked());
+    }
+
+    #[test]
+    fn vault_local_add_login_infers_identifier_type() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let vault = open_file(&profile);
+        let email = vault
+            .add_login(
+                "https://example.com",
+                "Mail",
+                "a@b.example",
+                secret("pw-mail-1"),
+            )
+            .expect("email login");
+        assert_eq!(email.identifier_type.as_deref(), Some("email"));
+        let phone = vault
+            .add_login(
+                "https://example.com",
+                "Phone",
+                "+48 600 100 200",
+                secret("pw-phone-1"),
+            )
+            .expect("phone login");
+        assert_eq!(phone.identifier_type.as_deref(), Some("phone"));
+        let handle = vault
+            .add_login(
+                "https://example.com",
+                "Handle",
+                "ada_lovelace",
+                secret("pw-handle-1"),
+            )
+            .expect("username login");
+        assert_eq!(handle.identifier_type.as_deref(), Some("username"));
+        // Short numeric handle stays a username (Python _looks_like_phone needs 7+ digits).
+        let short = vault
+            .add_login(
+                "https://example.com",
+                "Short",
+                "12345",
+                secret("pw-short-1"),
+            )
+            .expect("short numeric login");
+        assert_eq!(short.identifier_type.as_deref(), Some("username"));
+    }
+
+    struct FailingStore;
+
+    impl CredentialStore for FailingStore {
+        fn get(&self, _service: &str, _account: &str) -> Result<Option<String>, CredentialError> {
+            Err(CredentialError::Backend("keychain unavailable".to_string()))
+        }
+        fn set(&self, _service: &str, _account: &str, _value: &str) -> Result<(), CredentialError> {
+            Err(CredentialError::Backend("keychain unavailable".to_string()))
+        }
+        fn delete(&self, _service: &str, _account: &str) -> Result<bool, CredentialError> {
+            Err(CredentialError::Backend("keychain unavailable".to_string()))
+        }
+    }
+
+    #[test]
+    fn vault_keychain_does_not_fallback_to_plaintext() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // No injected keychain in keychain mode: refuse, create nothing.
+        let profile = dir.path().join("no-store");
+        let err = LocalCredentialVault::open(&profile, None, "keychain")
+            .expect_err("keychain mode without a store must refuse");
+        assert!(
+            matches!(err, CredentialVaultError::Backend(_)),
+            "error: {err}"
+        );
+        assert!(!key_file(&profile).exists(), "no plaintext key fallback");
+        assert!(!vault_file(&profile).exists(), "nothing written");
+
+        // A failing keychain must not silently degrade to a key file either.
+        let profile = dir.path().join("failing-store");
+        let failing: Arc<dyn CredentialStore> = Arc::new(FailingStore);
+        let err = LocalCredentialVault::open(&profile, Some(failing), "keychain")
+            .expect_err("failing keychain must refuse");
+        assert!(
+            matches!(err, CredentialVaultError::Backend(_)),
+            "error: {err}"
+        );
+        assert!(!key_file(&profile).exists(), "no plaintext key fallback");
+        assert!(!vault_file(&profile).exists(), "nothing written");
+
+        // Unknown storage mode refuses before writing anything.
+        let profile = dir.path().join("bogus-mode");
+        assert!(LocalCredentialVault::open(&profile, None, "bogus").is_err());
+        assert!(!key_file(&profile).exists());
+
+        // Happy path: key lives only in the injected store; a non-secret
+        // profile-owned ref points at it. Reopening without the store
+        // refuses instead of falling back to a file key.
+        let profile = dir.path().join("happy");
+        let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+        let vault = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "keychain")
+            .expect("open keychain vault");
+        let meta = vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-Keychain-9923"),
+            )
+            .expect("add login");
+        assert!(!key_file(&profile).exists(), "key stays out of files");
+        assert!(ref_file(&profile).exists(), "profile-owned ref written");
+        assert!(vault_file(&profile).exists());
+
+        let reopened = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "keychain")
+            .expect("reopen with same store");
+        let resolved = reopened.resolve(&meta.handle).expect("resolve");
+        assert_eq!(
+            resolved
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Keychain-9923"
+        );
+        let err = LocalCredentialVault::open(&profile, None, "keychain")
+            .expect_err("keychain vault without its store must refuse");
+        assert!(
+            matches!(err, CredentialVaultError::Backend(_)),
+            "error: {err}"
+        );
+        assert!(!key_file(&profile).exists(), "still no plaintext fallback");
+    }
+
+    #[test]
+    fn vault_corrupt_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let vault = open_file(&profile);
+        vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-Corrupt-9931"),
+            )
+            .expect("add login");
+        let valid_bytes = std::fs::read(vault_file(&profile)).expect("read valid vault");
+
+        // Garbage bytes: open refuses as corrupt and leaves the file alone.
+        std::fs::write(vault_file(&profile), b"garbage-not-a-vault").expect("seed garbage");
+        let err = open_file_err(&profile);
+        assert!(
+            matches!(err, CredentialVaultError::Corrupt(_)),
+            "error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(vault_file(&profile)).expect("re-read"),
+            b"garbage-not-a-vault",
+            "corrupt file must never be overwritten"
+        );
+
+        // Unknown envelope version: refused, untouched.
+        let unknown_version =
+            br#"{"format":"hermes-vault-rs","version":99,"nonce":"AA==","ciphertext":"AA=="}"#;
+        std::fs::write(vault_file(&profile), unknown_version).expect("seed v99");
+        let err = open_file_err(&profile);
+        assert!(
+            matches!(err, CredentialVaultError::Corrupt(_)),
+            "error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(vault_file(&profile)).expect("re-read"),
+            unknown_version,
+            "unknown-version file must never be overwritten"
+        );
+
+        // Wrong key (valid shape, wrong bytes): decrypt fails, vault untouched.
+        std::fs::write(vault_file(&profile), &valid_bytes).expect("restore valid vault");
+        std::fs::write(key_file(&profile), format!("{} \n", "00".repeat(32)))
+            .expect("seed wrong key");
+        let err = open_file_err(&profile);
+        assert!(
+            matches!(err, CredentialVaultError::Corrupt(_)),
+            "error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(vault_file(&profile)).expect("re-read"),
+            valid_bytes,
+            "wrong-key open must not touch the vault file"
+        );
+    }
+
+    fn open_file_err(profile: &Path) -> CredentialVaultError {
+        LocalCredentialVault::open(profile, None, "file").expect_err("open must fail")
+    }
+
+    #[test]
+    fn vault_local_missing_key_over_ciphertext_is_never_regenerated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let vault = open_file(&profile);
+        vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-MissingKey-9941"),
+            )
+            .expect("add login");
+        let valid_bytes = std::fs::read(vault_file(&profile)).expect("read valid vault");
+        std::fs::remove_file(key_file(&profile)).expect("delete key");
+
+        let err = open_file_err(&profile);
+        assert!(
+            matches!(err, CredentialVaultError::Backend(_)),
+            "error: {err}"
+        );
+        assert!(
+            !key_file(&profile).exists(),
+            "no new key minted over ciphertext"
+        );
+        assert_eq!(
+            std::fs::read(vault_file(&profile)).expect("re-read"),
+            valid_bytes,
+            "ciphertext left untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_local_symlink_vault_file_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(vault_dir(&profile)).expect("vault dir");
+        let target = dir.path().join("elsewhere.enc");
+        std::fs::write(&target, b"planted").expect("seed target");
+        std::os::unix::fs::symlink(&target, vault_file(&profile)).expect("symlink vault file");
+
+        let err = open_file_err(&profile);
+        assert!(
+            matches!(err, CredentialVaultError::Backend(_)),
+            "error: {err}"
+        );
+        assert_eq!(std::fs::read(&target).expect("read target"), b"planted");
+    }
+
+    #[test]
+    fn vault_concurrent_writers_keep_both_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile");
+        let first = Arc::new(open_file(&profile));
+        let second = Arc::new(open_file(&profile));
+
+        let a = Arc::clone(&first);
+        let writer_a = std::thread::spawn(move || {
+            a.add_login(
+                "https://example.com",
+                "First",
+                "first@example.com",
+                secret("pw-first-9953"),
+            )
+        });
+        let b = Arc::clone(&second);
+        let writer_b = std::thread::spawn(move || {
+            b.add_login(
+                "https://example.com",
+                "Second",
+                "second@example.com",
+                secret("pw-second-9953"),
+            )
+        });
+        let meta_a = writer_a.join().expect("writer a panicked").expect("add a");
+        let meta_b = writer_b.join().expect("writer b panicked").expect("add b");
+        assert_ne!(meta_a.handle, meta_b.handle);
+
+        let reopened = open_file(&profile);
+        let listed = reopened.list().expect("list after concurrent writes");
+        assert_eq!(listed.len(), 2, "both records kept: {listed:?}");
+        let mut identifiers: Vec<&str> = listed
+            .iter()
+            .filter_map(|m| m.identifier.as_deref())
+            .collect();
+        identifiers.sort_unstable();
+        assert_eq!(identifiers, vec!["first@example.com", "second@example.com"]);
+        for (meta, password) in [(&meta_a, "pw-first-9953"), (&meta_b, "pw-second-9953")] {
+            let resolved = reopened.resolve(&meta.handle).expect("resolve");
+            assert_eq!(
+                resolved
+                    .get("password")
+                    .expect("password field")
+                    .expose_secret(),
+                password
+            );
+        }
+    }
+}

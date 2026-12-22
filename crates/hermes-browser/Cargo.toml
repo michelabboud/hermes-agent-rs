@@ -17,7 +17,9 @@ live = ["dep:chromiumoxide", "dep:tokio"]
 cdp = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 
 [dependencies]
+hermes-config = { path = "../hermes-config" }
 hermes-security = { path = "../hermes-security" }
+ring = "=0.17.14"
 secrecy = "0.10.3"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"

@@ -26,6 +26,10 @@ use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 use url::{Host, Url};
 
+pub mod local;
+
+pub use local::LocalCredentialVault;
+
 /// Login identifier flavours, from Python `LOGIN_IDENTIFIER_TYPES`.
 pub const LOGIN_IDENTIFIER_TYPES: [&str; 3] = ["email", "phone", "username"];
 /// Canonical secret fields of a payment item, from Python `PAYMENT_FIELDS` (names only; the
