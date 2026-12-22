@@ -21,20 +21,30 @@
 use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
+use std::collections::HashMap;
+
 use clap::Args;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use hermes_agent::turn_factory::ProcessEnvSnapshot;
+use hermes_agent::turn_factory::{
+    DISCORD_ENV_KEYS, MATRIX_ENV_KEYS, ProcessEnvSnapshot, ProfileSecrets, SLACK_ENV_KEYS,
+};
 use hermes_daemon::cron_ticker::ProfileInfo;
 use hermes_daemon::dashboard_api_messaging::{
     ERR_TELEGRAM_USERS, SavedTelegram, TelegramSettings, TelegramUpdates, save_telegram,
     saved_telegram, telegram_api_base, validate_bot,
 };
 use hermes_daemon::platforms::telegram::{ERR_WEBHOOK_SECRET, ERR_WEBHOOK_URL};
+use hermes_daemon::platforms::{
+    Binding, Boot, Factory, discord, isolated_secrets, matrix, slack, telegram,
+};
 use tokio::runtime::Handle;
 
 use crate::pairing::USAGE_EXIT;
 
 const TELEGRAM: &str = "telegram";
+const DISCORD: &str = "discord";
+const SLACK: &str = "slack";
+const MATRIX: &str = "matrix";
 /// Shortest secret part of a bot token.
 const MIN_TOKEN_SECRET: usize = 30;
 /// Longest secret Telegram accepts for a webhook.
@@ -50,24 +60,31 @@ const ERR_NO_TOKEN: &str = "A bot token is required. Create a bot with @BotFathe
 const USAGE: &str = "\
 error: these are not valid arguments for `gateway setup` (they are not repeated here, in case one is a bot token)
 
-Usage: hermes-agent gateway setup [telegram] [--token-stdin]
+Usage: hermes-agent [-p NAME] gateway setup [PLATFORM] [--mode socket|events] [--check] [--token-stdin]
 
-The bot token is never an argument: type it when asked, or pass it on the first line of standard input with --token-stdin. For more information, try 'hermes-agent gateway setup --help'.";
+PLATFORM is telegram, discord, slack or matrix. A secret is never an argument: type it when asked, or
+pass it on the first line of standard input with --token-stdin. --mode chooses the Slack transport and
+--check validates the saved configuration without asking or writing anything. For more information, try
+'hermes-agent gateway setup --help'.";
 
 #[derive(Args, Debug)]
 pub(crate) struct SetupArgs {
-    /// Chat platform to set up; `telegram` is the one this build has
+    /// Chat platform to set up: telegram, discord, slack or matrix
     #[arg(value_name = "PLATFORM", default_value = TELEGRAM)]
     platform: String,
-    /// Read the bot token from the first line of redirected standard input
+    /// Read the secret from the first line of redirected standard input
     ///
     /// The lines after it answer the other questions, in the order they are
-    /// asked: allowed user ids, admin id (only with allowed users), home
-    /// chat, topic (only with a home chat), polling or webhook, and for a
-    /// webhook its URL and secret. A blank line takes the default. Input
-    /// that ends early cancels the setup.
+    /// asked. A blank line takes the default. Input that ends early cancels
+    /// the setup.
     #[arg(long = "token-stdin")]
     token_stdin: bool,
+    /// Slack transport: `socket` (the default) or `events`. Only for slack.
+    #[arg(long = "mode", value_name = "MODE")]
+    mode: Option<String>,
+    /// Validate the saved configuration without asking or writing anything
+    #[arg(long = "check")]
+    check: bool,
 }
 
 impl Default for SetupArgs {
@@ -75,8 +92,25 @@ impl Default for SetupArgs {
         Self {
             platform: TELEGRAM.to_owned(),
             token_stdin: false,
+            mode: None,
+            check: false,
         }
     }
+}
+
+/// The display name of a setup `platform`.
+fn platform_label(platform: &str) -> &'static str {
+    match platform {
+        DISCORD => "Discord",
+        SLACK => "Slack",
+        MATRIX => "Matrix",
+        _ => "Telegram",
+    }
+}
+
+/// Whether `platform` names a platform this setup configures.
+fn is_setup_platform(platform: &str) -> bool {
+    [TELEGRAM, DISCORD, SLACK, MATRIX].contains(&platform)
 }
 
 /// The text to print in place of clap's `error` when `raw` is a `gateway
@@ -91,9 +125,17 @@ pub(crate) fn usage_error(raw: &[String], error: &clap::Error) -> Option<String>
 
 /// `hermes gateway setup` for the selected `profile`.
 pub(crate) async fn run(profile: &str, paths: crate::EffectivePaths, args: &SetupArgs) -> ExitCode {
-    if !args.platform.eq_ignore_ascii_case(TELEGRAM) {
+    let platform = args.platform.to_ascii_lowercase();
+    if !is_setup_platform(&platform) {
         eprintln!("{USAGE}");
         return ExitCode::from(USAGE_EXIT);
+    }
+    if args.check {
+        return check_platform(profile, &paths, &platform);
+    }
+    if args.mode.is_some() && platform != SLACK {
+        eprintln!("gateway setup: --mode is only for slack. Nothing was changed.");
+        return ExitCode::FAILURE;
     }
     let terminal = io::stdin().is_terminal();
     if terminal && args.token_stdin {
@@ -124,20 +166,31 @@ pub(crate) async fn run(profile: &str, paths: crate::EffectivePaths, args: &Setu
         return ExitCode::FAILURE;
     }
     let token_stdin = args.token_stdin;
+    let mode = args.mode.clone();
+    let label = platform_label(&platform);
     let runtime = Handle::current();
     // Waiting for answers and for the settings lock both block.
     let task = tokio::task::spawn_blocking(move || {
-        let setup = TelegramSetup {
-            profile: &profile,
-            env: &ProcessEnvSnapshot::capture(),
-            api_base: &telegram_api_base(),
-            runtime: &runtime,
-            token_stdin,
+        let profile = &profile;
+        let env = &ProcessEnvSnapshot::capture();
+        let api_base = &telegram_api_base();
+        let runtime = &runtime;
+        let run = |io: &mut dyn Console| {
+            run_wizard(
+                &platform,
+                profile,
+                env,
+                mode.as_deref(),
+                api_base,
+                runtime,
+                token_stdin,
+                io,
+            )
         };
         if terminal {
-            setup.run(&mut Terminal)
+            run(&mut Terminal)
         } else {
-            setup.run(&mut Redirected(io::stdin().lock()))
+            run(&mut Redirected(io::stdin().lock()))
         }
     });
     match task.await {
@@ -150,7 +203,7 @@ pub(crate) async fn run(profile: &str, paths: crate::EffectivePaths, args: &Setu
             ExitCode::FAILURE
         }
         Ok(Err(Stop::Refused(reason))) => {
-            eprintln!("gateway setup: {reason}\nTelegram was not configured.");
+            eprintln!("gateway setup: {reason}\n{label} was not configured.");
             ExitCode::FAILURE
         }
         Err(e) => {
@@ -158,6 +211,130 @@ pub(crate) async fn run(profile: &str, paths: crate::EffectivePaths, args: &Setu
             ExitCode::FAILURE
         }
     }
+}
+
+/// Run the wizard for `platform` (one of [`is_setup_platform`]).
+#[allow(clippy::too_many_arguments)]
+fn run_wizard(
+    platform: &str,
+    profile: &ProfileInfo,
+    env: &ProcessEnvSnapshot,
+    mode: Option<&str>,
+    api_base: &str,
+    runtime: &Handle,
+    token_stdin: bool,
+    io: &mut dyn Console,
+) -> Result<String, Stop> {
+    match platform {
+        DISCORD => DiscordSetup {
+            profile,
+            env,
+            token_stdin,
+        }
+        .run(io),
+        SLACK => SlackSetup {
+            profile,
+            env,
+            mode: mode.map(str::to_owned),
+            token_stdin,
+        }
+        .run(io),
+        MATRIX => MatrixSetup {
+            profile,
+            env,
+            token_stdin,
+        }
+        .run(io),
+        _ => TelegramSetup {
+            profile,
+            env,
+            api_base,
+            runtime,
+            token_stdin,
+        }
+        .run(io),
+    }
+}
+
+/// Read-only `gateway setup PLATFORM --check`: validate the saved
+/// configuration with the platform's own factory and report the same fixed
+/// diagnostics the gateway would log. Nothing is asked, written or verified
+/// over the network; live credentials are what `gateway status` shows.
+fn check_platform(profile: &str, paths: &crate::EffectivePaths, platform: &str) -> ExitCode {
+    let profile = ProfileInfo {
+        name: profile.to_owned(),
+        home: paths.profile_home.clone(),
+        root: paths.root.clone(),
+        python_root: paths.python_root.clone(),
+    };
+    if profile.name != hermes_home::DEFAULT_PROFILE && !profile.home.is_dir() {
+        eprintln!(
+            "gateway setup --check: profile '{}' does not exist. Nothing was changed.",
+            profile.name
+        );
+        return ExitCode::FAILURE;
+    }
+    let label = platform_label(platform);
+    let config = match read_profile_config(&profile.home) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("gateway setup --check: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let secrets = isolated_secrets(&profile, &ProcessEnvSnapshot::capture());
+    let boot = Boot {
+        profile: &profile,
+        config: &config,
+        secrets: &secrets,
+    };
+    let factory: Factory = platform_factory(platform);
+    match factory(&boot) {
+        Ok(None) => {
+            println!("{label} is not configured for profile '{}'.", profile.name);
+            ExitCode::FAILURE
+        }
+        Ok(Some(_)) => {
+            println!("{label} is configured for profile '{}'.", profile.name);
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            eprintln!("gateway setup --check: {label}: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The profile's `config.yaml` as a value: missing or blank is null.
+fn read_profile_config(home: &std::path::Path) -> Result<serde_json::Value, String> {
+    let path = home.join("config.yaml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(serde_json::Value::Null),
+        Err(e) => {
+            return Err(format!(
+                "cannot read {}: {e}; nothing was changed",
+                path.display()
+            ));
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    let config: serde_json::Value = hermes_yaml::parse_yaml_to_value(&text).map_err(|e| {
+        format!(
+            "{} does not parse ({}); nothing was changed",
+            path.display(),
+            e
+        )
+    })?;
+    if !config.is_null() && !config.is_object() {
+        return Err(format!(
+            "{} is not a mapping; nothing was changed",
+            path.display()
+        ));
+    }
+    Ok(config)
 }
 
 /// Why a setup ended without saving.
@@ -483,6 +660,999 @@ impl TelegramSetup<'_> {
         )?;
         Ok(TelegramUpdates::Webhook { url, secret })
     }
+}
+
+const ERR_SAVED_SECRET: &str = "The saved secret is malformed. Enter a new one.";
+const ERR_HOME_LOCK: &str = "the profile's settings are locked by another writer";
+const ERR_HOME_READ: &str = "the profile's settings could not be read";
+const ERR_HOME_CONFIG: &str = "the profile's config.yaml is not a mapping";
+const ERR_HOME_WRITE: &str = "the profile's settings could not be written";
+const HOME_DISPLAY_NAME: &str = "Home";
+
+/// What a profile's files already hold for a new platform: the saved
+/// values of its settings, with no distinction between secret and plain.
+/// It holds secrets, so it has no `Debug`.
+struct SavedState {
+    vars: HashMap<String, String>,
+    has_home: bool,
+}
+
+impl SavedState {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str)
+    }
+}
+
+/// The saved settings of `platform`: its `.env` values plus whether a home
+/// is configured in either file.
+fn saved_state(profile: &ProfileInfo, platform: &str, home_key: &str) -> Result<SavedState, Stop> {
+    let file = ProfileSecrets::load(
+        &ProcessEnvSnapshot::default(),
+        &profile.home,
+        profile.python_root.as_deref(),
+    );
+    let has_env_home = file
+        .get(home_key)
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let config =
+        read_profile_config(&profile.home).map_err(|_| Stop::Refused(ERR_HOME_READ.to_owned()))?;
+    let has_yaml_home = config
+        .get("platforms")
+        .and_then(|platforms| platforms.get(platform))
+        .and_then(|section| section.get("home_channel"))
+        .is_some_and(|home| !home.is_null());
+    let mut collected: HashMap<String, String> = HashMap::new();
+    for key in platform_keys(platform) {
+        if let Some(value) = file
+            .get(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            collected.insert((*key).to_owned(), value.to_owned());
+        }
+    }
+    Ok(SavedState {
+        vars: collected,
+        has_home: has_env_home || has_yaml_home,
+    })
+}
+
+/// The settings keys the daemon's factory reads for `platform`.
+fn platform_keys(platform: &str) -> &'static [&'static str] {
+    match platform {
+        DISCORD => &DISCORD_ENV_KEYS,
+        SLACK => &SLACK_ENV_KEYS,
+        MATRIX => &MATRIX_ENV_KEYS,
+        _ => &[],
+    }
+}
+
+/// The factory that validates `platform`.
+fn platform_factory(platform: &str) -> Factory {
+    match platform {
+        DISCORD => discord::build,
+        SLACK => slack::build,
+        MATRIX => matrix::build,
+        _ => telegram::build,
+    }
+}
+
+/// A kept-or-new secret: blank keeps the saved value, which must still be
+/// well-formed; without a saved value a new one is required. `validate`
+/// rejects a malformed answer without repeating it.
+fn secret_kept(
+    io: &mut dyn Console,
+    prompt: &str,
+    missing: &'static str,
+    saved: Option<&str>,
+    token_stdin: bool,
+    validate: fn(&str) -> Result<(), &'static str>,
+) -> Result<String, Stop> {
+    let saved = saved.filter(|_| !token_stdin);
+    ask(io, true, prompt, |answer| match (answer, saved) {
+        ("", Some(saved)) => validate(saved)
+            .map(|()| saved.to_owned())
+            .map_err(|_| ERR_SAVED_SECRET),
+        ("", None) => Err(missing),
+        (answer, _) => validate(answer)
+            .map(|()| answer.to_owned())
+            .map_err(|reason| reason),
+    })
+}
+
+/// A kept-or-new plain setting with the same blank-keeps semantics.
+fn setting_kept(
+    io: &mut dyn Console,
+    prompt: &str,
+    missing: &'static str,
+    saved: Option<&str>,
+    validate: fn(&str) -> Result<(), &'static str>,
+) -> Result<String, Stop> {
+    ask(io, false, prompt, |answer| match (answer, saved) {
+        ("", Some(saved)) => validate(saved)
+            .map(|()| saved.to_owned())
+            .map_err(|_| ERR_SAVED_SECRET),
+        ("", None) => Err(missing),
+        (answer, _) => validate(answer)
+            .map(|()| answer.to_owned())
+            .map_err(|reason| reason),
+    })
+}
+
+/// Plain visible text with no whitespace, control or non-ASCII bytes.
+fn is_token_text(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b > b' ' && b < 0x7f)
+}
+
+/// A Discord snowflake: digits only, a positive number.
+fn is_snowflake(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 20
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn validate_discord_token(token: &str) -> Result<(), &'static str> {
+    if !is_token_text(token) {
+        return Err(
+            "That is not a Discord bot token: it must not contain whitespace. Copy it again \
+             from the Bot page.",
+        );
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(
+            "That looks like a numeric application ID, not a bot token. Paste the bot token from \
+             the Bot page, not the application ID.",
+        );
+    }
+    Ok(())
+}
+
+fn validate_discord_id(id: &str) -> Result<(), &'static str> {
+    if is_snowflake(id) {
+        Ok(())
+    } else {
+        Err(
+            "That is not a Discord id. With Developer Mode on, right-click the bot or channel and \
+             choose Copy User ID.",
+        )
+    }
+}
+
+fn validate_team(team: &str) -> Result<(), &'static str> {
+    if team.len() > 1 && team.starts_with('T') && team.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Ok(())
+    } else {
+        Err("That is not a Slack team id: it starts with T, then letters and digits.")
+    }
+}
+
+fn validate_conversation(id: &str) -> Result<(), &'static str> {
+    let mut chars = id.chars();
+    let kind = chars.next();
+    if id.len() > 1
+        && matches!(kind, Some('C') | Some('G') | Some('D'))
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        Ok(())
+    } else {
+        Err(
+            "That is not a Slack channel id: it starts with C, G or D, then letters and digits. \
+             Copy the link to the channel to find it.",
+        )
+    }
+}
+
+fn validate_slack_bot_token(token: &str) -> Result<(), &'static str> {
+    if is_token_text(token) && token.starts_with("xoxb-") {
+        Ok(())
+    } else {
+        Err("That is not a Slack bot token: it starts with xoxb-.")
+    }
+}
+
+fn validate_slack_app_token(token: &str) -> Result<(), &'static str> {
+    if is_token_text(token) && token.starts_with("xapp-") {
+        Ok(())
+    } else {
+        Err("That is not a Slack app-level token: it starts with xapp-.")
+    }
+}
+
+fn validate_secret(secret: &str) -> Result<(), &'static str> {
+    if is_token_text(secret) {
+        Ok(())
+    } else {
+        Err("That must not be blank or contain whitespace.")
+    }
+}
+
+fn validate_homeserver(url: &str) -> Result<(), &'static str> {
+    if url.starts_with("https://") && !url.chars().any(char::is_whitespace) {
+        Ok(())
+    } else {
+        Err("That is not a homeserver URL: it starts with https:// and has no spaces.")
+    }
+}
+
+fn validate_mxid(id: &str) -> Result<(), &'static str> {
+    if id.starts_with('@') && id.contains(':') && !id.chars().any(char::is_whitespace) {
+        Ok(())
+    } else {
+        Err("That is not a Matrix user id: it looks like @user:server.")
+    }
+}
+
+fn validate_room(id: &str) -> Result<(), &'static str> {
+    if id.starts_with('!') && id.contains(':') && !id.chars().any(char::is_whitespace) {
+        Ok(())
+    } else {
+        Err("That is not a Matrix room id: it looks like !room:server.")
+    }
+}
+
+/// Comma- or blank-separated entries, each accepted by `validate`, in order
+/// and without repeats. Empty means no allowlist.
+fn parse_handles(
+    answer: &str,
+    validate: fn(&str) -> Result<(), &'static str>,
+) -> Result<Vec<String>, &'static str> {
+    let mut handles = Vec::new();
+    for entry in answer
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+    {
+        validate(entry)?;
+        if !handles.contains(&entry.to_owned()) {
+            handles.push(entry.to_owned());
+        }
+    }
+    Ok(handles)
+}
+
+/// The id inside the mention and prefix forms clients copy (`<@123>`,
+/// `<@!123>`, `user:123`): the stored form is always the bare id.
+fn strip_discord_mention(entry: &str) -> &str {
+    let mut id = entry;
+    if let Some(stripped) = id
+        .strip_prefix("<@")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        id = stripped.strip_prefix('!').unwrap_or(stripped);
+    }
+    if let Some(rest) = id.strip_prefix("user:") {
+        id = rest;
+    }
+    id
+}
+
+/// Discord user ids, stripped of mention forms first.
+fn parse_discord_users(answer: &str) -> Result<Vec<String>, &'static str> {
+    let mut users = Vec::new();
+    for entry in answer
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|entry| !entry.is_empty())
+    {
+        let id = strip_discord_mention(entry);
+        if !is_snowflake(id) {
+            return Err("Allowed Discord user IDs must be numeric.");
+        }
+        if !users.contains(&id.to_owned()) {
+            users.push(id.to_owned());
+        }
+    }
+    Ok(users)
+}
+
+fn pairing_command(profile: &ProfileInfo) -> String {
+    if profile.name == hermes_home::DEFAULT_PROFILE {
+        "hermes-agent".to_owned()
+    } else {
+        format!("hermes-agent -p {}", profile.name)
+    }
+}
+
+/// What a finished new-platform setup prints: never a value.
+fn configured_report(profile: &ProfileInfo, label: &str, paired: bool) -> String {
+    let access = if paired {
+        "No allowlist is set: new users pair before they can use the bot."
+    } else {
+        "Only the allowed users and those you approve can use the bot."
+    };
+    let command = pairing_command(profile);
+    format!(
+        "{label} configured. Start or restart the gateway.\n{access}\n\
+         List pairing requests with: {command} pairing list\n"
+    )
+}
+
+/// The Discord wizard for one profile: token, bot user id, allowlist and an
+/// optional home channel. The token is never verified over the network here;
+/// the gateway's own factory validates everything before anything is saved.
+struct DiscordSetup<'a> {
+    profile: &'a ProfileInfo,
+    env: &'a ProcessEnvSnapshot,
+    token_stdin: bool,
+}
+
+impl DiscordSetup<'_> {
+    fn run(&self, io: &mut dyn Console) -> Result<String, Stop> {
+        io.say(
+            "Discord needs a bot with the bot and application command scopes. In the Developer \
+             Portal invite it with Send Messages, Embed Links, Attach Files, Read Message History, \
+             Add Reactions, View Channels, thread permissions, and the voice permissions for voice \
+             features. Turn on the Message Content Intent under Privileged Gateway Intents, or \
+             Discord refuses the connection; the optional Server Members Intent is needed for \
+             username or role tools.",
+        );
+        let saved = saved_state(self.profile, DISCORD, "DISCORD_HOME_CHANNEL")?;
+        let token_prompt = if saved.get("DISCORD_BOT_TOKEN").is_some() {
+            "Discord bot token (hidden; Enter keeps the saved one): "
+        } else {
+            "Discord bot token from the Bot page (hidden): "
+        };
+        let token = secret_kept(
+            io,
+            token_prompt,
+            "A Discord bot token is required. Create one in the Developer Portal.",
+            saved.get("DISCORD_BOT_TOKEN"),
+            self.token_stdin,
+            validate_discord_token,
+        )?;
+        let account = setting_kept(
+            io,
+            "Discord bot user id (Developer Mode on, right-click the bot, Copy User ID): ",
+            "A Discord bot user id is required.",
+            saved.get("DISCORD_ACCOUNT_ID"),
+            validate_discord_id,
+        )?;
+        let users = ask(
+            io,
+            false,
+            "Discord user ids that may use the bot, separated by commas. They replace the saved \
+             list. Leave empty for private pairing, where you approve each person: ",
+            parse_discord_users,
+        )?;
+        let home_hint = if saved.has_home {
+            "Enter keeps the saved one"
+        } else {
+            "Enter for none; /sethome in a channel sets it later"
+        };
+        let home = ask(
+            io,
+            false,
+            &format!("Home channel id, for scheduled results and notices ({home_hint}): "),
+            |answer| match answer {
+                "" => Ok(None),
+                id if is_snowflake(id) => Ok(Some(id.to_owned())),
+                _ => Err(
+                    "A home channel id is a numeric Discord channel id; Developer Mode shows it.",
+                ),
+            },
+        )?;
+        let mut answers = vec![
+            ("DISCORD_BOT_TOKEN".to_owned(), token),
+            ("DISCORD_ACCOUNT_ID".to_owned(), account),
+            ("DISCORD_ALLOWED_USERS".to_owned(), users.join(",")),
+        ];
+        if let Some(chat) = &home {
+            answers.push(("DISCORD_HOME_CHANNEL".to_owned(), chat.clone()));
+        }
+        let paired = users.is_empty();
+        save_platform(
+            self.profile,
+            self.env,
+            DISCORD,
+            "DISCORD_BOT_TOKEN",
+            answers,
+            home,
+        )
+        .map_err(Stop::Refused)?;
+        Ok(configured_report(self.profile, "Discord", paired))
+    }
+}
+
+/// The Slack wizard for one profile: team id, bot token, the chosen mode's
+/// credential, allowlist and an optional home channel.
+struct SlackSetup<'a> {
+    profile: &'a ProfileInfo,
+    env: &'a ProcessEnvSnapshot,
+    mode: Option<String>,
+    token_stdin: bool,
+}
+
+impl SlackSetup<'_> {
+    fn run(&self, io: &mut dyn Console) -> Result<String, Stop> {
+        io.say(
+            "Slack needs an app with Socket Mode or Events. For Socket Mode, enable it under \
+             Settings and create an app-level token with the connections:write scope. For Events, \
+             set the Event Subscriptions Request URL to the https address below. Install the app to \
+             the workspace, then invite it with /invite in each channel. The app subscribes to \
+             message.channels, message.groups, message.im, message.mpim and app_mention, with \
+             native slash commands and interactivity. Bot scopes include chat:write, files:read and \
+             files:write, plus conversation history for the enabled sources.",
+        );
+        let saved = saved_state(self.profile, SLACK, "SLACK_HOME_CHANNEL")?;
+        let mode = match self.mode.as_deref().map(str::to_ascii_lowercase) {
+            Some(mode) if mode == "socket" || mode == "events" => mode,
+            Some(_) => return Err(Stop::Refused(slack::ERR_MODE.to_owned())),
+            None => ask(
+                io,
+                false,
+                "Receive events with `socket` or `events` mode (Enter for socket): ",
+                |answer| match answer {
+                    "" | "socket" => Ok("socket".to_owned()),
+                    "events" => Ok("events".to_owned()),
+                    _ => Err(slack::ERR_MODE),
+                },
+            )?,
+        };
+        let socket = mode == "socket";
+        let team = setting_kept(
+            io,
+            "Slack team id (starts with T): ",
+            "A Slack team id is required.",
+            saved.get("SLACK_ACCOUNT_ID"),
+            validate_team,
+        )?;
+        let bot_token = secret_kept(
+            io,
+            "Slack bot token (hidden; Enter keeps the saved one): ",
+            "A Slack bot token is required. Install the app to the workspace to get one.",
+            saved.get("SLACK_BOT_TOKEN"),
+            self.token_stdin,
+            validate_slack_bot_token,
+        )?;
+        let credential = if socket {
+            secret_kept(
+                io,
+                "Slack app-level token (hidden; Enter keeps the saved one): ",
+                "A Slack app-level token is required for Socket Mode. Create one with the \
+                 connections:write scope.",
+                saved.get("SLACK_APP_TOKEN"),
+                self.token_stdin,
+                validate_slack_app_token,
+            )
+            .map(|token| ("SLACK_APP_TOKEN".to_owned(), token))?
+        } else {
+            let secret = secret_kept(
+                io,
+                "Slack signing secret (hidden; Enter keeps the saved one): ",
+                "A Slack signing secret is required for Events Mode. Find it under Basic \
+                 Information.",
+                saved.get("SLACK_SIGNING_SECRET"),
+                self.token_stdin,
+                validate_secret,
+            )?;
+            io.say(&format!(
+                "Set the app's Event Subscriptions Request URL to \
+                 https://<your-host>/webhooks/{SLACK}/{} and reinstall it.",
+                self.profile.name
+            ));
+            ("SLACK_SIGNING_SECRET".to_owned(), secret)
+        };
+        let users = ask(
+            io,
+            false,
+            "Slack user ids that may use the bot, separated by commas. They replace the saved \
+             list. Leave empty for private pairing, where you approve each person: ",
+            |answer| {
+                parse_handles(answer, |entry| {
+                    if entry.chars().any(char::is_whitespace) {
+                        Err("Allowed Slack user IDs must not contain whitespace.")
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+        )?;
+        let home_hint = if saved.has_home {
+            "Enter keeps the saved one"
+        } else {
+            "Enter for none; /sethome in a channel sets it later"
+        };
+        let home = ask(
+            io,
+            false,
+            &format!("Home channel id, for scheduled results and notices ({home_hint}): "),
+            |answer| match answer {
+                "" => Ok(None),
+                id => validate_conversation(id).map(|()| Some(id.to_owned())),
+            },
+        )?;
+        let mut answers = vec![
+            ("SLACK_BOT_TOKEN".to_owned(), bot_token),
+            credential,
+            ("SLACK_MODE".to_owned(), mode),
+            ("SLACK_ACCOUNT_ID".to_owned(), team),
+            ("SLACK_ALLOWED_USERS".to_owned(), users.join(",")),
+        ];
+        if let Some(chat) = &home {
+            answers.push(("SLACK_HOME_CHANNEL".to_owned(), chat.clone()));
+        }
+        let paired = users.is_empty();
+        save_platform(
+            self.profile,
+            self.env,
+            SLACK,
+            "SLACK_BOT_TOKEN",
+            answers,
+            home,
+        )
+        .map_err(Stop::Refused)?;
+        Ok(configured_report(self.profile, "Slack", paired))
+    }
+}
+
+/// The Matrix wizard for one profile: homeserver, user id, access token,
+/// allowlist and an optional home room. This build sends plaintext only.
+struct MatrixSetup<'a> {
+    profile: &'a ProfileInfo,
+    env: &'a ProcessEnvSnapshot,
+    token_stdin: bool,
+}
+
+impl MatrixSetup<'_> {
+    fn run(&self, io: &mut dyn Console) -> Result<String, Stop> {
+        io.say(
+            "Matrix works with any homeserver. Use a dedicated bot user or your own account, and \
+             make an access token for it. This build sends plaintext only: keep encryption off.",
+        );
+        let saved = saved_state(self.profile, MATRIX, "MATRIX_HOME_ROOM")?;
+        let homeserver = setting_kept(
+            io,
+            "Homeserver URL (https://matrix.example.org): ",
+            "A homeserver URL is required.",
+            saved.get("MATRIX_HOMESERVER"),
+            validate_homeserver,
+        )?;
+        let token = secret_kept(
+            io,
+            "Matrix access token (hidden; Enter keeps the saved one): ",
+            "A Matrix access token is required. Make one for the bot user.",
+            saved.get("MATRIX_ACCESS_TOKEN"),
+            self.token_stdin,
+            validate_secret,
+        )?;
+        let user = setting_kept(
+            io,
+            "Matrix user id of the bot (@bot:server): ",
+            "A Matrix user id is required.",
+            saved.get("MATRIX_USER_ID"),
+            validate_mxid,
+        )?;
+        let users = ask(
+            io,
+            false,
+            "Matrix user ids that may use the bot, separated by commas (@user:server). They \
+             replace the saved list. Leave empty for the default unauthorized-DM behavior: ",
+            |answer| parse_handles(answer, validate_mxid),
+        )?;
+        let home_hint = if saved.has_home {
+            "Enter keeps the saved one"
+        } else {
+            "Enter for none; /sethome in a room sets it later"
+        };
+        let home = ask(
+            io,
+            false,
+            &format!("Home room id, for scheduled results and notices ({home_hint}): "),
+            |answer| match answer {
+                "" => Ok(None),
+                id => validate_room(id).map(|()| Some(id.to_owned())),
+            },
+        )?;
+        io.say(
+            "Invite the bot to a plaintext room: open an unencrypted room and invite its user id. \
+             Encrypted rooms are refused in this build.",
+        );
+        let mut answers = vec![
+            ("MATRIX_HOMESERVER".to_owned(), homeserver),
+            ("MATRIX_ACCESS_TOKEN".to_owned(), token),
+            ("MATRIX_USER_ID".to_owned(), user),
+            ("MATRIX_ALLOWED_USERS".to_owned(), users.join(",")),
+        ];
+        if let Some(room) = &home {
+            answers.push(("MATRIX_HOME_ROOM".to_owned(), room.clone()));
+        }
+        let paired = users.is_empty();
+        save_platform(
+            self.profile,
+            self.env,
+            MATRIX,
+            "MATRIX_ACCESS_TOKEN",
+            answers,
+            home,
+        )
+        .map_err(Stop::Refused)?;
+        Ok(configured_report(self.profile, "Matrix", paired))
+    }
+}
+
+/// Validate `answers` with the gateway's own factory for `platform`, then
+/// save them: `platforms.<platform>` gains `enabled: true` (and the answered
+/// home) in `config.yaml`, and the answered settings go to `.env`.
+///
+/// Validation runs before any write, and a refusal changes nothing. Only
+/// changed settings are written, so unrelated entries survive and a blank
+/// answer never clears a saved credential (the wizards resolve blanks to the
+/// saved value first). `.env` lines stay shell-quoted only when needed.
+#[allow(clippy::too_many_arguments)]
+fn save_platform(
+    profile: &ProfileInfo,
+    shell: &ProcessEnvSnapshot,
+    platform: &str,
+    credential_key: &str,
+    answers: Vec<(String, String)>,
+    home: Option<String>,
+) -> Result<(), String> {
+    let label = platform_label(platform);
+    let home_dir = profile.home.as_path();
+    let is_default = profile.name == hermes_home::DEFAULT_PROFILE;
+    let _lock = hermes_config::ConfigWriteLock::acquire(home_dir)
+        .map_err(|e| format!("{ERR_HOME_LOCK} ({e})"))?;
+    let config_path = home_dir.join("config.yaml");
+    let config_before = match std::fs::read_to_string(&config_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{ERR_HOME_READ} ({e})")),
+    };
+    let original = match config_before.as_deref() {
+        None => serde_json::json!({}),
+        Some(text) if text.trim().is_empty() => serde_json::json!({}),
+        Some(text) => hermes_yaml::parse_yaml_to_value(text)
+            .map_err(|e| format!("config.yaml does not parse ({e}); nothing was changed"))?,
+    };
+    if !original.is_object() {
+        return Err(format!("{ERR_HOME_CONFIG}; nothing was changed"));
+    }
+    let file = ProfileSecrets::load(
+        &ProcessEnvSnapshot::default(),
+        home_dir,
+        profile.python_root.as_deref(),
+    );
+    for (key, value) in &answers {
+        if is_default
+            && let Some(set) = shell.get(key)
+            && set.trim() != *value
+        {
+            return Err(format!(
+                "{key} is set in the environment of this command, where it overrides the \
+                 profile's settings. Unset it, then run the setup again."
+            ));
+        }
+    }
+    // The candidate settings: answers win over the shell, which wins over
+    // the files. Unlisted keys keep their file layer below.
+    let mut resolved: Vec<(String, String)> = Vec::new();
+    for key in platform_keys(platform)
+        .iter()
+        .copied()
+        .chain(["GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"])
+    {
+        let value = answers
+            .iter()
+            .find(|(answered, _)| answered == key)
+            .map(|(_, value)| value.clone())
+            .or_else(|| {
+                is_default
+                    .then(|| shell.get(key))
+                    .flatten()
+                    .map(str::to_owned)
+            })
+            .or_else(|| file.get(key).map(str::to_owned))
+            .unwrap_or_default();
+        resolved.push((key.to_string(), value));
+    }
+    // The candidate config: enable the platform, set the answered home.
+    let mut config = original.clone();
+    let section = config
+        .as_object_mut()
+        .expect("config is a mapping")
+        .entry("platforms".to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    let section = section
+        .as_object_mut()
+        .ok_or_else(|| format!("{ERR_HOME_CONFIG}; nothing was changed"))?;
+    let section = section
+        .entry(platform.to_owned())
+        .or_insert_with(|| serde_json::json!({}));
+    let section = section
+        .as_object_mut()
+        .ok_or_else(|| format!("{ERR_HOME_CONFIG}; nothing was changed"))?;
+    section.insert("enabled".to_owned(), serde_json::json!(true));
+    if let Some(chat) = home.as_deref() {
+        let key = if platform == MATRIX {
+            "room_id"
+        } else {
+            "chat_id"
+        };
+        let mut home_entry = serde_json::Map::new();
+        home_entry.insert("platform".to_owned(), serde_json::json!(platform));
+        home_entry.insert(key.to_owned(), serde_json::json!(chat));
+        home_entry.insert("name".to_owned(), serde_json::json!(HOME_DISPLAY_NAME));
+        section.insert(
+            "home_channel".to_owned(),
+            serde_json::Value::Object(home_entry),
+        );
+    }
+    let candidate_env = ProcessEnvSnapshot::from_vars(resolved);
+    let secrets = ProfileSecrets::load(&candidate_env, home_dir, profile.python_root.as_deref());
+    let boot = Boot {
+        profile,
+        config: &config,
+        secrets: &secrets,
+    };
+    let binding = platform_factory(platform)(&boot)
+        .map_err(|reason| reason.to_owned())?
+        .ok_or_else(|| {
+            format!(
+                "these settings leave {label} disabled; remove the conflicting enabled: false \
+                 choice, then run the setup again."
+            )
+        })?;
+    let allow_key = format!("{}_ALLOWED_USERS", platform.to_ascii_uppercase());
+    let paired = answers
+        .iter()
+        .find(|(key, _)| *key == allow_key)
+        .is_none_or(|(_, value)| value.trim().is_empty());
+    if let Some(key) = open_grant(platform, &binding, &secrets) {
+        return Err(format!(
+            "{key} lets anyone use the bot, which conflicts with {}. Remove that setting, then \
+             run the setup again.",
+            if paired {
+                "private pairing"
+            } else {
+                "a list of allowed users"
+            }
+        ));
+    }
+    let credential = answers
+        .iter()
+        .find(|(key, _)| *key == credential_key)
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    if let Some(other) = duplicate_profile(profile, credential_key, credential) {
+        return Err(format!(
+            "this bot is already configured in profile '{other}', and one bot can serve only one \
+             profile. Create another bot for this one."
+        ));
+    }
+    // Only changed settings reach the files.
+    let updates: Vec<(String, String)> = answers
+        .into_iter()
+        .filter(|(key, value)| file.get(key).map(str::trim).unwrap_or_default() != value)
+        .collect();
+    let config_changed = config != original;
+    if config_changed {
+        let rendered = hermes_yaml::emit_yaml(&config)
+            .map_err(|e| format!("cannot serialize the settings ({e}); nothing was changed"))?;
+        hermes_config::atomic_write_config_file(&config_path, rendered.as_bytes())
+            .map_err(|e| format!("{ERR_HOME_WRITE} ({e})"))?;
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let env_path = home_dir.join(".env");
+    let env_before = std::fs::read_to_string(&env_path).unwrap_or_default();
+    if let Err(e) = write_credentials_locked(&env_path, &edited_env(&env_before, &updates)) {
+        if config_changed {
+            match config_before.as_deref() {
+                Some(before) => {
+                    let _ = std::fs::write(&config_path, before);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&config_path);
+                }
+            }
+        }
+        return Err(format!("{ERR_HOME_WRITE} ({e})"));
+    }
+    Ok(())
+}
+
+/// The open-access grant in the candidate settings, if one admits people the
+/// operator did not name. Names the key, never a value.
+fn open_grant(platform: &str, binding: &Binding, secrets: &ProfileSecrets) -> Option<String> {
+    let upper = platform.to_ascii_uppercase();
+    let allow_all = format!("{upper}_ALLOW_ALL_USERS");
+    let allowed = format!("{upper}_ALLOWED_USERS");
+    let on = |key: &str| {
+        secrets.get(key).is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    };
+    let wild = |key: &str| {
+        secrets
+            .get(key)
+            .is_some_and(|raw| raw.split(',').any(|part| part.trim() == "*"))
+    };
+    if binding.admission.allow_all_users {
+        if on("GATEWAY_ALLOW_ALL_USERS") {
+            return Some("GATEWAY_ALLOW_ALL_USERS".to_owned());
+        }
+        return Some(allow_all);
+    }
+    if wild("GATEWAY_ALLOWED_USERS") {
+        return Some("GATEWAY_ALLOWED_USERS".to_owned());
+    }
+    if wild(&allowed) {
+        return Some(allowed);
+    }
+    if binding.admission.allowed_users.is_empty() {
+        if on(&allow_all) {
+            return Some(allow_all);
+        }
+        if on("GATEWAY_ALLOW_ALL_USERS") {
+            return Some("GATEWAY_ALLOW_ALL_USERS".to_owned());
+        }
+    }
+    None
+}
+
+/// Another profile whose `.env` already holds this bot's credential, if one
+/// does. One bot serves one profile: the gateway refuses the whole set while
+/// two share an account.
+fn duplicate_profile(
+    profile: &ProfileInfo,
+    credential_key: &str,
+    credential: &str,
+) -> Option<String> {
+    if credential.trim().is_empty() {
+        return None;
+    }
+    let mut homes: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if profile.name == hermes_home::DEFAULT_PROFILE {
+        if let Ok(entries) = std::fs::read_dir(profile.root.join("profiles")) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    homes.push((name.to_owned(), entry.path()));
+                }
+            }
+        }
+    } else {
+        homes.push((
+            hermes_home::DEFAULT_PROFILE.to_owned(),
+            profile.root.clone(),
+        ));
+        if let Ok(entries) = std::fs::read_dir(profile.root.join("profiles")) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && let Some(name) = entry.file_name().to_str()
+                    && name != profile.name
+                {
+                    homes.push((name.to_owned(), entry.path()));
+                }
+            }
+        }
+    }
+    homes.into_iter().find_map(|(name, home)| {
+        let text = std::fs::read_to_string(home.join(".env")).ok()?;
+        let vars = hermes_config::parse_dotenv_layer(&text).ok()?;
+        let same = vars
+            .get(credential_key)
+            .is_some_and(|value| value.trim() == credential.trim() && !value.trim().is_empty());
+        same.then_some(name)
+    })
+}
+
+/// `.env` with `updates` applied: matching lines are replaced in place (a
+/// later duplicate is dropped), the rest is untouched, and new keys append.
+/// Values stay bare unless they need single quotes.
+fn edited_env(before: &str, updates: &[(String, String)]) -> String {
+    if updates.is_empty() {
+        return before.to_owned();
+    }
+    let mut done = vec![false; updates.len()];
+    let mut out = String::new();
+    for line in before.split_inclusive('\n') {
+        match split_env_assignment(line) {
+            Some((prefix, key)) if updates.iter().any(|(name, _)| name == key) => {
+                let index = updates
+                    .iter()
+                    .position(|(name, _)| name == key)
+                    .expect("key matches");
+                if done[index] {
+                    continue;
+                }
+                done[index] = true;
+                out.push_str(prefix);
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&quote_env_value(&updates[index].1));
+                out.push('\n');
+            }
+            _ => out.push_str(line),
+        }
+    }
+    for (index, (key, value)) in updates.iter().enumerate() {
+        if !done[index] {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&quote_env_value(value));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The `export ` prefix (or nothing) and the key of a `KEY=...` line.
+/// Comments and malformed lines are not assignments.
+fn split_env_assignment(line: &str) -> Option<(&str, &str)> {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let (prefix, rest) = match trimmed.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => ("export ", rest.trim_start()),
+        Some(_) => return None,
+        None => ("", trimmed),
+    };
+    let (key, _) = rest.split_once('=')?;
+    if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || key.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        || key.is_empty()
+    {
+        return None;
+    }
+    Some((prefix, key))
+}
+
+/// A `.env` value: bare when every byte is shell-safe, single-quoted
+/// otherwise. Blank stays a bare empty assignment.
+fn quote_env_value(value: &str) -> String {
+    let bare = |b: u8| {
+        matches!(
+            b,
+            b'0'..=b'9'
+                | b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'_' | b'@'
+                | b'%' | b'+'
+                | b',' | b'.'
+                | b'/' | b':'
+                | b'=' | b'-'
+                | b'~'
+        )
+    };
+    if value.bytes().all(bare) {
+        return value.to_owned();
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for (index, part) in value.split('\'').enumerate() {
+        if index > 0 {
+            quoted.push_str("'\\''");
+        }
+        quoted.push_str(part);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// A `.env` write that also takes the file away from other users: a new one
+/// is the owner's alone, and an existing one keeps only what it gives its
+/// group. Mirrors the Telegram setup's write path, through the same
+/// `hermes-config` helper.
+fn write_credentials_locked(
+    path: &std::path::Path,
+    text: &str,
+) -> Result<(), hermes_config::ConfigError> {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).map_or(0o600, |meta| meta.permissions().mode() & 0o770)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    hermes_config::atomic_write_with_mode(path, text.as_bytes(), mode)
 }
 
 /// The home chat and its topic, where cron results and notices go; `None`
@@ -1109,6 +2279,146 @@ mod tests {
         let other = Cli::try_parse_from(["hermes-agent", "gateway", "stop", "--x"]);
         let raw = ["gateway", "stop", "--x"].map(str::to_owned);
         assert_eq!(usage_error(&raw, &other.expect_err("usage")), None);
+    }
+
+    #[test]
+    fn gateway_setup_platforms_parse_and_mask() {
+        const FAKE: &str = "FAKESECRETFAKESECRETFAKESECRET12";
+        let setup = |words: &[&str]| {
+            let all = ["hermes-agent", "gateway", "setup"];
+            match Cli::try_parse_from(all.iter().chain(words)) {
+                Ok(Cli {
+                    command:
+                        Some(Command::Gateway(GatewayArgs {
+                            verb: Some(GatewayCommand::Setup(args)),
+                        })),
+                    ..
+                }) => args,
+                other => panic!("expected a gateway setup for {words:?}, got {other:?}"),
+            }
+        };
+        // The new platforms parse, with Slack modes and read-only checks.
+        let args = setup(&["discord"]);
+        assert_eq!(
+            (args.platform.as_str(), args.mode, args.check),
+            ("discord", None, false)
+        );
+        let args = setup(&["matrix"]);
+        assert_eq!(
+            (args.platform.as_str(), args.mode, args.check),
+            ("matrix", None, false)
+        );
+        let args = setup(&["slack", "--mode", "socket"]);
+        assert_eq!(
+            (args.platform.as_str(), args.mode.as_deref(), args.check),
+            ("slack", Some("socket"), false)
+        );
+        let args = setup(&["slack", "--mode", "events"]);
+        assert_eq!(args.mode.as_deref(), Some("events"));
+        let args = setup(&["matrix", "--check"]);
+        assert!(args.check);
+        for args in [setup(&["discord"]), setup(&["matrix"]), setup(&["slack"])] {
+            assert!(!format!("{args:?}").contains(FAKE));
+        }
+
+        // An unknown platform is refused without touching anything.
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let paths = crate::EffectivePaths {
+            root: home.clone(),
+            profile_home: home,
+            config: dir.path().join("config.yaml"),
+            state_db: dir.path().join("state.db"),
+            python_root: None,
+        };
+        let code = runtime.block_on(run(
+            "default",
+            paths,
+            &SetupArgs {
+                platform: "pigeon".to_owned(),
+                token_stdin: false,
+                mode: None,
+                check: false,
+            },
+        ));
+        assert_eq!(code, ExitCode::from(USAGE_EXIT));
+
+        // A full Matrix setup never repeats the access token: not in the
+        // report, not in a refusal, and not in what a terminal saw.
+        let fixture_dir = tempfile::tempdir().expect("tempdir");
+        let profile = ProfileInfo {
+            name: "default".to_owned(),
+            home: fixture_dir.path().to_path_buf(),
+            root: fixture_dir.path().to_path_buf(),
+            python_root: None,
+        };
+        let setup = MatrixSetup {
+            profile: &profile,
+            env: &ProcessEnvSnapshot::default(),
+            token_stdin: false,
+        };
+        let answers = [
+            "https://matrix.example.org",
+            &format!("syt_fake_{FAKE}"),
+            "@bot:example.org",
+            "",
+            "",
+        ];
+        let joined: String = answers.iter().map(|line| format!("{line}\n")).collect();
+        let mut seen = Vec::new();
+        let mut io = MaskCheck {
+            inner: Redirected(joined.as_bytes()),
+            seen: &mut seen,
+        };
+        let report = setup.run(&mut io).expect("matrix configured");
+        assert!(!report.contains(FAKE), "{report}");
+        let seen = String::from_utf8(seen).expect("prompts");
+        assert!(!seen.contains(FAKE), "{seen}");
+
+        // A refused Slack setup carries the fixed diagnostic, not the secret.
+        let profile = ProfileInfo {
+            name: "default".to_owned(),
+            home: fixture_dir.path().to_path_buf(),
+            root: fixture_dir.path().to_path_buf(),
+            python_root: None,
+        };
+        let setup = SlackSetup {
+            profile: &profile,
+            env: &ProcessEnvSnapshot::default(),
+            mode: Some("socket".to_owned()),
+            token_stdin: false,
+        };
+        let lines = ["not a team!", "xoxb-fake-token", "xapp-fake-token", "", ""];
+        let joined: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let reason = match setup.run(&mut Redirected(joined.as_bytes())) {
+            Err(Stop::Refused(reason)) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(!reason.contains("fake"), "{reason}");
+    }
+
+    /// A [`Console`] that records every prompt and notice for the mask check.
+    struct MaskCheck<'a, R> {
+        inner: Redirected<R>,
+        seen: &'a mut Vec<u8>,
+    }
+
+    impl<R: BufRead> Console for MaskCheck<'_, R> {
+        fn interactive(&self) -> bool {
+            false
+        }
+        fn line(&mut self, prompt: &str) -> io::Result<Option<String>> {
+            self.seen.extend_from_slice(prompt.as_bytes());
+            self.inner.line(prompt)
+        }
+        fn secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
+            self.seen.extend_from_slice(prompt.as_bytes());
+            self.inner.secret(prompt)
+        }
+        fn say(&mut self, text: &str) {
+            self.seen.extend_from_slice(text.as_bytes());
+        }
     }
 
     #[test]
