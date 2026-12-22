@@ -26,9 +26,10 @@
 //! for this actor and K across sessions. That is deliberately narrower
 //! than the Python gateway's pattern grants.
 //!
-//! Platforms with action buttons (Telegram) deliver the same prompt with
-//! Once, Session, Always and Deny buttons through the adapter's
-//! `approval_to` verb. A button carries `ea:<choice>:<request id>` and
+//! Platforms with action buttons deliver the same prompt with Once,
+//! Session, Always and Deny buttons through the adapter's `approval_to`
+//! verb: Telegram with its own, the others with its default, which offers
+//! the same actions through `send_choices`. A button carries `ea:<choice>:<request id>` and
 //! nothing else. [`Requests::press`] decodes exactly that, never any
 //! other callback text, and resolves through the same
 //! [`Requests::resolve`] path as the text commands, narrowed to the
@@ -603,7 +604,9 @@ impl Requests {
     /// request equals `at` and the event's sender. A press that matches
     /// nothing (expired, replayed, on another message, from another
     /// user or session) resolves nothing and the request stays as it
-    /// was. The press is answered through `adapter` exactly once, with
+    /// was. Whether the press resolved its request is reported to `adapter`
+    /// as the verdict on `event`, before anything goes over the network.
+    /// The press is then answered through `adapter` exactly once, with
     /// the confirmation or [`EXPIRED_BUTTON_TEXT`]; if that answer
     /// fails, the resolution stands and nothing is retried.
     pub async fn press(
@@ -631,6 +634,7 @@ impl Requests {
             }
             _ => expired(),
         };
+        adapter.report_verdict(event, resolution.count > 0);
         let acknowledged = adapter
             .answer_callback(query, &resolution.text)
             .await
@@ -858,7 +862,7 @@ impl Requests {
 
     /// The message id recorded on request `id`, for tests.
     #[cfg(test)]
-    fn registered_message(&self, id: &str) -> Option<String> {
+    pub(super) fn registered_message(&self, id: &str) -> Option<String> {
         self.lock()
             .iter()
             .find(|(candidate, _)| ct_eq(candidate, id))
@@ -1620,6 +1624,7 @@ mod tests {
     use async_trait::async_trait;
     use hermes_agent::turn_factory::ChatGate;
     use hermes_contracts::ToolCall;
+    use hermes_gateway::messaging::approval_choices;
     use hermes_gateway::{
         AdapterCapabilities, AdapterError, AdapterRegistry, Event, InboundMessage, Kind, Limits,
         OutboundMessage, PlatformAdapter, ReceiptId, Route,
@@ -2610,6 +2615,20 @@ mod tests {
         assert_eq!(callback_data(Choice::Once, &long), None);
         assert_eq!(callback_data(Choice::Once, "a:b"), None);
         assert_eq!(callback_data(Choice::Once, ""), None);
+    }
+
+    /// What an adapter offers by default is exactly what is decoded here.
+    #[test]
+    fn approval_choices_are_the_buttons() {
+        let longest = "a".repeat(CALLBACK_ID_MAX_BYTES);
+        for id in ["0b9f3d52-7c1e-4a58-9d2e-1f6a8b3c4d5e", &longest] {
+            let offered = approval_choices(id).expect("the id fits");
+            let actions: Vec<_> = offered.into_iter().map(|c| Some(c.action)).collect();
+            assert_eq!(actions, Choice::ALL.map(|choice| callback_data(choice, id)));
+        }
+        for id in ["", "a:b", "idé", &"a".repeat(CALLBACK_ID_MAX_BYTES + 1)] {
+            assert_eq!(approval_choices(id), None, "{id:?}");
+        }
     }
 
     #[tokio::test]

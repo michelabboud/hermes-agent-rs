@@ -12,6 +12,19 @@
 //! before is `Ok(None)`. An `Err` means that nothing was committed, and the
 //! platform may deliver the event again.
 //!
+//! **Routes.** Once its sender is admitted, the adapter may give an event
+//! another route, such as a thread of its own ([`Arrived::planned`]). That
+//! happens before K is derived, so the route is part of what is committed,
+//! and it never touches I: an event that is delivered again is the same
+//! event wherever it would go now. The planned route is made real by the
+//! work, before anything is said there.
+//!
+//! **Verdicts.** A transport that must answer its provider is told what
+//! became of a command or a press ([`Arrived::report`]): `false` for a sender
+//! who may not, and `true` for a command that is claimed or a press that
+//! resolved its prompt. It is no settlement: an `Err` is not acknowledged,
+//! whatever was reported.
+//!
 //! **Never waiting.** Accepting does not wait for a provider, a tool or the
 //! network, because every other event, the answer to an approval among them,
 //! waits behind it. What may take long becomes the returned [`Work`]. Where
@@ -36,12 +49,12 @@ use hermes_agent::CancellationToken;
 use hermes_agent::policy::{estop_is_engaged, estop_paused_notice};
 use hermes_agent::turn_factory::ProfileSecrets;
 use hermes_gateway::messaging::chat_key;
-use hermes_gateway::{Event, Kind, MediaMessage};
+use hermes_gateway::{AdapterError, Event, Kind, MediaMessage};
 use hermes_security::{RegexSecretScanner, SecretScanner};
 use hermes_store::messaging::{Claim, MAILBOX_CAPACITY, MAX_BODY_BYTES, MAX_KEY_BYTES};
 use serde_json::{Value, json};
 
-use super::approvals::Snapshot;
+use super::approvals::{Choice, Snapshot, decode_callback};
 use super::busy::{Action, Arrival, Lease, Queued};
 use super::{ACTIVE_CHATS, ChatHandler};
 use crate::chat_access::{DmRule, Policy, Verdict, check};
@@ -59,6 +72,7 @@ const LOG: &str = "hermes-daemon intake";
 /// Why an event is not acknowledged. Fixed texts: the cause is in the log.
 const ERR_PROFILE: &str = "the profile cannot be read";
 const ERR_ACCESS: &str = "the sender could not be judged";
+const ERR_ROUTE: &str = "the event could not be given its route";
 const ERR_STORE: &str = "the event could not be stored";
 const ERR_FULL: &str = "too many messages are waiting in this chat";
 const ERR_RESETTING: &str = "the chat is changing to a new session";
@@ -106,6 +120,8 @@ const SLOW: [&str; 9] = [
 ];
 /// The command that replaces the session.
 const RESET: &str = "new";
+/// The command everybody may give, and that does nothing.
+const START: &str = "start";
 
 // ------------------------------------------------------------------ places
 
@@ -253,6 +269,8 @@ struct Arrived {
     k: String,
     /// The account of the binding the event came through.
     account: String,
+    /// The route is not the one it arrived on, and may not exist yet.
+    moved: bool,
 }
 
 impl Arrived {
@@ -293,9 +311,75 @@ impl Arrived {
             event,
             k,
             account,
+            moved: false,
         };
         let longest = arrived.k.len().max(arrived.id().len()) + STEP_ROOM;
         (longest <= MAX_KEY_BYTES).then_some(arrived)
+    }
+
+    /// The same event on the route its adapter plans for it. Its sender must
+    /// have been admitted.
+    ///
+    /// `None` when the plan is unusable: it changes more than the route, or
+    /// leaves the chat or the kind of chat the sender was judged for. An
+    /// `Err` is a failure that may pass.
+    fn planned(self, profile: &Profile) -> Result<Option<Self>, &'static str> {
+        let Some(binding) = self.binding() else {
+            return Ok(None);
+        };
+        let mut event = self.event.clone();
+        match binding.adapter.plan_route(&mut event) {
+            Ok(()) => {}
+            Err(error @ AdapterError::Malformed { .. }) => {
+                log("ignored an event", &error.to_string());
+                return Ok(None);
+            }
+            Err(error) => {
+                log(ERR_ROUTE, &error.to_string());
+                return Err(ERR_ROUTE);
+            }
+        }
+        if event == self.event {
+            return Ok(Some(self));
+        }
+        let (from, to) = (&self.event.route, &event.route);
+        let judged = from.chat == to.chat && (from.kind == Kind::Dm) == (to.kind == Kind::Dm);
+        if !judged || !same_but_route(&self.event, &event) {
+            log("ignored an event", "its adapter planned more than a route");
+            return Ok(None);
+        }
+        let planned = Self::of(self.chats, profile, event);
+        if planned.is_none() {
+            log("ignored an event", "its planned route has no valid key");
+        }
+        Ok(planned.map(|planned| Self {
+            moved: true,
+            ..planned
+        }))
+    }
+
+    /// The binding of the event, once its route can be used. Only a planned
+    /// route needs anything for that.
+    async fn ready(&self) -> Result<&Binding, String> {
+        let binding = self.binding().ok_or("the platform is gone")?;
+        if self.moved {
+            let mut event = self.event.clone();
+            let prepared = binding.adapter.prepare_route(&mut event).await;
+            prepared.map_err(|error| error.to_string())?;
+            // The text may be enriched, for a model. Where it goes may not.
+            event.msg.text.clone_from(&self.event.msg.text);
+            if event != self.event {
+                return Err("the committed event changed while its route was prepared".to_owned());
+            }
+        }
+        Ok(binding)
+    }
+
+    /// Tell the adapter what became of a command or a press.
+    fn report(&self, authorized: bool) {
+        if let Some(binding) = self.binding() {
+            binding.adapter.report_verdict(&self.event, authorized);
+        }
     }
 
     fn binding(&self) -> Option<&Binding> {
@@ -352,10 +436,10 @@ impl Arrived {
     /// counted: the ledger keeps it, and nothing here sends it again.
     async fn say(&self, step: &str, text: &str) {
         let id = self.obligation(step);
-        let mode = self.binding().map(|binding| binding.reply);
-        let sent = match mode {
-            Some(mode) => self.chats.out.reply(&self.event, &id, mode, text).await,
-            None => Err("the platform is gone".to_owned()),
+        let out = &self.chats.out;
+        let sent = match self.ready().await {
+            Ok(binding) => out.reply(&self.event, &id, binding.reply, text).await,
+            Err(error) => Err(error),
         };
         if let Err(error) = sent {
             self.undelivered(&error);
@@ -365,14 +449,13 @@ impl Arrived {
     async fn say_document(&self, document: MediaMessage) {
         let id = self.obligation(STEP_REPLY);
         let parts = vec![Part::Document(document)];
-        let mode = self.binding().map(|binding| binding.reply);
         let out = &self.chats.out;
-        let sent = match mode {
-            Some(mode) => {
-                out.reply_with_media(&self.event, &id, mode, "", parts)
+        let sent = match self.ready().await {
+            Ok(binding) => {
+                out.reply_with_media(&self.event, &id, binding.reply, "", parts)
                     .await
             }
-            None => Err("the platform is gone".to_owned()),
+            Err(error) => Err(error),
         };
         if let Err(error) = sent {
             self.undelivered(&error);
@@ -386,7 +469,11 @@ impl Arrived {
         let notice = Part::Text(operator::notice(action, running));
         let (id, platform) = (self.obligation(STEP_OPERATOR), &self.event.msg.platform);
         let route = &self.event.route;
-        if let Err(error) = chats.out.send(platform, route, &id, None, notice).await {
+        let told = match self.ready().await {
+            Ok(_) => chats.out.send(platform, route, &id, None, notice).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = told {
             self.undelivered(&error);
             return;
         }
@@ -481,7 +568,7 @@ impl Scene {
     }
 
     /// The command this sender was asked to confirm here, left waiting.
-    fn asked(&self) -> Option<String> {
+    fn asked(&self) -> Option<Command> {
         let at = Snapshot {
             k: self.at.k.clone(),
             sid: self.sid.clone(),
@@ -493,11 +580,48 @@ impl Scene {
             .chats
             .requests
             .take_slash(&at, self.now, false, |command| {
-                *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(command.name.clone());
+                *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(command.clone());
                 // Nothing is taken.
                 false
             });
         found.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the sender may do what the event asks for, as [`receive`] is
+    /// going to judge it. To be asked before that: an answer spends the
+    /// confirmation it is judged by.
+    fn permitted(&self, class: &Class) -> bool {
+        let may =
+            |cmd: &Command| preferences::access(&self.profile.config, &self.at.event, cmd).is_ok();
+        // An answer to a tool approval; see `control::answer_refusal`.
+        let may_answer = |name: &str, args: &str| {
+            may(&Command {
+                name: name.to_owned(),
+                args: args.to_owned(),
+            })
+        };
+        match class {
+            Class::Button => {
+                let pressed = self.at.event.callback.as_ref();
+                pressed
+                    .and_then(|(_, data)| decode_callback(data))
+                    .is_some_and(|(choice, _)| match choice {
+                        Choice::Deny => may_answer("deny", choice.token()),
+                        _ => may_answer("approve", choice.token()),
+                    })
+            }
+            Class::Command(cmd) if answers(&cmd.name) => {
+                let drops = matches!(cmd.name.as_str(), "deny" | "cancel");
+                match self.asked() {
+                    Some(_) if drops => true,
+                    Some(asked) => may(&asked),
+                    None => may_answer(if drops { "deny" } else { "approve" }, &cmd.args),
+                }
+            }
+            // Sent by the platform itself when a chat is opened.
+            Class::Command(cmd) => cmd.name == START || may(cmd),
+            Class::Answer(_) | Class::Message => true,
+        }
     }
 
     /// Carry the event out, unless it is a message.
@@ -507,6 +631,25 @@ impl Scene {
             Ok(None) => Ok(None),
             Err(error) => Err(Refusal::Store(error)),
         }
+    }
+
+    /// [`Self::act`] for an event that was accepted before. A press gets its
+    /// verdict here, unless it gets as far as `Requests::press`, which
+    /// reports what it did.
+    async fn act_accepted(&self) -> Result<Option<Next>, Refusal> {
+        let class = classify(&self.at.event);
+        if class != Class::Button {
+            return self.act().await;
+        }
+        let permitted = self.permitted(&class);
+        if !permitted {
+            self.at.report(false);
+        }
+        let acted = self.act().await;
+        if permitted && acted.is_err() {
+            self.at.report(false);
+        }
+        acted
     }
 
     async fn tell(&self, say: Say) {
@@ -556,6 +699,12 @@ impl Scene {
 struct Next {
     say: Option<Say>,
     run: Option<Run>,
+}
+
+impl Next {
+    fn is_nothing(&self) -> bool {
+        self.say.is_none() && self.run.is_none()
+    }
 }
 
 enum Say {
@@ -661,6 +810,10 @@ pub async fn accept_event(
         log(ERR_ACCESS, &error);
         ERR_ACCESS
     })?;
+    let class = classify(&at.event);
+    if verdict != Verdict::Allow && matches!(class, Class::Button | Class::Command(_)) {
+        at.report(false);
+    }
     match verdict {
         Verdict::Allow => {}
         Verdict::Notice(text) if at.event.route.kind == Kind::Dm => {
@@ -668,21 +821,34 @@ pub async fn accept_event(
         }
         Verdict::Notice(_) | Verdict::Ignore => return Ok(None),
     }
+    let Some(at) = at.planned(&profile)? else {
+        return Ok(None);
+    };
 
-    let class = classify(&at.event);
     if class == Class::Message {
         return message(at, &profile).await;
     }
     let scene = Scene::look(at, profile)
         .await
         .map_err(|error| unstored(&error))?;
+    // A press has no verdict before it was tried.
+    let command = matches!(class, Class::Command(_)).then(|| scene.permitted(&class));
     let way = Way::of(&class, &scene);
     if way != Way::Now {
-        return put_off(scene.at, way).await;
+        return put_off(scene.at, way, command).await;
     }
     match scene.act().await {
-        Ok(Some(next)) if next.say.is_none() && next.run.is_none() => Ok(None),
         Ok(Some(next)) => {
+            if let Some(permitted) = command {
+                if next.is_nothing() {
+                    // A command without any effect has claimed nothing yet.
+                    scene.at.claim(scene.at.id()).await?;
+                }
+                scene.at.report(permitted);
+            }
+            if next.is_nothing() {
+                return Ok(None);
+            }
             let at = scene.at.clone();
             Ok(Some(at.tracked(async move { scene.finish(next).await })))
         }
@@ -727,12 +893,11 @@ impl Way {
             Class::Command(Command { name, .. }) => Some(name.as_str()),
             Class::Answer(_) | Class::Message => None,
         };
-        let answers = name.is_none_or(|name| {
-            matches!(name, "approve" | "deny") || crate::commands::RESERVED.contains(&name)
-        });
-        if answers && let Some(asked) = scene.asked() {
+        if name.is_none_or(answers)
+            && let Some(asked) = scene.asked()
+        {
             // It may carry out the command that waits, whatever that takes.
-            let resets = asked == RESET;
+            let resets = asked.name == RESET;
             return Self::First { resets };
         }
         match name {
@@ -745,9 +910,20 @@ impl Way {
 }
 
 /// Accept the event of `at` now and carry it out in the returned work.
-async fn put_off(at: Arrived, way: Way) -> Result<Option<Work>, &'static str> {
+/// `command` is whether its sender may give it, if it is a command.
+async fn put_off(
+    at: Arrived,
+    way: Way,
+    command: Option<bool>,
+) -> Result<Option<Work>, &'static str> {
     let step = format!("{STEP_ACCEPT}:{}", at.event.event_id);
-    if !at.claim(at.key(&step)).await? {
+    let new = at.claim(at.key(&step)).await?;
+    if let Some(permitted) = command {
+        at.report(permitted);
+    }
+    if !new {
+        // A press that is delivered again has no verdict of its own: the
+        // first one stands, or is still to come.
         return Ok(None);
     }
     let (place, ahead) = match way {
@@ -766,19 +942,26 @@ async fn put_off(at: Arrived, way: Way) -> Result<Option<Work>, &'static str> {
 /// again, so the sender is told when it fails.
 async fn carry_out(at: Arrived, place: Option<Place>, ahead: Ahead) {
     ahead.done().await;
+    let unpressed = || {
+        if at.event.callback.is_some() {
+            at.report(false);
+        }
+    };
     let scene = match Scene::again(&at).await {
         Ok(Some(scene)) => scene,
         Ok(None) => {
             log("a command was refused", "its sender is no longer admitted");
+            unpressed();
             return;
         }
         Err(error) => {
             log("a command failed", &error);
+            unpressed();
             at.say(STEP_REPLY, COMMAND_FAILED).await;
             return;
         }
     };
-    let run = match scene.act().await {
+    let run = match scene.act_accepted().await {
         Ok(Some(Next { say, run })) => {
             if let Some(say) = say {
                 scene.tell(say).await;
@@ -1038,6 +1221,20 @@ fn tracked(
 
 // ----------------------------------------------------------------- helpers
 
+/// Whether two events differ in nothing but their routes.
+fn same_but_route(one: &Event, other: &Event) -> bool {
+    let placed = Event {
+        route: other.route.clone(),
+        ..one.clone()
+    };
+    placed == *other
+}
+
+/// Whether the command `name` answers a question.
+fn answers(name: &str) -> bool {
+    matches!(name, "approve" | "deny") || crate::commands::RESERVED.contains(&name)
+}
+
 /// Run `step`, which reads files or a database, off the reactor.
 async fn blocking<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -1086,13 +1283,16 @@ mod tests {
     use axum::response::IntoResponse;
     use hermes_agent::turn_factory::ProcessEnvSnapshot;
     use hermes_gateway::admission::PlatformAdmission;
+    use hermes_gateway::messaging::Choice;
     use hermes_gateway::{
         AdapterCapabilities, AdapterError, AdapterRegistry, ChatInfo, Download, FileKind,
         InboundMessage, Limits, OutboundMessage, PlatformAdapter, ReceiptId, RemoteFile, Route,
     };
+    use hermes_store::messaging::Mailbox;
     use serde_json::json;
     use tokio::sync::Notify;
 
+    use super::super::approvals::EXPIRED_BUTTON_TEXT;
     use super::*;
     use crate::chat_access::{DmRule, ReplyMode};
     use crate::commands::OperatorAction;
@@ -1184,9 +1384,36 @@ mod tests {
 
     // ----------------------------------------------------------- adapter
 
+    type Plan = Box<dyn Fn(usize, &mut Event) -> Result<(), AdapterError> + Send + Sync>;
+
+    /// A prompt with controls, as the platform shows it.
+    #[derive(Clone)]
+    struct Card {
+        route: Route,
+        choices: Vec<Choice>,
+        receipt: String,
+    }
+
     #[derive(Default)]
     struct Wire {
         sent: Mutex<Vec<(String, String)>>,
+        /// The thread each message was sent to.
+        threads: Mutex<Vec<Option<String>>>,
+        /// What planning a route does, given how many were planned.
+        plan: Mutex<Option<Plan>>,
+        /// The events whose route was planned, and prepared.
+        planned: Mutex<Vec<String>>,
+        prepared: Mutex<Vec<String>>,
+        /// What preparing a route does.
+        prepare: Mutex<Option<Plan>>,
+        /// Every verdict, and how many events were claimed at that moment.
+        verdicts: Mutex<Vec<(String, bool, usize)>>,
+        mailbox: Mutex<Option<Mailbox>>,
+        /// Prompts are shown with controls.
+        native: AtomicBool,
+        cards: Mutex<Vec<Card>>,
+        /// `(query, text)` of every answered press.
+        answers: Mutex<Vec<(String, String)>>,
         /// Names the bot in every receipt.
         bot: String,
         /// Downloads that were asked for.
@@ -1215,10 +1442,55 @@ mod tests {
         }
         async fn send_to(
             &self,
-            _route: &Route,
+            route: &Route,
             msg: &OutboundMessage,
         ) -> Result<ReceiptId, AdapterError> {
+            self.threads.lock().unwrap().push(route.thread.clone());
             self.send(msg).await
+        }
+        fn plan_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+            let mut planned = self.planned.lock().unwrap();
+            planned.push(event.event_id.clone());
+            let plan = self.plan.lock().unwrap();
+            plan.as_ref()
+                .map_or(Ok(()), |plan| plan(planned.len(), event))
+        }
+        async fn prepare_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+            let mut prepared = self.prepared.lock().unwrap();
+            prepared.push(event.event_id.clone());
+            let prepare = self.prepare.lock().unwrap();
+            prepare
+                .as_ref()
+                .map_or(Ok(()), |prepare| prepare(prepared.len(), event))
+        }
+        fn report_verdict(&self, event: &Event, authorized: bool) {
+            let mailbox = self.mailbox.lock().unwrap();
+            let claimed = mailbox.as_ref().map_or(0, |mailbox| rows(mailbox).len());
+            let verdict = (event.event_id.clone(), authorized, claimed);
+            self.verdicts.lock().unwrap().push(verdict);
+        }
+        async fn send_choices(
+            &self,
+            route: &Route,
+            _text: &str,
+            choices: &[Choice],
+        ) -> Result<ReceiptId, AdapterError> {
+            if !self.native.load(Ordering::SeqCst) {
+                return Err(AdapterError::unsupported(PLATFORM, "send_choices"));
+            }
+            let mut cards = self.cards.lock().unwrap();
+            let receipt = format!("card-{}", cards.len() + 1);
+            cards.push(Card {
+                route: route.clone(),
+                choices: choices.to_vec(),
+                receipt: receipt.clone(),
+            });
+            Ok(receipt)
+        }
+        async fn answer_callback(&self, query: &str, text: &str) -> Result<(), AdapterError> {
+            let answer = (query.to_owned(), text.to_owned());
+            self.answers.lock().unwrap().push(answer);
+            Ok(())
         }
         /// The platform stays open and says nothing.
         async fn next_inbound(&self) -> Option<InboundMessage> {
@@ -1247,6 +1519,37 @@ mod tests {
             self.downloads.fetch_add(1, Ordering::SeqCst);
             Err(AdapterError::unsupported(PLATFORM, "download"))
         }
+    }
+
+    impl Wire {
+        fn plans(
+            &self,
+            plan: impl Fn(usize, &mut Event) -> Result<(), AdapterError> + Send + Sync + 'static,
+        ) {
+            *self.plan.lock().unwrap() = Some(Box::new(plan));
+        }
+
+        /// Every event gets a thread of its own, even the same one twice.
+        fn plans_threads(&self) {
+            self.plans(|count, event| {
+                event.route.kind = Kind::Thread;
+                event.route.thread = Some(format!("t{count}"));
+                Ok(())
+            });
+        }
+
+        fn verdicts(&self) -> Vec<(String, bool)> {
+            let verdicts = self.verdicts.lock().unwrap();
+            verdicts
+                .iter()
+                .map(|(id, ok, _)| (id.clone(), *ok))
+                .collect()
+        }
+    }
+
+    /// The states of all events the mailbox knows.
+    fn rows(mailbox: &Mailbox) -> Vec<String> {
+        (1..).map_while(|seq| mailbox.state(seq).unwrap()).collect()
     }
 
     // --------------------------------------------------------------- rig
@@ -1416,8 +1719,7 @@ mod tests {
         }
 
         fn states(&self) -> Vec<String> {
-            let state = |seq| self.chats.mailbox.state(seq).unwrap();
-            (1..).map_while(state).collect()
+            rows(&self.chats.mailbox)
         }
 
         /// Everything the mailbox has on disk.
@@ -1459,6 +1761,262 @@ mod tests {
             size: None,
         });
         event
+    }
+
+    fn in_group(event: Event, thread: Option<&str>) -> Event {
+        let mut event = event;
+        event.route.kind = Kind::Group;
+        event.route.thread = thread.map(str::to_owned);
+        event
+    }
+
+    fn verdict(id: &str, authorized: bool) -> (String, bool) {
+        (id.to_owned(), authorized)
+    }
+
+    // ------------------------------------------------------------ routes
+
+    #[tokio::test]
+    async fn route_preparation_follows_admission() {
+        let rig = rig(vec![Step::Say("hi")]).await;
+        rig.wire.plans_threads();
+        let denied = in_group(from(STRANGER, dm("1", "Hello")), None);
+        assert!(rig.accept(denied).await.unwrap().is_none());
+        assert_eq!(*rig.wire.planned.lock().unwrap(), [""; 0]);
+
+        let event = in_group(dm("2", "Hello"), None);
+        let work = rig.accept(event.clone()).await.unwrap().expect("a turn");
+        assert_eq!(*rig.wire.planned.lock().unwrap(), ["2"]);
+        assert_eq!(*rig.wire.prepared.lock().unwrap(), [""; 0], "no provider");
+        assert!(rig.stored().contains(r#""thread":"t1""#), "it is committed");
+        done(tokio::spawn(work)).await;
+        let chat = format!("agent:main:{PLATFORM}:thread:A:t1");
+        let k = json!([PLATFORM, ACCOUNT, chat, "thread", "t1", null]).to_string();
+        assert_eq!(rig.chats.mailbox.owned(&k).unwrap().len(), 1);
+        let threads = rig.wire.threads.lock().unwrap().clone();
+        assert_eq!(threads, [Some("t1".to_owned())]);
+
+        // Another plan does not make it another event.
+        assert!(rig.accept(event).await.unwrap().is_none());
+        assert_eq!(*rig.wire.planned.lock().unwrap(), ["2", "2"]);
+        assert_eq!(rig.states(), ["done"]);
+        assert_eq!(rig.model.seen(), ["Hello"]);
+    }
+
+    #[tokio::test]
+    async fn route_plan_moves_the_route_and_nothing_else() {
+        let rig = rig(vec![Step::Say("hi")]).await;
+        let changes: [fn(&mut Event); 8] = [
+            |event| event.msg.user_id = GUEST.to_owned(),
+            |event| event.msg.platform = "other".to_owned(),
+            |event| event.msg.text = "Something else".to_owned(),
+            |event| event.event_id = "other".to_owned(),
+            |event| event.callback = Some(("q".to_owned(), "ea:once:1".to_owned())),
+            |event| event.route.chat = "B".to_owned(),
+            |event| {
+                event.msg.chat_id = "B".to_owned();
+                event.route.chat = "B".to_owned();
+            },
+            // It was judged by the rules for groups.
+            |event| event.route.kind = Kind::Dm,
+        ];
+        for change in changes {
+            rig.wire.plans(move |_, event| {
+                change(event);
+                Ok(())
+            });
+            let accepted = rig.accept(in_group(dm("1", "Hello"), None)).await;
+            assert!(matches!(accepted, Ok(None)));
+        }
+        // It would be no better the next time.
+        rig.wire.plans(|_, _| {
+            Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "no parent".to_owned(),
+            })
+        });
+        let malformed = rig.accept(in_group(dm("1", "Hello"), None)).await;
+        assert!(matches!(malformed, Ok(None)));
+        // This may be, so it is delivered again.
+        rig.wire
+            .plans(|_, _| Err(AdapterError::Unavailable("reconnecting".to_owned())));
+        let refused = rig.accept(in_group(dm("1", "Hello"), None)).await;
+        assert!(refused.is_err());
+        assert_eq!(rig.states(), [""; 0]);
+        rig.wire.plans(|_, _| Ok(()));
+        rig.take(in_group(dm("1", "Hello"), None)).await;
+        assert_eq!(rig.texts(), ["hi"]);
+    }
+
+    #[tokio::test]
+    async fn route_is_prepared_before_a_command_is_answered() {
+        let rig = rig(vec![]).await;
+        rig.take(in_group(dm("1", "/help"), None)).await;
+        assert_eq!(*rig.wire.prepared.lock().unwrap(), [""; 0], "not moved");
+        rig.wire.plans_threads();
+        rig.take(in_group(dm("2", "/help"), None)).await;
+        assert_eq!(*rig.wire.prepared.lock().unwrap(), ["2"]);
+        // A long answer comes in parts, which all go the same way.
+        let mut threads = rig.wire.threads.lock().unwrap().clone();
+        threads.dedup();
+        assert_eq!(threads, [None, Some("t2".to_owned())]);
+        let said = rig.texts().len();
+
+        // Without its route nothing is said, there or anywhere else.
+        let failures: [Plan; 2] = [
+            Box::new(|_, _| Err(AdapterError::Unavailable("no thread".to_owned()))),
+            Box::new(|_, event| {
+                event.route.thread = None;
+                Ok(())
+            }),
+        ];
+        for (count, (failure, id)) in failures.into_iter().zip(["3", "4"]).enumerate() {
+            *rig.wire.prepare.lock().unwrap() = Some(failure);
+            rig.take(in_group(dm(id, "/help"), None)).await;
+            assert_eq!(rig.texts().len(), said);
+            assert_eq!(rig.chats.state.handler_failures(), count + 1);
+        }
+    }
+
+    // ---------------------------------------------------------- verdicts
+
+    #[tokio::test]
+    async fn foreign_choice_cannot_resolve() {
+        let rig = rig(vec![]).await;
+        rig.allow(GUEST);
+        rig.wire.native.store(true, Ordering::SeqCst);
+        let file = rig.home.path().join("probe");
+        std::fs::write(&file, "").unwrap();
+        let mode = || {
+            let mode = std::fs::metadata(&file).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777
+        };
+        let command = format!("chmod 777 {}", file.display());
+        let script = [
+            Step::Call("terminal", json!({"command": command})),
+            Step::Say("Ran."),
+        ];
+        *rig.model.script.lock().unwrap() = script.into();
+        // Both users share the conversation of this thread.
+        let thread = |event| in_group(event, Some("7"));
+        let worker = rig.start(thread(dm("1", "Do it"))).await;
+        until("the prompt", || !rig.wire.cards.lock().unwrap().is_empty()).await;
+        let card = rig.wire.cards.lock().unwrap()[0].clone();
+        assert_eq!(card.route, thread(dm("1", "Do it")).route);
+        assert_eq!(card.choices.len(), 4);
+        let action = card.choices[0].action.clone();
+        let request = action.strip_prefix("ea:once:").unwrap().to_owned();
+        until("the receipt", || {
+            let receipt = rig.chats.requests.registered_message(&request);
+            receipt.as_deref() == Some("card-1")
+        })
+        .await;
+
+        let press = |user: &str, id: &str, receipt: &str| {
+            let mut press = thread(from(user, dm(id, "")));
+            press.msg.message_id = Some(receipt.to_owned());
+            press.callback = Some((format!("q-{id}"), action.clone()));
+            press
+        };
+        let before = mode();
+        assert_ne!(before, 0o777);
+        rig.take(press(GUEST, "2", &card.receipt)).await;
+        rig.take(press(USER, "3", "card-2")).await;
+        assert_eq!(rig.chats.requests.pending(), 1, "it still waits");
+        assert_eq!(mode(), before);
+        let refused = [verdict("2", false), verdict("3", false)];
+        assert_eq!(rig.wire.verdicts(), refused);
+
+        rig.take(press(USER, "4", &card.receipt)).await;
+        done(worker).await;
+        assert_eq!(mode(), 0o777, "the approved call ran");
+        assert_eq!(rig.wire.verdicts()[2..], [verdict("4", true)]);
+
+        // The same press again says nothing new, another one resolves
+        // nothing.
+        let again = rig.accept(press(USER, "4", &card.receipt)).await;
+        assert!(again.unwrap().is_none());
+        assert_eq!(rig.wire.verdicts().len(), 3);
+        rig.take(press(USER, "5", &card.receipt)).await;
+        assert_eq!(rig.wire.verdicts()[3..], [verdict("5", false)]);
+
+        let answers = rig.wire.answers.lock().unwrap().clone();
+        let queries: Vec<&str> = answers.iter().map(|(query, _)| query.as_str()).collect();
+        assert_eq!(queries, ["q-2", "q-3", "q-4", "q-5"]);
+        let expired = |at: usize| answers[at].1 == EXPIRED_BUTTON_TEXT;
+        assert_eq!([0, 1, 2, 3].map(expired), [true, true, false, true]);
+        assert_eq!(rig.model.seen().len(), 2, "a press starts no turn");
+    }
+
+    #[tokio::test]
+    async fn verdict_of_a_command_follows_its_claim() {
+        let rig = rig(vec![]).await;
+        *rig.wire.mailbox.lock().unwrap() = Some(rig.chats.mailbox.clone());
+        let last = || rig.wire.verdicts.lock().unwrap().last().cloned().unwrap();
+
+        let stranger = in_group(from(STRANGER, dm("1", "/help")), None);
+        assert!(rig.accept(stranger).await.unwrap().is_none());
+        assert_eq!(last(), ("1".to_owned(), false, 0));
+        // At once, in line, and without any effect: there when accepting
+        // returns, and not before the event was claimed.
+        let mut works = Vec::new();
+        for (count, (id, text)) in [("2", "/help"), ("3", "/model"), ("4", "/start")]
+            .into_iter()
+            .enumerate()
+        {
+            works.extend(rig.accept(dm(id, text)).await.unwrap());
+            assert_eq!(last(), (id.to_owned(), true, count + 1), "{text}");
+        }
+        for work in works {
+            done(tokio::spawn(work)).await;
+        }
+        // Delivered again it is as authorized as before, and not repeated.
+        let said = rig.texts().len();
+        rig.take(dm("2", "/help")).await;
+        assert_eq!(rig.wire.verdicts()[4..], [verdict("2", true)]);
+        assert_eq!(rig.texts().len(), said);
+
+        // For operators only, whether put off or not.
+        rig.take(dm("5", "/sethome")).await;
+        assert_eq!(rig.wire.verdicts()[5..], [verdict("5", false)]);
+        // A message has none.
+        rig.take(dm("6", "Hello")).await;
+        assert_eq!(rig.wire.verdicts().len(), 6);
+        // Nor has what could not be judged.
+        std::fs::write(rig.home.path().join("config.yaml"), "a: [").unwrap();
+        assert!(rig.accept(dm("7", "/help")).await.is_err());
+        assert_eq!(rig.wire.verdicts().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn verdict_of_a_command_needs_its_grant() {
+        let config = "platforms:\n  telegram:\n    extra:\n      allow_admin_from: [1]\n      \
+                      user_allowed_commands: [new]\napprovals:\n  destructive_slash_confirm: true\n";
+        let rig = rig_of("default", ACCOUNT, vec![], config).await;
+        let press = |id: &str, action: &str| {
+            let mut press = dm(id, "");
+            press.callback = Some((format!("q-{id}"), action.to_owned()));
+            press
+        };
+        for (event, authorized) in [
+            (dm("1", "/status"), false),
+            (dm("2", "/approve"), false),
+            (dm("3", "/new"), true),
+            // This one answers the confirmation of /new.
+            (dm("4", "/cancel"), true),
+            (dm("5", "/cancel"), false),
+            (dm("6", "/new"), true),
+            (dm("7", "/approve"), true),
+            // A press that is no approval's, and one that is not theirs.
+            (press("8", "menu:open"), false),
+            (press("9", "ea:once:abc"), false),
+        ] {
+            let (id, text) = (event.event_id.clone(), event.msg.text.clone());
+            rig.take(event).await;
+            let verdicts = rig.wire.verdicts();
+            assert_eq!(verdicts.last(), Some(&verdict(&id, authorized)), "{text}");
+            assert_eq!(verdicts.len().to_string(), id, "one each");
+        }
     }
 
     // --------------------------------------------------------- admission
@@ -1909,6 +2467,7 @@ mod tests {
                 event: dm(id, "/approve"),
                 k: key(ACCOUNT),
                 account: ACCOUNT.to_owned(),
+                moved: false,
             };
             async move {
                 let profile = Profile::read(&at.chats).await.unwrap();
