@@ -625,6 +625,22 @@ impl RuntimeState {
         now_unix_s().saturating_sub(self.started_at_unix_s)
     }
 
+    /// What a chat of the profile owning `home` may be told about this
+    /// daemon. Unlike [`Self::status_payload`] it names no path and no
+    /// process id, and its platforms are this profile's alone.
+    pub fn profile_view(&self, home: &std::path::Path) -> ProfileView {
+        let platforms = self.profile_platforms(home);
+        let (configured, connected) = platform_counts(&platforms);
+        ProfileView {
+            version: hermes_update::selfupdate::workspace_version(),
+            gateway_state: self.gateway_state(),
+            uptime_s: self.uptime_s(),
+            platforms,
+            configured,
+            connected,
+        }
+    }
+
     /// Build the `/api/status` payload (components rollup shape
     /// mirrors the Python dashboard's public status: counts and
     /// status enums only, no message bodies or paths beyond home).
@@ -859,6 +875,24 @@ pub struct Components {
     pub platforms: Component,
 }
 
+/// One profile's share of the daemon's state, safe to show in its chats
+/// (see [`RuntimeState::profile_view`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileView {
+    /// Release version.
+    pub version: String,
+    /// Gateway lifecycle state.
+    pub gateway_state: String,
+    /// Seconds since state creation.
+    pub uptime_s: u64,
+    /// The profile's platforms: id -> reported state.
+    pub platforms: BTreeMap<String, String>,
+    /// Its platforms that are not disabled.
+    pub configured: usize,
+    /// Those of them that are healthy.
+    pub connected: usize,
+}
+
 /// `/api/status` response body.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusPayload {
@@ -995,6 +1029,13 @@ mod tests {
         let payload = s.status_payload();
         assert_eq!(payload.components.platforms.configured, Some(2));
         assert_eq!(payload.components.platforms.connected, Some(1));
+
+        // What a chat is shown covers its own profile only.
+        let view = s.profile_view(&work);
+        assert_eq!((view.configured, view.connected), (1, 0));
+        assert_eq!(view.platforms, s.profile_platforms(&work));
+        assert_eq!(view.version, payload.version);
+        assert!(!format!("{view:?}").contains(&dir.path().display().to_string()));
 
         // A failed boot row (closed) stays a configured row; it is
         // never converted to disabled.

@@ -1072,16 +1072,190 @@ async fn get_portal(State(state): State<DashboardState>, uri: Uri) -> Response {
 // by_source breakdown. Skills/tools breakdowns have no Rust store
 // source and are returned empty (see module docs/unresolved).
 
+/// Days a usage query covers when none are asked for.
+pub(crate) const USAGE_DEFAULT_DAYS: i64 = 30;
+/// Most days a usage query covers.
+pub(crate) const USAGE_MAX_DAYS: i64 = 365;
+
 fn parse_days(uri: &Uri) -> i64 {
     for pair in uri.query().unwrap_or("").split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == "days"
             && let Ok(days) = v.parse::<i64>()
         {
-            return days.clamp(1, 365);
+            return days.clamp(1, USAGE_MAX_DAYS);
         }
     }
-    30
+    USAGE_DEFAULT_DAYS
+}
+
+/// The sessions a usage query covers: those started since `?1` and, when
+/// `?2` is a JSON array of session ids, only these. `NULL` covers the
+/// whole profile.
+const USAGE_SCOPE_SQL: &str =
+    "started_at >= ?1 AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))";
+
+/// The cost of one session as far as it is known, else `NULL`. A writer
+/// that does not know a cost leaves it out, or stores zero with the status
+/// `unknown` or none; zero counts only when the status vouches for it.
+const KNOWN_COST_SQL: &str = "CASE WHEN COALESCE(cost_status, '') = 'unknown' THEN NULL \
+     WHEN actual_cost_usd > 0 THEN actual_cost_usd \
+     WHEN estimated_cost_usd > 0 THEN estimated_cost_usd \
+     WHEN COALESCE(cost_status, '') <> '' THEN COALESCE(actual_cost_usd, estimated_cost_usd) \
+     END";
+
+/// The columns [`UsageSum::from_row`] reads, from column 0 on. Every token
+/// count is null-safe; reasoning tokens are part of the output tokens.
+fn usage_columns() -> String {
+    const USED: &str = "(COALESCE(api_call_count,0) > 0 OR COALESCE(input_tokens,0) > 0 \
+         OR COALESCE(output_tokens,0) > 0 OR COALESCE(cache_read_tokens,0) > 0 \
+         OR COALESCE(cache_write_tokens,0) > 0)";
+    format!(
+        "COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
+         COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), \
+         COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(api_call_count),0), \
+         COALESCE(SUM(message_count),0), COALESCE(SUM(tool_call_count),0), \
+         COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(actual_cost_usd),0.0), \
+         SUM({KNOWN_COST_SQL}), COUNT({KNOWN_COST_SQL}), \
+         COALESCE(SUM({USED} AND ({KNOWN_COST_SQL}) IS NULL),0), \
+         COALESCE(SUM(({KNOWN_COST_SQL}) IS NOT NULL AND cost_status = 'included'),0), \
+         COALESCE(SUM(({KNOWN_COST_SQL}) IS NOT NULL AND cost_status IS NOT 'included' \
+         AND COALESCE(actual_cost_usd,0) <= 0 AND cost_status IS NOT 'actual'),0)"
+    )
+}
+
+/// What a set of sessions has used, as their rows record it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct UsageSum {
+    /// Sessions covered.
+    pub sessions: i64,
+    /// Uncached input tokens.
+    pub input: i64,
+    /// Output tokens, reasoning included.
+    pub output: i64,
+    /// Tokens read from a prompt cache.
+    pub cache_read: i64,
+    /// Tokens written to a prompt cache.
+    pub cache_write: i64,
+    /// The part of `output` that was reasoning.
+    pub reasoning: i64,
+    /// Model calls.
+    pub api_calls: i64,
+    /// Stored messages.
+    pub messages: i64,
+    /// Tool calls.
+    pub tool_calls: i64,
+    /// Sum of the estimated-cost column; an unknown cost counts as zero.
+    estimated_cost: f64,
+    /// Sum of the actual-cost column; an unknown cost counts as zero.
+    actual_cost: f64,
+    /// Sum of the costs that are known, `None` when none is.
+    pub known_cost: Option<f64>,
+    /// Sessions whose cost is known.
+    pub priced: i64,
+    /// Sessions that used tokens at a cost nobody recorded.
+    pub unpriced: i64,
+    /// Priced sessions that a subscription covers.
+    pub included: i64,
+    /// Priced sessions whose cost is an estimate.
+    pub estimated: i64,
+}
+
+impl UsageSum {
+    /// Read [`usage_columns`], which start at column `first`.
+    fn from_row(
+        first: usize,
+        integer: impl Fn(usize) -> hermes_store::StoreResult<i64>,
+        real: impl Fn(usize) -> hermes_store::StoreResult<Option<f64>>,
+    ) -> hermes_store::StoreResult<Self> {
+        let integer = |column: usize| integer(first + column);
+        let real = |column: usize| real(first + column);
+        Ok(Self {
+            sessions: integer(0)?,
+            input: integer(1)?,
+            output: integer(2)?,
+            cache_read: integer(3)?,
+            cache_write: integer(4)?,
+            reasoning: integer(5)?,
+            api_calls: integer(6)?,
+            messages: integer(7)?,
+            tool_calls: integer(8)?,
+            estimated_cost: real(9)?.unwrap_or(0.0),
+            actual_cost: real(10)?.unwrap_or(0.0),
+            known_cost: real(11)?,
+            priced: integer(12)?,
+            unpriced: integer(13)?,
+            included: integer(14)?,
+            estimated: integer(15)?,
+        })
+    }
+
+    /// Every token billed once.
+    pub fn total_tokens(&self) -> i64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
+    }
+
+    /// Whether any provider figures were recorded. Without them a zero
+    /// means "not measured".
+    pub fn recorded(&self) -> bool {
+        self.api_calls > 0 || self.total_tokens() > 0
+    }
+}
+
+/// Usage in total and per model, the model with most input and output tokens
+/// first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct UsageReport {
+    /// All covered sessions together.
+    pub totals: UsageSum,
+    /// The same by recorded model; `unknown` where none is.
+    pub by_model: Vec<(String, UsageSum)>,
+}
+
+/// Usage of the sessions started since `since` (Unix seconds). `scope` is
+/// the second parameter of [`USAGE_SCOPE_SQL`].
+fn usage_report(
+    store: &hermes_store::ReadOnlyStore,
+    since: f64,
+    scope: Option<&str>,
+) -> hermes_store::StoreResult<UsageReport> {
+    let columns = usage_columns();
+    store.with_connection(|conn| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {columns} FROM sessions WHERE {USAGE_SCOPE_SQL}"
+        ))?;
+        let mut rows = stmt.query((since, scope))?;
+        let totals = match rows.next()? {
+            Some(row) => UsageSum::from_row(0, |i| Ok(row.get(i)?), |i| Ok(row.get(i)?))?,
+            None => UsageSum::default(),
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(NULLIF(model,''), 'unknown'), {columns} FROM sessions \
+             WHERE {USAGE_SCOPE_SQL} GROUP BY 1 \
+             ORDER BY COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0) DESC, 1"
+        ))?;
+        let mut rows = stmt.query((since, scope))?;
+        let mut by_model = Vec::new();
+        while let Some(row) = rows.next()? {
+            let sum = UsageSum::from_row(1, |i| Ok(row.get(i)?), |i| Ok(row.get(i)?))?;
+            by_model.push((row.get(0)?, sum));
+        }
+        Ok(UsageReport { totals, by_model })
+    })
+}
+
+/// Usage of exactly those of the sessions `owned` that started since
+/// `since` (Unix seconds). The ids are part of the query, so no other
+/// session is read; an empty list covers nothing.
+pub(crate) fn owned_usage(
+    store: &hermes_store::ReadOnlyStore,
+    owned: &[String],
+    since: f64,
+) -> hermes_store::StoreResult<UsageReport> {
+    usage_report(store, since, Some(&json!(owned).to_string()))
 }
 
 fn empty_totals() -> Value {
@@ -1133,29 +1307,37 @@ async fn analytics_usage_inner(
         Err(e) => return server_err(format!("open own state.db read-only: {e}")),
     };
     let cutoff = now_unix_s() as f64 - (days as f64) * 86_400.0;
+    let report = match usage_report(&store, cutoff, None) {
+        Ok(report) => report,
+        Err(e) => return server_err(format!("analytics query: {e}")),
+    };
+    let totals = json!({
+        "total_sessions": report.totals.sessions,
+        "total_input": report.totals.input,
+        "total_output": report.totals.output,
+        "total_cache_read": report.totals.cache_read,
+        "total_reasoning": report.totals.reasoning,
+        "total_estimated_cost": report.totals.estimated_cost,
+        "total_actual_cost": report.totals.actual_cost,
+        "total_api_calls": report.totals.api_calls,
+    });
+    let by_model: Vec<Value> = report
+        .by_model
+        .iter()
+        .map(|(model, sum)| {
+            json!({
+                "model": model,
+                "sessions": sum.sessions,
+                "input_tokens": sum.input,
+                "output_tokens": sum.output,
+                "cache_read_tokens": sum.cache_read,
+                "reasoning_tokens": sum.reasoning,
+                "estimated_cost": sum.estimated_cost,
+                "api_calls": sum.api_calls,
+            })
+        })
+        .collect();
     let result = store.with_connection(|conn| {
-        // totals
-        let totals_row = conn.query_row(
-            "SELECT COUNT(*), \
-             COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-             COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
-             COALESCE(SUM(estimated_cost_usd),0.0), COALESCE(SUM(actual_cost_usd),0.0), \
-             COALESCE(SUM(api_call_count),0) \
-             FROM sessions WHERE started_at >= ?1",
-            [cutoff],
-            |row| {
-                Ok(json!({
-                    "total_sessions": row.get::<_, i64>(0)?,
-                    "total_input": row.get::<_, i64>(1)?,
-                    "total_output": row.get::<_, i64>(2)?,
-                    "total_cache_read": row.get::<_, i64>(3)?,
-                    "total_reasoning": row.get::<_, i64>(4)?,
-                    "total_estimated_cost": row.get::<_, f64>(5)?,
-                    "total_actual_cost": row.get::<_, f64>(6)?,
-                    "total_api_calls": row.get::<_, i64>(7)?,
-                }))
-            },
-        )?;
         // daily (UTC day via SQLite date())
         let mut daily = Vec::new();
         {
@@ -1185,34 +1367,6 @@ async fn analytics_usage_inner(
                 daily.push(r?);
             }
         }
-        // by_model
-        let mut by_model = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT COALESCE(NULLIF(model,''), 'unknown'), COUNT(*), \
-                 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-                 COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(reasoning_tokens),0), \
-                 COALESCE(SUM(estimated_cost_usd),0.0), \
-                 COALESCE(SUM(api_call_count),0) \
-                 FROM sessions WHERE started_at >= ?1 \
-                 GROUP BY 1 ORDER BY (3 + 4) DESC",
-            )?;
-            let rows = stmt.query_map([cutoff], |row| {
-                Ok(json!({
-                    "model": row.get::<_, String>(0)?,
-                    "sessions": row.get::<_, i64>(1)?,
-                    "input_tokens": row.get::<_, i64>(2)?,
-                    "output_tokens": row.get::<_, i64>(3)?,
-                    "cache_read_tokens": row.get::<_, i64>(4)?,
-                    "reasoning_tokens": row.get::<_, i64>(5)?,
-                    "estimated_cost": row.get::<_, f64>(6)?,
-                    "api_calls": row.get::<_, i64>(7)?,
-                }))
-            })?;
-            for r in rows {
-                by_model.push(r?);
-            }
-        }
         // by_source (package alias only; computed always, cheap)
         let mut by_source = Vec::new();
         {
@@ -1233,9 +1387,9 @@ async fn analytics_usage_inner(
                 by_source.push(r?);
             }
         }
-        Ok((totals_row, daily, by_model, by_source))
+        Ok((daily, by_source))
     });
-    let (totals, daily, by_model, by_source) = match result {
+    let (daily, by_source) = match result {
         Ok(v) => v,
         Err(e) => return server_err(format!("analytics query: {e}")),
     };
@@ -2078,6 +2232,32 @@ mod tests {
         assert_eq!(models["models"][0]["provider"], "testprov");
         assert_eq!(models["totals"]["distinct_models"], 1);
         assert_eq!(models["totals"]["total_sessions"], 2);
+    }
+
+    #[tokio::test]
+    async fn analytics_ranks_models_and_scopes_owned_usage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let now = now_unix_s() as f64;
+        insert_session(home, "s1", "cli", "a-small", now);
+        insert_session(home, "s2", "cli", "z-large", now);
+        insert_session(home, "s3", "cli", "z-large", now);
+        let usage = body_json(
+            analytics_usage(State(test_state(home)), uri("/api/analytics/usage?days=30")).await,
+        )
+        .await;
+        assert_eq!(usage["by_model"][0]["model"], "z-large");
+        assert_eq!(usage["by_model"][1]["model"], "a-small");
+
+        let store = hermes_store::ReadOnlyStore::open_read_only(&home.join("state.db"))
+            .expect("read-only store");
+        let owned = owned_usage(&store, &["s1".to_owned(), "gone".to_owned()], 0.0).expect("owned");
+        assert_eq!((owned.totals.sessions, owned.totals.input), (1, 100));
+        assert_eq!(owned.by_model.len(), 1);
+        assert_eq!(owned.by_model[0].0, "a-small");
+        // Owning nothing covers nothing, never the whole profile.
+        let none = owned_usage(&store, &[], 0.0).expect("none");
+        assert_eq!(none, UsageReport::default());
     }
 
     #[tokio::test]
