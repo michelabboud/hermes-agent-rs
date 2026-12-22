@@ -141,6 +141,16 @@ mod tests {
     /// Serve one HTTP response with `body` on an ephemeral
     /// loopback port; returns the bound address.
     fn serve_once(body: String) -> SocketAddr {
+        serve_raw(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ))
+    }
+
+    /// Serve one verbatim response on an ephemeral loopback port,
+    /// then hold the connection open until the client drops it.
+    fn serve_raw(response: String) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
         let addr = listener.local_addr().expect("fixture addr");
         std::thread::spawn(move || {
@@ -150,13 +160,9 @@ mod tests {
             };
             let mut request = [0u8; 4096];
             let _ = stream.read(&mut request);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
+            let _ = stream.read(&mut request);
         });
         addr
     }
@@ -244,5 +250,33 @@ mod tests {
         let addr = serve_once(body);
         let summary = live_summary(Some(addr), 4242).await;
         assert!(summary.is_none(), "over-cap body must not be trusted");
+    }
+
+    #[tokio::test]
+    async fn status_redirect_refused() {
+        // Both the target and the redirect's own body carry a
+        // pid-matching payload: neither may be trusted.
+        let target = serve_once(status_body(4242));
+        let body = status_body(4242);
+        let addr = serve_raw(format!(
+            "HTTP/1.1 302 Found\r\nlocation: http://{target}/api/status\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let summary = live_summary(Some(addr), 4242).await;
+        assert!(
+            summary.is_none(),
+            "redirect must not be trusted: {summary:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_stalled_response_times_out() {
+        // Headers arrive, the promised body never does: the
+        // timeout must cover the body read, not just connecting.
+        let addr = serve_raw("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{".to_owned());
+        let summary = tokio::time::timeout(QUERY_TIMEOUT * 2, live_summary(Some(addr), 4242))
+            .await
+            .expect("query must give up on its own timeout");
+        assert!(summary.is_none(), "stalled gateway: {summary:?}");
     }
 }
