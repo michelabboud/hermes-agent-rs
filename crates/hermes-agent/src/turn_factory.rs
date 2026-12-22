@@ -5802,15 +5802,22 @@ fn image_gen_config(
 }
 
 /// `video_generate` config: implemented providers are `fal`,
-/// `deepinfra` and `openrouter` (keyed from profile secrets; the
-/// DeepInfra model pin comes from `video_gen.deepinfra.model` or
-/// the shared `video_gen.model`, else the handler fetches the
-/// first live catalogue `video-gen` id; the OpenRouter pin comes
-/// from `video_gen.openrouter.model` or the shared
-/// `video_gen.model`, else the handler default
-/// `minimax/hailuo-3-max` clamped against the live catalogue);
-/// other `video_gen.provider` selections (`xai`, `nous`) reach
-/// the handler's named `unsupported_provider` refusal.
+/// `deepinfra`, `openrouter` and `xai` (keyed from profile
+/// secrets; the DeepInfra model pin comes from
+/// `video_gen.deepinfra.model` or the shared `video_gen.model`,
+/// else the handler fetches the first live catalogue
+/// `video-gen` id; the OpenRouter pin comes from
+/// `video_gen.openrouter.model` or the shared `video_gen.model`,
+/// else the handler default `minimax/hailuo-3-max` clamped
+/// against the live catalogue; `xai` shares the F2 image
+/// credential resolution — profile `xai-oauth` pool first, else
+/// `XAI_API_KEY`, base precedence `HERMES_XAI_BASE_URL` >
+/// `XAI_BASE_URL` > `video_gen.xai.base_url` > provider default
+/// pinned to the xAI inference origin, model pin from
+/// `video_gen.xai.model` or the shared `video_gen.model`, else
+/// the handler's modality defaults); other
+/// `video_gen.provider` selections (`nous`) reach the handler's
+/// named `unsupported_provider` refusal.
 fn video_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -5838,6 +5845,37 @@ fn video_gen_config(
         secrets,
     ) {
         providers.insert("openrouter".to_owned(), endpoint);
+    }
+    // xAI (F7a): the F2 image credential resolution shared with
+    // xAI web search and images — profile `xai-oauth` pool
+    // first, else `XAI_API_KEY`; base precedence mirrors
+    // upstream (`HERMES_XAI_BASE_URL` > `XAI_BASE_URL` >
+    // `video_gen.xai.base_url` > provider default), pinned to
+    // the xAI inference origin so the bearer can never be sent
+    // to another host; model pin from `video_gen.xai.model` or
+    // the shared `video_gen.model`.
+    if let (Some(credential), _is_oauth) =
+        resolve_xai_search_credentials(Some(profile_home), secrets)
+    {
+        let candidate = secret_nonempty(secrets, "HERMES_XAI_BASE_URL")
+            .or_else(|| secret_nonempty(secrets, "XAI_BASE_URL"))
+            .or_else(|| {
+                let configured = media_provider_base_url(config, "video_gen", "xai");
+                (!configured.is_empty()).then_some(configured)
+            });
+        let base_url = match candidate {
+            None => String::new(),
+            Some(candidate) => xai_inference_base_or_default(&candidate),
+        };
+        let model = media_provider_model(config, "video_gen", "xai");
+        providers.insert(
+            "xai".to_owned(),
+            hermes_tools::ProviderEndpoint {
+                api_key: Some(credential),
+                base_url,
+                model,
+            },
+        );
     }
     let (cache_dir, home) = media_roots(profile_home);
     let mut tool_config =
@@ -10679,7 +10717,17 @@ mod tests {
             ))
             .await
             .expect("dispatch resolves");
-        assert_eq!(video["error_type"], "unsupported_provider", "{video}");
+        // xAI video is implemented (F7a) but unkeyed here: named
+        // auth_required naming the env var, like the image
+        // assertion above.
+        assert_eq!(video["error_type"], "auth_required", "{video}");
+        assert!(
+            video["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("XAI_API_KEY"),
+            "{video}"
+        );
         let browser = registry
             .dispatch(call(
                 "browser_exec",

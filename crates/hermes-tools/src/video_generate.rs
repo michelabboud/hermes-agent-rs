@@ -5,10 +5,12 @@
 //! Implemented providers (this build): `fal` (queue submit -> poll ->
 //! result URL, optional SeedVR upscale), `deepinfra`
 //! (OpenAI-compatible create -> poll -> delivery URL or authenticated
-//! content download; see `deepinfra`), and `openrouter`
+//! content download; see `deepinfra`), `openrouter`
 //! (live-catalogue-clamped create -> poll -> authenticated content
-//! download at the configured origin; see `openrouter`). XAI video,
-//! video edit/extend operations, and the Nous managed gateway
+//! download at the configured origin; see `openrouter`), and `xai`
+//! (submit-once with idempotency key -> poll -> validated result
+//! URL at the configured origin; see `xai`). Video edit/extend
+//! operations and the Nous managed gateway
 //! (`nous`, which upstream forbids silently falling back from) are
 //! named `unsupported_provider` / rejection errors at call time —
 //! never fake success. Selection mirrors upstream `video_gen.provider`: the
@@ -54,6 +56,7 @@ use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, hand
 
 mod deepinfra;
 mod openrouter;
+mod xai;
 
 use deepinfra::{
     DEEPINFRA_MAX_POLLS, DEEPINFRA_POLL_INTERVAL, DeepInfraOutput, DeepInfraVideoClient,
@@ -63,18 +66,22 @@ use openrouter::{
     OPENROUTER_DEFAULT_BASE_URL, OPENROUTER_POLL_DEADLINE, OPENROUTER_POLL_INTERVAL,
     OpenRouterCatalogCache, OpenRouterError, OpenRouterVideoClient, OpenRouterVideoRequest,
 };
+use xai::{
+    XAI_DEFAULT_BASE_URL, XAI_POLL_DEADLINE, XAI_POLL_INTERVAL, XaiError, XaiVideoClient,
+    XaiVideoRequest,
+};
 
 /// Canonical (upstream) tool name.
 pub const VIDEO_GENERATE_NAME: &str = "video_generate";
 /// Providers this build actually implements for video.
-pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 3] = ["fal", "deepinfra", "openrouter"];
+pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 4] = ["fal", "deepinfra", "openrouter", "xai"];
 /// Upstream video providers deliberately not ported here.
-pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 2] = ["xai", "nous"];
+pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 1] = ["nous"];
 /// Delivery-video download timeout (upstream `save_url_video` timeout).
 pub const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Resolved video tool configuration (see module docs). `providers` maps
-/// names to endpoints; `fal`, `deepinfra` and `openrouter` are honoured by this build.
+/// names to endpoints; `fal`, `deepinfra`, `openrouter` and `xai` are honoured by this build.
 #[derive(Clone)]
 pub struct VideoGenToolConfig {
     /// Provider name -> resolved endpoint.
@@ -99,6 +106,10 @@ pub struct VideoGenToolConfig {
     pub openrouter_poll_interval: Duration,
     /// OpenRouter poll deadline (tests shrink).
     pub openrouter_poll_deadline: Duration,
+    /// xAI poll cadence (tests shrink to zero).
+    pub xai_poll_interval: Duration,
+    /// xAI poll deadline (tests shrink).
+    pub xai_poll_deadline: Duration,
     /// OpenRouter live-catalogue cache (300s TTL, shared across calls).
     pub(crate) openrouter_catalog_cache: Arc<OpenRouterCatalogCache>,
     /// DNS resolver for provider-returned result URLs; `None` uses the
@@ -126,6 +137,8 @@ impl VideoGenToolConfig {
             deepinfra_max_polls: DEEPINFRA_MAX_POLLS,
             openrouter_poll_interval: OPENROUTER_POLL_INTERVAL,
             openrouter_poll_deadline: OPENROUTER_POLL_DEADLINE,
+            xai_poll_interval: XAI_POLL_INTERVAL,
+            xai_poll_deadline: XAI_POLL_DEADLINE,
             openrouter_catalog_cache: Arc::new(OpenRouterCatalogCache::new()),
             dns_resolver: None,
         }
@@ -254,6 +267,8 @@ impl HermesToolRegistry {
             .to_ascii_lowercase();
         let family = if provider == "deepinfra" {
             deepinfra::deepinfra_family()
+        } else if provider == "xai" {
+            xai::xai_family()
         } else if provider == "openrouter" {
             let model_pin = config
                 .providers
@@ -463,7 +478,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     if wanted == "nous" {
         return video_error(
             &format!(
-                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal, deepinfra, openrouter. Configured providers: {}.",
+                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}.",
                 configured_list(config)
             ),
             "unsupported_provider",
@@ -473,11 +488,11 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
             &aspect_raw,
         );
     }
-    if wanted != "fal" && wanted != "deepinfra" && wanted != "openrouter" {
+    if wanted != "fal" && wanted != "deepinfra" && wanted != "openrouter" && wanted != "xai" {
         let known = UNSUPPORTED_VIDEO_PROVIDERS.contains(&wanted.as_str());
         return video_error(
             &format!(
-                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Upstream providers not ported: xai, nous. Video edit/extend operations are likewise not part of this tool.",
+                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}. Upstream providers not ported: nous. Video edit/extend operations are likewise not part of this tool.",
                 configured_list(config)
             ),
             if known {
@@ -518,9 +533,21 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
         )
         .await;
     }
+    if wanted == "xai" {
+        return xai_video_payload(
+            config,
+            &prompt,
+            &aspect_raw,
+            &resolution_raw,
+            duration,
+            image_source,
+            ref_sources,
+        )
+        .await;
+    }
     let Some(endpoint) = config.providers.get("fal") else {
         return video_error(
-            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal, deepinfra, openrouter. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
+            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
             "auth_required",
             "fal",
             "",
@@ -535,7 +562,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     if !key_ready {
         return video_error(
             &format!(
-                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
                 configured_list(config)
             ),
             "auth_required",
@@ -699,7 +726,7 @@ async fn deepinfra_video_payload(
 ) -> Value {
     let Some(endpoint) = config.providers.get("deepinfra") else {
         return video_error(
-            "DEEPINFRA_API_KEY is not configured for provider 'deepinfra'. Implemented providers: fal, deepinfra, openrouter. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> DeepInfra or `hermes setup`.",
+            "DEEPINFRA_API_KEY is not configured for provider 'deepinfra'. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> DeepInfra or `hermes setup`.",
             "auth_required",
             "deepinfra",
             "",
@@ -714,7 +741,7 @@ async fn deepinfra_video_payload(
     if !key_ready {
         return video_error(
             &format!(
-                "DEEPINFRA_API_KEY is not set for provider 'deepinfra'. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                "DEEPINFRA_API_KEY is not set for provider 'deepinfra'. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
                 configured_list(config)
             ),
             "auth_required",
@@ -845,7 +872,7 @@ async fn openrouter_video_payload(
 ) -> Value {
     let Some(endpoint) = config.providers.get("openrouter") else {
         return video_error(
-            "OPENROUTER_API_KEY is not configured for provider 'openrouter'. Implemented providers: fal, deepinfra, openrouter. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> OpenRouter or `hermes setup`.",
+            "OPENROUTER_API_KEY is not configured for provider 'openrouter'. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> OpenRouter or `hermes setup`.",
             "auth_required",
             "openrouter",
             "",
@@ -860,7 +887,7 @@ async fn openrouter_video_payload(
     if !key_ready {
         return video_error(
             &format!(
-                "OPENROUTER_API_KEY is not set for provider 'openrouter'. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                "OPENROUTER_API_KEY is not set for provider 'openrouter'. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
                 configured_list(config)
             ),
             "auth_required",
@@ -961,6 +988,150 @@ async fn openrouter_video_payload(
     });
     if let Some(cost) = result.cost {
         payload["cost"] = cost;
+    }
+    payload
+}
+
+/// xAI dispatch (upstream `XAIVideoGenProvider.generate`):
+/// submit once with an idempotency key, poll to `done`, then
+/// guard-validate the result URL and return it (upstream
+/// chaining semantics: the validated URL is what edit/extend
+/// consumes). Provider metadata (`request_id`, `operation`,
+/// `resolution`, reported duration, `usage`, `file_output`
+/// allowlist, stored-public/temporary split) rides the success
+/// envelope; the signed URL is never logged or echoed into
+/// errors. No cache write happens on this path, so no cache
+/// confinement check runs here.
+#[allow(clippy::too_many_arguments)]
+async fn xai_video_payload(
+    config: &VideoGenToolConfig,
+    prompt: &str,
+    aspect_raw: &str,
+    resolution_raw: &str,
+    duration: Option<i64>,
+    image_source: Option<String>,
+    ref_sources: Vec<String>,
+) -> Value {
+    let Some(endpoint) = config.providers.get("xai") else {
+        return video_error(
+            "XAI_API_KEY is not configured for provider 'xai'. Sign in via `hermes auth add xai-oauth` (SuperGrok / Premium+) or set XAI_API_KEY. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> xAI or `hermes setup`.",
+            "auth_required",
+            "xai",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    };
+    let key_ready = endpoint
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if !key_ready {
+        return video_error(
+            &format!(
+                "XAI_API_KEY is not set for provider 'xai'. Sign in via `hermes auth add xai-oauth` (SuperGrok / Premium+) or set XAI_API_KEY. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                configured_list(config)
+            ),
+            "auth_required",
+            "xai",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    }
+    let base = if endpoint.base_url.trim().is_empty() {
+        XAI_DEFAULT_BASE_URL.to_string()
+    } else {
+        endpoint.base_url.trim().to_string()
+    };
+    let client = match XaiVideoClient::new(
+        &base,
+        endpoint.api_key.clone(),
+        endpoint.model.clone(),
+        config.transport.clone(),
+    ) {
+        Ok(c) => c.with_poll(config.xai_poll_interval, config.xai_poll_deadline),
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "xai", "", prompt, aspect_raw);
+        }
+    };
+    let request = XaiVideoRequest {
+        prompt: prompt.to_string(),
+        image_url: image_source,
+        reference_image_urls: ref_sources,
+        duration,
+        aspect_ratio: aspect_raw.to_string(),
+        resolution: resolution_raw.to_string(),
+    };
+    let result = match client.generate(&request).await {
+        Ok(r) => r,
+        Err(XaiError::Rejected {
+            message,
+            error_type,
+            model,
+        }) => {
+            return video_error(&message, &error_type, "xai", &model, prompt, aspect_raw);
+        }
+        Err(XaiError::Media(e)) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "xai", "", prompt, aspect_raw);
+        }
+    };
+
+    // Guard-validate before returning the URL: a refusal fails
+    // closed with the static guard class and never echoes the
+    // (possibly signed) URL into the envelope.
+    if let Err(class) =
+        xai::validate_result_url(&result.video_url, config.dns_resolver.as_deref()).await
+    {
+        return video_error(
+            &format!(
+                "generated video delivery URL refused by SSRF guard ({class}); refusing to return the unvalidated URL"
+            ),
+            "guard_refused",
+            "xai",
+            &result.model,
+            prompt,
+            aspect_raw,
+        );
+    }
+
+    let mut payload = json!({
+        "success": true,
+        "video": result.video_url,
+        "model": result.model,
+        "prompt": prompt,
+        "modality": result.modality,
+        "aspect_ratio": result.aspect_ratio,
+        "duration": result.duration,
+        "provider": "xai",
+        "endpoint": "",
+        "upscaled": false,
+        "request_id": result.request_id,
+        "operation": result.operation,
+        "resolution": result.resolution,
+    });
+    if let Some(usage) = result.usage {
+        payload["usage"] = usage;
+    }
+    if let Some(public_url) = &result.stored_public_url {
+        payload["public_url"] = json!(public_url);
+    }
+    // The temporary signed URL is reported only when it is
+    // distinct from the stored public URL and itself passes
+    // the guard; otherwise the metadata is simply omitted.
+    if let Some(temporary) = &result.temporary_url
+        && xai::validate_result_url(temporary, config.dns_resolver.as_deref())
+            .await
+            .is_ok()
+    {
+        payload["temporary_url"] = json!(temporary);
+    }
+    if let Some(map) = payload.as_object_mut() {
+        for (key, value) in result.file_output_meta {
+            map.insert(key, value);
+        }
     }
     payload
 }
@@ -1069,6 +1240,8 @@ mod tests {
             deepinfra_max_polls: 5,
             openrouter_poll_interval: Duration::ZERO,
             openrouter_poll_deadline: Duration::from_secs(30),
+            xai_poll_interval: Duration::ZERO,
+            xai_poll_deadline: Duration::from_secs(30),
             openrouter_catalog_cache: Arc::new(OpenRouterCatalogCache::new()),
             dns_resolver: Some(Arc::new(|_host: String| {
                 Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
@@ -1384,9 +1557,26 @@ mod tests {
             assert!(fake.captured().is_empty());
         }
 
+        // xAI without a configured key is auth_required, not
+        // unsupported (it is implemented).
+        {
+            let fake = ScriptedTransport::new(vec![]);
+            let out = video_generate_handler(config(fake.clone(), dir.path(), HashMap::new()))(
+                json!({"prompt": "waves", "provider": "xai"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["error_type"], "auth_required", "{out}");
+            assert_eq!(out["provider"], "xai", "{out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("XAI_API_KEY"),
+                "{out}"
+            );
+            assert!(fake.captured().is_empty());
+        }
+
         // Known upstream video providers not ported here.
         for (provider, expected) in [
-            ("xai", "unsupported_provider"),
             ("nous", "unsupported_provider"),
             ("bogus-xyz", "provider_not_registered"),
         ] {
@@ -1401,7 +1591,7 @@ mod tests {
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
             assert!(
-                err.contains("Implemented providers: fal, deepinfra, openrouter"),
+                err.contains("Implemented providers: fal, deepinfra, openrouter, xai"),
                 "{err}"
             );
             assert!(fake.captured().is_empty());
@@ -2003,5 +2193,285 @@ mod tests {
             json!(["480p", "720p", "1080p"]),
             "{def}"
         );
+    }
+
+    fn xai_endpoint(key: &str, model: Option<&str>) -> ProviderEndpoint {
+        ProviderEndpoint {
+            api_key: Some(key.into()),
+            base_url: "https://api.xai.test/v1".into(),
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn header_of(req: &HttpRequest, name: &str) -> Option<String> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn xai_done_resp() -> HttpResponse {
+        json_resp(
+            200,
+            json!({
+                "status": "done",
+                "model": "grok-imagine-video",
+                "video": {"url": "https://cdn.example.test/xai.mp4", "duration": 8},
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn xai_video_modalities_select_model_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_url = format!("data:image/png;base64,{}", encode_base64(b"SRC"));
+
+        // Text-to-video: text model, defaults with unsupported
+        // aspect/resolution falling back (21:9/1080p are outside
+        // the xAI sets), duration clamped to 15.
+        {
+            let fake = ScriptedTransport::new(vec![
+                json_resp(200, json!({"request_id": "req-text"})),
+                xai_done_resp(),
+            ]);
+            let mut providers = HashMap::new();
+            providers.insert("xai".to_string(), xai_endpoint("xai-secret", None));
+            let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+                json!({"prompt": "waves", "provider": "xai", "duration": 99,
+                       "aspect_ratio": "21:9", "resolution": "1080p"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], true, "{out}");
+            assert_eq!(out["provider"], "xai", "{out}");
+            assert_eq!(out["modality"], "text", "{out}");
+            assert_eq!(out["model"], "grok-imagine-video", "{out}");
+            let captured = fake.captured();
+            assert_eq!(captured.len(), 2, "{captured:?}");
+            assert_eq!(captured[0].method, "POST");
+            assert_eq!(
+                captured[0].url,
+                "https://api.xai.test/v1/videos/generations"
+            );
+            match &captured[0].body {
+                HttpBody::Json(v) => {
+                    assert_eq!(v["model"], "grok-imagine-video", "{v}");
+                    assert_eq!(v["prompt"], "waves", "{v}");
+                    assert_eq!(v["duration"], 15, "{v}");
+                    assert_eq!(v["aspect_ratio"], "16:9", "{v}");
+                    assert_eq!(v["resolution"], "720p", "{v}");
+                    assert!(v.get("image").is_none(), "{v}");
+                    assert!(v.get("reference_images").is_none(), "{v}");
+                }
+                other => panic!("expected JSON, got {other:?}"),
+            }
+        }
+
+        // Image-to-video: image model wins over a text-model pin.
+        {
+            let fake = ScriptedTransport::new(vec![
+                json_resp(200, json!({"request_id": "req-image"})),
+                xai_done_resp(),
+            ]);
+            let mut providers = HashMap::new();
+            providers.insert(
+                "xai".to_string(),
+                xai_endpoint("xai-secret", Some("grok-imagine-video")),
+            );
+            let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+                json!({"prompt": "animate", "provider": "xai", "image_url": data_url}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], true, "{out}");
+            assert_eq!(out["modality"], "image", "{out}");
+            let captured = fake.captured();
+            match &captured[0].body {
+                HttpBody::Json(v) => {
+                    assert_eq!(v["model"], "grok-imagine-video-1.5", "{v}");
+                    assert_eq!(v["duration"], 8, "{v}");
+                    assert!(
+                        v["image"]["url"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("data:image/png"),
+                        "{v}"
+                    );
+                    assert!(v.get("reference_images").is_none(), "{v}");
+                }
+                other => panic!("expected JSON, got {other:?}"),
+            }
+        }
+
+        // Reference-to-video: text model, duration capped at 10.
+        {
+            let fake = ScriptedTransport::new(vec![
+                json_resp(200, json!({"request_id": "req-refs"})),
+                xai_done_resp(),
+            ]);
+            let mut providers = HashMap::new();
+            providers.insert(
+                "xai".to_string(),
+                xai_endpoint("xai-secret", Some("grok-imagine-video-1.5")),
+            );
+            let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+                json!({"prompt": "blend", "provider": "xai", "duration": 99,
+                "reference_image_urls": [
+                    "https://img.example.test/a.png",
+                    "https://img.example.test/b.png",
+                ]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], true, "{out}");
+            assert_eq!(out["modality"], "reference", "{out}");
+            let captured = fake.captured();
+            match &captured[0].body {
+                HttpBody::Json(v) => {
+                    assert_eq!(v["model"], "grok-imagine-video", "{v}");
+                    assert_eq!(v["duration"], 10, "{v}");
+                    assert!(v.get("image").is_none(), "{v}");
+                    let refs = v["reference_images"].as_array().expect("refs");
+                    assert_eq!(refs.len(), 2, "{v}");
+                    assert_eq!(refs[0]["url"], "https://img.example.test/a.png", "{v}");
+                    assert_eq!(refs[1]["url"], "https://img.example.test/b.png", "{v}");
+                }
+                other => panic!("expected JSON, got {other:?}"),
+            }
+        }
+
+        // An image-model pin on a text request corrects to the
+        // text model.
+        {
+            let fake = ScriptedTransport::new(vec![
+                json_resp(200, json!({"request_id": "req-pin"})),
+                xai_done_resp(),
+            ]);
+            let mut providers = HashMap::new();
+            providers.insert(
+                "xai".to_string(),
+                xai_endpoint("xai-secret", Some("grok-imagine-video-1.5")),
+            );
+            let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+                json!({"prompt": "waves", "provider": "xai"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], true, "{out}");
+            match &fake.captured()[0].body {
+                HttpBody::Json(v) => {
+                    assert_eq!(v["model"], "grok-imagine-video", "{v}");
+                }
+                other => panic!("expected JSON, got {other:?}"),
+            }
+        }
+
+        // Image plus references is a conflicting-inputs refusal
+        // before any request.
+        {
+            let fake = ScriptedTransport::new(vec![]);
+            let mut providers = HashMap::new();
+            providers.insert("xai".to_string(), xai_endpoint("xai-secret", None));
+            let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+                json!({"prompt": "blend", "provider": "xai", "image_url": data_url,
+                       "reference_image_urls": ["https://img.example.test/a.png"]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], false, "{out}");
+            assert_eq!(out["error_type"], "conflicting_inputs", "{out}");
+            assert!(fake.captured().is_empty(), "{:?}", fake.captured());
+        }
+
+        // More than seven references refuses before any request.
+        {
+            let fake = ScriptedTransport::new(vec![]);
+            let mut providers = HashMap::new();
+            providers.insert("xai".to_string(), xai_endpoint("xai-secret", None));
+            let refs: Vec<String> = (0..8)
+                .map(|i| format!("https://img.example.test/{i}.png"))
+                .collect();
+            let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+                json!({"prompt": "blend", "provider": "xai",
+                       "reference_image_urls": refs}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["success"], false, "{out}");
+            assert_eq!(out["error_type"], "too_many_references", "{out}");
+            assert!(fake.captured().is_empty(), "{:?}", fake.captured());
+        }
+    }
+
+    #[tokio::test]
+    async fn xai_video_polls_done_and_reports_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed = "https://cdn.example.test/out.mp4?sig=topsecret";
+        let fake = ScriptedTransport::new(vec![
+            json_resp(200, json!({"request_id": "req-xai-1"})),
+            json_resp(200, json!({"status": "in_progress"})),
+            json_resp(
+                200,
+                json!({
+                    "status": "done",
+                    "model": "grok-imagine-video",
+                    "video": {"url": signed, "duration": 6},
+                    "usage": {"credits": 10, "cost": "0.42"},
+                }),
+            ),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert("xai".to_string(), xai_endpoint("xai-secret", None));
+        let out = video_generate_handler(config(fake.clone(), dir.path(), providers))(
+            json!({"prompt": "waves", "provider": "xai"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "xai", "{out}");
+        assert_eq!(out["video"], signed, "{out}");
+        assert_eq!(out["model"], "grok-imagine-video", "{out}");
+        assert_eq!(out["modality"], "text", "{out}");
+        assert_eq!(out["aspect_ratio"], "16:9", "{out}");
+        assert_eq!(out["duration"], 6, "{out}");
+        assert_eq!(out["request_id"], "req-xai-1", "{out}");
+        assert_eq!(out["operation"], "generate", "{out}");
+        assert_eq!(out["resolution"], "720p", "{out}");
+        assert_eq!(
+            out["usage"],
+            json!({"credits": 10, "cost": "0.42"}),
+            "{out}"
+        );
+        assert!(
+            !out.to_string().contains("xai-secret"),
+            "key must never surface: {out}"
+        );
+
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 3, "{captured:?}");
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://api.xai.test/v1/videos/generations"
+        );
+        let idem = header_of(&captured[0], "x-idempotency-key")
+            .expect("submit carries an idempotency key");
+        assert!(!idem.trim().is_empty());
+        for poll in &captured[1..] {
+            assert_eq!(poll.method, "GET");
+            assert_eq!(poll.url, "https://api.xai.test/v1/videos/req-xai-1");
+            assert!(
+                header_of(poll, "x-idempotency-key").is_none(),
+                "polls carry no idempotency key: {:?}",
+                poll.headers
+            );
+        }
+        for req in &captured {
+            assert_eq!(
+                header_of(req, "authorization").as_deref(),
+                Some(["Bearer", "xai-secret"].join(" ").as_str()),
+                "{req:?}"
+            );
+        }
     }
 }
