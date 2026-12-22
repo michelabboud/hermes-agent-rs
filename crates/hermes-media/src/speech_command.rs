@@ -27,6 +27,16 @@
 //! argv items only. Output must be non-empty, at most 16 MiB, and sniff
 //! (S11) as the declared container.
 //!
+//! [`LocalNeuralTts`] (plan 07 S17b) runs the static NeuTTS /
+//! KittenTTS dispatcher (`sidecars/local_synthesis.py`, embedded via
+//! `include_str!`) under the configured Python interpreter with
+//! `-I -c`: the provider name and `key=value` settings travel in
+//! argv, the text on stdin, and a 24 kHz WAV lands in a private
+//! staging file under the same 120 s deadline and 16 MiB cap as
+//! [`CommandTts`]. Missing optional packages are named dependency
+//! errors; nothing is installed or fetched. NeuTTS additionally
+//! requires both configured reference settings.
+//!
 //! [`CommandStt`] (plan 07 S18a) runs an operator-configured argv
 //! program over a privately staged copy of the upload — optionally
 //! normalized to 16 kHz mono AAC/M4A through the S06 converter first,
@@ -869,6 +879,310 @@ impl TtsProvider for CommandTts {
     }
 }
 
+/// Static NeuTTS/KittenTTS dispatcher script (plan 07 S17b), run as
+/// `python3 -I -c <script> <provider> [key=value ...] <output.wav>`
+/// with the text on stdin. The bytes are pinned at compile time via
+/// `include_str!`; see `sidecars/local_synthesis.py` for the tested
+/// upstream API assumptions.
+pub const LOCAL_NEURAL_SCRIPT: &str = include_str!("../sidecars/local_synthesis.py");
+/// Default `tts.neutts.model` (plan 07 S17b).
+pub const DEFAULT_NEUTTS_MODEL: &str = "neuphonic/neutts-air-q4-gguf";
+/// Default `tts.neutts.device` (plan 07 S17b).
+pub const DEFAULT_NEUTTS_DEVICE: &str = "cpu";
+/// Default `tts.kittentts.model` (plan 07 S17b).
+pub const DEFAULT_KITTENTTS_MODEL: &str = "KittenML/kitten-tts-nano-0.8-int8";
+/// Default `tts.kittentts.voice` (plan 07 S17b).
+pub const DEFAULT_KITTENTTS_VOICE: &str = "Jasper";
+/// Stdout marker the dispatcher emits when the `neutts` package is absent.
+const NEUTTS_MISSING_MARKER: &str = "hermes-neutts-missing\n";
+/// Stdout marker the dispatcher emits when the `kitten_tts` package is absent.
+const KITTENTTS_MISSING_MARKER: &str = "hermes-kittentts-missing\n";
+/// Exit code paired with the missing-package markers.
+const LOCAL_NEURAL_MISSING_EXIT_CODE: i32 = 44;
+
+/// Value of the first non-empty `key=value` entry in `settings`
+/// (exact key match).
+fn local_neural_setting(settings: &[OsString], key: &str) -> Option<String> {
+    settings
+        .iter()
+        .filter_map(|setting| {
+            let (name, value) = setting.to_str()?.split_once('=')?;
+            (name == key && !value.is_empty()).then(|| value.to_owned())
+        })
+        .next()
+}
+
+/// Local neural TTS (plan 07 S17b): the NeuTTS or KittenTTS Python
+/// dispatcher under an operator-configured interpreter. Binds only
+/// `neutts` or `kittentts`; NeuTTS requires both `ref_audio=` and
+/// `ref_text=` settings (no bundled upstream samples). Execution
+/// mirrors [`CommandTts`]: private staging, the 120 s command
+/// deadline, the 16 MiB output cap, and a sniffed-WAV requirement.
+/// Central voice conversion of the WAV stays the delivery layer's
+/// job (plan 07 S11).
+pub struct LocalNeuralTts {
+    python: PathBuf,
+    provider: String,
+    settings: Vec<OsString>,
+    voice: Option<String>,
+    runner: Arc<dyn SpeechCommandRunner>,
+}
+
+impl LocalNeuralTts {
+    /// Construct for `provider` (`neutts` or `kittentts` only) with
+    /// the interpreter path and `key=value` settings argv (for
+    /// NeuTTS: `model=`, `device=`, `ref_audio=`, `ref_text=`; for
+    /// KittenTTS: `model=`, `voice=`, `speed=`, `clean_text=`).
+    pub fn new(python: PathBuf, provider: String, settings: Vec<OsString>) -> Result<Self> {
+        validate_argv_path(&python, "local neural TTS python")?;
+        let provider = provider.trim().to_ascii_lowercase();
+        if provider != "neutts" && provider != "kittentts" {
+            return Err(MediaError::InvalidArgument(format!(
+                "local neural TTS provider '{provider}' is not supported; \
+                 only 'neutts' and 'kittentts' bind"
+            )));
+        }
+        for setting in &settings {
+            let text = setting.to_str().ok_or_else(|| {
+                MediaError::InvalidArgument(
+                    "local neural TTS settings must be UTF-8 key=value strings".into(),
+                )
+            })?;
+            if text.is_empty() || text.contains('\0') {
+                return Err(MediaError::InvalidArgument(
+                    "local neural TTS settings must be non-empty without NUL".into(),
+                ));
+            }
+        }
+        if provider == "neutts" {
+            let missing: Vec<&str> = ["ref_audio", "ref_text"]
+                .into_iter()
+                .filter(|key| local_neural_setting(&settings, key).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return Err(MediaError::InvalidArgument(format!(
+                    "NeuTTS requires configured {} references \
+                     (tts.neutts.{}); no reference samples are bundled",
+                    missing.join(" and "),
+                    missing.join(" and tts.neutts.")
+                )));
+            }
+        }
+        let voice = (provider == "kittentts").then(|| {
+            local_neural_setting(&settings, "voice")
+                .unwrap_or_else(|| DEFAULT_KITTENTTS_VOICE.to_owned())
+        });
+        Ok(Self {
+            python,
+            provider,
+            settings,
+            voice,
+            runner: Arc::new(SystemSpeechCommandRunner),
+        })
+    }
+
+    /// Inject the process runner (tests; custom sidecar harnesses).
+    pub fn with_runner(mut self, runner: Arc<dyn SpeechCommandRunner>) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    /// Bound provider name (`neutts` or `kittentts`).
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Default model id for results when no `model=` setting is set.
+    fn default_model(&self) -> String {
+        if self.provider == "neutts" {
+            DEFAULT_NEUTTS_MODEL.to_owned()
+        } else {
+            DEFAULT_KITTENTTS_MODEL.to_owned()
+        }
+    }
+
+    /// Settings for one synthesis: the configured `key=value` argv,
+    /// with `model=` (both engines), `voice=` and `speed=` (KittenTTS)
+    /// replaced when the request supplies them.
+    fn effective_settings(&self, req: &TtsRequest) -> Vec<OsString> {
+        let mut settings = self.settings.clone();
+        let replace = |settings: &mut Vec<OsString>, key: &str, value: String| {
+            let entry = format!("{key}={value}");
+            let prefix = format!("{key}=");
+            match settings.iter_mut().find(|existing| {
+                existing
+                    .to_str()
+                    .is_some_and(|text| text.starts_with(&prefix))
+            }) {
+                Some(slot) => *slot = OsString::from(entry),
+                None => settings.push(OsString::from(entry)),
+            }
+        };
+        if let Some(model) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            replace(&mut settings, "model", model.to_owned());
+        }
+        if self.provider == "kittentts" {
+            if let Some(voice) = req
+                .voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                replace(&mut settings, "voice", voice.to_owned());
+            }
+            if let Some(speed) = req.speed {
+                replace(&mut settings, "speed", clamp_speed(speed).to_string());
+            }
+        }
+        settings
+    }
+
+    /// argv for one synthesis into `output`: `-I -c <static script>
+    /// <provider> [settings...] <output>` (pure apart from validation).
+    fn args_for(&self, settings: &[OsString], output: &Path) -> Result<Vec<OsString>> {
+        validate_argv_path(output, "local neural TTS output")?;
+        let mut args = vec![
+            OsString::from("-I"),
+            OsString::from("-c"),
+            OsString::from(LOCAL_NEURAL_SCRIPT),
+            OsString::from(&self.provider),
+        ];
+        args.extend(settings.iter().cloned());
+        args.push(output.as_os_str().to_owned());
+        Ok(args)
+    }
+}
+
+#[async_trait::async_trait]
+impl TtsProvider for LocalNeuralTts {
+    fn name(&self) -> &str {
+        &self.provider
+    }
+
+    fn default_voice(&self) -> Option<&str> {
+        self.voice.as_deref()
+    }
+
+    async fn synthesize(&self, req: &TtsRequest) -> Result<TtsResult> {
+        if req.text.trim().is_empty() {
+            return Err(MediaError::InvalidArgument("TTS text is empty".into()));
+        }
+        let format = normalize_format(&req.format)?;
+        if format != "wav" {
+            return Err(MediaError::Unsupported(format!(
+                "{} sidecar emits WAV only, not {format} (convert via ffmpeg)",
+                self.provider
+            )));
+        }
+        let settings = self.effective_settings(req);
+        let model =
+            local_neural_setting(&settings, "model").unwrap_or_else(|| self.default_model());
+        // Stage the output inside this call's private scratch
+        // directory: an operator-chosen path is never the destination.
+        let dir = private_tempdir()?;
+        let output = dir.path().join("local-neural-output.wav");
+        let args = self.args_for(&settings, &output)?;
+        let outcome = self
+            .runner
+            .run(
+                &self.python,
+                &args,
+                Some(req.text.as_bytes()),
+                dir.path(),
+                COMMAND_TTS_DEFAULT_TIMEOUT,
+                &[],
+            )
+            .await?;
+        if !outcome.success {
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            let (marker, package) = if self.provider == "neutts" {
+                (NEUTTS_MISSING_MARKER, "neutts")
+            } else {
+                (KITTENTTS_MISSING_MARKER, "kitten-tts")
+            };
+            if outcome.exit_code == Some(LOCAL_NEURAL_MISSING_EXIT_CODE)
+                || stdout.trim() == marker.trim()
+            {
+                return Err(MediaError::SidecarFailed {
+                    program: self.provider.clone(),
+                    detail: format!(
+                        "optional Python package '{package}' is not installed for the \
+                         configured interpreter; install {package} (packages are never \
+                         installed automatically)"
+                    ),
+                });
+            }
+            return Err(MediaError::SidecarFailed {
+                program: self.python.to_string_lossy().into_owned(),
+                detail: format!("exit {:?}", outcome.exit_code),
+            });
+        }
+        let meta = match tokio::fs::symlink_metadata(&output).await {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            _ => {
+                return Err(MediaError::invalid_response(
+                    &self.provider,
+                    "local neural TTS produced no audio",
+                ));
+            }
+        };
+        if meta.len() == 0 {
+            return Err(MediaError::invalid_response(
+                &self.provider,
+                "local neural TTS produced no audio",
+            ));
+        }
+        if meta.len() > COMMAND_MAX_OUTPUT_BYTES as u64 {
+            return Err(MediaError::SidecarFailed {
+                program: self.python.to_string_lossy().into_owned(),
+                detail: format!(
+                    "local neural TTS output exceeded {COMMAND_MAX_OUTPUT_BYTES} bytes"
+                ),
+            });
+        }
+        use tokio::io::AsyncReadExt;
+        let file = tokio::fs::File::open(&output)
+            .await
+            .map_err(|e| MediaError::Io(format!("local neural TTS output read: {}", e.kind())))?;
+        let mut audio = Vec::new();
+        file.take(COMMAND_MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut audio)
+            .await
+            .map_err(|e| MediaError::Io(format!("local neural TTS output read: {}", e.kind())))?;
+        if audio.is_empty() {
+            return Err(MediaError::invalid_response(
+                &self.provider,
+                "local neural TTS produced no audio",
+            ));
+        }
+        if audio.len() > COMMAND_MAX_OUTPUT_BYTES {
+            return Err(MediaError::SidecarFailed {
+                program: self.python.to_string_lossy().into_owned(),
+                detail: format!(
+                    "local neural TTS output exceeded {COMMAND_MAX_OUTPUT_BYTES} bytes"
+                ),
+            });
+        }
+        if sniff_audio(&audio) != AudioContainer::Wav {
+            return Err(MediaError::invalid_response(
+                &self.provider,
+                "local neural TTS produced audio in an unrecognised WAV container",
+            ));
+        }
+        Ok(TtsResult {
+            audio,
+            format: "wav".into(),
+            provider: self.provider.clone(),
+            model,
+        })
+    }
+}
+
 /// Default declared format for a command STT provider (plan 07 S18a).
 pub const DEFAULT_COMMAND_STT_FORMAT: &str = "txt";
 /// Default command STT deadline (300 s, plan 07 S18a).
@@ -1277,6 +1591,7 @@ mod tests {
         stdin: Option<Vec<u8>>,
         cwd: PathBuf,
         cwd_is_dir: bool,
+        timeout: Duration,
         env: Vec<(OsString, OsString)>,
     }
 
@@ -1310,7 +1625,7 @@ mod tests {
             args: &[OsString],
             stdin: Option<&[u8]>,
             cwd: &Path,
-            _timeout: Duration,
+            timeout: Duration,
             env: &[(OsString, OsString)],
         ) -> Result<SpeechCommandOutcome> {
             if let Some(fixture) = &self.fixture
@@ -1324,6 +1639,7 @@ mod tests {
                 stdin: stdin.map(<[u8]>::to_vec),
                 cwd: cwd.to_path_buf(),
                 cwd_is_dir: cwd.is_dir(),
+                timeout,
                 env: env.to_vec(),
             });
             Ok(self.outcome.clone())
@@ -1409,6 +1725,121 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("edge-tts"), "{message}");
         assert!(!message.contains("speak this secret text"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn local_neural_tts_config_selects_expected_sidecar() {
+        // Sniffs as WAV (RIFF/WAVE) so the provider accepts it.
+        let wav: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt fixture-wav-bytes";
+
+        // NeuTTS: model, device and the configured reference pair ride
+        // as argv settings; the text travels on stdin; the deadline is
+        // the command-TTS 120 s; the result is the staged WAV bytes.
+        let runner = Arc::new(FakeRunner::succeeding(wav));
+        let captured = runner.captured.clone();
+        let neutts = LocalNeuralTts::new(
+            PathBuf::from("python3"),
+            "neutts".to_owned(),
+            vec![
+                OsString::from("model=neuphonic/neutts-air-q4-gguf"),
+                OsString::from("device=cuda"),
+                OsString::from("ref_audio=/operator/refs/jo.wav"),
+                OsString::from("ref_text=/operator/refs/jo.txt"),
+            ],
+        )
+        .unwrap()
+        .with_runner(runner);
+        assert_eq!(neutts.name(), "neutts");
+        let mut request = TtsRequest::new("Hello from NeuTTS");
+        request.format = "wav".to_owned();
+        let result = neutts.synthesize(&request).await.unwrap();
+        assert_eq!(result.audio, wav);
+        assert_eq!(result.format, "wav");
+        assert_eq!(result.provider, "neutts");
+        assert_eq!(result.model, "neuphonic/neutts-air-q4-gguf");
+        let call = captured.lock().unwrap().take().expect("runner called");
+        assert_eq!(call.program, PathBuf::from("python3"));
+        assert_eq!(call.stdin.as_deref(), Some(b"Hello from NeuTTS".as_slice()));
+        assert_eq!(call.timeout, Duration::from_secs(120));
+        assert_eq!(call.args.first().map(|a| a.to_str()), Some(Some("-I")));
+        assert_eq!(call.args.get(1).map(|a| a.to_str()), Some(Some("-c")));
+        assert_eq!(call.args[2].to_str().unwrap(), LOCAL_NEURAL_SCRIPT);
+        let argv: Vec<String> = call
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "neutts",
+            "model=neuphonic/neutts-air-q4-gguf",
+            "device=cuda",
+            "ref_audio=/operator/refs/jo.wav",
+            "ref_text=/operator/refs/jo.txt",
+        ] {
+            assert!(argv.iter().any(|arg| arg == expected), "{argv:?}");
+        }
+        assert!(call.cwd_is_dir);
+        assert!(
+            call.env.is_empty(),
+            "local neural TTS passes no environment"
+        );
+
+        // KittenTTS: model, voice, speed and clean_text ride as argv
+        // settings under the same execution shape.
+        let runner = Arc::new(FakeRunner::succeeding(wav));
+        let captured = runner.captured.clone();
+        let kitten = LocalNeuralTts::new(
+            PathBuf::from("python3"),
+            "kittentts".to_owned(),
+            vec![
+                OsString::from("model=KittenML/kitten-tts-nano-0.8-int8"),
+                OsString::from("voice=Jasper"),
+                OsString::from("speed=1.0"),
+                OsString::from("clean_text=true"),
+            ],
+        )
+        .unwrap()
+        .with_runner(runner);
+        assert_eq!(kitten.name(), "kittentts");
+        assert_eq!(kitten.default_voice(), Some("Jasper"));
+        let mut request = TtsRequest::new("Hello from KittenTTS");
+        request.format = "wav".to_owned();
+        let result = kitten.synthesize(&request).await.unwrap();
+        assert_eq!(result.audio, wav);
+        assert_eq!(result.format, "wav");
+        assert_eq!(result.provider, "kittentts");
+        assert_eq!(result.model, "KittenML/kitten-tts-nano-0.8-int8");
+        let call = captured.lock().unwrap().take().expect("runner called");
+        assert_eq!(
+            call.stdin.as_deref(),
+            Some(b"Hello from KittenTTS".as_slice())
+        );
+        assert_eq!(call.timeout, Duration::from_secs(120));
+        let argv: Vec<String> = call
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "kittentts",
+            "model=KittenML/kitten-tts-nano-0.8-int8",
+            "voice=Jasper",
+            "speed=1.0",
+            "clean_text=true",
+        ] {
+            assert!(argv.iter().any(|arg| arg == expected), "{argv:?}");
+        }
+
+        // Only neutts/kittentts bind; NeuTTS also requires both
+        // configured references at construction.
+        let refused = LocalNeuralTts::new(PathBuf::from("python3"), "festival".into(), vec![]);
+        assert!(refused.is_err(), "unknown provider must refuse");
+        let refused = LocalNeuralTts::new(
+            PathBuf::from("python3"),
+            "neutts".into(),
+            vec![OsString::from("model=neuphonic/neutts-air-q4-gguf")],
+        );
+        assert!(refused.is_err(), "missing reference pair must refuse");
     }
 
     /// Executable `#!/bin/sh` fake child named `name` in `dir` (the
@@ -1550,6 +1981,7 @@ mod tests {
                 stdin: stdin.map(<[u8]>::to_vec),
                 cwd: cwd.to_path_buf(),
                 cwd_is_dir: cwd.is_dir(),
+                timeout: _timeout,
                 env: env.to_vec(),
             });
             Ok(SpeechCommandOutcome {
@@ -1734,6 +2166,7 @@ mod tests {
                 stdin: stdin.map(<[u8]>::to_vec),
                 cwd: cwd.to_path_buf(),
                 cwd_is_dir: cwd.is_dir(),
+                timeout: _timeout,
                 env: env.to_vec(),
             });
             Ok(SpeechCommandOutcome {
@@ -1822,6 +2255,7 @@ mod tests {
                 stdin: first.stdin.clone(),
                 cwd: first.cwd.clone(),
                 cwd_is_dir: first.cwd_is_dir,
+                timeout: first.timeout,
                 env: first.env.clone(),
             }
         };

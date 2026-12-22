@@ -37,6 +37,7 @@
 //! a key or URL value. [`SpeechRoute`] deliberately derives neither
 //! `Debug` nor `Serialize`, so a key cannot reach a log by formatting.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -47,7 +48,8 @@ use std::time::{Duration, Instant};
 
 use hermes_media::speech_command::{
     COMMAND_TTS_DEFAULT_TIMEOUT, CommandTts, CommandTtsOptions, DEFAULT_COMMAND_TTS_FORMAT,
-    DEFAULT_EDGE_PYTHON, DEFAULT_EDGE_VOICE, EdgeTts,
+    DEFAULT_EDGE_PYTHON, DEFAULT_EDGE_VOICE, DEFAULT_KITTENTTS_MODEL, DEFAULT_KITTENTTS_VOICE,
+    DEFAULT_NEUTTS_DEVICE, DEFAULT_NEUTTS_MODEL, EdgeTts, LocalNeuralTts,
 };
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
 use hermes_media::stt::{HttpSttClient, OpenAiSttDialect, RestSttDialect, SttOptions, SttProvider};
@@ -559,11 +561,12 @@ pub const GEMINI_PERSONA_MAX_BYTES: u64 = 16 * 1024;
 /// `tts.minimax.group_id`.
 const MINIMAX_GROUP_ID_ENV: &str = "MINIMAX_GROUP_ID";
 
-/// TTS provider names with a built-in engine (or one reserved for a
-/// planned built-in: `neutts` / `kittentts`, plan 07 S17b). A
+/// TTS provider names with a built-in engine. A
 /// `tts.providers.<name>` command provider may not shadow any of them.
-/// No shared reserved-name set existed before S17; this is that set.
-const BUILTIN_TTS_NAMES: [&str; 12] = [
+/// `neutts` / `kittentts` left this reserved set when their built-in
+/// arms landed (plan 07 S17b); the resolver's literal match arms still
+/// win over a same-named command provider.
+const BUILTIN_TTS_NAMES: [&str; 10] = [
     "openai",
     "deepinfra",
     "elevenlabs",
@@ -574,8 +577,6 @@ const BUILTIN_TTS_NAMES: [&str; 12] = [
     "edge",
     "nous",
     "piper",
-    "neutts",
-    "kittentts",
 ];
 
 /// `tts.piper` keys this client does not pass to the chosen piper
@@ -607,7 +608,12 @@ const UNSUPPORTED_PIPER_KNOBS: [&str; 5] =
 /// (`tts.piper.voice`, default `en_US-lessac-medium`) from an explicit
 /// `model_path` or under `voices_dir` / the profile `cache/piper`
 /// directory, with the adjacent JSON config when present; a missing
-/// voice is a named error and voices are never downloaded. Any other
+/// voice is a named error and voices are never downloaded. The
+/// `neutts` / `kittentts` engines (plan 07 S17b) are local Python
+/// sidecars (WAV-preferring, explicit selection only, installed or
+/// cached models only): NeuTTS requires the configured
+/// `tts.neutts.ref_audio` + `ref_text` pair, KittenTTS takes
+/// `tts.kittentts.{model,voice,speed,clean_text}`. Any other
 /// name may select an operator command provider:
 /// `tts.providers.<name>` with `type: command` and an argv `command`
 /// list (a shell scalar is refused). A name without a built-in engine
@@ -800,10 +806,10 @@ pub async fn resolve_tts(
             Ok(resolved)
         }
         "piper" => resolve_piper(home, section, secrets),
+        "neutts" => resolve_neutts(home, section, secrets),
+        "kittentts" => resolve_kittentts(section, secrets),
         "nous" => Err(NOUS_GATEWAY_UNAVAILABLE.to_owned()),
-        // `neutts` and `kittentts` (S17b) have no engine in this build
-        // yet; refusing keeps speech from looking configured when it
-        // is not. Any other name may be an operator command provider.
+        // Any other name may be an operator command provider.
         _ => resolve_command_tts(&name, config, global),
     }
 }
@@ -1046,6 +1052,116 @@ fn resolve_piper(
     };
     resolved.preferred_format = Some("wav".to_owned());
     Ok(resolved)
+}
+
+/// Resolve the local NeuTTS engine (plan 07 S17b) from `tts.neutts`:
+/// `python` (default `python3`), `model` (default
+/// `neuphonic/neutts-air-q4-gguf`), `device` (default `cpu`), and the
+/// required reference pair `ref_audio` / `ref_text`. Either missing
+/// reference is a named error before anything launches — NeuTTS
+/// clones a voice from the pair and no upstream samples are bundled
+/// or substituted. Configured references are trusted operator paths:
+/// [`profile_path`] resolves relative values against the profile
+/// `home`, each must canonicalize to an existing regular file, and
+/// only the canonical path reaches the sidecar. Both engines emit
+/// WAV, so the preferred format is WAV and central voice conversion
+/// stays the delivery layer's job (S11).
+fn resolve_neutts(
+    home: &Path,
+    section: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<ResolvedTts, String> {
+    let media = |e: hermes_media::MediaError| format!("TTS provider 'neutts' setup failed: {e}");
+    let text = |field: &str| -> Result<String, String> {
+        Ok(config_string(section, "tts", "neutts", field, secrets)?.unwrap_or_default())
+    };
+    let ref_audio_raw = text("ref_audio")?;
+    let ref_text_raw = text("ref_text")?;
+    let mut missing: Vec<&str> = Vec::new();
+    if ref_audio_raw.trim().is_empty() {
+        missing.push("tts.neutts.ref_audio");
+    }
+    if ref_text_raw.trim().is_empty() {
+        missing.push("tts.neutts.ref_text");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "NeuTTS requires a configured reference pair \
+             (tts.neutts.ref_audio and tts.neutts.ref_text); missing: {}; \
+             no reference samples are bundled or substituted",
+            missing.join(", ")
+        ));
+    }
+    let checked_reference = |field: &str, raw: &str| -> Result<PathBuf, String> {
+        let candidate = profile_path(home, raw);
+        let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+            format!("{field} was not found; configure an existing operator file at {field}")
+        })?;
+        if !canonical.is_file() {
+            return Err(format!("{field} is not a regular file"));
+        }
+        Ok(canonical)
+    };
+    let ref_audio = checked_reference("tts.neutts.ref_audio", &ref_audio_raw)?;
+    let ref_text = checked_reference("tts.neutts.ref_text", &ref_text_raw)?;
+    let python = PathBuf::from(nonblank_or(text("python")?, DEFAULT_EDGE_PYTHON));
+    let model = nonblank_or(text("model")?, DEFAULT_NEUTTS_MODEL);
+    let device = nonblank_or(text("device")?, DEFAULT_NEUTTS_DEVICE);
+    let settings = vec![
+        OsString::from(format!("model={model}")),
+        OsString::from(format!("device={device}")),
+        OsString::from(format!("ref_audio={}", ref_audio.to_string_lossy())),
+        OsString::from(format!("ref_text={}", ref_text.to_string_lossy())),
+    ];
+    let client = LocalNeuralTts::new(python, "neutts".to_owned(), settings).map_err(media)?;
+    Ok(ResolvedTts {
+        provider: Arc::new(client),
+        speed: None,
+        wants_native_opus: false,
+        voice_opt_in: true,
+        prompt_overhead: 0,
+        preferred_format: Some("wav".to_owned()),
+    })
+}
+
+/// Resolve the local KittenTTS engine (plan 07 S17b) from
+/// `tts.kittentts`: `python` (default `python3`), `model` (default
+/// `KittenML/kitten-tts-nano-0.8-int8`), `voice` (default `Jasper`),
+/// `speed` (default 1.0; non-positive or invalid takes the default)
+/// and `clean_text` (default true). Like NeuTTS it is explicit
+/// selection only, WAV-preferring, and reuses installed or cached
+/// models only — the sidecar never installs or fetches (a missing
+/// package is a named optional-dependency error at synthesis time).
+fn resolve_kittentts(
+    section: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<ResolvedTts, String> {
+    let media = |e: hermes_media::MediaError| format!("TTS provider 'kittentts' setup failed: {e}");
+    let text = |field: &str| -> Result<String, String> {
+        Ok(config_string(section, "tts", "kittentts", field, secrets)?.unwrap_or_default())
+    };
+    let python = PathBuf::from(nonblank_or(text("python")?, DEFAULT_EDGE_PYTHON));
+    let model = nonblank_or(text("model")?, DEFAULT_KITTENTTS_MODEL);
+    let voice = nonblank_or(text("voice")?, DEFAULT_KITTENTTS_VOICE);
+    let speed = config_f32(section, "speed")
+        .filter(|value| *value > 0.0)
+        .unwrap_or(1.0);
+    let clean_text = config_bool(section, "clean_text").unwrap_or(true);
+    let settings = vec![
+        OsString::from(format!("model={model}")),
+        OsString::from(format!("voice={voice}")),
+        OsString::from(format!("speed={speed}")),
+        OsString::from(format!("clean_text={clean_text}")),
+    ];
+    let client = LocalNeuralTts::new(python, "kittentts".to_owned(), settings).map_err(media)?;
+    Ok(ResolvedTts {
+        provider: Arc::new(client),
+        speed: None,
+        wants_native_opus: false,
+        voice_opt_in: true,
+        prompt_overhead: 0,
+        preferred_format: Some("wav".to_owned()),
+    })
 }
 
 /// Resolve an operator command provider (plan 07 S17) from
@@ -2807,14 +2923,11 @@ mod tests {
         let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
         assert_eq!(body["model"], "acme/first-tts");
 
-        // Explicit unknown and not-yet-built local engines get the
-        // honest refusal and never fall back. (`piper` resolves since
-        // S17; see piper_resolver_requests_wav_and_keeps_speaker.)
-        for (selection, name) in [
-            (json!({"tts": {"provider": "Festival"}}), "festival"),
-            (json!({"tts": {"provider": "neutts"}}), "neutts"),
-            (json!({"tts": {"provider": "kittentts"}}), "kittentts"),
-        ] {
+        // Explicit unknown engines get the honest refusal and never
+        // fall back. (`piper` resolves since S17; `neutts` /
+        // `kittentts` resolve since S17b — see
+        // neutts_requires_configured_reference_pair.)
+        for (selection, name) in [(json!({"tts": {"provider": "Festival"}}), "festival")] {
             let transport = Arc::new(CatalogTransport::answering(vec![audio_response()]));
             let message = resolve_err(home.path(), &selection, &keys, &transport).await;
             assert_eq!(message, format!("TTS provider '{name}' is not available"));
@@ -3053,6 +3166,57 @@ mod tests {
             let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
             assert_eq!(body["contents"][0]["parts"][0]["text"], "Hello", "{file}");
         }
+    }
+
+    #[tokio::test]
+    async fn neutts_requires_configured_reference_pair() {
+        // Plan 07 S17b: NeuTTS clones a voice from a configured
+        // reference audio file plus its transcript file. Either
+        // setting missing is a named error before anything launches;
+        // no upstream sample is bundled or substituted.
+        let home = tempdir();
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let no_keys = profile(&[]);
+        for config in [
+            json!({"tts": {"provider": "neutts"}}),
+            json!({"tts": {"provider": "neutts", "neutts": {"ref_audio": "refs/jo.wav"}}}),
+            json!({"tts": {"provider": "neutts", "neutts": {"ref_text": "refs/jo.txt"}}}),
+            json!({"tts": {"provider": "neutts", "neutts": {"ref_audio": "  ", "ref_text": "refs/jo.txt"}}}),
+        ] {
+            let message = resolve_err(home.path(), &config, &no_keys, &transport).await;
+            assert!(message.contains("tts.neutts.ref_audio"), "{message}");
+            assert!(message.contains("tts.neutts.ref_text"), "{message}");
+            assert!(
+                transport.captured().is_empty(),
+                "resolution must not launch or call out: {message}"
+            );
+        }
+
+        // Both configured but the files are absent: still a named
+        // error naming the setting, before any launch.
+        let configured = json!({"tts": {"provider": "neutts", "neutts": {
+            "ref_audio": "refs/jo.wav", "ref_text": "refs/jo.txt"
+        }}});
+        let message = resolve_err(home.path(), &configured, &no_keys, &transport).await;
+        assert!(message.contains("tts.neutts.ref_"), "{message}");
+
+        // With both reference files present under the profile, the
+        // selection resolves to the NeuTTS client asking for WAV and
+        // making no HTTP call.
+        write(&home.path().join("refs/jo.wav"), b"RIFFfixture");
+        write(&home.path().join("refs/jo.txt"), b"Reference transcript.");
+        let resolved = resolve_ok(home.path(), &configured, &no_keys, &transport).await;
+        assert_eq!(resolved.provider.name(), "neutts");
+        assert_eq!(resolved.preferred_format.as_deref(), Some("wav"));
+        assert!(!resolved.wants_native_opus);
+        assert!(transport.captured().is_empty(), "no HTTP at resolve");
+
+        // KittenTTS needs no reference pair and resolves directly.
+        let kitten = json!({"tts": {"provider": "kittentts"}});
+        let resolved = resolve_ok(home.path(), &kitten, &no_keys, &transport).await;
+        assert_eq!(resolved.provider.name(), "kittentts");
+        assert_eq!(resolved.preferred_format.as_deref(), Some("wav"));
+        assert!(transport.captured().is_empty(), "no HTTP at resolve");
     }
 
     async fn resolve_stt_ok(
