@@ -2287,7 +2287,7 @@ fn print_head_help(path: &[&str], code: ExitCode) -> ExitCode {
     code
 }
 
-const VAULT_REASON: &str = "the encrypted autofill credential vault (agent.vault_store: kinds, origins, handles, key file/keychain) has no Rust backing store in this build (hermes-browser's vault module confines profile paths only, and the browser_vault fill surface is refused by name)";
+const VAULT_KEY_REASON: &str = "vault key location and migration (F25: key file/keychain move with verified copy) is not wired in this task; add/list/rm/sources run over the native encrypted store";
 const SECRETS_REASON: &str = "external secret-source management (Bitwarden/1Password CLI install, token validation, and sync) is not wired in this build (no Rust consumer reads `secrets.bitwarden`/`secrets.onepassword` config)";
 const EGRESS_REASON: &str = "the iron-proxy egress firewall (managed binary install, CA/token minting, daemon start/stop/reload) is not ported in this build, and the URL guard reads no egress allowlist config";
 const BROWSER_CLOSE_REASON: &str = "closing the browser that locks your real profile has no Rust backing surface in this build (the browser supervisor only reaps browsers Hermes itself launched; there is no real-profile detect/close surface)";
@@ -2308,7 +2308,7 @@ fn refusal_reason(cmd: &str, verb: &str) -> &'static str {
         ("browser", "export-signins") => BROWSER_EXPORT_REASON,
         ("plugins", "toggle") => PLUGINS_TOGGLE_REASON,
         ("plugins", "pack") => PLUGINS_PACK_BARE_REASON,
-        ("vault", _) => VAULT_REASON,
+        ("vault", "key" | "key migrate") => VAULT_KEY_REASON,
         ("secrets", _) => SECRETS_REASON,
         ("egress", _) => EGRESS_REASON,
         (
@@ -2329,7 +2329,7 @@ pub(crate) fn tails_refusal(cmd: &str, verb: &str) -> String {
 
 // --- vault -----------------------------------------------------------------
 
-/// `hermes vault` arguments (all refused; see module docs).
+/// `hermes vault` arguments.
 #[derive(Args, Debug)]
 pub(crate) struct VaultArgs {
     #[command(subcommand)]
@@ -2381,27 +2381,582 @@ pub(crate) enum VaultKeyCommand {
     },
 }
 
-/// `hermes vault` — refused by name (no encrypted vault store).
-/// Bare `hermes vault` runs the list handler upstream
-/// (`vault.py` `vault_command`), so it refuses as `vault list`.
-pub(crate) fn run_vault(_profile: &str, args: VaultArgs) -> ExitCode {
-    match vault_verb(&args) {
-        Some(verb) => refuse("vault", verb, VAULT_REASON),
-        None => refuse("vault", "list", VAULT_REASON),
+/// `hermes vault` at the selected profile.
+pub(crate) fn run_vault(profile: &str, args: VaultArgs) -> ExitCode {
+    let paths = match cli_command_paths(profile) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    run_vault_at_home(&paths.profile_home, args, &mut input, &mut out, interactive)
+}
+
+/// `hermes vault` over one profile home. Bare `hermes vault` lists
+/// (upstream `vault_command` default). `key` stays refused by name
+/// until F25 lands the verified migration.
+pub(crate) fn run_vault_at_home(
+    home: &Path,
+    args: VaultArgs,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    interactive: bool,
+) -> ExitCode {
+    match args.command {
+        None | Some(VaultCommand::List) => match vault_list_lines_at_home(home) {
+            Ok(lines) => {
+                for line in &lines {
+                    let _ = writeln!(out, "{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("hermes vault list: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(VaultCommand::Add { kind }) => {
+            vault_add_with_input(home, kind.as_deref(), input, out, interactive)
+        }
+        Some(VaultCommand::Rm { handle }) => match vault_remove_lines_at_home(home, &handle) {
+            Ok(lines) => {
+                let removed = lines.iter().any(|line| line.starts_with("Removed "));
+                for line in &lines {
+                    let _ = writeln!(out, "{line}");
+                }
+                if removed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("hermes vault rm: {e}. Nothing was changed.");
+                ExitCode::FAILURE
+            }
+        },
+        Some(VaultCommand::Sources { disable, enable }) => {
+            match vault_sources_lines_at_home(home, disable.as_deref(), enable.as_deref()) {
+                Ok(lines) => {
+                    for line in &lines {
+                        let _ = writeln!(out, "{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("hermes vault sources: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(VaultCommand::Key(key)) => {
+            let verb = match &key.command {
+                Some(VaultKeyCommand::Migrate { .. }) => "key migrate",
+                None => "key",
+            };
+            refuse("vault", verb, VAULT_KEY_REASON)
+        }
     }
 }
 
-fn vault_verb(args: &VaultArgs) -> Option<&'static str> {
-    match &args.command {
-        Some(VaultCommand::Add { .. }) => Some("add"),
-        Some(VaultCommand::List) => Some("list"),
-        Some(VaultCommand::Rm { .. }) => Some("rm"),
-        Some(VaultCommand::Sources { .. }) => Some("sources"),
-        Some(VaultCommand::Key(key)) => match &key.command {
-            Some(VaultKeyCommand::Migrate { .. }) => Some("key migrate"),
-            None => Some("key"),
+/// Open the native encrypted vault for `home` after confinement,
+/// honoring `vault.key_storage` (default `file`). Keychain mode is
+/// named-unavailable in this CLI build: no OS credential store is
+/// wired in yet, and there is never a silent key-file fallback.
+fn vault_open_at_home(
+    home: &Path,
+) -> Result<hermes_browser::credential_vault::LocalCredentialVault, String> {
+    use hermes_browser::ProfileVault;
+    let confined = ProfileVault::new(home).map_err(|e| e.to_string())?;
+    confined
+        .assert_confined(&home.join("vault"))
+        .map_err(|e| format!("vault directory is not confined to the profile: {e}"))?;
+    let doc = crate::tui::read_profile_config(home).unwrap_or(Value::Null);
+    let key_storage = cfg_get(&doc, &["vault", "key_storage"])
+        .and_then(Value::as_str)
+        .unwrap_or("file")
+        .trim()
+        .to_ascii_lowercase();
+    match key_storage.as_str() {
+        "" | "file" => {
+            hermes_browser::credential_vault::LocalCredentialVault::open(home, None, "file")
+                .map_err(|e| e.to_string())
+        }
+        "keychain" => Err(
+            "vault backend unavailable: vault.key_storage is keychain but no OS keychain \
+             provider is wired into this CLI build; refusing to fall back to a key file"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "vault.key_storage must be \"file\" or \"keychain\" (got {other:?})"
+        )),
+    }
+}
+
+/// One metadata-only list line. Never carries secret values.
+fn vault_meta_line(source: &str, meta: &hermes_browser::VaultItemMeta) -> String {
+    let mut line = format!(
+        "{}  {}  {}  {}",
+        meta.handle,
+        meta.kind.as_str(),
+        meta.label,
+        source
+    );
+    if let Some(identifier) = &meta.identifier {
+        line.push_str(&format!("  {identifier}"));
+    }
+    if let Some(origin) = &meta.origin {
+        line.push_str(&format!("  {origin}"));
+    }
+    line
+}
+
+/// External manager source state for `sources` (and its items for
+/// `list`): `(name, display, status, items)`. Locked backends list
+/// no items and never prompt to unlock.
+struct VaultSourceState {
+    name: &'static str,
+    display: &'static str,
+    status: String,
+    items: Vec<hermes_browser::VaultItemMeta>,
+}
+
+fn vault_source_states(home: &Path) -> Vec<VaultSourceState> {
+    use hermes_browser::credential_vault::{
+        BitwardenConfig, BitwardenLoginBackend, CredentialVaultBackend, OnePasswordConfig,
+        OnePasswordLoginBackend, OnePasswordSecrets,
+    };
+    let doc = crate::tui::read_profile_config(home).unwrap_or(Value::Null);
+    let scope = home.display().to_string();
+    let mut states = Vec::new();
+
+    let op_config: OnePasswordConfig = cfg_get(&doc, &["vault", "onepassword"])
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    if op_config.enabled == Some(false) {
+        states.push(VaultSourceState {
+            name: "onepassword",
+            display: "1Password",
+            status: "disabled".to_owned(),
+            items: Vec::new(),
+        });
+    } else if !op_config.is_enabled() {
+        states.push(VaultSourceState {
+            name: "onepassword",
+            display: "1Password",
+            status: "not detected (op CLI not found)".to_owned(),
+            items: Vec::new(),
+        });
+    } else {
+        let secrets = ProfileSecrets::load_from_process_env(home, None);
+        let token_env = op_config.effective_service_account_token_env().to_owned();
+        let resolved = OnePasswordSecrets {
+            service_account_token: secrets
+                .get(&token_env)
+                .map(|value| secrecy::SecretString::new(value.to_owned().into_boxed_str())),
+            connect_host: secrets.get("OP_CONNECT_HOST").map(str::to_owned),
+            connect_token: secrets
+                .get("OP_CONNECT_TOKEN")
+                .map(|value| secrecy::SecretString::new(value.to_owned().into_boxed_str())),
+        };
+        let backend = OnePasswordLoginBackend::new(op_config, resolved, scope.clone());
+        if !backend.is_unlocked() {
+            states.push(VaultSourceState {
+                name: "onepassword",
+                display: "1Password",
+                status: "locked".to_owned(),
+                items: Vec::new(),
+            });
+        } else {
+            match backend.list() {
+                Ok(items) => {
+                    let status = format!("unlocked ({} items)", items.len());
+                    states.push(VaultSourceState {
+                        name: "onepassword",
+                        display: "1Password",
+                        status,
+                        items,
+                    });
+                }
+                Err(e) => states.push(VaultSourceState {
+                    name: "onepassword",
+                    display: "1Password",
+                    status: format!("unavailable: {e}"),
+                    items: Vec::new(),
+                }),
+            }
+        }
+    }
+
+    let bw_config: BitwardenConfig = cfg_get(&doc, &["vault", "bitwarden"])
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    if bw_config.enabled == Some(false) {
+        states.push(VaultSourceState {
+            name: "bitwarden",
+            display: "Bitwarden",
+            status: "disabled".to_owned(),
+            items: Vec::new(),
+        });
+    } else if !bw_config.is_enabled() {
+        states.push(VaultSourceState {
+            name: "bitwarden",
+            display: "Bitwarden",
+            status: "not detected (bw CLI not found)".to_owned(),
+            items: Vec::new(),
+        });
+    } else {
+        let backend = BitwardenLoginBackend::new(bw_config, scope);
+        if !backend.is_unlocked() {
+            states.push(VaultSourceState {
+                name: "bitwarden",
+                display: "Bitwarden",
+                status: "locked".to_owned(),
+                items: Vec::new(),
+            });
+        } else {
+            match backend.list() {
+                Ok(items) => {
+                    let status = format!("unlocked ({} items)", items.len());
+                    states.push(VaultSourceState {
+                        name: "bitwarden",
+                        display: "Bitwarden",
+                        status,
+                        items,
+                    });
+                }
+                Err(e) => states.push(VaultSourceState {
+                    name: "bitwarden",
+                    display: "Bitwarden",
+                    status: format!("unavailable: {e}"),
+                    items: Vec::new(),
+                }),
+            }
+        }
+    }
+    states
+}
+
+/// `vault list` (and bare `vault`) lines for one profile home:
+/// handle/source/kind/label/identifier/origin metadata only. A
+/// store with no items anywhere prints the one empty-store line
+/// (external locked state is reported by `vault sources`).
+pub(crate) fn vault_list_lines_at_home(home: &Path) -> Result<Vec<String>, String> {
+    use hermes_browser::CredentialVaultBackend;
+    let vault = vault_open_at_home(home)?;
+    let mut lines: Vec<String> = vault
+        .list()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|meta| vault_meta_line("local", meta))
+        .collect();
+    for state in vault_source_states(home) {
+        for meta in &state.items {
+            lines.push(vault_meta_line(state.name, meta));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(vec![
+            "Vault is empty. Add an item with hermes vault add.".to_owned(),
+        ]);
+    }
+    Ok(lines)
+}
+
+/// `vault rm <handle>` lines: remove only an exact local handle.
+/// Unknown (including external-manager) handles write nothing.
+pub(crate) fn vault_remove_lines_at_home(home: &Path, handle: &str) -> Result<Vec<String>, String> {
+    let vault = vault_open_at_home(home)?;
+    match vault.remove_item(handle) {
+        Ok(true) => Ok(vec![format!("Removed {handle}")]),
+        Ok(false) => Ok(vec![format!("No vault item with handle {handle:?}")]),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Patch `vault.<name>.enabled` through the E3 config update path.
+fn vault_patch_source_enabled(home: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    crate::tui::update_profile_config(home, |root| {
+        fn object_mut(value: &mut Value) -> &mut serde_json::Map<String, Value> {
+            if !value.is_object() {
+                *value = Value::Object(serde_json::Map::new());
+            }
+            value.as_object_mut().expect("object ensured above")
+        }
+        let vault = object_mut(root)
+            .entry("vault".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let section = object_mut(vault)
+            .entry(name.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        object_mut(section).insert("enabled".to_string(), Value::Bool(enabled));
+    })
+}
+
+/// `vault sources` lines: show each detected manager, or patch
+/// `vault.<name>.enabled` for `--disable NAME` / `--enable NAME`.
+pub(crate) fn vault_sources_lines_at_home(
+    home: &Path,
+    disable: Option<&str>,
+    enable: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    let patch = match (disable, enable) {
+        (Some(name), _) => Some((name, false)),
+        (None, Some(name)) => Some((name, true)),
+        (None, None) => None,
+    };
+    if let Some((name, enabled)) = patch {
+        if !matches!(name, "onepassword" | "bitwarden") {
+            return Err(format!(
+                "unknown vault source {name:?} (expected onepassword or bitwarden)"
+            ));
+        }
+        vault_patch_source_enabled(home, name, enabled)?;
+        lines.push(format!(
+            "{} {name}.",
+            if enabled { "Enabled" } else { "Disabled" }
+        ));
+    }
+    for state in vault_source_states(home) {
+        lines.push(format!(
+            "{} ({}): {}",
+            state.display, state.name, state.status
+        ));
+        for meta in &state.items {
+            lines.push(vault_meta_line(state.name, meta));
+        }
+    }
+    Ok(lines)
+}
+
+/// Prompt for one plain (non-secret) answer. `None` is EOF/cancel.
+fn vault_prompt_line(input: &mut dyn BufRead, out: &mut dyn Write, prompt: &str) -> Option<String> {
+    if out.write_all(prompt.as_bytes()).is_err() {
+        return None;
+    }
+    let _ = out.flush();
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+    }
+}
+
+/// Prompt for one secret answer. On a real terminal the echo is
+/// off (raw-mode key reading); redirected input reads one line and
+/// is never written back. `None` is EOF/cancel.
+fn vault_prompt_secret(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    prompt: &str,
+    interactive: bool,
+) -> Option<String> {
+    if interactive {
+        // Real terminal only (the runner passes interactive solely
+        // for a terminal stdin): read keys with echo off.
+        use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+        let mut err = std::io::stderr();
+        if err.write_all(prompt.as_bytes()).is_err() || err.flush().is_err() {
+            return None;
+        }
+        if crossterm::terminal::enable_raw_mode().is_err() {
+            return None;
+        }
+        let mut typed = String::new();
+        let mut result = None;
+        loop {
+            match crossterm::event::read() {
+                Ok(Event::Key(key)) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Enter => {
+                            result = Some(std::mem::take(&mut typed));
+                            break;
+                        }
+                        KeyCode::Esc => break,
+                        KeyCode::Char('c' | 'd') if ctrl => break,
+                        KeyCode::Char('j' | 'm') if ctrl => {
+                            result = Some(std::mem::take(&mut typed));
+                            break;
+                        }
+                        KeyCode::Char('u') if ctrl => typed.clear(),
+                        KeyCode::Backspace => {
+                            typed.pop();
+                        }
+                        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                            typed.push(c);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::Paste(text)) => typed.push_str(&text),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = writeln!(err);
+        return result;
+    }
+    let _ = out.flush();
+    if out.write_all(prompt.as_bytes()).is_err() {
+        return None;
+    }
+    let _ = out.flush();
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+    }
+}
+
+/// `vault add` over injected streams. All answers are collected
+/// before the vault is opened, so cancel/EOF writes nothing.
+/// Secret answers are never printed back.
+fn vault_add_with_input(
+    home: &Path,
+    kind: Option<&str>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    interactive: bool,
+) -> ExitCode {
+    use hermes_browser::VaultKind;
+    use std::collections::BTreeMap;
+    let cancelled = |out: &mut dyn Write| {
+        let _ = writeln!(out, "Cancelled. Nothing was saved.");
+        ExitCode::FAILURE
+    };
+    let kind = match kind {
+        Some(raw) => raw.trim().to_ascii_lowercase(),
+        None => {
+            let answer =
+                match vault_prompt_line(input, out, "Kind (login/payment/address) [login]: ") {
+                    Some(answer) => answer,
+                    None => return cancelled(out),
+                };
+            let answer = answer.trim().to_ascii_lowercase();
+            if answer.is_empty() {
+                "login".to_owned()
+            } else {
+                answer
+            }
+        }
+    };
+    let parsed = match kind.as_str() {
+        "login" => VaultKind::Login,
+        "payment" => VaultKind::Payment,
+        "address" => VaultKind::Address,
+        _ => {
+            let _ = writeln!(
+                out,
+                "hermes vault add: kind must be login, payment, or address. Nothing was changed."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let label = match vault_prompt_line(input, out, "Label: ") {
+        Some(value) => value,
+        None => return cancelled(out),
+    };
+    let origin_answer = match vault_prompt_line(
+        input,
+        out,
+        if parsed == VaultKind::Login {
+            "Origin (site URL): "
+        } else {
+            "Origin (blank for none): "
         },
-        None => None,
+    ) {
+        Some(value) => value,
+        None => return cancelled(out),
+    };
+    let origin = (!origin_answer.trim().is_empty()).then_some(origin_answer.as_str());
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut identifier: Option<String> = None;
+    match parsed {
+        VaultKind::Login => {
+            let value = match vault_prompt_line(input, out, "Identifier: ") {
+                Some(value) => value,
+                None => return cancelled(out),
+            };
+            identifier = Some(value);
+            let password = match vault_prompt_secret(input, out, "Password: ", interactive) {
+                Some(value) => value,
+                None => return cancelled(out),
+            };
+            fields.insert("password".to_string(), password);
+            let otp = match vault_prompt_secret(
+                input,
+                out,
+                "Authenticator secret (blank to skip): ",
+                interactive,
+            ) {
+                Some(value) => value,
+                None => return cancelled(out),
+            };
+            if !otp.trim().is_empty() {
+                fields.insert("otp_secret".to_string(), otp);
+            }
+        }
+        VaultKind::Payment => {
+            for field in hermes_browser::credential_vault::PAYMENT_FIELDS {
+                let value =
+                    match vault_prompt_secret(input, out, &format!("{field}: "), interactive) {
+                        Some(value) => value,
+                        None => return cancelled(out),
+                    };
+                if !value.trim().is_empty() {
+                    fields.insert(field.to_string(), value);
+                }
+            }
+        }
+        VaultKind::Address => {
+            for field in hermes_browser::credential_vault::ADDRESS_FIELDS {
+                let value =
+                    match vault_prompt_secret(input, out, &format!("{field}: "), interactive) {
+                        Some(value) => value,
+                        None => return cancelled(out),
+                    };
+                if !value.trim().is_empty() {
+                    fields.insert(field.to_string(), value);
+                }
+            }
+        }
+    }
+    let vault = match vault_open_at_home(home) {
+        Ok(vault) => vault,
+        Err(e) => {
+            let _ = writeln!(out, "hermes vault add: {e}. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    };
+    match vault.add_item(parsed, &label, origin, identifier.as_deref(), fields) {
+        Ok(meta) => {
+            let _ = writeln!(
+                out,
+                "Added {} item {}: {}",
+                meta.kind.as_str(),
+                meta.handle,
+                meta.label
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(out, "hermes vault add: {e}. Nothing was changed.");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -6687,12 +7242,106 @@ config:
     }
 
     #[test]
+    fn vault_cli_add_list_remove_metadata_only() {
+        use std::io::Cursor;
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("profile-a");
+        std::fs::create_dir_all(&home).unwrap();
+        let other = dir.path().join("profile-b");
+        std::fs::create_dir_all(&other).unwrap();
+        // Sentinels built by join so no contiguous credential literal
+        // ever sits in source or test output.
+        let password = ["SENTINEL", "pw", "9f3a"].join("-");
+        let card = ["4111", "SENTINEL", "2222"].join("-");
+
+        // New store: exact empty line, metadata only afterwards.
+        let lines = vault_list_lines_at_home(&home).expect("empty list");
+        assert_eq!(
+            lines,
+            vec!["Vault is empty. Add an item with hermes vault add.".to_owned()]
+        );
+
+        // Add a login through fake input.
+        let login_input =
+            format!("Example Login\nhttps://example.com\nuser@example.com\n{password}\n\n");
+        let mut input = Cursor::new(login_input.as_bytes());
+        let mut out: Vec<u8> = Vec::new();
+        let code = vault_add_with_input(&home, Some("login"), &mut input, &mut out, false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(!out_text.contains(&password), "add output leaked secret");
+        let handle = out_text
+            .split_whitespace()
+            .find_map(|w| {
+                w.strip_suffix(':')
+                    .filter(|v| v.starts_with("vault_"))
+                    .or(Some(w).filter(|v| v.starts_with("vault_")))
+            })
+            .expect("add output names the handle")
+            .to_owned();
+
+        // Add a payment item through fake input.
+        let pay_input = format!("My Card\n\n{card}\nAda Holder\n12\n2030\n123\n90210\n");
+        let mut input = Cursor::new(pay_input.as_bytes());
+        let mut out: Vec<u8> = Vec::new();
+        let code = vault_add_with_input(&home, Some("payment"), &mut input, &mut out, false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let pay_out = String::from_utf8(out).unwrap();
+        assert!(!pay_out.contains(&card), "payment output leaked card");
+
+        // Ciphertext holds neither sentinel.
+        let cipher = std::fs::read_to_string(home.join("vault/vault-rs.json.enc")).unwrap();
+        assert!(!cipher.contains(&password));
+        assert!(!cipher.contains(&card));
+
+        // List shows metadata only, for both items.
+        let lines = vault_list_lines_at_home(&home).expect("list after adds");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains(&handle),
+            "list names login handle: {joined}"
+        );
+        assert!(joined.contains("user@example.com"));
+        assert!(joined.contains("https://example.com"));
+        assert!(joined.contains("payment"));
+        assert!(!joined.contains(&password), "list leaked password");
+        assert!(!joined.contains(&card), "list leaked card");
+
+        // Failed remove (unknown external handle) writes nothing.
+        let before = std::fs::read(home.join("vault/vault-rs.json.enc")).unwrap();
+        let rm_lines =
+            vault_remove_lines_at_home(&home, "op:unknown-external-1").expect("rm unknown");
+        assert_eq!(
+            rm_lines,
+            vec!["No vault item with handle \"op:unknown-external-1\"".to_owned()]
+        );
+        let after = std::fs::read(home.join("vault/vault-rs.json.enc")).unwrap();
+        assert_eq!(before, after, "failed remove must not write");
+
+        // Exact local remove works and reports the handle.
+        let rm_lines = vault_remove_lines_at_home(&home, &handle).expect("rm login");
+        assert_eq!(rm_lines, vec![format!("Removed {handle}")]);
+        let lines = vault_list_lines_at_home(&home).expect("list after rm");
+        assert!(!lines.join("\n").contains(&handle));
+
+        // EOF/cancel during add writes nothing.
+        let mut input = Cursor::new(&b"Only A Label\n"[..]);
+        let mut out: Vec<u8> = Vec::new();
+        let code = vault_add_with_input(&home, Some("login"), &mut input, &mut out, false);
+        assert_eq!(code, ExitCode::FAILURE);
+        let lines = vault_list_lines_at_home(&home).expect("list after cancel");
+        assert_eq!(lines.len(), 1, "cancelled add must not store: {lines:?}");
+
+        // Confined: the sibling profile was never touched.
+        assert!(
+            !other.join("vault/vault-rs.json.enc").exists(),
+            "vault write escaped to the sibling profile"
+        );
+    }
+
+    #[test]
     fn tails_refusals_name_every_refused_verb() {
         let refused: &[(&str, &str)] = &[
-            ("vault", "add"),
-            ("vault", "list"),
-            ("vault", "rm"),
-            ("vault", "sources"),
             ("vault", "key"),
             ("vault", "key migrate"),
             ("secrets", "bitwarden setup"),
@@ -6757,20 +7406,9 @@ config:
 
     #[test]
     fn refusal_runners_exit_codes() {
-        // Named verbs exit 1; bare vault defaults to list upstream.
-        assert_eq!(
-            run_vault(
-                "default",
-                VaultArgs {
-                    command: Some(VaultCommand::List)
-                }
-            ),
-            ExitCode::FAILURE
-        );
-        assert_eq!(
-            run_vault("default", VaultArgs { command: None }),
-            ExitCode::FAILURE
-        );
+        // vault add/list/rm/sources are real now (temp-home
+        // coverage: vault_cli_add_list_remove_metadata_only); the
+        // runners matrix here stays refusal-only.
         assert_eq!(
             run_egress(
                 "default",
@@ -7007,11 +7645,6 @@ config:
         // Default-verb bare heads refuse by name at exit 1
         // (bare connectors runs the real list now, so it stays
         // out of this matrix: it would fetch the network).
-        assert_eq!(
-            run_vault("default", VaultArgs { command: None }),
-            ExitCode::FAILURE,
-            "bare vault refuses as vault list"
-        );
         assert_eq!(
             run_plugins("default", PluginsArgs { command: None }),
             ExitCode::FAILURE,
@@ -7305,7 +7938,7 @@ config:
             ("egress", "status"),
             ("egress", "setup"),
             ("vault", "key migrate"),
-            ("vault", "add"),
+            ("vault", "key"),
             ("plugins", "install"),
             ("plugins", "check-updates"),
             ("plugins", "pack install"),

@@ -2500,13 +2500,23 @@ fn wave113_tails_dispatch_smokes() {
     let out = run(home.path(), &["migrate"]);
     assert!(!out.status.success(), "bare migrate must refuse by name");
 
-    // Vault is wired (coordinator close-out) to its refusal
-    // runner: named exit-1 with the missing backing store, not
-    // the generic prescan line.
+    // Vault list runs over the native encrypted store (F24): a
+    // fresh temp profile prints the exact empty-store line and
+    // exits 0. `vault key migrate` stays refused by name (F25).
     let out = run(home.path(), &["vault", "list"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Vault is empty. Add an item with hermes vault add."),
+        "got: {}",
+        stdout(&out)
+    );
+    let out = run(
+        home.path(),
+        &["vault", "key", "migrate", "--to", "keychain"],
+    );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     assert!(
-        stderr(&out).contains("hermes vault list is not available in this build"),
+        stderr(&out).contains("hermes vault key migrate is not available in this build"),
         "got: {}",
         stderr(&out)
     );
