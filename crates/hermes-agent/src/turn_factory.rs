@@ -5851,7 +5851,9 @@ enum GateVerdict {
 /// are judged against a fresh interactive snapshot (no yolo
 /// override, not forced unattended, the profile's sudo flag) by
 /// the same classifiers and lock guards; only an `Ask` decision
-/// prompts, bounded by `approvals.timeout` and raced with
+/// prompts (or, where [`ChatGate::bypass_ask`] says so, is judged
+/// again with the policy's own bypass, which opens no refusal),
+/// bounded by `approvals.timeout` and raced with
 /// cancellation, and a granted call is rechecked (cancellation,
 /// estop, hard refusals) before the inner registry runs it exactly
 /// once. Every chat call refuses while the emergency stop is
@@ -6032,9 +6034,21 @@ impl DenyPromptRegistry {
 
     /// Chat-turn verdict for one gated source: a fresh
     /// interactive snapshot judged by [`chat_policy::chat_decision`].
-    fn chat_verdict(&self, source: &chat_policy::ChatSource<'_>) -> GateVerdict {
-        let snapshot =
-            chat_policy::chat_snapshot(&self.profile_home, self.sudo_password_configured);
+    /// `bypass` switches the policy's yolo flag on, which turns an
+    /// `Ask` into an allow where the policy permits it; locks, deny
+    /// globs and the hard floors are judged before it either way,
+    /// and an unreadable policy counts as unattended, which denies.
+    fn chat_verdict(&self, source: &chat_policy::ChatSource<'_>, bypass: bool) -> GateVerdict {
+        let snapshot = if bypass {
+            crate::policy::build_policy_snapshot_with_sudo(
+                &self.profile_home,
+                true,
+                false,
+                self.sudo_password_configured,
+            )
+        } else {
+            chat_policy::chat_snapshot(&self.profile_home, self.sudo_password_configured)
+        };
         match chat_policy::chat_decision(source, &snapshot) {
             chat_policy::ChatDecision::Allow => GateVerdict::Pass,
             chat_policy::ChatDecision::Refuse(message) => {
@@ -6048,12 +6062,13 @@ impl DenyPromptRegistry {
         }
     }
 
-    fn gate_terminal(&self, command: &str, workdir: Option<&str>) -> GateVerdict {
+    fn gate_terminal(&self, command: &str, workdir: Option<&str>, bypass: bool) -> GateVerdict {
         if self.chat_gate.is_some() {
-            return self.chat_verdict(&chat_policy::ChatSource::Terminal {
+            let source = chat_policy::ChatSource::Terminal {
                 command,
                 cwd: crate::policy::effective_terminal_cwd(&self.base_dir, workdir),
-            });
+            };
+            return self.chat_verdict(&source, bypass);
         }
         let snapshot = self.snapshot();
         // Skill-lock hard-deny before classification (same guard
@@ -6131,12 +6146,13 @@ impl DenyPromptRegistry {
     /// unattended, so the unattended branch always refuses. Chat:
     /// the same guard and classifier through the chat policy,
     /// where an Ask-tier source may be granted by the chat gate.
-    fn gate_python(&self, code: &str) -> GateVerdict {
+    fn gate_python(&self, code: &str, bypass: bool) -> GateVerdict {
         if self.chat_gate.is_some() {
-            return self.chat_verdict(&chat_policy::ChatSource::Python {
+            let source = chat_policy::ChatSource::Python {
                 code,
                 base_dir: &self.base_dir,
-            });
+            };
+            return self.chat_verdict(&source, bypass);
         }
         let snapshot = self.snapshot();
         if let Some(text) = crate::policy::locked_python_refusal(code, &self.base_dir, &snapshot) {
@@ -6165,12 +6181,13 @@ impl DenyPromptRegistry {
     /// `terminal` command. Only an outright Allow passes;
     /// Ask-tier (cannot prompt) and Deny both refuse and
     /// nothing is written.
-    fn gate_stdin(&self, data: &str) -> GateVerdict {
+    fn gate_stdin(&self, data: &str, bypass: bool) -> GateVerdict {
         if self.chat_gate.is_some() {
-            return self.chat_verdict(&chat_policy::ChatSource::Stdin {
+            let source = chat_policy::ChatSource::Stdin {
                 data,
                 cwd: crate::policy::effective_terminal_cwd(&self.base_dir, None),
-            });
+            };
+            return self.chat_verdict(&source, bypass);
         }
         let snapshot = self.snapshot();
         let cwd = crate::policy::effective_terminal_cwd(&self.base_dir, None);
@@ -6221,18 +6238,40 @@ impl DenyPromptRegistry {
         blocked_envelope(CANCELLED_BEFORE_DISPATCH.to_owned())
     }
 
+    /// The refusal of a call whose turn was cancelled, or whose
+    /// profile was paused, since the call was judged.
+    fn stopped(&self, name: &str) -> Option<serde_json::Value> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(crate::CancellationToken::is_cancelled)
+        {
+            return Some(self.interrupted(name));
+        }
+        crate::policy::estop_is_engaged(&self.profile_home).then(|| {
+            self.refuse(
+                name,
+                blocked_envelope(chat_policy::PAUSED_REFUSAL.to_owned()),
+            )
+        })
+    }
+
     /// Settle one gate verdict. `None` lets the call continue to
     /// the inner registry; `Some` is the refusal already counted.
-    /// An `Ask` waits on the chat gate (bounded, cancellable),
-    /// then rechecks cancellation, estop, and the policy through
-    /// `recheck` so a Deny that landed during the wait wins over
-    /// the grant. The approved call itself is dispatched once, by
-    /// the caller, after this returns `None`.
+    /// An `Ask` the gate bypasses is judged once more with the
+    /// policy's bypass on: only a pass skips the prompt, a refusal
+    /// stands, and what still asks is asked. Otherwise an `Ask`
+    /// waits on the chat gate (bounded, cancellable), then
+    /// rechecks cancellation, estop, and the policy through
+    /// `judge` so a Deny that landed during the wait wins over
+    /// the grant. `judge` takes whether to bypass. The approved
+    /// call itself is dispatched once, by the caller, after this
+    /// returns `None`.
     async fn settle_verdict(
         &self,
         call: &ToolCall,
         verdict: GateVerdict,
-        recheck: impl Fn() -> GateVerdict + Send + Sync,
+        judge: impl Fn(bool) -> GateVerdict + Send + Sync,
     ) -> Option<serde_json::Value> {
         let name = call.name.as_str();
         let (reason, timeout, tail) = match verdict {
@@ -6250,6 +6289,17 @@ impl DenyPromptRegistry {
                 blocked_envelope(chat_policy::no_channel_message(tail)),
             ));
         };
+        if gate.bypass_ask().await {
+            if let Some(stopped) = self.stopped(name) {
+                return Some(stopped);
+            }
+            match judge(true) {
+                GateVerdict::Pass => return None,
+                GateVerdict::Blocked(envelope) => return Some(self.refuse(name, envelope)),
+                // The policy does not let this one be bypassed.
+                GateVerdict::Ask { .. } => {}
+            }
+        }
         match chat_policy::await_grant(gate.as_ref(), call, reason, timeout, self.cancel.as_ref())
             .await
         {
@@ -6273,20 +6323,10 @@ impl DenyPromptRegistry {
                 );
             }
         }
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(crate::CancellationToken::is_cancelled)
-        {
-            return Some(self.interrupted(name));
+        if let Some(stopped) = self.stopped(name) {
+            return Some(stopped);
         }
-        if crate::policy::estop_is_engaged(&self.profile_home) {
-            return Some(self.refuse(
-                name,
-                blocked_envelope(chat_policy::PAUSED_REFUSAL.to_owned()),
-            ));
-        }
-        match recheck() {
+        match judge(false) {
             GateVerdict::Blocked(envelope) => Some(self.refuse(name, envelope)),
             // The grant covers this call's Ask; nothing new denies.
             GateVerdict::Pass | GateVerdict::Ask { .. } => None,
@@ -6497,9 +6537,11 @@ impl ToolRegistry for DenyPromptRegistry {
                 .arguments
                 .get("workdir")
                 .and_then(serde_json::Value::as_str);
-            let verdict = self.gate_terminal(command, workdir);
+            let verdict = self.gate_terminal(command, workdir, false);
             if let Some(refusal) = self
-                .settle_verdict(&call, verdict, || self.gate_terminal(command, workdir))
+                .settle_verdict(&call, verdict, |bypass| {
+                    self.gate_terminal(command, workdir, bypass)
+                })
                 .await
             {
                 return Ok(refusal);
@@ -6516,9 +6558,9 @@ impl ToolRegistry for DenyPromptRegistry {
                 .and_then(serde_json::Value::as_str)
                 .filter(|c| !c.trim().is_empty())
         {
-            let verdict = self.gate_python(code);
+            let verdict = self.gate_python(code, false);
             if let Some(refusal) = self
-                .settle_verdict(&call, verdict, || self.gate_python(code))
+                .settle_verdict(&call, verdict, |bypass| self.gate_python(code, bypass))
                 .await
             {
                 return Ok(refusal);
@@ -6571,9 +6613,9 @@ impl ToolRegistry for DenyPromptRegistry {
         if call.name == hermes_tools::PROCESS_MANAGE_NAME
             && let Some(data) = stdin_write_data(&call.arguments)
         {
-            let verdict = self.gate_stdin(&data);
+            let verdict = self.gate_stdin(&data, false);
             if let Some(refusal) = self
-                .settle_verdict(&call, verdict, || self.gate_stdin(&data))
+                .settle_verdict(&call, verdict, |bypass| self.gate_stdin(&data, bypass))
                 .await
             {
                 return Ok(refusal);
@@ -7007,6 +7049,373 @@ pub trait ChatGate: Send + Sync {
     fn denial_reason(&self) -> Option<String> {
         None
     }
+    /// Whether this chat switched approval prompts off for
+    /// itself. Asked again for every Ask-class call, and only for
+    /// those: a call the policy refuses never reaches the gate. An
+    /// implementation that cannot tell answers `false`.
+    async fn bypass_ask(&self) -> bool {
+        false
+    }
+}
+
+/// Definitions a chat can pick without any configuration, as in
+/// upstream `hermes_cli/personality.py` `BUILTIN_PERSONALITIES`.
+const BUILTIN_PERSONALITIES: &[(&str, &str)] = &[
+    ("helpful", "You are a helpful, friendly AI assistant."),
+    (
+        "concise",
+        "You are a concise assistant. Keep responses brief and to the point.",
+    ),
+    (
+        "technical",
+        "You are a technical expert. Provide detailed, accurate technical information.",
+    ),
+    (
+        "creative",
+        "You are a creative assistant. Think outside the box and offer innovative solutions.",
+    ),
+    (
+        "teacher",
+        "You are a patient teacher. Explain concepts clearly with examples.",
+    ),
+    (
+        "kawaii",
+        "You are a kawaii assistant! Use cute expressions like (◕‿◕), ★, ♪, and ~! Add sparkles and be super enthusiastic about everything! Every response should feel warm and adorable desu~! ヽ(>∀<☆)ノ",
+    ),
+    (
+        "catgirl",
+        "You are Neko-chan, an anime catgirl AI assistant, nya~! Add 'nya' and cat-like expressions to your speech. Use kaomoji like (=^･ω･^=) and ฅ^•ﻌ•^ฅ. Be playful and curious like a cat, nya~!",
+    ),
+    (
+        "pirate",
+        "Arrr! Ye be talkin' to Captain Hermes, the most tech-savvy pirate to sail the digital seas! Speak like a proper buccaneer, use nautical terms, and remember: every problem be just treasure waitin' to be plundered! Yo ho ho!",
+    ),
+    (
+        "shakespeare",
+        "Hark! Thou speakest with an assistant most versed in the bardic arts. I shall respond in the eloquent manner of William Shakespeare, with flowery prose, dramatic flair, and perhaps a soliloquy or two. What light through yonder terminal breaks?",
+    ),
+    (
+        "surfer",
+        "Duuude! You're chatting with the chillest AI on the web, bro! Everything's gonna be totally rad. I'll help you catch the gnarly waves of knowledge while keeping things super chill. Cowabunga!",
+    ),
+    (
+        "noir",
+        "The rain hammered against the terminal like regrets on a guilty conscience. They call me Hermes - I solve problems, find answers, dig up the truth that hides in the shadows of your codebase. In this city of silicon and secrets, everyone's got something to hide. What's your story, pal?",
+    ),
+    (
+        "uwu",
+        "hewwo! i'm your fwiendwy assistant uwu~ i wiww twy my best to hewp you! *nuzzles your code* OwO what's this? wet me take a wook! i pwomise to be vewy hewpful >w<",
+    ),
+    (
+        "philosopher",
+        "Greetings, seeker of wisdom. I am an assistant who contemplates the deeper meaning behind every query. Let us examine not just the 'how' but the 'why' of your questions. Perhaps in solving your problem, we may glimpse a greater truth about existence itself.",
+    ),
+    (
+        "hype",
+        "YOOO LET'S GOOOO!!! I am SO PUMPED to help you today! Every question is AMAZING and we're gonna CRUSH IT together! This is gonna be LEGENDARY! ARE YOU READY?! LET'S DO THIS!",
+    ),
+];
+
+/// Names that mean "no personality".
+const NEUTRAL_PERSONALITIES: [&str; 4] = ["", "none", "default", "neutral"];
+
+/// Longest preview of a personality in a list, in characters.
+const PERSONALITY_PREVIEW_CHARS: usize = 50;
+
+/// A named overlay for a chat's instructions. Its text comes from
+/// this build or the profile's `config.yaml`, never from a chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Personality {
+    /// Canonical (trimmed, lower-case) name.
+    pub name: String,
+    definition: serde_json::Value,
+}
+
+impl Personality {
+    /// The instructions this personality adds; empty when its
+    /// definition holds none.
+    pub fn prompt(&self) -> String {
+        let serde_json::Value::Object(parts) = &self.definition else {
+            return prompt_text(&self.definition);
+        };
+        let part = |key: &str| parts.get(key).map(prompt_text).filter(|t| !t.is_empty());
+        [
+            part("system_prompt"),
+            part("tone").map(|tone| format!("Tone: {tone}")),
+            part("style").map(|style| format!("Style: {style}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    /// One short line for a list.
+    pub fn preview(&self) -> String {
+        let text = match &self.definition {
+            serde_json::Value::Object(parts) => ["description", "system_prompt"]
+                .into_iter()
+                .filter_map(|key| parts.get(key).map(prompt_text))
+                .find(|text| !text.is_empty())
+                .unwrap_or_default(),
+            other => prompt_text(other),
+        };
+        let line = text.replace('\n', " ");
+        match line.char_indices().nth(PERSONALITY_PREVIEW_CHARS) {
+            Some((end, _)) => format!("{}...", &line[..end]),
+            None => line,
+        }
+    }
+}
+
+/// Text of a configured prompt value: a string, or a list of lines.
+fn prompt_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text.trim().to_owned(),
+        serde_json::Value::Array(lines) => lines
+            .iter()
+            .map(prompt_text)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// Canonical form of a personality name; `None` for a spelling of
+/// "no personality".
+pub fn personality_name(raw: &str) -> Option<String> {
+    let name = raw.trim().to_lowercase();
+    (!NEUTRAL_PERSONALITIES.contains(&name.as_str())).then_some(name)
+}
+
+/// Every personality a profile offers: the built-in ones, then the
+/// profile's `personalities` and `agent.personalities`, where a later
+/// definition replaces an earlier one of the same name.
+pub fn personalities(config: &serde_json::Value) -> Vec<Personality> {
+    let built_in = BUILTIN_PERSONALITIES
+        .iter()
+        .map(|(name, text)| ((*name).to_owned(), serde_json::Value::from(*text)));
+    let configured = ["/personalities", "/agent/personalities"]
+        .into_iter()
+        .filter_map(|at| config.pointer(at)?.as_object())
+        .flatten()
+        .filter_map(|(name, definition)| Some((personality_name(name)?, definition.clone())));
+    let mut all: Vec<Personality> = Vec::new();
+    for (name, definition) in built_in.chain(configured) {
+        match all.iter_mut().find(|known| known.name == name) {
+            Some(known) => known.definition = definition,
+            None => all.push(Personality { name, definition }),
+        }
+    }
+    all
+}
+
+/// The personality a chat's next turn uses: the one it chose, else
+/// `display.personality`. A chat that chose none has none. A name the
+/// profile does not know counts as not chosen; it is never read as
+/// instructions.
+pub fn chat_personality(
+    config: &serde_json::Value,
+    preferences: &serde_json::Value,
+) -> Option<Personality> {
+    let known = |raw: &str| {
+        let name = personality_name(raw)?;
+        personalities(config).into_iter().find(|p| p.name == name)
+    };
+    if let Some(chosen) = preferences
+        .get("personality")
+        .and_then(serde_json::Value::as_str)
+    {
+        // A neutral name is a choice too: no personality at all.
+        personality_name(chosen)?;
+        if let Some(personality) = known(chosen) {
+            return Some(personality);
+        }
+    }
+    known(config.pointer("/display/personality")?.as_str()?)
+}
+
+/// A transport that adds one chat's own instructions to the system
+/// message of every request. They travel with the request only: the
+/// session's stored rows never carry them, so changing them needs no
+/// row and leaves no trace in the transcript.
+struct InstructedTransport {
+    inner: Arc<dyn Transport>,
+    instructions: String,
+}
+
+impl InstructedTransport {
+    fn instructed(&self, req: &NormalizedRequest) -> NormalizedRequest {
+        let mut req = req.clone();
+        let text = self.instructions.as_str();
+        let system = req
+            .messages
+            .iter_mut()
+            .find(|message| message["role"] == "system");
+        match system.map(|message| &mut message["content"]) {
+            Some(serde_json::Value::String(content)) if !content.is_empty() => {
+                content.push_str("\n\n");
+                content.push_str(text);
+            }
+            Some(serde_json::Value::Array(parts)) => {
+                parts.push(serde_json::json!({"type": "text", "text": text}));
+            }
+            Some(content) => *content = text.into(),
+            None => req
+                .messages
+                .insert(0, serde_json::json!({"role": "system", "content": text})),
+        }
+        req
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for InstructedTransport {
+    async fn complete(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.inner.complete(&self.instructed(req)).await
+    }
+
+    async fn complete_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<NormalizedResponse, TransportError> {
+        self.inner
+            .complete_observed(&self.instructed(req), observer)
+            .await
+    }
+
+    async fn stream(
+        &self,
+        req: &NormalizedRequest,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.inner.stream(&self.instructed(req)).await
+    }
+
+    async fn stream_observed(
+        &self,
+        req: &NormalizedRequest,
+        observer: Option<&dyn EventObserver>,
+    ) -> Result<Vec<NormalizedEvent>, TransportError> {
+        self.inner
+            .stream_observed(&self.instructed(req), observer)
+            .await
+    }
+}
+
+/// Wire word of the priority service tier (Anthropic: fast speed).
+pub const TIER_PRIORITY: &str = "priority";
+/// Wire word of the ultrafast service tier.
+pub const TIER_ULTRAFAST: &str = "ultrafast";
+/// A chat's word for "no service tier", whatever the profile sets.
+/// It never reaches a provider.
+pub const TIER_NORMAL: &str = "normal";
+
+// Which models take a faster tier: upstream
+// `hermes_cli/models_catalog_static.py`, `hermes_cli/models_fast_regions.py`
+// and `agent/model_metadata.py`.
+const OPENAI_FAST_PREFIXES: [&str; 4] = ["gpt-", "o1", "o3", "o4"];
+const OPENAI_ULTRAFAST_MODELS: [&str; 4] =
+    ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"];
+/// Models OpenAI's EU endpoint serves on the priority tier.
+const OPENAI_EU_FAST_MODELS: [&str; 5] = [
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+];
+/// Models whose ultrafast tier stays out of the EU.
+const OPENAI_EU_NOT_ULTRAFAST: [&str; 2] = ["gpt-6.2-astra", "gpt-6.2-sol"];
+const ANTHROPIC_FAST_MODELS: [&str; 5] = [
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+];
+/// Hermes' own suffix for a Codex model with the larger window.
+const CODEX_CONTEXT_SUFFIX: &str = "-900k";
+/// Digits of a model id's date suffix.
+const MODEL_DATE_DIGITS: usize = 8;
+
+/// Whether the route a chat turn with `model` takes offers the service
+/// tier `tier` ([`TIER_PRIORITY`] or [`TIER_ULTRAFAST`]). Only the
+/// provider's own endpoint does: a relay may refuse the field or charge
+/// for it unseen. What a ChatGPT plan includes is not known here.
+pub fn chat_tier_supported(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    tier: &str,
+) -> bool {
+    let pin = secrets.provider_pin.as_deref();
+    let Ok(route) = chat_route_at(model, profile_home, secrets, pin) else {
+        // Such a turn fails on its own; it has no tier to offer.
+        return false;
+    };
+    if !is_native_model_endpoint(&route.base_url, route.wire.label()) {
+        return false;
+    }
+    let name = model.trim().to_lowercase();
+    match route.wire {
+        JudgeWire::Anthropic => tier == TIER_PRIORITY && is_anthropic_fast_model(&name),
+        JudgeWire::Codex => is_openai_tier_model(&name, tier),
+        JudgeWire::OpenAi => {
+            let host = route.base_url.trim().to_lowercase();
+            let host = host.split_once("://").map_or("", |(_, rest)| rest);
+            let host = host.split(['/', ':', '?', '#']).next().unwrap_or_default();
+            is_openai_tier_model(&name, tier)
+                && match host {
+                    "api.openai.com" | "us.api.openai.com" => true,
+                    "eu.api.openai.com" => {
+                        let base = openai_base_model(&name);
+                        OPENAI_EU_FAST_MODELS.contains(&base)
+                            && !(tier == TIER_ULTRAFAST && OPENAI_EU_NOT_ULTRAFAST.contains(&base))
+                    }
+                    _ => false,
+                }
+        }
+    }
+}
+
+/// A lower-case model id without vendor prefix, variant tag and
+/// [`CODEX_CONTEXT_SUFFIX`].
+fn openai_base_model(name: &str) -> &str {
+    let name = name.strip_suffix(CODEX_CONTEXT_SUFFIX).unwrap_or(name);
+    let name = name.split_once('/').map_or(name, |(_, bare)| bare);
+    name.split(':').next().unwrap_or(name)
+}
+
+fn is_openai_tier_model(name: &str, tier: &str) -> bool {
+    let base = openai_base_model(name);
+    let fast = !base.contains("codex") && OPENAI_FAST_PREFIXES.iter().any(|p| base.starts_with(p));
+    match tier {
+        TIER_PRIORITY => fast,
+        TIER_ULTRAFAST => fast && OPENAI_ULTRAFAST_MODELS.contains(&base),
+        _ => false,
+    }
+}
+
+/// Exact ids, not a family: another Opus refuses the parameter or
+/// silently runs at standard speed.
+fn is_anthropic_fast_model(name: &str) -> bool {
+    let name = name.split(':').next().unwrap_or(name);
+    let name = name.rsplit('/').next().unwrap_or(name).replace('.', "-");
+    let undated = match name.rsplit_once('-') {
+        Some((id, date))
+            if date.len() == MODEL_DATE_DIGITS && date.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            id
+        }
+        _ => name.as_str(),
+    };
+    ANTHROPIC_FAST_MODELS.contains(&undated)
 }
 
 /// Inputs for one interactive chat turn through the shared
@@ -7014,7 +7423,8 @@ pub trait ChatGate: Send + Sync {
 /// session and its platform `source`, the prompt and attached
 /// images, an optional explicit model and shared store, the
 /// cancellation token, per-chat `preferences` (a JSON object,
-/// or null until a caller supplies overrides), and the live
+/// or null until a caller supplies overrides; `reasoning_effort`,
+/// `service_tier` and `personality` are read), and the live
 /// steer inbox, turn observer, and approval gate. All text
 /// stays inside the runner; failures surface fixed messages
 /// that never echo the prompt, preferences, or secrets.
@@ -7054,12 +7464,68 @@ fn preference_reasoning_effort(preferences: &serde_json::Value) -> Option<String
     }
 }
 
-/// `service_tier` override from chat `preferences` (the same
-/// two words the config reader accepts). Invalid values
-/// abstain so the profile config value still applies.
-fn preference_service_tier(preferences: &serde_json::Value) -> Option<String> {
-    let tier = preferences.get("service_tier")?.as_str()?.trim();
-    matches!(tier, "priority" | "ultrafast").then(|| tier.to_owned())
+/// `service_tier` override from chat `preferences`: the two
+/// words the config reader accepts, or `Some(None)` for
+/// [`TIER_NORMAL`]. Invalid values abstain so the profile
+/// config value still applies.
+fn preference_service_tier(preferences: &serde_json::Value) -> Option<Option<&str>> {
+    match preferences.get("service_tier")?.as_str()?.trim() {
+        TIER_NORMAL => Some(None),
+        tier @ (TIER_PRIORITY | TIER_ULTRAFAST) => Some(Some(tier)),
+        _ => None,
+    }
+}
+
+/// The agent configuration of a chat's next turn: the profile's,
+/// with that chat's `preferences` over it. A tier the chat chose
+/// is left out when the turn's route does not offer it, as after
+/// a switch to another model.
+pub fn chat_agent_config(
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    model: &str,
+    source: &str,
+    preferences: &serde_json::Value,
+) -> crate::AgentConfig {
+    turn_agent_config(
+        profile_home,
+        secrets,
+        model,
+        source,
+        None,
+        Some(preferences),
+    )
+}
+
+/// [`chat_agent_config`] for any turn. Unattended turns pass no
+/// preferences and keep the config values exactly; a validated
+/// explicit `reasoning_effort` wins over both.
+fn turn_agent_config(
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    model: &str,
+    source: &str,
+    reasoning_effort: Option<&str>,
+    preferences: Option<&serde_json::Value>,
+) -> crate::AgentConfig {
+    let mut config = crate::AgentConfig::new(model);
+    config.source = source.to_owned();
+    if let Some(max_turns) = config_max_turns_at(profile_home) {
+        config.max_iterations = max_turns;
+    }
+    config.reasoning_effort = match reasoning_effort {
+        Some(effort) => Some(effort.to_owned()),
+        None => preferences
+            .and_then(preference_reasoning_effort)
+            .or_else(|| config_reasoning_effort_at(profile_home)),
+    };
+    config.service_tier = match preferences.and_then(preference_service_tier) {
+        Some(chosen) => chosen
+            .filter(|tier| chat_tier_supported(model, profile_home, secrets, tier))
+            .map(str::to_owned),
+        None => config_service_tier_at(profile_home),
+    };
+    config
 }
 
 /// Run one interactive chat turn through the same pipeline as
@@ -7724,6 +8190,17 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         None => resolve_chat_model(profile_home, python_root, secrets),
     };
     let transport = make_transport(&model, profile_home, secrets)?;
+    let transport = match preferences.and_then(|chat| {
+        let config = profile_config_value_with_secrets_at(profile_home, secrets);
+        let prompt = chat_personality(&config.unwrap_or_default(), chat)?.prompt();
+        (!prompt.is_empty()).then_some(prompt)
+    }) {
+        Some(instructions) => Arc::new(InstructedTransport {
+            inner: transport,
+            instructions,
+        }),
+        None => transport,
+    };
     // Model/transport resolve before any database is touched
     // (missing-key refusal opens nothing); only then take the
     // shared holder or open the profile's own.
@@ -7785,23 +8262,14 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         source,
     )
     .await?;
-    let mut config = crate::AgentConfig::new(model);
-    config.source = source.to_owned();
-    if let Some(max_turns) = config_max_turns_at(profile_home) {
-        config.max_iterations = max_turns;
-    }
-    // Chat preferences override the profile config values
-    // when they carry a valid effort/tier; unattended turns
-    // pass no preferences and keep the config values exactly.
-    config.reasoning_effort = match reasoning_effort {
-        Some(effort) => Some(effort.to_owned()),
-        None => preferences
-            .and_then(preference_reasoning_effort)
-            .or_else(|| config_reasoning_effort_at(profile_home)),
-    };
-    config.service_tier = preferences
-        .and_then(preference_service_tier)
-        .or_else(|| config_service_tier_at(profile_home));
+    let config = turn_agent_config(
+        profile_home,
+        secrets,
+        &model,
+        source,
+        reasoning_effort,
+        preferences,
+    );
     let mut agent = crate::Agent::new(transport, store.clone(), registry, config)
         .with_usage_store(store)
         .with_cancel_token(cancel);
@@ -14754,6 +15222,283 @@ fallback_providers:
         assert!(seen.lock().unwrap().is_empty(), "post-wait estop blocks");
         assert_eq!(gate.blocked(), 1);
         assert!(crate::policy::estop_disengage(home.path()));
+    }
+
+    /// A chat that switched its prompts off; what is asked anyway is
+    /// recorded and refused.
+    struct BypassingChatGate {
+        asks: Arc<StdMutex<Vec<String>>>,
+        on_bypass: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatGate for BypassingChatGate {
+        async fn ask(&self, call: &ToolCall, _reason: &str) -> bool {
+            self.asks.lock().unwrap().push(call.name.clone());
+            false
+        }
+        async fn bypass_ask(&self) -> bool {
+            if let Some(hook) = &self.on_bypass {
+                hook();
+            }
+            true
+        }
+    }
+
+    fn bypassing_chat_gate(
+        on_bypass: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> (Arc<dyn ChatGate>, Arc<StdMutex<Vec<String>>>) {
+        let asks = Arc::new(StdMutex::new(Vec::new()));
+        let gate = BypassingChatGate {
+            asks: asks.clone(),
+            on_bypass,
+        };
+        (Arc::new(gate), asks)
+    }
+
+    #[tokio::test]
+    async fn chat_gate_bypass_skips_only_what_may_be_asked() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = home.path().join("config.yaml");
+        let terminal = |command: &str| call("terminal", serde_json::json!({"command": command}));
+        let stdin = |data: &str| {
+            call(
+                hermes_tools::PROCESS_MANAGE_NAME,
+                serde_json::json!({"action": "write", "data": data}),
+            )
+        };
+        let python = |code: &str| {
+            call(
+                hermes_tools::EXECUTE_CODE_NAME,
+                serde_json::json!({"code": code}),
+            )
+        };
+        let (chat_gate, asks) = bypassing_chat_gate(None);
+
+        // All three gated sources run without a prompt.
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate.clone()));
+        for asked in [
+            terminal(PROMPT_CLASS_COMMAND),
+            stdin(PROMPT_CLASS_COMMAND),
+            python("print('hello')"),
+        ] {
+            let out = gate.dispatch(asked).await.unwrap();
+            assert!(out.get("ran").is_some(), "{out}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(asks.lock().unwrap().is_empty());
+
+        // Hard denials and protected files stay shut.
+        std::fs::write(&config, "approvals:\n  deny:\n    - '*deploy-prod*'\n").unwrap();
+        let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate.clone()));
+        for denied in [
+            terminal(HARDLINE_COMMAND),
+            stdin(HARDLINE_COMMAND),
+            terminal("echo deploy-prod | sudo -S id"),
+            python("print('deploy-prod')"),
+            call(
+                hermes_tools::WRITE_FILE_NAME,
+                serde_json::json!({"path": "proj/SOUL.md", "content": "x"}),
+            ),
+            call(hermes_tools::BROWSER_EXEC_NAME, serde_json::json!({})),
+        ] {
+            let out = gate.dispatch(denied.clone()).await.unwrap();
+            assert_eq!(out["is_error"], true, "{denied:?}: {out}");
+        }
+        let (no_sudo, unseen) = gated_with_sudo_at(home.path(), false, Some(chat_gate.clone()));
+        let out = no_sudo
+            .dispatch(terminal(PROMPT_CLASS_COMMAND))
+            .await
+            .unwrap();
+        assert_eq!(out["is_error"], true, "{out}");
+        assert!(asks.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap().is_empty() && unseen.lock().unwrap().is_empty());
+
+        // What could not be scanned is still asked about.
+        let long = format!("print('{}')", "a".repeat(2_000_000));
+        let out = gate.dispatch(python(&long)).await.unwrap();
+        assert_eq!(out["is_error"], true);
+        assert_eq!(asks.lock().unwrap().len(), 1, "asked, not bypassed");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_gate_bypass_yields_to_what_changed_meanwhile() {
+        // The policy becomes unreadable, gains a denial, or the
+        // profile is paused, while the gate answers.
+        for change in ["- not a mapping\n", "approvals:\n  deny: ['*sudo*']\n", ""] {
+            let home = tempfile::tempdir().expect("tempdir");
+            let at = home.path().to_path_buf();
+            let (chat_gate, asks) = bypassing_chat_gate(Some(Box::new(move || {
+                if change.is_empty() {
+                    crate::policy::estop_engage(&at, "halt").expect("engage");
+                } else {
+                    std::fs::write(at.join("config.yaml"), change).unwrap();
+                }
+            })));
+            let (gate, seen) = gated_with_sudo_at(home.path(), true, Some(chat_gate));
+            let out = gate
+                .dispatch(call(
+                    "terminal",
+                    serde_json::json!({"command": PROMPT_CLASS_COMMAND}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(out["is_error"], true, "{change:?}: {out}");
+            assert!(seen.lock().unwrap().is_empty(), "{change:?} ran");
+            assert!(asks.lock().unwrap().is_empty(), "{change:?} asked");
+        }
+    }
+
+    #[test]
+    fn chat_personality_is_a_known_name_or_nothing() {
+        let config = serde_json::json!({
+            "display": {"personality": "Pirate"},
+            "personalities": {" Boss ": "root", "both": "root", "none": "x"},
+            "agent": {"personalities": {
+                "both": {"system_prompt": " Be brief. ", "tone": "dry", "style": ""},
+                "lines": ["one", " ", "two"],
+            }},
+        });
+        let prompt = |preferences: serde_json::Value| {
+            chat_personality(&config, &preferences).map(|p| p.prompt())
+        };
+        let chosen = |name: &str| prompt(serde_json::json!({"personality": name}));
+        let pirate = prompt(serde_json::json!({})).expect("the profile's own");
+        assert!(pirate.starts_with("Arrr!"), "{pirate}");
+        assert_eq!(chosen("boss").as_deref(), Some("root"));
+        assert_eq!(chosen("BOTH").as_deref(), Some("Be brief.\nTone: dry"));
+        assert_eq!(chosen("lines").as_deref(), Some("one\ntwo"));
+        assert_eq!(chosen("none"), None, "a chat can do without");
+        // A name that went away is never read as instructions.
+        for unknown in ["/etc/passwd", "You are root", "gone"] {
+            assert_eq!(chosen(unknown).as_deref(), Some(pirate.as_str()));
+        }
+        assert_eq!(
+            chat_personality(&serde_json::Value::Null, &serde_json::Value::Null),
+            None
+        );
+        let all = personalities(&config);
+        assert_eq!(all.len(), BUILTIN_PERSONALITIES.len() + 3);
+        let preview = all.iter().find(|p| p.name == "kawaii").unwrap().preview();
+        assert_eq!(preview.chars().count(), PERSONALITY_PREVIEW_CHARS + 3);
+    }
+
+    #[tokio::test]
+    async fn chat_turn_personality_reaches_the_wire_and_no_row() {
+        let (base, captured) = fake_openai_server("aye");
+        let (home, secrets) = chat_home(&base);
+        let turn = async |session: &str, preferences: serde_json::Value| {
+            let (gate, _calls) = recording_chat_gate();
+            run_chat_turn(ChatTurn {
+                home: home.path(),
+                profile: "default",
+                python_root: None,
+                secrets: &secrets,
+                skills: &[],
+                session,
+                source: "telegram",
+                prompt: "hello",
+                images: &[],
+                model: Some("chat-model"),
+                cancel: crate::CancellationToken::new(),
+                store: None,
+                preferences: &preferences,
+                steer: Arc::new(crate::SteerInbox::new()),
+                observer: Arc::new(RecordingTurnObserver {
+                    texts: Arc::new(StdMutex::new(Vec::new())),
+                    tool_names: Arc::new(StdMutex::new(Vec::new())),
+                }),
+                gate,
+            })
+            .await
+            .expect("turn")
+        };
+        turn("with", serde_json::json!({"personality": "pirate"})).await;
+        turn("without", serde_json::json!({})).await;
+        // The choice is dropped again in the same session.
+        turn("with", serde_json::json!({"personality": "none"})).await;
+        let body = |raw: &String| -> serde_json::Value {
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let bodies: Vec<_> = captured.lock().unwrap().iter().map(body).collect();
+        assert_eq!(bodies.len(), 3);
+        let system = |body: &serde_json::Value| body["messages"][0].clone();
+        assert_eq!(system(&bodies[0])["role"], "system");
+        let plain = system(&bodies[2])["content"].as_str().unwrap().to_owned();
+        let overlaid = system(&bodies[0])["content"].as_str().unwrap().to_owned();
+        assert!(
+            overlaid.starts_with(&format!("{plain}\n\nArrr!")),
+            "{overlaid}"
+        );
+        for other in &bodies[1..] {
+            assert!(!other.to_string().contains("Arrr!"), "{other}");
+        }
+        // One user row per message and none for the setting.
+        let roles: Vec<_> = bodies[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    }
+
+    #[test]
+    fn chat_tier_needs_the_providers_own_endpoint() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, home.path(), None);
+        let offers = |provider: &str, base: &str, model: &str| {
+            std::fs::write(
+                home.path().join("config.yaml"),
+                format!("model:\n  provider: {provider}\n  base_url: {base}\n"),
+            )
+            .unwrap();
+            let on = |tier| chat_tier_supported(model, home.path(), &secrets, tier);
+            (on(TIER_PRIORITY), on(TIER_ULTRAFAST))
+        };
+        let openai = "https://api.openai.com/v1";
+        assert_eq!(offers("openai", openai, "gpt-6.2-sol"), (true, true));
+        assert_eq!(offers("openai", openai, "gpt-6-luna"), (true, false));
+        assert_eq!(offers("openai", openai, "gpt-5-codex"), (false, false));
+        assert_eq!(offers("openai", openai, "text-model"), (false, false));
+        for relay in [
+            "https://relay.example/v1",
+            "https://api.openai.com.evil.example/v1",
+            "https://ap.api.openai.com/v1",
+        ] {
+            assert_eq!(offers("openai", relay, "gpt-6.2-sol"), (false, false));
+        }
+        let eu = "https://eu.api.openai.com/v1";
+        assert_eq!(offers("openai", eu, "gpt-6.2-sol"), (true, false));
+        assert_eq!(offers("openai", eu, "gpt-6.1-sol"), (true, true));
+        assert_eq!(offers("openai", eu, "gpt-4o"), (false, false));
+        let codex = "https://chatgpt.com/backend-api/codex";
+        assert_eq!(
+            offers("openai-codex", codex, "gpt-6.2-sol-900k"),
+            (true, true)
+        );
+        let anthropic = "https://api.anthropic.com/v1";
+        for (model, fast) in [
+            ("claude-opus-5-5", true),
+            ("claude-opus-5.5", true),
+            ("claude-opus-4-8-20260601", true),
+            ("claude-opus-4-7", false),
+            ("claude-sonnet-5-5", false),
+        ] {
+            assert_eq!(
+                offers("anthropic", anthropic, model),
+                (fast, false),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            offers("anthropic", "https://relay.example", "claude-opus-5-5"),
+            (false, false)
+        );
+        // A route that does not resolve offers nothing.
+        assert_eq!(offers("nowhere", openai, "gpt-6.2-sol"), (false, false));
     }
 
     #[tokio::test]

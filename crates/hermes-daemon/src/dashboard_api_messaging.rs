@@ -1853,17 +1853,8 @@ fn save_home_with(
         .map_err(|e| failed("read .env", &e, ERR_HOME_READ))?
         .unwrap_or_default();
 
-    // The parser's message can quote the file, so it is not logged.
-    let parsed = match config_before.as_deref().filter(|t| !t.trim().is_empty()) {
-        Some(text) => hermes_yaml::parse_yaml_to_value(text)
-            .map_err(|_| failed("config.yaml", &"does not parse", ERR_HOME_CONFIG))?,
-        None => Value::Null,
-    };
-    let mut config = match parsed {
-        Value::Null => Map::new(),
-        Value::Object(map) => map,
-        _ => return Err(failed("config.yaml", &"is not a mapping", ERR_HOME_CONFIG)),
-    };
+    let mut config = settings_object(config_before.as_deref())
+        .map_err(|cause| failed("config.yaml", &cause, ERR_HOME_CONFIG))?;
     let mut section = &mut config;
     for key in ["platforms", platform] {
         let entry = section.entry(key.to_owned()).or_insert(Value::Null);
@@ -1907,6 +1898,71 @@ fn save_home_with(
             Err(e) => failed("put config.yaml back", &e, ERR_HOME_PARTIAL),
         }
     })
+}
+
+/// The mapping a profile's `config.yaml` holds; none for a missing or blank
+/// file. Anything else is the owner's to repair, and the error names only the
+/// kind of trouble: the parser's own message can quote the file.
+fn settings_object(text: Option<&str>) -> Result<Map<String, Value>, &'static str> {
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        return Ok(Map::new());
+    };
+    match hermes_yaml::parse_yaml_to_value(text) {
+        Ok(Value::Null) => Ok(Map::new()),
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err("is not a mapping"),
+        Err(_) => Err("does not parse"),
+    }
+}
+
+/// The values of `approvals.mode`.
+pub(crate) const APPROVAL_MODES: [&str; 3] = ["manual", "smart", "off"];
+const ERR_APPROVAL_MODE: &str = "this is not an approval mode";
+const ERR_SETTING_CONFIG: &str =
+    "config.yaml is invalid or holds something other than settings where this one belongs";
+
+/// Make `mode`, one of [`APPROVAL_MODES`], the profile's `approvals.mode`.
+/// On an error the settings are as they were.
+pub(crate) fn save_approval_mode(home: &Path, mode: &str) -> Result<(), &'static str> {
+    if !APPROVAL_MODES.contains(&mode) {
+        return Err(ERR_APPROVAL_MODE);
+    }
+    save_setting(home, "approvals", "mode", mode)
+}
+
+/// Make `effort` the profile's `agent.reasoning_effort`.
+pub(crate) fn save_reasoning_effort(home: &Path, effort: &str) -> Result<(), &'static str> {
+    save_setting(home, "agent", "reasoning_effort", effort)
+}
+
+/// Make `tier` the profile's `agent.service_tier`.
+pub(crate) fn save_service_tier(home: &Path, tier: &str) -> Result<(), &'static str> {
+    save_setting(home, "agent", "service_tier", tier)
+}
+
+/// Set `<section>.<key>` in the profile's own `config.yaml`, which is read
+/// again under the lock so that a change made meanwhile is kept.
+fn save_setting(home: &Path, section: &str, key: &str, value: &str) -> Result<(), &'static str> {
+    let failed = |what: &str, cause: &dyn std::fmt::Display, reason: &'static str| {
+        eprintln!("hermes-daemon messaging: {section}.{key}: {what}: {cause}");
+        reason
+    };
+    let _lock = hermes_config::ConfigWriteLock::acquire(home)
+        .map_err(|e| failed("lock", &e, ERR_HOME_LOCK))?;
+    let text = read_profile_text(&config_path_of(home))
+        .map_err(|e| failed("read config.yaml", &e, ERR_HOME_READ))?;
+    let mut config = settings_object(text.as_deref())
+        .map_err(|cause| failed("config.yaml", &cause, ERR_SETTING_CONFIG))?;
+    let entry = config.entry(section.to_owned()).or_insert(Value::Null);
+    if entry.is_null() {
+        *entry = Value::Object(Map::new());
+    }
+    let Value::Object(settings) = entry else {
+        return Err(failed(section, &"is not a mapping", ERR_SETTING_CONFIG));
+    };
+    settings.insert(key.to_owned(), json!(value));
+    write_config_object_locked(home, &config)
+        .map_err(|e| failed("write config.yaml", &e, ERR_HOME_WRITE))
 }
 
 const ONBOARDING_TTL_SECONDS: u64 = 600;
@@ -2698,6 +2754,47 @@ mod tests {
         let refused = save_home_with(home, "telegram", "1", None, "n", fail);
         assert_eq!(refused, Err(ERR_HOME_WRITE));
         assert_eq!(std::fs::read_to_string(&path).expect("config"), original);
+    }
+
+    #[test]
+    fn approval_mode_save_is_what_the_policy_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("config.yaml");
+        let mode = || hermes_agent::policy::build_policy_snapshot(home, false, false).mode_label;
+        std::fs::write(
+            &path,
+            "model: m\napprovals:\n  deny:\n    - '*prod*'\n  mode: smart\n",
+        )
+        .expect("config");
+        // `off` must come back as the word, not as YAML's false.
+        for wanted in ["off", "manual", "smart", "off"] {
+            save_approval_mode(home, wanted).expect("saved");
+            assert_eq!(mode(), wanted);
+        }
+        assert_eq!(
+            Value::Object(read_config_object(home).expect("config")),
+            json!({"model": "m", "approvals": {"deny": ["*prod*"], "mode": "off"}})
+        );
+        std::fs::remove_file(&path).expect("remove");
+        save_approval_mode(home, "smart").expect("a profile without settings");
+        assert_eq!(mode(), "smart");
+    }
+
+    #[test]
+    fn approval_mode_save_refuses_without_changing_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("config.yaml");
+        for bad in ["", "OFF", "on", "manual\nx: 1"] {
+            assert_eq!(save_approval_mode(home, bad), Err(ERR_APPROVAL_MODE));
+        }
+        assert!(!path.exists());
+        for bad in ["- a\n", "approvals: off-ish\n", "a: [\n"] {
+            std::fs::write(&path, bad).expect("config");
+            assert_eq!(save_approval_mode(home, "off"), Err(ERR_SETTING_CONFIG));
+            assert_eq!(std::fs::read_to_string(&path).expect("config"), bad);
+        }
     }
 
     #[tokio::test]

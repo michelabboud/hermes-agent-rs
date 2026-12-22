@@ -37,6 +37,7 @@ use crate::messaging::busy::Live;
 use crate::state::RuntimeState;
 
 pub mod history;
+pub mod preferences;
 pub mod session;
 pub mod settings;
 pub mod transcript;
