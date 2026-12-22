@@ -6,12 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hermes_contracts::{ContractsError, ContractsResult, ToolRegistry, ToolSpec};
+use hermes_contracts::{ContractsError, ContractsResult, ToolCall, ToolRegistry, ToolSpec};
 use serde_json::Value;
 
 use super::{
-    CatalogEntry, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, ToolSearchConfig, bridge_tool_schemas,
-    clamped_int, listing_group_label, search_catalog,
+    BRIDGE_TOOL_NAMES, CatalogEntry, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, ToolSearchConfig,
+    bridge_tool_schemas, clamped_int, listing_group_label, search_catalog,
 };
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
@@ -268,6 +268,110 @@ pub fn read_tool_bridge(
         TOOL_DESCRIBE_NAME => Some(dispatch_describe(args, scoped)),
         _ => None,
     }
+}
+
+/// Extract a bridge `name` field (Python `str(raw.get("name") or
+/// "")`, trimmed): strings verbatim, other truthy scalars
+/// stringified, everything else blank.
+fn call_name(raw: Option<&Value>) -> String {
+    raw.and_then(item_text)
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Normalize `tool_call` arguments into `(name, arguments)` entries
+/// (Python `normalize_tool_call_entries`): the advertised batch
+/// shape, a singleton object or JSON string batch, and the legacy
+/// single `name`/`arguments` shape. Missing or blank arguments spell
+/// `{}`. Bridge names are refused here so a bridge can never pass
+/// through itself.
+fn normalize_tool_call_entries(args: &Value) -> Result<Vec<(String, Value)>, String> {
+    let raw_calls: Value = match args.get("calls") {
+        // Legacy single shape: one call is a batch of one.
+        None | Some(Value::Null) => {
+            if call_name(args.get("name")).is_empty() {
+                return Err(
+                    "tool_call requires 'calls' (an array of {name, arguments})".to_string()
+                );
+            }
+            serde_json::json!([{
+                "name": args.get("name").cloned().unwrap_or(Value::Null),
+                "arguments": args.get("arguments").cloned().unwrap_or(Value::Null),
+            }])
+        }
+        Some(Value::String(text)) => serde_json::from_str(text)
+            .map_err(|error| format!("tool_call 'calls' is not valid JSON: {error}"))?,
+        Some(raw) => raw.clone(),
+    };
+    let items: Vec<Value> = match raw_calls {
+        Value::Array(items) => items,
+        single @ Value::Object(_) => vec![single],
+        _ => {
+            return Err(
+                "tool_call 'calls' must be a non-empty array of {name, arguments}".to_string(),
+            );
+        }
+    };
+    if items.is_empty() {
+        return Err("tool_call 'calls' must be a non-empty array of {name, arguments}".to_string());
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for (position, raw) in items.iter().enumerate() {
+        let Some(entry) = raw.as_object() else {
+            return Err(format!(
+                "tool_call calls[{position}] must be an object with 'name' and 'arguments'"
+            ));
+        };
+        let name = call_name(entry.get("name"));
+        if name.is_empty() {
+            return Err(format!("tool_call calls[{position}] requires a 'name'"));
+        }
+        if BRIDGE_TOOL_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "tool_call cannot invoke '{name}' (it is itself a bridge tool)"
+            ));
+        }
+        let arguments: Value = match entry.get("arguments") {
+            None | Some(Value::Null) => serde_json::json!({}),
+            Some(Value::String(text)) if text.trim().is_empty() => serde_json::json!({}),
+            Some(Value::String(text)) => serde_json::from_str(text).map_err(|error| {
+                format!("tool_call calls[{position}].arguments is not valid JSON: {error}")
+            })?,
+            Some(arguments) => arguments.clone(),
+        };
+        if !arguments.is_object() {
+            return Err(format!(
+                "tool_call calls[{position}].arguments must be an object"
+            ));
+        }
+        entries.push((name, arguments));
+    }
+    Ok(entries)
+}
+
+/// Resolve a `tool_call` invocation into the nested calls to dispatch,
+/// in order (Python `normalize_tool_call_entries` plus the
+/// session-membership check from `_dispatch_bridge_tool`). Every entry
+/// is validated structurally — and against the exact scoped names —
+/// before anything is returned, so the caller never dispatches a
+/// partial batch. Unlike Python's single-local-entry resolution there
+/// is no connector batch yet (C4); independent entries dispatch in
+/// order through the caller's registry.
+pub fn resolve_tool_bridge_calls(
+    args: &Value,
+    scoped: &[CatalogEntry],
+) -> Result<Vec<ToolCall>, String> {
+    let mut calls = Vec::new();
+    for (name, arguments) in normalize_tool_call_entries(args)? {
+        if !scoped.iter().any(|entry| entry.name == name) {
+            return Err(format!(
+                "'{name}' is not available in this session. \
+                 Use tool_search to find tools you can call."
+            ));
+        }
+        calls.push(ToolCall { name, arguments });
+    }
+    Ok(calls)
 }
 
 /// One registered read handler bound to `name`, the scoped snapshot,
@@ -582,6 +686,196 @@ mod tests {
         assert_eq!(required.len(), 32);
         assert_eq!(required[0], json!("x".repeat(64)));
         assert_eq!(required[1], json!("field_1"));
+    }
+
+    #[test]
+    fn resolve_tool_bridge_calls_normalizes_batch_and_legacy_shapes() {
+        let scoped = build_catalog(&[
+            definition("send_gmail_email", "Send an email message via Gmail."),
+            definition("read_file", "Read a text file with line numbers."),
+        ]);
+
+        // Advertised batch shape, resolved in order.
+        let calls = resolve_tool_bridge_calls(
+            &json!({"calls": [
+                {"name": "send_gmail_email", "arguments": {"to": "a@b.c"}},
+                {"name": "read_file", "arguments": {"path": "notes.md"}},
+            ]}),
+            &scoped,
+        )
+        .expect("valid batch resolves");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "send_gmail_email");
+        assert_eq!(calls[0].arguments, json!({"to": "a@b.c"}));
+        assert_eq!(calls[1].name, "read_file");
+        assert_eq!(calls[1].arguments, json!({"path": "notes.md"}));
+
+        // A singleton object is a batch of one.
+        let single = resolve_tool_bridge_calls(
+            &json!({"calls": {"name": "read_file", "arguments": {"path": "n"}}}),
+            &scoped,
+        )
+        .expect("singleton object resolves");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].name, "read_file");
+
+        // The whole batch envelope may arrive as a JSON string.
+        let from_string = resolve_tool_bridge_calls(
+            &json!({"calls": "[{\"name\": \"read_file\", \"arguments\": {\"path\": \"n\"}}]"}),
+            &scoped,
+        )
+        .expect("JSON string batch resolves");
+        assert_eq!(from_string.len(), 1);
+        assert_eq!(from_string[0].arguments, json!({"path": "n"}));
+
+        // Legacy single shape.
+        let legacy = resolve_tool_bridge_calls(
+            &json!({"name": "read_file", "arguments": {"path": "n"}}),
+            &scoped,
+        )
+        .expect("legacy shape resolves");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].name, "read_file");
+        assert_eq!(legacy[0].arguments, json!({"path": "n"}));
+
+        // Missing, empty, and blank arguments all spell "no arguments".
+        for blank in [
+            json!({"calls": [{"name": "read_file"}]}),
+            json!({"calls": [{"name": "read_file", "arguments": null}]}),
+            json!({"calls": [{"name": "read_file", "arguments": ""}]}),
+            json!({"calls": [{"name": "read_file", "arguments": "   "}]}),
+        ] {
+            let resolved = resolve_tool_bridge_calls(&blank, &scoped).expect("blank args resolve");
+            assert_eq!(resolved[0].arguments, json!({}), "blank: {blank}");
+        }
+
+        // String arguments parse as JSON.
+        let parsed = resolve_tool_bridge_calls(
+            &json!({"calls": [{"name": "read_file", "arguments": "{\"path\": \"n\"}"}]}),
+            &scoped,
+        )
+        .expect("string args parse");
+        assert_eq!(parsed[0].arguments, json!({"path": "n"}));
+    }
+
+    #[test]
+    fn resolve_tool_bridge_calls_reports_exact_field_errors() {
+        let scoped = sample_scoped();
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                json!({}),
+                "tool_call requires 'calls' (an array of {name, arguments})",
+            ),
+            (
+                json!({"name": "   "}),
+                "tool_call requires 'calls' (an array of {name, arguments})",
+            ),
+            (
+                json!({"calls": []}),
+                "tool_call 'calls' must be a non-empty array of {name, arguments}",
+            ),
+            (
+                json!({"calls": 7}),
+                "tool_call 'calls' must be a non-empty array of {name, arguments}",
+            ),
+            (
+                json!({"calls": [42]}),
+                "tool_call calls[0] must be an object with 'name' and 'arguments'",
+            ),
+            (
+                json!({"calls": [{"name": "   "}]}),
+                "tool_call calls[0] requires a 'name'",
+            ),
+            (
+                json!({"calls": [{"name": "read_file"}, {"arguments": {}}]}),
+                "tool_call calls[1] requires a 'name'",
+            ),
+            (
+                json!({"calls": [{"name": "read_file", "arguments": 7}]}),
+                "tool_call calls[0].arguments must be an object",
+            ),
+            (
+                json!({"calls": [{"name": "tool_call", "arguments": {}}]}),
+                "tool_call cannot invoke 'tool_call' (it is itself a bridge tool)",
+            ),
+            (
+                json!({"calls": [{"name": "tool_search", "arguments": {}}]}),
+                "tool_call cannot invoke 'tool_search' (it is itself a bridge tool)",
+            ),
+            (
+                json!({"calls": [{"name": "tool_describe", "arguments": {}}]}),
+                "tool_call cannot invoke 'tool_describe' (it is itself a bridge tool)",
+            ),
+            (
+                json!({"calls": [{"name": "missing_tool", "arguments": {}}]}),
+                "'missing_tool' is not available in this session. \
+                 Use tool_search to find tools you can call.",
+            ),
+        ];
+        for (args, expected) in cases {
+            let err = resolve_tool_bridge_calls(&args, &scoped).expect_err("must reject");
+            assert_eq!(err, expected, "args: {args}");
+        }
+
+        // Malformed JSON carries the parser detail after the field prefix.
+        let err = resolve_tool_bridge_calls(&json!({"calls": "{oops"}), &scoped)
+            .expect_err("bad batch JSON rejects");
+        assert!(
+            err.starts_with("tool_call 'calls' is not valid JSON: "),
+            "unexpected: {err}"
+        );
+        let err = resolve_tool_bridge_calls(
+            &json!({"calls": [{"name": "read_file", "arguments": "{oops"}]}),
+            &scoped,
+        )
+        .expect_err("bad entry JSON rejects");
+        assert!(
+            err.starts_with("tool_call calls[0].arguments is not valid JSON: "),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_tool_bridge_calls_validates_the_whole_batch() {
+        let scoped = sample_scoped();
+        // A bad second entry rejects the batch even though the first
+        // entry is fine: nothing is returned for partial dispatch.
+        let err = resolve_tool_bridge_calls(
+            &json!({"calls": [
+                {"name": "read_file", "arguments": {"path": "n"}},
+                {"name": "missing_tool", "arguments": {}},
+            ]}),
+            &scoped,
+        )
+        .expect_err("batch with a miss rejects");
+        assert_eq!(
+            err,
+            "'missing_tool' is not available in this session. \
+             Use tool_search to find tools you can call."
+        );
+        // A real tool hidden from this session's scope is not
+        // directly callable: only exact scoped names resolve.
+        let narrowed = build_catalog(&[definition("read_file", "Read a text file.")]);
+        let err = resolve_tool_bridge_calls(
+            &json!({"calls": [{"name": "send_gmail_email", "arguments": {}}]}),
+            &narrowed,
+        )
+        .expect_err("hidden name rejects");
+        assert_eq!(
+            err,
+            "'send_gmail_email' is not available in this session. \
+             Use tool_search to find tools you can call."
+        );
+        // Scoped matching is exact and case-sensitive.
+        let err = resolve_tool_bridge_calls(
+            &json!({"calls": [{"name": "Read_File", "arguments": {}}]}),
+            &scoped,
+        )
+        .expect_err("case mismatch rejects");
+        assert!(
+            err.starts_with("'Read_File' is not available in this session."),
+            "{err}"
+        );
     }
 
     #[test]

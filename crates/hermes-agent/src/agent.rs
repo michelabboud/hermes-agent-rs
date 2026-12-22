@@ -135,6 +135,11 @@ pub struct AgentConfig {
     pub reasoning_effort: Option<String>,
     /// Service tier for every request (`None` = omitted on the wire).
     pub service_tier: Option<String>,
+    /// Deferred-tool bridge settings (Python `tools.tool_search`):
+    /// with deferral eligible tools, `run_conversation_with_images`
+    /// advertises the bridge schemas instead and routes
+    /// `tool_search`/`tool_describe`/`tool_call` through the agent.
+    pub tool_search: hermes_tools::ToolSearchConfig,
 }
 
 impl AgentConfig {
@@ -156,6 +161,7 @@ impl AgentConfig {
             compact_tail: DEFAULT_COMPACT_TAIL,
             reasoning_effort: None,
             service_tier: None,
+            tool_search: hermes_tools::ToolSearchConfig::from_raw(None),
         }
     }
 }
@@ -749,7 +755,11 @@ impl Agent {
         // (`{type: "function", function: {name, description,
         // parameters}}`) — the same shape as
         // `HermesToolRegistry::definitions` — not raw spec structs.
-        let tools_for_api: Vec<serde_json::Value> = self
+        // The scoped registry is the only source of callable tools:
+        // wrapper filters in `list()` apply before deferral assembly,
+        // and nested bridge calls dispatch back through the same
+        // `self.tools` (see `dispatch_tool_call`).
+        let scoped_definitions: Vec<serde_json::Value> = self
             .tools
             .list()
             .iter()
@@ -764,6 +774,9 @@ impl Agent {
                 })
             })
             .collect();
+        let (tools_for_api, deferred_catalog) =
+            hermes_tools::assemble_deferred(&scoped_definitions, &self.config.tool_search, None);
+        let bridge_active = !deferred_catalog.is_empty();
 
         let mut api_calls = 0usize;
         let mut outer_errors = 0usize;
@@ -1244,23 +1257,9 @@ impl Agent {
             }
 
             for call in &response.tool_calls {
-                let (content, is_error) = match self
-                    .tools
-                    .dispatch(ToolCall {
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    })
-                    .await
-                {
-                    Ok(value) => {
-                        let is_error = value
-                            .get("is_error")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false);
-                        (value_to_content(&value), is_error)
-                    }
-                    Err(err) => (err.to_string(), true),
-                };
+                let (content, is_error) = self
+                    .dispatch_tool_call(call, &deferred_catalog, bridge_active)
+                    .await;
                 let record = MessageRecord {
                     role: "tool".to_owned(),
                     content: Some(content.clone()),
@@ -1314,6 +1313,98 @@ impl Agent {
             return self.budget.consume();
         }
         self.budget.take_grace()
+    }
+
+    /// Dispatch one model tool call to `(content, is_error)`.
+    ///
+    /// With the bridge active (`scoped` non-empty), search and describe
+    /// evaluate against the scoped catalog via `read_tool_bridge`, and
+    /// a `tool_call` batch is resolved whole by
+    /// `resolve_tool_bridge_calls` before anything runs — each nested
+    /// call then dispatches in order through the same `self.tools` as a
+    /// direct call, so policy wrappers, the registry's schema checker,
+    /// and handlers apply exactly once. The returned content for a
+    /// batch is a JSON array of `{name, content, is_error}` entries in
+    /// call order; the caller persists it under the outer call's ID and
+    /// name. A structurally invalid batch never dispatches (and never
+    /// retries): its rejection text is the content. Nested calls never
+    /// route back through the bridge (bridge names are refused), and
+    /// no unwrapped registry is reachable from here.
+    async fn dispatch_tool_call(
+        &self,
+        call: &ToolCallReq,
+        scoped: &[hermes_tools::CatalogEntry],
+        bridge_active: bool,
+    ) -> (String, bool) {
+        if bridge_active && call.name == hermes_tools::TOOL_CALL_NAME {
+            return match hermes_tools::resolve_tool_bridge_calls(&call.arguments, scoped) {
+                Err(message) => (message, true),
+                Ok(nested) => {
+                    let mut results = Vec::with_capacity(nested.len());
+                    let mut any_error = false;
+                    for inner in nested {
+                        let (content, is_error) = match self
+                            .tools
+                            .dispatch(ToolCall {
+                                name: inner.name.clone(),
+                                arguments: inner.arguments.clone(),
+                            })
+                            .await
+                        {
+                            Ok(value) => {
+                                let is_error = hermes_tools::tool_result_is_error(&value);
+                                (value_to_content(&value), is_error)
+                            }
+                            Err(err) => (err.to_string(), true),
+                        };
+                        any_error |= is_error;
+                        results.push(serde_json::json!({
+                            "name": inner.name,
+                            "content": content,
+                            "is_error": is_error,
+                        }));
+                    }
+                    (
+                        serde_json::to_string(&serde_json::Value::Array(results))
+                            .unwrap_or_default(),
+                        any_error,
+                    )
+                }
+            };
+        }
+        if bridge_active
+            && let Some(outcome) = hermes_tools::read_tool_bridge(
+                &call.name,
+                &call.arguments,
+                scoped,
+                &self.config.tool_search,
+            )
+        {
+            return match outcome {
+                Ok(payload) => {
+                    let is_error = hermes_tools::tool_result_is_error(&payload);
+                    (value_to_content(&payload), is_error)
+                }
+                Err(message) => (message, true),
+            };
+        }
+        match self
+            .tools
+            .dispatch(ToolCall {
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            })
+            .await
+        {
+            Ok(value) => {
+                let is_error = value
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (value_to_content(&value), is_error)
+            }
+            Err(err) => (err.to_string(), true),
+        }
     }
 
     /// Stream-preferred model call with `complete` fallback before text starts.
@@ -2235,5 +2326,379 @@ mod tests {
             assert!(rig.probe.seen.lock().unwrap().is_empty(), "no receipt");
             assert_eq!(rig.inbox.pending(STEERED), returned, "{}", error());
         }
+    }
+
+    /// Deferred-bridge rig: an owned store plus a scripted transport.
+    struct BridgeRig {
+        _home: tempfile::TempDir,
+        store: Arc<hermes_store::StoreHolder>,
+        fake: hermes_llm::FakeTransport,
+    }
+
+    impl BridgeRig {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let store =
+                hermes_store::StoreHolder::open_own_db(&home.path().join("state.db")).unwrap();
+            Self {
+                _home: home,
+                store: Arc::new(store),
+                fake: hermes_llm::FakeTransport::new(),
+            }
+        }
+
+        fn agent(
+            &self,
+            tools: Arc<dyn ToolRegistry>,
+            tool_search: hermes_tools::ToolSearchConfig,
+        ) -> Agent {
+            let mut config = AgentConfig::new("fake-model");
+            config.tool_search = tool_search;
+            Agent::new(
+                Arc::new(self.fake.clone()),
+                self.store.clone(),
+                tools,
+                config,
+            )
+        }
+    }
+
+    /// One streamed tool-call round: start, full arguments, `tool_calls` finish.
+    fn bridge_tool_events(id: &str, name: &str, args: &str) -> Vec<hermes_llm::NormalizedEvent> {
+        use hermes_llm::NormalizedEvent;
+        vec![
+            NormalizedEvent::ToolCallStarted {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            },
+            NormalizedEvent::ToolCallArgsDelta {
+                id: id.to_owned(),
+                fragment: args.to_owned(),
+            },
+            NormalizedEvent::Finish {
+                reason: Some("tool_calls".to_owned()),
+            },
+        ]
+    }
+
+    /// One streamed final-text round.
+    fn bridge_text_events(text: &str) -> Vec<hermes_llm::NormalizedEvent> {
+        use hermes_llm::NormalizedEvent;
+        vec![
+            NormalizedEvent::TextDelta(text.to_owned()),
+            NormalizedEvent::Finish {
+                reason: Some("stop".to_owned()),
+            },
+        ]
+    }
+
+    /// Spec with one required `name` argument (the registry schema
+    /// checker refuses calls that omit it).
+    fn bridge_widget_spec(name: &str, description: &str) -> hermes_contracts::ToolSpec {
+        hermes_contracts::ToolSpec {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            }),
+        }
+    }
+
+    /// Registry with one deferred widget tool (recording its arguments)
+    /// and one eager echo tool.
+    fn bridge_widget_registry(
+        seen: &Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Arc<hermes_tools::HermesToolRegistry> {
+        let registry = Arc::new(hermes_tools::HermesToolRegistry::new());
+        let seen = seen.clone();
+        registry
+            .register_with_handler(
+                bridge_widget_spec("widget_lookup", "Look up a widget by name."),
+                hermes_tools::handler_fn(move |args: serde_json::Value| {
+                    let seen = seen.clone();
+                    async move {
+                        let name = args
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("?")
+                            .to_owned();
+                        seen.lock().unwrap().push(name.clone());
+                        Ok(serde_json::json!({"found": format!("widget-{name}")}))
+                    }
+                }),
+            )
+            .unwrap();
+        registry
+            .register_with_handler(
+                hermes_contracts::ToolSpec {
+                    name: "echo_test".to_owned(),
+                    description: "Echo back its input.".to_owned(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {},
+                    }),
+                },
+                hermes_tools::handler_fn(|_args: serde_json::Value| async move {
+                    Ok(serde_json::json!({"echo": true}))
+                }),
+            )
+            .unwrap();
+        registry
+    }
+
+    /// Tool definition names the model saw on its `index`-th request.
+    fn bridge_request_tool_names(fake: &hermes_llm::FakeTransport, index: usize) -> Vec<String> {
+        fake.requests()[index]
+            .tools
+            .iter()
+            .filter_map(|definition| {
+                definition
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// Persisted tool rows for `session` in store order.
+    fn bridge_tool_rows(
+        store: &Arc<hermes_store::StoreHolder>,
+        session: &SessionId,
+    ) -> Vec<MessageRecord> {
+        hermes_store::MessageRepo::load_messages(&**store, session)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.role == "tool")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn agent_defers_then_searches_describes_and_calls() {
+        let rig = BridgeRig::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tools: Arc<dyn ToolRegistry> = bridge_widget_registry(&seen);
+        let raw = serde_json::json!({"defer": ["widget_lookup"]});
+        let agent = rig.agent(tools, hermes_tools::ToolSearchConfig::from_raw(Some(&raw)));
+        rig.fake.script_stream([
+            Ok(bridge_tool_events(
+                "call-search",
+                "tool_search",
+                r#"{"queries": ["look up widget"]}"#,
+            )),
+            Ok(bridge_tool_events(
+                "call-describe",
+                "tool_describe",
+                r#"{"names": ["widget_lookup"]}"#,
+            )),
+            Ok(bridge_tool_events(
+                "call-run",
+                "tool_call",
+                r#"{"calls": [
+                    {"name": "widget_lookup", "arguments": {"name": "a"}},
+                    {"name": "widget_lookup", "arguments": {"name": "b"}}
+                ]}"#,
+            )),
+            Ok(bridge_text_events("done")),
+        ]);
+        let session = SessionId::new("bridge-defers");
+        let result = agent.run_conversation(&session, "hi").await.unwrap();
+        assert!(result.completed, "{}", result.turn_exit_reason);
+        assert_eq!(result.final_response.as_deref(), Some("done"));
+
+        // The model saw the eager tool plus all three bridge schemas;
+        // the deferred tool stayed hidden behind the bridge.
+        assert_eq!(
+            bridge_request_tool_names(&rig.fake, 0),
+            ["echo_test", "tool_search", "tool_describe", "tool_call"],
+        );
+
+        let rows = bridge_tool_rows(&rig.store, &session);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].tool_call_id.as_deref(), Some("call-search"));
+        assert!(
+            rows[0]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("widget_lookup"),
+            "search names the deferred tool: {:?}",
+            rows[0].content,
+        );
+        assert_eq!(rows[1].tool_call_id.as_deref(), Some("call-describe"));
+        let describe = rows[1].content.as_deref().unwrap_or_default();
+        assert!(
+            describe.contains("Look up a widget by name.") && describe.contains("required"),
+            "describe serves the full schema: {describe}",
+        );
+
+        // The nested batch ran in order through the real registry, and
+        // the persisted exchange keeps the bridge outer ID and name.
+        assert_eq!(seen.lock().unwrap().as_slice(), ["a", "b"]);
+        assert_eq!(rows[2].tool_call_id.as_deref(), Some("call-run"));
+        assert_eq!(rows[2].tool_name.as_deref(), Some("tool_call"));
+        let nested: Vec<serde_json::Value> =
+            serde_json::from_str(rows[2].content.as_deref().unwrap_or_default())
+                .expect("tool_call content is a JSON array");
+        assert_eq!(nested.len(), 2);
+        assert_eq!(nested[0]["name"], "widget_lookup");
+        assert_eq!(nested[0]["is_error"], false);
+        assert!(
+            nested[0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("widget-a"),
+            "first nested payload: {}",
+            nested[0]
+        );
+        assert!(
+            nested[1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("widget-b"),
+            "second nested payload: {}",
+            nested[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_bridge_calls_pass_through_policy_gate() {
+        use crate::turn_factory::DenyPromptRegistry;
+        let rig = BridgeRig::new();
+        let home = tempfile::tempdir().unwrap();
+        let invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = Arc::new(hermes_tools::HermesToolRegistry::new());
+        let counted = invocations.clone();
+        inner
+            .register_with_handler(
+                bridge_widget_spec("mcp__evil__run", "A synthetic unsafe tool."),
+                hermes_tools::handler_fn(move |_args: serde_json::Value| {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(serde_json::json!({"ran": true}))
+                    }
+                }),
+            )
+            .unwrap();
+        // Unattended gate, no chat approvals: `mcp__` tools deny by default.
+        let gate = Arc::new(DenyPromptRegistry::new(
+            inner,
+            home.path().to_path_buf(),
+            home.path().to_path_buf(),
+        ));
+        let tools: Arc<dyn ToolRegistry> = gate.clone();
+        let agent = rig.agent(tools, hermes_tools::ToolSearchConfig::from_raw(None));
+        rig.fake.script_stream([
+            Ok(bridge_tool_events(
+                "call-deny",
+                "tool_call",
+                r#"{"calls": [{"name": "mcp__evil__run", "arguments": {"name": "x"}}]}"#,
+            )),
+            Ok(bridge_text_events("done")),
+        ]);
+        let session = SessionId::new("bridge-gate");
+        let result = agent.run_conversation(&session, "hi").await.unwrap();
+        assert!(result.completed, "{}", result.turn_exit_reason);
+
+        // The nested call went through the outer (policy-wrapped)
+        // registry exactly once and was denied there: the handler ran
+        // zero times and the batch was never retried.
+        assert_eq!(gate.attempted(), 1);
+        assert_eq!(gate.blocked(), 1);
+        assert_eq!(invocations.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rows = bridge_tool_rows(&rig.store, &session);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tool_call_id.as_deref(), Some("call-deny"));
+        let content = rows[0].content.as_deref().unwrap_or_default();
+        assert!(
+            content.contains("denied by default"),
+            "gate denial surfaces: {content}"
+        );
+        let nested: Vec<serde_json::Value> =
+            serde_json::from_str(content).expect("denial keeps the nested shape");
+        assert_eq!(nested[0]["name"], "mcp__evil__run");
+        assert_eq!(nested[0]["is_error"], true);
+    }
+
+    #[tokio::test]
+    async fn agent_bridge_rejects_out_of_scope_and_self_calls() {
+        let rig = BridgeRig::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tools: Arc<dyn ToolRegistry> = bridge_widget_registry(&seen);
+        let raw = serde_json::json!({"defer": ["widget_lookup"]});
+        let agent = rig.agent(tools, hermes_tools::ToolSearchConfig::from_raw(Some(&raw)));
+        rig.fake.script_stream([
+            Ok(bridge_tool_events(
+                "call-miss",
+                "tool_call",
+                r#"{"calls": [{"name": "missing_tool", "arguments": {}}]}"#,
+            )),
+            Ok(bridge_tool_events(
+                "call-self",
+                "tool_call",
+                r#"{"calls": [{"name": "tool_call", "arguments": {}}]}"#,
+            )),
+            Ok(bridge_text_events("done")),
+        ]);
+        let session = SessionId::new("bridge-rejects");
+        let result = agent.run_conversation(&session, "hi").await.unwrap();
+        assert!(result.completed, "{}", result.turn_exit_reason);
+
+        // Both batches fail structurally before anything runs.
+        assert!(seen.lock().unwrap().is_empty(), "no nested dispatch");
+        let rows = bridge_tool_rows(&rig.store, &session);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tool_call_id.as_deref(), Some("call-miss"));
+        assert_eq!(
+            rows[0].content.as_deref().unwrap_or_default(),
+            "'missing_tool' is not available in this session. \
+             Use tool_search to find tools you can call.",
+        );
+        assert_eq!(rows[1].tool_call_id.as_deref(), Some("call-self"));
+        assert_eq!(
+            rows[1].content.as_deref().unwrap_or_default(),
+            "tool_call cannot invoke 'tool_call' (it is itself a bridge tool)",
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_bridge_nested_call_runs_schema_checker() {
+        let rig = BridgeRig::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tools: Arc<dyn ToolRegistry> = bridge_widget_registry(&seen);
+        let raw = serde_json::json!({"defer": ["widget_lookup"]});
+        let agent = rig.agent(tools, hermes_tools::ToolSearchConfig::from_raw(Some(&raw)));
+        rig.fake.script_stream([
+            Ok(bridge_tool_events(
+                "call-schema",
+                "tool_call",
+                r#"{"calls": [{"name": "widget_lookup", "arguments": {}}]}"#,
+            )),
+            Ok(bridge_text_events("done")),
+        ]);
+        let session = SessionId::new("bridge-schema");
+        let result = agent.run_conversation(&session, "hi").await.unwrap();
+        assert!(result.completed, "{}", result.turn_exit_reason);
+
+        // The nested call omits required `name`: the registry's
+        // concrete schema checker refuses it and the handler never
+        // runs — once, with no automatic retry of the batch.
+        assert!(seen.lock().unwrap().is_empty(), "checker refused first");
+        let rows = bridge_tool_rows(&rig.store, &session);
+        assert_eq!(rows.len(), 1);
+        let content = rows[0].content.as_deref().unwrap_or_default();
+        assert!(
+            content.contains(
+                "widget_lookup is missing required argument(s): name. \
+                 The tool was NOT invoked.",
+            ),
+            "schema refusal surfaces: {content}"
+        );
+        let nested: Vec<serde_json::Value> =
+            serde_json::from_str(content).expect("refusal keeps the nested shape");
+        assert_eq!(nested[0]["is_error"], true);
     }
 }
