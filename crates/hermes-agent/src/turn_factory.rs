@@ -142,6 +142,25 @@ fn connector_gateway_grant(
         .map(Arc::new)
 }
 
+/// The per-call hosted scope recheck (plan 08 C3, reused by C4):
+/// profile config is re-read from `home` and the token re-read
+/// from the captured secret view, so either flipping off
+/// mid-session refuses the next hosted call — search, describe
+/// and execute legs alike.
+fn connector_scope_at(
+    home: &Path,
+    secrets: Option<&ProfileSecrets>,
+) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let home = home.to_path_buf();
+    let secrets = secrets.cloned();
+    Arc::new(move || {
+        connectors_enabled_at(&home)
+            && secrets.as_ref().is_some_and(|secs| {
+                secret_nonempty(Some(secs), "TOOL_GATEWAY_USER_TOKEN").is_some()
+            })
+    })
+}
+
 /// `cron.catch_up_missed` from one home's `config.yaml` (nested
 /// `cron:` map or flat dotted key; bool only). `None` = unset, so
 /// callers keep the Python default (`true`); a per-job `catch_up`
@@ -6361,8 +6380,6 @@ fn build_core_tool_registry_with_grant(
     if connectors_enabled_at(profile_home) {
         let gateway =
             secrets.and_then(|secs| connector_gateway_grant(secs, http_transport.clone()));
-        let home = profile_home.to_path_buf();
-        let scope_secrets = secrets.cloned();
         let backend = Arc::new(mcp_connections::ProfileMcpBackend::new(
             profile_home.to_path_buf(),
             secrets.cloned(),
@@ -6372,12 +6389,7 @@ fn build_core_tool_registry_with_grant(
         registry
             .register_manage_connections_with_mcp(
                 gateway,
-                Arc::new(move || {
-                    connectors_enabled_at(&home)
-                        && scope_secrets.as_ref().is_some_and(|secs| {
-                            secret_nonempty(Some(secs), "TOOL_GATEWAY_USER_TOKEN").is_some()
-                        })
-                }),
+                connector_scope_at(profile_home, secrets),
                 backend,
             )
             .map_err(|e| e.to_string())?;
@@ -9236,6 +9248,25 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     }
     if let Some(steer) = steer {
         agent = agent.with_steer_inbox(steer);
+    }
+    // Hosted connector tools (plan 08 C4): with a live profile
+    // gateway grant, search/describe discover remote tools into
+    // this turn's concrete registry and execute them through the
+    // gate wrapper above. The data-use policy fails closed: no
+    // Rust provider projection asserts connector requirements
+    // yet, so any result naming one withholds its payload.
+    if connectors_enabled_at(profile_home) {
+        let http: Arc<dyn hermes_media::HttpTransport> =
+            Arc::new(hermes_media::ReqwestTransport::new());
+        if let Some(gateway) = connector_gateway_grant(secrets, http) {
+            let policy: crate::agent::ConnectorDataUsePolicyFn = Arc::new(|_| false);
+            agent = agent.with_connectors(
+                gateway,
+                connector_scope_at(profile_home, Some(secrets)),
+                policy,
+                core.clone(),
+            );
+        }
     }
     let result = agent
         .run_conversation_with_images(

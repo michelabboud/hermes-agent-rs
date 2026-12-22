@@ -35,6 +35,49 @@ const CONNECTION_STATUSES: [&str; 6] = [
 ];
 /// Mint result states (upstream `ConnectorConnectionResult.status`).
 const MINT_STATUSES: [&str; 3] = ["active", "initiated", "failed"];
+/// Search timeout (upstream `SEARCH_TIMEOUT_SECONDS`): search sits
+/// on every enabled tool-search path and must degrade promptly.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Schemas timeout (upstream `SCHEMAS_TIMEOUT_SECONDS`).
+const SCHEMAS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Execute timeout (upstream `EXECUTE_TIMEOUT_SECONDS`).
+const EXECUTE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Single-call execute failure codes and their families (upstream
+/// `EXECUTE_ERROR_CODES` in `gateway/wire.py`): `(code, family)`.
+const EXECUTE_ERROR_CODES: [(&str, &str); 12] = [
+    ("TOOL_NOT_ALLOWED", "product"),
+    ("CONNECTION_REQUIRED", "product"),
+    ("CONNECTION_EXPIRED", "product"),
+    ("ALIAS_REQUIRED", "product"),
+    ("ALIAS_UNKNOWN", "product"),
+    ("INVALID_ARGUMENTS", "product"),
+    ("TOOL_NOT_FOUND", "product"),
+    ("PROVIDER_ERROR", "backend"),
+    ("PROVIDER_RATE_LIMITED", "backend"),
+    ("PROVIDER_TIMEOUT", "backend"),
+    ("POLICY_UNAVAILABLE", "backend"),
+    ("GATEWAY_ERROR", "backend"),
+];
+
+/// One failed connector execute call, as the model-facing error
+/// object the bridge renders (upstream's per-entry `error` dict):
+/// `{"code", "message", "family", ...}` with the gateway's
+/// connector, connect URL, connection id, hint and account-choice
+/// details preserved when sent. Route-level failures (transport,
+/// redirect, unparseable or unrecognized bodies) collapse to a
+/// status-only `PROVIDER_ERROR` payload — never body bytes.
+#[derive(Debug)]
+pub(crate) struct ConnectorExecuteError {
+    pub(crate) payload: Value,
+}
+
+impl ConnectorExecuteError {
+    fn route(message: String) -> Self {
+        Self {
+            payload: json!({"code": "PROVIDER_ERROR", "message": message}),
+        }
+    }
+}
 
 /// Wire client for the hosted connector gateway and portal.
 ///
@@ -96,7 +139,14 @@ impl ConnectorGateway {
                 path.push_str(&percent_encode(cursor));
             }
             let response = self
-                .send_raw("GET", &self.gateway_origin, &path, None, "connector list")
+                .send_raw(
+                    "GET",
+                    &self.gateway_origin,
+                    &path,
+                    None,
+                    self.timeout(),
+                    "connector list",
+                )
                 .await?;
             let raw = Self::check_ok(&response, "connector list")?;
             let page = Self::parse_object(raw, "connector list")?;
@@ -135,6 +185,7 @@ impl ConnectorGateway {
                 &self.portal_origin,
                 "api/v1/connectors/accounts",
                 None,
+                self.timeout(),
                 "portal accounts",
             )
             .await?;
@@ -193,6 +244,7 @@ impl ConnectorGateway {
                 &self.gateway_origin,
                 "v1/connectors/connections",
                 Some(body),
+                self.timeout(),
                 "connector connections",
             )
             .await?;
@@ -223,6 +275,7 @@ impl ConnectorGateway {
                 &self.portal_origin,
                 &path,
                 Some(json!({"alias": alias})),
+                self.timeout(),
                 "portal rename",
             )
             .await?;
@@ -246,6 +299,131 @@ impl ConnectorGateway {
         let account = Self::parse_object(raw, "portal rename")?;
         validate_account(&account, "portal rename")?;
         Ok(account)
+    }
+
+    /// Search hosted connector tools for `queries`, one use case
+    /// each (upstream `ConnectorClient.search`): POSTs
+    /// `v1/connectors/search` with `{"queries":[{"useCase": ...}]}`.
+    /// Result groups correlate by array position, never by the
+    /// wire `index`. Never retried: search sits on the tool-search
+    /// path and degrades to local-only results.
+    pub async fn search(&self, queries: &[String]) -> Result<Value, String> {
+        let body = json!({
+            "queries": queries
+                .iter()
+                .map(|query| json!({"useCase": query}))
+                .collect::<Vec<_>>(),
+        });
+        let response = self
+            .send_raw(
+                "POST",
+                &self.gateway_origin,
+                "v1/connectors/search",
+                Some(body),
+                self.timeout_for(SEARCH_TIMEOUT),
+                "connector search",
+            )
+            .await?;
+        let raw = Self::check_ok(&response, "connector search")?;
+        let envelope = Self::parse_object(raw, "connector search")?;
+        validate_search_envelope(&envelope)?;
+        Ok(envelope)
+    }
+
+    /// Fetch schemas for vendor tool slugs (upstream
+    /// `ConnectorClient.schemas`): POSTs `v1/connectors/schemas`
+    /// with `{"tools": [...]}` and returns the validated envelope
+    /// (`schemas`, `notFound`, `suggestions`).
+    pub async fn schemas(&self, tools: &[String]) -> Result<Value, String> {
+        let body = json!({"tools": tools});
+        let response = self
+            .send_raw(
+                "POST",
+                &self.gateway_origin,
+                "v1/connectors/schemas",
+                Some(body),
+                self.timeout_for(SCHEMAS_TIMEOUT),
+                "connector schemas",
+            )
+            .await?;
+        let raw = Self::check_ok(&response, "connector schemas")?;
+        let envelope = Self::parse_object(raw, "connector schemas")?;
+        validate_schemas_envelope(&envelope)?;
+        Ok(envelope)
+    }
+
+    /// Execute one hosted connector tool call (upstream's
+    /// single-call form): POSTs `v1/connectors/execute` with
+    /// `{"call":{"connector","tool","arguments"}}` — the envelope
+    /// never carries an `account` field (the model picks an
+    /// account with the `connector_alias` argument, which the
+    /// gateway strips and resolves). A 2xx answer returns the
+    /// normalized result (`connector`, `tool`, `data`, optional
+    /// `account` and `dataUse.requires`); a recognized per-call
+    /// failure keeps its gateway code and fields in
+    /// [`ConnectorExecuteError`]. Never retried: the call may
+    /// already have run vendor-side.
+    pub(crate) async fn execute(
+        &self,
+        connector: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, ConnectorExecuteError> {
+        if connector.is_empty() || tool.is_empty() {
+            return Err(ConnectorExecuteError::route(
+                "connector execute needs a connector and tool".to_string(),
+            ));
+        }
+        if !arguments.is_object() {
+            return Err(ConnectorExecuteError {
+                payload: json!({
+                    "code": "INVALID_ARGUMENTS",
+                    "message": "connector execute arguments must be an object",
+                }),
+            });
+        }
+        let body = json!({
+            "call": {"connector": connector, "tool": tool, "arguments": arguments},
+        });
+        let response = self
+            .send_raw(
+                "POST",
+                &self.gateway_origin,
+                "v1/connectors/execute",
+                Some(body),
+                self.timeout_for(EXECUTE_TIMEOUT),
+                "connector execute",
+            )
+            .await
+            .map_err(ConnectorExecuteError::route)?;
+        let status = response.status;
+        if (200..300).contains(&status) {
+            let envelope = Self::parse_object(&response.body, "connector execute")
+                .map_err(ConnectorExecuteError::route)?;
+            let result = envelope.get("result").filter(|value| value.is_object());
+            let Some(result) = result else {
+                return Err(ConnectorExecuteError::route(
+                    "connector execute returned no result object".to_string(),
+                ));
+            };
+            return normalize_execute_result(result).map_err(ConnectorExecuteError::route);
+        }
+        if (300..400).contains(&status) {
+            return Err(ConnectorExecuteError::route(format!(
+                "connector execute refused redirect with HTTP {status}"
+            )));
+        }
+        Err(execute_failure(status, &response.body))
+    }
+
+    #[cfg(test)]
+    fn timeout_for(&self, _default: Duration) -> Duration {
+        self.request_timeout
+    }
+
+    #[cfg(not(test))]
+    fn timeout_for(&self, default: Duration) -> Duration {
+        default
     }
 
     #[cfg(test)]
@@ -275,6 +453,7 @@ impl ConnectorGateway {
         origin: &str,
         path: &str,
         body: Option<Value>,
+        timeout: Duration,
         what: &str,
     ) -> Result<HttpResponse, String> {
         let url = join_origin(origin, path);
@@ -289,11 +468,8 @@ impl ConnectorGateway {
             headers: self.auth_headers(body.is_some()),
             body: body.map_or(HttpBody::Empty, HttpBody::Json),
         };
-        match tokio::time::timeout(
-            self.timeout(),
-            self.http.execute_limited(&request, MAX_BODY_BYTES),
-        )
-        .await
+        match tokio::time::timeout(timeout, self.http.execute_limited(&request, MAX_BODY_BYTES))
+            .await
         {
             Err(_) => Err(format!("{what} timed out")),
             Ok(Err(_)) => Err(format!("{what} failed: transport error")),
@@ -457,6 +633,237 @@ fn percent_encode(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `value` is an array of strings (absent is handled by
+/// the caller).
+fn is_string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+/// Validate the search envelope shapes the bridge consumes:
+/// result groups with string tool lists, the schema map, the
+/// connections array and next steps. Added gateway fields are
+/// tolerated; the wire `index` is never read (correlation is by
+/// array position).
+fn validate_search_envelope(envelope: &Value) -> Result<(), String> {
+    let invalid = |detail: &str| format!("invalid connector search response: {detail}");
+    if let Some(results) = envelope.get("results") {
+        let groups = results
+            .as_array()
+            .ok_or_else(|| invalid("results is not an array"))?;
+        for group in groups {
+            let group = group
+                .as_object()
+                .ok_or_else(|| invalid("a result is not an object"))?;
+            for key in [
+                "tools",
+                "relatedTools",
+                "connectors",
+                "planSteps",
+                "pitfalls",
+            ] {
+                if let Some(list) = group.get(key)
+                    && !is_string_array(list)
+                {
+                    return Err(invalid(&format!(
+                        "result field {key:?} is not a string array"
+                    )));
+                }
+            }
+            if let Some(use_case) = group.get("useCase")
+                && !use_case.is_string()
+            {
+                return Err(invalid("result useCase is not a string"));
+            }
+        }
+    }
+    if let Some(schemas) = envelope.get("schemas") {
+        validate_schema_map(schemas, &invalid)?;
+    }
+    if let Some(connections) = envelope.get("connections")
+        && !connections.is_array()
+    {
+        return Err(invalid("connections is not an array"));
+    }
+    if let Some(steps) = envelope.get("nextSteps")
+        && !is_string_array(steps)
+    {
+        return Err(invalid("nextSteps is not a string array"));
+    }
+    Ok(())
+}
+
+/// Validate the schemas envelope: the schema map, the not-found
+/// list and the suggestion lists, when present.
+fn validate_schemas_envelope(envelope: &Value) -> Result<(), String> {
+    let invalid = |detail: &str| format!("invalid connector schemas response: {detail}");
+    if let Some(schemas) = envelope.get("schemas") {
+        validate_schema_map(schemas, &invalid)?;
+    }
+    if let Some(not_found) = envelope.get("notFound")
+        && !is_string_array(not_found)
+    {
+        return Err(invalid("notFound is not a string array"));
+    }
+    if let Some(suggestions) = envelope.get("suggestions")
+        && !suggestions.is_object()
+    {
+        return Err(invalid("suggestions is not an object"));
+    }
+    Ok(())
+}
+
+/// Validate a `slug -> schema` map: every value is an object and
+/// its `connector`/`tool` fields, when present, are strings. The
+/// bridge admits entries by its own exact validation on top.
+fn validate_schema_map(schemas: &Value, invalid: &dyn Fn(&str) -> String) -> Result<(), String> {
+    let map = schemas
+        .as_object()
+        .ok_or_else(|| invalid("schemas is not an object"))?;
+    for schema in map.values() {
+        let Some(schema) = schema.as_object() else {
+            return Err(invalid("a schema is not an object"));
+        };
+        for key in ["connector", "tool"] {
+            if let Some(field) = schema.get(key)
+                && !field.is_string()
+            {
+                return Err(invalid(&format!("schema field {key:?} is not a string")));
+            }
+        }
+        if let Some(input) = schema.get("inputSchema")
+            && !input.is_object()
+        {
+            return Err(invalid("schema inputSchema is not an object"));
+        }
+    }
+    Ok(())
+}
+
+/// Normalize one execute result (upstream
+/// `ConnectorExecuteSingleResult`): connector/tool strings, the
+/// data payload verbatim, the optional account alias, and the
+/// optional data-use requirements as plain strings — unknown
+/// requirement names pass through for the bridge's policy check
+/// to refuse.
+fn normalize_execute_result(result: &Value) -> Result<Value, String> {
+    let invalid = |detail: &str| format!("invalid connector execute response: {detail}");
+    let text_field = |key: &str| -> Result<String, String> {
+        match result.get(key) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(text)) => Ok(text.clone()),
+            Some(_) => Err(invalid(&format!("result {key:?} is not a string"))),
+        }
+    };
+    let connector = text_field("connector")?;
+    let tool = text_field("tool")?;
+    let mut normalized = json!({
+        "connector": connector,
+        "tool": tool,
+        "data": result.get("data").cloned().unwrap_or(Value::Null),
+    });
+    match result.get("account") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(account)) if !account.is_empty() => {
+            normalized["account"] = json!(account);
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => return Err(invalid("result account is not a string")),
+    }
+    if let Some(data_use) = result.get("dataUse")
+        && !data_use.is_null()
+    {
+        let requires = data_use
+            .get("requires")
+            .filter(|value| is_string_array(value))
+            .ok_or_else(|| invalid("result dataUse.requires is not a string array"))?;
+        normalized["dataUse"] = json!({"requires": requires});
+    }
+    Ok(normalized)
+}
+
+/// Build the per-call failure for a non-2xx execute answer
+/// (upstream `_call_failure` plus `_error_dict`): a flat body
+/// whose `code` the gateway classified (by `family` or by the
+/// wire table) is that call's error entry; anything else is a
+/// route failure and stays status-only.
+fn execute_failure(status: u16, body: &[u8]) -> ConnectorExecuteError {
+    let route = |detail: String| ConnectorExecuteError::route(detail);
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            return route(format!("connector execute failed with HTTP {status}"));
+        }
+    };
+    let Some(obj) = parsed.as_object() else {
+        return route(format!("connector execute failed with HTTP {status}"));
+    };
+    let Some(code) = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+    else {
+        return route(format!("connector execute failed with HTTP {status}"));
+    };
+    let sent_family = obj.get("family").and_then(Value::as_str);
+    let table_family = EXECUTE_ERROR_CODES
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, family)| *family);
+    let family = match sent_family {
+        Some(family @ ("product" | "backend")) => family,
+        _ => match table_family {
+            Some(family) => family,
+            None => {
+                return route(format!("connector execute failed with HTTP {status}"));
+            }
+        },
+    };
+    let message = obj
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .unwrap_or("The connector gateway reported an error.");
+    let mut payload = json!({
+        "code": code,
+        "message": message,
+        "family": family,
+    });
+    for (wire_key, out_key) in [
+        ("connector", "connector"),
+        ("connectUrl", "connectUrl"),
+        ("connectionId", "connectionId"),
+        ("hint", "hint"),
+    ] {
+        if let Some(text) = obj
+            .get(wire_key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            payload[out_key] = json!(text);
+        }
+    }
+    // Account-choice details ride only for the two alias codes
+    // they are defined for (upstream wire pairing rule).
+    if matches!(code, "ALIAS_REQUIRED" | "ALIAS_UNKNOWN")
+        && let Some(details) = obj.get("details").filter(|value| value.is_object())
+        && details.get("kind").and_then(Value::as_str) == Some("account_choice")
+        && let Some(accounts) = details
+            .get("accounts")
+            .filter(|value| is_string_array(value))
+        && accounts.as_array().is_some_and(|items| {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|text| !text.is_empty()))
+        })
+    {
+        payload["details"] = json!({"kind": "account_choice", "accounts": accounts});
+    }
+    ConnectorExecuteError { payload }
 }
 
 /// Validate one list item: a connector slug is required, and a
@@ -1073,5 +1480,154 @@ mod tests {
         let err = gateway.accounts().await.expect_err("html must fail");
         assert!(err.contains("not JSON"), "{err}");
         assert!(!err.contains("nope"), "payload bytes leaked: {err}");
+    }
+
+    #[tokio::test]
+    async fn connector_search_schemas_and_execute_wire() {
+        // Search posts useCase queries and returns the envelope.
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            200,
+            json!({
+                "results": [{"index": 0, "useCase": "gmail send email", "tools": ["GMAIL_SEND_EMAIL"]}],
+                "schemas": {"GMAIL_SEND_EMAIL": {"connector": "gmail", "tool": "GMAIL_SEND_EMAIL"}},
+                "connections": [{"connector": "gmail", "connected": true}],
+                "nextSteps": ["call the tool"],
+            }),
+        )]);
+        let gateway = gateway_with(fake.clone());
+        let hits = gateway
+            .search(&["gmail send email".to_string()])
+            .await
+            .expect("search returns the envelope");
+        assert_eq!(hits["results"][0]["tools"], json!(["GMAIL_SEND_EMAIL"]));
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "https://gateway.example.test/v1/connectors/search"
+        );
+        assert_eq!(
+            json_body_of(&requests[0]),
+            &json!({"queries": [{"useCase": "gmail send email"}]})
+        );
+        assert_eq!(
+            auth_of(&requests[0]),
+            Some(format!("Bearer {}", "test-bearer").as_str())
+        );
+
+        // Schemas posts the requested vendor slugs verbatim.
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            200,
+            json!({
+                "schemas": {"GMAIL_SEND_EMAIL": {"connector": "gmail", "tool": "GMAIL_SEND_EMAIL"}},
+                "notFound": [],
+                "suggestions": {},
+            }),
+        )]);
+        let gateway = gateway_with(fake.clone());
+        gateway
+            .schemas(&["GMAIL_SEND_EMAIL".to_string()])
+            .await
+            .expect("schemas returns the envelope");
+        let requests = fake.requests();
+        assert_eq!(
+            requests[0].url,
+            "https://gateway.example.test/v1/connectors/schemas"
+        );
+        assert_eq!(
+            json_body_of(&requests[0]),
+            &json!({"tools": ["GMAIL_SEND_EMAIL"]})
+        );
+
+        // Execute posts the single-call envelope — never an
+        // `account` field — and returns the normalized result,
+        // dataUse requirements included.
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            200,
+            json!({"result": {
+                "connector": "gmail",
+                "tool": "GMAIL_SEND_EMAIL",
+                "data": {"id": 1},
+                "account": "work",
+                "dataUse": {"requires": ["no_training"]},
+            }}),
+        )]);
+        let gateway = gateway_with(fake.clone());
+        let result = gateway
+            .execute("gmail", "GMAIL_SEND_EMAIL", json!({"to": "a@b.c"}))
+            .await
+            .expect("execute returns the result");
+        assert_eq!(result["data"], json!({"id": 1}));
+        assert_eq!(result["account"], json!("work"));
+        assert_eq!(result["dataUse"]["requires"], json!(["no_training"]));
+        let requests = fake.requests();
+        assert_eq!(
+            requests[0].url,
+            "https://gateway.example.test/v1/connectors/execute"
+        );
+        let sent = json_body_of(&requests[0]);
+        assert_eq!(sent["call"]["connector"], json!("gmail"));
+        assert_eq!(sent["call"]["tool"], json!("GMAIL_SEND_EMAIL"));
+        assert_eq!(sent["call"]["arguments"], json!({"to": "a@b.c"}));
+        assert!(
+            sent["call"].get("account").is_none(),
+            "envelope account: {sent}"
+        );
+
+        // A per-call failure keeps its gateway code and link.
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            409,
+            json!({
+                "code": "CONNECTION_REQUIRED",
+                "message": "Connect Gmail first.",
+                "connector": "gmail",
+                "connectUrl": "https://example.test/connect",
+                "family": "product",
+            }),
+        )]);
+        let gateway = gateway_with(fake.clone());
+        let err = gateway
+            .execute("gmail", "GMAIL_SEND_EMAIL", json!({}))
+            .await
+            .expect_err("409 execute must fail per-call");
+        assert_eq!(err.payload["code"], json!("CONNECTION_REQUIRED"));
+        assert_eq!(
+            err.payload["connectUrl"],
+            json!("https://example.test/connect")
+        );
+        assert_eq!(err.payload["family"], json!("product"));
+
+        // The family falls back to the wire table when the
+        // gateway sends none.
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            404,
+            json!({"code": "TOOL_NOT_FOUND", "message": "gone"}),
+        )]);
+        let gateway = gateway_with(fake.clone());
+        let err = gateway
+            .execute("gmail", "GMAIL_SEND_EMAIL", json!({}))
+            .await
+            .expect_err("404 execute must fail per-call");
+        assert_eq!(err.payload["code"], json!("TOOL_NOT_FOUND"));
+        assert_eq!(err.payload["family"], json!("product"));
+
+        // A route failure stays status-only: no body bytes leak.
+        let fake = FakeHttp::new(vec![Ok(HttpResponse {
+            status: 500,
+            headers: Vec::new(),
+            body: b"<html>secret-body</html>".to_vec(),
+        })]);
+        let gateway = gateway_with(fake.clone());
+        let err = gateway
+            .execute("gmail", "GMAIL_SEND_EMAIL", json!({}))
+            .await
+            .expect_err("500 execute must fail");
+        assert_eq!(err.payload["code"], json!("PROVIDER_ERROR"));
+        assert!(
+            !err.payload.to_string().contains("secret-body"),
+            "response body leaked: {}",
+            err.payload
+        );
+        assert_eq!(fake.requests().len(), 1);
     }
 }

@@ -475,6 +475,23 @@ fn preview_text(text: &str) -> String {
     text.chars().take(160).collect()
 }
 
+/// Hosted connector grant installed for one turn (plan 08 C4):
+/// the profile's gateway, its per-call scope recheck, the
+/// data-use policy predicate, and the concrete scoped registry
+/// admitted remote tools register into mid-turn. Absent means no
+/// connector HTTP ever happens.
+struct ConnectorGrant {
+    gateway: Arc<hermes_tools::ConnectorGateway>,
+    scope: Arc<dyn Fn() -> bool + Send + Sync>,
+    policy: ConnectorDataUsePolicyFn,
+    registry: Arc<hermes_tools::HermesToolRegistry>,
+}
+
+/// Provider data-use assertion for connector results (the same
+/// shape as `hermes_tools`' bridge policy): `true` for a
+/// requirement list means the provider guarantees every entry.
+pub(crate) type ConnectorDataUsePolicyFn = Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
+
 /// Conversation agent: one turn loop over frozen transport/session/tool ports.
 pub struct Agent {
     transport: Arc<dyn Transport>,
@@ -488,6 +505,7 @@ pub struct Agent {
     partial_transport: Option<Arc<dyn PartialStreamTransport>>,
     observer: Option<Arc<dyn TurnObserver>>,
     steer_inbox: Option<Arc<SteerInbox>>,
+    connectors: Option<ConnectorGrant>,
 }
 
 impl Agent {
@@ -511,6 +529,7 @@ impl Agent {
             partial_transport: None,
             observer: None,
             steer_inbox: None,
+            connectors: None,
         }
     }
 
@@ -567,6 +586,31 @@ impl Agent {
     /// the same inbox while the child runs.
     pub fn with_steer_inbox(mut self, inbox: Arc<SteerInbox>) -> Self {
         self.steer_inbox = Some(inbox);
+        self
+    }
+
+    /// Builder: install this turn's hosted connector grant
+    /// (default: none — `tool_search`/`tool_describe` stay
+    /// local-only and no connector HTTP happens). `registry` is
+    /// the concrete scoped registry behind `self.tools`: tools
+    /// admitted by search/describe register there, so the next
+    /// iteration's assembly picks them up behind the bridge and
+    /// nested calls still dispatch through the same `self.tools`
+    /// policy wrapper. `policy` asserts data-use requirements a
+    /// connector result may carry into the transcript.
+    pub fn with_connectors(
+        mut self,
+        gateway: Arc<hermes_tools::ConnectorGateway>,
+        scope: Arc<dyn Fn() -> bool + Send + Sync>,
+        policy: ConnectorDataUsePolicyFn,
+        registry: Arc<hermes_tools::HermesToolRegistry>,
+    ) -> Self {
+        self.connectors = Some(ConnectorGrant {
+            gateway,
+            scope,
+            policy,
+            registry,
+        });
         self
     }
 
@@ -843,12 +887,26 @@ impl Agent {
                     })
                 })
                 .collect();
-            let (tools_for_api, deferred_catalog) = hermes_tools::assemble_deferred(
-                &scoped_definitions,
-                &self.config.tool_search,
-                None,
-            );
-            let bridge_active = !deferred_catalog.is_empty();
+            // Connections are granted for assembly when this
+            // turn carries a connector grant and the scoped
+            // registry offers `manage_connections` (upstream
+            // `connections_in_scope`); the grant scope itself is
+            // rechecked per leg call, never here.
+            let connectors_granted = self.connectors.is_some()
+                && scoped_definitions.iter().any(|definition| {
+                    definition
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("manage_connections")
+                });
+            let (tools_for_api, deferred_catalog, bridge_active) =
+                hermes_tools::HermesToolRegistry::assemble_turn_catalog(
+                    &scoped_definitions,
+                    &self.config.tool_search,
+                    None,
+                    connectors_granted,
+                );
 
             // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
@@ -1383,20 +1441,64 @@ impl Agent {
             };
         }
         if bridge_active
-            && let Some(outcome) = hermes_tools::read_tool_bridge(
+            && matches!(
+                call.name.as_str(),
+                hermes_tools::TOOL_SEARCH_NAME | hermes_tools::TOOL_DESCRIBE_NAME
+            )
+        {
+            // With a connector grant installed, the read legs run
+            // against the concrete scoped registry: admitted
+            // remote tools register there mid-turn, local hits
+            // survive leg failures, and a lapsed scope makes zero
+            // connector HTTP. Without a grant the local scoped
+            // snapshot answers exactly as before.
+            if let Some(grant) = &self.connectors {
+                let outcome = if call.name == hermes_tools::TOOL_SEARCH_NAME {
+                    grant
+                        .registry
+                        .dispatch_tool_search_with_connectors(
+                            &call.arguments,
+                            scoped,
+                            &self.config.tool_search,
+                            Some(&grant.gateway),
+                            Some(&grant.scope),
+                            Some(&grant.policy),
+                        )
+                        .await
+                } else {
+                    grant
+                        .registry
+                        .dispatch_tool_describe_with_connectors(
+                            &call.arguments,
+                            scoped,
+                            Some(&grant.gateway),
+                            Some(&grant.scope),
+                            Some(&grant.policy),
+                        )
+                        .await
+                };
+                return match outcome {
+                    Ok(payload) => {
+                        let is_error = hermes_tools::tool_result_is_error(&payload);
+                        (value_to_content(&payload), is_error)
+                    }
+                    Err(message) => (message, true),
+                };
+            }
+            if let Some(outcome) = hermes_tools::read_tool_bridge(
                 &call.name,
                 &call.arguments,
                 scoped,
                 &self.config.tool_search,
-            )
-        {
-            return match outcome {
-                Ok(payload) => {
-                    let is_error = hermes_tools::tool_result_is_error(&payload);
-                    (value_to_content(&payload), is_error)
-                }
-                Err(message) => (message, true),
-            };
+            ) {
+                return match outcome {
+                    Ok(payload) => {
+                        let is_error = hermes_tools::tool_result_is_error(&payload);
+                        (value_to_content(&payload), is_error)
+                    }
+                    Err(message) => (message, true),
+                };
+            }
         }
         match self
             .tools
@@ -2782,5 +2884,166 @@ mod tests {
         let nested: Vec<serde_json::Value> =
             serde_json::from_str(content).expect("refusal keeps the nested shape");
         assert_eq!(nested[0]["is_error"], true);
+    }
+
+    /// Recording fake gateway transport with queued answers.
+    struct ConnectorFakeHttp {
+        requests: std::sync::Mutex<Vec<hermes_media::HttpRequest>>,
+        queued: std::sync::Mutex<
+            std::collections::VecDeque<
+                Result<hermes_media::HttpResponse, hermes_media::MediaError>,
+            >,
+        >,
+    }
+
+    impl ConnectorFakeHttp {
+        fn new(
+            queued: Vec<Result<hermes_media::HttpResponse, hermes_media::MediaError>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+                queued: std::sync::Mutex::new(queued.into()),
+            })
+        }
+
+        fn ok(
+            status: u16,
+            body: serde_json::Value,
+        ) -> Result<hermes_media::HttpResponse, hermes_media::MediaError> {
+            Ok(hermes_media::HttpResponse {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+
+        fn requests(&self) -> Vec<hermes_media::HttpRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl hermes_media::HttpTransport for ConnectorFakeHttp {
+        async fn execute(
+            &self,
+            req: &hermes_media::HttpRequest,
+        ) -> hermes_media::Result<hermes_media::HttpResponse> {
+            self.requests.lock().unwrap().push(req.clone());
+            self.queued.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Err(hermes_media::MediaError::Transport {
+                    provider: "fake-http".into(),
+                    detail: "no queued response".into(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_scope_blocks_names_from_other_turns() {
+        let rig = BridgeRig::new();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let concrete = bridge_widget_registry(&seen);
+        let tools: Arc<dyn ToolRegistry> = concrete.clone();
+        let raw = serde_json::json!({"defer": ["widget_lookup"]});
+        // The grant holds for the search leg (first check) and is
+        // gone by the execute leg (second check): a name admitted
+        // under an earlier scope state must not execute.
+        let scope_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let scope: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let scope_calls = scope_calls.clone();
+            Arc::new(move || scope_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+        };
+        let policy: ConnectorDataUsePolicyFn = Arc::new(|_| false);
+        let gateway_fake = ConnectorFakeHttp::new(vec![ConnectorFakeHttp::ok(
+            200,
+            serde_json::json!({
+                "results": [
+                    {"index": 0, "useCase": "gmail send email", "tools": ["GMAIL_SEND_EMAIL"]},
+                ],
+                "schemas": {
+                    "GMAIL_SEND_EMAIL": {
+                        "connector": "gmail", "tool": "GMAIL_SEND_EMAIL",
+                        "description": "Send an email message.",
+                        "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}, "required": ["to"]},
+                    },
+                },
+                "connections": [],
+                "nextSteps": [],
+            }),
+        )]);
+        let gateway = Arc::new(
+            hermes_tools::ConnectorGateway::new(
+                gateway_fake.clone(),
+                "https://gateway.example.test".to_string(),
+                "https://portal.example.test".to_string(),
+                "test-bearer".to_string(),
+            )
+            .expect("test origins parse"),
+        );
+        let agent = rig
+            .agent(tools, hermes_tools::ToolSearchConfig::from_raw(Some(&raw)))
+            .with_connectors(gateway, scope, policy, concrete.clone());
+        rig.fake.script_stream([
+            // Before any search, the name is absent from this
+            // turn's scope: rejected with zero connector HTTP.
+            Ok(bridge_tool_events(
+                "call-early",
+                "tool_call",
+                r#"{"calls": [{"name": "connectors__gmail__SEND_EMAIL", "arguments": {"to": "a@b.c"}}]}"#,
+            )),
+            Ok(bridge_tool_events(
+                "call-search",
+                "tool_search",
+                r#"{"queries": ["gmail send email"]}"#,
+            )),
+            // After discovery the name is in scope, but the grant
+            // has lapsed: the handler refuses before any execute.
+            Ok(bridge_tool_events(
+                "call-run",
+                "tool_call",
+                r#"{"calls": [{"name": "connectors__gmail__SEND_EMAIL", "arguments": {"to": "a@b.c"}}]}"#,
+            )),
+            Ok(bridge_text_events("done")),
+        ]);
+        let session = SessionId::new("connector-scope");
+        let result = agent.run_conversation(&session, "hi").await.unwrap();
+        assert!(result.completed, "{}", result.turn_exit_reason);
+
+        let rows = bridge_tool_rows(&rig.store, &session);
+        assert_eq!(rows.len(), 3);
+        let early = rows[0].content.as_deref().unwrap_or_default();
+        assert!(
+            early.contains("'connectors__gmail__SEND_EMAIL' is not available in this session."),
+            "absent name refused by scope: {early}"
+        );
+        let searched = rows[1].content.as_deref().unwrap_or_default();
+        assert!(
+            searched.contains("connectors__gmail__SEND_EMAIL"),
+            "search admits the remote name: {searched}"
+        );
+        let refused = rows[2].content.as_deref().unwrap_or_default();
+        assert!(
+            refused.contains("Connectors are not available in this session."),
+            "lapsed grant refuses execute: {refused}"
+        );
+
+        // Exactly one connector request happened — the search.
+        // The absent-name call and the lapsed-grant call made none.
+        let requests = gateway_fake.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "requests: {:?}",
+            requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+        assert!(requests[0].url.ends_with("/v1/connectors/search"));
+
+        // The remote name never reached the direct model schema.
+        assert!(
+            !bridge_request_tool_names(&rig.fake, 2)
+                .iter()
+                .any(|name| name == "connectors__gmail__SEND_EMAIL"),
+            "remote name stays behind the bridge"
+        );
     }
 }
