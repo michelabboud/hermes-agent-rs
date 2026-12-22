@@ -1,4 +1,5 @@
-//! Vendor extract dispatch (plan 08 E3a): Tavily and Exa.
+//! Vendor extract dispatch (plan 08 E3a/E3b): Tavily, Exa,
+//! Firecrawl, Keenable, Parallel and Perplexity.
 //!
 //! Mirrors upstream `tools/web_tools_extract.py` dispatch order for
 //! the implemented vendors: every requested URL passes the public
@@ -14,6 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use hermes_media::transport::{HttpBody, HttpRequest, join_url, validate_base_url};
+use hermes_media::web_search::percent_encode;
 use serde_json::{Value, json};
 
 use super::{
@@ -25,19 +27,36 @@ use crate::url_guard::{validate_public_https_url, validate_public_https_url_with
 
 const TAVILY: &str = "tavily";
 const EXA: &str = "exa";
+const FIRECRAWL: &str = "firecrawl";
+const KEENABLE: &str = "keenable";
+const PARALLEL: &str = "parallel";
+const PERPLEXITY: &str = "perplexity";
 /// Upstream Exa missing-key text (`plugins/web/exa/provider.py`),
 /// returned verbatim per URL through the provider error channel.
 const EXA_MISSING_KEY: &str =
     "EXA_API_KEY environment variable not set. Get your API key at https://exa.ai";
+/// Upstream Parallel missing-key text (`plugins/web/parallel/provider.py`),
+/// verbatim per URL through the provider error channel.
+const PARALLEL_MISSING_KEY: &str =
+    "PARALLEL_API_KEY environment variable not set. Get your API key at https://parallel.ai";
+/// Upstream Perplexity missing-key text (`plugins/web/perplexity/provider.py`),
+/// verbatim per URL through the provider error channel.
+const PERPLEXITY_MISSING_KEY: &str =
+    "PERPLEXITY_API_KEY is not set. Get a key at https://www.perplexity.ai/account/api";
+/// Keenable fetch wall clock (upstream `timeout=30` on the fetch call).
+const KEENABLE_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Upstream extract-backend hint (`web_tools_extract.py`).
 const EXTRACT_BACKENDS_HINT: &str = "firecrawl, tavily, keenable, exa, or parallel.";
 
-/// One vendor row before correlation: `url` doubles as the
-/// correlation key and the reported (final) URL — these vendors
-/// return a single URL per row, so the requested form correlates
-/// and the returned form faces the final-URL gate.
+/// One vendor row before correlation: `url` is the reported
+/// (final) URL facing the final-URL gate. `corr_url` overrides
+/// the correlation key when the vendor reports the requested URL
+/// separately from the final one (Firecrawl `metadata.sourceURL`),
+/// or when a per-URL call pins the row to its input (Firecrawl /
+/// Keenable scrape/fetch failures). `None` correlates by `url`.
 struct VendorRow {
     url: String,
+    corr_url: Option<String>,
     title: String,
     content: String,
     error: Option<String>,
@@ -48,6 +67,10 @@ struct VendorRow {
 enum ProviderKind {
     Tavily,
     Exa,
+    Firecrawl,
+    Keenable,
+    Parallel,
+    Perplexity,
 }
 
 impl ProviderKind {
@@ -55,12 +78,20 @@ impl ProviderKind {
         match self {
             ProviderKind::Tavily => TAVILY,
             ProviderKind::Exa => EXA,
+            ProviderKind::Firecrawl => FIRECRAWL,
+            ProviderKind::Keenable => KEENABLE,
+            ProviderKind::Parallel => PARALLEL,
+            ProviderKind::Perplexity => PERPLEXITY,
         }
     }
     fn display_name(self) -> &'static str {
         match self {
             ProviderKind::Tavily => "Tavily",
             ProviderKind::Exa => "Exa",
+            ProviderKind::Firecrawl => "Firecrawl",
+            ProviderKind::Keenable => "Keenable",
+            ProviderKind::Parallel => "Parallel",
+            ProviderKind::Perplexity => "Perplexity",
         }
     }
 }
@@ -75,17 +106,20 @@ fn strict_selection_error(pin: &str) -> String {
 }
 
 /// Resolve the configured pin (trimmed, case-insensitive) to an
-/// executable vendor, mirroring `_resolve_extract_provider` for
-/// the implemented subset: Tavily/Exa dispatch, known search-only
-/// backends get the search-only refusal naming their display name,
-/// and every other explicit pin (unknown, or an extract vendor
-/// landing in E3b) gets the strict-selection refusal. `None` is
-/// the unpinned direct-fetch case and never reaches here.
+/// executable vendor, mirroring `_resolve_extract_provider`: the
+/// six extract vendors dispatch, known search-only backends get
+/// the search-only refusal naming their display name, and every
+/// other explicit pin gets the strict-selection refusal. `None`
+/// is the unpinned direct-fetch case and never reaches here.
 fn resolve_pin(pin: &str) -> Result<ProviderKind, String> {
     let lowered = pin.trim().to_ascii_lowercase();
     match lowered.as_str() {
         TAVILY => Ok(ProviderKind::Tavily),
         EXA => Ok(ProviderKind::Exa),
+        FIRECRAWL => Ok(ProviderKind::Firecrawl),
+        KEENABLE => Ok(ProviderKind::Keenable),
+        PARALLEL => Ok(ProviderKind::Parallel),
+        PERPLEXITY => Ok(ProviderKind::Perplexity),
         "ddgs" | "duckduckgo" => Err(search_only_error("DuckDuckGo (ddgs)")),
         "brave-free" | "brave" => Err(search_only_error("Brave Search (Free)")),
         "searxng" => Err(search_only_error("SearXNG")),
@@ -113,9 +147,8 @@ pub(super) async fn provider_extract(
     urls: &[String],
     format: Option<&str>,
 ) -> Result<Vec<ExtractEntry>, String> {
-    // Tavily/Exa ignore the format hint upstream (accepted kwargs);
-    // the parameter keeps the dispatch signature format-aware.
-    let _ = format;
+    // Only Firecrawl consumes the format hint (its `formats` list);
+    // every other vendor accepts and ignores it, upstream-style.
     let Some(pin) = config
         .extract_provider
         .as_deref()
@@ -158,7 +191,7 @@ pub(super) async fn provider_extract(
         return Ok(slots);
     }
 
-    match dispatch_vendor(config, kind, &safe_urls).await {
+    match dispatch_vendor(config, kind, &safe_urls, format).await {
         Err(batch_error) => {
             for (slot, url) in safe_positions.iter().zip(safe_urls.iter()) {
                 slots[*slot] = ExtractEntry {
@@ -223,8 +256,9 @@ async fn correlate(
     let mut queues: HashMap<String, VecDeque<VendorRow>> = HashMap::new();
     let mut leftover: VecDeque<VendorRow> = VecDeque::new();
     for row in rows {
-        let key = normalize_url_for_request(&row.url);
-        if !row.url.is_empty() && requested.contains(key.as_str()) {
+        let corr = row.corr_url.as_deref().unwrap_or(&row.url);
+        let key = normalize_url_for_request(corr);
+        if !corr.is_empty() && requested.contains(key.as_str()) {
             queues.entry(key).or_default().push_back(row);
         } else {
             leftover.push_back(row);
@@ -313,6 +347,10 @@ fn endpoint_for(
     let default_base = match kind {
         ProviderKind::Tavily => hermes_media::web_search::DEFAULT_TAVILY_BASE_URL,
         ProviderKind::Exa => hermes_media::web_search::DEFAULT_EXA_BASE_URL,
+        ProviderKind::Firecrawl => hermes_media::web_search::DEFAULT_FIRECRAWL_BASE_URL,
+        ProviderKind::Keenable => hermes_media::web_search::DEFAULT_KEENABLE_BASE_URL,
+        ProviderKind::Parallel => hermes_media::web_search::DEFAULT_PARALLEL_BASE_URL,
+        ProviderKind::Perplexity => hermes_media::web_search::DEFAULT_PERPLEXITY_BASE_URL,
     };
     let Some(slot) = config.provider_endpoints.get(kind.canonical()) else {
         return WebProviderEndpoint {
@@ -332,49 +370,65 @@ fn endpoint_for(
     }
 }
 
-/// One vendor extract POST. Returns the parsed JSON object on a
-/// 2xx reply; every failure becomes the per-URL batch error text
-/// (upstream `run_extract` channel): timeout names the provider,
-/// transport/parse failures wrap the scrubbed detail, and a
-/// non-2xx reply surfaces its scrubbed body (`http_status_detail`
-/// shape). The transport never follows redirects (policy `none`
-/// wiring), the body is capped by `execute_limited`, and the
-/// deadline is `web.extract_timeout` (zero disables).
-async fn vendor_post(
+/// One bounded vendor call returning `(status, body)` without
+/// judging the status: timeout names the provider, transport
+/// failures wrap the scrubbed detail. The transport never
+/// follows redirects (policy `none` wiring) and the body is
+/// capped by `execute_limited`. A zero deadline disables the
+/// deadline. Per-URL vendors (Firecrawl, Keenable) judge typed
+/// error envelopes themselves; batch vendors go through
+/// [`vendor_post`].
+async fn vendor_send_raw(
     config: &WebExtractConfig,
     kind: ProviderKind,
     req: HttpRequest,
-) -> Result<Value, String> {
+    deadline: std::time::Duration,
+) -> Result<(u16, Vec<u8>), String> {
     let display = kind.display_name();
-    let timeout = config.extract_timeout;
     let send = config
         .transport
         .execute_limited(&req, WEB_EXTRACT_MAX_BYTES);
-    let resp = if timeout.is_zero() {
+    let resp = if deadline.is_zero() {
         send.await
     } else {
-        match tokio::time::timeout(timeout, send).await {
+        match tokio::time::timeout(deadline, send).await {
             Ok(resp) => resp,
             Err(_) => {
                 return Err(format!(
                     "Extract timed out after {}s via {}",
-                    timeout.as_secs(),
+                    deadline.as_secs(),
                     kind.canonical()
                 ));
             }
         }
     }
     .map_err(|e| scrub_text_urls(&format!("{display} extract failed: {e}")))?;
-    if !(200..300).contains(&resp.status) {
-        let detail = String::from_utf8_lossy(&resp.body).trim().to_string();
+    Ok((resp.status, resp.body))
+}
+
+/// One vendor extract POST. Returns the parsed JSON object on a
+/// 2xx reply; every failure becomes the per-URL batch error text
+/// (upstream `run_extract` channel): transport/parse failures
+/// wrap the scrubbed detail, and a non-2xx reply surfaces its
+/// scrubbed body (`http_status_detail` shape). The deadline is
+/// `web.extract_timeout` (zero disables).
+async fn vendor_post(
+    config: &WebExtractConfig,
+    kind: ProviderKind,
+    req: HttpRequest,
+) -> Result<Value, String> {
+    let display = kind.display_name();
+    let (status, body) = vendor_send_raw(config, kind, req, config.extract_timeout).await?;
+    if !(200..300).contains(&status) {
+        let detail = String::from_utf8_lossy(&body).trim().to_string();
         let text = if detail.is_empty() {
-            format!("HTTP {}", resp.status)
+            format!("HTTP {status}")
         } else {
             detail
         };
         return Err(scrub_text_urls(&text));
     }
-    let data: Value = serde_json::from_slice(&resp.body)
+    let data: Value = serde_json::from_slice(&body)
         .map_err(|e| scrub_text_urls(&format!("{display} extract failed: not JSON: {e}")))?;
     if !data.is_object() {
         return Err(scrub_text_urls(&format!(
@@ -388,10 +442,15 @@ async fn dispatch_vendor(
     config: &WebExtractConfig,
     kind: ProviderKind,
     urls: &[String],
+    format: Option<&str>,
 ) -> Result<Vec<VendorRow>, String> {
     match kind {
         ProviderKind::Tavily => tavily_extract(config, urls).await,
         ProviderKind::Exa => exa_extract(config, urls).await,
+        ProviderKind::Firecrawl => firecrawl_extract(config, urls, format).await,
+        ProviderKind::Keenable => keenable_extract(config, urls).await,
+        ProviderKind::Parallel => parallel_extract(config, urls).await,
+        ProviderKind::Perplexity => perplexity_extract(config, urls).await,
     }
 }
 
@@ -439,6 +498,7 @@ async fn tavily_extract(
             };
             rows.push(VendorRow {
                 url: str_field(r, "url"),
+                corr_url: None,
                 title: str_field(r, "title"),
                 content,
                 error: None,
@@ -450,6 +510,7 @@ async fn tavily_extract(
             let error = str_field(f, "error");
             rows.push(VendorRow {
                 url: str_field(f, "url"),
+                corr_url: None,
                 title: String::new(),
                 content: String::new(),
                 error: Some(if error.is_empty() {
@@ -467,6 +528,7 @@ async fn tavily_extract(
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| u.to_string()),
+                corr_url: None,
                 title: String::new(),
                 content: String::new(),
                 error: Some("extraction failed".to_string()),
@@ -515,6 +577,7 @@ async fn exa_extract(config: &WebExtractConfig, urls: &[String]) -> Result<Vec<V
             };
             rows.push(VendorRow {
                 url: str_field(r, "url"),
+                corr_url: None,
                 title: str_field(r, "title"),
                 content,
                 error: None,
@@ -533,9 +596,509 @@ async fn exa_extract(config: &WebExtractConfig, urls: &[String]) -> Result<Vec<V
             let (code, reason) = exa_status_error(s.get("error"));
             rows.push(VendorRow {
                 url,
+                corr_url: None,
                 title: String::new(),
                 content: String::new(),
                 error: Some(vendor_error_text(code, reason.as_deref())),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// First non-empty string field among `keys`, else empty.
+fn first_str_field(row: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        let value = str_field(row, key);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
+}
+
+/// The status code an `HTTP <code> ...` error string names.
+fn parse_http_status_prefix(text: &str) -> Option<i64> {
+    let rest = text.trim().strip_prefix("HTTP ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 3 {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Typed vendor error text from one error object: an origin
+/// status field (>= 400) wins as `HTTP <code> from origin`, else
+/// the first reason field, else the generic failure (upstream
+/// `_common.vendor_error_entry` shape via [`vendor_error_text`]).
+fn error_text_from_object(obj: &Value) -> String {
+    let code = int_field(obj, "http_status_code")
+        .or_else(|| int_field(obj, "status_code"))
+        .or_else(|| int_field(obj, "statusCode"))
+        .or_else(|| int_field(obj, "code"));
+    let reason = first_str_field(
+        obj,
+        &["message", "error", "tag", "error_type", "type", "detail"],
+    );
+    vendor_error_text(code, (!reason.is_empty()).then_some(reason.as_str()))
+}
+
+/// Typed error from one vendor JSON envelope, when the envelope
+/// carries one: an `error` string or object first, then a
+/// top-level origin status field. `None` means no typed error is
+/// present (callers fall back to their generic handling).
+fn typed_origin_error(data: &Value) -> Option<String> {
+    match data.get("error") {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            let reason = text.trim();
+            Some(vendor_error_text(
+                parse_http_status_prefix(reason),
+                Some(reason),
+            ))
+        }
+        Some(obj) if obj.is_object() => Some(error_text_from_object(obj)),
+        _ => {
+            let code = int_field(data, "status_code").or_else(|| int_field(data, "statusCode"));
+            let code = code.filter(|c| *c >= 400)?;
+            let reason = first_str_field(data, &["message", "detail"]);
+            Some(vendor_error_text(
+                Some(code),
+                (!reason.is_empty()).then_some(reason.as_str()),
+            ))
+        }
+    }
+}
+
+/// Firecrawl `formats` for one extract call: the format hint
+/// narrows to a single format (`html`, or `markdown`/`md`/`text`);
+/// the default asks for both with markdown preferred downstream.
+fn firecrawl_formats(format: Option<&str>) -> Vec<&'static str> {
+    match format
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") => vec!["html"],
+        Some("markdown" | "md" | "text") => vec!["markdown"],
+        _ => vec!["markdown", "html"],
+    }
+}
+
+/// Upstream `_with_scrape_status`: an origin status >= 400 in
+/// the scrape metadata becomes the typed origin error; the
+/// scraped body stays as content beside it.
+fn with_scrape_status(status_code: Option<i64>) -> Option<String> {
+    status_code
+        .filter(|c| *c >= 400)
+        .map(|c| format!("HTTP {c} from origin"))
+}
+
+/// Firecrawl extract (upstream `plugins/web/firecrawl/provider.py`
+/// `_scrape_one` over `/v2/scrape`): one POST per URL with
+/// `{url, formats, timeout: 60000}`, the key in
+/// `Authorization: Bearer` when configured (a keyless explicit
+/// pin sends none, as on the search wire). Rows correlate by
+/// `data.metadata.sourceURL` while `data.metadata.url` is the
+/// reported final URL facing the gate; content prefers the
+/// `markdown` field over `html`; an origin `statusCode` >= 400
+/// rides as the typed origin error beside the body
+/// (`_with_scrape_status`). Per-URL transport/HTTP failures are
+/// error rows for that URL, never a batch failure.
+async fn firecrawl_extract(
+    config: &WebExtractConfig,
+    urls: &[String],
+    format: Option<&str>,
+) -> Result<Vec<VendorRow>, String> {
+    let endpoint = endpoint_for(config, ProviderKind::Firecrawl);
+    let formats = firecrawl_formats(format);
+    let html_only = formats == ["html"];
+    let mut rows = Vec::with_capacity(urls.len());
+    for url in urls {
+        let mut headers = vec![("content-type".into(), "application/json".into())];
+        if let Some(api_key) = endpoint.api_key.as_deref() {
+            headers.push(("authorization".into(), format!("Bearer {api_key}")));
+        }
+        let req = HttpRequest {
+            method: "POST".into(),
+            url: join_url(&endpoint.base_url, "/v2/scrape"),
+            headers,
+            body: HttpBody::Json(json!({
+                "url": url,
+                "formats": formats,
+                "timeout": 60000,
+            })),
+        };
+        let sent =
+            vendor_send_raw(config, ProviderKind::Firecrawl, req, config.extract_timeout).await;
+        rows.push(firecrawl_row(url, html_only, sent));
+    }
+    Ok(rows)
+}
+
+/// One Firecrawl scrape reply → its vendor row. `metadata.url`
+/// is the final URL (upstream `_final_url`), `sourceURL` the
+/// correlation key; either missing falls back to the requested
+/// URL so the row always lands in its own slot.
+fn firecrawl_row(
+    requested: &str,
+    html_only: bool,
+    sent: Result<(u16, Vec<u8>), String>,
+) -> VendorRow {
+    let err_row = |error: String| VendorRow {
+        url: requested.to_string(),
+        corr_url: Some(requested.to_string()),
+        title: String::new(),
+        content: String::new(),
+        error: Some(error),
+    };
+    let (status, body) = match sent {
+        Ok(pair) => pair,
+        Err(text) => return err_row(text),
+    };
+    let data: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(e) => return err_row(format!("Firecrawl extract failed: not JSON: {e}")),
+    };
+    if !(200..300).contains(&status) {
+        let detail = first_str_field(&data, &["error", "message"]);
+        let text = if !detail.is_empty() {
+            detail
+        } else {
+            let raw = String::from_utf8_lossy(&body).trim().to_string();
+            if raw.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                raw
+            }
+        };
+        return err_row(scrub_text_urls(&text));
+    }
+    if data.get("success") == Some(&Value::Bool(false)) {
+        let detail = first_str_field(&data, &["error", "message"]);
+        return err_row(if detail.is_empty() {
+            "extraction failed".to_string()
+        } else {
+            detail
+        });
+    }
+    let payload = data.get("data").filter(|v| v.is_object()).unwrap_or(&data);
+    let metadata = payload.get("metadata").filter(|v| v.is_object());
+    let meta = |key: &str| -> String {
+        metadata
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    let source_url = meta("sourceURL");
+    let final_url = meta("url");
+    let status_code = metadata
+        .and_then(|m| int_field(m, "statusCode"))
+        .or_else(|| metadata.and_then(|m| int_field(m, "status_code")));
+    let markdown = {
+        let value = str_field(payload, "markdown");
+        if value.is_empty() {
+            str_field(&data, "markdown")
+        } else {
+            value
+        }
+    };
+    let html = {
+        let value = str_field(payload, "html");
+        if value.is_empty() {
+            str_field(&data, "html")
+        } else {
+            value
+        }
+    };
+    let content = if html_only {
+        html
+    } else if !markdown.is_empty() {
+        markdown
+    } else {
+        html
+    };
+    VendorRow {
+        url: if !final_url.is_empty() {
+            final_url
+        } else if !source_url.is_empty() {
+            source_url.clone()
+        } else {
+            requested.to_string()
+        },
+        corr_url: Some(if !source_url.is_empty() {
+            source_url
+        } else {
+            requested.to_string()
+        }),
+        title: meta("title"),
+        content,
+        error: with_scrape_status(status_code),
+    }
+}
+
+/// Keenable extract (upstream `plugins/web/keenable/provider.py`
+/// fetch over `/v1/fetch`): one GET per URL with the URL
+/// percent-encoded in the `url` query parameter, the search
+/// headers (`x-keenable-title`, keyed `Authorization: Bearer`)
+/// and a 30-second deadline. Rows parse `{url, title, content}`.
+/// A typed origin error in the envelope maps before any generic
+/// vendor failure text; per-URL transport failures are error
+/// rows for that URL, never a batch failure.
+async fn keenable_extract(
+    config: &WebExtractConfig,
+    urls: &[String],
+) -> Result<Vec<VendorRow>, String> {
+    let endpoint = endpoint_for(config, ProviderKind::Keenable);
+    let mut rows = Vec::with_capacity(urls.len());
+    for url in urls {
+        let mut headers = vec![("x-keenable-title".into(), "hermes-agent".into())];
+        if let Some(api_key) = endpoint.api_key.as_deref() {
+            headers.push(("authorization".into(), format!("Bearer {api_key}")));
+        }
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!(
+                "{}?url={}",
+                join_url(&endpoint.base_url, "/v1/fetch"),
+                percent_encode(url)
+            ),
+            headers,
+            body: HttpBody::Empty,
+        };
+        let sent = vendor_send_raw(
+            config,
+            ProviderKind::Keenable,
+            req,
+            KEENABLE_EXTRACT_TIMEOUT,
+        )
+        .await;
+        rows.push(keenable_row(url, sent));
+    }
+    Ok(rows)
+}
+
+/// One Keenable fetch reply → its vendor row, pinned to the
+/// requested URL for correlation. A typed origin error (status
+/// code in the envelope) wins over the generic vendor failure
+/// text on reply statuses and success envelopes alike.
+fn keenable_row(requested: &str, sent: Result<(u16, Vec<u8>), String>) -> VendorRow {
+    let row = |url: String, title: String, content: String, error: Option<String>| VendorRow {
+        url,
+        corr_url: Some(requested.to_string()),
+        title,
+        content,
+        error,
+    };
+    let (status, body) = match sent {
+        Ok(pair) => pair,
+        Err(text) => {
+            return row(
+                requested.to_string(),
+                String::new(),
+                String::new(),
+                Some(text),
+            );
+        }
+    };
+    let parsed: Result<Value, serde_json::Error> = serde_json::from_slice(&body);
+    if !(200..300).contains(&status) {
+        let text = match &parsed {
+            Ok(data) => typed_origin_error(data),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| {
+            let raw = String::from_utf8_lossy(&body).trim().to_string();
+            if raw.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                scrub_text_urls(&raw)
+            }
+        });
+        return row(
+            requested.to_string(),
+            String::new(),
+            String::new(),
+            Some(text),
+        );
+    }
+    let data = match parsed {
+        Ok(value) => value,
+        Err(e) => {
+            return row(
+                requested.to_string(),
+                String::new(),
+                String::new(),
+                Some(format!("Keenable extract failed: not JSON: {e}")),
+            );
+        }
+    };
+    let reported_url = {
+        let value = str_field(&data, "url");
+        if value.is_empty() {
+            requested.to_string()
+        } else {
+            value
+        }
+    };
+    let content = first_str_field(&data, &["content", "markdown", "text"]);
+    let error = typed_origin_error(&data);
+    row(reported_url, str_field(&data, "title"), content, error)
+}
+
+/// Parallel extract (upstream `plugins/web/parallel/provider.py`
+/// `beta.extract`): `POST {base}/v1beta/extract` with
+/// `{urls, full_content: true}`, the SDK `x-api-key` credential
+/// and `parallel-beta` headers. Requires the configured key
+/// (upstream missing-key text, zero HTTP without one). Content
+/// prefers a row's `full_content`, else its excerpts joined with
+/// a double newline; `errors[]` rows map through the typed
+/// origin-error text.
+async fn parallel_extract(
+    config: &WebExtractConfig,
+    urls: &[String],
+) -> Result<Vec<VendorRow>, String> {
+    let endpoint = endpoint_for(config, ProviderKind::Parallel);
+    let Some(api_key) = endpoint.api_key.as_deref() else {
+        return Err(PARALLEL_MISSING_KEY.to_string());
+    };
+    let req = HttpRequest {
+        method: "POST".into(),
+        url: join_url(&endpoint.base_url, "/v1beta/extract"),
+        headers: vec![
+            ("x-api-key".into(), api_key.to_string()),
+            ("parallel-beta".into(), "search-extract-2025-10-10".into()),
+            ("content-type".into(), "application/json".into()),
+        ],
+        body: HttpBody::Json(json!({
+            "urls": urls,
+            "full_content": true,
+        })),
+    };
+    let data = vendor_post(config, ProviderKind::Parallel, req).await?;
+    let mut rows = Vec::new();
+    if let Some(results) = data.get("results").and_then(Value::as_array) {
+        for r in results {
+            let content = parallel_row_content(r);
+            let error = if content.is_empty() && r.get("error").is_some() {
+                Some(parallel_error_text(r))
+            } else {
+                None
+            };
+            rows.push(VendorRow {
+                url: str_field(r, "url"),
+                corr_url: None,
+                title: str_field(r, "title"),
+                content,
+                error,
+            });
+        }
+    }
+    if let Some(errors) = data.get("errors").and_then(Value::as_array) {
+        for e in errors {
+            rows.push(VendorRow {
+                url: str_field(e, "url"),
+                corr_url: None,
+                title: str_field(e, "title"),
+                content: String::new(),
+                error: Some(parallel_error_text(e)),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// One Parallel result row's content: `full_content` when the
+/// vendor returned it, else the excerpts joined with a double
+/// newline (a bare string excerpt passes through as-is).
+fn parallel_row_content(row: &Value) -> String {
+    let full = str_field(row, "full_content");
+    if !full.is_empty() {
+        return full;
+    }
+    match row.get("excerpts") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        Some(Value::String(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Typed error text for one Parallel error row: a nested `error`
+/// string/object first, else the row's own status/reason fields.
+fn parallel_error_text(row: &Value) -> String {
+    match row.get("error") {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            let reason = text.trim();
+            vendor_error_text(parse_http_status_prefix(reason), Some(reason))
+        }
+        Some(obj) if obj.is_object() => error_text_from_object(obj),
+        _ => error_text_from_object(row),
+    }
+}
+
+/// Upstream `_query_for_urls`: the snippets query naming every
+/// requested URL.
+fn perplexity_query_for_urls(urls: &[String]) -> String {
+    format!(
+        "Extract the full content of each of these URLs.\n{}",
+        urls.join("\n")
+    )
+}
+
+/// Perplexity extract (upstream `plugins/web/perplexity/provider.py`
+/// snippets over `/sdk/content/snippets`): batch POST with the
+/// upstream `_query_for_urls` query, `urls`, `max_tokens: 16384`
+/// and `max_tokens_per_page: 4096`, the direct-wire bearer and
+/// integration headers. Requires the configured key (upstream
+/// missing-key text). Rows normalize per `_normalize_snippets`:
+/// content is the first non-empty of `snippet`/`content`/`text`,
+/// correlated back by URL.
+async fn perplexity_extract(
+    config: &WebExtractConfig,
+    urls: &[String],
+) -> Result<Vec<VendorRow>, String> {
+    let endpoint = endpoint_for(config, ProviderKind::Perplexity);
+    let Some(api_key) = endpoint.api_key.as_deref() else {
+        return Err(PERPLEXITY_MISSING_KEY.to_string());
+    };
+    let req = HttpRequest {
+        method: "POST".into(),
+        url: join_url(&endpoint.base_url, "/sdk/content/snippets"),
+        headers: vec![
+            ("authorization".into(), format!("Bearer {api_key}")),
+            ("content-type".into(), "application/json".into()),
+            (
+                "http-referer".into(),
+                "https://hermes-agent.nousresearch.com".into(),
+            ),
+            ("x-title".into(), "Hermes Agent".into()),
+            ("x-pplx-integration".into(), "hermes-agent".into()),
+        ],
+        body: HttpBody::Json(json!({
+            "query": perplexity_query_for_urls(urls),
+            "urls": urls,
+            "max_tokens": 16384,
+            "max_tokens_per_page": 4096,
+        })),
+    };
+    let data = vendor_post(config, ProviderKind::Perplexity, req).await?;
+    let mut rows = Vec::new();
+    let items = ["results", "snippets", "data"]
+        .iter()
+        .find_map(|key| data.get(*key).and_then(Value::as_array));
+    if let Some(items) = items {
+        for r in items {
+            rows.push(VendorRow {
+                url: str_field(r, "url"),
+                corr_url: None,
+                title: str_field(r, "title"),
+                content: first_str_field(r, &["snippet", "content", "text"]),
+                error: None,
             });
         }
     }
@@ -960,5 +1523,308 @@ mod tests {
             }
             other => panic!("expected JSON vendor body, got {other:?}"),
         }
+    }
+
+    fn expect_rows(payload: &Value) -> &Vec<Value> {
+        payload["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected results array, got {payload}"))
+    }
+
+    #[tokio::test]
+    async fn firecrawl_extract_checks_metadata_final_url() {
+        // Correlation rides `metadata.sourceURL`; the security gate
+        // rides `metadata.url` (the final URL). Response 1 reports
+        // a final URL equal to the *other* requested URL but must
+        // still land in slot 0 (sourceURL correlation), with its
+        // markdown preferred over html. Response 2's final URL
+        // resolves private and its text must be withheld.
+        let key = ["fc", "fake", "1234567890"].join("-");
+        let a = "https://example.test/a";
+        let b = "https://example.test/b";
+        let fake = FakeHttp::new(vec![
+            json_response(
+                200,
+                json!({"success": true, "data": {
+                    "markdown": "FOR-A",
+                    "html": "<p>html-a</p>",
+                    "metadata": {"title": "A", "url": b, "sourceURL": a, "statusCode": 200}
+                }}),
+            ),
+            json_response(
+                200,
+                json!({"success": true, "data": {
+                    "markdown": "FOR-B-SECRET",
+                    "html": "",
+                    "metadata": {"title": "B", "url": "https://evil.example.test/final", "sourceURL": b, "statusCode": 200}
+                }}),
+            ),
+        ]);
+        let config = pinned_config(
+            &fake,
+            "firecrawl",
+            endpoint("https://firecrawl.example.invalid", Some(key.clone())),
+        );
+        let payload = super::super::web_extract_payload(&config, &json!({"urls": [a, b]})).await;
+        let rows = expect_rows(&payload);
+        assert_eq!(rows.len(), 2, "{payload}");
+        assert_eq!(rows[0]["url"], b, "{payload}");
+        assert_eq!(rows[0]["content"], "FOR-A", "{payload}");
+        assert_eq!(rows[0]["error"], Value::Null, "{payload}");
+        assert!(
+            rows[1]["error"]
+                .as_str()
+                .unwrap()
+                .contains("private or internal"),
+            "{payload}"
+        );
+        assert_eq!(rows[1]["content"], "", "{payload}");
+        assert!(!payload.to_string().contains("FOR-B-SECRET"), "{payload}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2, "{captured:?}");
+        for (req, expected_url) in captured.iter().zip([a, b]) {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.url, "https://firecrawl.example.invalid/v2/scrape");
+            let expected_auth = format!("Bearer {key}");
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &expected_auth),
+                "firecrawl auth header missing: {:?}",
+                req.headers
+            );
+            match &req.body {
+                HttpBody::Json(body) => {
+                    assert_eq!(body["url"], expected_url, "{body}");
+                    assert_eq!(body["timeout"], 60000, "{body}");
+                    let formats = body["formats"].as_array().expect("formats array");
+                    assert!(
+                        formats.iter().any(|f| f == "markdown"),
+                        "markdown format missing: {body}"
+                    );
+                    assert!(
+                        formats.iter().any(|f| f == "html"),
+                        "html format missing: {body}"
+                    );
+                }
+                other => panic!("expected JSON vendor body, got {other:?}"),
+            }
+        }
+
+        // Origin status from metadata rides the entry as the typed
+        // origin error, body retained (upstream `_with_scrape_status`).
+        let fake2 = FakeHttp::new(vec![json_response(
+            200,
+            json!({"success": true, "data": {
+                "markdown": "gone body",
+                "metadata": {"title": "Gone", "url": a, "sourceURL": a, "statusCode": 404}
+            }}),
+        )]);
+        let config2 = pinned_config(
+            &fake2,
+            "firecrawl",
+            endpoint("https://firecrawl.example.invalid", Some(key)),
+        );
+        let payload2 = super::super::web_extract_payload(&config2, &json!({"urls": [a]})).await;
+        let rows2 = expect_rows(&payload2);
+        assert_eq!(rows2[0]["error"], "HTTP 404 from origin", "{payload2}");
+        assert_eq!(rows2[0]["content"], "gone body", "{payload2}");
+    }
+
+    #[tokio::test]
+    async fn keenable_extract_keeps_origin_error() {
+        // Per-URL GET /v1/fetch with the URL percent-encoded; a
+        // typed origin error (status code in the error object)
+        // surfaces as the origin error, never the generic vendor
+        // failure text.
+        let key = ["kn", "fake", "1234567890"].join("-");
+        let ok_url = "https://example.test/ok?x=1&y=2";
+        let gone = "https://example.test/gone";
+        let fake = FakeHttp::new(vec![
+            json_response(
+                200,
+                json!({"url": ok_url, "title": "OK", "content": "keenable body"}),
+            ),
+            json_response(
+                200,
+                json!({"url": gone, "error": {"status_code": 403, "message": "origin forbidden"}}),
+            ),
+        ]);
+        let config = pinned_config(
+            &fake,
+            "keenable",
+            endpoint("https://keenable.example.invalid", Some(key.clone())),
+        );
+        let payload =
+            super::super::web_extract_payload(&config, &json!({"urls": [ok_url, gone]})).await;
+        let rows = expect_rows(&payload);
+        assert_eq!(rows.len(), 2, "{payload}");
+        assert_eq!(rows[0]["content"], "keenable body", "{payload}");
+        assert_eq!(rows[0]["error"], Value::Null, "{payload}");
+        assert_eq!(rows[1]["error"], "HTTP 403 from origin", "{payload}");
+        assert_eq!(rows[1]["content"], "", "{payload}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2, "{captured:?}");
+        assert_eq!(captured[0].method, "GET");
+        assert!(
+            captured[0]
+                .url
+                .starts_with("https://keenable.example.invalid/v1/fetch?url="),
+            "{}",
+            captured[0].url
+        );
+        assert!(
+            captured[0].url.contains("%3D1%26y%3D2"),
+            "url must be percent-encoded: {}",
+            captured[0].url
+        );
+        assert!(
+            captured[0].headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-keenable-title") && v == "hermes-agent"
+            }),
+            "keenable title header missing: {:?}",
+            captured[0].headers
+        );
+        let expected_auth = format!("Bearer {key}");
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &expected_auth),
+            "keenable auth header missing: {:?}",
+            captured[0].headers
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_extract_prefers_full_content() {
+        // beta.extract sends urls + full_content:true; full_content
+        // wins over excerpts, excerpts join with a double newline,
+        // and typed error rows keep their origin status.
+        let key = ["par", "fake", "1234567890"].join("-");
+        let a = "https://example.test/a";
+        let b = "https://example.test/b";
+        let c = "https://example.test/c";
+        let fake = FakeHttp::new(vec![json_response(
+            200,
+            json!({
+                "results": [
+                    {"url": a, "title": "A", "full_content": "FULL-A", "excerpts": ["ex-a-1", "ex-a-2"]},
+                    {"url": b, "title": "B", "excerpts": ["ex-b-1", "ex-b-2"]}
+                ],
+                "errors": [
+                    {"url": c, "status_code": 429, "error_type": "rate_limited"}
+                ]
+            }),
+        )]);
+        let config = pinned_config(
+            &fake,
+            "parallel",
+            endpoint("https://parallel.example.invalid", Some(key.clone())),
+        );
+        let payload = super::super::web_extract_payload(&config, &json!({"urls": [a, b, c]})).await;
+        let rows = expect_rows(&payload);
+        assert_eq!(rows.len(), 3, "{payload}");
+        assert_eq!(rows[0]["content"], "FULL-A", "{payload}");
+        assert_eq!(rows[0]["error"], Value::Null, "{payload}");
+        assert_eq!(rows[1]["content"], "ex-b-1\n\nex-b-2", "{payload}");
+        assert_eq!(rows[2]["error"], "HTTP 429 from origin", "{payload}");
+        assert_eq!(rows[2]["content"], "", "{payload}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://parallel.example.invalid/v1beta/extract"
+        );
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-api-key") && v == &key),
+            "x-api-key header missing: {:?}",
+            captured[0].headers
+        );
+        match &captured[0].body {
+            HttpBody::Json(body) => {
+                assert_eq!(body["urls"], json!([a, b, c]));
+                assert_eq!(body["full_content"], true);
+            }
+            other => panic!("expected JSON vendor body, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn perplexity_extract_correlates_urls() {
+        // Snippets correlate back to requested URLs by URL (the
+        // vendor replies out of order); an omitted URL keeps the
+        // no-result wording.
+        let key = ["pplx", "fake", "1234567890"].join("-");
+        let a = "https://example.test/a";
+        let b = "https://example.test/b";
+        let fake = FakeHttp::new(vec![json_response(
+            200,
+            json!({"results": [
+                {"url": b, "title": "B", "snippet": "body-b"},
+                {"url": a, "title": "A", "snippet": "body-a"}
+            ]}),
+        )]);
+        let config = pinned_config(
+            &fake,
+            "perplexity",
+            endpoint("https://perplexity.example.invalid", Some(key.clone())),
+        );
+        let payload = super::super::web_extract_payload(&config, &json!({"urls": [a, b]})).await;
+        let rows = expect_rows(&payload);
+        assert_eq!(rows.len(), 2, "{payload}");
+        assert_eq!(rows[0]["url"], a, "{payload}");
+        assert_eq!(rows[0]["content"], "body-a", "{payload}");
+        assert_eq!(rows[1]["url"], b, "{payload}");
+        assert_eq!(rows[1]["content"], "body-b", "{payload}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(
+            captured[0].url,
+            "https://perplexity.example.invalid/sdk/content/snippets"
+        );
+        let expected_auth = format!("Bearer {key}");
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == &expected_auth),
+            "perplexity auth header missing: {:?}",
+            captured[0].headers
+        );
+        match &captured[0].body {
+            HttpBody::Json(body) => {
+                assert_eq!(body["urls"], json!([a, b]), "{body}");
+                assert_eq!(body["max_tokens"], 16384, "{body}");
+                assert_eq!(body["max_tokens_per_page"], 4096, "{body}");
+                let query = body["query"].as_str().expect("query string");
+                assert!(query.contains(a), "query must name {a}: {query}");
+                assert!(query.contains(b), "query must name {b}: {query}");
+            }
+            other => panic!("expected JSON vendor body, got {other:?}"),
+        }
+
+        // Omitted URL: the no-result entry survives.
+        let fake2 = FakeHttp::new(vec![json_response(
+            200,
+            json!({"results": [{"url": a, "title": "A", "snippet": "body-a"}]}),
+        )]);
+        let config2 = pinned_config(
+            &fake2,
+            "perplexity",
+            endpoint("https://perplexity.example.invalid", Some(key)),
+        );
+        let payload2 = super::super::web_extract_payload(&config2, &json!({"urls": [a, b]})).await;
+        let rows2 = expect_rows(&payload2);
+        assert_eq!(rows2[0]["content"], "body-a", "{payload2}");
+        assert!(
+            rows2[1]["error"].as_str().unwrap().contains("no result"),
+            "{payload2}"
+        );
     }
 }

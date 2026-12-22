@@ -5012,15 +5012,17 @@ fn web_extract_timeout_from_config(
     }
 }
 
-/// `web_extract` config for one profile turn (plan 08 E3a): the
-/// strict extract provider pin ([`config_web_extract_backend_at`],
-/// `None` keeps direct fetch), Tavily/Exa endpoints from profile
-/// secrets (`TAVILY_API_KEY`/`TAVILY_BASE_URL`,
-/// `EXA_API_KEY`/`EXA_BASE_URL`, each else the provider default;
-/// an invalid operator base fails the build visibly, mirroring
-/// [`core_web_search_client_at`]), and `web.extract_timeout` from
-/// the merged config. Keys travel only inside this config; no
-/// HTTP probe runs at load.
+/// `web_extract` config for one profile turn (plan 08 E3a/E3b):
+/// the strict extract provider pin
+/// ([`config_web_extract_backend_at`], `None` keeps direct
+/// fetch), Tavily/Exa/Firecrawl/Perplexity/Parallel endpoints
+/// from profile secrets (each key/base env else the provider
+/// default; an invalid operator base fails the build visibly,
+/// mirroring [`core_web_search_client_at`]) plus the Keenable
+/// slot (optional `KEENABLE_API_KEY`, provider-default base —
+/// no operator base env upstream), and `web.extract_timeout`
+/// from the merged config. Keys travel only inside this config;
+/// no HTTP probe runs at load.
 fn web_extract_config_at(
     profile_home: &Path,
     secrets: Option<&ProfileSecrets>,
@@ -5042,6 +5044,24 @@ fn web_extract_config_at(
             "EXA_BASE_URL",
             hermes_media::web_search::DEFAULT_EXA_BASE_URL,
         ),
+        (
+            hermes_media::web_search::FIRECRAWL_BACKEND_NAME,
+            "FIRECRAWL_API_KEY",
+            "FIRECRAWL_API_URL",
+            hermes_media::web_search::DEFAULT_FIRECRAWL_BASE_URL,
+        ),
+        (
+            hermes_media::web_search::PERPLEXITY_BACKEND_NAME,
+            "PERPLEXITY_API_KEY",
+            "PERPLEXITY_BASE_URL",
+            hermes_media::web_search::DEFAULT_PERPLEXITY_BASE_URL,
+        ),
+        (
+            hermes_media::web_search::PARALLEL_BACKEND_NAME,
+            "PARALLEL_API_KEY",
+            "PARALLEL_BASE_URL",
+            hermes_media::web_search::DEFAULT_PARALLEL_BASE_URL,
+        ),
     ] {
         let base_url =
             secret_nonempty(secrets, base_env).unwrap_or_else(|| default_base.to_owned());
@@ -5055,6 +5075,15 @@ fn web_extract_config_at(
             },
         );
     }
+    // Keenable (E3b): optional key; the base has no operator env
+    // override upstream, so the provider default always applies.
+    config.provider_endpoints.insert(
+        hermes_media::web_search::KEENABLE_BACKEND_NAME.to_string(),
+        hermes_media::web_search::WebProviderEndpoint {
+            base_url: hermes_media::web_search::DEFAULT_KEENABLE_BASE_URL.to_owned(),
+            api_key: secret_nonempty(secrets, "KEENABLE_API_KEY"),
+        },
+    );
     if let Some(timeout) = web_extract_timeout_from_config(merged_config) {
         config.extract_timeout = timeout;
     }
@@ -15046,6 +15075,11 @@ fallback_providers:
                 ("TAVILY_API_KEY", "fake-tavily-key"),
                 ("EXA_API_KEY", "fake-exa-key"),
                 ("TAVILY_BASE_URL", "https://tavily.example.invalid"),
+                ("FIRECRAWL_API_KEY", "fake-firecrawl-key"),
+                ("FIRECRAWL_API_URL", "https://firecrawl.example.invalid"),
+                ("KEENABLE_API_KEY", "fake-keenable-key"),
+                ("PERPLEXITY_API_KEY", "fake-perplexity-key"),
+                ("PARALLEL_API_KEY", "fake-parallel-key"),
             ]),
             dir.path(),
             None,
@@ -15069,6 +15103,39 @@ fallback_providers:
         let exa = config.provider_endpoints.get("exa").expect("exa slot");
         assert_eq!(exa.base_url, hermes_media::web_search::DEFAULT_EXA_BASE_URL);
         assert_eq!(exa.api_key.as_deref(), Some("fake-exa-key"));
+        let firecrawl = config
+            .provider_endpoints
+            .get("firecrawl")
+            .expect("firecrawl slot");
+        assert_eq!(firecrawl.base_url, "https://firecrawl.example.invalid");
+        assert_eq!(firecrawl.api_key.as_deref(), Some("fake-firecrawl-key"));
+        let keenable = config
+            .provider_endpoints
+            .get("keenable")
+            .expect("keenable slot");
+        assert_eq!(
+            keenable.base_url,
+            hermes_media::web_search::DEFAULT_KEENABLE_BASE_URL
+        );
+        assert_eq!(keenable.api_key.as_deref(), Some("fake-keenable-key"));
+        let perplexity = config
+            .provider_endpoints
+            .get("perplexity")
+            .expect("perplexity slot");
+        assert_eq!(
+            perplexity.base_url,
+            hermes_media::web_search::DEFAULT_PERPLEXITY_BASE_URL
+        );
+        assert_eq!(perplexity.api_key.as_deref(), Some("fake-perplexity-key"));
+        let parallel = config
+            .provider_endpoints
+            .get("parallel")
+            .expect("parallel slot");
+        assert_eq!(
+            parallel.base_url,
+            hermes_media::web_search::DEFAULT_PARALLEL_BASE_URL
+        );
+        assert_eq!(parallel.api_key.as_deref(), Some("fake-parallel-key"));
 
         // An invalid operator base fails the build visibly.
         let bad_secrets = ProfileSecrets::load(
