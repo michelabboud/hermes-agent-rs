@@ -846,8 +846,26 @@ impl CuratorDriver {
             // Recover any interrupted pair before the first read. Keep every
             // .env and config.yaml read, including the builder's fallbacks and
             // timeout, inside the same snapshot. Only the judge leaves it.
-            let _lock = hermes_config::ConfigWriteLock::acquire(home)
+            //
+            // Both settings sources are locked: the effective home first,
+            // then the redirected Python root (canonicalized, deduplicated —
+            // aliasing roots share one acquisition). A missing redirected
+            // root is absent input, never a failure.
+            let canonical_home = home.canonicalize().unwrap_or_else(|_| home.clone());
+            let redirected = info
+                .python_root
+                .as_deref()
+                .filter(|root| root.symlink_metadata().is_ok())
+                .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+                .filter(|canonical| *canonical != canonical_home);
+            let _effective = hermes_config::ConfigWriteLock::acquire(home)
                 .map_err(|e| format!("auxiliary.curator config snapshot unavailable: {e}"))?;
+            let _redirected = redirected
+                .map(|root| {
+                    hermes_config::ConfigWriteLock::acquire(&root)
+                        .map_err(|e| format!("auxiliary.curator config snapshot unavailable: {e}"))
+                })
+                .transpose()?;
             let secrets = info.secrets(&self.env_snapshot);
             if let Some(var) =
                 hermes_agent::curator_fork::unresolved_aux_api_key_env_ref(home, &secrets)
@@ -3133,5 +3151,109 @@ mod tests {
             !summary.contains("fake-profile-key"),
             "diagnostics never carry the credential value"
         );
+    }
+
+    #[test]
+    fn redirected_curator_snapshot_respects_settings_source_lock() {
+        fn driver_with_python(
+            home: &Path,
+            python: PathBuf,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        ) -> CuratorDriver {
+            CuratorDriver::production_with_env_snapshot(
+                home.to_path_buf(),
+                Some(python),
+                env_with_key(),
+            )
+            .with_idle_fn(Arc::new(|_info: &ProfileInfo, _now: i64| f64::INFINITY))
+            .with_fork_runner(staging_runner(calls))
+        }
+
+        // Separate effective + Python roots: a held redirected
+        // lock degrades to prune-only with zero fork calls.
+        {
+            let eff = tempfile::tempdir().expect("tempdir");
+            let py = tempfile::tempdir().expect("tempdir");
+            let home = eff.path();
+            seed_recent_pair(home);
+            write_consolidate_judge_config(home);
+            write_due_state(home);
+            let _held =
+                hermes_config::ConfigWriteLock::acquire(py.path()).expect("hold redirected lock");
+            let calls = spy();
+            let mut driver = driver_with_python(home, py.path().to_path_buf(), calls.clone());
+            let report = driver.tick_cycle_at(NOW);
+            let outcome = report.outcome_for("default").expect("outcome");
+            let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+                panic!("expected Ran (prune stands), got {outcome:?}");
+            };
+            assert!(
+                summary.contains("auxiliary.curator config snapshot unavailable:"),
+                "{summary}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "fork never ran");
+            let run = read_run_json(home);
+            assert_eq!(run["consolidation"]["status"], serde_json::json!("skipped"));
+            let note = run["consolidation"]["note"].as_str().expect("skip note");
+            assert!(
+                note.contains("auxiliary.curator config snapshot unavailable:"),
+                "{note}"
+            );
+        }
+
+        // Aliased roots: the canonical lock is acquired exactly
+        // once (a double acquisition of the exclusive lock would
+        // refuse), so a configured judge still runs the fork.
+        {
+            let eff = tempfile::tempdir().expect("tempdir");
+            let home = eff.path();
+            seed_recent_pair(home);
+            write_consolidate_judge_config(home);
+            write_due_state(home);
+            let link = home.join("python-link");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(home, &link).expect("symlink python root");
+            // The aliased root is also discovered under its link
+            // path (pre-existing tier behavior, out of scope), so
+            // the fork stages an empty manifest: what matters here
+            // is that the snapshot gate passed with one acquisition
+            // and the configured judge ran the fork exactly once.
+            let calls = spy();
+            let empty_calls = calls.clone();
+            let empty: Arc<hermes_skills::ConsolidationForkRunner> =
+                Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+                    empty_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(
+                        req.staging_dir
+                            .join(hermes_skills::CONSOLIDATION_MANIFEST_NAME),
+                        "[]",
+                    )
+                    .expect("stage empty manifest");
+                    Ok(())
+                });
+            let mut driver = CuratorDriver::production_with_env_snapshot(
+                home.to_path_buf(),
+                Some(link),
+                env_with_key(),
+            )
+            .with_idle_fn(Arc::new(|_info: &ProfileInfo, _now: i64| f64::INFINITY))
+            .with_fork_runner(empty);
+            let report = driver.tick_cycle_at(NOW);
+            let outcome = report.outcome_for("default").expect("outcome");
+            let CuratorProfileOutcome::Ran { summary, .. } = outcome else {
+                panic!("expected Ran, got {outcome:?}");
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "judge ran once");
+            assert!(
+                !summary.contains("config snapshot unavailable"),
+                "single canonical acquisition must succeed: {summary}"
+            );
+            let run = read_run_json(home);
+            assert_eq!(run["consolidation"]["status"], serde_json::json!("ran"));
+            assert_eq!(
+                run["consolidation"]["model"],
+                serde_json::json!("fake-judge")
+            );
+        }
     }
 }
