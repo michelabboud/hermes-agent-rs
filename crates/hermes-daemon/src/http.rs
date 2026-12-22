@@ -2767,4 +2767,282 @@ mod tests {
         .await;
         assert_eq!(response.status, 403);
     }
+
+    // ---- W3 HTTPS proxy walkthrough ----
+
+    const PROXY_YAML: &str = "dashboard:\n  public_url: https://dashboard.example.test\n  basic_auth:\n    username: op\n    password: s3cret!\n";
+    const PROXY_HOST: &str = "dashboard.example.test";
+    const PROXY_ORIGIN: &str = "https://dashboard.example.test";
+
+    /// W3 proxy state: a tempdir config plus D3's injected env
+    /// lookup with an empty map (never process env; temp
+    /// credentials only).
+    fn proxy_state() -> (tempfile::TempDir, HttpState) {
+        gated_state(PROXY_YAML)
+    }
+
+    /// Set-Cookie values of one reqwest response.
+    fn proxy_set_cookies(response: &reqwest::Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("ascii cookie").to_owned())
+            .collect()
+    }
+
+    /// W3: the gated HTTPS deployment end to end through the real
+    /// dashboard router on an ephemeral loopback listener. The
+    /// loopback transport carries the public HTTPS Host/Origin
+    /// (TLS terminates at the proxy); redirects stay disabled so
+    /// every 302 is observed. In order: (a) exact Host/Origin
+    /// pass the guard on a public route; (b) anonymous `/` 302s
+    /// to login; (c) anonymous `/api/config` 401s; (d) password
+    /// login sets the session family; (e) `/api/auth/me` verifies
+    /// the owner; (f) authenticated `/api/status` serves the full
+    /// rollup; (g) the window ticket redeems once, then 403s on
+    /// replay; (h) logout clears the family and the old cookie
+    /// 401s afterwards.
+    #[tokio::test]
+    async fn dashboard_https_proxy_contract() {
+        let (_dir, state) = proxy_state();
+        assert!(state.dashboard_auth().required(), "fixture gates");
+        let base = serve_on_ephemeral(dashboard_router(state)).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("proxy client");
+
+        // (a) Exact public Host/Origin pass the guard on a public route.
+        let providers = client
+            .get(format!("{base}/api/auth/providers"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .send()
+            .await
+            .expect("providers transport");
+        assert_eq!(providers.status(), 200);
+        assert_eq!(
+            providers
+                .json::<serde_json::Value>()
+                .await
+                .expect("providers json"),
+            serde_json::json!({"providers": [{
+                "name": "basic",
+                "display_name": "Username & Password",
+                "supports_password": true,
+            }]}),
+        );
+        // The same route with a foreign Host still refuses: the
+        // guard above passed on the exact origin, not an open gate.
+        let refused = client
+            .get(format!("{base}/api/auth/providers"))
+            .header("Host", "evil.example")
+            .header("Origin", PROXY_ORIGIN)
+            .send()
+            .await
+            .expect("evil host transport");
+        assert_eq!(refused.status(), 403);
+
+        // (b) Anonymous `/` navigates to the login page.
+        let root = client
+            .get(format!("{base}/"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .send()
+            .await
+            .expect("root transport");
+        assert_eq!(root.status(), 302);
+        assert_eq!(
+            root.headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("/login?next=%2F"),
+        );
+
+        // (c) Anonymous data reads 401 in the pinned shape.
+        let config = client
+            .get(format!("{base}/api/config"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .send()
+            .await
+            .expect("config transport");
+        assert_eq!(config.status(), 401);
+        assert_eq!(
+            config
+                .json::<serde_json::Value>()
+                .await
+                .expect("config json"),
+            serde_json::json!({"error": "unauthorized", "Detail": "Unauthorized"}),
+        );
+
+        // (d) Password login with the exact Origin sets the session family.
+        let login = client
+            .post(format!("{base}/auth/password-login"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .json(&serde_json::json!({
+                "provider": "basic",
+                "username": "op",
+                "password": "s3cret!",
+            }))
+            .send()
+            .await
+            .expect("login transport");
+        assert_eq!(login.status(), 200);
+        let set = proxy_set_cookies(&login);
+        for name in ["hermes_session_at", "hermes_session_rt"] {
+            let cookie = set
+                .iter()
+                .find(|cookie| cookie.starts_with(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("{name} set: {set:?}"));
+            for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"] {
+                assert!(cookie.contains(attr), "{name} carries {attr}: {cookie}");
+            }
+            assert!(
+                !cookie.to_ascii_lowercase().contains("domain="),
+                "{name} stays host-only: {cookie}"
+            );
+            let value = cookie
+                .split(';')
+                .next()
+                .expect("pair")
+                .split_once('=')
+                .expect("pair")
+                .1;
+            assert_eq!(value.len(), 43, "{name} is a 32-byte nonce");
+        }
+        assert_eq!(
+            login.json::<serde_json::Value>().await.expect("login json"),
+            serde_json::json!({"ok": true, "next": "/"}),
+        );
+        let cookies = cookie_header(&set);
+
+        // (e) The session verifies as the configured owner.
+        let me = client
+            .get(format!("{base}/api/auth/me"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .header("Cookie", &cookies)
+            .send()
+            .await
+            .expect("me transport");
+        assert_eq!(me.status(), 200);
+        let me_body: serde_json::Value = me.json().await.expect("me json");
+        assert_eq!(me_body["user_id"], "op");
+        assert_eq!(me_body["provider"], "basic");
+        assert_eq!(me_body["display_name"], "op");
+        assert_eq!(me_body["email"], "");
+        assert_eq!(me_body["org_id"], "");
+        assert!(
+            me_body["expires_at"].as_u64().is_some_and(|exp| exp > 0),
+            "expiry set: {me_body}"
+        );
+
+        // (f) Authenticated status serves the full rollup, not discovery metadata.
+        let status = client
+            .get(format!("{base}/api/status"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .header("Cookie", &cookies)
+            .send()
+            .await
+            .expect("status transport");
+        assert_eq!(status.status(), 200);
+        let status_body: serde_json::Value = status.json().await.expect("status json");
+        assert_eq!(status_body["auth_required"], true);
+        assert!(
+            status_body.get("gateway_platforms").is_some(),
+            "full rollup served: {status_body}"
+        );
+        assert!(
+            status_body.as_object().is_some_and(|body| body.len() > 4),
+            "beyond discovery keys: {status_body}"
+        );
+
+        // (g) The window ticket mints, redeems once, then 403s on replay.
+        let mint = client
+            .post(format!("{base}/api/webapp/window-ticket"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .header("Cookie", &cookies)
+            .send()
+            .await
+            .expect("mint transport");
+        assert_eq!(mint.status(), 200);
+        let mint_body: serde_json::Value = mint.json().await.expect("mint json");
+        let ticket = mint_body["ticket"]
+            .as_str()
+            .expect("ticket string")
+            .to_owned();
+        assert_eq!(ticket.len(), 43, "32-byte opaque nonce");
+        let redeem = || {
+            client
+                .post(format!("{base}/webapp/window-session"))
+                .header("Host", PROXY_HOST)
+                .header("Origin", PROXY_ORIGIN)
+                .header("Cookie", &cookies)
+                .header("X-Hermes-Window-Ticket", &ticket)
+        };
+        let first = redeem().send().await.expect("redeem transport");
+        assert_eq!(first.status(), 200);
+        assert_eq!(
+            first
+                .json::<serde_json::Value>()
+                .await
+                .expect("redeem json"),
+            serde_json::json!({"ok": true}),
+        );
+        let replay = redeem().send().await.expect("replay transport");
+        assert_eq!(replay.status(), 403);
+        assert_eq!(
+            replay
+                .json::<serde_json::Value>()
+                .await
+                .expect("replay json"),
+            serde_json::json!({"detail": "Webapp window link expired or was already used; open a new window"}),
+        );
+
+        // (h) Logout clears the family; the old cookie 401s afterwards.
+        let logout = client
+            .post(format!("{base}/auth/logout"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .header("Cookie", &cookies)
+            .send()
+            .await
+            .expect("logout transport");
+        assert_eq!(logout.status(), 302);
+        assert_eq!(
+            logout
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("/login"),
+        );
+        let cleared = proxy_set_cookies(&logout);
+        for name in ["hermes_session_at", "hermes_session_rt"] {
+            assert!(
+                cleared
+                    .iter()
+                    .any(|cookie| cookie.starts_with(&format!("{name}=;"))
+                        && cookie.contains("Max-Age=0")),
+                "{name} expired: {cleared:?}"
+            );
+        }
+        let stale = client
+            .get(format!("{base}/api/auth/me"))
+            .header("Host", PROXY_HOST)
+            .header("Origin", PROXY_ORIGIN)
+            .header("Cookie", &cookies)
+            .send()
+            .await
+            .expect("stale transport");
+        assert_eq!(stale.status(), 401);
+        assert_eq!(
+            stale.json::<serde_json::Value>().await.expect("stale json"),
+            serde_json::json!({"detail": "Unauthorized"}),
+        );
+    }
 }
