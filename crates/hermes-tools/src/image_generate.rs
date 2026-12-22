@@ -14,7 +14,9 @@
 //! reference parts, plus the Dedicated Images API surface POST
 //! `/images/generations` for curated or catalog-listed models
 //! with per-model knob filtering; default model chain with
-//! classified fallback). Selection mirrors
+//! classified fallback), `xai` (POST `/images/generations` with
+//! ratio + resolution, edits via `/images/edits` with at most
+//! three preflight-validated sources). Selection mirrors
 //! upstream `image_gen.provider`: the registering layer resolves it (and
 //! every key/base/model) into [`ImageGenToolConfig`] from profile secrets —
 //! this crate never reads env or config files, and keys are never logged.
@@ -64,21 +66,23 @@ use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, hand
 mod krea;
 mod meta;
 mod openrouter;
+pub(crate) mod xai;
 
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
-pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 6] = [
+pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 7] = [
     "fal",
     "deepinfra",
     "openai",
     "meta-ai",
     "krea",
     "openrouter",
+    "xai",
 ];
 /// Upstream provider ids deliberately not implemented here (named in
 /// `unsupported_provider` errors, never silently rerouted).
-pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 3] = ["xai", "openai-codex", "nous"];
+pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 2] = ["openai-codex", "nous"];
 /// Delivery-image download timeout (upstream `save_url_image` timeout).
 pub const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Local source inlining cap (bytes read from a profile-local file).
@@ -311,6 +315,13 @@ fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabi
             max_reference_images: openrouter::MAX_REFERENCE_IMAGES,
             supports_upscale: false,
         },
+        "xai" => ImageCapabilities {
+            modalities: vec!["text".into(), "image".into()],
+            // Upstream capabilities: two references beyond the
+            // primary source (three sources total on the wire).
+            max_reference_images: xai::MAX_SOURCE_IMAGES - 1,
+            supports_upscale: false,
+        },
         _ => {
             let model_pin = config
                 .providers
@@ -414,6 +425,22 @@ impl HermesToolRegistry {
                 }
             }
         }
+        if provider == "xai"
+            && let Some(properties) = spec
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+        {
+            properties.insert(
+                "resolution".into(),
+                json!({
+                    "type": "string",
+                    "enum": ["1k", "2k"],
+                    "description": "xAI output resolution for text-to-image (edits carry no resolution).",
+                    "default": "1k"
+                }),
+            );
+        }
         self.register_with_handler_opts(
             spec,
             image_generate_handler(config),
@@ -474,6 +501,7 @@ fn key_env_for(provider: &str) -> &'static str {
         "meta-ai" => "META_MODEL_API_KEY",
         "krea" => "KREA_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
+        "xai" => "XAI_API_KEY",
         _ => "the provider API key",
     }
 }
@@ -485,6 +513,7 @@ fn default_base_for(provider: &str) -> &'static str {
         "meta-ai" => meta::DEFAULT_BASE_URL,
         "krea" => krea::DEFAULT_BASE_URL,
         "openrouter" => openrouter::DEFAULT_BASE_URL,
+        "xai" => xai::DEFAULT_BASE_URL,
         _ => FAL_DEFAULT_BASE_URL,
     }
 }
@@ -1193,6 +1222,15 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    } else if provider == "xai" {
+        // xAI preflights its three-source cap and per-source validity
+        // before any file is opened, then inlines confined locals
+        // itself (F2); the generic inlining would open files first.
+        raw_sources
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     } else {
         match inline_local_sources(&config.profile_home, &raw_sources).await {
             Ok(s) => s,
@@ -1305,9 +1343,12 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             .or_else(|| request.num_images.map(|n| json!(n))),
     };
 
+    let xai_resolution = arg_string(args, "resolution");
+
     let mut openrouter_usage: Option<Value> = None;
     let mut openrouter_extra: Option<Value> = None;
     let mut krea_extras: Option<Value> = None;
+    let mut xai_extras: Option<Value> = None;
     let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match provider {
         "deepinfra" => {
             let client = match DeepInfraImageClient::new(
@@ -1351,6 +1392,24 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             }
             Err(error) => Err(error),
         },
+        "xai" => {
+            match xai::generate_xai(config, endpoint, &request, xai_resolution.as_deref()).await {
+                Ok(outcome) => {
+                    xai_extras = Some(outcome.extras);
+                    Ok(outcome.result)
+                }
+                Err(failure) => {
+                    return image_error(
+                        &failure.message,
+                        failure.error_type,
+                        provider,
+                        &failure.model,
+                        &prompt,
+                        aspect,
+                    );
+                }
+            }
+        }
         "openrouter" => {
             match openrouter::generate_openrouter(config, endpoint, &request, &image_knobs).await {
                 Ok(outcome) => {
@@ -1523,6 +1582,14 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         payload["usage"] = usage;
     }
     if let Some(extras) = krea_extras
+        && let Some(extras) = extras.as_object()
+        && let Some(envelope) = payload.as_object_mut()
+    {
+        for (key, value) in extras {
+            envelope.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(extras) = xai_extras
         && let Some(extras) = extras.as_object()
         && let Some(envelope) = payload.as_object_mut()
     {
@@ -1805,7 +1872,7 @@ mod tests {
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("FAL_KEY"), "{err}");
         assert!(
-            err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter"),
+            err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter, xai"),
             "{err}"
         );
         assert!(fake.captured().is_empty());
@@ -1822,7 +1889,6 @@ mod tests {
 
         // Known upstream but unimplemented, and fully unknown names.
         for (provider, expected_type) in [
-            ("xai", "unsupported_provider"),
             ("nous", "unsupported_provider"),
             ("bogus-xyz", "provider_not_registered"),
         ] {
@@ -1837,21 +1903,27 @@ mod tests {
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
             assert!(
-                err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter"),
+                err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter, xai"),
                 "{err}"
             );
             assert!(err.contains(provider), "{err}");
             assert!(fake.captured().is_empty());
         }
 
-        // Configured default naming an unimplemented provider.
+        // Configured default xai is implemented now but needs a
+        // credential: an unconfigured endpoint is a named
+        // auth_required error naming XAI_API_KEY.
         let fake = ScriptedTransport::new(vec![]);
         let mut cfg = config(fake, dir.path(), HashMap::new());
         cfg.default_provider = Some("xai".into());
         let out = image_generate_handler(cfg)(json!({"prompt": "cat"}))
             .await
             .unwrap();
-        assert_eq!(out["error_type"], "unsupported_provider", "{out}");
+        assert_eq!(out["error_type"], "auth_required", "{out}");
+        assert!(
+            out["error"].as_str().unwrap().contains("XAI_API_KEY"),
+            "{out}"
+        );
         assert!(out["error"].as_str().unwrap().contains("xai"), "{out}");
     }
 

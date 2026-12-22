@@ -5349,6 +5349,52 @@ fn media_endpoint(
     })
 }
 
+/// Whether a base candidate sits on the xAI inference origin
+/// (upstream `_xai_validate_inference_base_url` with
+/// `allow_grok_proxy=False`): HTTPS, host `x.ai` or a `*.x.ai`
+/// subdomain, no userinfo or backslash in the authority, and a
+/// numeric port when one is present. The grok chat proxy host is
+/// deliberately not accepted for direct media REST endpoints.
+fn xai_base_is_inference_pinned(candidate: &str) -> bool {
+    let trimmed = candidate.trim().trim_end_matches('/');
+    if trimmed.contains('\\') {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    let host = host.to_ascii_lowercase();
+    host == "x.ai" || host.ends_with(".x.ai")
+}
+
+/// Profile xAI base for image endpoints: the candidate when it is
+/// pinned to the inference origin, else the api.x.ai default
+/// (upstream warn-and-fallback, so a bearer is never sent to an
+/// unverified host).
+fn xai_inference_base_or_default(candidate: &str) -> String {
+    if xai_base_is_inference_pinned(candidate) {
+        candidate.trim().trim_end_matches('/').to_string()
+    } else {
+        hermes_media::web_search::DEFAULT_XAI_BASE_URL.to_owned()
+    }
+}
+
 /// xAI OAuth bearer from one profile's `auth.json`: the first
 /// healthy `credential_pool.xai-oauth` entry (priority order), else
 /// the `providers.xai-oauth` singleton token. Secret values never
@@ -5642,16 +5688,18 @@ fn media_roots(profile_home: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// `image_generate` config: implemented providers only (`fal`,
-/// `deepinfra`, `openai`, `meta-ai`, `krea`, `openrouter`
+/// `deepinfra`, `openai`, `meta-ai`, `krea`, `openrouter`, `xai`
 /// endpoints keyed from profile secrets; `meta-ai` keys in
 /// order `MODEL_API_KEY` > `META_API_KEY` > `META_MODEL_API_KEY`,
 /// with `META_BASE_URL` / `META_IMAGE_MODEL` env overrides;
 /// `krea` from `KREA_API_KEY` with the `KREA_IMAGE_MODEL` env
 /// override; `openrouter` keys from `OPENROUTER_API_KEY` with
 /// `OPENROUTER_IMAGE_MODEL` pinning the chat model over scoped
-/// config; `xai` selections reach the handler's named
-/// `unsupported_provider` refusal). Unset selection keeps the
-/// fal fallback inside the handler.
+/// config; `xai` from the profile `xai-oauth` pool first, else
+/// `XAI_API_KEY`, with `XAI_IMAGE_MODEL` pinning the model over
+/// scoped config and its base pinned to the xAI inference origin
+/// so a bearer can never be sent to another host). Unset
+/// selection keeps the fal fallback inside the handler.
 fn image_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -5711,6 +5759,40 @@ fn image_gen_config(
         && let Some(base) = config_base_url_at(profile_home)
     {
         endpoint.base_url = base;
+    }
+    // xAI (F2): profile `xai-oauth` pool credentials first (the
+    // port's provider-pool resolution shared with xAI web search),
+    // else `XAI_API_KEY`. Base precedence mirrors upstream
+    // credential resolution: `HERMES_XAI_BASE_URL` >
+    // `XAI_BASE_URL` > `image_gen.xai.base_url` > provider
+    // default, pinned to the xAI inference origin here — the one
+    // place that knows whether the bearer is an OAuth token —
+    // so it can never be sent to another host; an unpinned
+    // candidate falls back to the default (upstream
+    // warn-and-fallback). `XAI_IMAGE_MODEL` outranks scoped config.
+    if let (Some(credential), _is_oauth) =
+        resolve_xai_search_credentials(Some(profile_home), secrets)
+    {
+        let candidate = secret_nonempty(secrets, "HERMES_XAI_BASE_URL")
+            .or_else(|| secret_nonempty(secrets, "XAI_BASE_URL"))
+            .or_else(|| {
+                let configured = media_provider_base_url(config, "image_gen", "xai");
+                (!configured.is_empty()).then_some(configured)
+            });
+        let base_url = match candidate {
+            None => String::new(),
+            Some(candidate) => xai_inference_base_or_default(&candidate),
+        };
+        let model = secret_nonempty(secrets, "XAI_IMAGE_MODEL")
+            .or_else(|| media_provider_model(config, "image_gen", "xai"));
+        providers.insert(
+            "xai".to_owned(),
+            hermes_tools::ProviderEndpoint {
+                api_key: Some(credential),
+                base_url,
+                model,
+            },
+        );
     }
     let (cache_dir, home) = media_roots(profile_home);
     let mut tool_config =
@@ -10547,7 +10629,16 @@ mod tests {
             ))
             .await
             .expect("dispatch resolves");
-        assert_eq!(image["error_type"], "unsupported_provider", "{image}");
+        // xAI images are implemented (F2) but unkeyed here: named
+        // auth_required naming the env var, like Krea below.
+        assert_eq!(image["error_type"], "auth_required", "{image}");
+        assert!(
+            image["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("XAI_API_KEY"),
+            "{image}"
+        );
         // Krea is implemented but unkeyed here: named auth_required
         // naming the env var, never a silent fallback.
         let krea = registry
@@ -15135,6 +15226,55 @@ fallback_providers:
             .get("openrouter")
             .expect("openrouter endpoint");
         assert_eq!(endpoint.model.as_deref(), Some("cfg-model"));
+    }
+
+    #[test]
+    fn xai_image_endpoint_key_model_and_origin_pin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport: std::sync::Arc<dyn hermes_media::HttpTransport> =
+            std::sync::Arc::new(hermes_media::ReqwestTransport::new());
+
+        // XAI_API_KEY keys the endpoint (no OAuth pool in this
+        // profile); XAI_IMAGE_MODEL outranks scoped config; an
+        // off-origin base override falls back to the api.x.ai
+        // default so the bearer can never reach another host.
+        let secrets = secrets_with(
+            &[
+                ("XAI_API_KEY", "xai-key"),
+                ("XAI_IMAGE_MODEL", "grok-imagine-image-2.0"),
+                ("HERMES_XAI_BASE_URL", "https://evil.example.test/v1"),
+            ],
+            dir.path(),
+        );
+        let config = serde_json::json!({
+            "image_gen": {
+                "xai": {"model": "cfg-model", "base_url": "https://cfg.example.test/v1"}
+            }
+        });
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport.clone());
+        let endpoint = cfg.providers.get("xai").expect("xai endpoint");
+        assert_eq!(endpoint.api_key.as_deref(), Some("xai-key"));
+        assert_eq!(endpoint.model.as_deref(), Some("grok-imagine-image-2.0"));
+        assert_eq!(endpoint.base_url, "https://api.x.ai/v1");
+
+        // An on-origin override is kept (trailing slash dropped);
+        // without the model env pin, scoped config model applies.
+        let secrets = secrets_with(
+            &[
+                ("XAI_API_KEY", "xai-key"),
+                ("XAI_BASE_URL", "https://api.x.ai/v1/"),
+            ],
+            dir.path(),
+        );
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport.clone());
+        let endpoint = cfg.providers.get("xai").expect("xai endpoint");
+        assert_eq!(endpoint.base_url, "https://api.x.ai/v1");
+        assert_eq!(endpoint.model.as_deref(), Some("cfg-model"));
+
+        // No credential at all leaves xai unconfigured.
+        let secrets = secrets_with(&[], dir.path());
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport);
+        assert!(!cfg.providers.contains_key("xai"));
     }
 
     #[tokio::test]
