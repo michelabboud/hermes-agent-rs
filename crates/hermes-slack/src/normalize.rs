@@ -323,20 +323,32 @@ pub(crate) fn normalize_rich_message(
     if subtype != "message_changed" && !ALLOWED_SUBTYPES.contains(&msg_subtype) {
         return Ok(None);
     }
-    // Foreign Slack Connect DM authors belong to another workspace.
-    let author_team = str_field(msg, "user_team")
-        .or_else(|| str_field(msg, "team_id"))
-        .or_else(|| str_field(msg, "team"))
-        .or_else(|| str_field(event, "user_team"));
-    if let Some(team) = author_team
-        && team != live.team
-    {
-        return Ok(None);
-    }
     let channel = str_field(msg, "channel")
         .or_else(|| str_field(event, "channel"))
         .ok_or_else(|| malformed("message event without channel"))?
         .to_owned();
+    let channel_type = str_field(msg, "channel_type")
+        .or_else(|| str_field(event, "channel_type"))
+        .unwrap_or("");
+    let is_dm = channel_type == "im" || channel.starts_with('D');
+    // A Slack Connect external-org user can DM the bot even though their
+    // home workspace never installed it: their DM carries the sender's
+    // org as the inner team while the envelope resolves to our install.
+    // Gate DMs only — shared-channel posts keep their own addressing
+    // rules — and only on `T…` workspace ids (`user_team` can be an
+    // enterprise `E…` id that must not fire the gate).
+    if is_dm {
+        let author_team = str_field(msg, "user_team")
+            .or_else(|| str_field(msg, "team_id"))
+            .or_else(|| str_field(msg, "team"))
+            .or_else(|| str_field(event, "user_team"));
+        if let Some(team) = author_team
+            && team != live.team
+            && team.starts_with('T')
+        {
+            return Ok(None);
+        }
+    }
     let user = str_field(msg, "user")
         .or_else(|| str_field(event, "user"))
         .ok_or_else(|| malformed("message event without user"))?
@@ -351,10 +363,6 @@ pub(crate) fn normalize_rich_message(
         return Ok(None);
     }
     let is_bot = msg.get("bot_id").is_some() || msg_subtype == "bot_message";
-    let channel_type = str_field(msg, "channel_type")
-        .or_else(|| str_field(event, "channel_type"))
-        .unwrap_or("");
-    let is_dm = channel_type == "im" || channel.starts_with('D');
     if is_dm && live.disable_dms {
         return Ok(None);
     }
@@ -407,6 +415,11 @@ pub(crate) fn normalize_rich_message(
         false
     } else if in_list(&live.free_response_channels) {
         true
+    } else if live.strict_mention {
+        // Strict mode ignores unmentioned, non-free posts until the bot
+        // is @-mentioned again (Python `_channel_gate_allows` strict
+        // branch, which also runs before the wake check).
+        false
     } else {
         !live.require_mention
     };
