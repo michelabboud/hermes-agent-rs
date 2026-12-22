@@ -68,7 +68,7 @@ const LOCK_PATIENCE: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyStorage {
+pub enum KeyStorage {
     File,
     Keychain,
 }
@@ -84,12 +84,31 @@ impl KeyStorage {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::File => "file",
             Self::Keychain => "keychain",
         }
     }
+}
+
+/// Verified live location of the vault key (F25 status/migration
+/// report). `storage` is `None` only when no key exists anywhere and
+/// no ciphertext is present. `path`/`account`/`service` are the
+/// non-secret locator for the live copy. `pending_old_copy_removal`
+/// means a published migration still has a second usable copy to
+/// retire. `configured_storage` is the new-vault preference this
+/// handle was opened with; persisting preference changes is the
+/// caller's config write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultKeyLocation {
+    pub storage: Option<KeyStorage>,
+    pub path: Option<PathBuf>,
+    pub account: Option<String>,
+    pub service: Option<String>,
+    pub pending_old_copy_removal: bool,
+    pub configured_storage: KeyStorage,
+    pub has_ciphertext: bool,
 }
 
 /// One stored login record (the encrypted payload shape).
@@ -338,6 +357,319 @@ impl LocalCredentialVault {
         Ok(true)
     }
 
+    /// Verified live location of the vault key under the lock: the
+    /// copy on disk is re-read, must match the opened key, and must
+    /// decrypt any existing ciphertext. Never creates a key.
+    pub fn key_location(&self) -> Result<VaultKeyLocation, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        let (kind, pending, keyref) = self.live_key_state_locked()?;
+        let has_ciphertext = has_ciphertext(&self.vault_path);
+        let Some(storage) = kind else {
+            if has_ciphertext {
+                return Err(missing_key_error(self));
+            }
+            return Ok(self.location_from(kind, pending, &keyref, has_ciphertext));
+        };
+        let live_key = self.load_exact_key(storage, keyref.as_ref())?;
+        if live_key.as_slice() != self.key_bytes() {
+            return Err(CredentialVaultError::Corrupt(
+                "the live vault key location does not hold the opened vault key".to_string(),
+            ));
+        }
+        if has_ciphertext {
+            self.read_records_with_key(&live_key)?;
+        }
+        Ok(self.location_from(kind, pending, &keyref, has_ciphertext))
+    }
+
+    /// Move the vault key to `target` storage under the profile vault
+    /// lock (F25): re-read the source, prove it decrypts, stage the
+    /// same key at the destination, re-read the destination and prove
+    /// it decrypts, durably publish the key reference, and only then
+    /// retire the old copy. Any verification or publication failure
+    /// aborts before retiring, leaving the original vault readable.
+    /// A retire failure still returns the published location with
+    /// `pending_old_copy_removal` set; the old usable copy remains
+    /// and the migration can be retried. Persisting the
+    /// `vault.key_storage` preference is the caller's config write,
+    /// done before calling this so both publications precede retiring.
+    /// With no key anywhere and no ciphertext there is nothing to
+    /// move: the current (empty) location is returned unchanged and
+    /// no key is created.
+    pub fn migrate_key(
+        &self,
+        target: KeyStorage,
+    ) -> Result<VaultKeyLocation, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        let (kind, pending, keyref) = self.live_key_state_locked()?;
+        let has_ciphertext = has_ciphertext(&self.vault_path);
+        let Some(source_storage) = kind else {
+            if has_ciphertext {
+                return Err(missing_key_error(self));
+            }
+            return Ok(self.location_from(kind, pending, &keyref, has_ciphertext));
+        };
+        let source_key = self.load_exact_key(source_storage, keyref.as_ref())?;
+        if source_key.as_slice() != self.key_bytes() {
+            return Err(CredentialVaultError::Corrupt(
+                "the live vault key location does not hold the opened vault key".to_string(),
+            ));
+        }
+        if has_ciphertext {
+            self.read_records_with_key(&source_key)?;
+        }
+        if source_storage == target && !pending {
+            return Ok(self.location_from(kind, pending, &keyref, has_ciphertext));
+        }
+
+        // Stage the same key at the destination. An existing
+        // destination copy (both-copies state) must already hold the
+        // same key; it is never overwritten blindly.
+        let mut staged_account: Option<String> = None;
+        let mut dest_keyref: Option<Keyref> = None;
+        match target {
+            KeyStorage::File => {
+                if path_exists(&self.key_path) {
+                    let existing = self.load_exact_key(KeyStorage::File, None)?;
+                    if existing != source_key {
+                        return Err(CredentialVaultError::Backend(
+                            "the destination vault key file does not match the live \
+                             vault key; refusing to overwrite it"
+                                .to_string(),
+                        ));
+                    }
+                } else {
+                    write_key_file(&self.key_path, &source_key)?;
+                    fsync_dir(&self.vault_dir)?;
+                }
+            }
+            KeyStorage::Keychain => {
+                let store = self.keychain.as_deref().ok_or_else(|| {
+                    CredentialVaultError::Backend(
+                        "vault.key_storage is keychain but no OS keychain provider was \
+                         injected; refusing to fall back to a key file"
+                            .to_string(),
+                    )
+                })?;
+                if let Some(existing_ref) = &keyref {
+                    let existing = load_exact_keychain_key(
+                        store,
+                        &existing_ref.service,
+                        &existing_ref.account,
+                    )?;
+                    if existing != source_key {
+                        return Err(CredentialVaultError::Backend(
+                            "the destination keychain entry does not match the live \
+                             vault key; refusing to overwrite it"
+                                .to_string(),
+                        ));
+                    }
+                    dest_keyref = Some(Keyref {
+                        service: existing_ref.service.clone(),
+                        account: existing_ref.account.clone(),
+                    });
+                } else {
+                    let account = format!("vault-{}", hex_encode(&random_bytes::<16>()?));
+                    store_keychain_key(store, KEYCHAIN_SERVICE, &account, &source_key)?;
+                    staged_account = Some(account.clone());
+                    dest_keyref = Some(Keyref {
+                        service: KEYCHAIN_SERVICE.to_string(),
+                        account,
+                    });
+                }
+            }
+        }
+
+        // Re-read the destination fresh and prove it decrypts before
+        // publishing or retiring anything.
+        let dest_key = match target {
+            KeyStorage::File => self.load_exact_key(KeyStorage::File, None)?,
+            KeyStorage::Keychain => match &dest_keyref {
+                Some(dest_ref) => {
+                    let store = self.keychain.as_deref().ok_or_else(|| {
+                        CredentialVaultError::Backend(
+                            "vault.key_storage is keychain but no OS keychain provider \
+                             was injected; refusing to fall back to a key file"
+                                .to_string(),
+                        )
+                    })?;
+                    load_exact_keychain_key(store, &dest_ref.service, &dest_ref.account)?
+                }
+                None => {
+                    return Err(CredentialVaultError::Backend(
+                        "vault key migration destination was not staged".to_string(),
+                    ));
+                }
+            },
+        };
+        if dest_key != source_key {
+            self.cleanup_staged_entry(&staged_account);
+            return Err(CredentialVaultError::Backend(
+                "the migrated vault key did not read back as the live key; \
+                 migration aborted before publishing, the original key copy is untouched"
+                    .to_string(),
+            ));
+        }
+        if has_ciphertext && let Err(e) = self.read_records_with_key(&dest_key) {
+            self.cleanup_staged_entry(&staged_account);
+            return Err(e);
+        }
+
+        // Durably publish the key reference before retiring the old
+        // copy. (A file destination was already published atomically
+        // by staging; the caller's config publish precedes this call.)
+        if let (Some(account), Some(dest_ref)) = (&staged_account, &dest_keyref) {
+            if let Err(e) = write_keyref(self, dest_ref) {
+                self.cleanup_staged_entry(&staged_account);
+                return Err(e);
+            }
+            let _ = account;
+        }
+
+        // Retire the old copy. Failure leaves it usable in place and
+        // reports a retryable pending removal instead of failing the
+        // published migration.
+        let mut retire_pending = false;
+        match target {
+            KeyStorage::File => {
+                // Old copy is the keychain entry named by the owned
+                // keyref captured before publishing.
+                match (&self.keychain, &keyref) {
+                    (Some(store), Some(old_ref)) => {
+                        match store.delete(&old_ref.service, &old_ref.account) {
+                            Ok(_) => match std::fs::remove_file(&self.ref_path) {
+                                Ok(()) => {
+                                    if fsync_dir(&self.vault_dir).is_err() {
+                                        retire_pending = true;
+                                    }
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                Err(_) => retire_pending = true,
+                            },
+                            Err(_) => retire_pending = true,
+                        }
+                    }
+                    _ => retire_pending = true,
+                }
+            }
+            KeyStorage::Keychain => match std::fs::remove_file(&self.key_path) {
+                Ok(()) => {
+                    if fsync_dir(&self.vault_dir).is_err() {
+                        retire_pending = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => retire_pending = true,
+            },
+        }
+        let (_, still_pending, _) = self.live_key_state_locked()?;
+        let ciphertext_now =
+            std::fs::symlink_metadata(&self.vault_path).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let mut location = self.location_from(
+            Some(target),
+            retire_pending || still_pending,
+            &dest_keyref,
+            ciphertext_now,
+        );
+        if retire_pending || still_pending {
+            location.pending_old_copy_removal = true;
+        }
+        Ok(location)
+    }
+
+    /// Best-effort removal of the exact keychain entry this migration
+    /// call just staged (never an entry merely resembling ours).
+    fn cleanup_staged_entry(&self, staged_account: &Option<String>) {
+        if let (Some(store), Some(account)) = (&self.keychain, staged_account) {
+            let _ = store.delete(KEYCHAIN_SERVICE, account);
+        }
+    }
+
+    /// Live key state from what is actually on disk: exactly one copy,
+    /// both copies (pending removal; live side follows the configured
+    /// preference), or none. Caller holds the lock.
+    fn live_key_state_locked(
+        &self,
+    ) -> Result<(Option<KeyStorage>, bool, Option<Keyref>), CredentialVaultError> {
+        let has_file = path_exists(&self.key_path);
+        let has_ref = path_exists(&self.ref_path);
+        let keyref = if has_ref {
+            Some(read_keyref(self)?)
+        } else {
+            None
+        };
+        let (kind, pending) = match (has_file, has_ref) {
+            (true, true) => (Some(self.key_storage), true),
+            (true, false) => (Some(KeyStorage::File), false),
+            (false, true) => (Some(KeyStorage::Keychain), false),
+            (false, false) => (None, false),
+        };
+        Ok((kind, pending, keyref))
+    }
+
+    fn location_from(
+        &self,
+        storage: Option<KeyStorage>,
+        pending: bool,
+        keyref: &Option<Keyref>,
+        has_ciphertext: bool,
+    ) -> VaultKeyLocation {
+        let (mut path, mut account, mut service) = (None, None, None);
+        match storage {
+            Some(KeyStorage::File) => path = Some(self.key_path.clone()),
+            Some(KeyStorage::Keychain) => {
+                if let Some(keyref) = keyref {
+                    account = Some(keyref.account.clone());
+                    service = Some(keyref.service.clone());
+                }
+            }
+            None => {}
+        }
+        VaultKeyLocation {
+            storage,
+            path,
+            account,
+            service,
+            pending_old_copy_removal: pending,
+            configured_storage: self.key_storage,
+            has_ciphertext,
+        }
+    }
+
+    /// Load the exact key bytes at a storage location. Unlike
+    /// [`load_or_create_key`] this never creates or recreates a key.
+    /// Caller holds the lock.
+    fn load_exact_key(
+        &self,
+        storage: KeyStorage,
+        keyref: Option<&Keyref>,
+    ) -> Result<[u8; KEY_LEN], CredentialVaultError> {
+        match storage {
+            KeyStorage::File => {
+                let bytes = read_bounded(&self.key_path, MAX_KEY_FILE_BYTES)?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| malformed_key_file())?;
+                parse_key_hex(text.trim()).ok_or_else(malformed_key_file)
+            }
+            KeyStorage::Keychain => {
+                let keyref = keyref.ok_or_else(|| {
+                    CredentialVaultError::Corrupt(
+                        "vault-rs.keyref does not describe a keychain entry".to_string(),
+                    )
+                })?;
+                let store = self.keychain.as_deref().ok_or_else(|| {
+                    CredentialVaultError::Backend(
+                        "the vault key is in the OS keychain but no keychain provider \
+                         was injected; refusing to fall back to a key file"
+                            .to_string(),
+                    )
+                })?;
+                load_exact_keychain_key(store, &keyref.service, &keyref.account)
+            }
+        }
+    }
+
     fn allocate_handle(&self, records: &[StoredRecord]) -> Result<String, CredentialVaultError> {
         for _ in 0..16 {
             let handle = format!("vault_{}", hex_encode(&random_bytes::<6>()?));
@@ -391,10 +723,20 @@ impl LocalCredentialVault {
         self.key.expose_secret()
     }
 
-    /// Load and decrypt the record list. Caller must hold the vault lock.
-    /// A missing vault file is an empty vault; anything present must be a
-    /// well-formed current-version envelope that decrypts under our key.
+    /// Load and decrypt the record list under the opened key. Caller
+    /// must hold the vault lock.
     fn read_records_locked(&self) -> Result<Vec<StoredRecord>, CredentialVaultError> {
+        self.read_records_with_key(self.key_bytes())
+    }
+
+    /// Load and decrypt the record list under `key_bytes`. Caller must
+    /// hold the vault lock. A missing vault file is an empty vault;
+    /// anything present must be a well-formed current-version envelope
+    /// that decrypts under the given key.
+    fn read_records_with_key(
+        &self,
+        key_bytes: &[u8],
+    ) -> Result<Vec<StoredRecord>, CredentialVaultError> {
         let meta = match std::fs::symlink_metadata(&self.vault_path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -437,7 +779,7 @@ impl LocalCredentialVault {
         let mut ciphertext = hex_decode(&envelope.ciphertext).ok_or_else(|| {
             CredentialVaultError::Corrupt("vault file is malformed (bad ciphertext)".to_string())
         })?;
-        let unbound = UnboundKey::new(&AES_256_GCM, self.key_bytes()).map_err(|_| {
+        let unbound = UnboundKey::new(&AES_256_GCM, key_bytes).map_err(|_| {
             CredentialVaultError::Corrupt(
                 "vault file could not be decrypted (key mismatch or corruption)".to_string(),
             )
@@ -812,6 +1154,7 @@ fn missing_key_error(vault: &LocalCredentialVault) -> CredentialVaultError {
 }
 
 /// Non-secret pointer to a keychain entry, owned by one vault directory.
+#[derive(Clone)]
 struct Keyref {
     service: String,
     account: String,
@@ -886,6 +1229,31 @@ fn load_keychain_key(
                 Ok(key)
             }
         }
+    }
+}
+
+/// Load the exact key bytes a keychain entry holds. Unlike
+/// [`load_keychain_key`] this never recreates a missing entry:
+/// migration and status must prove what is actually stored.
+fn load_exact_keychain_key(
+    store: &dyn CredentialStore,
+    service: &str,
+    account: &str,
+) -> Result<[u8; KEY_LEN], CredentialVaultError> {
+    let found = store.get(service, account).map_err(|e| {
+        CredentialVaultError::Backend(format!("the OS keychain did not answer: {e}"))
+    })?;
+    match found {
+        Some(encoded) => parse_key_hex(encoded.trim()).ok_or_else(|| {
+            CredentialVaultError::Corrupt(
+                "keychain entry does not hold a valid vault key".to_string(),
+            )
+        }),
+        None => Err(CredentialVaultError::Backend(
+            "the keychain entry named by vault-rs.keyref is missing; \
+             refusing to invent a replacement key"
+                .to_string(),
+        )),
     }
 }
 
@@ -1696,5 +2064,270 @@ mod tests {
         let cipher = std::fs::read_to_string(vault_file(&profile)).expect("ciphertext");
         assert!(!cipher.contains(&card));
         assert!(!cipher.contains("drop-me"));
+    }
+
+    /// Scripted keychain for migration tests: delegates to a shared
+    /// in-memory store, with failure injection (failing set/delete, or
+    /// a wrong key handed back on the Nth read). Injected failure text
+    /// is generic and carries no key material.
+    struct ScriptedStore {
+        inner: Arc<InMemoryCredentialStore>,
+        fail_set: bool,
+        fail_delete: bool,
+        wrong_on_get: Option<usize>,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedStore {
+        fn new(inner: Arc<InMemoryCredentialStore>) -> Self {
+            Self {
+                inner,
+                fail_set: false,
+                fail_delete: false,
+                wrong_on_get: None,
+                gets: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CredentialStore for ScriptedStore {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, CredentialError> {
+            let n = self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if self.wrong_on_get == Some(n) {
+                return Ok(Some("00".repeat(32)));
+            }
+            self.inner.get(service, account)
+        }
+        fn set(&self, service: &str, account: &str, value: &str) -> Result<(), CredentialError> {
+            if self.fail_set {
+                return Err(CredentialError::Backend("keychain unavailable".to_string()));
+            }
+            self.inner.set(service, account, value)
+        }
+        fn delete(&self, service: &str, account: &str) -> Result<bool, CredentialError> {
+            if self.fail_delete {
+                return Err(CredentialError::Backend("keychain unavailable".to_string()));
+            }
+            self.inner.delete(service, account)
+        }
+    }
+
+    fn assert_no_python_vault_files(profile: &Path) {
+        for name in ["vault.json.enc", "vault.key", "vault.keyref"] {
+            assert!(
+                !vault_dir(profile).join(name).exists(),
+                "python vault file {name} must never be touched"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_key_migrate_verifies_before_retiring() {
+        use crate::credential_vault::local::KeyStorage;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Wrong-key injection: the destination read-back (second get)
+        // hands back a different key, so the decrypt proof must abort
+        // the migration before anything is published or retired.
+        let profile = dir.path().join("wrong-key");
+        let inner = Arc::new(InMemoryCredentialStore::new());
+        let mut scripted = ScriptedStore::new(Arc::clone(&inner));
+        scripted.wrong_on_get = Some(2);
+        let store: Arc<dyn CredentialStore> = Arc::new(scripted);
+        let vault = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "file")
+            .expect("open file vault with scripted store");
+        let meta = vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-Migrate-Wrong-9957"),
+            )
+            .expect("add login");
+        let real_key_hex = std::fs::read_to_string(key_file(&profile)).expect("read key file");
+        let err = vault
+            .migrate_key(KeyStorage::Keychain)
+            .expect_err("wrong destination key must abort migration");
+        assert!(
+            !err.to_string().contains(real_key_hex.trim()),
+            "error leaked key material: {err}"
+        );
+        assert!(
+            !err.to_string().contains(&"00".repeat(32)),
+            "error leaked wrong-key material: {err}"
+        );
+        assert!(key_file(&profile).exists(), "old key file retained");
+        assert!(!ref_file(&profile).exists(), "nothing published");
+        let reopened = open_file(&profile);
+        assert_eq!(
+            reopened
+                .resolve(&meta.handle)
+                .expect("original vault still readable")
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Migrate-Wrong-9957"
+        );
+        assert_no_python_vault_files(&profile);
+
+        // Publish-failure injection: staging into the destination is
+        // refused, so nothing is published and the original remains.
+        let profile = dir.path().join("publish-fails");
+        let inner = Arc::new(InMemoryCredentialStore::new());
+        let mut scripted = ScriptedStore::new(inner);
+        scripted.fail_set = true;
+        let store: Arc<dyn CredentialStore> = Arc::new(scripted);
+        let vault = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "file")
+            .expect("open file vault with failing store");
+        let meta = vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-Migrate-Publish-9959"),
+            )
+            .expect("add login");
+        let err = vault
+            .migrate_key(KeyStorage::Keychain)
+            .expect_err("failed destination staging must abort migration");
+        assert!(
+            matches!(err, CredentialVaultError::Backend(_)),
+            "error: {err}"
+        );
+        assert!(key_file(&profile).exists(), "old key file retained");
+        assert!(!ref_file(&profile).exists(), "nothing published");
+        let reopened = open_file(&profile);
+        assert_eq!(
+            reopened
+                .resolve(&meta.handle)
+                .expect("original vault still readable")
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Migrate-Publish-9959"
+        );
+        assert_no_python_vault_files(&profile);
+
+        // Retire-failure: keychain -> file publishes first, then the
+        // old keychain copy cannot be deleted. The migration reports
+        // the new live location with the old-copy removal pending,
+        // both copies retained, and the vault stays readable.
+        let profile = dir.path().join("retire-kept");
+        let inner = Arc::new(InMemoryCredentialStore::new());
+        let store: Arc<dyn CredentialStore> = Arc::new(ScriptedStore::new(Arc::clone(&inner)));
+        let vault = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "keychain")
+            .expect("open keychain vault");
+        let meta = vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-Migrate-Retire-9961"),
+            )
+            .expect("add login");
+        let mut scripted = ScriptedStore::new(Arc::clone(&inner));
+        scripted.fail_delete = true;
+        let failing: Arc<dyn CredentialStore> = Arc::new(scripted);
+        let vault = LocalCredentialVault::open(&profile, Some(failing), "keychain")
+            .expect("reopen keychain vault with failing delete");
+        let location = vault
+            .migrate_key(KeyStorage::File)
+            .expect("migration publishes, then reports pending retire");
+        assert_eq!(location.storage, Some(KeyStorage::File));
+        assert!(
+            location.pending_old_copy_removal,
+            "old keychain copy removal must report pending: {location:?}"
+        );
+        assert!(key_file(&profile).exists(), "new key file published");
+        assert!(ref_file(&profile).exists(), "old keyref retained");
+        let reopened = open_file(&profile);
+        assert_eq!(
+            reopened
+                .resolve(&meta.handle)
+                .expect("vault readable via new copy")
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Migrate-Retire-9961"
+        );
+        let status = reopened.key_location().expect("key location");
+        assert!(
+            status.pending_old_copy_removal,
+            "status retryable: {status:?}"
+        );
+        assert_no_python_vault_files(&profile);
+
+        // Happy paths both ways: file -> keychain -> file, same key,
+        // old copies retired, vault readable at every step.
+        let profile = dir.path().join("happy");
+        let inner = Arc::new(InMemoryCredentialStore::new());
+        let store: Arc<dyn CredentialStore> = Arc::new(ScriptedStore::new(Arc::clone(&inner)));
+        let vault = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "file")
+            .expect("open file vault");
+        let meta = vault
+            .add_login(
+                "https://example.com",
+                "Example",
+                "user@example.com",
+                secret("s3cr3t-Migrate-Happy-9963"),
+            )
+            .expect("add login");
+        let location = vault
+            .migrate_key(KeyStorage::Keychain)
+            .expect("file to keychain migration");
+        assert_eq!(location.storage, Some(KeyStorage::Keychain));
+        assert!(!location.pending_old_copy_removal, "{location:?}");
+        assert!(
+            location
+                .account
+                .as_deref()
+                .is_some_and(|a| a.starts_with("vault-")),
+            "non-secret account label reported: {location:?}"
+        );
+        assert!(!key_file(&profile).exists(), "old key file retired");
+        assert!(ref_file(&profile).exists(), "keyref published");
+        let ref_text = std::fs::read_to_string(ref_file(&profile)).expect("read keyref");
+        let account: String = serde_json::from_str::<serde_json::Value>(&ref_text)
+            .expect("keyref parses")
+            .get("account")
+            .and_then(|v| v.as_str())
+            .expect("account label")
+            .to_string();
+        let reopened = LocalCredentialVault::open(&profile, Some(Arc::clone(&store)), "keychain")
+            .expect("reopen keychain vault");
+        assert_eq!(
+            reopened
+                .resolve(&meta.handle)
+                .expect("resolves via keychain copy")
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Migrate-Happy-9963"
+        );
+        let location = reopened
+            .migrate_key(KeyStorage::File)
+            .expect("keychain to file migration");
+        assert_eq!(location.storage, Some(KeyStorage::File));
+        assert!(!location.pending_old_copy_removal, "{location:?}");
+        assert!(key_file(&profile).exists(), "key file published");
+        assert!(!ref_file(&profile).exists(), "keyref retired");
+        assert_eq!(
+            inner
+                .get("Hermes Agent vault key", &account)
+                .expect("store readable"),
+            None,
+            "old keychain entry deleted by exact owned account"
+        );
+        let reopened = open_file(&profile);
+        assert_eq!(
+            reopened
+                .resolve(&meta.handle)
+                .expect("resolves via file copy")
+                .get("password")
+                .expect("password field")
+                .expose_secret(),
+            "s3cr3t-Migrate-Happy-9963"
+        );
+        assert_no_python_vault_files(&profile);
     }
 }

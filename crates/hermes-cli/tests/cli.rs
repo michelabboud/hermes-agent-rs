@@ -2502,7 +2502,9 @@ fn wave113_tails_dispatch_smokes() {
 
     // Vault list runs over the native encrypted store (F24): a
     // fresh temp profile prints the exact empty-store line and
-    // exits 0. `vault key migrate` stays refused by name (F25).
+    // exits 0. `vault key migrate --to keychain` refuses by name
+    // (F25): no OS keychain provider is wired into this build, and
+    // the key file `vault list` created stays untouched.
     let out = run(home.path(), &["vault", "list"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert!(
@@ -2516,7 +2518,8 @@ fn wave113_tails_dispatch_smokes() {
     );
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
     assert!(
-        stderr(&out).contains("hermes vault key migrate is not available in this build"),
+        stderr(&out).contains("hermes vault key migrate:")
+            && stderr(&out).contains("no OS keychain provider is wired into this build"),
         "got: {}",
         stderr(&out)
     );

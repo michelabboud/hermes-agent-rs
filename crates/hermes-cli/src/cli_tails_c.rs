@@ -2287,7 +2287,7 @@ fn print_head_help(path: &[&str], code: ExitCode) -> ExitCode {
     code
 }
 
-const VAULT_KEY_REASON: &str = "vault key location and migration (F25: key file/keychain move with verified copy) is not wired in this task; add/list/rm/sources run over the native encrypted store";
+const VAULT_KEY_REASON: &str = "moving the vault key to or from the OS keychain needs an OS credential-store provider, which is not wired into this build; `hermes vault key` reports file locations and preferences over the native encrypted store";
 const SECRETS_REASON: &str = "external secret-source management (Bitwarden/1Password CLI install, token validation, and sync) is not wired in this build (no Rust consumer reads `secrets.bitwarden`/`secrets.onepassword` config)";
 const EGRESS_REASON: &str = "the iron-proxy egress firewall (managed binary install, CA/token minting, daemon start/stop/reload) is not ported in this build, and the URL guard reads no egress allowlist config";
 const BROWSER_CLOSE_REASON: &str = "closing the browser that locks your real profile has no Rust backing surface in this build (the browser supervisor only reaps browsers Hermes itself launched; there is no real-profile detect/close surface)";
@@ -2399,8 +2399,9 @@ pub(crate) fn run_vault(profile: &str, args: VaultArgs) -> ExitCode {
 }
 
 /// `hermes vault` over one profile home. Bare `hermes vault` lists
-/// (upstream `vault_command` default). `key` stays refused by name
-/// until F25 lands the verified migration.
+/// (upstream `vault_command` default). `key` reports the verified
+/// live key location (F25); keychain moves stay named-unavailable
+/// until an OS credential-store provider is wired into this build.
 pub(crate) fn run_vault_at_home(
     home: &Path,
     args: VaultArgs,
@@ -2455,13 +2456,34 @@ pub(crate) fn run_vault_at_home(
                 }
             }
         }
-        Some(VaultCommand::Key(key)) => {
-            let verb = match &key.command {
-                Some(VaultKeyCommand::Migrate { .. }) => "key migrate",
-                None => "key",
-            };
-            refuse("vault", verb, VAULT_KEY_REASON)
-        }
+        Some(VaultCommand::Key(key)) => match key.command {
+            Some(VaultKeyCommand::Migrate { to }) => {
+                match vault_key_migrate_lines_at_home(home, &to) {
+                    Ok(lines) => {
+                        for line in &lines {
+                            let _ = writeln!(out, "{line}");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("hermes vault key migrate: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            None => match vault_key_status_lines_at_home(home) {
+                Ok(lines) => {
+                    for line in &lines {
+                        let _ = writeln!(out, "{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("hermes vault key: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
     }
 }
 
@@ -2679,6 +2701,289 @@ pub(crate) fn vault_remove_lines_at_home(home: &Path, handle: &str) -> Result<Ve
         Ok(true) => Ok(vec![format!("Removed {handle}")]),
         Ok(false) => Ok(vec![format!("No vault item with handle {handle:?}")]),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Effective `vault.key_storage` preference plus the raw stored
+/// value (`None` when absent, for rollback). Default is `file`.
+fn vault_key_storage_preference(home: &Path) -> Result<(String, Option<String>), String> {
+    let doc = crate::tui::read_profile_config(home)?;
+    let raw = cfg_get(&doc, &["vault", "key_storage"])
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match raw.as_deref() {
+        None | Some("file") => Ok(("file".to_owned(), raw)),
+        Some("keychain") => Ok(("keychain".to_owned(), raw)),
+        Some(other) => Err(format!(
+            "vault.key_storage must be \"file\" or \"keychain\" (got {other:?})"
+        )),
+    }
+}
+
+/// Set (or, with `None`, remove) `vault.key_storage` through the E3
+/// config update path.
+fn vault_patch_key_storage(home: &Path, value: Option<&str>) -> Result<(), String> {
+    crate::tui::update_profile_config(home, |root| {
+        fn object_mut(value: &mut Value) -> &mut serde_json::Map<String, Value> {
+            if !value.is_object() {
+                *value = Value::Object(serde_json::Map::new());
+            }
+            value.as_object_mut().expect("object ensured above")
+        }
+        let vault = object_mut(root)
+            .entry("vault".to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        match value {
+            Some(v) => {
+                object_mut(vault).insert("key_storage".to_string(), Value::String(v.to_owned()));
+            }
+            None => {
+                object_mut(vault).remove("key_storage");
+            }
+        }
+    })
+}
+
+/// Whether `path` is present, refusing symlinks. Creates nothing.
+fn vault_path_present(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symlink; refusing to follow it",
+            path.display()
+        )),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// `(key file, keyref, ciphertext)` presence inside `<home>/vault`,
+/// inspected without creating anything.
+fn vault_key_presence(home: &Path) -> Result<(bool, bool, bool), String> {
+    let dir = home.join("vault");
+    if !vault_path_present(&dir)? {
+        return Ok((false, false, false));
+    }
+    Ok((
+        vault_path_present(&dir.join("vault-rs.key"))?,
+        vault_path_present(&dir.join("vault-rs.keyref"))?,
+        vault_path_present(&dir.join("vault-rs.json.enc"))?,
+    ))
+}
+
+fn vault_confine(home: &Path) -> Result<(), String> {
+    use hermes_browser::ProfileVault;
+    let confined = ProfileVault::new(home).map_err(|e| e.to_string())?;
+    confined
+        .assert_confined(&home.join("vault"))
+        .map_err(|e| format!("vault directory is not confined to the profile: {e}"))?;
+    Ok(())
+}
+
+fn vault_missing_key_error(home: &Path) -> String {
+    let vault_path = home.join("vault/vault-rs.json.enc");
+    format!(
+        "the vault key could not be found (no key file and no usable keychain entry); \
+         {} was left untouched. Restore the key (copy vault-rs.key back next to it, \
+         or restore the keychain entry from a keychain backup) before retrying; \
+         to start over instead, delete {} (its saved items are lost).",
+        vault_path.display(),
+        vault_path.display()
+    )
+}
+
+/// `(service, account)` from the profile-owned keyref, with the same
+/// ownership check the vault applies. Creates nothing.
+fn vault_keyref_label(home: &Path) -> Result<(String, String), String> {
+    let dir = home.join("vault");
+    let canonical = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let ref_path = dir.join("vault-rs.keyref");
+    let malformed = || "vault-rs.keyref does not describe a keychain entry".to_string();
+    let meta = std::fs::metadata(&ref_path).map_err(|e| format!("{}: {e}", ref_path.display()))?;
+    if meta.len() > 64 * 1024 {
+        return Err(malformed());
+    }
+    let bytes = std::fs::read(&ref_path).map_err(|e| format!("{}: {e}", ref_path.display()))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    if value.get("storage").and_then(Value::as_str) != Some("keychain") {
+        return Err(malformed());
+    }
+    let account = value
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(malformed)?
+        .to_string();
+    let owner = value
+        .get("vault_dir")
+        .and_then(Value::as_str)
+        .ok_or_else(malformed)?;
+    if owner != canonical.display().to_string() {
+        return Err(
+            "the keychain entry named by vault-rs.keyref belongs to another profile \
+             directory; refusing to overwrite or repoint it"
+                .to_string(),
+        );
+    }
+    let service = value
+        .get("service")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Hermes Agent vault key")
+        .to_string();
+    Ok((service, account))
+}
+
+/// Status lines from a verified vault key location plus the
+/// configured new-vault preference.
+fn vault_key_location_lines(
+    location: &hermes_browser::credential_vault::local::VaultKeyLocation,
+    preference: &str,
+) -> Vec<String> {
+    use hermes_browser::credential_vault::local::KeyStorage;
+    let mut lines = Vec::new();
+    match location.storage {
+        Some(KeyStorage::File) => {
+            lines.push("Vault key location: file".to_owned());
+            let path = location
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            lines.push(format!("  Key file: {path}"));
+        }
+        Some(KeyStorage::Keychain) => {
+            lines.push("Vault key location: keychain".to_owned());
+            lines.push(format!(
+                "  Keychain account: {} (service: {})",
+                location.account.as_deref().unwrap_or_default(),
+                location.service.as_deref().unwrap_or_default()
+            ));
+        }
+        None => lines.push("Vault key location: none".to_owned()),
+    }
+    lines.push(format!(
+        "Vault key storage preference: {preference} (vault.key_storage)"
+    ));
+    if location.pending_old_copy_removal {
+        let storage_name = location.storage.map(|s| s.as_str()).unwrap_or(preference);
+        lines.push(
+            "  An old usable key copy also remains; its removal is pending. \
+             Re-run `hermes vault key migrate --to "
+                .to_owned()
+                + storage_name
+                + "` to retry.",
+        );
+    }
+    lines
+}
+
+/// `vault key` status lines for one profile home (F25): the live
+/// verified location plus the configured preference. Never creates
+/// a key (or the vault directory). A keychain-only vault reports its
+/// owned account label and that this build cannot verify it, since
+/// no OS keychain provider is wired in.
+pub(crate) fn vault_key_status_lines_at_home(home: &Path) -> Result<Vec<String>, String> {
+    let (preference, _) = vault_key_storage_preference(home)?;
+    let (has_key_file, has_ref, has_ciphertext) = vault_key_presence(home)?;
+    if !has_key_file && !has_ref {
+        if has_ciphertext {
+            return Err(vault_missing_key_error(home));
+        }
+        return Ok(vec![
+            "Vault key location: none".to_owned(),
+            format!("Vault key storage preference: {preference} (vault.key_storage)"),
+            "No vault key exists yet; checking created no key.".to_owned(),
+        ]);
+    }
+    vault_confine(home)?;
+    if has_key_file {
+        let vault =
+            hermes_browser::credential_vault::LocalCredentialVault::open(home, None, "file")
+                .map_err(|e| e.to_string())?;
+        let location = vault.key_location().map_err(|e| e.to_string())?;
+        return Ok(vault_key_location_lines(&location, &preference));
+    }
+    let (service, account) = vault_keyref_label(home)?;
+    Ok(vec![
+        "Vault key location: keychain".to_owned(),
+        format!("  Keychain account: {account} (service: {service})"),
+        format!("Vault key storage preference: {preference} (vault.key_storage)"),
+        "The keychain entry could not be verified in this build: no OS keychain \
+         provider is wired in."
+            .to_owned(),
+    ])
+}
+
+/// `vault key migrate --to <target>` lines for one profile home
+/// (F25). With no key anywhere this updates only the configured
+/// preference. Real keychain moves refuse by name in this build (no
+/// OS credential-store provider is wired in; never a silent key-file
+/// fallback). A file migration publishes the config preference
+/// first, then the vault stages/verifies/publishes/retires under its
+/// lock; a failed migration restores the previous preference.
+pub(crate) fn vault_key_migrate_lines_at_home(
+    home: &Path,
+    target: &str,
+) -> Result<Vec<String>, String> {
+    use hermes_browser::credential_vault::local::KeyStorage;
+    let target = target.trim().to_ascii_lowercase();
+    if target != "file" && target != "keychain" {
+        return Err(format!(
+            "vault key migration target must be \"file\" or \"keychain\" (got {target:?})"
+        ));
+    }
+    let (_, raw_previous) = vault_key_storage_preference(home)?;
+    let (has_key_file, has_ref, has_ciphertext) = vault_key_presence(home)?;
+    if !has_key_file && !has_ref {
+        if has_ciphertext {
+            return Err(vault_missing_key_error(home));
+        }
+        vault_patch_key_storage(home, Some(&target))?;
+        return Ok(vec![
+            format!("Vault key storage preference set to {target} (vault.key_storage)."),
+            "No vault key exists yet, so no key was created or moved.".to_owned(),
+            "Vault key location: none".to_owned(),
+        ]);
+    }
+    vault_confine(home)?;
+    const NO_STORE: &str = "no OS keychain provider is wired into this build";
+    if !has_key_file {
+        return Err(format!(
+            "cannot migrate the vault key: the live key is in the OS keychain and \
+             {NO_STORE}; nothing was changed"
+        ));
+    }
+    if target == "keychain" {
+        let pending_note = if has_ref {
+            " The existing key copies were left untouched."
+        } else {
+            ""
+        };
+        return Err(format!(
+            "cannot migrate the vault key to keychain: {NO_STORE}; \
+             refusing to fall back to a key file.{pending_note}"
+        ));
+    }
+    // File destination with a live key file: publish the preference
+    // before the vault retires any old copy, and restore it if the
+    // migration itself fails.
+    vault_patch_key_storage(home, Some("file"))?;
+    let vault =
+        match hermes_browser::credential_vault::LocalCredentialVault::open(home, None, "file") {
+            Ok(vault) => vault,
+            Err(e) => {
+                let _ = vault_patch_key_storage(home, raw_previous.as_deref());
+                return Err(e.to_string());
+            }
+        };
+    match vault.migrate_key(KeyStorage::File) {
+        Ok(location) => Ok(vault_key_location_lines(&location, "file")),
+        Err(e) => {
+            let _ = vault_patch_key_storage(home, raw_previous.as_deref());
+            Err(e.to_string())
+        }
     }
 }
 
@@ -8471,6 +8776,69 @@ config:
                 }))
             ),
             ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn vault_key_empty_changes_only_preference() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("profile-key-empty");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Status on a no-key profile reports none plus the default
+        // preference and creates nothing.
+        let lines = vault_key_status_lines_at_home(&home).expect("status on empty vault");
+        let joined = lines.join("\n");
+        assert!(joined.contains("none"), "status names no key: {joined}");
+        assert!(
+            joined.contains("file"),
+            "status names default preference: {joined}"
+        );
+        assert!(
+            !home.join("vault").exists(),
+            "status must not create the vault directory or a key"
+        );
+
+        // Empty-vault migration updates only the preference: no key
+        // file, keyref, or ciphertext appears.
+        let lines = vault_key_migrate_lines_at_home(&home, "keychain")
+            .expect("empty migration changes only the preference");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("keychain"),
+            "migration names new preference: {joined}"
+        );
+        let doc = crate::tui::read_profile_config(&home).expect("config reads back");
+        assert_eq!(
+            cfg_get(&doc, &["vault", "key_storage"]).and_then(Value::as_str),
+            Some("keychain")
+        );
+        assert!(
+            !home.join("vault").exists(),
+            "empty migration created vault state: {}",
+            home.join("vault").display()
+        );
+
+        // Status now reports the keychain preference, still no key.
+        let lines = vault_key_status_lines_at_home(&home).expect("status after preference");
+        let joined = lines.join("\n");
+        assert!(joined.contains("none"), "still no key: {joined}");
+        assert!(joined.contains("keychain"), "preference shown: {joined}");
+        assert!(!home.join("vault").exists(), "status created nothing");
+
+        // Migrating back to file is likewise preference-only.
+        let _ =
+            vault_key_migrate_lines_at_home(&home, "file").expect("empty migration back to file");
+        let doc = crate::tui::read_profile_config(&home).expect("config reads back");
+        assert_eq!(
+            cfg_get(&doc, &["vault", "key_storage"]).and_then(Value::as_str),
+            Some("file")
+        );
+        assert!(
+            !home.join("vault/vault-rs.key").exists()
+                && !home.join("vault/vault-rs.keyref").exists()
+                && !home.join("vault/vault-rs.json.enc").exists(),
+            "no key material created on the empty path"
         );
     }
 }
