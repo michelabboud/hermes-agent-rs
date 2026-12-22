@@ -4991,6 +4991,76 @@ pub fn config_web_extract_backend_at(home: &Path) -> Option<String> {
     config_web_backend_pin_at(home, "extract_backend")
 }
 
+/// `web.extract_timeout` (vendor extract dispatch seconds) from a
+/// merged profile config: a positive finite number is that many
+/// seconds, zero or negative disables the vendor deadline
+/// (`Duration::ZERO`, upstream `_extract_timeout_seconds`), and a
+/// missing/invalid value leaves the handler default (120 s) in
+/// place by returning `None`.
+fn web_extract_timeout_from_config(
+    config: Option<&serde_json::Value>,
+) -> Option<std::time::Duration> {
+    let seconds = config?
+        .get("web")?
+        .get("extract_timeout")?
+        .as_f64()
+        .filter(|s| s.is_finite())?;
+    if seconds <= 0.0 {
+        Some(std::time::Duration::ZERO)
+    } else {
+        std::time::Duration::try_from_secs_f64(seconds).ok()
+    }
+}
+
+/// `web_extract` config for one profile turn (plan 08 E3a): the
+/// strict extract provider pin ([`config_web_extract_backend_at`],
+/// `None` keeps direct fetch), Tavily/Exa endpoints from profile
+/// secrets (`TAVILY_API_KEY`/`TAVILY_BASE_URL`,
+/// `EXA_API_KEY`/`EXA_BASE_URL`, each else the provider default;
+/// an invalid operator base fails the build visibly, mirroring
+/// [`core_web_search_client_at`]), and `web.extract_timeout` from
+/// the merged config. Keys travel only inside this config; no
+/// HTTP probe runs at load.
+fn web_extract_config_at(
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    merged_config: Option<&serde_json::Value>,
+    transport: Arc<dyn hermes_media::HttpTransport>,
+) -> Result<hermes_tools::WebExtractConfig, String> {
+    let mut config = hermes_tools::WebExtractConfig::new(transport);
+    config.extract_provider = config_web_extract_backend_at(profile_home);
+    for (provider, key_env, base_env, default_base) in [
+        (
+            hermes_media::web_search::TAVILY_BACKEND_NAME,
+            "TAVILY_API_KEY",
+            "TAVILY_BASE_URL",
+            hermes_media::web_search::DEFAULT_TAVILY_BASE_URL,
+        ),
+        (
+            hermes_media::web_search::EXA_BACKEND_NAME,
+            "EXA_API_KEY",
+            "EXA_BASE_URL",
+            hermes_media::web_search::DEFAULT_EXA_BASE_URL,
+        ),
+    ] {
+        let base_url =
+            secret_nonempty(secrets, base_env).unwrap_or_else(|| default_base.to_owned());
+        hermes_media::transport::validate_base_url(&base_url)
+            .map_err(|e| format!("web extract config build failed: {e}"))?;
+        config.provider_endpoints.insert(
+            provider.to_string(),
+            hermes_media::web_search::WebProviderEndpoint {
+                base_url,
+                api_key: secret_nonempty(secrets, key_env),
+            },
+        );
+    }
+    if let Some(timeout) = web_extract_timeout_from_config(merged_config) {
+        config.extract_timeout = timeout;
+    }
+    Ok(config)
+}
+
 /// The upstream auxiliary slot fields beyond the model:
 /// `auxiliary.vision.provider` / `.base_url` / `.api_key`
 /// (trimmed, non-empty strings only). These route the aux
@@ -6628,7 +6698,12 @@ fn build_core_tool_registry_with_grant(
             .map_err(|e| e.to_string())?,
     }
     registry
-        .register_web_extract(http_transport.clone())
+        .register_web_extract_with_config(web_extract_config_at(
+            profile_home,
+            secrets,
+            stage2_config.as_ref(),
+            http_transport.clone(),
+        )?)
         .map_err(|e| e.to_string())?;
     // `manage_connections` (plan 08 C3 hosted + C5 local MCP)
     // registers when connectors are enabled in profile config.
@@ -14918,6 +14993,83 @@ fallback_providers:
                 .any(|(k, _)| k.eq_ignore_ascii_case("x-subscription-token")),
             "tavily pin is not rerouted to brave"
         );
+    }
+
+    #[test]
+    fn web_extract_config_carries_pin_endpoints_and_timeout() {
+        // Timeout reader: positive seconds pass through, zero
+        // disables the vendor deadline, invalid/missing keeps the
+        // handler default by returning `None`.
+        assert_eq!(
+            web_extract_timeout_from_config(Some(
+                &serde_json::json!({"web": {"extract_timeout": 30}})
+            )),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            web_extract_timeout_from_config(Some(
+                &serde_json::json!({"web": {"extract_timeout": 0}})
+            )),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            web_extract_timeout_from_config(Some(
+                &serde_json::json!({"web": {"extract_timeout": "soon"}})
+            )),
+            None
+        );
+        assert_eq!(web_extract_timeout_from_config(None), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "web:\n  extract_backend: tavily\n  extract_timeout: 45\n",
+        )
+        .expect("write config");
+        let secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([
+                ("TAVILY_API_KEY", "fake-tavily-key"),
+                ("EXA_API_KEY", "fake-exa-key"),
+                ("TAVILY_BASE_URL", "https://tavily.example.invalid"),
+            ]),
+            dir.path(),
+            None,
+        );
+        let merged = profile_config_value_with_secrets_at(dir.path(), &secrets);
+        let config = web_extract_config_at(
+            dir.path(),
+            Some(&secrets),
+            merged.as_ref(),
+            Arc::new(hermes_media::ReqwestTransport::new()),
+        )
+        .expect("extract config builds");
+        assert_eq!(config.extract_provider.as_deref(), Some("tavily"));
+        assert_eq!(config.extract_timeout, std::time::Duration::from_secs(45));
+        let tavily = config
+            .provider_endpoints
+            .get("tavily")
+            .expect("tavily slot");
+        assert_eq!(tavily.base_url, "https://tavily.example.invalid");
+        assert_eq!(tavily.api_key.as_deref(), Some("fake-tavily-key"));
+        let exa = config.provider_endpoints.get("exa").expect("exa slot");
+        assert_eq!(exa.base_url, hermes_media::web_search::DEFAULT_EXA_BASE_URL);
+        assert_eq!(exa.api_key.as_deref(), Some("fake-exa-key"));
+
+        // An invalid operator base fails the build visibly.
+        let bad_secrets = ProfileSecrets::load(
+            &ProcessEnvSnapshot::from_vars([("TAVILY_BASE_URL", "ftp://bad.example.invalid")]),
+            dir.path(),
+            None,
+        );
+        let err = web_extract_config_at(
+            dir.path(),
+            Some(&bad_secrets),
+            merged.as_ref(),
+            Arc::new(hermes_media::ReqwestTransport::new()),
+        )
+        .err()
+        .expect("invalid base refuses the build");
+        assert!(err.contains("web extract config build failed"), "{err}");
     }
 
     #[test]

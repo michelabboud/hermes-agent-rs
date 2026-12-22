@@ -4,8 +4,10 @@
 //! truncate-and-store pipeline (`tools/web_tools_truncate.py`).
 //!
 //! Upstream dispatches extraction to a configured vendor provider
-//! (Firecrawl/Tavily/Exa/Parallel/Keenable); this build performs the
-//! fetch itself through the injected HTTP transport under the same
+//! (Firecrawl/Tavily/Exa/Parallel/Keenable); with an explicit
+//! provider pin this build dispatches to Tavily/Exa the same way
+//! (see [`providers`]), and unpinned it performs the fetch itself
+//! through the injected HTTP transport under the same
 //! gates upstream applies around every provider — in order: secret-
 //! carrying URL refusal (`agent/redaction/url.py:166`, bounded
 //! pattern subset, see [`url_carries_secret`]), SSRF guard
@@ -85,6 +87,16 @@ pub(crate) const SECRET_BLOCKED_ERROR: &str = "Blocked: URL contains what appear
 /// Browser-like UA sent on page fetches (upstream vision
 /// `_DOWNLOAD_USER_AGENT`).
 const FETCH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+/// Vendor extract dispatch deadline default (upstream
+/// `web.extract_timeout`, default 120 s in
+/// `tools/web_tools_extract.py`). A zero duration disables the
+/// vendor deadline, mirroring upstream's `0 or negative disables`.
+pub const DEFAULT_VENDOR_EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Per-URL error for a requested URL the extract backend omitted
+/// from its reply (upstream `_NO_RESULT_ERROR`).
+pub(crate) const NO_RESULT_ERROR: &str = "Extract backend returned no result for this URL";
+
+mod providers;
 
 /// Everything the handler needs, resolved by the registering layer.
 /// Mirrors `VisionToolConfig`: the stage-2 wiring may pass only a
@@ -106,16 +118,37 @@ pub struct WebExtractConfig {
     /// pages (upstream `cache/web`); `None` means truncated pages
     /// carry the "could not be stored" footer instead.
     pub store_dir: Option<PathBuf>,
+    /// Explicit extract provider pin (`web.extract_backend`, else
+    /// legacy `web.backend`, resolved by the registering layer);
+    /// `None` keeps the direct-fetch path. A pin names the vendor
+    /// extract dispatch in [`providers`]; selection is strict —
+    /// an unsupported pin never falls back to direct fetch.
+    pub extract_provider: Option<String>,
+    /// Per-provider vendor endpoints keyed by canonical backend
+    /// name (`tavily`, `exa`), resolved by the registering layer
+    /// from profile secrets. Missing entries select the provider
+    /// default base with no key.
+    pub provider_endpoints:
+        std::collections::HashMap<String, hermes_media::web_search::WebProviderEndpoint>,
+    /// Vendor extract dispatch deadline (`web.extract_timeout`,
+    /// default [`DEFAULT_VENDOR_EXTRACT_TIMEOUT`]); zero disables
+    /// the vendor deadline. The direct-fetch budget
+    /// ([`WEB_EXTRACT_TIMEOUT`]) is unchanged.
+    pub extract_timeout: Duration,
 }
 
 impl WebExtractConfig {
     /// Production wiring over a caller-supplied transport: system
-    /// DNS, no stored full-text copies.
+    /// DNS, no stored full-text copies, no provider pin (direct
+    /// fetch), default vendor endpoints and timeout.
     pub fn new(transport: Arc<dyn HttpTransport>) -> Self {
         Self {
             transport,
             dns_resolver: None,
             store_dir: None,
+            extract_provider: None,
+            provider_endpoints: std::collections::HashMap::new(),
+            extract_timeout: DEFAULT_VENDOR_EXTRACT_TIMEOUT,
         }
     }
 }
@@ -130,9 +163,20 @@ impl HermesToolRegistry {
         &self,
         transport: Arc<dyn HttpTransport>,
     ) -> hermes_contracts::ContractsResult<()> {
+        self.register_web_extract_with_config(WebExtractConfig::new(transport))
+    }
+
+    /// Register `web_extract` over a fully resolved
+    /// [`WebExtractConfig`] (provider pin, vendor endpoints and
+    /// extract timeout resolved by the registering layer).
+    /// Parallel-safe like upstream's read-only web tools.
+    pub fn register_web_extract_with_config(
+        &self,
+        config: WebExtractConfig,
+    ) -> hermes_contracts::ContractsResult<()> {
         self.register_with_handler_opts(
             web_extract_spec(),
-            web_extract_handler(WebExtractConfig::new(transport)),
+            web_extract_handler(config),
             RegistrationOptions {
                 parallel_safe: true,
             },
@@ -177,6 +221,7 @@ pub fn web_extract_handler(config: WebExtractConfig) -> ToolHandler {
 }
 
 /// One result row before truncation (upstream `_trim_results` shape).
+#[derive(Clone)]
 struct ExtractEntry {
     url: String,
     title: String,
@@ -184,10 +229,12 @@ struct ExtractEntry {
     error: Option<String>,
 }
 
-/// Upstream `web_extract_tool` pipeline (minus vendor dispatch,
-/// cache, website-policy and rescue layers, which have no local
-/// counterpart here): validate items + secret gate, fetch each safe
-/// URL, truncate-and-store, trim to `{url, title, content, error}`.
+/// Upstream `web_extract_tool` pipeline (minus cache,
+/// website-policy and rescue layers, which have no local
+/// counterpart here): validate items + secret gate, then either
+/// dispatch safe URLs to the pinned vendor provider (E3a, see
+/// [`providers`]) or fetch each safe URL directly,
+/// truncate-and-store, trim to `{url, title, content, error}`.
 async fn web_extract_payload(config: &WebExtractConfig, args: &Value) -> Value {
     let items: Vec<Value> = args
         .get("urls")
@@ -229,24 +276,56 @@ async fn web_extract_payload(config: &WebExtractConfig, args: &Value) -> Value {
         }
     }
 
-    for (index, url) in fetch_jobs {
-        let entry = match fetch_one(config, &url).await {
-            Ok(page) => ExtractEntry {
-                url: page.final_url,
-                title: page.title,
-                content: page.content,
-                error: page.error,
-            },
-            Err(message) => ExtractEntry {
-                // Sensitive URL components never reach the model,
-                // even on the failure path.
-                url: scrub_url_for_display(&url),
-                title: String::new(),
-                content: String::new(),
-                error: Some(scrub_text_urls(&message)),
-            },
-        };
-        entries[index] = Some(entry);
+    let has_provider_pin = config
+        .extract_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|pin| !pin.is_empty())
+        .is_some();
+    if has_provider_pin {
+        // Vendor dispatch (E3a): the provider module gates every
+        // input URL before sending and every reported final URL
+        // before releasing text, then returns entries aligned to
+        // `fetch_jobs` order. A strict-selection refusal is the
+        // whole-call error channel (upstream `_resolve_extract_provider`).
+        let urls: Vec<String> = fetch_jobs.iter().map(|(_, url)| url.clone()).collect();
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        match providers::provider_extract(config, &urls, format.as_deref()).await {
+            Ok(vendor_entries) => {
+                for ((index, _), entry) in fetch_jobs.into_iter().zip(vendor_entries) {
+                    entries[index] = Some(entry);
+                }
+            }
+            Err(whole_call_error) => {
+                return json!({
+                    "success": false,
+                    "error": scrub_text_urls(&whole_call_error)
+                });
+            }
+        }
+    } else {
+        for (index, url) in fetch_jobs {
+            let entry = match fetch_one(config, &url).await {
+                Ok(page) => ExtractEntry {
+                    url: page.final_url,
+                    title: page.title,
+                    content: page.content,
+                    error: page.error,
+                },
+                Err(message) => ExtractEntry {
+                    // Sensitive URL components never reach the model,
+                    // even on the failure path.
+                    url: scrub_url_for_display(&url),
+                    title: String::new(),
+                    content: String::new(),
+                    error: Some(scrub_text_urls(&message)),
+                },
+            };
+            entries[index] = Some(entry);
+        }
     }
 
     // Truncate-and-store (upstream `_truncate_results`): base64
