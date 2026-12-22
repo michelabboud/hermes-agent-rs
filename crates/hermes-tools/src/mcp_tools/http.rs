@@ -1,11 +1,14 @@
-//! Streamable HTTP transport for MCP servers (plan 08, task D1).
+//! Streamable HTTP and legacy SSE transports for MCP servers
+//! (plan 08, tasks D1 and D2).
 //!
 //! The blocking [`Conn`](super::Conn) machinery stays shared: an HTTP
 //! connection POSTs one JSON-RPC message per exchange and the worker
 //! pushes the parsed reply back into the same bounded inbound queue,
 //! so [`Conn::exchange`](super::Conn::exchange) matches replies by
-//! JSON-RPC ID exactly as it does for stdio. SSE replies arrive in
-//! D2 through [`feed_sse_response`]; this stage speaks JSON only.
+//! JSON-RPC ID exactly as it does for stdio. Streamable replies
+//! arrive as JSON or as SSE through [`feed_sse_response`], which
+//! queues each `message` event the moment its frame completes —
+//! never waiting for the stream to close.
 //!
 //! Shape: [`connect_http`] parses the endpoint once, builds an
 //! explicit no-redirect no-proxy client, and spawns one worker task
@@ -14,8 +17,16 @@
 //! absolute deadline) and then waits on the shared inbound queue;
 //! every POST runs sequentially in admission order with its own
 //! independent bounded reader, so one slow reply cannot corrupt
-//! another's framing. Dropping the wire aborts the worker and fires
-//! one best-effort farewell session DELETE.
+//! another's framing. Dropping the wire aborts the worker (and any
+//! GET stream) and fires one best-effort farewell session DELETE.
+//!
+//! After a Streamable initialize, one optional same-origin GET
+//! stream carries session notifications; any GET failure ends that
+//! task silently and POST exchanges continue. Explicit `sse`
+//! transport (and the initial Streamable→SSE fallback) instead
+//! opens the GET stream first, awaits its `endpoint` event, and
+//! POSTs JSON-RPC to that same-origin endpoint while `message`
+//! events stream back on the GET connection.
 //!
 //! Nothing here logs or returns raw URLs, response bodies, or
 //! configured header values: failures name the server, the HTTP
@@ -31,10 +42,18 @@ use reqwest::redirect::Policy;
 use serde_json::Value;
 
 use super::{
-    Conn, MAX_LINE_BYTES, MAX_PENDING_MESSAGES, RpcFailure, SpawnSpec, Wire,
+    Conn, HttpSettings, MAX_LINE_BYTES, MAX_PENDING_MESSAGES, RpcFailure, SpawnSpec, Wire,
     http_header_is_reserved, http_header_is_valid, initialize_handshake, mcp_notice_text,
     shutdown_conn,
 };
+
+/// SSE framing (plan 08, task D2). Declared by path so D2 stays
+/// inside its two owned files; the integrator may lift this to
+/// `mcp_tools.rs` once the parallel lanes land.
+#[path = "sse.rs"]
+mod sse;
+
+use sse::{SseDecoder, SseEvent};
 
 /// Bound on outbound POSTs waiting for admission. Calls are
 /// serialized above us, so one slot would do; the slack absorbs a
@@ -43,8 +62,20 @@ const MAX_HTTP_OUTBOUND: usize = 16;
 /// Timeout for the best-effort farewell session DELETE.
 const HTTP_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `Accept` on every Streamable HTTP POST: JSON replies now, SSE
-/// streams once D2 lands its reader.
+/// streams through the D2 reader.
 const HTTP_ACCEPT: &str = "application/json, text/event-stream";
+/// `Accept` on SSE GET streams (legacy transport and the
+/// optional Streamable notification stream).
+const SSE_ACCEPT: &str = "text/event-stream";
+/// HTTP statuses by which an SSE-only server (or its balancer)
+/// rejects the Streamable `initialize` POST: Bad Request, Method
+/// Not Allowed, Not Acceptable, Length Required (upstream
+/// `_STREAMABLE_REJECT_STATUSES`, `tools/mcp/errors.py`).
+const STREAMABLE_REJECT_STATUSES: [u16; 4] = [400, 405, 406, 411];
+/// The SDK's opaque mapping of such rejections to JSON-RPC
+/// `INTERNAL_ERROR` (`-32603 Server returned an error
+/// response`), which qualifies for the fallback the same way.
+const SDK_INTERNAL_ERROR_CODE: i64 = -32603;
 /// Cap on a carried `Mcp-Session-Id` value (server-supplied).
 const MAX_SESSION_ID_CHARS: usize = 512;
 /// Cap on a carried `MCP-Protocol-Version` value (server-supplied).
@@ -147,6 +178,32 @@ fn header_token_is_valid(value: &str, max_chars: usize) -> bool {
     len > 0 && len <= max_chars && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+/// How the `initialize` POST failed, when it did. Recorded by
+/// the worker for the handshake job only, read once by the
+/// connect-time Streamable→SSE fallback, never consulted
+/// mid-call. A set value proves the handshake never succeeded:
+/// one initialize runs per connect, and only its own failure
+/// records.
+#[derive(Clone, Copy)]
+enum InitRejection {
+    HttpStatus(u16),
+    RpcCode(i64),
+}
+
+/// Whether an initialize refusal looks like a transport
+/// mismatch rather than a broken server (upstream
+/// `_is_streamable_http_rejection`, `tools/mcp/errors.py`):
+/// one of the rejection statuses, or the SDK's opaque -32603.
+/// Timeouts never record, and auth failures (401/403) never
+/// qualify, so a slow or credential-rejecting server is not
+/// retried on the wrong transport.
+fn is_streamable_http_rejection(rejection: InitRejection) -> bool {
+    match rejection {
+        InitRejection::HttpStatus(status) => STREAMABLE_REJECT_STATUSES.contains(&status),
+        InitRejection::RpcCode(code) => code == SDK_INTERNAL_ERROR_CODE,
+    }
+}
+
 /// Session state shared between the connection (handshake) and the
 /// worker (per-response headers). Short critical sections only;
 /// never held across `.await`. No `Debug`: the id is bearer-class.
@@ -157,6 +214,14 @@ struct HttpSession {
     /// A 404 on a sessioned request proved the session gone
     /// server-side; skip the farewell DELETE for it.
     invalidated: bool,
+    /// Last validated SSE event id, scoped to `id`: cleared
+    /// whenever the session id changes or invalidates, carried
+    /// as `Last-Event-ID` only alongside that same session id,
+    /// and never replayed after a disconnect.
+    last_event_id: Option<String>,
+    /// How the `initialize` POST failed, when it did. See
+    /// [`InitRejection`].
+    init_rejection: Option<InitRejection>,
 }
 
 /// One outbound POST: the full JSON-RPC message plus the caller's
@@ -181,6 +246,10 @@ struct PendingDelete {
 pub(crate) struct HttpWire {
     jobs: Option<tokio::sync::mpsc::Sender<HttpJob>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    /// The GET stream reader: the transport stream for legacy
+    /// SSE, the optional notification stream for Streamable
+    /// HTTP. Aborted with the wire; dropped with the session.
+    get_stream: Option<tokio::task::JoinHandle<()>>,
     session: Arc<Mutex<HttpSession>>,
     delete: Option<PendingDelete>,
     handle: Option<tokio::runtime::Handle>,
@@ -237,12 +306,16 @@ impl HttpWire {
         }
     }
 
-    /// Stop the worker and close the queue. The farewell DELETE
-    /// still fires once when the wire drops.
+    /// Stop the worker and the GET stream, and close the
+    /// queue. The farewell DELETE still fires once when the wire
+    /// drops.
     pub(crate) fn shutdown(&mut self) {
         self.jobs.take();
         if let Some(worker) = self.worker.take() {
             worker.abort();
+        }
+        if let Some(get_stream) = self.get_stream.take() {
+            get_stream.abort();
         }
     }
 }
@@ -257,6 +330,9 @@ impl Drop for HttpWire {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.abort();
+        }
+        if let Some(get_stream) = self.get_stream.take() {
+            get_stream.abort();
         }
         let Some(delete) = self.delete.take() else {
             return;
@@ -350,7 +426,6 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
     if remaining.is_zero() {
         return;
     }
-    let wants_reply = job.body.get("id").is_some();
     // Wire-managed framing wins over configured headers via
     // insert: the handshake requires exactly this `Accept` and a
     // JSON body. (Registration already refuses session, protocol,
@@ -358,10 +433,16 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
     let mut wire_headers = ctx.headers.clone();
     wire_headers.insert(ACCEPT, HeaderValue::from_static(HTTP_ACCEPT));
     wire_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let (session_id, protocol_version) = ctx
+    let (session_id, protocol_version, last_event_id) = ctx
         .session
         .lock()
-        .map(|session| (session.id.clone(), session.protocol_version.clone()))
+        .map(|session| {
+            (
+                session.id.clone(),
+                session.protocol_version.clone(),
+                session.last_event_id.clone(),
+            )
+        })
         .unwrap_or_default();
     if let Some(id) = session_id
         && let Ok(value) = HeaderValue::from_str(&id)
@@ -372,6 +453,14 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
         && let Ok(value) = HeaderValue::from_str(&version)
     {
         wire_headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
+    }
+    // The resumption id rides only alongside the session id it
+    // was scoped to; both were validated before storage.
+    if wire_headers.contains_key("mcp-session-id")
+        && let Some(last) = last_event_id
+        && let Ok(value) = HeaderValue::from_str(&last)
+    {
+        wire_headers.insert(HeaderName::from_static("last-event-id"), value);
     }
     let request = ctx
         .client
@@ -394,6 +483,9 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
         match value.to_str() {
             Ok(id) if header_token_is_valid(id, MAX_SESSION_ID_CHARS) => {
                 if let Ok(mut session) = ctx.session.lock() {
+                    if session.id.as_deref() != Some(id) {
+                        session.last_event_id = None;
+                    }
                     session.id = Some(id.to_string());
                 }
             }
@@ -432,6 +524,7 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
             if let Ok(mut session) = ctx.session.lock() {
                 session.invalidated = true;
                 session.id = None;
+                session.last_event_id = None;
             }
             push_outcome(
                 ctx,
@@ -455,19 +548,24 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
     }
     if status == StatusCode::ACCEPTED {
         // Empty 202s are accepted for notifications and replies:
-        // notifications complete here, while request replies stream
-        // back once D2 lands (nothing is queued, so the caller's
-        // absolute deadline still governs). A rare non-empty 202
-        // body parses as JSON below.
+        // notifications complete here, while request replies
+        // stream back on the SSE readers (nothing is queued, so
+        // the caller's absolute deadline still governs). A rare
+        // non-empty 202 body parses as JSON below.
         match read_capped_body(&mut response, &ctx.server_name, job.deadline).await {
             BodyRead::Done(body) if body.is_empty() => {}
-            BodyRead::Done(body) => parse_and_push(ctx, &body, wants_reply),
+            BodyRead::Done(body) => parse_and_push(ctx, &job, &body),
             BodyRead::Expired => {}
             BodyRead::Failed(detail) => push_outcome(ctx, Err(detail)),
         }
         return;
     }
     if !status.is_success() {
+        if job_is_initialize(&job)
+            && let Ok(mut session) = ctx.session.lock()
+        {
+            session.init_rejection = Some(InitRejection::HttpStatus(status.as_u16()));
+        }
         let reason = status
             .canonical_reason()
             .map(|reason| format!(" {reason}"))
@@ -481,21 +579,65 @@ async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
         );
         return;
     }
-    if response
-        .headers()
+    if reply_is_sse(response.headers()) {
+        feed_sse_response(ctx, &job, response).await;
+        return;
+    }
+    match read_capped_body(&mut response, &ctx.server_name, job.deadline).await {
+        BodyRead::Done(body) => parse_and_push(ctx, &job, &body),
+        BodyRead::Expired => {}
+        BodyRead::Failed(detail) => push_outcome(ctx, Err(detail)),
+    }
+}
+
+/// Whether the job is the `initialize` handshake request, whose
+/// failure mode the connect-time fallback reads back.
+fn job_is_initialize(job: &HttpJob) -> bool {
+    job.body.get("method").and_then(Value::as_str) == Some("initialize")
+}
+
+/// Whether a reply's content type frames it as SSE.
+fn reply_is_sse(headers: &HeaderMap) -> bool {
+    headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase()
         .contains("text/event-stream")
-    {
-        push_outcome(ctx, Err(feed_sse_response(&ctx.server_name)));
+}
+
+/// Remember one SSE-delivered event id for resumption, after
+/// validating it as a header token: an unvalidated event id is
+/// never carried back. Stored ids stay scoped to the session id
+/// they arrived under (see [`HttpSession`]).
+fn remember_event_id(session: &Mutex<HttpSession>, event: &SseEvent) {
+    let Some(id) = event.id.as_deref() else {
+        return;
+    };
+    if !header_token_is_valid(id, MAX_SESSION_ID_CHARS) {
         return;
     }
-    match read_capped_body(&mut response, &ctx.server_name, job.deadline).await {
-        BodyRead::Done(body) => parse_and_push(ctx, &body, wants_reply),
-        BodyRead::Expired => {}
-        BodyRead::Failed(detail) => push_outcome(ctx, Err(detail)),
+    if let Ok(mut session) = session.lock() {
+        session.last_event_id = Some(id.to_string());
+    }
+}
+
+/// Record the JSON-RPC error code carried by an `initialize`
+/// reply, so the connect-time fallback can recognize the SDK's
+/// opaque -32603 mapping of a Streamable rejection.
+fn record_init_rpc_rejection(session: &Mutex<HttpSession>, message: &Value) {
+    fn code_of(message: &Value) -> Option<i64> {
+        message.get("error")?.get("code")?.as_i64()
+    }
+    let codes: Vec<i64> = match message {
+        Value::Array(items) => items.iter().filter_map(code_of).collect(),
+        other => code_of(other).into_iter().collect(),
+    };
+    let Some(code) = codes.into_iter().next() else {
+        return;
+    };
+    if let Ok(mut session) = session.lock() {
+        session.init_rejection = Some(InitRejection::RpcCode(code));
     }
 }
 
@@ -557,8 +699,8 @@ async fn read_capped_body(
 /// Batch replies fan out item by item; a notification's stray body
 /// is dropped (nothing waits for it). Non-JSON-RPC shapes are a
 /// protocol violation and reset the connection.
-fn parse_and_push(ctx: &WorkerCtx, body: &[u8], wants_reply: bool) {
-    if !wants_reply {
+fn parse_and_push(ctx: &WorkerCtx, job: &HttpJob, body: &[u8]) {
+    if job.body.get("id").is_none() {
         return;
     }
     if body.is_empty() {
@@ -584,6 +726,9 @@ fn parse_and_push(ctx: &WorkerCtx, body: &[u8], wants_reply: bool) {
             return;
         }
     };
+    if job_is_initialize(job) {
+        record_init_rpc_rejection(&ctx.session, &message);
+    }
     if let Some(batch) = message.as_array() {
         for item in batch {
             if item.is_object() {
@@ -615,15 +760,146 @@ fn parse_and_push(ctx: &WorkerCtx, body: &[u8], wants_reply: bool) {
     push_outcome(ctx, Ok(message));
 }
 
-/// D2 feed point: a Streamable-HTTP reply arrived framed as SSE.
-/// D2 plugs its incremental decoder and GET-stream reader here and
-/// feeds parsed messages into the shared queue; until then the
-/// reply is a named error and the connection resets.
-fn feed_sse_response(server_name: &str) -> String {
-    format!(
-        "mcp server '{server_name}' HTTP reply arrived as SSE (text/event-stream); \
-         streamed replies arrive in D2; connection reset"
-    )
+/// What one SSE-delivered JSON value did on the shared queue:
+/// the POST job's own reply arrived, a value queued for the
+/// ID-matching loop (or dropped on a full queue), or the value
+/// violated the JSON-RPC shape with the named fatal detail.
+enum SseQueueOutcome {
+    Matched,
+    Queued,
+    Violation(String),
+}
+
+/// Queue one SSE-delivered JSON value with JSON-reply
+/// semantics: objects queue, batches fan out item by item, and
+/// anything else is a protocol violation the caller reports in
+/// its stream's own way. `want_id` (the POST path) turns the
+/// job's own reply into [`SseQueueOutcome::Matched`].
+fn queue_sse_message(
+    outbox: &mpsc::SyncSender<Result<Value, String>>,
+    server_name: &str,
+    message: &Value,
+    want_id: Option<&Value>,
+) -> SseQueueOutcome {
+    let is_wanted = |item: &Value| want_id.is_some_and(|id| item.get("id") == Some(id));
+    if let Some(batch) = message.as_array() {
+        let mut matched = false;
+        for item in batch {
+            if !item.is_object() {
+                return SseQueueOutcome::Violation(format!(
+                    "mcp server '{server_name}' SSE message batch held a non-object item; \
+                     connection reset"
+                ));
+            }
+            matched = matched || is_wanted(item);
+            let _ = outbox.try_send(Ok(item.clone()));
+        }
+        return if matched {
+            SseQueueOutcome::Matched
+        } else {
+            SseQueueOutcome::Queued
+        };
+    }
+    if !message.is_object() {
+        return SseQueueOutcome::Violation(format!(
+            "mcp server '{server_name}' SSE message was not a JSON-RPC object; \
+             connection reset"
+        ));
+    }
+    let _ = outbox.try_send(Ok(message.clone()));
+    if is_wanted(message) {
+        SseQueueOutcome::Matched
+    } else {
+        SseQueueOutcome::Queued
+    }
+}
+
+/// Feed one Streamable-HTTP reply framed as SSE into the common
+/// reader queue immediately: each `message` event parses and
+/// queues the moment its frame completes, and the job's own
+/// reply (matched by JSON-RPC id) ends the read — the call
+/// never waits for the stream to close. Quiet expiry (at the
+/// caller's absolute deadline) pushes nothing; anything pushed
+/// as `Err` is fatal for the connection. A `tools/call` is
+/// never replayed here.
+async fn feed_sse_response(ctx: &WorkerCtx, job: &HttpJob, mut response: reqwest::Response) {
+    let want_id = job.body.get("id").cloned();
+    let wants_reply = want_id.is_some();
+    let mut decoder = SseDecoder::new();
+    loop {
+        let remaining = job.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(remaining, response.chunk()).await {
+            Err(_) => return,
+            Ok(Err(_)) => {
+                push_outcome(
+                    ctx,
+                    Err(format!(
+                        "mcp server '{}' SSE reply body transfer failed; connection reset",
+                        ctx.server_name
+                    )),
+                );
+                return;
+            }
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => {
+                let events = match decoder.push(&chunk) {
+                    Ok(events) => events,
+                    Err(detail) => {
+                        push_outcome(ctx, Err(detail));
+                        return;
+                    }
+                };
+                for event in events {
+                    if event.event != "message" {
+                        continue;
+                    }
+                    remember_event_id(&ctx.session, &event);
+                    let message: Value = match serde_json::from_str(&event.data) {
+                        Ok(message) => message,
+                        Err(_) => {
+                            push_outcome(
+                                ctx,
+                                Err(format!(
+                                    "mcp server '{}' SSE message was not valid JSON; \
+                                     connection reset",
+                                    ctx.server_name
+                                )),
+                            );
+                            return;
+                        }
+                    };
+                    if job_is_initialize(job) {
+                        record_init_rpc_rejection(&ctx.session, &message);
+                    }
+                    match queue_sse_message(
+                        &ctx.outbox,
+                        &ctx.server_name,
+                        &message,
+                        want_id.as_ref(),
+                    ) {
+                        SseQueueOutcome::Matched => return,
+                        SseQueueOutcome::Queued => {}
+                        SseQueueOutcome::Violation(detail) => {
+                            push_outcome(ctx, Err(detail));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if wants_reply {
+        push_outcome(
+            ctx,
+            Err(format!(
+                "mcp server '{}' SSE reply stream closed without a reply; connection reset",
+                ctx.server_name
+            )),
+        );
+    }
 }
 
 /// Store the negotiated protocol version from the initialize
@@ -651,47 +927,39 @@ fn store_protocol_version(
     Ok(())
 }
 
-/// Open an HTTP connection for `spec`: parse the endpoint once,
-/// build an explicit no-redirect no-proxy client, spawn the worker
-/// on the serving runtime's handle, and run the `initialize`
-/// handshake plus `notifications/initialized` through the shared
-/// exchange path. A failure before discovery affects only the named
-/// server: registration already succeeded, and the next call
-/// reconnects from scratch.
-pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, String> {
-    let name = spec.name.clone();
-    let http = spec.http.as_ref().ok_or_else(|| {
-        format!("mcp server '{name}' has no HTTP settings; nothing was connected")
-    })?;
-    if http.transport == "sse" {
-        return Err(format!(
-            "mcp server '{name}' HTTP transport (sse) is not connected in this build; \
-             legacy SSE arrives in D2; no connection was attempted"
-        ));
-    }
-    let endpoint = parse_http_endpoint(&http.url, &name)?;
-    let handle = spec
-        .call_handle
+/// The serving runtime's handle for spawning the wire's tasks,
+/// captured by the async handlers before they hop to
+/// `spawn_blocking` (which runs without a runtime context).
+fn serving_handle(spec: &SpawnSpec, server_name: &str) -> Result<tokio::runtime::Handle, String> {
+    spec.call_handle
         .lock()
         .ok()
         .and_then(|slot| slot.clone())
         .ok_or_else(|| {
             format!(
-                "mcp server '{name}' HTTP transport needs the serving Tokio runtime; \
+                "mcp server '{server_name}' HTTP transport needs the serving Tokio runtime; \
                  calls must run under the registry dispatcher; nothing was connected"
             )
-        })?;
-    // Configured headers, re-validated at connect (registration is
-    // the gate; this is defense in depth — a reserved or
-    // control-carrying header is refused, never sent). Names and
-    // values are validated before conversion, so these cannot fail;
-    // the fallbacks name the refusal instead of panicking.
+        })
+}
+
+/// Configured headers, re-validated at connect (registration is
+/// the gate; this is defense in depth — a reserved or
+/// control-carrying header is refused, never sent), plus the
+/// explicit no-redirect no-proxy client shared by both HTTP
+/// transports. Names and values are validated before conversion,
+/// so these cannot fail; the fallbacks name the refusal instead
+/// of panicking.
+fn build_http_client(
+    server_name: &str,
+    http: &HttpSettings,
+) -> Result<(reqwest::Client, HeaderMap), String> {
     let mut headers = HeaderMap::new();
     for (header_name, header_value) in &http.headers {
         if http_header_is_reserved(header_name) || !http_header_is_valid(header_name, header_value)
         {
             return Err(format!(
-                "mcp server '{name}' carries refused header '{}'; nothing was connected",
+                "mcp server '{server_name}' carries refused header '{}'; nothing was connected",
                 mcp_notice_text(header_name)
             ));
         }
@@ -700,7 +968,7 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
             HeaderValue::from_str(header_value),
         ) else {
             return Err(format!(
-                "mcp server '{name}' carries refused header '{}'; nothing was connected",
+                "mcp server '{server_name}' carries refused header '{}'; nothing was connected",
                 mcp_notice_text(header_name)
             ));
         };
@@ -712,10 +980,35 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
         .connect_timeout(http.connect_timeout)
         .read_timeout(http.read_timeout)
         .build()
-        .map_err(|error| format!("mcp server '{name}' HTTP client failed to build: {error}"))?;
+        .map_err(|error| {
+            format!("mcp server '{server_name}' HTTP client failed to build: {error}")
+        })?;
+    Ok((client, headers))
+}
+
+/// Open an HTTP connection for `spec`: explicit `sse` transport
+/// goes to [`connect_sse`], anything else tries Streamable HTTP
+/// first. On a Streamable handshake refusal that matches
+/// [`is_streamable_http_rejection`] — and only then, with the
+/// handshake never succeeded and strict header mode off — the
+/// connect retries once over legacy SSE. A failure before
+/// discovery affects only the named server: registration already
+/// succeeded, and the next call reconnects from scratch.
+pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, String> {
+    let name = spec.name.clone();
+    let http = spec.http.as_ref().ok_or_else(|| {
+        format!("mcp server '{name}' has no HTTP settings; nothing was connected")
+    })?;
+    if http.transport == "sse" {
+        return connect_sse(spec, &name, http, deadline);
+    }
+    let endpoint = parse_http_endpoint(&http.url, &name)?;
+    let handle = serving_handle(spec, &name)?;
+    let (client, headers) = build_http_client(&name, http)?;
     let (jobs_tx, jobs_rx) = tokio::sync::mpsc::channel::<HttpJob>(MAX_HTTP_OUTBOUND);
     let (tx, rx) = mpsc::sync_channel::<Result<Value, String>>(MAX_PENDING_MESSAGES);
     let session = Arc::new(Mutex::new(HttpSession::default()));
+    let stream_outbox = tx.clone();
     let worker = handle.spawn(worker_loop(WorkerCtx {
         server_name: name.clone(),
         client: client.clone(),
@@ -730,13 +1023,14 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
         wire: Wire::Http(HttpWire {
             jobs: Some(jobs_tx),
             worker: Some(worker),
+            get_stream: None,
             session: Arc::clone(&session),
             delete: Some(PendingDelete {
-                client,
-                url: endpoint.url,
-                headers,
+                client: client.clone(),
+                url: endpoint.url.clone(),
+                headers: headers.clone(),
             }),
-            handle: Some(handle),
+            handle: Some(handle.clone()),
         }),
         rx,
         next_id: 0,
@@ -747,11 +1041,427 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
                 shutdown_conn(conn);
                 return Err(detail);
             }
+            // The optional notification stream opens only after
+            // the handshake proves the session live.
+            if let Wire::Http(wire) = &mut conn.wire {
+                wire.get_stream = Some(handle.spawn(get_stream_task(GetStreamCtx {
+                    server_name: name.clone(),
+                    client,
+                    url: endpoint.url,
+                    headers,
+                    session: Arc::clone(&session),
+                    outbox: stream_outbox,
+                    read_timeout: http.read_timeout,
+                })));
+            }
+            Ok(conn)
+        }
+        Err(detail) => {
+            let rejection = session.lock().ok().and_then(|held| held.init_rejection);
+            shutdown_conn(conn);
+            if !http.strict_redirect_headers && rejection.is_some_and(is_streamable_http_rejection)
+            {
+                return match connect_sse(spec, &name, http, deadline) {
+                    Ok(conn) => Ok(conn),
+                    Err(sse_detail) => Err(format!(
+                        "mcp server '{name}': both Streamable HTTP and SSE transports failed \
+                         (Streamable HTTP: {detail}; SSE: {sse_detail})"
+                    )),
+                };
+            }
+            Err(detail)
+        }
+    }
+}
+
+/// Open a legacy SSE connection: refuse strict header mode, GET
+/// the configured URL as an event stream, await its `endpoint`
+/// event, and POST JSON-RPC to that same-origin endpoint while
+/// `message` events stream back on the GET connection. Serves
+/// explicit `sse` transport and the initial Streamable→SSE
+/// fallback; a failure names the server and the phase, and
+/// connects nothing.
+fn connect_sse(
+    spec: &SpawnSpec,
+    server_name: &str,
+    http: &HttpSettings,
+    deadline: Instant,
+) -> Result<Conn, String> {
+    if http.strict_redirect_headers {
+        return Err(format!(
+            "mcp server '{server_name}': strict_redirect_headers is not supported on the SSE \
+             transport; nothing was connected"
+        ));
+    }
+    let endpoint = parse_http_endpoint(&http.url, server_name)?;
+    let handle = serving_handle(spec, server_name)?;
+    let (client, headers) = build_http_client(server_name, http)?;
+    // The endpoint wait runs on the serving runtime (blocking
+    // threads must not `block_on`); the waiter pattern matches
+    // `HttpWire::send`. The open stream — response plus decoder
+    // state — crosses back so no already-read byte is lost; a
+    // late success after our own timeout just drops it.
+    let (tx, rx) = mpsc::channel::<Result<OpenedSseStream, String>>();
+    let open = (
+        client.clone(),
+        endpoint.url.clone(),
+        headers.clone(),
+        server_name.to_string(),
+        spec.timeout,
+    );
+    handle.spawn(async move {
+        let opened = sse_open_stream(open.0, open.1, open.2, open.3, open.4, deadline).await;
+        let _ = tx.send(opened);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "mcp server '{server_name}' SSE endpoint wait timed out after {:?}; \
+             nothing was connected",
+            spec.timeout
+        ));
+    }
+    let opened = match rx.recv_timeout(remaining) {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(detail)) => return Err(detail),
+        Err(_) => {
+            return Err(format!(
+                "mcp server '{server_name}' SSE endpoint wait timed out after {:?}; \
+                 nothing was connected",
+                spec.timeout
+            ));
+        }
+    };
+    let (jobs_tx, jobs_rx) = tokio::sync::mpsc::channel::<HttpJob>(MAX_HTTP_OUTBOUND);
+    let (tx, rx) = mpsc::sync_channel::<Result<Value, String>>(MAX_PENDING_MESSAGES);
+    let session = Arc::new(Mutex::new(HttpSession::default()));
+    let worker = handle.spawn(worker_loop(WorkerCtx {
+        server_name: server_name.to_string(),
+        client,
+        url: opened.post_url,
+        headers,
+        session: Arc::clone(&session),
+        inbox: jobs_rx,
+        outbox: tx.clone(),
+    }));
+    let reader = handle.spawn(sse_reader_task(SseReaderCtx {
+        server_name: server_name.to_string(),
+        response: opened.response,
+        decoder: opened.decoder,
+        session: Arc::clone(&session),
+        outbox: tx,
+        read_timeout: http.read_timeout,
+    }));
+    let mut conn = Conn {
+        server_name: server_name.to_string(),
+        wire: Wire::Http(HttpWire {
+            jobs: Some(jobs_tx),
+            worker: Some(worker),
+            get_stream: Some(reader),
+            session: Arc::clone(&session),
+            // Legacy SSE carries no session id: no farewell
+            // DELETE exists, and dropping the wire closes the
+            // GET stream the session lives on.
+            delete: None,
+            handle: Some(handle),
+        }),
+        rx,
+        next_id: 0,
+    };
+    match initialize_handshake(&mut conn, server_name, spec.timeout, deadline) {
+        Ok(result) => {
+            if let Err(detail) = store_protocol_version(&session, server_name, &result) {
+                shutdown_conn(conn);
+                return Err(detail);
+            }
             Ok(conn)
         }
         Err(detail) => {
             shutdown_conn(conn);
             Err(detail)
+        }
+    }
+}
+
+/// The opened legacy SSE stream: the validated POST endpoint
+/// plus the live GET response and the decoder already holding
+/// any bytes read past the `endpoint` event.
+struct OpenedSseStream {
+    post_url: reqwest::Url,
+    response: reqwest::Response,
+    decoder: SseDecoder,
+}
+
+/// GET the configured URL as an event stream and await its
+/// `endpoint` event, resolving the POST endpoint against the
+/// configured URL. Deadline-bounded; anything else the stream
+/// carries first is ignored.
+async fn sse_open_stream(
+    client: reqwest::Client,
+    url: reqwest::Url,
+    headers: HeaderMap,
+    server_name: String,
+    tool_timeout: Duration,
+    deadline: Instant,
+) -> Result<OpenedSseStream, String> {
+    let timed_out = || {
+        format!(
+            "mcp server '{server_name}' SSE endpoint wait timed out after {tool_timeout:?}; \
+             nothing was connected"
+        )
+    };
+    let mut get_headers = headers.clone();
+    get_headers.insert(ACCEPT, HeaderValue::from_static(SSE_ACCEPT));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timed_out());
+    }
+    let send = client.get(url.clone()).headers(get_headers).send();
+    let mut response = match tokio::time::timeout(remaining, send).await {
+        Err(_) => return Err(timed_out()),
+        Ok(Err(error)) => return Err(http_transport_error(&server_name, &error)),
+        Ok(Ok(response)) => response,
+    };
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "mcp server '{server_name}' SSE stream request refused: server returned redirect \
+             ({status}); redirects are never followed"
+        ));
+    }
+    if !status.is_success() {
+        let reason = status
+            .canonical_reason()
+            .map(|reason| format!(" {reason}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "mcp server '{server_name}' SSE stream request failed ({status}{reason}); \
+             nothing was connected"
+        ));
+    }
+    let mut decoder = SseDecoder::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        match tokio::time::timeout(remaining, response.chunk()).await {
+            Err(_) => return Err(timed_out()),
+            Ok(Err(_)) => {
+                return Err(format!(
+                    "mcp server '{server_name}' SSE stream body transfer failed; \
+                     nothing was connected"
+                ));
+            }
+            Ok(Ok(None)) => {
+                return Err(format!(
+                    "mcp server '{server_name}' SSE stream closed before the endpoint event \
+                     arrived; nothing was connected"
+                ));
+            }
+            Ok(Ok(Some(chunk))) => {
+                let events = decoder.push(&chunk)?;
+                for event in events {
+                    if event.event != "endpoint" {
+                        continue;
+                    }
+                    let post_url = resolve_sse_endpoint(&url, &event.data, &server_name)?;
+                    return Ok(OpenedSseStream {
+                        post_url,
+                        response,
+                        decoder,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Resolve the legacy SSE `endpoint` event payload against the
+/// configured URL, requiring an exact origin match (scheme,
+/// host, port) and refusing userinfo: anything else is refused
+/// before any request is sent there.
+fn resolve_sse_endpoint(
+    configured: &reqwest::Url,
+    payload: &str,
+    server_name: &str,
+) -> Result<reqwest::Url, String> {
+    let refused = |why: &str| {
+        format!(
+            "mcp server '{server_name}' SSE endpoint refused ({why}); no request was sent \
+             there; nothing was connected"
+        )
+    };
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(refused("the endpoint event carried no endpoint"));
+    }
+    let url = configured
+        .join(trimmed)
+        .map_err(|_| refused("the endpoint event carried an unusable endpoint"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(refused("the endpoint is not an http(s) URL"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(refused("the endpoint carries userinfo"));
+    }
+    let same_origin = url.scheme() == configured.scheme()
+        && url.host_str().map(str::to_ascii_lowercase)
+            == configured.host_str().map(str::to_ascii_lowercase)
+        && url.port_or_known_default() == configured.port_or_known_default();
+    if !same_origin {
+        return Err(refused(
+            "the endpoint origin differs from the configured endpoint origin",
+        ));
+    }
+    Ok(url)
+}
+
+/// Reader context for the legacy SSE transport GET stream: the
+/// live response plus the decoder handed over by the endpoint
+/// wait. No `Debug`: the session id is bearer-class.
+struct SseReaderCtx {
+    server_name: String,
+    response: reqwest::Response,
+    decoder: SseDecoder,
+    session: Arc<Mutex<HttpSession>>,
+    outbox: mpsc::SyncSender<Result<Value, String>>,
+    read_timeout: Duration,
+}
+
+/// Consume `message` events from the legacy SSE transport
+/// stream into the common reader queue. A legacy SSE session
+/// cannot continue without its GET: any end — close, error,
+/// idle timeout, or protocol violation — queues one fatal error
+/// so the pending exchange fails and the next call reconnects
+/// from scratch.
+async fn sse_reader_task(mut ctx: SseReaderCtx) {
+    let fatal = |server_name: &str, what: &str| {
+        format!("mcp server '{server_name}' SSE stream {what}; connection reset")
+    };
+    loop {
+        match tokio::time::timeout(ctx.read_timeout, ctx.response.chunk()).await {
+            Err(_) => {
+                let _ = ctx.outbox.try_send(Err(fatal(
+                    &ctx.server_name,
+                    "went idle past the read timeout",
+                )));
+                return;
+            }
+            Ok(Err(_)) => {
+                let _ = ctx
+                    .outbox
+                    .try_send(Err(fatal(&ctx.server_name, "body transfer failed")));
+                return;
+            }
+            Ok(Ok(None)) => {
+                let _ = ctx.outbox.try_send(Err(fatal(&ctx.server_name, "closed")));
+                return;
+            }
+            Ok(Ok(Some(chunk))) => {
+                let events = match ctx.decoder.push(&chunk) {
+                    Ok(events) => events,
+                    Err(detail) => {
+                        let _ = ctx.outbox.try_send(Err(detail));
+                        return;
+                    }
+                };
+                for event in events {
+                    if event.event != "message" {
+                        continue;
+                    }
+                    remember_event_id(&ctx.session, &event);
+                    let message: Value = match serde_json::from_str(&event.data) {
+                        Ok(message) => message,
+                        Err(_) => {
+                            let _ = ctx.outbox.try_send(Err(fatal(
+                                &ctx.server_name,
+                                "message was not valid JSON",
+                            )));
+                            return;
+                        }
+                    };
+                    if let SseQueueOutcome::Violation(detail) =
+                        queue_sse_message(&ctx.outbox, &ctx.server_name, &message, None)
+                    {
+                        let _ = ctx.outbox.try_send(Err(detail));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Context for the optional Streamable notification GET
+/// stream. No `Debug`: URL plus configured credentials.
+struct GetStreamCtx {
+    server_name: String,
+    client: reqwest::Client,
+    url: reqwest::Url,
+    headers: HeaderMap,
+    session: Arc<Mutex<HttpSession>>,
+    outbox: mpsc::SyncSender<Result<Value, String>>,
+    read_timeout: Duration,
+}
+
+/// Read the optional same-origin notification GET stream into
+/// the common reader queue. The stream is best-effort: any
+/// failure — refusal (a 405 closes it at once), close, error,
+/// idle timeout, or malformed event — ends this task silently
+/// and POST exchanges continue. The task is never reopened, so
+/// nothing replays after a disconnect.
+async fn get_stream_task(ctx: GetStreamCtx) {
+    let mut get_headers = ctx.headers.clone();
+    get_headers.insert(ACCEPT, HeaderValue::from_static(SSE_ACCEPT));
+    let (session_id, protocol_version) = ctx
+        .session
+        .lock()
+        .map(|session| (session.id.clone(), session.protocol_version.clone()))
+        .unwrap_or_default();
+    if let Some(id) = session_id
+        && let Ok(value) = HeaderValue::from_str(&id)
+    {
+        get_headers.insert(HeaderName::from_static("mcp-session-id"), value);
+    }
+    if let Some(version) = protocol_version
+        && let Ok(value) = HeaderValue::from_str(&version)
+    {
+        get_headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
+    }
+    let send = ctx.client.get(ctx.url.clone()).headers(get_headers).send();
+    let mut response = match tokio::time::timeout(ctx.read_timeout, send).await {
+        Ok(Ok(response)) => response,
+        _ => return,
+    };
+    if response.status() != StatusCode::OK || !reply_is_sse(response.headers()) {
+        return;
+    }
+    let mut decoder = SseDecoder::new();
+    loop {
+        match tokio::time::timeout(ctx.read_timeout, response.chunk()).await {
+            Err(_) | Ok(Err(_)) | Ok(Ok(None)) => return,
+            Ok(Ok(Some(chunk))) => {
+                let events = match decoder.push(&chunk) {
+                    Ok(events) => events,
+                    Err(_) => return,
+                };
+                for event in events {
+                    if event.event != "message" {
+                        continue;
+                    }
+                    remember_event_id(&ctx.session, &event);
+                    let Ok(message) = serde_json::from_str::<Value>(&event.data) else {
+                        return;
+                    };
+                    if matches!(
+                        queue_sse_message(&ctx.outbox, &ctx.server_name, &message, None),
+                        SseQueueOutcome::Violation(_)
+                    ) {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -1196,6 +1906,645 @@ mod tests {
         assert!(
             target.requests.lock().expect("requests lock").is_empty(),
             "the cross-origin redirect target must never be contacted"
+        );
+    }
+
+    /// Reply shape for the one-request-per-connection streaming
+    /// fake server: either a full framed reply, or an SSE head
+    /// flushed with `first` bytes while the server holds the
+    /// connection open for `hold` (close-delimited body with no
+    /// Content-Length, so the client must stream, never wait for
+    /// the end).
+    enum StreamReply {
+        Full(FakeResponse),
+        SseHoldOpen {
+            headers: Vec<(String, String)>,
+            first: Vec<u8>,
+            hold: Duration,
+        },
+    }
+
+    type StreamResponder = Arc<dyn Fn(&RecordedRequest) -> StreamReply + Send + Sync>;
+
+    struct FakeStreamServer {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    }
+
+    async fn read_recorded_request(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    ) -> Option<RecordedRequest> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return None;
+        }
+        let line = line.trim_end().to_string();
+        if line.is_empty() {
+            return None;
+        }
+        let mut parts = line.splitn(3, ' ');
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut headers = HashMap::new();
+        let mut content_length: usize = 0;
+        loop {
+            let mut header_line = String::new();
+            if reader.read_line(&mut header_line).await.unwrap_or(0) == 0 {
+                return None;
+            }
+            let header_line = header_line.trim_end();
+            if header_line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header_line.split_once(':') {
+                let key = name.trim().to_ascii_lowercase();
+                if key == "content-length" {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+                headers.insert(key, value.trim().to_string());
+            }
+        }
+        if content_length > 64 * 1024 * 1024 {
+            return None;
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0
+            && tokio::io::AsyncReadExt::read_exact(reader, &mut body)
+                .await
+                .is_err()
+        {
+            return None;
+        }
+        Some(RecordedRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
+    }
+
+    async fn serve_streaming_one(
+        socket: tokio::net::TcpStream,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        respond: StreamResponder,
+    ) {
+        let (reader_half, mut writer_half) = socket.into_split();
+        let mut reader = BufReader::new(reader_half);
+        let Some(recorded) = read_recorded_request(&mut reader).await else {
+            return;
+        };
+        let reply = respond(&recorded);
+        requests.lock().expect("requests lock").push(recorded);
+        match reply {
+            StreamReply::Full(response) => {
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    response.status,
+                    response.reason,
+                    response.body.len()
+                );
+                for (name, value) in &response.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = writer_half.write_all(head.as_bytes()).await;
+                let _ = writer_half.write_all(&response.body).await;
+                let _ = writer_half.flush().await;
+            }
+            StreamReply::SseHoldOpen {
+                headers,
+                first,
+                hold,
+            } => {
+                let mut head = "HTTP/1.1 200 OK\r\nConnection: close\r\n".to_string();
+                for (name, value) in &headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                if writer_half.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if writer_half.write_all(&first).await.is_err() {
+                    return;
+                }
+                if writer_half.flush().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(hold).await;
+            }
+        }
+    }
+
+    async fn start_stream_server(respond: StreamResponder) -> FakeStreamServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let pending = Arc::clone(&pending);
+                let respond = Arc::clone(&respond);
+                tokio::spawn(async move { serve_streaming_one(socket, pending, respond).await });
+            }
+        });
+        FakeStreamServer { addr, requests }
+    }
+
+    fn http_stream_config(name: &str, addr: &SocketAddr) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            timeout: Duration::from_secs(15),
+            enabled: true,
+            url: Some(format!("http://{addr}/mcp")),
+            transport: None,
+            headers: std::collections::BTreeMap::new(),
+            connect_timeout: Duration::from_secs(DEFAULT_MCP_CONNECT_TIMEOUT_SECS),
+            read_timeout: mcp_http_read_timeout(Duration::from_secs(15)),
+            strict_redirect_headers: false,
+            ssl_verify: true,
+            client_cert: None,
+            client_key: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_sse_endpoint_is_same_origin() {
+        // The configured endpoint answers the SSE GET with an
+        // `endpoint` event pointing at another origin (a sibling
+        // loopback port); the client must refuse before any POST.
+        let evil = start_fake_server(Arc::new(|_: &RecordedRequest| FakeResponse {
+            status: 200,
+            reason: "OK",
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        }))
+        .await;
+        let evil_post = format!("http://{}/post", evil.addr);
+        let origin = start_stream_server(Arc::new(move |request: &RecordedRequest| {
+            if request.method == "GET" && request.path == "/mcp" {
+                return StreamReply::SseHoldOpen {
+                    headers: vec![("Content-Type".to_string(), "text/event-stream".to_string())],
+                    first: format!("event: endpoint\ndata: {evil_post}\n\n").into_bytes(),
+                    hold: Duration::from_secs(30),
+                };
+            }
+            StreamReply::Full(FakeResponse {
+                status: 404,
+                reason: "Not Found",
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }))
+        .await;
+        let registry = HermesToolRegistry::new();
+        let mut config = http_stream_config("sselegacy", &origin.addr);
+        config.transport = Some("sse".to_string());
+        registry
+            .register_mcp_tools(vec![config])
+            .expect("sse server registers lazily");
+        let envelope = dispatch(&registry, "mcp__sselegacy__call", json!({})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(true)),
+            "a cross-origin SSE endpoint must fail, never fake success: {envelope}"
+        );
+        assert!(
+            envelope.to_string().contains("origin"),
+            "the refusal must name the origin mismatch: {envelope}"
+        );
+        {
+            let requests = origin.requests.lock().expect("requests lock");
+            let get = requests
+                .iter()
+                .find(|request| request.method == "GET")
+                .expect("the SSE GET must have been attempted");
+            assert_eq!(
+                get.header("accept"),
+                Some("text/event-stream"),
+                "the SSE GET negotiates an event stream"
+            );
+            assert!(
+                requests.iter().all(|request| request.method != "POST"),
+                "no POST may precede the origin refusal: {} requests",
+                requests.len()
+            );
+        }
+        assert!(
+            evil.requests.lock().expect("requests lock").is_empty(),
+            "the cross-origin endpoint must never be contacted"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_sse_does_not_wait_for_stream_close() {
+        // initialize/list speak JSON; tools/call answers as one
+        // SSE `message` event while the server holds the stream
+        // open. The optional notification GET is refused with 405
+        // and POST exchanges must continue regardless.
+        let server = start_stream_server(Arc::new(|request: &RecordedRequest| {
+            if request.method == "DELETE" {
+                return StreamReply::Full(FakeResponse {
+                    status: 200,
+                    reason: "OK",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+            }
+            if request.method == "GET" {
+                return StreamReply::Full(FakeResponse {
+                    status: 405,
+                    reason: "Method Not Allowed",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+            }
+            if request.method != "POST" || request.path != "/mcp" {
+                return StreamReply::Full(FakeResponse {
+                    status: 404,
+                    reason: "Not Found",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+            }
+            let message: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            match method {
+                "initialize" => StreamReply::Full(json_response(
+                    id,
+                    json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "fake-sse", "version": "0.1"},
+                    }),
+                    vec![("Mcp-Session-Id".to_string(), "sse-session-9".to_string())],
+                )),
+                "notifications/initialized" => StreamReply::Full(FakeResponse {
+                    status: 202,
+                    reason: "Accepted",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }),
+                "tools/list" => StreamReply::Full(json_response(
+                    id,
+                    json!({"tools": [{
+                        "name": "echo",
+                        "description": "Echo the text",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                        },
+                    }]}),
+                    Vec::new(),
+                )),
+                "tools/call" => {
+                    let text = message
+                        .pointer("/params/arguments/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": format!("sse-echo:{text}")}],
+                            "isError": false,
+                        },
+                    })
+                    .to_string();
+                    StreamReply::SseHoldOpen {
+                        headers: vec![(
+                            "Content-Type".to_string(),
+                            "text/event-stream".to_string(),
+                        )],
+                        first: format!("event: message\nid: evt-9\ndata: {payload}\n\n")
+                            .into_bytes(),
+                        hold: Duration::from_secs(30),
+                    }
+                }
+                _ => {
+                    let body = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32601, "message": "method not found"},
+                    })
+                    .to_string();
+                    StreamReply::Full(FakeResponse {
+                        status: 200,
+                        reason: "OK",
+                        headers: Vec::new(),
+                        body: body.into_bytes(),
+                    })
+                }
+            }
+        }))
+        .await;
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![http_stream_config("ssehttp", &server.addr)])
+            .expect("http server registers lazily");
+        let discovered = dispatch(&registry, "mcp__ssehttp__call", json!({})).await;
+        assert_eq!(
+            discovered.get("is_error"),
+            Some(&Value::Bool(false)),
+            "lazy discovery via proxy must succeed: {discovered}"
+        );
+        let envelope = dispatch(&registry, "mcp__ssehttp__echo", json!({"text": "hi"})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(false)),
+            "an SSE-framed reply must complete while the stream stays open: {envelope}"
+        );
+        assert!(
+            envelope.to_string().contains("sse-echo:hi"),
+            "the streamed call roundtrip failed: {envelope}"
+        );
+        // The validated event id is scoped to the session: the
+        // first call POST (sent before any event arrived) omits
+        // it, and the second call POST resumes from it.
+        let again = dispatch(&registry, "mcp__ssehttp__echo", json!({"text": "yo"})).await;
+        assert_eq!(
+            again.get("is_error"),
+            Some(&Value::Bool(false)),
+            "the resumed call must succeed: {again}"
+        );
+        {
+            let requests = server.requests.lock().expect("requests lock");
+            let calls: Vec<&RecordedRequest> = requests
+                .iter()
+                .filter(|request| {
+                    request.method == "POST"
+                        && request.rpc_method().as_deref() == Some("tools/call")
+                })
+                .collect();
+            assert_eq!(calls.len(), 2, "expected two call posts");
+            assert_eq!(
+                calls[0].header("last-event-id"),
+                None,
+                "no resumption id exists before the first event"
+            );
+            assert_eq!(
+                calls[1].header("last-event-id"),
+                Some("evt-9"),
+                "the validated event id resumes the session"
+            );
+        }
+    }
+
+    /// A legacy-SSE fake: the Streamable HTTP initialize POST is
+    /// rejected the way an SSE-only server rejects it, the GET
+    /// opens the transport stream (emitting a same-origin
+    /// relative `endpoint` event), and POSTs to that endpoint
+    /// answer 202 while their replies stream back on the GET
+    /// connection.
+    struct FakeLegacySse {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    }
+
+    async fn handle_legacy_conn(
+        socket: tokio::net::TcpStream,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        sse_tx: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+    ) {
+        let (reader_half, mut writer_half) = socket.into_split();
+        let mut reader = BufReader::new(reader_half);
+        let Some(recorded) = read_recorded_request(&mut reader).await else {
+            return;
+        };
+        if recorded.method == "GET" && recorded.path == "/mcp" {
+            requests.lock().expect("requests lock").push(recorded);
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            if writer_half.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if writer_half
+                .write_all(b"event: endpoint\ndata: /post\n\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if writer_half.flush().await.is_err() {
+                return;
+            }
+            *sse_tx.lock().await = Some(writer_half);
+            return;
+        }
+        if recorded.method == "POST" && recorded.path == "/post" {
+            let message: Value = serde_json::from_slice(&recorded.body).unwrap_or(Value::Null);
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let reply = match method {
+                "initialize" => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "fake-legacy", "version": "0.1"},
+                    },
+                })),
+                "tools/list" => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"tools": [{
+                        "name": "echo",
+                        "description": "Echo the text",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                        },
+                    }]},
+                })),
+                "tools/call" => {
+                    let text = message
+                        .pointer("/params/arguments/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": format!("legacy:{text}")}],
+                            "isError": false,
+                        },
+                    }))
+                }
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                let frame = format!("event: message\ndata: {reply}\n\n");
+                let mut guard = sse_tx.lock().await;
+                if let Some(writer) = guard.as_mut() {
+                    let _ = writer.write_all(frame.as_bytes()).await;
+                    let _ = writer.flush().await;
+                }
+            }
+            requests.lock().expect("requests lock").push(recorded);
+            let head = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = writer_half.write_all(head.as_bytes()).await;
+            let _ = writer_half.flush().await;
+            return;
+        }
+        let head = if recorded.method == "POST" && recorded.path == "/mcp" {
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        };
+        requests.lock().expect("requests lock").push(recorded);
+        let _ = writer_half.write_all(head.as_bytes()).await;
+        let _ = writer_half.flush().await;
+    }
+
+    async fn start_legacy_sse_server() -> FakeLegacySse {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let sse_tx: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        let pending = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let pending = Arc::clone(&pending);
+                let sse_tx = Arc::clone(&sse_tx);
+                tokio::spawn(async move { handle_legacy_conn(socket, pending, sse_tx).await });
+            }
+        });
+        FakeLegacySse { addr, requests }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_falls_back_to_sse_on_streamable_rejection() {
+        // The Streamable HTTP initialize POST is refused with
+        // 405; the client must retry the handshake over legacy
+        // SSE (same-origin relative endpoint) instead of dying.
+        let server = start_legacy_sse_server().await;
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![http_stream_config("ssefallback", &server.addr)])
+            .expect("http server registers lazily");
+        let discovered = dispatch(&registry, "mcp__ssefallback__call", json!({})).await;
+        assert_eq!(
+            discovered.get("is_error"),
+            Some(&Value::Bool(false)),
+            "a streamable rejection must fall back to legacy SSE: {discovered}"
+        );
+        assert!(registry.describe("mcp__ssefallback__echo").is_some());
+        let envelope = dispatch(&registry, "mcp__ssefallback__echo", json!({"text": "hi"})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(false)),
+            "calls over the fallback transport must succeed: {envelope}"
+        );
+        assert!(
+            envelope.to_string().contains("legacy:hi"),
+            "the fallback call roundtrip failed: {envelope}"
+        );
+        {
+            let requests = server.requests.lock().expect("requests lock");
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.method == "POST" && request.path == "/mcp"),
+                "the streamable initialize must have been attempted first"
+            );
+            assert!(
+                requests.iter().any(|request| request.method == "GET"),
+                "fallback must open the SSE stream"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.method == "POST" && request.path == "/post"),
+                "JSON-RPC must flow to the SSE endpoint"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_no_sse_fallback_for_auth_rejection() {
+        // A 401 initialize refusal is an auth failure, never a
+        // transport mismatch: no SSE GET may follow it. (Guard:
+        // passes before D2 too, pinning the fallback's scope.)
+        let server = start_stream_server(Arc::new(|request: &RecordedRequest| {
+            if request.method == "POST" {
+                return StreamReply::Full(FakeResponse {
+                    status: 401,
+                    reason: "Unauthorized",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+            }
+            StreamReply::Full(FakeResponse {
+                status: 404,
+                reason: "Not Found",
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }))
+        .await;
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![http_stream_config("sseauth", &server.addr)])
+            .expect("http server registers lazily");
+        let envelope = dispatch(&registry, "mcp__sseauth__call", json!({})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(true)),
+            "a 401ing server must fail, never fake success: {envelope}"
+        );
+        assert!(
+            envelope.to_string().contains("401"),
+            "the failure must name the 401: {envelope}"
+        );
+        assert!(
+            server
+                .requests
+                .lock()
+                .expect("requests lock")
+                .iter()
+                .all(|request| request.method != "GET"),
+            "a 401 must never trigger the SSE fallback GET"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_sse_refuses_strict_header_mode() {
+        // Strict header mode is refused on legacy SSE before any
+        // connection is attempted (no server runs here at all).
+        let addr: SocketAddr = "127.0.0.1:9".parse().expect("loopback addr");
+        let registry = HermesToolRegistry::new();
+        let mut config = http_stream_config("ssestrict", &addr);
+        config.transport = Some("sse".to_string());
+        config.strict_redirect_headers = true;
+        registry
+            .register_mcp_tools(vec![config])
+            .expect("sse server registers lazily");
+        let envelope = dispatch(&registry, "mcp__ssestrict__call", json!({})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(true)),
+            "strict mode on legacy SSE must fail: {envelope}"
+        );
+        assert!(
+            envelope.to_string().contains("strict_redirect_headers"),
+            "the refusal must name strict header mode: {envelope}"
         );
     }
 }
