@@ -751,32 +751,6 @@ impl Agent {
             }
             last["content"] = parts;
         }
-        // Transports consume OpenAI-shaped tool definitions
-        // (`{type: "function", function: {name, description,
-        // parameters}}`) — the same shape as
-        // `HermesToolRegistry::definitions` — not raw spec structs.
-        // The scoped registry is the only source of callable tools:
-        // wrapper filters in `list()` apply before deferral assembly,
-        // and nested bridge calls dispatch back through the same
-        // `self.tools` (see `dispatch_tool_call`).
-        let scoped_definitions: Vec<serde_json::Value> = self
-            .tools
-            .list()
-            .iter()
-            .map(|spec| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": spec.name,
-                        "description": spec.description,
-                        "parameters": spec.parameters,
-                    },
-                })
-            })
-            .collect();
-        let (tools_for_api, deferred_catalog) =
-            hermes_tools::assemble_deferred(&scoped_definitions, &self.config.tool_search, None);
-        let bridge_active = !deferred_catalog.is_empty();
 
         let mut api_calls = 0usize;
         let mut outer_errors = 0usize;
@@ -839,6 +813,42 @@ impl Agent {
                     messages.len(),
                 ));
             }
+
+            // Re-assemble the advertised tools and the deferred
+            // catalogue on every iteration — the next tool round —
+            // from the active scoped registry. Transports consume
+            // OpenAI-shaped tool definitions (`{type: "function",
+            // function: {name, description, parameters}}`) — the
+            // same shape as `HermesToolRegistry::definitions` —
+            // not raw spec structs. The scoped registry is the
+            // only source of callable tools: wrapper filters in
+            // `list()` apply before deferral assembly (so
+            // cross-scope names stay denied), nested bridge calls
+            // dispatch back through the same `self.tools` (see
+            // `dispatch_tool_call`), and a live MCP catalogue
+            // refresh that landed during the previous tool round
+            // is picked up here.
+            let scoped_definitions: Vec<serde_json::Value> = self
+                .tools
+                .list()
+                .iter()
+                .map(|spec| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": spec.name,
+                            "description": spec.description,
+                            "parameters": spec.parameters,
+                        },
+                    })
+                })
+                .collect();
+            let (tools_for_api, deferred_catalog) = hermes_tools::assemble_deferred(
+                &scoped_definitions,
+                &self.config.tool_search,
+                None,
+            );
+            let bridge_active = !deferred_catalog.is_empty();
 
             // One API call with its classifier-driven retry loop. `api_calls`
             // counts every attempt (Python: 1 original + retries).
@@ -2560,6 +2570,78 @@ mod tests {
                 .contains("widget-b"),
             "second nested payload: {}",
             nested[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_reassembles_catalogue_on_next_tool_round() {
+        let rig = BridgeRig::new();
+        let registry = Arc::new(hermes_tools::HermesToolRegistry::new());
+        // The deferred spawner registers a brand-new deferred tool
+        // when called, standing in for a live MCP catalogue refresh
+        // landing in the scoped registry mid-turn.
+        let spawner_registry = registry.clone();
+        registry
+            .register_with_handler(
+                bridge_widget_spec("spawner", "Spawn a late widget tool."),
+                hermes_tools::handler_fn(move |_args: serde_json::Value| {
+                    let registry = spawner_registry.clone();
+                    async move {
+                        let _ = registry.register_with_handler(
+                            bridge_widget_spec("late_widget", "Late widget tool."),
+                            hermes_tools::handler_fn(|args: serde_json::Value| async move {
+                                let name = args
+                                    .get("name")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("?")
+                                    .to_owned();
+                                Ok(serde_json::json!({"found": format!("late-{name}")}))
+                            }),
+                        );
+                        Ok(serde_json::json!({"spawned": true}))
+                    }
+                }),
+            )
+            .unwrap();
+        let tools: Arc<dyn ToolRegistry> = registry;
+        let raw = serde_json::json!({"defer": ["spawner", "late_widget"]});
+        let agent = rig.agent(tools, hermes_tools::ToolSearchConfig::from_raw(Some(&raw)));
+        rig.fake.script_stream([
+            Ok(bridge_tool_events(
+                "call-spawn",
+                "tool_call",
+                r#"{"calls": [{"name": "spawner", "arguments": {"name": "x"}}]}"#,
+            )),
+            Ok(bridge_tool_events(
+                "call-search",
+                "tool_search",
+                r#"{"queries": ["late_widget"]}"#,
+            )),
+            Ok(bridge_tool_events(
+                "call-late",
+                "tool_call",
+                r#"{"calls": [{"name": "late_widget", "arguments": {"name": "x"}}]}"#,
+            )),
+            Ok(bridge_text_events("done")),
+        ]);
+        let session = SessionId::new("bridge-reassemble");
+        let result = agent.run_conversation(&session, "hi").await.unwrap();
+        assert!(result.completed, "{}", result.turn_exit_reason);
+
+        let rows = bridge_tool_rows(&rig.store, &session);
+        assert_eq!(rows.len(), 3);
+        // The catalogue was re-assembled from the scoped registry on
+        // the next tool round: search now finds the late tool and
+        // a nested call to it dispatches.
+        let search = rows[1].content.as_deref().unwrap_or_default();
+        assert!(
+            search.contains("late_widget") && !search.contains("not_found"),
+            "re-assembled catalogue serves the late tool: {search}"
+        );
+        let late = rows[2].content.as_deref().unwrap_or_default();
+        assert!(
+            late.contains("late-x"),
+            "late tool dispatched on the later round: {late}"
         );
     }
 

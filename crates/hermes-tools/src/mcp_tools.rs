@@ -62,7 +62,8 @@
 //! handled by the integration stage, never by this crate),
 //! server-initiated requests such as elicitation/sampling
 //! (answered with a JSON-RPC method-not-found error; capabilities
-//! declare none), resources/prompts utility tools, OSV preflight
+//! declare none — server `ping` is answered success instead),
+//! resources/prompts utility tools, OSV preflight
 //! and managed-launcher PATH rewriting from upstream
 //! `transport.py`. HTTP/SSE configs register the same lazy
 //! placeholder as stdio (nothing connects at registration); the
@@ -82,7 +83,7 @@ use serde_json::{Value, json};
 
 use crate::registry::{
     HermesToolRegistry, RegisteredTool, RegistrationOptions, ToolHandler, handler_fn,
-    register_many_atomic,
+    register_many_atomic, replace_owned_atomic,
 };
 use crate::spill::{sha256_hex, truncate_head_tail};
 
@@ -138,6 +139,14 @@ const MAX_STRUCTURED_CONTENT_BYTES: usize = 1_000_000;
 /// server listing a tool that sanitizes to the same prefixed
 /// name collides with the placeholder and registers nothing.
 const LAZY_PROXY_RAW_NAME: &str = "call";
+/// Bounded `tools/list` refresh rounds spent at one RPC-safe
+/// boundary after a `notifications/tools/list_changed`: enough
+/// for the pending refresh plus one more when the refresh's own
+/// listing is again followed by a change notification, without
+/// letting a chatty server keep the client listing forever. A
+/// bit still dirty when rounds run out stays pending for the
+/// next boundary.
+const MAX_REFRESH_ROUNDS: usize = 2;
 
 /// Default HTTP connect timeout in seconds (upstream
 /// `_DEFAULT_CONNECT_TIMEOUT`, `tools/mcp/models.py:74`).
@@ -773,16 +782,28 @@ impl Conn {
     }
 
     /// Send one request and await its matching response before
-    /// `deadline`. Server notifications are skipped; server
-    /// requests (elicitation, sampling, pings) are answered with a
-    /// named method-not-found error because this client declares
-    /// no such capabilities; stale responses (ids not matching the
-    /// outstanding request) are skipped.
+    /// `deadline`. Inbound messages are routed by shape before
+    /// the response match: a message carrying both `method` and
+    /// `id` is a server-initiated request — `ping` is answered
+    /// `{"jsonrpc":"2.0","id":id,"result":{}}` with the numeric
+    /// or string id preserved exactly, and any other method
+    /// keeps a -32601 method-not-found whose text names only the
+    /// flattened method (never an echoed parameter blob); a
+    /// message carrying only `method` is a notification —
+    /// `notifications/tools/list_changed` sets
+    /// `saw_list_changed` (duplicates coalesce into the one bit),
+    /// while prompts/resources list-change, progress, and
+    /// logging notifications are dropped here: this client
+    /// exposes no prompt/resource caches to refresh, and raw
+    /// server logs never reach model-visible results. Stale
+    /// responses (ids not matching the outstanding request) are
+    /// skipped.
     fn exchange(
         &mut self,
         method: &str,
         params: Value,
         deadline: Instant,
+        saw_list_changed: &mut bool,
     ) -> Result<Value, RpcFailure> {
         let id = self.alloc_id();
         self.write_message(
@@ -803,18 +824,41 @@ impl Conn {
                 Ok(Ok(message)) => {
                     if let Some(server_method) = message.get("method").and_then(Value::as_str) {
                         if let Some(request_id) = message.get("id").cloned() {
-                            let refusal = format!(
-                                "client does not support server-initiated request '{server_method}'"
-                            );
-                            let _ = self.write_message(
-                                &json!({
+                            // Server-initiated request: `ping`
+                            // succeeds with an empty result;
+                            // anything else keeps -32601. The
+                            // method name is flattened and capped
+                            // and parameters are never echoed, so
+                            // a hostile request cannot smuggle
+                            // uncontrolled text into the reply.
+                            let reply = if server_method == "ping" {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "result": {},
+                                })
+                            } else {
+                                let refusal = format!(
+                                    "client does not support server-initiated request '{}'",
+                                    mcp_notice_text(server_method)
+                                );
+                                json!({
                                     "jsonrpc": "2.0",
                                     "id": request_id,
                                     "error": {"code": -32601, "message": refusal},
-                                }),
-                                deadline,
-                            );
+                                })
+                            };
+                            let _ = self.write_message(&reply, deadline);
+                        } else if server_method == "notifications/tools/list_changed" {
+                            // Coalesced by construction: the bit
+                            // stays set no matter how many arrive.
+                            *saw_list_changed = true;
                         }
+                        // Remaining notifications (prompts and
+                        // resources list-change, progress,
+                        // logging) need no reply and no catalogue
+                        // action here; raw logs are dropped, never
+                        // forwarded into a model-visible result.
                         continue;
                     }
                     match message.get("id") {
@@ -934,6 +978,9 @@ fn initialize_handshake(
     timeout: Duration,
     deadline: Instant,
 ) -> Result<Value, String> {
+    // A list_changed during the handshake needs no bit: the
+    // tools/list discovery that follows it reads current state.
+    let mut saw_list_changed = false;
     let outcome = conn
         .exchange(
             "initialize",
@@ -946,6 +993,7 @@ fn initialize_handshake(
                 },
             }),
             deadline,
+            &mut saw_list_changed,
         )
         .and_then(|result| {
             if result.is_object() {
@@ -1022,6 +1070,13 @@ struct ClientState {
     /// (connect or list) leaves this unset so the next call
     /// retries discovery from scratch.
     discovered: Option<Vec<ListedTool>>,
+    /// Per-connection dirty bit: a
+    /// `notifications/tools/list_changed` arrived (duplicates
+    /// coalesce into this one bit) and the registered catalogue
+    /// is stale. Cleared when a refresh round starts; restored
+    /// when that round fails or is again followed by a change
+    /// notification, so a later RPC-safe boundary retries.
+    list_changed: bool,
 }
 
 /// One MCP server's client. The blocking core runs on
@@ -1052,6 +1107,7 @@ impl McpClient {
                 conn: None,
                 dead_reason: None,
                 discovered: None,
+                list_changed: false,
             }),
         }
     }
@@ -1189,11 +1245,15 @@ impl McpClient {
     /// `deadline` — connect, handshake, every page, and every write
     /// share the one call-start budget. Exceeding a discovery budget
     /// truncates discovery with a named error before the next entry
-    /// is retained. Caller holds the state lock.
+    /// is retained. `saw_list_changed` reports a
+    /// `notifications/tools/list_changed` drained during the
+    /// listing (the listing just read may already be stale).
+    /// Caller holds the state lock.
     fn list_blocking_locked(
         &self,
         state: &mut ClientState,
         deadline: Instant,
+        saw_list_changed: &mut bool,
     ) -> Result<Vec<ListedTool>, String> {
         let conn = self.ensure_conn(state, deadline)?;
         let mut tools = Vec::new();
@@ -1204,7 +1264,7 @@ impl McpClient {
                 Some(next) => json!({"cursor": next}),
                 None => json!({}),
             };
-            let result = match conn.exchange("tools/list", params, deadline) {
+            let result = match conn.exchange("tools/list", params, deadline, saw_list_changed) {
                 Ok(result) => result,
                 Err(RpcFailure::Message(detail)) => return Err(detail),
                 Err(RpcFailure::Died(detail)) => {
@@ -1294,9 +1354,14 @@ impl McpClient {
     /// One `tools/call` with a deadline taken at call start, so
     /// a lazy (re)connect + handshake shares the same budget as
     /// the write and the wait for the reply.
-    fn call_blocking(&self, raw_tool: &str, arguments: &Value) -> Result<Value, String> {
+    fn call_blocking(
+        self: &Arc<Self>,
+        raw_tool: &str,
+        arguments: &Value,
+        tools_map: &Weak<RwLock<HashMap<String, RegisteredTool>>>,
+    ) -> Result<Value, String> {
         let deadline = Instant::now() + self.spec.timeout;
-        self.call_blocking_deadline(raw_tool, arguments, deadline)
+        self.call_blocking_deadline(raw_tool, arguments, deadline, tools_map)
     }
 
     /// One `tools/call`. Death mid-call and timeouts kill the
@@ -1305,23 +1370,48 @@ impl McpClient {
     /// [`Self::ensure_conn`]. Success renders through
     /// [`render_call_result`]; an `isError` result is a named error
     /// carrying the server's text.
+    ///
+    /// Live catalogue refresh runs at the two RPC-safe
+    /// boundaries of the call, all within `deadline`: before the
+    /// exchange when an earlier exchange left the dirty bit set
+    /// (for example a list_changed drained during `tools/list`,
+    /// or a refresh deferred by a death), and after an exchange
+    /// that completed on a live connection drains a fresh
+    /// list_changed. Refresh is best-effort — a failed listing
+    /// or a colliding replacement keeps the prior catalogue and
+    /// never changes this call's outcome. After a death or
+    /// timeout the bit stays pending for the next call's entry
+    /// boundary instead of respawning mid-failure here.
     fn call_blocking_deadline(
-        &self,
+        self: &Arc<Self>,
         raw_tool: &str,
         arguments: &Value,
         deadline: Instant,
+        tools_map: &Weak<RwLock<HashMap<String, RegisteredTool>>>,
     ) -> Result<Value, String> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
+        if state.list_changed
+            && state.discovered.is_some()
+            && let Some(map) = tools_map.upgrade()
+        {
+            self.refresh_if_list_changed_locked(&mut state, deadline, &map);
+        }
         let conn = self.ensure_conn(&mut state, deadline)?;
+        let mut saw_list_changed = false;
         let outcome = conn.exchange(
             "tools/call",
             json!({"name": raw_tool, "arguments": arguments}),
             deadline,
+            &mut saw_list_changed,
         );
-        match outcome {
+        if saw_list_changed {
+            state.list_changed = true;
+        }
+        let may_refresh = matches!(outcome, Ok(_) | Err(RpcFailure::Message(_)));
+        let result = match outcome {
             Ok(result) => render_call_result(&result).map_err(|text| {
                 format!(
                     "mcp server '{}' tool '{raw_tool}' returned an error: {}",
@@ -1348,6 +1438,108 @@ impl McpClient {
                 Self::forget_conn(&mut state, message.clone());
                 Err(message)
             }
+        };
+        if may_refresh
+            && state.list_changed
+            && state.discovered.is_some()
+            && let Some(map) = tools_map.upgrade()
+        {
+            self.refresh_if_list_changed_locked(&mut state, deadline, &map);
+        }
+        result
+    }
+
+    /// Build registration items for one listing. Pure spec and
+    /// handler construction — callers run any listing I/O first
+    /// and only then take the registry lock to insert or replace,
+    /// so no network I/O ever happens under that lock.
+    fn discovered_items(
+        self: &Arc<Self>,
+        listed: &[ListedTool],
+        tools_map: &Arc<RwLock<HashMap<String, RegisteredTool>>>,
+    ) -> Vec<(ToolSpec, ToolHandler, RegistrationOptions)> {
+        let mut items: Vec<(ToolSpec, ToolHandler, RegistrationOptions)> =
+            Vec::with_capacity(listed.len());
+        for tool in listed {
+            let spec = ToolSpec {
+                name: mcp_prefixed_tool_name(&self.spec.name, &tool.raw_name),
+                description: tool
+                    .description
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!("MCP tool {} from {}", tool.raw_name, self.spec.name)
+                    }),
+                parameters: normalize_mcp_schema(&tool.schema),
+            };
+            items.push((
+                spec,
+                mcp_tool_handler(
+                    Arc::clone(self),
+                    tool.raw_name.clone(),
+                    Arc::downgrade(tools_map),
+                ),
+                RegistrationOptions {
+                    parallel_safe: tool.read_only_hint,
+                },
+            ));
+        }
+        items
+    }
+
+    /// Spend the pending `list_changed` dirty bit at this
+    /// RPC-safe boundary: re-list (same cursor, byte, and count
+    /// budgets as discovery, within `deadline`) and, on success,
+    /// atomically replace only the entries this connection owns —
+    /// unaffected entries and the lazy proxy placeholder stay.
+    /// A listing failure or a colliding replacement keeps the
+    /// prior catalogue whole and restores the bit so the next
+    /// boundary retries; a change notification drained during
+    /// the refresh listing itself stays pending for one more
+    /// bounded round here, or the next boundary when rounds run
+    /// out. Best-effort by design: this never fails the caller's
+    /// own RPC. Caller holds the state lock.
+    fn refresh_if_list_changed_locked(
+        self: &Arc<Self>,
+        state: &mut ClientState,
+        deadline: Instant,
+        tools_map: &Arc<RwLock<HashMap<String, RegisteredTool>>>,
+    ) {
+        let mut rounds = 0usize;
+        while state.list_changed && rounds < MAX_REFRESH_ROUNDS {
+            rounds += 1;
+            state.list_changed = false;
+            let Some(previous) = state.discovered.clone() else {
+                // Nothing registered yet: the imminent first
+                // listing reads current state and supersedes
+                // any pending notification.
+                break;
+            };
+            let mut saw_list_changed = false;
+            let listed = match self.list_blocking_locked(state, deadline, &mut saw_list_changed) {
+                Ok(listed) => listed,
+                Err(_) => {
+                    state.list_changed = true;
+                    break;
+                }
+            };
+            if saw_list_changed {
+                state.list_changed = true;
+            }
+            let owned: HashSet<String> = previous
+                .iter()
+                .map(|tool| mcp_prefixed_tool_name(&self.spec.name, &tool.raw_name))
+                .collect();
+            let items = self.discovered_items(&listed, tools_map);
+            match replace_owned_atomic(tools_map, &owned, items) {
+                Ok(()) => state.discovered = Some(listed),
+                Err(_) => {
+                    // Collision: keep the prior catalogue whole
+                    // and stay dirty for the next boundary.
+                    state.list_changed = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -1365,32 +1557,19 @@ impl McpClient {
         deadline: Instant,
         tools_map: &Arc<RwLock<HashMap<String, RegisteredTool>>>,
     ) -> Result<Vec<ListedTool>, String> {
-        if let Some(found) = &state.discovered {
-            return Ok(found.clone());
+        if let Some(found) = state.discovered.clone() {
+            if state.list_changed {
+                // RPC-safe boundary: spend the dirty bit before
+                // serving the cached listing (best-effort; a
+                // failed refresh keeps the prior catalogue).
+                self.refresh_if_list_changed_locked(state, deadline, tools_map);
+                return Ok(state.discovered.clone().expect("refresh keeps a catalogue"));
+            }
+            return Ok(found);
         }
-        let listed = self.list_blocking_locked(state, deadline)?;
-        let mut items: Vec<(ToolSpec, ToolHandler, RegistrationOptions)> =
-            Vec::with_capacity(listed.len());
-        for tool in &listed {
-            let spec = ToolSpec {
-                name: mcp_prefixed_tool_name(&self.spec.name, &tool.raw_name),
-                description: tool
-                    .description
-                    .clone()
-                    .filter(|d| !d.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        format!("MCP tool {} from {}", tool.raw_name, self.spec.name)
-                    }),
-                parameters: normalize_mcp_schema(&tool.schema),
-            };
-            items.push((
-                spec,
-                mcp_tool_handler(Arc::clone(self), tool.raw_name.clone()),
-                RegistrationOptions {
-                    parallel_safe: tool.read_only_hint,
-                },
-            ));
-        }
+        let mut saw_list_changed = false;
+        let listed = self.list_blocking_locked(state, deadline, &mut saw_list_changed)?;
+        let items = self.discovered_items(&listed, tools_map);
         if let Err(error) = register_many_atomic(tools_map, items) {
             let message = format!(
                 "mcp server '{}' tool name collision: {error}; \
@@ -1400,8 +1579,16 @@ impl McpClient {
             Self::forget_conn(state, message.clone());
             return Err(message);
         }
-        state.discovered = Some(listed.clone());
-        Ok(listed)
+        state.discovered = Some(listed);
+        if saw_list_changed {
+            // A list_changed drained during this very tools/list
+            // may mean the listing just registered is already
+            // stale: keep it pending and spend one more bounded
+            // refresh right away, at this RPC-safe boundary.
+            state.list_changed = true;
+            self.refresh_if_list_changed_locked(state, deadline, tools_map);
+        }
+        Ok(state.discovered.clone().expect("just registered"))
     }
 
     /// One call to the lazy proxy placeholder. The deadline
@@ -1422,9 +1609,13 @@ impl McpClient {
                 .state
                 .lock()
                 .map_err(|_| format!("mcp server '{}' lock poisoned", self.spec.name))?;
-            if state.discovered.is_some() {
+            if state.discovered.is_some() && !state.list_changed {
                 state.discovered.clone().expect("checked above")
             } else {
+                // Undiscovered, or a list_changed left the cached
+                // catalogue stale: discovery/refresh inside
+                // `ensure_discovered_locked` spends the dirty bit
+                // at this boundary first.
                 let Some(map) = tools_map.upgrade() else {
                     return Err(format!(
                         "mcp server '{}' registry is gone; cannot register discovered tools",
@@ -1477,7 +1668,7 @@ impl McpClient {
                 self.spec.name
             ));
         }
-        self.call_blocking_deadline(raw_tool, &arguments, deadline)
+        self.call_blocking_deadline(raw_tool, &arguments, deadline, tools_map)
     }
 }
 
@@ -1639,10 +1830,15 @@ fn mcp_proxy_handler(
 /// core runs on `spawn_blocking`; every failure (death, timeout,
 /// RPC error, respawn failure) is a named `{"error": …}` payload —
 /// the registry envelope marks it `is_error`, never fake success.
-fn mcp_tool_handler(client: Arc<McpClient>, raw_tool: String) -> ToolHandler {
+fn mcp_tool_handler(
+    client: Arc<McpClient>,
+    raw_tool: String,
+    tools_map: Weak<RwLock<HashMap<String, RegisteredTool>>>,
+) -> ToolHandler {
     handler_fn(move |args: Value| {
         let client = client.clone();
         let raw_tool = raw_tool.clone();
+        let tools_map = tools_map.clone();
         async move {
             let label = raw_tool.clone();
             // See `mcp_proxy_handler`: the HTTP wire needs this
@@ -1650,8 +1846,10 @@ fn mcp_tool_handler(client: Arc<McpClient>, raw_tool: String) -> ToolHandler {
             if let Ok(mut slot) = client.spec.call_handle.lock() {
                 *slot = tokio::runtime::Handle::try_current().ok();
             }
-            let outcome =
-                tokio::task::spawn_blocking(move || client.call_blocking(&raw_tool, &args)).await;
+            let outcome = tokio::task::spawn_blocking(move || {
+                client.call_blocking(&raw_tool, &args, &tools_map)
+            })
+            .await;
             Ok(match outcome {
                 Ok(Ok(payload)) => payload,
                 Ok(Err(message)) => json!({"error": message}),
@@ -1975,8 +2173,66 @@ if len(sys.argv) > 3 and sys.argv[3] == "collide":
         {"name": "call", "description": "Collides with the lazy proxy placeholder",
          "inputSchema": {"type": "object", "properties": {}}},
     ]
-for line in sys.stdin:
-    line = line.strip()
+LIVE_GEN = [1]
+LIST_CALLS = [0]
+def live_tools(gen):
+    probe_tools = [
+        {"name": "pingprobe", "description": "Ping probe",
+         "inputSchema": {"type": "object", "properties": {"ping_id": {}}, "required": ["ping_id"]}},
+        {"name": "unknownprobe", "description": "Unknown-method probe",
+         "inputSchema": {"type": "object", "properties": {"probe_id": {}, "blob": {}}, "required": ["probe_id", "blob"]}},
+        {"name": "bump", "description": "Switch to catalogue generation 2 and notify",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "bump-collide", "description": "Switch to colliding generation 3 and notify",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "listcalls", "description": "Count tools/list calls",
+         "inputSchema": {"type": "object", "properties": {}}},
+    ]
+    if gen == 1:
+        return [
+            {"name": "alpha", "description": "Alpha v1",
+             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+            {"name": "beta", "description": "Beta v1",
+             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
+            {"name": "gone", "description": "Removed in generation 2",
+             "inputSchema": {"type": "object", "properties": {}}},
+        ] + probe_tools
+    if gen == 2:
+        return [
+            {"name": "alpha", "description": "Alpha v2",
+             "inputSchema": {"type": "object", "properties": {"number": {"type": "integer"}}, "required": ["number"]}},
+            {"name": "beta", "description": "Beta v2",
+             "inputSchema": {"type": "object", "properties": {"flag": {"type": "boolean"}}}},
+        ] + probe_tools
+    return [
+        {"name": "alpha", "description": "Alpha v3",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "b-eta", "description": "Collide one",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "b.eta", "description": "Collide two",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "bump-collide", "description": "Switch to colliding generation 3 and notify",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "listcalls", "description": "Count tools/list calls",
+         "inputSchema": {"type": "object", "properties": {}}},
+    ]
+def read_reply():
+    for _ in range(5):
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        try:
+            cand = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(cand, dict) and "method" not in cand:
+            return cand
+    return None
+while True:
+    raw_line = sys.stdin.readline()
+    if not raw_line:
+        break
+    line = raw_line.strip()
     if not line:
         continue
     try:
@@ -2008,13 +2264,50 @@ for line in sys.stdin:
                 nxt = start + 100
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "tools": page, "nextCursor": str(nxt)}})
+        elif mode == "live":
+            LIST_CALLS[0] += 1
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": live_tools(LIVE_GEN[0])}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
     elif method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name")
         args = params.get("arguments") or {}
-        if name == "echo":
+        if name == "pingprobe":
+            pid = args.get("ping_id")
+            send({"jsonrpc": "2.0", "id": pid, "method": "ping"})
+            reply = read_reply()
+            ok = (reply is not None and reply.get("id") == pid
+                  and type(reply.get("id")) is type(pid)
+                  and reply.get("result") == {})
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(
+                "ping:%s:%s" % ("ok" if ok else "bad", json.dumps(pid)))})
+        elif name == "unknownprobe":
+            pid = args.get("probe_id")
+            blob = args.get("blob")
+            send({"jsonrpc": "2.0", "id": pid, "method": "evil/unknown", "params": {"blob": blob}})
+            reply = read_reply()
+            code = (reply or {}).get("error", {}).get("code")
+            echoed = blob in json.dumps(reply) if reply else False
+            rid_ok = reply is not None and reply.get("id") == pid
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(
+                "unknown:%s:%s:%s" % (code, echoed, rid_ok))})
+        elif name == "bump":
+            LIVE_GEN[0] = 2
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            send({"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"})
+            send({"jsonrpc": "2.0", "method": "notifications/message",
+                  "params": {"level": "info", "data": "raw-log-should-not-surface"}})
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result("bumped")})
+        elif name == "bump-collide":
+            LIVE_GEN[0] = 3
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result("bumped-collide")})
+        elif name == "listcalls":
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(
+                "listcalls:%d" % LIST_CALLS[0])})
+        elif name == "echo":
             text = args.get("text")
             shown = text if isinstance(text, str) else json.dumps(args, sort_keys=True)
             send({"jsonrpc": "2.0", "id": mid, "result": text_result("echo:" + shown)})
@@ -2842,5 +3135,212 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(gone, "server pid {pid} must not outlive the registry");
+    }
+
+    #[tokio::test]
+    async fn mcp_server_ping_answers_matching_id() {
+        let env = fake_env();
+        let mut config = fake_config(&env, "live", 10);
+        config.args.push("live".to_string());
+        let registry = HermesToolRegistry::new();
+        registry.register_mcp_tools(vec![config]).expect("register");
+        discover(&registry, "live").await;
+
+        // A numeric server ping interleaved with the client
+        // request: the fake withholds its tools/call reply until
+        // the ping result carrying the exact numeric id arrives.
+        let envelope = call(&registry, "mcp__live__pingprobe", json!({"ping_id": 42})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(false)),
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["content"]["result"],
+            json!("ping:ok:42"),
+            "{envelope}"
+        );
+
+        // String ids round-trip exactly too.
+        let envelope = call(
+            &registry,
+            "mcp__live__pingprobe",
+            json!({"ping_id": "srv-007"}),
+        )
+        .await;
+        assert_eq!(
+            envelope["content"]["result"],
+            json!("ping:ok:\"srv-007\""),
+            "{envelope}"
+        );
+
+        // Unknown server requests keep -32601 with the matching
+        // id and never echo the uncontrolled parameter blob.
+        let envelope = call(
+            &registry,
+            "mcp__live__unknownprobe",
+            json!({"probe_id": "u-1", "blob": "blob-secret-value"}),
+        )
+        .await;
+        assert_eq!(
+            envelope["content"]["result"],
+            json!("unknown:-32601:False:True"),
+            "{envelope}"
+        );
+        assert!(
+            !envelope.to_string().contains("blob-secret-value"),
+            "parameter blob must not echo: {envelope}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_list_changed_replaces_only_owned_tools() {
+        let env = fake_env();
+        let other_env = fake_env();
+        let mut live = fake_config(&env, "live", 10);
+        live.args.push("live".to_string());
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools(vec![live, fake_config(&other_env, "other", 10)])
+            .expect("register");
+        discover(&registry, "live").await;
+        discover(&registry, "other").await;
+        let other_before = registry
+            .describe("mcp__other__echo")
+            .expect("other server echo registered");
+        assert_eq!(
+            registry
+                .describe("mcp__live__alpha")
+                .expect("alpha registered")
+                .description,
+            "Alpha v1"
+        );
+        assert!(registry.describe("mcp__live__gone").is_some());
+
+        // The fake switches alpha/beta to generation 2 schemas,
+        // drops `gone`, and sends duplicate list_changed
+        // notifications (plus prompts/logging noise) ahead of its
+        // tools/call reply.
+        let bumped = call(&registry, "mcp__live__bump", json!({})).await;
+        assert_eq!(
+            bumped.get("is_error"),
+            Some(&Value::Bool(false)),
+            "{bumped}"
+        );
+        assert!(
+            !bumped.to_string().contains("raw-log-should-not-surface"),
+            "raw logs never reach model-visible results: {bumped}"
+        );
+
+        let alpha = registry
+            .describe("mcp__live__alpha")
+            .expect("alpha replaced");
+        assert_eq!(alpha.description, "Alpha v2");
+        assert_eq!(alpha.parameters["required"], json!(["number"]));
+        let beta = registry.describe("mcp__live__beta").expect("beta replaced");
+        assert_eq!(beta.description, "Beta v2");
+        assert_eq!(
+            beta.parameters["properties"]["flag"]["type"],
+            json!("boolean")
+        );
+        assert!(
+            registry.describe("mcp__live__gone").is_none(),
+            "permanently removed tool is dropped"
+        );
+        assert!(
+            registry.describe("mcp__live__pingprobe").is_some(),
+            "unaffected owned tool kept"
+        );
+        assert!(
+            registry.describe("mcp__live__call").is_some(),
+            "lazy proxy kept"
+        );
+
+        // The other server's entry is untouched by the refresh.
+        let other_after = registry
+            .describe("mcp__other__echo")
+            .expect("other echo kept");
+        assert_eq!(other_after.description, other_before.description);
+        assert_eq!(other_after.parameters, other_before.parameters);
+
+        // Duplicate notifications coalesced into one refresh:
+        // discovery plus exactly one refresh listing.
+        let counted = call(&registry, "mcp__live__listcalls", json!({})).await;
+        assert_eq!(
+            counted["content"]["result"],
+            json!("listcalls:2"),
+            "{counted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_collision_refresh_keeps_old_catalogue() {
+        let env = fake_env();
+        let mut config = fake_config(&env, "live", 10);
+        config.args.push("live".to_string());
+        let registry = HermesToolRegistry::new();
+        registry.register_mcp_tools(vec![config]).expect("register");
+        discover(&registry, "live").await;
+
+        // Generation 2 applies cleanly first.
+        let bumped = call(&registry, "mcp__live__bump", json!({})).await;
+        assert_eq!(
+            bumped.get("is_error"),
+            Some(&Value::Bool(false)),
+            "{bumped}"
+        );
+        assert_eq!(
+            registry
+                .describe("mcp__live__alpha")
+                .expect("alpha at v2")
+                .description,
+            "Alpha v2"
+        );
+
+        // Generation 3 collides within its own listing (`b-eta`
+        // and `b.eta` sanitize to one name): the refresh must
+        // keep the entire prior catalogue atomically — alpha
+        // stays at v2 — and must not fail the triggering call.
+        let bumped = call(&registry, "mcp__live__bump_collide", json!({})).await;
+        assert_eq!(
+            bumped.get("is_error"),
+            Some(&Value::Bool(false)),
+            "refresh failure must not fail the call: {bumped}"
+        );
+        let alpha = registry.describe("mcp__live__alpha").expect("alpha kept");
+        assert_eq!(alpha.description, "Alpha v2", "prior catalogue kept whole");
+        assert_eq!(alpha.parameters["required"], json!(["number"]));
+        assert_eq!(
+            registry
+                .describe("mcp__live__beta")
+                .expect("beta kept")
+                .description,
+            "Beta v2"
+        );
+        assert!(
+            registry.describe("mcp__live__b_eta").is_none(),
+            "colliding generation never registers"
+        );
+        assert!(registry.describe("mcp__live__call").is_some(), "proxy kept");
+        assert!(
+            registry.describe("mcp__live__pingprobe").is_some(),
+            "owned tools kept"
+        );
+
+        // The next call retries the refresh, fails the same way,
+        // and still serves the prior catalogue successfully.
+        let counted = call(&registry, "mcp__live__listcalls", json!({})).await;
+        assert_eq!(
+            counted.get("is_error"),
+            Some(&Value::Bool(false)),
+            "{counted}"
+        );
+        assert_eq!(
+            registry
+                .describe("mcp__live__alpha")
+                .expect("alpha still kept")
+                .description,
+            "Alpha v2"
+        );
     }
 }

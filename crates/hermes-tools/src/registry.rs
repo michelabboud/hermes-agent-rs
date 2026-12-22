@@ -9,7 +9,7 @@
 //! approval guards sit in that pipeline upstream of execution in the full
 //! port; they are Wave 2 work and deliberately absent here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -319,6 +319,63 @@ pub(crate) fn register_many_atomic(
             "tool name collision(s): {}; no tools from this batch were registered",
             collisions.into_iter().collect::<Vec<_>>().join(", ")
         )));
+    }
+    for (spec, handler, options) in validated {
+        tools.insert(
+            spec.name.clone(),
+            RegisteredTool {
+                spec,
+                handler: Some(handler),
+                parallel_safe: options.parallel_safe,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Atomically replace the entries named in `owned` with `items`
+/// inside `tools_map`: the owned entries are removed and the new
+/// batch inserted under the one write lock, so concurrent readers
+/// see the prior catalogue whole or the new one whole, never a
+/// mixture. Every spec is validated and duplicate batch names are
+/// detected before the lock is taken; a batch name that is already
+/// registered under a name outside `owned` (another owner's tool,
+/// or a retained placeholder) refuses the whole replacement with
+/// [`ContractsError::InvalidInput`] listing the colliding names,
+/// leaving the map untouched. Callers build `items` (including
+/// any network-bound listing) before calling, so no I/O happens
+/// under the lock.
+pub(crate) fn replace_owned_atomic(
+    tools_map: &Arc<RwLock<HashMap<String, RegisteredTool>>>,
+    owned: &HashSet<String>,
+    items: Vec<(ToolSpec, ToolHandler, RegistrationOptions)>,
+) -> ContractsResult<()> {
+    let mut validated: Vec<(ToolSpec, ToolHandler, RegistrationOptions)> =
+        Vec::with_capacity(items.len());
+    for (spec, handler, options) in items {
+        validated.push((validate_and_normalize_spec(spec)?, handler, options));
+    }
+    let mut collisions: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (spec, _, _) in &validated {
+        if !seen.insert(spec.name.as_str()) {
+            collisions.insert(spec.name.clone());
+        }
+    }
+    let mut tools = tools_map.write().map_err(poisoned)?;
+    for (spec, _, _) in &validated {
+        if tools.contains_key(&spec.name) && !owned.contains(&spec.name) {
+            collisions.insert(spec.name.clone());
+        }
+    }
+    if !collisions.is_empty() {
+        return Err(ContractsError::InvalidInput(format!(
+            "tool name collision(s): {}; no tools were replaced",
+            collisions.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    for name in owned {
+        tools.remove(name);
     }
     for (spec, handler, options) in validated {
         tools.insert(
