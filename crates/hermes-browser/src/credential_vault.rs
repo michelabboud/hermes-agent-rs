@@ -27,8 +27,13 @@ use std::net::Ipv6Addr;
 use url::{Host, Url};
 
 pub mod local;
+pub mod managers;
 
 pub use local::LocalCredentialVault;
+pub use managers::{
+    BitwardenConfig, BitwardenLoginBackend, OnePasswordConfig, OnePasswordLoginBackend,
+    OnePasswordSecrets,
+};
 
 /// Login identifier flavours, from Python `LOGIN_IDENTIFIER_TYPES`.
 pub const LOGIN_IDENTIFIER_TYPES: [&str; 3] = ["email", "phone", "username"];
