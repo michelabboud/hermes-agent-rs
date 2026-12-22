@@ -18,6 +18,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_agent::turn_factory::ProfileSecrets;
 use hermes_voice::VadConfig;
 use hermes_voice::recording::{CaptureResult, PttRecorder};
@@ -29,6 +30,209 @@ use hermes_voice::stats::{FRAME_SAMPLES, SAMPLE_RATE};
 /// a microphone or a provider was contacted.
 pub(super) const UNAVAILABLE_MESSAGE: &str =
     "Voice is unavailable in this build. Rebuild with the voice feature.";
+
+/// Configured push-to-talk record key (`voice.record_key`).
+/// Reconstruction of upstream `ui-tui/src/lib/platform.ts::
+/// parseVoiceRecordKey` (absent in this checkout): accepts
+/// `ctrl+<char>`, `alt+<char>`, `ctrl+alt+<char>`, and `space`
+/// (optionally with those modifiers), case-insensitively;
+/// anything else is malformed and the caller falls back to the
+/// [`RecordKey::DEFAULT`] binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordKey {
+    Ctrl(char),
+    Alt(char),
+    CtrlAlt(char),
+    Space { ctrl: bool, alt: bool },
+}
+
+impl RecordKey {
+    /// Shipped default binding (`voice.record_key: ctrl+b`).
+    pub(super) const DEFAULT: RecordKey = RecordKey::Ctrl('b');
+
+    pub(super) fn is_space(&self) -> bool {
+        matches!(self, RecordKey::Space { .. })
+    }
+
+    /// Advertised spelling; the help catalog and `/voice status`
+    /// show exactly this so the advertised key is the real binding.
+    pub(super) fn label(&self) -> String {
+        match self {
+            RecordKey::Ctrl(ch) => format!("Ctrl+{}", ch.to_ascii_uppercase()),
+            RecordKey::Alt(ch) => format!("Alt+{}", ch.to_ascii_uppercase()),
+            RecordKey::CtrlAlt(ch) => format!("Ctrl+Alt+{}", ch.to_ascii_uppercase()),
+            RecordKey::Space { ctrl, alt } => match (ctrl, alt) {
+                (true, true) => "Ctrl+Alt+Space".to_owned(),
+                (true, false) => "Ctrl+Space".to_owned(),
+                (false, true) => "Alt+Space".to_owned(),
+                (false, false) => "Space".to_owned(),
+            },
+        }
+    }
+
+    /// True when `key` is a press of exactly this binding.
+    /// Repeat and release events never match (press only);
+    /// Shift is ignored so shifted letters still match.
+    pub(super) fn matches(&self, key: &KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let (want_ctrl, want_alt, want_code) = match self {
+            RecordKey::Ctrl(ch) => (true, false, KeyCode::Char(*ch)),
+            RecordKey::Alt(ch) => (false, true, KeyCode::Char(*ch)),
+            RecordKey::CtrlAlt(ch) => (true, true, KeyCode::Char(*ch)),
+            RecordKey::Space { ctrl: c, alt: a } => (*c, *a, KeyCode::Char(' ')),
+        };
+        let code_matches = match (want_code, key.code) {
+            (KeyCode::Char(want), KeyCode::Char(got)) => got.eq_ignore_ascii_case(&want),
+            _ => false,
+        };
+        code_matches && ctrl == want_ctrl && alt == want_alt
+    }
+}
+
+/// Parse one `voice.record_key` value per the upstream helper
+/// semantics in [`RecordKey`]; malformed input returns `None`.
+pub(super) fn parse_voice_record_key(raw: &str) -> Option<RecordKey> {
+    let text = raw.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = text.split('+').collect();
+    let (modifiers, key_token) = parts.split_at(parts.len() - 1);
+    let mut ctrl = false;
+    let mut alt = false;
+    for modifier in modifiers {
+        match *modifier {
+            "ctrl" | "control" if !ctrl => ctrl = true,
+            "alt" if !alt => alt = true,
+            _ => return None,
+        }
+    }
+    let token = key_token.first().copied()?;
+    if token == "space" {
+        return Some(RecordKey::Space { ctrl, alt });
+    }
+    let mut chars = token.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch == '+' {
+        return None;
+    }
+    match (ctrl, alt) {
+        (true, true) => Some(RecordKey::CtrlAlt(ch)),
+        (true, false) => Some(RecordKey::Ctrl(ch)),
+        (false, true) => Some(RecordKey::Alt(ch)),
+        (false, false) => None,
+    }
+}
+
+/// Parsed `voice.*` terminal settings (plan 07 S20): the record
+/// key binding, transcript routing, stop phrases, the
+/// `auto_tts` default, and the recorder numeric knobs. Bogus or
+/// nonfinite values keep the shipped defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct VoiceConfig {
+    pub(super) record_key: RecordKey,
+    /// True appends transcripts to the draft; false (the shipped
+    /// default, and every unknown value) submits them directly.
+    pub(super) submit_mode_draft: bool,
+    pub(super) stop_phrases: Vec<String>,
+    /// `voice.auto_tts` under the S15b truthiness (see
+    /// [`voice_auto_tts_truthy`]); shipped default false.
+    pub(super) auto_tts: bool,
+    pub(super) silence_threshold: f64,
+    pub(super) silence_duration_s: f64,
+    pub(super) max_recording_seconds: f64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        VoiceConfig {
+            record_key: RecordKey::DEFAULT,
+            submit_mode_draft: false,
+            stop_phrases: vec!["stop".to_owned()],
+            auto_tts: false,
+            silence_threshold: 200.0,
+            silence_duration_s: 3.0,
+            max_recording_seconds: 120.0,
+        }
+    }
+}
+
+/// `voice.auto_tts` truthiness mirrored from the daemon S15b
+/// helper (`hermes-daemon::messaging::voice_auto_tts_config_enabled`,
+/// `pub(crate)` there and unreachable from this crate): missing
+/// or null is false (the shipped default), strings are true only
+/// for 1/true/yes/on, numbers are true when nonzero.
+fn voice_auto_tts_truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Some(serde_json::Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// Parse the merged profile config's `voice` section. Missing
+/// section or keys keep defaults; the record key falls back to
+/// Ctrl+B when malformed; nonfinite or non-numeric recorder
+/// values keep their defaults.
+pub(super) fn voice_config_from_config(config: &serde_json::Value) -> VoiceConfig {
+    let mut parsed = VoiceConfig::default();
+    let Some(voice) = config.get("voice").and_then(serde_json::Value::as_object) else {
+        return parsed;
+    };
+    let get = |key: &str| -> Option<&serde_json::Value> {
+        voice
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    };
+    if let Some(key) = get("record_key")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_voice_record_key)
+    {
+        parsed.record_key = key;
+    }
+    parsed.submit_mode_draft = get("submit_mode")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("draft"));
+    match get("stop_phrases") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            parsed.stop_phrases = items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|phrase| phrase.trim().to_owned())
+                .filter(|phrase| !phrase.is_empty())
+                .collect();
+        }
+        Some(_) => {}
+    }
+    parsed.auto_tts = voice_auto_tts_truthy(get("auto_tts"));
+    let positive = |key: &str| -> Option<f64> {
+        get(key)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+    };
+    if let Some(threshold) = positive("silence_threshold") {
+        parsed.silence_threshold = threshold;
+    }
+    if let Some(seconds) = positive("silence_duration") {
+        parsed.silence_duration_s = seconds;
+    }
+    if let Some(seconds) = positive("max_recording_seconds") {
+        parsed.max_recording_seconds = seconds;
+    }
+    parsed
+}
 
 /// Bounded event channel capacity; one take emits at most four
 /// events, so this absorbs a burst while the UI is mid-turn.
@@ -59,6 +263,80 @@ pub(super) enum VoiceEvent {
     /// Device released; the worker thread is about to exit. Sent
     /// after the device closes, never before.
     Released(u64),
+}
+
+/// Silent takes in a row that end the chained voice loop (plan
+/// 07 S20): after a voice-origin turn completes the terminal
+/// listens again, and this many consecutive no-speech takes stop
+/// the loop (voice mode itself stays enabled).
+pub(super) const VOICE_MAX_SILENT_TAKES: u32 = 3;
+
+/// UI-side voice state fed by [`VoiceEvent`]s (the one S20 helper
+/// living beside the config parser): live recording/processing
+/// flags for status output, plus the chained-loop slot S20b
+/// extends with playback. `speaking` is the S20b playback slot;
+/// nothing sets it in S20.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct VoiceUiState {
+    pub(super) recording: bool,
+    pub(super) processing: bool,
+    pub(super) speaking: bool,
+    pub(super) chained_active: bool,
+    pub(super) silent_takes: u32,
+}
+
+impl VoiceUiState {
+    pub(super) fn on_recording(&mut self) {
+        self.recording = true;
+        self.processing = false;
+    }
+
+    pub(super) fn on_processing(&mut self) {
+        self.recording = false;
+        self.processing = true;
+    }
+
+    pub(super) fn on_released(&mut self) {
+        self.recording = false;
+        self.processing = false;
+    }
+
+    /// A direct-mode transcript was scheduled: the chained loop
+    /// is active until it ends by silence, stop, or /voice off.
+    pub(super) fn begin_chained(&mut self) {
+        self.chained_active = true;
+    }
+
+    pub(super) fn end_chained(&mut self) {
+        self.chained_active = false;
+        self.silent_takes = 0;
+    }
+
+    /// Confirmed speech resets the silent-take counter.
+    pub(super) fn note_speech(&mut self) {
+        self.silent_takes = 0;
+    }
+
+    /// Count one no-speech take; counters pause while a turn is
+    /// busy. Returns true when this take ended the chained loop.
+    pub(super) fn note_no_speech(&mut self, busy: bool) -> bool {
+        if busy {
+            return false;
+        }
+        self.silent_takes = self.silent_takes.saturating_add(1);
+        if self.silent_takes >= VOICE_MAX_SILENT_TAKES {
+            self.silent_takes = 0;
+            if self.chained_active {
+                self.chained_active = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = VoiceUiState::default();
+    }
 }
 
 /// Active-profile inputs for STT resolution (plan 07 S09d/S18b):
@@ -389,21 +667,17 @@ impl TuiVoice {
         }
     }
 
-    /// Probe the stored profile without changing flags.
+    /// Probe the stored profile without changing flags. The
+    /// production driver refuses feature-off builds itself with
+    /// [`UNAVAILABLE_MESSAGE`]; injected test drivers decide, so
+    /// `with_seams` fakes can enable in the default-feature build.
     pub(super) fn probe(&self) -> Result<(), String> {
-        #[cfg(not(feature = "voice"))]
-        {
-            Err(UNAVAILABLE_MESSAGE.to_owned())
-        }
-        #[cfg(feature = "voice")]
-        {
-            match &self.stt_context {
-                Some(ctx) => self.driver.probe(ctx),
-                None => Err(
-                    "voice STT profile is not configured; enable voice with the active profile first"
-                        .to_owned(),
-                ),
-            }
+        match &self.stt_context {
+            Some(ctx) => self.driver.probe(ctx),
+            None => Err(
+                "voice STT profile is not configured; enable voice with the active profile first"
+                    .to_owned(),
+            ),
         }
     }
 
@@ -498,35 +772,23 @@ fn default_staging_dir() -> PathBuf {
     std::env::temp_dir().join("hermes-voice-takes")
 }
 
-/// Recorder VAD from the merged profile `voice` section: positive
-/// finite numbers win, anything else keeps the S19 defaults
-/// (threshold 200, silence 3 s, cap 120 s).
+/// Recorder VAD from the merged profile `voice` section: the
+/// numbers parsed by [`voice_config_from_config`] (positive
+/// finite numbers win, anything else keeps the S19 defaults:
+/// threshold 200, silence 3 s, cap 120 s).
 fn vad_config_from_config(config: &serde_json::Value) -> VadConfig {
-    let mut vad = VadConfig::default();
-    let Some(voice) = config.get("voice").and_then(serde_json::Value::as_object) else {
-        return vad;
-    };
-    let number = |key: &str| -> Option<f64> {
-        voice
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .and_then(|(_, v)| v.as_f64())
-            .filter(|n| n.is_finite() && *n > 0.0)
-    };
-    if let Some(threshold) = number("silence_threshold") {
-        vad.silence_rms_threshold = threshold;
-    }
-    if let Some(seconds) = number("silence_duration") {
-        vad.silence_stop_ms = u32::try_from((seconds * 1000.0).round() as i64)
+    let parsed = voice_config_from_config(config);
+    let to_ms = |seconds: f64| {
+        u32::try_from((seconds * 1000.0).round() as i64)
             .unwrap_or(u32::MAX)
-            .max(1);
+            .max(1)
+    };
+    VadConfig {
+        silence_rms_threshold: parsed.silence_threshold,
+        silence_stop_ms: to_ms(parsed.silence_duration_s),
+        max_recording_ms: to_ms(parsed.max_recording_seconds),
+        ..VadConfig::default()
     }
-    if let Some(seconds) = number("max_recording_seconds") {
-        vad.max_recording_ms = u32::try_from((seconds * 1000.0).round() as i64)
-            .unwrap_or(u32::MAX)
-            .max(1);
-    }
-    vad
 }
 
 /// Write one encoded take to a private staging file (0600) and

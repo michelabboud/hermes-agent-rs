@@ -392,6 +392,10 @@ pub enum Action {
     /// external editor. The runner seeds the editor with the
     /// draft and replaces it only on a successful edit.
     ComposeDraft,
+    /// The configured `voice.record_key` pressed while voice mode
+    /// is enabled (outside every modal owner): the runner starts
+    /// a capture take, or finishes the live one.
+    ToggleVoiceCapture,
     /// Ctrl+T: open the `/agents` roster (live work plus
     /// history) without submitting or clearing the draft. The
     /// runner runs the `/agents` body, which opens the roster
@@ -1683,6 +1687,23 @@ pub struct App {
     wake_handle: Option<tokio::task::AbortHandle>,
     /// Cooperative cancel flag for the blocking listener loop.
     wake_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Terminal voice state (S20): the capture worker seam; the
+    /// production device/STT pair until tests inject fakes.
+    voice: voice_mode::TuiVoice,
+    /// Live `voice.*` binding parsed at startup, on `/voice on`,
+    /// and on `/reload` (the advertised key is the actual one).
+    voice_config: voice_mode::VoiceConfig,
+    /// Recording/processing/chained-loop state fed by voice
+    /// events (live state, never the spinner).
+    voice_ui: voice_mode::VoiceUiState,
+    /// A direct-mode transcript waits in the runner's
+    /// `pending_submit`/queue with voice origin (set by
+    /// `apply_voice_event`, consumed by the loop-top drain; the
+    /// drain also refuses slash dispatch for voice-origin text).
+    voice_origin_pending: bool,
+    /// The in-flight turn began as a voice transcript (the S20b
+    /// playback trigger; cleared when its result lands).
+    voice_origin_in_flight: bool,
     /// Cached banner logo lines keyed by `(width, skin_name)`;
     /// the logo is rebuilt on every frame otherwise (see the
     /// typed-line perf note at the composer insert site).
@@ -2328,6 +2349,11 @@ impl App {
             wake_armed: false,
             wake_handle: None,
             wake_cancel: None,
+            voice: voice_mode::TuiVoice::new(),
+            voice_config: voice_mode::VoiceConfig::default(),
+            voice_ui: voice_mode::VoiceUiState::default(),
+            voice_origin_pending: false,
+            voice_origin_in_flight: false,
             logo_cache: RefCell::new(None),
             todo_store: None,
             live_todo: None,
@@ -4935,6 +4961,22 @@ impl App {
                     return Action::None;
                 }
                 _ => {}
+            }
+        }
+        // Voice record key (S20): every modal owner above
+        // (approval/clarify cards, setup wizard, overlay,
+        // completion-owned keys, queue-edit-owned keys) has
+        // already returned, so the toggle fires only outside
+        // them. Press only (the binding rejects repeat/release).
+        // While voice is off a chord names the availability text;
+        // a Space binding still types spaces.
+        if self.voice_config.record_key.matches(&key) {
+            if self.voice.is_enabled() {
+                return Action::ToggleVoiceCapture;
+            }
+            if !self.voice_config.record_key.is_space() {
+                self.push_system(&[voice_off_notice()]);
+                return Action::None;
             }
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -10818,6 +10860,10 @@ fn render_save(
 /// Rotate the UI into session `arg` (shared switch body):
 /// override + app id + cleared transcript/retry state.
 fn switch_ui_session(app: &mut App, session_override: &mut Option<String>, arg: &str) {
+    // Voice belongs to the old session: abort any take (the
+    // generation bump fences its late events) and drop pending
+    // voice origin before the switch lands (S20).
+    abort_voice(app);
     *session_override = Some(arg.to_owned());
     app.session_id = arg.to_owned();
     app.live_todo = None;
@@ -18244,8 +18290,8 @@ const MEMORY_GATE_NOTE: &str = "Note: the upstream pending-write approval gate f
 /// this build wires (deferred commands stay in the explicit
 /// not-in-this-build section). `/help <word>` filters these
 /// lines; `/help skills` lists installed skills instead.
-fn help_catalog_lines() -> Vec<String> {
-    [
+fn help_catalog_lines(record_key_label: &str) -> Vec<String> {
+    let mut lines: Vec<String> = [
         "Commands by area (/help <word> filters; /help skills lists skills):",
         "Session:",
         "/help — this list",
@@ -18277,6 +18323,7 @@ fn help_catalog_lines() -> Vec<String> {
         "/yolo [on|off] — YOLO mode toggle; /approvals [manual|smart|off] — approval mode (persistent profile setting; bare shows state, card keys o/s/a/n)",
         "/pause [reason] — emergency stop; /pause off resumes",
         "/reload — rescan tools and skills",
+        "/voice [on|off|tts|status] — terminal voice mode; the record key below starts/stops a take (exact availability notice when this build has no voice backend)",
         "/update — run hermes update",
         "Info:",
         "/status — profile, model, session, working directory",
@@ -18338,7 +18385,7 @@ fn help_catalog_lines() -> Vec<String> {
         "Not in this build:",
         "/moa, /refine, /review, /handoff — not available in this build (notice only)",
         "/discard, /start, /topic, /sethome, /mute, /restart, /autoprune, /mcp, /replay-diff — not available in this build (notice only)",
-        "/pet, /bg, /voice, /browser — not available in this build (notice only)",
+        "/pet, /bg, /browser — not available in this build (notice only)",
         "Exit:",
         "/exit, /quit — leave the TUI",
         "Keys: Ctrl+C copy-line/interrupt/quit · Esc interrupt/close · Ctrl+U clear draft · Ctrl+L redraw · Ctrl+P palette · Shift+Tab YOLO · Ctrl+K force-send queued prompt · Ctrl+X queue-edit mode (Up/Down moves) · Alt+Up/Down focus detail row · Alt+Enter toggle it · PgUp/PgDn scroll",
@@ -18346,7 +18393,19 @@ fn help_catalog_lines() -> Vec<String> {
     ]
     .into_iter()
     .map(str::to_owned)
-    .collect()
+    .collect();
+    // The advertised record key is the live binding: splice the
+    // configured label into the /voice line and the Keys footer.
+    for line in &mut lines {
+        if line.starts_with("/voice [on|off|tts|status]") {
+            *line = format!(
+                "/voice [on|off|tts|status] — terminal voice mode ({record_key_label} records a take; exact availability notice when this build has no voice backend)"
+            );
+        } else if line.starts_with("Keys:") {
+            line.push_str(&format!(" · {record_key_label} record voice"));
+        }
+    }
+    lines
 }
 
 /// A validated `/model` switch held for the expensive-model
@@ -18528,9 +18587,9 @@ fn handle_tui_command(
                 }
                 app.push_system(&lines);
             } else if query.is_empty() {
-                app.push_system(&help_catalog_lines());
+                app.push_system(&help_catalog_lines(&app.voice_config.record_key.label()));
             } else {
-                let hits: Vec<String> = help_catalog_lines()
+                let hits: Vec<String> = help_catalog_lines(&app.voice_config.record_key.label())
                     .into_iter()
                     .filter(|line| line.to_lowercase().contains(&query))
                     .collect();
@@ -18590,6 +18649,27 @@ fn handle_tui_command(
                 lines.push(format!(
                     "Paused: {}",
                     crate::estop_paused_notice(&ctx.profile_home)
+                ));
+            }
+            // Live voice state rides the existing status output
+            // (S20): recording/processing come from worker events,
+            // never from the spinner.
+            if app.voice.is_enabled() || app.voice_ui.recording || app.voice_ui.processing {
+                let state = if app.voice_ui.recording {
+                    "recording"
+                } else if app.voice_ui.processing {
+                    "processing"
+                } else {
+                    "on"
+                };
+                lines.push(format!(
+                    "Voice: {state} (key {}, tts {})",
+                    app.voice_config.record_key.label(),
+                    if app.voice.is_tts_enabled() {
+                        "on"
+                    } else {
+                        "off"
+                    }
                 ));
             }
             app.push_system(&lines);
@@ -20104,9 +20184,30 @@ fn handle_tui_command(
             let skill_count: usize = skills.iter().map(|(_, s)| s.len()).sum();
             app.tools_by_toolset = tools;
             app.skills_by_category = skills;
-            app.push_system(&[format!(
-                "Reloaded: {tool_count} tools, {skill_count} skills."
-            )]);
+            // Voice rebinds from the same live config read (S20):
+            // record key, submit mode, and recorder knobs apply
+            // now; an enabled voice refreshes its probe inputs
+            // without re-probing.
+            let voice_note = match read_profile_config_value(&ctx.profile_home) {
+                Ok(config) => {
+                    let parsed = voice_mode::voice_config_from_config(&config);
+                    let label = parsed.record_key.label();
+                    app.voice_config = parsed;
+                    if app.voice.is_enabled() {
+                        app.voice.configure(
+                            ctx.profile_home.clone(),
+                            config,
+                            (*ctx.secrets).clone(),
+                        );
+                    }
+                    format!("Voice record key: {label}.")
+                }
+                Err(e) => format!("Voice config unchanged (cannot read profile config: {e})."),
+            };
+            app.push_system(&[
+                format!("Reloaded: {tool_count} tools, {skill_count} skills."),
+                voice_note,
+            ]);
         }
         "personality" => {
             let path = ctx.profile_home.join("SOUL.md");
@@ -21228,6 +21329,13 @@ fn handle_tui_command(
                 .to_lowercase();
             match verb.as_str() {
                 "on" | "start" => {
+                    // Microphone exclusivity (S20): a live voice
+                    // capture is cancelled and joined before the
+                    // wake listener may own the device.
+                    if app.voice.is_capturing() {
+                        app.voice.cancel();
+                        app.voice_ui.on_released();
+                    }
                     if app.wake_armed {
                         app.push_system(&[
                             "Wake listener is already armed (/wake off to stop).".to_owned()
@@ -21443,21 +21551,7 @@ fn handle_tui_command(
             }
         }
         "voice" => {
-            let verb = arg
-                .split_whitespace()
-                .next()
-                .unwrap_or("status")
-                .to_lowercase();
-            if verb == "status" {
-                app.push_system(&[
-                    "/voice status is not available in this build: microphone capture and spoken playback are not wired into this terminal UI."
-                        .to_owned(),
-                ]);
-            } else {
-                app.push_system(&[format!(
-                    "/voice {verb} is not available in this build: microphone capture and spoken playback are not wired into this terminal UI, so voice mode was not enabled."
-                )]);
-            }
+            voice_command(app, ctx, arg);
         }
         "browser" => {
             let verb = arg
@@ -22573,6 +22667,7 @@ fn arm_rewind_edit(
 /// Rotate to a fresh session id (shared by `/new` and the
 /// `/clear` confirm): override + app id + cleared transcript.
 fn rotate_fresh_session(app: &mut App, session_override: &mut Option<String>) {
+    abort_voice(app);
     let id = fresh_session_id();
     *session_override = Some(id.clone());
     app.session_id = id.clone();
@@ -22638,6 +22733,7 @@ fn fork_and_switch(
             let child = child_id.as_str().to_owned();
             let label = title.map(str::to_owned).unwrap_or_else(|| child.clone());
             let _ = record;
+            abort_voice(app);
             *session_override = Some(child.clone());
             app.session_id = child.clone();
             app.live_todo = None;
@@ -25139,6 +25235,344 @@ fn apply_wake_transcript(
     }
 }
 
+/// What [`apply_voice_event`] did with one generation-fenced
+/// voice event (S20).
+#[derive(Debug, PartialEq, Eq)]
+enum VoiceApply {
+    /// Generation is no longer current: dropped before applying.
+    IgnoredStale,
+    RecordingStarted,
+    ProcessingStarted,
+    Released,
+    ErrorNoted,
+    /// Silent take counted (or counters paused while busy).
+    NoSpeech,
+    /// This silent take ended the chained loop.
+    LoopEnded,
+    Draft,
+    SubmitScheduled,
+    Queued,
+    StopDisabled,
+}
+
+/// Named notice when the record key is pressed while voice mode
+/// is off: the exact S20a availability refusal in builds without
+/// the voice feature, an enable hint in feature builds.
+fn voice_off_notice() -> String {
+    if cfg!(feature = "voice") {
+        "Voice mode is off. Use /voice on to enable it.".to_owned()
+    } else {
+        voice_mode::UNAVAILABLE_MESSAGE.to_owned()
+    }
+}
+
+/// Full voice shutdown (S20): flags off, capture cancelled and
+/// joined, pending voice origin and chained state cleared. Used
+/// by `/voice off`, the stop phrase, and TUI quit.
+fn disable_voice(app: &mut App) {
+    app.voice.disable();
+    app.voice_ui.clear();
+    app.voice_origin_pending = false;
+    app.voice_origin_in_flight = false;
+}
+
+/// Abort voice for a session/profile switch (S20): the capture
+/// is cancelled (generation fence makes late events stale) and
+/// pending voice origin clears, but the enabled/TTS policy
+/// survives into the new session.
+fn abort_voice(app: &mut App) {
+    app.voice.cancel();
+    app.voice_ui.clear();
+    app.voice_origin_pending = false;
+    app.voice_origin_in_flight = false;
+}
+
+fn voice_availability_lines(app: &App) -> Vec<String> {
+    if app.voice.is_enabled() {
+        vec!["Voice backend: available (STT probe passed at /voice on).".to_owned()]
+    } else if cfg!(feature = "voice") {
+        vec![
+            "Voice backend: not enabled — /voice on probes the configured STT provider and opens the microphone path."
+                .to_owned(),
+        ]
+    } else {
+        vec![voice_mode::UNAVAILABLE_MESSAGE.to_owned()]
+    }
+}
+
+/// `/voice status` lines: enabled/speaking/recording from live
+/// worker-fed state (never the spinner), plus key and backend
+/// requirements.
+fn voice_status_lines(app: &App) -> Vec<String> {
+    let yes_no = |on: bool| if on { "yes" } else { "no" };
+    let mut lines = vec![
+        format!(
+            "Voice: {} (enabled: {}, tts: {}, speaking: {})",
+            if app.voice.is_enabled() { "on" } else { "off" },
+            yes_no(app.voice.is_enabled()),
+            yes_no(app.voice.is_tts_enabled()),
+            yes_no(app.voice_ui.speaking),
+        ),
+        format!(
+            "recording: {} · processing: {}",
+            yes_no(app.voice_ui.recording),
+            yes_no(app.voice_ui.processing),
+        ),
+        format!(
+            "Record key: {} · Submit mode: {}",
+            app.voice_config.record_key.label(),
+            if app.voice_config.submit_mode_draft {
+                "draft"
+            } else {
+                "direct"
+            },
+        ),
+    ];
+    lines.extend(voice_availability_lines(app));
+    lines
+}
+
+/// `/voice [on|off|tts|status]` (S20): `/voice on` reads the
+/// live profile config, probes STT off the input loop (the
+/// cloud probe may block briefly), releases the wake microphone
+/// owner, and starts TTS from `voice.auto_tts` (false default).
+fn voice_command(app: &mut App, ctx: &ChatContext, arg: &str) {
+    let mut words = arg.split_whitespace();
+    let verb = words.next().unwrap_or("status").to_lowercase();
+    let second = words.next().map(str::to_lowercase);
+    match verb.as_str() {
+        "status" => app.push_system(&voice_status_lines(app)),
+        "on" => {
+            let config = match read_profile_config_value(&ctx.profile_home) {
+                Ok(config) => config,
+                Err(e) => {
+                    app.push_system(&[format!("Cannot enable voice: {e}. Nothing was changed.")]);
+                    return;
+                }
+            };
+            let parsed = voice_mode::voice_config_from_config(&config);
+            match app
+                .voice
+                .enable(ctx.profile_home.clone(), config, (*ctx.secrets).clone())
+            {
+                Ok(()) => {
+                    disarm_wake_listener(app);
+                    app.voice_config = parsed;
+                    app.voice.set_tts_enabled(app.voice_config.auto_tts);
+                    app.voice_ui.clear();
+                    app.voice_origin_pending = false;
+                    app.voice_origin_in_flight = false;
+                    let mut lines = vec![format!(
+                        "Voice mode on. Press {} to record a take ({} mode).",
+                        app.voice_config.record_key.label(),
+                        if app.voice_config.submit_mode_draft {
+                            "draft"
+                        } else {
+                            "direct"
+                        },
+                    )];
+                    lines.extend(voice_availability_lines(app));
+                    app.push_system(&lines);
+                }
+                Err(e) => app.push_system(&[e]),
+            }
+        }
+        "off" => {
+            disable_voice(app);
+            app.push_system(&["Voice mode off.".to_owned()]);
+        }
+        "tts" => {
+            if !app.voice.is_enabled() {
+                app.push_system(&[
+                    "Voice TTS requires voice mode on first (/voice on). Nothing was changed."
+                        .to_owned(),
+                ]);
+                return;
+            }
+            let target = match second.as_deref() {
+                None => !app.voice.is_tts_enabled(),
+                Some("on") => true,
+                Some("off") => false,
+                Some(_) => {
+                    app.push_system(&["Usage: /voice tts [on|off]".to_owned()]);
+                    return;
+                }
+            };
+            app.voice.set_tts_enabled(target);
+            app.push_system(&[format!("Voice TTS {}.", if target { "on" } else { "off" })]);
+        }
+        _ => {
+            app.push_system(&[
+                "Usage: /voice [on|off|tts|status] — on enables voice mode, off stops capture and playback, tts toggles spoken replies (needs voice on), status shows voice state."
+                    .to_owned(),
+            ]);
+        }
+    }
+}
+
+/// Start one capture take (S20): the wake listener releases the
+/// microphone first, so the two owners never overlap.
+fn start_voice_capture(app: &mut App) -> Result<u64, String> {
+    disarm_wake_listener(app);
+    let generation = app.voice.start_capture()?;
+    app.voice_ui.on_recording();
+    Ok(generation)
+}
+
+/// Chained-loop restart point (S20, S20b hook): after a
+/// voice-origin completed turn — and after spoken playback once
+/// S20b inserts it at the turn-completion site — listen again,
+/// but only in the active chained loop with voice still enabled.
+fn restart_voice_after_turn(app: &mut App) {
+    if !app.voice.is_enabled()
+        || !app.voice_ui.chained_active
+        || app.is_busy()
+        || app.overlay.is_some()
+        || app.setup.is_some()
+        || app.pending_approval.is_some()
+        || app.pending_clarify.is_some()
+    {
+        return;
+    }
+    if let Err(e) = start_voice_capture(app) {
+        app.voice_ui.end_chained();
+        app.push_system(&[e]);
+    }
+}
+
+/// Record-key toggle in the runner (S20): finish the live take,
+/// cancel a processing take, otherwise start a new one. Live
+/// event-fed state decides, never the spinner.
+fn toggle_voice_capture(app: &mut App) {
+    if !app.voice.is_enabled() {
+        app.push_system(&[voice_off_notice()]);
+        return;
+    }
+    if app.voice_ui.recording {
+        app.voice.finish_capture();
+    } else if app.voice_ui.processing {
+        app.voice.cancel();
+        app.voice_ui.on_released();
+    } else if let Err(e) = start_voice_capture(app) {
+        app.push_system(&[e]);
+    }
+}
+
+/// Append one draft-mode transcript at the cursor with exactly
+/// one separating space (none on an empty or space-ended draft).
+fn append_voice_draft(app: &mut App, text: &str) {
+    let before = if app.draft_pastes.is_empty() {
+        None
+    } else {
+        Some(app.input.clone())
+    };
+    let insert = if app.input.is_empty()
+        || app.cursor == 0
+        || app.input[..app.cursor].ends_with(char::is_whitespace)
+    {
+        text.to_owned()
+    } else {
+        format!(" {text}")
+    };
+    app.input.insert_str(app.cursor, &insert);
+    app.cursor += insert.len();
+    if let Some(prev) = before {
+        paste::shift_spans(&prev, &app.input, &mut app.draft_pastes);
+    }
+    app.sync_completion();
+}
+
+fn note_voice_silence(app: &mut App) -> VoiceApply {
+    if app.voice_ui.note_no_speech(app.is_busy()) {
+        app.push_system(&[format!(
+            "Voice loop ended after {} silent takes (press {} to record again).",
+            voice_mode::VOICE_MAX_SILENT_TAKES,
+            app.voice_config.record_key.label()
+        )]);
+        VoiceApply::LoopEnded
+    } else {
+        VoiceApply::NoSpeech
+    }
+}
+
+/// Apply one voice event (S20): generation is filtered before
+/// anything applies, transcripts classify through the S19 text
+/// policy (stop > hallucination filter > draft/direct), and a
+/// direct transcript schedules exactly like typed input through
+/// `pending_submit`/queue with the voice-origin flag set. A
+/// transcript is never dispatched as a slash command: this
+/// helper has no dispatch path, and the runner's drain refuses
+/// slash dispatch for voice-origin text.
+fn apply_voice_event(
+    app: &mut App,
+    pending_submit: &mut Option<String>,
+    event: voice_mode::VoiceEvent,
+) -> VoiceApply {
+    use voice_mode::VoiceEvent;
+    let generation = match &event {
+        VoiceEvent::Recording(g)
+        | VoiceEvent::Processing(g)
+        | VoiceEvent::Transcript(g, _)
+        | VoiceEvent::NoSpeech(g)
+        | VoiceEvent::Error(g, _)
+        | VoiceEvent::Released(g) => *g,
+    };
+    if generation != app.voice.current_generation() {
+        return VoiceApply::IgnoredStale;
+    }
+    match event {
+        VoiceEvent::Recording(_) => {
+            app.voice_ui.on_recording();
+            VoiceApply::RecordingStarted
+        }
+        VoiceEvent::Processing(_) => {
+            app.voice_ui.on_processing();
+            VoiceApply::ProcessingStarted
+        }
+        VoiceEvent::Released(_) => {
+            app.voice_ui.on_released();
+            VoiceApply::Released
+        }
+        VoiceEvent::Error(_, message) => {
+            app.voice_ui.on_released();
+            app.push_system(&[message]);
+            VoiceApply::ErrorNoted
+        }
+        VoiceEvent::NoSpeech(_) => note_voice_silence(app),
+        VoiceEvent::Transcript(_, text) => {
+            match voice_text::classify_voice_text(
+                &text,
+                &app.voice_config.stop_phrases,
+                app.voice_config.submit_mode_draft,
+            ) {
+                voice_text::VoiceText::Stop => {
+                    disable_voice(app);
+                    app.push_system(&["Voice mode off (stop phrase heard).".to_owned()]);
+                    VoiceApply::StopDisabled
+                }
+                voice_text::VoiceText::Ignore => note_voice_silence(app),
+                voice_text::VoiceText::Draft(spoken) => {
+                    app.voice_ui.note_speech();
+                    append_voice_draft(app, &spoken);
+                    VoiceApply::Draft
+                }
+                voice_text::VoiceText::Submit(spoken) => {
+                    app.voice_ui.note_speech();
+                    app.voice_ui.begin_chained();
+                    app.voice_origin_pending = true;
+                    if !app.is_busy() && pending_submit.is_none() {
+                        *pending_submit = Some(spoken);
+                        VoiceApply::SubmitScheduled
+                    } else {
+                        app.queue.push_back(spoken);
+                        VoiceApply::Queued
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn run_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     ctx: &ChatContext,
@@ -25228,6 +25662,14 @@ async fn run_loop<W: Write>(
             .unwrap_or(false)
     {
         app.compact = true;
+    }
+    // Boot voice binding (S20): parse `voice.*` once from the
+    // live profile config (no probe here — enabling stays on
+    // `/voice on`, off the input loop).
+    if let Ok(config) = read_profile_config_value(&ctx.profile_home) {
+        app.voice_config = voice_mode::voice_config_from_config(&config);
+        app.voice
+            .configure(ctx.profile_home.clone(), config, (*ctx.secrets).clone());
     }
     // First transcript block: expanded by the renderer into the
     // logo plus startup panel. It scrolls away naturally as turns
@@ -25339,6 +25781,9 @@ async fn run_loop<W: Write>(
             }
             if let Some(steer) = pending_steer.take() {
                 pending_submit = Some(resolve_steer(&mut app, ctx, &session_override, steer));
+                // The steer text replaces any voice-origin pending
+                // submit; its origin flag must not misattribute.
+                app.voice_origin_pending = false;
             }
             if pending_submit.is_none()
                 && let Some(forced) = force_pending.take()
@@ -25357,7 +25802,9 @@ async fn run_loop<W: Write>(
                 break;
             };
             let trimmed = text.trim();
-            if trimmed.starts_with('/') {
+            // Voice-origin text is a prompt even when it starts
+            // with '/': transcripts are never slash commands (S20).
+            if trimmed.starts_with('/') && !app.voice_origin_pending {
                 match dispatch_slash(
                     terminal,
                     &mut app,
@@ -25388,8 +25835,15 @@ async fn run_loop<W: Write>(
             } else {
                 let images = app.take_attached_images();
                 match apply_pending_rewind(&mut app, ctx, &session_override, &text) {
-                    RewindOutcome::Handled => break,
+                    RewindOutcome::Handled => {
+                        app.voice_origin_pending = false;
+                        break;
+                    }
                     RewindOutcome::Started | RewindOutcome::NotPending => {
+                        if app.voice_origin_pending {
+                            app.voice_origin_pending = false;
+                            app.voice_origin_in_flight = true;
+                        }
                         app.begin_turn_with_images(&text, &images);
                         pending_goal_generation = goal_generation_at(ctx);
                         let spawn_model = effective_spawn_model(&app.model_once, &model_override);
@@ -25532,6 +25986,9 @@ async fn run_loop<W: Write>(
                                     &mut session_override,
                                     &mut model_override,
                                 );
+                            }
+                            Action::ToggleVoiceCapture => {
+                                toggle_voice_capture(&mut app);
                             }
                             Action::ComposeDraft => {
                                 // Ctrl+G / Alt+G: seed the editor
@@ -25857,6 +26314,19 @@ async fn run_loop<W: Write>(
                         }
                     }
                 }
+                // Chained voice loop (S20; S20b hook point): a
+                // voice-origin turn that completed without
+                // interruption restarts recording here — after
+                // spoken playback once S20b adds it at this site.
+                // Interrupted/suppressed turns end the loop.
+                if app.voice_origin_in_flight {
+                    app.voice_origin_in_flight = false;
+                    if interrupted_now || suppressed {
+                        app.voice_ui.end_chained();
+                    } else {
+                        restart_voice_after_turn(&mut app);
+                    }
+                }
             }
             maybe_live = live_rx.recv() => {
                 if let Some(event) = maybe_live {
@@ -25999,6 +26469,27 @@ async fn run_loop<W: Write>(
                     // whole loop, so a closed channel cannot happen;
                     // treat it as "no listener" and keep going.
                     None => {}
+                }
+            }
+            // Voice worker events (S20): the capture thread owns a
+            // std channel, so this branch polls it on a short
+            // sleep inside the select loop while voice is enabled;
+            // generation filtering happens in `apply_voice_event`.
+            maybe_voice = async {
+                loop {
+                    if let Some(event) = app.voice.try_poll_event() {
+                        break Some(event);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }, if app.voice.is_enabled() => {
+                if let Some(event) = maybe_voice
+                    && apply_voice_event(&mut app, &mut pending_submit, event)
+                        == VoiceApply::Queued
+                {
+                    app.push_system(&[
+                        "Voice transcript queued behind the pending submit.".to_owned()
+                    ]);
                 }
             }
             maybe_approval = approval_rx.recv() => {
@@ -26149,6 +26640,7 @@ async fn run_loop<W: Write>(
     drain_bg_tasks_on_exit(&mut app, &ctx.store).await;
     let mut cron_work = app.cron_work.take().expect("cron task set");
     disarm_wake_listener(&mut app);
+    disable_voice(&mut app);
     shutdown.store(true, Ordering::SeqCst);
     drop(key_rx);
     let _ = key_handle.await;
@@ -26346,6 +26838,396 @@ mod tests {
         assert!(joined(&app).contains("Wake listener is not armed."));
         run_cmd(&mut app, &ctx, "/wake bogus");
         assert!(joined(&app).contains("Usage: /wake [on|off|status]"));
+    }
+
+    // -- Terminal voice controls (plan 07 S20) --
+
+    /// STT driver double for voice-control tests: probe always
+    /// passes, transcription returns one fixed text. No device or
+    /// provider I/O happens in the default-feature test build.
+    struct FakeVoiceSttDriver;
+
+    impl voice_mode::VoiceSttDriver for FakeVoiceSttDriver {
+        fn probe(&self, _ctx: &voice_mode::SttContext) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn transcribe_take(
+            &self,
+            _ctx: Option<&voice_mode::SttContext>,
+            _wav_path: &std::path::Path,
+            _wav: &[u8],
+            _prompt: Option<&str>,
+            _cancelled: &std::sync::atomic::AtomicBool,
+        ) -> Result<String, String> {
+            Ok("spoken words".to_owned())
+        }
+    }
+
+    fn fake_voice_factory() -> voice_mode::SourceFactory {
+        Arc::new(|| {
+            let frames: Vec<Vec<i16>> = (0..10)
+                .map(|_| {
+                    (0..hermes_voice::FRAME_SAMPLES)
+                        .map(|i| {
+                            (8000.0
+                                * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 16_000.0).sin())
+                                as i16
+                        })
+                        .collect()
+                })
+                .collect();
+            Ok(Box::new(hermes_voice::FakeSource::new(
+                frames,
+                hermes_voice::SAMPLE_RATE,
+            ))
+                as Box<dyn hermes_voice::source::AudioSource + Send>)
+        })
+    }
+
+    fn install_fake_voice(app: &mut App, home: &std::path::Path) {
+        app.voice = voice_mode::TuiVoice::with_seams(
+            fake_voice_factory(),
+            Arc::new(FakeVoiceSttDriver),
+            hermes_voice::VadConfig::default(),
+            home.join("voice-takes"),
+        );
+        app.voice_config = voice_mode::voice_config_from_config(&serde_json::json!({}));
+    }
+
+    fn enable_fake_voice(app: &mut App, home: &std::path::Path, ctx: &ChatContext) {
+        app.voice
+            .enable(
+                home.to_path_buf(),
+                serde_json::json!({}),
+                (*ctx.secrets).clone(),
+            )
+            .expect("fake voice probe");
+    }
+
+    #[test]
+    fn voice_record_key_does_not_steal_modal_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        // Enabled: the record key emits the toggle action only
+        // outside modal owners.
+        let mut app = App::new("default");
+        install_fake_voice(&mut app, dir.path());
+        enable_fake_voice(&mut app, dir.path(), &ctx);
+        assert!(app.voice.is_enabled());
+        assert_eq!(app.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
+        assert_eq!(app.handle_key(ctrl('B')), Action::ToggleVoiceCapture);
+        // Press only: repeat and release never toggle.
+        let mut repeat = ctrl('b');
+        repeat.kind = KeyEventKind::Repeat;
+        assert_eq!(app.handle_key(repeat), Action::None);
+        let mut release = ctrl('b');
+        release.kind = KeyEventKind::Release;
+        assert_eq!(app.handle_key(release), Action::None);
+        // An open overlay keeps its keys.
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "picker".to_owned(),
+            items: vec![("a".to_owned(), "A".to_owned())],
+            selected: 0,
+            filter: String::new(),
+        });
+        assert_ne!(app.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
+        app.overlay = None;
+        // The approval card keeps its keys and stays unanswered.
+        let (mut card_app, mut rx) = app_with_card();
+        install_fake_voice(&mut card_app, dir.path());
+        enable_fake_voice(&mut card_app, dir.path(), &ctx);
+        assert_ne!(card_app.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
+        assert!(rx.try_recv().is_err(), "approval unanswered by voice key");
+        // Unsupported build: the named availability text, no toggle.
+        #[cfg(not(feature = "voice"))]
+        {
+            let mut off = App::new("default");
+            assert_eq!(off.handle_key(ctrl('b')), Action::None);
+            assert!(
+                joined(&off).contains(voice_mode::UNAVAILABLE_MESSAGE),
+                "{}",
+                joined(&off)
+            );
+            assert!(!off.voice.is_enabled());
+        }
+        // Space as the configured key: while voice is off, Space
+        // still types; while on, it toggles.
+        let mut spaced = App::new("default");
+        install_fake_voice(&mut spaced, dir.path());
+        spaced.voice_config = voice_mode::voice_config_from_config(
+            &serde_json::json!({"voice": {"record_key": "space"}}),
+        );
+        assert_eq!(spaced.handle_key(key(KeyCode::Char(' '))), Action::None);
+        assert_eq!(spaced.input(), " ");
+        enable_fake_voice(&mut spaced, dir.path(), &ctx);
+        spaced.input.clear();
+        spaced.cursor = 0;
+        assert_eq!(
+            spaced.handle_key(key(KeyCode::Char(' '))),
+            Action::ToggleVoiceCapture
+        );
+        assert_eq!(spaced.input(), "");
+        // Malformed keys and bogus numerics fall back to defaults.
+        let cfg = voice_mode::voice_config_from_config(&serde_json::json!({"voice": {
+            "record_key": "bogus!!",
+            "silence_threshold": "loud",
+            "silence_duration": true,
+            "max_recording_seconds": null,
+        }}));
+        assert_eq!(cfg.record_key.label(), "Ctrl+B");
+        assert_eq!(cfg.silence_threshold, 200.0);
+        assert_eq!(cfg.silence_duration_s, 3.0);
+        assert_eq!(cfg.max_recording_seconds, 120.0);
+        assert_eq!(
+            voice_mode::parse_voice_record_key("Alt+V").map(|k| k.label()),
+            Some("Alt+V".to_owned())
+        );
+        assert_eq!(voice_mode::parse_voice_record_key("ctrl+"), None);
+        assert_eq!(voice_mode::parse_voice_record_key("b"), None);
+        assert_eq!(voice_mode::parse_voice_record_key(""), None);
+    }
+
+    #[test]
+    fn voice_transcript_applies_draft_direct_stop_and_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        // Direct mode: a fresh generation schedules a normal typed
+        // turn (never a slash dispatch, even for slash-looking
+        // text); a stale generation is dropped before applying.
+        let mut app = App::new("default");
+        install_fake_voice(&mut app, dir.path());
+        enable_fake_voice(&mut app, dir.path(), &ctx);
+        let generation = app.voice.current_generation();
+        let mut pending: Option<String> = None;
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation + 999, "stale words".to_owned()),
+            ),
+            VoiceApply::IgnoredStale
+        );
+        assert_eq!(pending, None);
+        assert_eq!(app.input(), "");
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/voice off please".to_owned()),
+            ),
+            VoiceApply::SubmitScheduled
+        );
+        assert_eq!(pending.as_deref(), Some("/voice off please"));
+        assert!(app.voice_origin_pending, "voice-origin flag for S20b");
+        assert!(app.voice_ui.chained_active);
+        // Two silent takes, then speech resets the counter; the
+        // occupied submit slot queues the next spoken turn.
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::NoSpeech(generation)
+            ),
+            VoiceApply::NoSpeech
+        );
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::NoSpeech(generation)
+            ),
+            VoiceApply::NoSpeech
+        );
+        assert_eq!(app.voice_ui.silent_takes, 2);
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "second spoken turn".to_owned()),
+            ),
+            VoiceApply::Queued
+        );
+        assert_eq!(app.voice_ui.silent_takes, 0, "speech resets the counter");
+        assert_eq!(app.queue_len(), 1);
+        // Three silent takes end the chained loop.
+        apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::NoSpeech(generation),
+        );
+        apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::NoSpeech(generation),
+        );
+        assert!(app.voice_ui.chained_active);
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::NoSpeech(generation)
+            ),
+            VoiceApply::LoopEnded
+        );
+        assert!(!app.voice_ui.chained_active);
+        assert_eq!(app.voice_ui.silent_takes, 0);
+        assert!(app.voice.is_enabled(), "loop end keeps voice mode on");
+        // Counters pause while a turn is busy.
+        let mut busy_app = App::new("default");
+        install_fake_voice(&mut busy_app, dir.path());
+        enable_fake_voice(&mut busy_app, dir.path(), &ctx);
+        let busy_gen = busy_app.voice.current_generation();
+        let mut busy_pending: Option<String> = None;
+        apply_voice_event(
+            &mut busy_app,
+            &mut busy_pending,
+            voice_mode::VoiceEvent::Transcript(busy_gen, "start".to_owned()),
+        );
+        busy_app.begin_turn("busy turn");
+        for _ in 0..3 {
+            apply_voice_event(
+                &mut busy_app,
+                &mut busy_pending,
+                voice_mode::VoiceEvent::NoSpeech(busy_gen),
+            );
+        }
+        assert_eq!(busy_app.voice_ui.silent_takes, 0, "paused while busy");
+        assert!(busy_app.voice_ui.chained_active);
+        // Draft mode appends with exactly one space.
+        let mut draft_app = App::new("default");
+        install_fake_voice(&mut draft_app, dir.path());
+        enable_fake_voice(&mut draft_app, dir.path(), &ctx);
+        draft_app.voice_config = voice_mode::voice_config_from_config(
+            &serde_json::json!({"voice": {"submit_mode": "draft"}}),
+        );
+        let draft_gen = draft_app.voice.current_generation();
+        let mut draft_pending: Option<String> = None;
+        draft_app.input = "hello".to_owned();
+        draft_app.cursor = 5;
+        assert_eq!(
+            apply_voice_event(
+                &mut draft_app,
+                &mut draft_pending,
+                voice_mode::VoiceEvent::Transcript(draft_gen, "world".to_owned()),
+            ),
+            VoiceApply::Draft
+        );
+        assert_eq!(draft_app.input(), "hello world");
+        assert_eq!(draft_app.cursor_chars(), 11);
+        draft_app.input.clear();
+        draft_app.cursor = 0;
+        apply_voice_event(
+            &mut draft_app,
+            &mut draft_pending,
+            voice_mode::VoiceEvent::Transcript(draft_gen, "solo".to_owned()),
+        );
+        assert_eq!(draft_app.input(), "solo", "no leading space on empty draft");
+        // An exact stop phrase disables voice and submits nothing.
+        let mut stop_app = App::new("default");
+        install_fake_voice(&mut stop_app, dir.path());
+        enable_fake_voice(&mut stop_app, dir.path(), &ctx);
+        let stop_gen = stop_app.voice.current_generation();
+        let mut stop_pending: Option<String> = None;
+        stop_app.input = "keep me".to_owned();
+        stop_app.cursor = stop_app.input.len();
+        assert_eq!(
+            apply_voice_event(
+                &mut stop_app,
+                &mut stop_pending,
+                voice_mode::VoiceEvent::Transcript(stop_gen, "Stop!".to_owned()),
+            ),
+            VoiceApply::StopDisabled
+        );
+        assert!(!stop_app.voice.is_enabled());
+        assert_eq!(stop_pending, None);
+        assert_eq!(stop_app.input(), "keep me");
+        assert!(!stop_app.voice_origin_pending);
+    }
+
+    #[test]
+    fn voice_command_on_off_tts_status_and_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "voice:\n  record_key: alt+v\n  auto_tts: true\n  submit_mode: draft\n",
+        )
+        .expect("seed voice config");
+        let ctx = test_ctx(dir.path());
+        // Production build without the voice feature: /voice on
+        // refuses with the exact named text and changes nothing.
+        #[cfg(not(feature = "voice"))]
+        {
+            let mut prod = App::new("default");
+            run_cmd(&mut prod, &ctx, "/voice on");
+            assert!(
+                joined(&prod).contains(voice_mode::UNAVAILABLE_MESSAGE),
+                "{}",
+                joined(&prod)
+            );
+            assert!(!prod.voice.is_enabled());
+        }
+        let mut app = App::new("default");
+        install_fake_voice(&mut app, dir.path());
+        // TTS is restricted to enabled voice mode.
+        run_cmd(&mut app, &ctx, "/voice tts");
+        assert!(!app.voice.is_tts_enabled());
+        assert!(joined(&app).contains("/voice on"), "{}", joined(&app));
+        // Arming voice releases the wake microphone owner first.
+        app.wake_armed = true;
+        run_cmd(&mut app, &ctx, "/voice on");
+        assert!(app.voice.is_enabled());
+        assert!(!app.wake_armed, "wake released before voice owns the mic");
+        assert!(
+            app.voice.is_tts_enabled(),
+            "voice.auto_tts true starts TTS on"
+        );
+        assert_eq!(app.voice_config.record_key.label(), "Alt+V");
+        assert!(app.voice_config.submit_mode_draft);
+        let text = joined(&app);
+        assert!(text.contains("Voice mode on"), "{text}");
+        assert!(text.contains("Alt+V"), "{text}");
+        run_cmd(&mut app, &ctx, "/voice status");
+        let text = joined(&app);
+        assert!(text.contains("Alt+V"), "{text}");
+        assert!(text.contains("tts: yes"), "{text}");
+        assert!(
+            text.contains("speaking: no")
+                && text.contains("recording:")
+                && text.contains("processing:"),
+            "{text}"
+        );
+        // Bare /voice tts toggles inside enabled mode.
+        run_cmd(&mut app, &ctx, "/voice tts");
+        assert!(!app.voice.is_tts_enabled());
+        // Unknown verbs describe the valid actions.
+        run_cmd(&mut app, &ctx, "/voice bogus");
+        assert!(
+            joined(&app).contains("Usage: /voice [on|off|tts|status]"),
+            "{}",
+            joined(&app)
+        );
+        // Config reload rebinds the key; help advertises the same key.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "voice:\n  record_key: ctrl+m\n",
+        )
+        .expect("rewrite voice config");
+        run_cmd(&mut app, &ctx, "/reload");
+        assert_eq!(app.voice_config.record_key.label(), "Ctrl+M");
+        assert_eq!(app.handle_key(ctrl('m')), Action::ToggleVoiceCapture);
+        run_cmd(&mut app, &ctx, "/help");
+        assert!(
+            joined(&app).contains("Ctrl+M"),
+            "help advertises the bound key"
+        );
+        // Off stops everything and clears pending voice state.
+        run_cmd(&mut app, &ctx, "/voice off");
+        assert!(!app.voice.is_enabled());
+        assert!(!app.voice.is_tts_enabled());
+        assert!(!app.voice_origin_pending && !app.voice_origin_in_flight);
+        assert!(joined(&app).contains("Voice mode off"));
     }
 
     #[test]
