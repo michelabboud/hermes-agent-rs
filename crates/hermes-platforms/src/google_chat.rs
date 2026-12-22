@@ -40,6 +40,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub mod auth;
+
 /// Platform id for this adapter (upstream plugin name).
 pub const PLATFORM: &str = "google_chat";
 
