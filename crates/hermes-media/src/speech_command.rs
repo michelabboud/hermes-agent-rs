@@ -20,10 +20,17 @@
 //! at most [`EDGE_MAX_OUTPUT_BYTES`]) are returned. A missing `edge_tts`
 //! package is a named dependency error: packages are never installed
 //! automatically and no other provider is substituted.
+//!
+//! [`CommandTts`] (plan 07 S17) runs an operator-configured argv program
+//! over staged `input.txt` / `output.<format>` files in a private
+//! scratch directory, expanding `{input_path}`-style placeholders inside
+//! argv items only. Output must be non-empty, at most 16 MiB, and sniff
+//! (S11) as the declared container.
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::validate_argv_path;
 use crate::tts::{TtsProvider, TtsRequest, TtsResult, clamp_speed, normalize_format};
+use crate::tts_delivery::{AudioContainer, sniff_audio};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -461,6 +468,390 @@ impl TtsProvider for EdgeTts {
     }
 }
 
+/// Default declared format for a command provider (plan 07 S17).
+pub const DEFAULT_COMMAND_TTS_FORMAT: &str = "mp3";
+/// Default command deadline (120 s, plan 07 S17).
+pub const COMMAND_TTS_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Largest staged command output accepted (16 MiB, plan 07 S17).
+pub const COMMAND_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Chunking cap for command providers (plan 07 S10b; the text splitter
+/// in hermes-tools owns enforcement, this names the same default).
+pub const COMMAND_TTS_MAX_TEXT_LENGTH: usize = 5000;
+/// Containers a command provider may declare (plan 07 S17).
+pub const COMMAND_FORMATS: [&str; 8] = ["mp3", "wav", "ogg", "flac", "m4a", "aac", "amr", "opus"];
+
+/// Validate/normalize a declared command format (case-insensitive).
+pub fn normalize_command_format(format: &str) -> Result<String> {
+    let normalized = format.trim().to_ascii_lowercase();
+    if COMMAND_FORMATS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(MediaError::InvalidArgument(format!(
+            "invalid command TTS format {format:?}; valid: {}",
+            COMMAND_FORMATS.join("/")
+        )))
+    }
+}
+
+/// Whether a sniffed container matches a declared command format. An
+/// `ogg` declaration accepts any verified Ogg stream; `opus` requires
+/// verified Ogg Opus (the only voice-capable container).
+fn container_matches_declared(container: AudioContainer, declared: &str) -> bool {
+    match declared {
+        "mp3" => container == AudioContainer::Mp3,
+        "wav" => container == AudioContainer::Wav,
+        "ogg" => matches!(
+            container,
+            AudioContainer::Ogg | AudioContainer::OggVorbis | AudioContainer::OggOpus
+        ),
+        "opus" => container == AudioContainer::OggOpus,
+        "flac" => container == AudioContainer::Flac,
+        "m4a" => container == AudioContainer::Mp4,
+        "aac" => container == AudioContainer::Aac,
+        "amr" => container == AudioContainer::Amr,
+        _ => false,
+    }
+}
+
+/// Placeholder names expanded inside command argv items (plan 07 S17).
+const COMMAND_PLACEHOLDERS: [&str; 7] = [
+    "input_path",
+    "text_path",
+    "output_path",
+    "format",
+    "voice",
+    "model",
+    "speed",
+];
+
+/// Expand `{name}` placeholders in one argv item. Doubled braces
+/// (`{{` / `}}`) are literal braces; unknown placeholders and unmatched
+/// braces are refused.
+fn expand_template_arg(arg: &str, values: &[(&str, &str)]) -> Result<String> {
+    let bytes = arg.as_bytes();
+    let mut out = String::with_capacity(arg.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' if bytes.get(index + 1) == Some(&b'{') => {
+                out.push('{');
+                index += 2;
+            }
+            b'{' => {
+                let Some(close) = bytes[index + 1..].iter().position(|&b| b == b'}') else {
+                    return Err(MediaError::InvalidArgument(
+                        "unclosed placeholder in speech command argument".into(),
+                    ));
+                };
+                let name = &arg[index + 1..index + 1 + close];
+                let Some((_, value)) = values.iter().find(|(key, _)| *key == name) else {
+                    return Err(MediaError::InvalidArgument(format!(
+                        "unknown speech command placeholder {{{name}}}"
+                    )));
+                };
+                out.push_str(value);
+                index += 1 + close + 1;
+            }
+            b'}' if bytes.get(index + 1) == Some(&b'}') => {
+                out.push('}');
+                index += 2;
+            }
+            b'}' => {
+                return Err(MediaError::InvalidArgument(
+                    "unmatched '}' in speech command argument".into(),
+                ));
+            }
+            _ => {
+                // Copy one full UTF-8 char (only ASCII braces are special).
+                let start = index;
+                index += 1;
+                while index < bytes.len() && !bytes[index].is_ascii() {
+                    index += 1;
+                }
+                out.push_str(&arg[start..index]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Options for [`CommandTts`] (plan 07 S17). `Default` is MP3, a 120 s
+/// deadline, no voice/model/speed pin and no extra environment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandTtsOptions {
+    /// Declared output format (see [`COMMAND_FORMATS`]).
+    pub format: String,
+    /// Per-call deadline.
+    pub timeout: Duration,
+    /// Default `{voice}` substitution (a request voice wins).
+    pub voice: String,
+    /// Default `{model}` substitution (a request model wins).
+    pub model: String,
+    /// Default speed for `{speed}` (a request speed wins); clamped to
+    /// 0.25..=4.0 like every other engine.
+    pub speed: Option<f32>,
+    /// Extra environment entries passed to the child (on top of the
+    /// runner's cleared system variables).
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl Default for CommandTtsOptions {
+    fn default() -> Self {
+        Self {
+            format: DEFAULT_COMMAND_TTS_FORMAT.to_owned(),
+            timeout: COMMAND_TTS_DEFAULT_TIMEOUT,
+            voice: String::new(),
+            model: String::new(),
+            speed: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+/// Operator-configured command TTS (plan 07 S17): a trusted argv program
+/// that reads the staged `input.txt` and writes `output.<format>` in a
+/// private scratch directory. Placeholders `{input_path}`, `{text_path}`,
+/// `{output_path}`, `{format}`, `{voice}`, `{model}` and `{speed}` expand
+/// inside argv items only — never in the program element. `{speed}` uses
+/// the S16 signed-percent convention ([`edge_rate`]).
+pub struct CommandTts {
+    name: String,
+    program: PathBuf,
+    arg_templates: Vec<String>,
+    format: String,
+    timeout: Duration,
+    voice: String,
+    model: String,
+    speed: Option<f32>,
+    env: Vec<(OsString, OsString)>,
+    runner: Arc<dyn SpeechCommandRunner>,
+}
+
+impl CommandTts {
+    /// Construct from the full argv (`command[0]` is the program,
+    /// verbatim, never placeholder-expanded) and `options`.
+    pub fn new(name: String, command: Vec<String>, options: CommandTtsOptions) -> Result<Self> {
+        crate::error::validate_provider_name(&name)?;
+        let Some((program, arg_templates)) = command.split_first() else {
+            return Err(MediaError::InvalidArgument(
+                "speech command must be an argv list: program is missing".into(),
+            ));
+        };
+        validate_argv_path(Path::new(program), "speech command program")?;
+        // Reject unknown placeholders and unmatched braces up front;
+        // expansion values do not affect syntax.
+        let dummy: Vec<(&str, &str)> = COMMAND_PLACEHOLDERS
+            .iter()
+            .map(|name| (*name, ""))
+            .collect();
+        for arg in arg_templates {
+            expand_template_arg(arg, &dummy)?;
+        }
+        let format = normalize_command_format(&options.format)?;
+        if options.timeout.is_zero() {
+            return Err(MediaError::InvalidArgument(
+                "speech command timeout must be positive".into(),
+            ));
+        }
+        for (key, value) in &options.env {
+            let key_text = key.to_string_lossy();
+            if key_text.is_empty() || key_text.contains('=') || key_text.contains('\0') {
+                return Err(MediaError::InvalidArgument(
+                    "speech command env keys must be non-empty without '=' or NUL".into(),
+                ));
+            }
+            if value.to_string_lossy().contains('\0') {
+                return Err(MediaError::InvalidArgument(
+                    "speech command env values must not contain NUL".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            name,
+            program: PathBuf::from(program),
+            arg_templates: arg_templates.to_vec(),
+            format,
+            timeout: options.timeout,
+            voice: options.voice.trim().to_owned(),
+            model: options.model.trim().to_owned(),
+            speed: options.speed.map(clamp_speed),
+            env: options.env,
+            runner: Arc::new(SystemSpeechCommandRunner),
+        })
+    }
+
+    /// Inject the process runner (tests; custom sidecar harnesses).
+    pub fn with_runner(mut self, runner: Arc<dyn SpeechCommandRunner>) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    /// Declared output format this command produces.
+    pub fn declared_format(&self) -> &str {
+        &self.format
+    }
+
+    /// Expanded argv for one synthesis (pure apart from validation).
+    fn expanded_args(
+        &self,
+        input: &Path,
+        output: &Path,
+        voice: &str,
+        model: &str,
+        speed: f32,
+    ) -> Result<Vec<OsString>> {
+        let input_text = input.to_string_lossy().into_owned();
+        let output_text = output.to_string_lossy().into_owned();
+        let speed_text = edge_rate(speed);
+        let values: [(&str, &str); 7] = [
+            ("input_path", &input_text),
+            ("text_path", &input_text),
+            ("output_path", &output_text),
+            ("format", &self.format),
+            ("voice", voice),
+            ("model", model),
+            ("speed", &speed_text),
+        ];
+        self.arg_templates
+            .iter()
+            .map(|arg| expand_template_arg(arg, &values).map(OsString::from))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl TtsProvider for CommandTts {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn default_voice(&self) -> Option<&str> {
+        (!self.voice.is_empty()).then_some(self.voice.as_str())
+    }
+
+    async fn synthesize(&self, req: &TtsRequest) -> Result<TtsResult> {
+        if req.text.trim().is_empty() {
+            return Err(MediaError::InvalidArgument("TTS text is empty".into()));
+        }
+        let requested = normalize_command_format(&req.format)?;
+        if requested != self.format {
+            return Err(MediaError::Unsupported(format!(
+                "command TTS '{}' emits {} only, not {requested} (convert via ffmpeg)",
+                self.name, self.format
+            )));
+        }
+        let voice = req
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(self.voice.as_str())
+            .to_owned();
+        let model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(self.model.as_str())
+            .to_owned();
+        let speed = clamp_speed(req.speed.or(self.speed).unwrap_or(1.0));
+        // Stage input and output inside this call's private scratch
+        // directory: a caller- or operator-chosen output path is never
+        // used as the destination.
+        let dir = private_tempdir()?;
+        let input = dir.path().join("input.txt");
+        let output = dir.path().join(format!("output.{}", self.format));
+        tokio::fs::write(&input, req.text.as_bytes())
+            .await
+            .map_err(|e| MediaError::Io(format!("command TTS input write: {}", e.kind())))?;
+        let args = self.expanded_args(&input, &output, &voice, &model, speed)?;
+        let outcome = self
+            .runner
+            .run(
+                &self.program,
+                &args,
+                None,
+                dir.path(),
+                self.timeout,
+                &self.env,
+            )
+            .await?;
+        if !outcome.success {
+            return Err(MediaError::SidecarFailed {
+                program: self.program.to_string_lossy().into_owned(),
+                detail: format!("exit {:?}", outcome.exit_code),
+            });
+        }
+        let meta = match tokio::fs::symlink_metadata(&output).await {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            _ => {
+                return Err(MediaError::invalid_response(
+                    &self.name,
+                    "command produced no audio",
+                ));
+            }
+        };
+        if meta.len() == 0 {
+            return Err(MediaError::invalid_response(
+                &self.name,
+                "command produced no audio",
+            ));
+        }
+        if meta.len() > COMMAND_MAX_OUTPUT_BYTES as u64 {
+            return Err(MediaError::SidecarFailed {
+                program: self.program.to_string_lossy().into_owned(),
+                detail: format!("command output exceeded {COMMAND_MAX_OUTPUT_BYTES} bytes"),
+            });
+        }
+        use tokio::io::AsyncReadExt;
+        let file = tokio::fs::File::open(&output)
+            .await
+            .map_err(|e| MediaError::Io(format!("command output read: {}", e.kind())))?;
+        let mut audio = Vec::new();
+        file.take(COMMAND_MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut audio)
+            .await
+            .map_err(|e| MediaError::Io(format!("command output read: {}", e.kind())))?;
+        if audio.is_empty() {
+            return Err(MediaError::invalid_response(
+                &self.name,
+                "command produced no audio",
+            ));
+        }
+        if audio.len() > COMMAND_MAX_OUTPUT_BYTES {
+            return Err(MediaError::SidecarFailed {
+                program: self.program.to_string_lossy().into_owned(),
+                detail: format!("command output exceeded {COMMAND_MAX_OUTPUT_BYTES} bytes"),
+            });
+        }
+        // The declared format is honored only when the real container
+        // (S11 magic sniff) agrees; voice delivery still requires the
+        // verified Opus check in delivery staging.
+        let container = sniff_audio(&audio);
+        if container == AudioContainer::Unknown {
+            return Err(MediaError::invalid_response(
+                &self.name,
+                "command produced audio in an unrecognised container",
+            ));
+        }
+        if !container_matches_declared(container, &self.format) {
+            return Err(MediaError::invalid_response(
+                &self.name,
+                format!(
+                    "command declared format {} but produced {:?}",
+                    self.format, container
+                ),
+            ));
+        }
+        Ok(TtsResult {
+            audio,
+            format: self.format.clone(),
+            provider: self.name.clone(),
+            model,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,7 +1068,6 @@ mod tests {
             dumped.contains("PATH="),
             "system PATH passthrough: {dumped}"
         );
-
         // Writing child: stdout past the 1 MiB cap is a size error whose
         // message carries no argv content.
         let writer = fake_program(&dir, "fake-writer", "head -c 2097152 /dev/zero");
@@ -697,5 +1087,182 @@ mod tests {
             "{err:?}"
         );
         assert!(!message.contains("some-argv-marker"), "{message}");
+    }
+
+    /// Minimal Ogg page whose first packet is an OpusHead packet.
+    fn ogg_opus_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"OggS");
+        bytes.push(0);
+        bytes.push(2);
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.push(1);
+        bytes.push(8);
+        bytes.extend_from_slice(b"OpusHead");
+        bytes
+    }
+
+    /// Fake runner for command TTS: records the call and the staged
+    /// input file's contents, then writes the fixture to the path
+    /// following `--output`.
+    struct CommandFakeRunner {
+        captured: Arc<Mutex<Option<CapturedCall>>>,
+        input_text: Arc<Mutex<Option<String>>>,
+        fixture: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl SpeechCommandRunner for CommandFakeRunner {
+        async fn run(
+            &self,
+            program: &Path,
+            args: &[OsString],
+            stdin: Option<&[u8]>,
+            cwd: &Path,
+            _timeout: Duration,
+            env: &[(OsString, OsString)],
+        ) -> Result<SpeechCommandOutcome> {
+            let argv: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if let Some(position) = argv.iter().position(|arg| arg == "--output") {
+                let input = Path::new(&argv[position - 1]);
+                *self.input_text.lock().unwrap() =
+                    Some(std::fs::read_to_string(input).unwrap_or_default());
+                std::fs::write(Path::new(&argv[position + 1]), &self.fixture).unwrap();
+            }
+            *self.captured.lock().unwrap() = Some(CapturedCall {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                stdin: stdin.map(<[u8]>::to_vec),
+                cwd: cwd.to_path_buf(),
+                cwd_is_dir: cwd.is_dir(),
+                env: env.to_vec(),
+            });
+            Ok(SpeechCommandOutcome {
+                stdout: Vec::new(),
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn command_tts_uses_owned_paths_and_declared_format() {
+        let fixture = ogg_opus_fixture();
+        let runner = Arc::new(CommandFakeRunner {
+            captured: Arc::new(Mutex::new(None)),
+            input_text: Arc::new(Mutex::new(None)),
+            fixture: fixture.clone(),
+        });
+        let captured = runner.captured.clone();
+        let input_text = runner.input_text.clone();
+        // A user-chosen output location must never be written: every
+        // path the command sees lives in the private staging dir.
+        let user_dir = tempfile::tempdir().unwrap();
+        let user_output = user_dir.path().join("user-output.ogg");
+
+        let options = CommandTtsOptions {
+            format: "ogg".to_owned(),
+            timeout: Duration::from_secs(30),
+            voice: "v1".to_owned(),
+            model: "m1".to_owned(),
+            speed: Some(1.25),
+            env: vec![(OsString::from("CMD_TOKEN"), OsString::from("x"))],
+        };
+        let tts = CommandTts::new(
+            "my-tts".to_owned(),
+            vec![
+                "fake-tts-{text_path}".to_owned(),
+                "--in".to_owned(),
+                "{text_path}".to_owned(),
+                "--also".to_owned(),
+                "{input_path}".to_owned(),
+                "--output".to_owned(),
+                "{output_path}".to_owned(),
+                "--format".to_owned(),
+                "{format}".to_owned(),
+                "--voice".to_owned(),
+                "{voice}".to_owned(),
+                "--model".to_owned(),
+                "{model}".to_owned(),
+                "--speed".to_owned(),
+                "{speed}".to_owned(),
+                "--literal".to_owned(),
+                "{{text_path}}".to_owned(),
+            ],
+            options,
+        )
+        .unwrap()
+        .with_runner(runner);
+
+        let mut req = TtsRequest::new("spoken text");
+        req.format = "ogg".to_owned();
+        let result = tts.synthesize(&req).await.unwrap();
+        assert_eq!(result.audio, fixture);
+        assert_eq!(result.format, "ogg");
+        assert_eq!(result.provider, "my-tts");
+
+        let call = captured.lock().unwrap().take().expect("runner called");
+        // No substitution in the program element.
+        assert_eq!(call.program, PathBuf::from("fake-tts-{text_path}"));
+        assert!(call.stdin.is_none(), "text travels in the staged file");
+        let argv: Vec<String> = call
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let owned_input = call.cwd.join("input.txt");
+        let owned_output = call.cwd.join("output.ogg");
+        assert!(owned_input.is_absolute() && owned_output.is_absolute());
+        assert!(call.cwd_is_dir);
+        assert_ne!(owned_output, user_output);
+        assert!(!user_output.exists(), "user output path must stay unused");
+        let owned_input_s = owned_input.to_string_lossy().into_owned();
+        let owned_output_s = owned_output.to_string_lossy().into_owned();
+        let want_argv = vec![
+            "--in",
+            owned_input_s.as_str(),
+            "--also",
+            owned_input_s.as_str(),
+            "--output",
+            owned_output_s.as_str(),
+            "--format",
+            "ogg",
+            "--voice",
+            "v1",
+            "--model",
+            "m1",
+            "--speed",
+            "+25%",
+            "--literal",
+            "{text_path}",
+        ];
+        let got_argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        assert_eq!(got_argv, want_argv);
+        assert_eq!(
+            input_text.lock().unwrap().as_deref(),
+            Some("spoken text"),
+            "staged input.txt holds the request text"
+        );
+        assert_eq!(
+            call.env,
+            vec![(OsString::from("CMD_TOKEN"), OsString::from("x"))]
+        );
+
+        // Unknown placeholders are refused at construction.
+        let err = match CommandTts::new(
+            "my-tts".to_owned(),
+            vec!["prog".to_owned(), "--x".to_owned(), "{bogus}".to_owned()],
+            CommandTtsOptions::default(),
+        ) {
+            Ok(_) => panic!("expected construction refusal for unknown placeholder"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("bogus"), "{err}");
     }
 }

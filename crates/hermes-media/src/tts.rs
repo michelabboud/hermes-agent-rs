@@ -9,11 +9,13 @@
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::validate_argv_path;
+use crate::speech_command::{SpeechCommandRunner, SystemSpeechCommandRunner};
 use crate::transport::{
     HttpBody, HttpRequest, HttpResponse, HttpTransport, auth_header, join_url, validate_base_url,
 };
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Python `VALID_OUTPUT_FORMATS`.
@@ -32,6 +34,10 @@ pub const TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const OPUS_WIRE_FORMAT: &str = "opus";
 /// Wire `response_format` for the single Opus-rejection retry.
 pub const OPUS_RETRY_FORMAT: &str = "mp3";
+/// Default `tts.piper.binary` (plan 07 S17).
+pub const DEFAULT_PIPER_BINARY: &str = "piper";
+/// Default `tts.piper.voice` (plan 07 S17).
+pub const DEFAULT_PIPER_VOICE: &str = "en_US-lessac-medium";
 
 /// Clamp a requested speed multiplier into 0.25..=4.0; NaN maps to 1.0.
 pub fn clamp_speed(speed: f32) -> f32 {
@@ -326,16 +332,24 @@ impl TtsProvider for HttpTtsClient {
 }
 
 /// Piper local TTS sidecar. Fixed argv:
-/// `piper --model <model_path> [--config <config>] [--speaker <id>] --output_file <output>`
-/// with the text written to stdin. Piper writes WAV; other requested
-/// formats are rejected (the caller converts via ffmpeg if needed).
+/// `piper --model <model_path> [--config <config>] [--speaker <id>]
+/// [--length-scale <n>] [--noise-scale <n>] [--noise-w-scale <n>]
+/// [--sentence-silence <n>] --output_file <output>`
+/// with the text written to stdin, executed through the S16 bounded
+/// speech-command runner (plan 07 S17). Piper writes WAV; other
+/// requested formats are rejected (the caller converts via ffmpeg).
 pub struct PiperTts {
     name: String,
     binary: PathBuf,
     model_path: PathBuf,
     config_path: Option<PathBuf>,
     speaker_id: Option<i64>,
+    length_scale: Option<f32>,
+    noise_scale: Option<f32>,
+    noise_w_scale: Option<f32>,
+    sentence_silence: Option<f32>,
     timeout: Duration,
+    runner: Arc<dyn SpeechCommandRunner>,
 }
 
 impl PiperTts {
@@ -355,7 +369,12 @@ impl PiperTts {
             model_path: model_path.as_ref().to_path_buf(),
             config_path: None,
             speaker_id: None,
+            length_scale: None,
+            noise_scale: None,
+            noise_w_scale: None,
+            sentence_silence: None,
             timeout: Duration::from_secs(120),
+            runner: Arc::new(SystemSpeechCommandRunner),
         })
     }
 
@@ -379,6 +398,52 @@ impl PiperTts {
         self
     }
 
+    /// Inject the process runner (tests; custom sidecar harnesses).
+    pub fn with_runner(mut self, runner: Arc<dyn SpeechCommandRunner>) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    /// Speech-rate knob (`--length-scale`); validated in [`Self::piper_args`].
+    pub fn with_length_scale(mut self, length_scale: f32) -> Self {
+        self.length_scale = Some(length_scale);
+        self
+    }
+
+    /// Noise knob (`--noise-scale`); validated in [`Self::piper_args`].
+    pub fn with_noise_scale(mut self, noise_scale: f32) -> Self {
+        self.noise_scale = Some(noise_scale);
+        self
+    }
+
+    /// Noise-width knob (`--noise-w-scale`); validated in [`Self::piper_args`].
+    pub fn with_noise_w_scale(mut self, noise_w_scale: f32) -> Self {
+        self.noise_w_scale = Some(noise_w_scale);
+        self
+    }
+
+    /// Sentence-silence knob (`--sentence-silence`); validated in
+    /// [`Self::piper_args`].
+    pub fn with_sentence_silence(mut self, sentence_silence: f32) -> Self {
+        self.sentence_silence = Some(sentence_silence);
+        self
+    }
+
+    /// Configured speaker id, when one was set.
+    pub fn speaker_id(&self) -> Option<i64> {
+        self.speaker_id
+    }
+
+    /// Resolved ONNX model path.
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    /// Configured voice-config JSON path, when one was set.
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
     /// Fixed argv for one synthesis into `output_path` (pure).
     pub fn piper_args(&self, output_path: &Path) -> Result<Vec<String>> {
         validate_argv_path(output_path, "piper output")?;
@@ -393,6 +458,22 @@ impl PiperTts {
         if let Some(id) = self.speaker_id {
             args.push("--speaker".into());
             args.push(id.to_string());
+        }
+        for (flag, knob) in [
+            ("--length-scale", self.length_scale),
+            ("--noise-scale", self.noise_scale),
+            ("--noise-w-scale", self.noise_w_scale),
+            ("--sentence-silence", self.sentence_silence),
+        ] {
+            if let Some(value) = knob {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(MediaError::InvalidArgument(format!(
+                        "piper knob {flag} must be a finite non-negative number"
+                    )));
+                }
+                args.push(flag.into());
+                args.push(value.to_string());
+            }
         }
         args.push("--output_file".into());
         args.push(output_path.to_string_lossy().into_owned());
@@ -414,69 +495,75 @@ impl TtsProvider for PiperTts {
                 "piper sidecar emits WAV only, not {format} (convert via ffmpeg)"
             )));
         }
-        // Output goes to a caller-configless temp file owned by this call;
-        // bytes are read back and the file removed. Text travels on stdin.
+        // Output goes to a private temp file owned by this call; bytes
+        // are read back under the response cap and the file removed.
+        // Text travels on stdin. Execution runs through the S16 bounded
+        // runner: direct argv, cleared environment, discarded stderr.
         let dir = tempfile::tempdir().map_err(|e| MediaError::Io(format!("piper tempdir: {e}")))?;
         let output = dir.path().join("piper-output.wav");
-        let args = self.piper_args(&output)?;
-        let program = self.binary.to_string_lossy().into_owned();
-        let mut cmd = tokio::process::Command::new(&self.binary);
-        cmd.args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MediaError::SidecarMissing {
-                    program: program.clone(),
-                }
-            } else {
-                MediaError::SidecarFailed {
-                    program: program.clone(),
-                    detail: format!("spawn: {e}"),
-                }
-            }
-        })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt as _;
-            stdin
-                .write_all(req.text.as_bytes())
-                .await
-                .map_err(|e| MediaError::SidecarFailed {
-                    program: program.clone(),
-                    detail: format!("stdin: {e}"),
-                })?;
-        }
-        let output_obj = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| MediaError::SidecarFailed {
-                program: program.clone(),
-                detail: format!("timed out after {:?}", self.timeout),
-            })
-            .and_then(|r| {
-                r.map_err(|e| MediaError::SidecarFailed {
-                    program: program.clone(),
-                    detail: format!("wait: {e}"),
-                })
-            })?;
-        if !output_obj.status.success() {
-            let stderr: String = String::from_utf8_lossy(&output_obj.stderr)
-                .chars()
-                .take(500)
-                .collect();
+        let args: Vec<OsString> = self
+            .piper_args(&output)?
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let outcome = self
+            .runner
+            .run(
+                &self.binary,
+                &args,
+                Some(req.text.as_bytes()),
+                dir.path(),
+                self.timeout,
+                &[],
+            )
+            .await?;
+        if !outcome.success {
             return Err(MediaError::SidecarFailed {
-                program,
-                detail: format!("exit {:?}: {}", output_obj.status.code(), stderr.trim()),
+                program: self.binary.to_string_lossy().into_owned(),
+                detail: format!("exit {:?}", outcome.exit_code),
             });
         }
-        let audio = tokio::fs::read(&output)
+        let meta = match tokio::fs::symlink_metadata(&output).await {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            _ => {
+                return Err(MediaError::invalid_response(
+                    &self.name,
+                    "piper produced no audio",
+                ));
+            }
+        };
+        if meta.len() == 0 {
+            return Err(MediaError::invalid_response(
+                &self.name,
+                "piper produced no audio",
+            ));
+        }
+        if meta.len() > MAX_TTS_RESPONSE_BYTES as u64 {
+            return Err(MediaError::SidecarFailed {
+                program: self.binary.to_string_lossy().into_owned(),
+                detail: format!("piper output exceeded {MAX_TTS_RESPONSE_BYTES} bytes"),
+            });
+        }
+        use tokio::io::AsyncReadExt;
+        let file = tokio::fs::File::open(&output)
             .await
-            .map_err(|e| MediaError::Io(format!("piper output read: {e}")))?;
+            .map_err(|e| MediaError::Io(format!("piper output read: {}", e.kind())))?;
+        let mut audio = Vec::new();
+        file.take(MAX_TTS_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut audio)
+            .await
+            .map_err(|e| MediaError::Io(format!("piper output read: {}", e.kind())))?;
         if audio.is_empty() {
             return Err(MediaError::invalid_response(
                 &self.name,
                 "piper produced no audio",
             ));
+        }
+        if audio.len() > MAX_TTS_RESPONSE_BYTES {
+            return Err(MediaError::SidecarFailed {
+                program: self.binary.to_string_lossy().into_owned(),
+                detail: format!("piper output exceeded {MAX_TTS_RESPONSE_BYTES} bytes"),
+            });
         }
         Ok(TtsResult {
             audio,

@@ -25,9 +25,13 @@
 //! [`resolve_tts`] (plan 07 S09c) builds the one synthesis client the
 //! profile's `tts.provider` selects, from that vendor's route and its
 //! `tts.<provider>` options; the default `edge` engine (plan 07 S16)
-//! needs no route or key. Names without a built-in engine in this
-//! build (the local engines, anything unknown) are refused by name
-//! rather than redirected to another engine.
+//! needs no route or key. Plan 07 S17 adds the local `piper` engine
+//! (an installed ONNX voice under the profile cache; never downloaded)
+//! and operator command providers (`tts.providers.<name>` with
+//! `type: command` and an argv `command` list). Names without a
+//! built-in engine in this build (the remaining local engines,
+//! anything unknown) are refused by name rather than redirected to
+//! another engine.
 //!
 //! Errors name the missing key or the offending setting and never carry
 //! a key or URL value. [`SpeechRoute`] deliberately derives neither
@@ -41,12 +45,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use hermes_media::speech_command::{DEFAULT_EDGE_PYTHON, DEFAULT_EDGE_VOICE, EdgeTts};
+use hermes_media::speech_command::{
+    COMMAND_TTS_DEFAULT_TIMEOUT, CommandTts, CommandTtsOptions, DEFAULT_COMMAND_TTS_FORMAT,
+    DEFAULT_EDGE_PYTHON, DEFAULT_EDGE_VOICE, EdgeTts,
+};
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
 use hermes_media::stt::{HttpSttClient, OpenAiSttDialect, RestSttDialect, SttOptions, SttProvider};
 use hermes_media::stt_prepare::SttPrepOptions;
 use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, auth_header, join_url};
-use hermes_media::tts::{HttpTtsClient, TtsProvider};
+use hermes_media::tts::{
+    DEFAULT_PIPER_BINARY, DEFAULT_PIPER_VOICE, HttpTtsClient, PiperTts, TtsProvider,
+};
 use hermes_media::tts_cloud::{MistralTts, XaiTts, XaiTtsOptions};
 use hermes_media::tts_elevenlabs::ElevenLabsTts;
 use hermes_media::tts_gemini::{GeminiTts, compose_gemini_prompt};
@@ -548,6 +557,33 @@ pub const GEMINI_PERSONA_MAX_BYTES: u64 = 16 * 1024;
 /// `tts.minimax.group_id`.
 const MINIMAX_GROUP_ID_ENV: &str = "MINIMAX_GROUP_ID";
 
+/// TTS provider names with a built-in engine (or one reserved for a
+/// planned built-in: `neutts` / `kittentts`, plan 07 S17b). A
+/// `tts.providers.<name>` command provider may not shadow any of them.
+/// No shared reserved-name set existed before S17; this is that set.
+const BUILTIN_TTS_NAMES: [&str; 12] = [
+    "openai",
+    "deepinfra",
+    "elevenlabs",
+    "mistral",
+    "xai",
+    "minimax",
+    "gemini",
+    "edge",
+    "nous",
+    "piper",
+    "neutts",
+    "kittentts",
+];
+
+/// `tts.piper` keys this client does not pass to the chosen piper
+/// executable. Setting one is a named error rather than a silently
+/// ignored knob (plan 07 S17). The synthesis knobs the executable does
+/// support (`length_scale`, `noise_scale`, `noise_w_scale`,
+/// `sentence_silence`) are read in [`resolve_piper`].
+const UNSUPPORTED_PIPER_KNOBS: [&str; 5] =
+    ["cuda", "use_cuda", "onnx_provider", "device", "sample_rate"];
+
 /// Resolve the active profile's synthesis engine.
 ///
 /// `tts.provider` is trimmed and lowercased (default `edge`); only the
@@ -563,10 +599,19 @@ const MINIMAX_GROUP_ID_ENV: &str = "MINIMAX_GROUP_ID";
 /// The default `edge` engine (plan 07 S16) is the local Python
 /// sidecar: `tts.edge.python` (default `python3`) and `tts.edge.voice`
 /// (default `en-US-AriaNeural`), with its speed layered provider >
-/// global > 1.0 into the client. A name without a built-in engine —
-/// the local engines, until their tasks land — fails with
-/// `TTS provider '<name>' is not available`: text is never sent to a
-/// different engine than the one the operator chose.
+/// global > 1.0 into the client.
+///
+/// The `piper` engine (plan 07 S17) resolves an installed ONNX voice
+/// (`tts.piper.voice`, default `en_US-lessac-medium`) from an explicit
+/// `model_path` or under `voices_dir` / the profile `cache/piper`
+/// directory, with the adjacent JSON config when present; a missing
+/// voice is a named error and voices are never downloaded. Any other
+/// name may select an operator command provider:
+/// `tts.providers.<name>` with `type: command` and an argv `command`
+/// list (a shell scalar is refused). A name without a built-in engine
+/// or a command provider — the remaining local engines, until their
+/// tasks land — fails with `TTS provider '<name>' is not available`:
+/// text is never sent to a different engine than the one chosen.
 pub async fn resolve_tts(
     home: &Path,
     config: &Value,
@@ -752,11 +797,264 @@ pub async fn resolve_tts(
             resolved.preferred_format = Some("mp3".to_owned());
             Ok(resolved)
         }
+        "piper" => resolve_piper(home, section, secrets),
         "nous" => Err(NOUS_GATEWAY_UNAVAILABLE.to_owned()),
-        // `piper`/command engines (S17), `neutts` and `kittentts`
-        // (S17b) have no engine in this build yet; refusing keeps
-        // speech from looking configured when it is not.
-        _ => Err(format!("TTS provider '{name}' is not available")),
+        // `neutts` and `kittentts` (S17b) have no engine in this build
+        // yet; refusing keeps speech from looking configured when it
+        // is not. Any other name may be an operator command provider.
+        _ => resolve_command_tts(&name, config, global),
+    }
+}
+
+/// Resolve the local Piper engine (plan 07 S17) from `tts.piper`:
+/// `binary` (default `piper`), `voice` (default
+/// `en_US-lessac-medium`), optional `model_path` / `config_path` /
+/// `voices_dir`, `speaker_id` (default 0) and the synthesis knobs the
+/// piper executable supports (`length_scale`, `noise_scale`,
+/// `noise_w_scale`, `sentence_silence`). With no explicit model path
+/// the voice's ONNX file is looked up under `voices_dir`, else the
+/// profile `cache/piper` directory, and the adjacent JSON config is
+/// used when present. No model is ever downloaded: an absent voice is
+/// a named error. Piper is WAV-only, so the preferred format is WAV.
+fn resolve_piper(
+    home: &Path,
+    section: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<ResolvedTts, String> {
+    let media = |e: hermes_media::MediaError| format!("TTS provider 'piper' setup failed: {e}");
+    for knob in UNSUPPORTED_PIPER_KNOBS {
+        if section.get(knob).is_some_and(|value| !value.is_null()) {
+            return Err(format!(
+                "tts.piper.{knob} is not supported by the Piper sidecar client"
+            ));
+        }
+    }
+    let text = |field: &str| -> Result<String, String> {
+        Ok(config_string(section, "tts", "piper", field, secrets)?.unwrap_or_default())
+    };
+    let binary = nonblank_or(text("binary")?, DEFAULT_PIPER_BINARY);
+    let voice = nonblank_or(text("voice")?, DEFAULT_PIPER_VOICE);
+    if voice.starts_with('-')
+        || voice.contains('/')
+        || voice.contains('\\')
+        || voice.contains("..")
+        || voice.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(
+            "tts.piper.voice must be a plain Piper voice name without path separators".to_owned(),
+        );
+    }
+    let voice_base = voice.strip_suffix(".onnx").unwrap_or(voice.as_str());
+    let voices_dir = match nonblank(text("voices_dir")?) {
+        Some(dir) => profile_path(home, &dir),
+        None => home.join("cache").join("piper"),
+    };
+    let (model_path, adjacent_json) = match nonblank(text("model_path")?) {
+        Some(configured) => {
+            let model = profile_path(home, &configured);
+            if !model.is_file() {
+                return Err(format!(
+                    "Piper voice '{voice}' is not installed locally: no model file at \
+                     tts.piper.model_path; install the '{voice}' voice locally or fix \
+                     tts.piper.model_path (Piper voices are never downloaded automatically)"
+                ));
+            }
+            let adjacent = model.with_extension("json");
+            (model, adjacent.is_file().then_some(adjacent))
+        }
+        None => {
+            let candidate = voices_dir.join(format!("{voice_base}.onnx"));
+            if !candidate.is_file() {
+                return Err(format!(
+                    "Piper voice '{voice}' is not installed locally: no ONNX model under \
+                     tts.piper.voices_dir or the profile cache/piper directory; install \
+                     the '{voice}' voice locally (Piper voices are never downloaded \
+                     automatically)"
+                ));
+            }
+            let adjacent = candidate.with_extension("json");
+            (candidate, adjacent.is_file().then_some(adjacent))
+        }
+    };
+    let mut client = PiperTts::new("piper", binary, &model_path).map_err(media)?;
+    if let Some(configured) = nonblank(text("config_path")?) {
+        let configured = profile_path(home, &configured);
+        if !configured.is_file() {
+            return Err(format!(
+                "tts.piper.config_path was not found for Piper voice '{voice}'; \
+                 install the '{voice}' voice locally or fix tts.piper.config_path"
+            ));
+        }
+        client = client.with_config(configured).map_err(media)?;
+    } else if let Some(adjacent) = adjacent_json {
+        client = client.with_config(adjacent).map_err(media)?;
+    }
+    client = client.with_speaker_id(config_integer(section, "speaker_id").unwrap_or(0));
+    for (field, apply) in [
+        (
+            "length_scale",
+            PiperTts::with_length_scale as fn(PiperTts, f32) -> PiperTts,
+        ),
+        ("noise_scale", PiperTts::with_noise_scale),
+        ("noise_w_scale", PiperTts::with_noise_w_scale),
+        ("sentence_silence", PiperTts::with_sentence_silence),
+    ] {
+        if section.get(field).is_some_and(|value| !value.is_null()) {
+            let value = config_number(section, field)
+                .filter(|value| *value >= 0.0)
+                .ok_or_else(|| format!("tts.piper.{field} must be a non-negative number"))?
+                as f32;
+            client = apply(client, value);
+        }
+    }
+    if let Some(timeout) = config_number(section, "timeout")
+        .filter(|value| *value > 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+    {
+        client = client.with_timeout(timeout);
+    }
+    let mut resolved = ResolvedTts {
+        provider: Arc::new(client),
+        speed: None,
+        wants_native_opus: false,
+        voice_opt_in: true,
+        prompt_overhead: 0,
+        preferred_format: None,
+    };
+    resolved.preferred_format = Some("wav".to_owned());
+    Ok(resolved)
+}
+
+/// Resolve an operator command provider (plan 07 S17) from
+/// `tts.providers.<name>`: `type` must be `command` and `command` an
+/// argv list of strings (`[program, args...]`); a shell scalar is
+/// refused by name. Options: `format` (default MP3), `timeout` seconds
+/// (default 120), `voice`, `model`, `speed` (layered provider >
+/// global) and `env` (an object of strings). Built-in names are
+/// reserved. Without a `providers.<name>` section the name keeps the
+/// honest not-available refusal.
+fn resolve_command_tts(name: &str, config: &Value, global: &Value) -> Result<ResolvedTts, String> {
+    if BUILTIN_TTS_NAMES.contains(&name) {
+        return Err(format!("TTS provider '{name}' is not available"));
+    }
+    let Some(section) = providers_section(config, name) else {
+        return Err(format!("TTS provider '{name}' is not available"));
+    };
+    let kind = raw_config_string(section, "type").to_ascii_lowercase();
+    if kind != "command" {
+        return Err(format!(
+            "tts.providers.{name}.type must be 'command' to use a command TTS provider"
+        ));
+    }
+    let argv: Vec<String> = match section.get("command") {
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| {
+                format!("tts.providers.{name}.command: speech command must be an argv list")
+            })?,
+        _ => {
+            return Err(format!(
+                "tts.providers.{name}.command: speech command must be an argv list"
+            ));
+        }
+    };
+    let format = {
+        let configured = raw_config_string(section, "format");
+        if configured.is_empty() {
+            DEFAULT_COMMAND_TTS_FORMAT.to_owned()
+        } else {
+            configured
+        }
+    };
+    let timeout = config_number(section, "timeout")
+        .filter(|value| *value > 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .unwrap_or(COMMAND_TTS_DEFAULT_TIMEOUT);
+    let speed = layered_speed(section, global);
+    let env = match section.get("env") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(entries)) => {
+            let mut env = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let Some(value) = value.as_str() else {
+                    return Err(format!("tts.providers.{name}.env.{key} must be a string"));
+                };
+                env.push((key.clone().into(), value.to_owned().into()));
+            }
+            env
+        }
+        Some(_) => {
+            return Err(format!(
+                "tts.providers.{name}.env must be an object of strings"
+            ));
+        }
+    };
+    let options = CommandTtsOptions {
+        format,
+        timeout,
+        voice: raw_config_string(section, "voice"),
+        model: raw_config_string(section, "model"),
+        speed,
+        env,
+    };
+    let client = CommandTts::new(name.to_owned(), argv, options)
+        .map_err(|e| format!("TTS provider '{name}' setup failed: {e}"))?;
+    let preferred_format = client.declared_format().to_owned();
+    Ok(ResolvedTts {
+        provider: Arc::new(client),
+        speed,
+        wants_native_opus: false,
+        // Command output is voice-capable only when delivery staging
+        // verifies Opus in the actual container (plan 07 S11/S17).
+        voice_opt_in: false,
+        prompt_overhead: 0,
+        preferred_format: Some(preferred_format),
+    })
+}
+
+/// The `tts.providers.<name>` object (exact key, then a trimmed
+/// case-insensitive match), when it is an object.
+fn providers_section<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
+    let tts = config.get("tts")?.as_object()?;
+    let providers = tts
+        .get("providers")
+        .or_else(|| {
+            tts.iter()
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case("providers"))
+                .map(|(_, value)| value)
+        })?
+        .as_object()?;
+    providers
+        .get(name)
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        })
+        .filter(|section| section.is_object())
+}
+
+/// Trimmed string at `section.field`, verbatim (no `${VAR}` expansion:
+/// command argv and env values are literal operator configuration).
+fn raw_config_string(section: &Value, field: &str) -> String {
+    section
+        .get(field)
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// `value` as a path: absolute verbatim, relative against the active
+/// profile `home` (the Gemini persona rule).
+fn profile_path(home: &Path, value: &str) -> PathBuf {
+    let path = Path::new(value.trim());
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        home.join(path)
     }
 }
 
@@ -2314,10 +2612,10 @@ mod tests {
         assert_eq!(body["model"], "acme/first-tts");
 
         // Explicit unknown and not-yet-built local engines get the
-        // honest refusal and never fall back.
+        // honest refusal and never fall back. (`piper` resolves since
+        // S17; see piper_resolver_requests_wav_and_keeps_speaker.)
         for (selection, name) in [
             (json!({"tts": {"provider": "Festival"}}), "festival"),
-            (json!({"tts": {"provider": "piper"}}), "piper"),
             (json!({"tts": {"provider": "neutts"}}), "neutts"),
             (json!({"tts": {"provider": "kittentts"}}), "kittentts"),
         ] {
@@ -3076,5 +3374,88 @@ mod tests {
         let message = resolve_stt_err(other_home.path(), &config, &openai, &transport).await;
         assert!(message.contains("stt.silk.decoder"), "{message}");
         assert!(!message.contains("secret-decoder"), "{message}");
+    }
+
+    /// Fake `piper` binary: records argv to `capture` and writes a WAV
+    /// fixture to the `--output_file` target.
+    #[cfg(unix)]
+    fn fake_piper(home: &Path, capture: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = home.join("fake-piper");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n\
+             while [ $# -gt 0 ]; do if [ \"$1\" = --output_file ]; then \
+             printf 'RIFFxxxxWAVEfixture' > \"$2\"; fi; shift; done\n",
+            capture.display()
+        );
+        write(&binary, body.as_bytes());
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        binary
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn piper_resolver_requests_wav_and_keeps_speaker() {
+        let home = tempdir();
+        // An installed local voice under the profile cache, with its
+        // adjacent JSON config.
+        let model = home.path().join("cache/piper/en_US-lessac-medium.onnx");
+        write(&model, b"fake-onnx");
+        let voice_json = model.with_extension("json");
+        write(&voice_json, b"{}");
+        let capture = home.path().join("piper-argv.txt");
+        let binary = fake_piper(home.path(), &capture);
+
+        let config = json!({"tts": {"provider": "piper", "piper": {
+            "binary": binary.to_string_lossy(),
+            "speaker_id": 4
+        }}});
+        let transport = Arc::new(CatalogTransport::answering(vec![]));
+        let resolved = resolve_ok(home.path(), &config, &profile(&[]), &transport).await;
+        assert_eq!(resolved.provider.name(), "piper");
+        assert_eq!(resolved.preferred_format.as_deref(), Some("wav"));
+        assert!(!resolved.wants_native_opus);
+        assert!(transport.captured().is_empty(), "piper makes no HTTP call");
+
+        let mut req = TtsRequest::new("hello piper");
+        req.format = "wav".to_owned();
+        let out = resolved.provider.synthesize(&req).await.unwrap();
+        assert_eq!(out.format, "wav");
+        assert!(!out.audio.is_empty());
+        let argv = std::fs::read_to_string(&capture).unwrap();
+        let lines: Vec<&str> = argv.lines().collect();
+        let has_pair = |flag: &str, value: String| {
+            lines
+                .windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value.as_str())
+        };
+        assert!(
+            has_pair("--model", model.to_string_lossy().into_owned()),
+            "{argv}"
+        );
+        assert!(
+            has_pair("--config", voice_json.to_string_lossy().into_owned()),
+            "{argv}"
+        );
+        assert!(has_pair("--speaker", "4".to_owned()), "{argv}");
+
+        // Without an explicit speaker the resolver keeps the default 0.
+        let config = json!({"tts": {"provider": "piper", "piper": {
+            "binary": binary.to_string_lossy()
+        }}});
+        let resolved = resolve_ok(home.path(), &config, &profile(&[]), &transport).await;
+        resolved.provider.synthesize(&req).await.unwrap();
+        let argv = std::fs::read_to_string(&capture).unwrap();
+        assert!(argv.contains("--speaker\n0\n"), "{argv}");
+
+        // A voice with no installed model is a named error: the voice
+        // name and the local-install requirement, never a download.
+        let empty_home = tempdir();
+        let missing = json!({"tts": {"provider": "piper", "piper": {
+            "voice": "en_US-absent-medium"
+        }}});
+        let message = resolve_err(empty_home.path(), &missing, &profile(&[]), &transport).await;
+        assert!(message.contains("en_US-absent-medium"), "{message}");
+        assert!(message.contains("install"), "{message}");
     }
 }
