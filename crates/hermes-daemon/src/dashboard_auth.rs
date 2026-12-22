@@ -10,6 +10,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::dashboard_auth_oidc::{Endpoints, LoginProof, UpstreamGrant};
+use crate::dashboard_auth_routes::native::NativeBroker;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD as BASE64_URL};
 use ring::{
@@ -48,6 +49,13 @@ pub(crate) fn nonce() -> Result<String, AuthError> {
         .fill(&mut bytes)
         .map_err(|_| AuthError::Unavailable)?;
     Ok(BASE64_URL.encode(bytes))
+}
+
+/// S256 PKCE challenge: SHA-256 over the verifier, unpadded
+/// base64url like every D1 nonce.
+pub(crate) fn pkce_challenge(verifier: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
+    BASE64_URL.encode(digest.as_ref())
 }
 
 /// SHA-256 digest for token indexes. Raw opaque tokens stay out
@@ -199,7 +207,7 @@ struct SessionPolicy {
     refresh_ttl_secs: u64,
 }
 
-type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub(crate) type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// One login family: current digests plus lifetimes. Raw tokens
 /// never rest here — only their digests. No `Debug`.
@@ -625,6 +633,7 @@ pub(crate) struct DashboardAuth {
     ledger: std::sync::Arc<std::sync::Mutex<Ledger>>,
     flights: std::sync::Arc<std::sync::Mutex<RenewFlights>>,
     oauth_pending: std::sync::Mutex<std::collections::HashMap<String, OAuthPending>>,
+    native: NativeBroker,
     enabled: bool,
     basic: Option<BasicSettings>,
     session_token_digest: Option<[u8; 32]>,
@@ -764,7 +773,7 @@ impl DashboardAuth {
     fn new(policy: SessionPolicy, clock: Clock, enabled: bool) -> Self {
         DashboardAuth {
             policy,
-            clock,
+            clock: clock.clone(),
             ledger: std::sync::Arc::new(std::sync::Mutex::new(Ledger {
                 families: std::collections::HashMap::new(),
                 by_access: std::collections::HashMap::new(),
@@ -773,6 +782,7 @@ impl DashboardAuth {
             })),
             flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            native: NativeBroker::new(clock),
             enabled,
             basic: None,
             session_token_digest: None,
@@ -1810,6 +1820,11 @@ impl DashboardAuth {
         self.oauth.as_ref()
     }
 
+    /// The per-listener native broker: one-use loopback codes.
+    pub(crate) fn native_broker(&self) -> &NativeBroker {
+        &self.native
+    }
+
     /// Whether a provisioned bearer is configured. The D5 guard
     /// lists `session-token` and verifies native bearers against it.
     pub(crate) fn has_session_token(&self) -> bool {
@@ -1957,12 +1972,13 @@ pub(crate) fn load_with_env(
         || oauth.is_some()
         || session_token_digest.is_some()
         || public_url.is_some();
+    let clock = system_clock();
     Ok(DashboardAuth {
         policy: SessionPolicy {
             access_ttl_secs: clamp_access_ttl(access_ttl_secs),
             refresh_ttl_secs: BASIC_REFRESH_TTL_SECS,
         },
-        clock: system_clock(),
+        clock: clock.clone(),
         ledger: std::sync::Arc::new(std::sync::Mutex::new(Ledger {
             families: std::collections::HashMap::new(),
             by_access: std::collections::HashMap::new(),
@@ -1971,6 +1987,7 @@ pub(crate) fn load_with_env(
         })),
         flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+        native: NativeBroker::new(clock),
         enabled,
         basic,
         session_token_digest,

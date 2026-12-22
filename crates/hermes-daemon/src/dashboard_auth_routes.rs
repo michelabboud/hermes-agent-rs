@@ -34,6 +34,10 @@ use crate::http::HttpState;
 #[path = "dashboard_auth_oauth.rs"]
 pub(crate) mod oauth;
 
+/// One-use native broker: loopback codes for native clients.
+#[path = "dashboard_auth_native.rs"]
+pub(crate) mod native;
+
 /// Browser session cookies: access and refresh. Always Secure,
 /// host-only (no Domain), Lax, Path=/.
 const ACCESS_COOKIE: &str = "hermes_session_at";
