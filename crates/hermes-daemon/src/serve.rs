@@ -692,6 +692,13 @@ fn platform_enabled(doc: &serde_json::Value, platform: &str) -> bool {
     cfg_bool(doc, &["platforms", platform, "enabled"]) != Some(false)
 }
 
+/// Whether `platform` is built by a factory in `factories`. A factory
+/// registration suppresses the legacy branch below outright: one
+/// provider never runs through both boot paths.
+fn factory_registered(factories: &[(&str, Factory)], platform: &str) -> bool {
+    factories.iter().any(|(key, _)| *key == platform)
+}
+
 fn named_refusal_for(platform: &str) -> Option<&'static str> {
     hermes_platforms::pending_platform_registrations()
         .into_iter()
@@ -710,10 +717,18 @@ fn named_refusal_for(platform: &str) -> Option<&'static str> {
 /// this wave (their inboxes stay empty until a receiver pushes);
 /// WhatsApp inbound is real via bridge polling
 /// ([`WhatsAppBridgeAdapter`]).
+///
+/// `factories` is passed explicitly so legacy tests can pass an
+/// empty slice: a platform listed there is built by its factory for
+/// every profile (the default included) and its legacy branch here
+/// is suppressed, so one provider never runs through both paths.
+/// Until a platform is listed, its branch stays available for the
+/// default profile exactly as before.
 fn register_wave113_platforms(
     home: &std::path::Path,
     python_root: Option<&std::path::Path>,
     env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
+    factories: &[(&str, Factory)],
 ) -> Vec<Box<dyn hermes_gateway::PlatformAdapter>> {
     use hermes_platforms::{google_chat, whatsapp, whatsapp_cloud};
     let doc = read_profile_doc(home);
@@ -721,7 +736,12 @@ fn register_wave113_platforms(
     let mut adapters: Vec<Box<dyn hermes_gateway::PlatformAdapter>> = Vec::new();
 
     // whatsapp_cloud (Meta Graph API; webhook inbound not mounted here).
-    if !platform_enabled(&doc, whatsapp_cloud::PLATFORM) {
+    if factory_registered(factories, whatsapp_cloud::PLATFORM) {
+        eprintln!(
+            "hermes-agent gateway: whatsapp_cloud platform provided by factory \
+             registry; legacy registration suppressed"
+        );
+    } else if !platform_enabled(&doc, whatsapp_cloud::PLATFORM) {
         eprintln!(
             "hermes-agent gateway: whatsapp_cloud platform absent: \
              platforms.whatsapp_cloud.enabled is false in config.yaml"
@@ -798,7 +818,12 @@ fn register_wave113_platforms(
 
     // google_chat (HTTP-callback inbound not mounted here; Pub/Sub
     // pull is the adapter's named refusal).
-    if !platform_enabled(&doc, google_chat::PLATFORM) {
+    if factory_registered(factories, google_chat::PLATFORM) {
+        eprintln!(
+            "hermes-agent gateway: google_chat platform provided by factory \
+             registry; legacy registration suppressed"
+        );
+    } else if !platform_enabled(&doc, google_chat::PLATFORM) {
         eprintln!(
             "hermes-agent gateway: google_chat platform absent: \
              platforms.google_chat.enabled is false in config.yaml"
@@ -884,7 +909,12 @@ fn register_wave113_platforms(
     }
 
     // whatsapp (Baileys bridge; inbound real via bridge polling).
-    if !platform_enabled(&doc, whatsapp::PLATFORM) {
+    if factory_registered(factories, whatsapp::PLATFORM) {
+        eprintln!(
+            "hermes-agent gateway: whatsapp platform provided by factory \
+             registry; legacy registration suppressed"
+        );
+    } else if !platform_enabled(&doc, whatsapp::PLATFORM) {
         eprintln!(
             "hermes-agent gateway: whatsapp platform absent: \
              platforms.whatsapp.enabled is false in config.yaml"
@@ -1167,6 +1197,31 @@ struct Chats {
     webhooks: axum::Router,
 }
 
+/// The webhook routers of `catalogs`' bindings, taken out of them:
+/// exactly one [`crate::http::Webhook`] per binding that brought a
+/// router, at that binding's own literal path. A binding without
+/// one (polling, or disabled for webhook) contributes no path at
+/// all. Boot merges the result once, on the gateway listener
+/// ([`crate::http::gateway_router_with_api_server`]).
+fn binding_webhooks(catalogs: &mut [Catalog]) -> Vec<crate::http::Webhook> {
+    catalogs
+        .iter_mut()
+        .flat_map(|catalog| {
+            let profile = catalog.profile.name.clone();
+            catalog
+                .bindings
+                .iter_mut()
+                .filter_map(move |(id, binding)| {
+                    Some(crate::http::Webhook {
+                        platform: id.clone(),
+                        profile: profile.clone(),
+                        router: binding.webhook.take()?,
+                    })
+                })
+        })
+        .collect()
+}
+
 /// Read the messaging platforms of every profile under `home`, once, and
 /// build their bots without starting any. Opens and prepares the mailbox of
 /// each profile that has one.
@@ -1200,23 +1255,10 @@ fn prepare_chats(
                 .iter_mut()
                 .find(|catalog| catalog.profile.name == hermes_home::DEFAULT_PROFILE);
             if let Some(catalog) = default {
-                let legacy = register_wave113_platforms(home, python_root, env);
+                let legacy = register_wave113_platforms(home, python_root, env, factories);
                 adopt_legacy(catalog, legacy, env)?;
             }
-            let hooks = catalogs.iter_mut().flat_map(|catalog| {
-                let profile = catalog.profile.name.clone();
-                catalog
-                    .bindings
-                    .iter_mut()
-                    .filter_map(move |(id, binding)| {
-                        Some(crate::http::Webhook {
-                            platform: id.clone(),
-                            profile: profile.clone(),
-                            router: binding.webhook.take()?,
-                        })
-                    })
-            });
-            let webhooks = crate::http::webhook_router(hooks.collect(), closing)?;
+            let webhooks = crate::http::webhook_router(binding_webhooks(&mut catalogs), closing)?;
             Ok((catalogs, webhooks))
         });
     let catalogs = match collected {
@@ -3100,7 +3142,7 @@ mod tests {
     fn platform_registration_empty_config_boots_clean() {
         let home = tempfile::TempDir::new().expect("temp home");
         let env = empty_env();
-        let adapters = register_wave113_platforms(home.path(), None, env.as_ref());
+        let adapters = register_wave113_platforms(home.path(), None, env.as_ref(), &[]);
         assert!(adapters.is_empty(), "nothing configured: no adapters");
     }
 
@@ -3116,12 +3158,144 @@ mod tests {
         )
         .expect("write .env");
         let env = empty_env();
-        let adapters = register_wave113_platforms(home.path(), None, env.as_ref());
+        let adapters = register_wave113_platforms(home.path(), None, env.as_ref(), &[]);
         let ids: Vec<&str> = adapters
             .iter()
             .map(|a| hermes_gateway::PlatformAdapter::platform(a.as_ref()))
             .collect();
         assert_eq!(ids, ["whatsapp_cloud", "whatsapp"], "{ids:?}");
+    }
+
+    /// A factory that builds nothing: its registration alone must
+    /// suppress the legacy branch for that platform.
+    fn absent_factory(_boot: &crate::platforms::Boot<'_>) -> Result<Option<Binding>, &'static str> {
+        Ok(None)
+    }
+
+    #[test]
+    fn factory_registration_suppresses_legacy_branch() {
+        let home = tempfile::TempDir::new().expect("temp home");
+        std::fs::write(
+            home.path().join(".env"),
+            "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1234567890\n\
+             WHATSAPP_CLOUD_ACCESS_TOKEN=test-token\n\
+             WHATSAPP_BRIDGE_URL=http://127.0.0.1:3000\n\
+             WHATSAPP_BRIDGE_TOKEN=bridge-token-test\n",
+        )
+        .expect("write .env");
+        let env = empty_env();
+        let ids_of = |factories: &[(&str, Factory)]| {
+            register_wave113_platforms(home.path(), None, env.as_ref(), factories)
+                .iter()
+                .map(|a| hermes_gateway::PlatformAdapter::platform(a.as_ref()).to_owned())
+                .collect::<Vec<String>>()
+        };
+        // Unlisted: both legacy branches still build (default profile).
+        assert_eq!(ids_of(&[]), ["whatsapp_cloud", "whatsapp"]);
+        // Listed in FACTORIES: the legacy branch never runs for it.
+        assert_eq!(
+            ids_of(&[("whatsapp_cloud", absent_factory as Factory)]),
+            ["whatsapp"],
+            "factory-registered platform is not built twice"
+        );
+        assert!(
+            ids_of(&[
+                ("whatsapp_cloud", absent_factory as Factory),
+                ("whatsapp", absent_factory as Factory),
+                ("google_chat", absent_factory as Factory),
+            ])
+            .is_empty(),
+            "every listed platform is suppressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn binding_without_webhook_adds_no_path() {
+        struct Quiet(&'static str);
+
+        #[async_trait]
+        impl hermes_gateway::PlatformAdapter for Quiet {
+            fn platform(&self) -> &str {
+                self.0
+            }
+            async fn send(
+                &self,
+                _msg: &hermes_gateway::OutboundMessage,
+            ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
+                Ok("receipt".to_owned())
+            }
+            async fn next_inbound(&self) -> Option<hermes_gateway::InboundMessage> {
+                None
+            }
+        }
+
+        fn binding(platform: &'static str, webhook: Option<axum::Router>) -> Binding {
+            Binding {
+                adapter: Arc::new(Quiet(platform)),
+                account: "acct".to_owned(),
+                webhook,
+                admission: PlatformAdmission::default(),
+                home: None,
+                require_mention: false,
+                group_users: Default::default(),
+                dm: DmRule::Ignore,
+                reply: ReplyMode::Off,
+            }
+        }
+
+        let hooked = axum::Router::new().route(
+            "/webhooks/telegram/default",
+            axum::routing::post(|| async { "hooked" }),
+        );
+        let mut catalogs = vec![Catalog {
+            profile: ProfileInfo {
+                name: "default".to_owned(),
+                home: std::path::PathBuf::from("."),
+                root: std::path::PathBuf::from("."),
+                python_root: None,
+            },
+            registry: Arc::new(AdapterRegistry::new()),
+            bindings: BTreeMap::from([
+                ("telegram".to_owned(), binding("telegram", Some(hooked))),
+                ("whatsapp_cloud".to_owned(), binding("whatsapp_cloud", None)),
+            ]),
+        }];
+
+        let hooks = binding_webhooks(&mut catalogs);
+        assert_eq!(hooks.len(), 1, "only the hooked binding brings a path");
+        assert_eq!(hooks[0].platform, "telegram");
+
+        let (_stop, closing) = crate::shutdown_pair();
+        let routes = crate::http::webhook_router(hooks, closing).expect("one literal route");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let absent = client
+            .post(format!("{base}/webhooks/whatsapp_cloud/default"))
+            .send()
+            .await
+            .expect("unhooked path answered");
+        assert_eq!(
+            absent.status(),
+            404,
+            "a binding without a webhook adds no path"
+        );
+
+        let present = client
+            .post(format!("{base}/webhooks/telegram/default"))
+            .send()
+            .await
+            .expect("hooked path answered");
+        assert_eq!(present.status(), 200);
+        assert_eq!(present.text().await.expect("hooked body"), "hooked");
+        server.abort();
     }
 
     // ---- I06a: systemd socket adoption for the dashboard ----------
@@ -4036,7 +4210,7 @@ mod boot_tests {
             let profiles = enumerate_profiles(dir.path(), None);
             let catalogs = crate::platforms::collect(profiles, &env, &[]).unwrap();
             let mut catalog = catalogs.into_iter().next().unwrap();
-            let legacy = register_wave113_platforms(dir.path(), None, &env);
+            let legacy = register_wave113_platforms(dir.path(), None, &env, &[]);
             assert_eq!(legacy.len(), 1);
             adopt_legacy(&mut catalog, legacy, &env).unwrap();
             // It runs and sends in any case.

@@ -59,6 +59,7 @@ use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 pub mod discord;
 pub mod matrix;
 pub mod options;
+pub mod other;
 pub mod slack;
 pub mod telegram;
 

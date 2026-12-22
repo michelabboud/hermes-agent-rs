@@ -10,7 +10,7 @@ use hermes_gateway::{AdapterError, InboundMessage};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Value from the environment, trimmed; `None` when unset or blank.
 pub fn env_value(name: &str) -> Option<String> {
@@ -27,15 +27,24 @@ pub fn env_value(name: &str) -> Option<String> {
     }
 }
 
-/// Resolve a setting: explicit config value, else env var, else default.
+/// Resolve a setting: an explicit config value wins, else the env
+/// var, else the default. An explicit `Some("")` (or blank) IS the
+/// passed default: it never consults the process environment, so a
+/// config field a factory resolved explicitly cannot be overridden
+/// by an env var the factory never scoped. Only `None` permits the
+/// legacy env fallback. Legacy `from_env` constructors pass `None`.
 pub fn resolve_setting(config_value: Option<&str>, env_name: &str, default: &str) -> String {
-    if let Some(v) = config_value {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
+    match config_value {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                default.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
         }
+        None => env_value(env_name).unwrap_or_else(|| default.to_owned()),
     }
-    env_value(env_name).unwrap_or_else(|| default.to_owned())
 }
 
 /// Strip trailing slashes from a base URL so paths join with one `/`.
@@ -395,58 +404,112 @@ pub fn parse_iso8601_secs(value: &str) -> Option<f64> {
 
 /// Bounded FIFO inbound queue shared by adapters that receive through an
 /// injected seam (parsers, sidecar loops, test fakes).
+///
+/// [`Inbox::push`]/[`Inbox::pop`] keep their legacy non-blocking
+/// semantics; [`Inbox::next`] waits for the next message (or for
+/// close+drain) so a `next_inbound` implementation can park instead
+/// of polling. The closed flag lives under the queue mutex: a push
+/// racing close either lands before it (and drains) or is refused,
+/// never both lost and accepted.
 pub struct Inbox {
-    queue: Mutex<VecDeque<InboundMessage>>,
-    closed: AtomicBool,
+    state: Mutex<InboxState>,
     capacity: usize,
+    changed: tokio::sync::Notify,
+}
+
+struct InboxState {
+    queue: VecDeque<InboundMessage>,
+    closed: bool,
 }
 
 impl Inbox {
     /// Queue with a defensive capacity (oldest dropped beyond it).
     pub fn new(capacity: usize) -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
-            closed: AtomicBool::new(false),
+            state: Mutex::new(InboxState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
             capacity: capacity.max(1),
+            changed: tokio::sync::Notify::new(),
         }
     }
 
     /// Enqueue one inbound message. Returns false when closed.
     pub fn push(&self, msg: InboundMessage) -> bool {
-        if self.closed.load(Ordering::Relaxed) {
-            return false;
+        {
+            let mut state = self.state.lock().expect("inbox lock");
+            if state.closed {
+                return false;
+            }
+            while state.queue.len() >= self.capacity {
+                state.queue.pop_front();
+            }
+            state.queue.push_back(msg);
         }
-        let mut q = self.queue.lock().expect("inbox lock");
-        while q.len() >= self.capacity {
-            q.pop_front();
-        }
-        q.push_back(msg);
+        self.changed.notify_one();
         true
     }
 
     /// Pop the oldest queued message, if any.
     pub fn pop(&self) -> Option<InboundMessage> {
-        self.queue.lock().expect("inbox lock").pop_front()
+        self.state.lock().expect("inbox lock").queue.pop_front()
+    }
+
+    /// Wait for the oldest queued message, parking until a push or
+    /// close. After [`Inbox::close`] the queue still drains first;
+    /// `None` means closed and empty.
+    ///
+    /// The waiter is registered before queue/closed state is read,
+    /// and the blocking mutex guard is dropped before awaiting, so a
+    /// push or close racing the check cannot be missed and no lock
+    /// is held across the wait.
+    pub async fn next(&self) -> Option<InboundMessage> {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("inbox lock");
+                if let Some(msg) = state.queue.pop_front() {
+                    return Some(msg);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Number of messages available without waiting.
+    pub fn available(&self) -> usize {
+        self.state.lock().expect("inbox lock").queue.len()
     }
 
     /// Drop all queued messages.
     pub fn clear(&self) {
-        self.queue.lock().expect("inbox lock").clear();
+        self.state.lock().expect("inbox lock").queue.clear();
     }
 
-    /// Mark closed: further pushes are refused and pops still drain.
+    /// Mark closed: further pushes are refused, queued messages
+    /// still drain, and every parked [`Inbox::next`] wakes.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock().expect("inbox lock");
+            state.closed = true;
+        }
+        self.changed.notify_waiters();
     }
 
     /// Whether [`Inbox::close`] was called.
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.state.lock().expect("inbox lock").closed
     }
 
     /// Number of queued messages.
     pub fn len(&self) -> usize {
-        self.queue.lock().expect("inbox lock").len()
+        self.available()
     }
 
     /// Whether the queue is empty.
@@ -549,6 +612,69 @@ mod tests {
         assert!(!inbox.push(mk("four")));
         assert_eq!(inbox.pop().expect("msg").text, "three");
         assert!(inbox.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn inbox_waits_drains_and_closes() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let mk = |text: &str| InboundMessage {
+            platform: "demo".to_owned(),
+            chat_id: "c".to_owned(),
+            user_id: "u".to_owned(),
+            text: text.to_owned(),
+            message_id: None,
+            timestamp: 0.0,
+        };
+        let inbox = Arc::new(Inbox::new(4));
+        let reading = Arc::clone(&inbox);
+        let pending = tokio::spawn(async move { reading.next().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pending.is_finished(), "next waits on an empty open inbox");
+        assert_eq!(inbox.available(), 0);
+        assert!(inbox.push(mk("one")));
+        let got = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .expect("push wakes the pending read")
+            .expect("reader task joins")
+            .expect("the pushed message");
+        assert_eq!(got.text, "one");
+
+        inbox.close();
+        assert!(inbox.next().await.is_none(), "closed and drained: None");
+
+        // An item queued before close drains first, then None.
+        let queued = Inbox::new(4);
+        assert!(queued.push(mk("queued")));
+        assert_eq!(queued.available(), 1);
+        queued.close();
+        assert_eq!(
+            queued.next().await.expect("queued item drains").text,
+            "queued"
+        );
+        assert_eq!(queued.available(), 0);
+        assert!(queued.next().await.is_none());
+    }
+
+    #[test]
+    fn resolve_setting_explicit_empty_uses_default_without_env() {
+        // PATH is set in any test environment; an explicit Some("")
+        // must yield the passed default, never the env value. Only
+        // None permits the legacy env fallback.
+        let path = std::env::var("PATH").unwrap_or_default();
+        assert!(!path.trim().is_empty(), "test environment carries PATH");
+        assert_eq!(resolve_setting(Some(""), "PATH", "fallback"), "fallback");
+        assert_eq!(resolve_setting(Some("   "), "PATH", "fallback"), "fallback");
+        assert_eq!(resolve_setting(Some(" x "), "PATH", "fallback"), "x");
+        assert_eq!(
+            resolve_setting(None, "PATH", "fallback"),
+            path.trim().to_owned()
+        );
+        assert_eq!(
+            resolve_setting(None, "HERMES_TEST_UNSET_9F3KQ", "fallback"),
+            "fallback"
+        );
     }
 
     #[test]
