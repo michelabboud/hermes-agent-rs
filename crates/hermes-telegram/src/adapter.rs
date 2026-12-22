@@ -19,6 +19,7 @@ use hermes_gateway::{
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::config::{PLATFORM, TelegramConfig};
 use crate::parse::{
@@ -41,6 +42,12 @@ const WEBHOOK_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on remembered update ids; the set is reset past it (the
 /// offset still prevents redelivery).
 const SEEN_UPDATES_CAP: usize = 65_536;
+/// Consecutive `409 Conflict` answers to `getUpdates` after which the
+/// poller stops: another consumer owns the bot, and retrying forever
+/// would only fight it.
+const MAX_POLL_CONFLICTS: u32 = 5;
+/// Longest secret token Telegram accepts for `setWebhook`.
+const MAX_WEBHOOK_SECRET_LEN: usize = 256;
 /// Update kinds requested while only legacy parsing is available.
 const LEGACY_ALLOWED_UPDATES: &[&str] = &["message", "channel_post"];
 /// Update kinds requested once the rich identity is configured.
@@ -445,6 +452,14 @@ struct Shared {
     stop: Notify,
     /// Updates that failed to parse; contents are never logged.
     malformed: AtomicU64,
+    /// Wakes receivers blocked in `next_event` / `next_inbound` when
+    /// ingress closes (quiesce, poll failure) or the adapter shuts down.
+    receivers: Notify,
+    /// Set by quiesce or a fatal poll failure: no new updates are taken
+    /// in, and receivers drain what is queued, then see `None`.
+    ingress_closed: AtomicBool,
+    /// Why the poller stopped for good (token-free), for supervision.
+    poll_failure: std::sync::Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -455,8 +470,50 @@ impl Shared {
         )
     }
 
+    /// `generation` is current while the adapter is open, its ingress
+    /// is open, and no later start or stop fenced it.
     fn is_current(&self, generation: u64) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == generation
+        !self.closed.load(Ordering::SeqCst)
+            && !self.ingress_closed.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    fn ingress_is_closed(&self) -> bool {
+        self.ingress_closed.load(Ordering::SeqCst)
+    }
+
+    /// Wake every receiver, including one that has not parked yet:
+    /// `notify_one` stores a permit for the latter.
+    fn wake_receivers(&self) {
+        self.receivers.notify_one();
+        self.receivers.notify_waiters();
+    }
+
+    fn poll_failure(&self) -> Option<String> {
+        self.poll_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_poll_failure(&self, reason: Option<String>) {
+        *self
+            .poll_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
+    }
+
+    /// Record a fatal poll failure of `generation`: stop intake, wake
+    /// receivers so the next empty receive returns `None`, and keep the
+    /// reason for supervision. A fenced (stale) poller changes nothing.
+    fn fail_poll(&self, generation: u64, reason: String) {
+        if !self.is_current(generation) {
+            return;
+        }
+        self.set_poll_failure(Some(reason));
+        self.ingress_closed.store(true, Ordering::SeqCst);
+        self.stop.notify_waiters();
+        self.wake_receivers();
     }
 
     /// Snapshot of the rich-parsing identity.
@@ -492,13 +549,25 @@ impl Shared {
     }
 }
 
+/// How `start` takes updates in, chosen by [`TelegramConfig::webhook_url`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntakeMode {
+    Polling,
+    Webhook,
+}
+
 /// Telegram Bot API adapter implementing [`PlatformAdapter`].
 pub struct TelegramAdapter {
     shared: Arc<Shared>,
     /// Receiver end of the inbound channel, behind a mutex because
     /// `next_event`/`next_inbound` take `&self`.
     inbox_rx: Mutex<mpsc::Receiver<InboxItem>>,
-    shutdown_notify: Arc<Notify>,
+    /// The poll task, owned so quiesce can cancel and join it.
+    poll_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// Intake mode of the running `start`, `None` when stopped.
+    mode: std::sync::Mutex<Option<IntakeMode>>,
+    /// Serialises concurrent `start` calls (idempotence).
+    start_gate: Mutex<()>,
     /// Per-chat outbound locks: one in-flight send per chat, parallel
     /// across chats (per-chat FIFO).
     chat_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -538,9 +607,14 @@ impl TelegramAdapter {
                 acks: AckSlot::default(),
                 stop: Notify::new(),
                 malformed: AtomicU64::new(0),
+                receivers: Notify::new(),
+                ingress_closed: AtomicBool::new(false),
+                poll_failure: std::sync::Mutex::new(None),
             }),
             inbox_rx: Mutex::new(rx),
-            shutdown_notify: Arc::new(Notify::new()),
+            poll_task: std::sync::Mutex::new(None),
+            mode: std::sync::Mutex::new(None),
+            start_gate: Mutex::new(()),
             chat_locks: Mutex::new(HashMap::new()),
         })
     }
@@ -574,17 +648,171 @@ impl TelegramAdapter {
     ///
     /// Each start bumps the generation, fencing any previous poller:
     /// the stale task observes the mismatch and exits without
-    /// delivering. Calling `start_polling` after `shutdown` reopens
-    /// the adapter with a fresh generation.
+    /// delivering, and its handle is aborted. Calling `start_polling`
+    /// after `shutdown` or a quiesce reopens the adapter with a fresh
+    /// generation. This is the legacy entry point: it performs no
+    /// identity check and no webhook handling; prefer
+    /// [`PlatformAdapter::start`].
     pub fn start_polling(&self) {
+        self.reopen_ingress();
+        self.set_mode(Some(IntakeMode::Polling));
+        self.spawn_poller();
+    }
+
+    /// Why the poller stopped for good: an HTTP 401 or five
+    /// consecutive 409 conflicts, or a panic of the poll task. Never
+    /// contains the token. Cleared by the next successful start.
+    pub fn poll_failure(&self) -> Option<String> {
+        self.shared.poll_failure()
+    }
+
+    fn set_mode(&self, mode: Option<IntakeMode>) {
+        *self
+            .mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    fn current_mode(&self) -> Option<IntakeMode> {
+        *self
+            .mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_poll_task(&self) -> Option<JoinHandle<()>> {
+        self.poll_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Open the adapter and its ingress and forget an earlier failure.
+    fn reopen_ingress(&self) {
         self.shared.closed.store(false, Ordering::SeqCst);
+        self.shared.ingress_closed.store(false, Ordering::SeqCst);
+        self.shared.set_poll_failure(None);
+    }
+
+    /// Fence the previous generation and spawn a poller for the new
+    /// one, owning its handle. The previous task, if any, is aborted.
+    fn spawn_poller(&self) {
         let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Wake the previous poller out of any fenced wait.
         self.shared.stop.notify_waiters();
         let shared = Arc::clone(&self.shared);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             poll_loop(shared, generation).await;
         });
+        let previous = self
+            .poll_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(handle);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+
+    /// Whether a `start` for `mode` is already in effect.
+    fn is_running(&self, mode: IntakeMode) -> bool {
+        if self.shared.closed.load(Ordering::SeqCst) || self.shared.ingress_is_closed() {
+            return false;
+        }
+        if self.current_mode() != Some(mode) {
+            return false;
+        }
+        match mode {
+            IntakeMode::Webhook => true,
+            IntakeMode::Polling => self
+                .poll_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|task| !task.is_finished()),
+        }
+    }
+
+    /// Ask `getMe` who the token belongs to and require a bot whose id
+    /// is the numeric prefix of the configured token.
+    async fn fetch_identity(&self) -> Result<Identity, AdapterError> {
+        let me = self.call_with_flood("getMe", json!({})).await?;
+        let identity_error = |detail: &str| {
+            AdapterError::Unavailable(format!("telegram identity check failed: {detail}"))
+        };
+        if me.get("is_bot").and_then(Value::as_bool) != Some(true) {
+            return Err(identity_error("getMe did not describe a bot account"));
+        }
+        let id = me
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| identity_error("getMe returned no usable bot id"))?;
+        let token_prefix = self.shared.config.token.split(':').next().unwrap_or("");
+        if token_prefix != id.to_string() {
+            return Err(identity_error(
+                "getMe id does not match the configured token",
+            ));
+        }
+        let username = me
+            .get("username")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| identity_error("getMe returned no username"))?;
+        Ok(Identity {
+            bot_id: id.to_string(),
+            username: username.to_owned(),
+            require_mention: self.shared.config.require_mention,
+            free: self.shared.config.free_response_chats.clone(),
+        })
+    }
+
+    /// Register the webhook: `url` receives updates carrying `secret`.
+    /// Telegram must answer `true`.
+    async fn register_webhook(&self, url: &str, secret: &str) -> Result<(), AdapterError> {
+        let payload = json!({
+            "url": url,
+            "secret_token": secret,
+            "allowed_updates": RICH_ALLOWED_UPDATES,
+            "max_connections": 1,
+            "drop_pending_updates": false,
+        });
+        match self.call_with_flood("setWebhook", payload).await? {
+            Value::Bool(true) => Ok(()),
+            _ => Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "setWebhook was not acknowledged".to_owned(),
+            }),
+        }
+    }
+
+    /// The step of `start` that needs the network once the identity is
+    /// verified and ingress is open.
+    async fn begin_intake(
+        &self,
+        hook: Option<(&str, &str)>,
+        epoch: u64,
+    ) -> Result<(), AdapterError> {
+        let fenced =
+            || AdapterError::Unavailable("telegram adapter was stopped while starting".to_owned());
+        match hook {
+            Some((url, secret)) => {
+                self.register_webhook(url, secret).await?;
+                if self.shared.generation.load(Ordering::SeqCst) != epoch {
+                    return Err(fenced());
+                }
+            }
+            None => {
+                // Pending updates are kept: a restart must not drop work.
+                self.call_with_flood("deleteWebhook", json!({"drop_pending_updates": false}))
+                    .await?;
+                if self.shared.generation.load(Ordering::SeqCst) != epoch {
+                    return Err(fenced());
+                }
+                self.spawn_poller();
+            }
+        }
+        Ok(())
     }
 
     /// Webhook-mode entry point: verify the secret-token header, parse
@@ -604,11 +832,7 @@ impl TelegramAdapter {
         presented_secret: Option<&str>,
         body: &[u8],
     ) -> Result<Option<InboundMessage>, AdapterError> {
-        if self.shared.closed.load(Ordering::SeqCst) {
-            return Err(AdapterError::Unavailable(
-                "telegram adapter is shut down".to_owned(),
-            ));
-        }
+        self.ensure_ingress_open()?;
         let expected = self.shared.config.webhook_secret.as_deref().unwrap_or("");
         let inbound = handle_webhook_payload(expected, presented_secret, body)?;
         if let Some(msg) = &inbound {
@@ -644,7 +868,7 @@ impl TelegramAdapter {
     /// its identity is not configured yet (fail closed before start);
     /// [`AdapterError::Malformed`] when the update is malformed.
     pub async fn submit_update(&self, v: Value) -> Result<bool, AdapterError> {
-        self.ensure_open()?;
+        self.ensure_ingress_open()?;
         let generation = self.shared.generation.load(Ordering::SeqCst);
         let Some(identity) = self.shared.identity() else {
             return Err(AdapterError::Unavailable(
@@ -678,6 +902,29 @@ impl TelegramAdapter {
     /// contents are never logged; only this count is kept.
     pub fn malformed_updates(&self) -> u64 {
         self.shared.malformed.load(Ordering::Relaxed)
+    }
+
+    /// Take the next queued item. Returns `None` once the adapter is
+    /// shut down, and once ingress is closed (quiesce or a fatal poll
+    /// failure) with nothing left queued. A receiver blocked on an
+    /// empty inbox is woken by either.
+    async fn recv_item(&self) -> Option<InboxItem> {
+        loop {
+            if self.shared.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut rx = self.inbox_rx.lock().await;
+            if self.shared.ingress_is_closed() {
+                return rx.try_recv().ok();
+            }
+            tokio::select! {
+                // Re-check the flags at the top of the loop;
+                // `wake_receivers` stores a permit so a wake that
+                // raced ahead of this call is not lost.
+                () = self.shared.receivers.notified() => {}
+                item = rx.recv() => return item,
+            }
+        }
     }
 
     async fn chat_lock(&self, chat_id: &str) -> Arc<Mutex<()>> {
@@ -738,6 +985,19 @@ impl TelegramAdapter {
             detail: format!("{method} response is not valid JSON: {e}"),
         })?;
         parse_envelope_value(&value)
+    }
+
+    /// Refuse webhook ingress once the adapter is shut down or its
+    /// ingress is closing; the message says to retry, so the provider
+    /// redelivers to the restarted adapter.
+    fn ensure_ingress_open(&self) -> Result<(), AdapterError> {
+        self.ensure_open()?;
+        if self.shared.ingress_is_closed() {
+            return Err(AdapterError::Unavailable(
+                "telegram ingress is closing; retry later".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_open(&self) -> Result<(), AdapterError> {
@@ -1066,20 +1326,9 @@ impl PlatformAdapter for TelegramAdapter {
     /// immediately, so producers never wait on a consumer that has no
     /// settlement step.
     async fn next_inbound(&self) -> Option<InboundMessage> {
-        loop {
-            if self.shared.closed.load(Ordering::SeqCst) {
-                return None;
-            }
-            let mut rx = self.inbox_rx.lock().await;
-            tokio::select! {
-                _ = self.shutdown_notify.notified() => {
-                    // Re-check the closed flag at the top of the loop;
-                    // `notify_one` stores a permit so a shutdown that
-                    // raced ahead of this call is not lost.
-                }
-                item = rx.recv() => return item.map(|item| accept_immediately(item).msg),
-            }
-        }
+        self.recv_item()
+            .await
+            .map(|item| accept_immediately(item).msg)
     }
 
     /// Rich receive. The item's acknowledgment is installed as the
@@ -1088,28 +1337,16 @@ impl PlatformAdapter for TelegramAdapter {
     /// strand an acknowledgment. Report the outcome with
     /// [`PlatformAdapter::settled`].
     async fn next_event(&self) -> Option<Event> {
-        loop {
-            if self.shared.closed.load(Ordering::SeqCst) {
-                return None;
+        let item = self.recv_item().await?;
+        if self.shared.closed.load(Ordering::SeqCst) {
+            // Shut down while queued: reject it so the producer (if
+            // still waiting) does not count it as delivered.
+            if let Some(ack) = item.ack {
+                let _ = ack.send(false);
             }
-            let mut rx = self.inbox_rx.lock().await;
-            tokio::select! {
-                _ = self.shutdown_notify.notified() => {}
-                item = rx.recv() => {
-                    let item = item?;
-                    if self.shared.closed.load(Ordering::SeqCst) {
-                        // Shut down while queued: reject it so the
-                        // producer (if still waiting) does not count
-                        // it as delivered.
-                        if let Some(ack) = item.ack {
-                            let _ = ack.send(false);
-                        }
-                        return None;
-                    }
-                    return Some(self.shared.acks.install(item));
-                }
-            }
+            return None;
         }
+        Some(self.shared.acks.install(item))
     }
 
     /// Signal the outstanding acknowledgment when `event_id` matches
@@ -1361,15 +1598,130 @@ impl PlatformAdapter for TelegramAdapter {
         })
     }
 
-    async fn shutdown(&self) {
-        self.shared.closed.store(true, Ordering::SeqCst);
-        // Fence any running poller: its generation no longer matches.
+    /// Verify the bot's identity, then take updates in: long polling
+    /// (after `deleteWebhook` without dropping pending updates) or,
+    /// when a webhook URL is configured, `setWebhook`. Idempotent: a
+    /// second call while running does nothing. Fails closed: on any
+    /// error no ingress is enabled and no identity is kept.
+    async fn start(&self) -> Result<(), AdapterError> {
+        let _gate = self.start_gate.lock().await;
+        let config = &self.shared.config;
+        let mode = if config.webhook_url.is_some() {
+            IntakeMode::Webhook
+        } else {
+            IntakeMode::Polling
+        };
+        if self.is_running(mode) {
+            return Ok(());
+        }
+        let hook = match &config.webhook_url {
+            Some(url) => Some(validate_webhook(url, config.webhook_secret.as_deref())?),
+            None => None,
+        };
+        let epoch = self.shared.generation.load(Ordering::SeqCst);
+        let identity = self.fetch_identity().await?;
+        // A stop that arrived while `getMe` was in flight wins.
+        if self.shared.generation.load(Ordering::SeqCst) != epoch {
+            return Err(AdapterError::Unavailable(
+                "telegram adapter was stopped while starting".to_owned(),
+            ));
+        }
+        let was_closed = self.shared.closed.load(Ordering::SeqCst);
+        *self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(identity));
+        self.reopen_ingress();
+        match self.begin_intake(hook, epoch).await {
+            Ok(()) => {
+                self.set_mode(Some(mode));
+                Ok(())
+            }
+            Err(err) => {
+                *self
+                    .shared
+                    .identity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.shared.ingress_closed.store(true, Ordering::SeqCst);
+                self.shared.closed.store(was_closed, Ordering::SeqCst);
+                self.shared.stop.notify_waiters();
+                self.shared.wake_receivers();
+                Err(err)
+            }
+        }
+    }
+
+    /// Stop taking updates in and drain: close ingress, fence the
+    /// generation, wake pending waiters and blocked receivers, and
+    /// cancel and join the poll task. Outbound stays open until
+    /// `shutdown`, and a registered webhook is never deleted. Safe to
+    /// call repeatedly.
+    ///
+    /// # Errors
+    /// [`AdapterError::Unavailable`] when the poll task had panicked;
+    /// the failure is also kept in [`TelegramAdapter::poll_failure`].
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.shared.ingress_closed.store(true, Ordering::SeqCst);
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
         self.shared.stop.notify_waiters();
         self.shared.acks.cancel();
-        self.shutdown_notify.notify_one();
-        self.shutdown_notify.notify_waiters();
+        self.shared.wake_receivers();
+        self.set_mode(None);
+        let Some(task) = self.take_poll_task() else {
+            return Ok(());
+        };
+        task.abort();
+        match task.await {
+            Ok(()) => Ok(()),
+            Err(join) if join.is_cancelled() => Ok(()),
+            Err(_) => {
+                let reason = "telegram poll task panicked".to_owned();
+                self.shared.set_poll_failure(Some(reason.clone()));
+                Err(AdapterError::Unavailable(reason))
+            }
+        }
     }
+
+    async fn shutdown(&self) {
+        // A poll-task panic is kept in `poll_failure` by quiesce, so
+        // supervision still sees it; shutdown itself cannot fail.
+        let _ = self.quiesce().await;
+        self.shared.closed.store(true, Ordering::SeqCst);
+        // Fence anything started since: its generation no longer matches.
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.stop.notify_waiters();
+        self.shared.acks.cancel();
+        self.shared.wake_receivers();
+    }
+}
+
+/// Check the webhook target and secret before any request is made.
+/// Telegram only delivers to HTTPS and only accepts secret tokens of
+/// 1–256 characters from `A-Z a-z 0-9 _ -`. Values are never echoed.
+fn validate_webhook<'a>(
+    url: &'a str,
+    secret: Option<&'a str>,
+) -> Result<(&'a str, &'a str), AdapterError> {
+    let bad =
+        |detail: &str| AdapterError::Unavailable(format!("telegram webhook config: {detail}"));
+    let host = url.strip_prefix("https://").unwrap_or("");
+    if host.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad("the webhook URL must be an https:// URL"));
+    }
+    let secret = secret.unwrap_or("");
+    let secret_ok = !secret.is_empty()
+        && secret.len() <= MAX_WEBHOOK_SECRET_LEN
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !secret_ok {
+        return Err(bad(
+            "webhook mode needs a secret token of 1-256 characters from A-Z a-z 0-9 _ -",
+        ));
+    }
+    Ok((url, secret))
 }
 
 /// Rich parse of one update with an identity snapshot.
@@ -1495,6 +1847,8 @@ async fn poll_loop(shared: Arc<Shared>, generation: u64) {
     // Separate ladder for consumer rejections: a successful fetch
     // resets `backoff`, so rejections would otherwise never grow.
     let mut reject_backoff = INITIAL_POLL_BACKOFF;
+    // Consecutive 409 conflicts; a fresh answer of any other kind resets it.
+    let mut conflicts: u32 = 0;
     while shared.is_current(generation) {
         // Snapshot before parsing: one batch never mixes identities.
         let identity = shared.identity();
@@ -1554,6 +1908,32 @@ async fn poll_loop(shared: Arc<Shared>, generation: u64) {
         };
         backoff = INITIAL_POLL_BACKOFF;
         let Some(result) = envelope.result else {
+            // A revoked token never recovers; a persistent conflict
+            // means another consumer owns the bot. Both end intake and
+            // are surfaced; every other provider error is transient.
+            match envelope.error_code {
+                Some(401) => {
+                    shared.fail_poll(
+                        generation,
+                        "getUpdates was refused: the bot token was rejected (HTTP 401)".to_owned(),
+                    );
+                    return;
+                }
+                Some(409) => {
+                    conflicts += 1;
+                    if conflicts >= MAX_POLL_CONFLICTS {
+                        shared.fail_poll(
+                            generation,
+                            format!(
+                                "getUpdates conflict (HTTP 409) {conflicts} times in a row: \
+                                 another consumer is polling this bot or a webhook is set"
+                            ),
+                        );
+                        return;
+                    }
+                }
+                _ => conflicts = 0,
+            }
             // Provider error (e.g. 429/409 conflict). Honour
             // retry_after when given, then back off and retry; a
             // competing poller (409) resolves by retrying later.
@@ -1564,6 +1944,7 @@ async fn poll_loop(shared: Arc<Shared>, generation: u64) {
             tokio::time::sleep(nap).await;
             continue;
         };
+        conflicts = 0;
         let Some(updates) = result.as_array() else {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;

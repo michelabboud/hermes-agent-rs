@@ -16,7 +16,11 @@ pub const TOKEN_ENV: &str = "TELEGRAM_BOT_TOKEN";
 pub const PLATFORM: &str = "telegram";
 
 /// Construction-time configuration for [`TelegramAdapter`](crate::TelegramAdapter).
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented by hand so the bot token, the webhook secret
+/// and the webhook URL (which may carry a secret path) never reach a
+/// log line.
+#[derive(Clone)]
 pub struct TelegramConfig {
     /// Bot token (`<bot_id>:<secret>` from BotFather). Never logged.
     pub token: String,
@@ -34,6 +38,30 @@ pub struct TelegramConfig {
     /// Expected webhook secret token. `None` (or empty) fails closed:
     /// every webhook request is rejected.
     pub webhook_secret: Option<String>,
+    /// Public HTTPS URL Telegram should deliver updates to. `None`
+    /// means long polling; `Some` selects webhook mode at `start`.
+    pub webhook_url: Option<String>,
+    /// Groups only answer messages that address the bot when `true`.
+    pub require_mention: bool,
+    /// Chats exempt from [`Self::require_mention`] (decimal chat ids).
+    pub free_response_chats: Vec<String>,
+}
+
+impl std::fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = |present: bool| if present { "<set>" } else { "<unset>" };
+        f.debug_struct("TelegramConfig")
+            .field("token", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("poll_timeout_secs", &self.poll_timeout_secs)
+            .field("flood_budget", &self.flood_budget)
+            .field("max_flood_retries", &self.max_flood_retries)
+            .field("webhook_secret", &set(self.webhook_secret.is_some()))
+            .field("webhook_url", &set(self.webhook_url.is_some()))
+            .field("require_mention", &self.require_mention)
+            .field("free_response_chats", &self.free_response_chats)
+            .finish()
+    }
 }
 
 impl TelegramConfig {
@@ -46,6 +74,9 @@ impl TelegramConfig {
             flood_budget: Duration::from_secs(60),
             max_flood_retries: 10,
             webhook_secret: None,
+            webhook_url: None,
+            require_mention: false,
+            free_response_chats: Vec::new(),
         }
     }
 
@@ -77,6 +108,16 @@ impl TelegramConfig {
         self
     }
 
+    /// Builder-style intake settings: the webhook URL (`None` keeps
+    /// long polling), whether groups require a mention, and the chats
+    /// exempt from that requirement.
+    pub fn with_intake(mut self, url: Option<String>, mention: bool, free: Vec<String>) -> Self {
+        self.webhook_url = url;
+        self.require_mention = mention;
+        self.free_response_chats = free;
+        self
+    }
+
     /// Builder-style override of the total 429 wait budget per send.
     pub fn with_flood_budget(mut self, budget: Duration) -> Self {
         self.flood_budget = budget;
@@ -100,6 +141,41 @@ mod tests {
         assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
         assert_eq!(cfg.poll_timeout_secs, 30);
         assert!(cfg.webhook_secret.is_none());
+        assert!(cfg.webhook_url.is_none());
+        assert!(!cfg.require_mention);
+        assert!(cfg.free_response_chats.is_empty());
+    }
+
+    #[test]
+    fn with_intake_sets_all_three_fields() {
+        let cfg = TelegramConfig::new("t").with_intake(
+            Some("https://hooks.example/t".to_owned()),
+            true,
+            vec!["-100".to_owned()],
+        );
+        assert_eq!(cfg.webhook_url.as_deref(), Some("https://hooks.example/t"));
+        assert!(cfg.require_mention);
+        assert_eq!(cfg.free_response_chats, ["-100"]);
+    }
+
+    #[test]
+    fn debug_hides_token_secret_and_webhook_url() {
+        let cfg = TelegramConfig::new("424242:very-secret-token")
+            .with_webhook_secret("hook-secret-value")
+            .with_intake(
+                Some("https://hooks.example/path-secret".to_owned()),
+                false,
+                vec![],
+            );
+        let shown = format!("{cfg:?}");
+        for hidden in [
+            "very-secret-token",
+            "424242",
+            "hook-secret-value",
+            "path-secret",
+        ] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
     }
 
     #[test]
