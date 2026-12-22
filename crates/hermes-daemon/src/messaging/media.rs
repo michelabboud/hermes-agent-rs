@@ -10,10 +10,17 @@
 //! 0700) under a generated basename (mode 0600, created exclusively).
 //! The provider's filename and MIME type never name anything on disk.
 //! Verified images are returned for the runner to attach directly; other
-//! files become a typed reference in the prompt; voice and audio go to
-//! the [`Speech`] integration when one is supplied and are otherwise
-//! labelled as not transcribed. Failures are labelled in the prompt in
-//! fixed words, never with the provider's error text.
+//! files become a typed reference in the prompt. Voice and audio (plan
+//! 07 S15) go to the [`Speech`] integration when one is supplied: a
+//! nonblank transcript is quoted before the caption over the owned
+//! cache path, and every other outcome — no integration, a blank or
+//! failed transcription, an over-cap, unverifiable or undownloaded
+//! clip — keeps the media marker behind the fixed
+//! "[voice message could not be transcribed automatically]" note, with
+//! the saved-at path clause only while a verified cache file remains.
+//! A repeated remote audio id reuses its staged file, transcript and
+//! note. Failures are labelled in fixed words, never with the
+//! provider's error text.
 //!
 //! **Outbound.** [`extract`] finds `MEDIA:<path>` tags and the message-
 //! wide `[[audio_as_voice]]` and `[[as_document]]` directives outside
@@ -28,6 +35,7 @@
 //! model-supplied path or URL is never forwarded to an adapter. Anything
 //! else is replaced by [`UNAVAILABLE`]; no failure names a path.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -115,8 +123,13 @@ pub trait Speech: Send + Sync {
     async fn transcribe(&self, path: &Path) -> Result<String, String>;
 }
 
+/// The fixed note for an audio clip that produced no transcript while
+/// no verified cache file remains (plan 07 S15): the saved-at path
+/// clause is omitted because there is no path to name.
+const VOICE_FAILURE_NOTE: &str = "[voice message could not be transcribed automatically]";
+
 /// [`prepare_with`] without a speech integration: voice and audio are
-/// cached and labelled as not transcribed.
+/// cached and labelled with the untranscribed-audio note.
 pub async fn prepare(
     home: &Path,
     e: &hermes_gateway::Event,
@@ -144,43 +157,68 @@ pub async fn prepare_with(
     }
     let mut turn: Option<PathBuf> = None;
     let mut notes: Vec<String> = Vec::new();
+    let mut voice_blocks: Vec<String> = Vec::new();
+    let mut seen_audio: HashSet<String> = HashSet::new();
     let mut images: Vec<PathBuf> = Vec::new();
     let mut budget = MAX_EVENT_BYTES;
 
     for (index, file) in e.files.iter().take(MAX_FILES).enumerate() {
         let label = kind_label(file.kind);
+        let audio = matches!(file.kind, FileKind::Voice | FileKind::Audio);
+        // Plan 07 S15: a repeated remote audio id reuses the staged
+        // file, its memoized transcript and its one prompt block; it
+        // is never downloaded or transcribed again.
+        if audio && !seen_audio.insert(file.id.clone()) {
+            continue;
+        }
         let declared = file
             .size
             .map(|size| usize::try_from(size).unwrap_or(usize::MAX));
         let cap = MAX_FILE_BYTES.min(budget);
         if cap == 0 || declared.is_some_and(|size| size > cap) {
-            notes.push(format!(
-                "[{label} was too large and was not downloaded.]",
-                label = capitalized(label)
-            ));
+            if audio {
+                voice_blocks.push(VOICE_FAILURE_NOTE.to_owned());
+            } else {
+                notes.push(format!(
+                    "[{label} was too large and was not downloaded.]",
+                    label = capitalized(label)
+                ));
+            }
             continue;
         }
         let Ok(download) = a.download(file, cap).await else {
-            notes.push(format!(
-                "[{label} could not be downloaded.]",
-                label = capitalized(label)
-            ));
+            if audio {
+                voice_blocks.push(VOICE_FAILURE_NOTE.to_owned());
+            } else {
+                notes.push(format!(
+                    "[{label} could not be downloaded.]",
+                    label = capitalized(label)
+                ));
+            }
             continue;
         };
         let bytes = download.bytes;
         if bytes.len() > cap {
-            notes.push(format!(
-                "[{label} was too large and was not downloaded.]",
-                label = capitalized(label)
-            ));
+            if audio {
+                voice_blocks.push(VOICE_FAILURE_NOTE.to_owned());
+            } else {
+                notes.push(format!(
+                    "[{label} was too large and was not downloaded.]",
+                    label = capitalized(label)
+                ));
+            }
             continue;
         }
         budget = budget.saturating_sub(declared.unwrap_or(0).max(bytes.len()));
         let Some(sig) = verify(file, &bytes) else {
-            notes.push(format!(
-                "[{label} could not be verified and was not saved.]",
-                label = capitalized(label)
-            ));
+            if audio {
+                voice_blocks.push(VOICE_FAILURE_NOTE.to_owned());
+            } else {
+                notes.push(format!(
+                    "[{label} could not be verified and was not saved.]",
+                    label = capitalized(label)
+                ));
+            }
             continue;
         };
         let dir = match &turn {
@@ -200,7 +238,7 @@ pub async fn prepare_with(
         }
         match sig.class {
             Class::Image => images.push(path),
-            Class::Audio => notes.push(audio_note(file.kind, &path, sig, size, speech).await),
+            Class::Audio => voice_blocks.push(audio_block(&path, speech).await),
             Class::Video => notes.push(format!(
                 "[Attached video: {} ({}, {size} bytes)]",
                 path.display(),
@@ -220,13 +258,29 @@ pub async fn prepare_with(
         ));
     }
 
-    let mut prompt = if !e.msg.text.trim().is_empty() {
+    let caption = if !e.msg.text.trim().is_empty() {
         e.msg.text.clone()
     } else if images.is_empty() {
         String::new()
     } else {
         hermes_agent::agent::DEFAULT_IMAGE_CAPTION.to_owned()
     };
+    // Plan 07 S15: each voice block (quoted transcript over its owned
+    // cache path, or the failure note) precedes the caption once,
+    // separated by a blank line; the remaining notes follow as before.
+    let mut prompt = String::new();
+    for block in &voice_blocks {
+        if !prompt.is_empty() {
+            prompt.push('\n');
+        }
+        prompt.push_str(block);
+    }
+    if !caption.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(&caption);
+    }
     for note in notes {
         if !prompt.is_empty() {
             prompt.push('\n');
@@ -236,38 +290,31 @@ pub async fn prepare_with(
     Ok((prompt, images))
 }
 
-/// The prompt line for a cached voice or audio file.
-async fn audio_note(
-    kind: FileKind,
-    path: &Path,
-    sig: Sig,
-    size: usize,
-    speech: Option<&dyn Speech>,
-) -> String {
-    let what = if kind == FileKind::Voice {
-        "Voice message"
-    } else {
-        "Audio"
+/// The prompt block for one cached voice or audio file (plan 07 S15).
+///
+/// A nonblank transcript is quoted as user content over the owned
+/// cache path — never redispatched as a command. Every other outcome
+/// (no speech integration, a blank transcript, a provider failure)
+/// keeps the media marker behind the fixed failure note with its
+/// saved-at clause, because the verified audio remains cached. The
+/// speech seam's error text is never shown.
+async fn audio_block(path: &Path, speech: Option<&dyn Speech>) -> String {
+    let transcript = match speech {
+        Some(speech) => speech.transcribe(path).await,
+        None => Err(String::new()),
     };
-    let attached = format!(
-        "{what} attached: {} ({}, {size} bytes)",
-        path.display(),
-        sig.mime
-    );
-    let Some(speech) = speech else {
-        return format!(
-            "[{attached}. Speech-to-text is not available, so it was not transcribed.]"
-        );
-    };
-    match speech.transcribe(path).await {
+    match transcript {
         Ok(transcript) if !transcript.trim().is_empty() => {
             format!(
-                "[{what} transcript: \"{}\"] [{attached}]",
-                transcript.trim()
+                "\"{}\"\n[User sent audio: {}]",
+                transcript.trim(),
+                path.display()
             )
         }
-        Ok(_) => format!("[{attached}. The transcript was empty.]"),
-        Err(_) => format!("[{attached}. Transcription failed, so it was not transcribed.]"),
+        _ => format!(
+            "[voice message could not be transcribed automatically; the audio is saved at {}]",
+            path.display()
+        ),
     }
 }
 
@@ -1125,7 +1172,10 @@ mod tests {
         assert!(prompt.contains("[Attached document: "), "{prompt}");
         assert!(prompt.contains("application/pdf"), "{prompt}");
         assert!(!prompt.contains("report.exe"), "{prompt}");
-        assert!(prompt.contains("not transcribed"), "{prompt}");
+        assert!(
+            prompt.contains("[voice message could not be transcribed automatically; "),
+            "{prompt}"
+        );
         assert!(prompt.contains("could not be verified"), "{prompt}");
         let pdf = prompt
             .split("[Attached document: ")
@@ -1135,12 +1185,16 @@ mod tests {
         assert!(pdf.ends_with(".pdf"), "{pdf}");
         assert_eq!(std::fs::read(pdf).unwrap(), PDF);
 
-        // With speech, voice becomes a transcript.
+        // With speech, voice becomes a quoted transcript over its
+        // owned cache path (plan 07 S15).
         let e = event("", vec![file("v", FileKind::Voice, None, OGG.len())]);
         let (prompt, _) = prepare_with(home.path(), &e, &adapter, Some(&Transcriber))
             .await
             .unwrap();
-        assert!(prompt.contains("call me back"), "{prompt}");
+        assert!(
+            prompt.contains("\"call me back\"\n[User sent audio: "),
+            "{prompt}"
+        );
 
         // Count and aggregate caps: never more than ten downloads, and a
         // declared size over the remaining budget is never fetched.

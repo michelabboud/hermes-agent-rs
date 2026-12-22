@@ -73,11 +73,13 @@ const THREAD_PLATFORMS: [&str; 4] = ["discord", "telegram", "slack", "matrix"];
 
 /// What stands before the path of a cached file in a recorded prompt, as
 /// [`crate::messaging::media`] writes it.
-const FILE_MARKERS: [&str; 4] = [
+const FILE_MARKERS: [&str; 6] = [
     "[Attached video: ",
     "[Attached document: ",
     "[Voice message attached: ",
     "[Audio attached: ",
+    "[User sent audio: ",
+    "the audio is saved at ",
 ];
 /// What stands before the path of an image. The agent adds these as the
 /// last lines of the message.
@@ -491,6 +493,14 @@ fn next_marker(text: &str) -> Option<(usize, &'static str)> {
 /// it on the same line, and the length of both together.
 fn cached_file(text: &str) -> Option<(&Path, usize)> {
     let line = text.lines().next()?;
+    // Bare bracket form (`[User sent audio: <path>]`, failure-note
+    // saved-at path): the absolute path runs to the closing bracket.
+    if let Some(close) = line.find(']') {
+        let path = Path::new(&line[..close]);
+        if path.is_absolute() && !line[..close].contains(" (") {
+            return Some((path, close));
+        }
+    }
     line.match_indices(" (").find_map(|(index, open)| {
         let details = &line[index + open.len()..];
         let close = details.find(')')?;
@@ -1312,6 +1322,26 @@ mod tests {
             "No session found matching '**{name}**'.\nUse `/resume` with no arguments to see \
              available sessions."
         )
+    }
+
+    #[test]
+    fn replay_strips_sent_audio_and_saved_at_paths() {
+        let lost = replay(
+            "hello\n[User sent audio: /home/u/.hermes-redacted/cache/voice.ogg]\n\ncaption",
+            |_| false,
+        )
+        .unwrap();
+        assert!(lost.incomplete);
+        assert!(!lost.prompt.contains("/home/u/"), "{}", lost.prompt);
+        assert!(lost.prompt.contains(UNAVAILABLE), "{}", lost.prompt);
+
+        let kept = replay(
+            "[voice message could not be transcribed automatically; the audio is saved at /home/u/.hermes-redacted/cache/voice.ogg]",
+            |_| true,
+        )
+        .unwrap();
+        assert!(!kept.incomplete);
+        assert!(kept.prompt.contains("/home/u/"), "{}", kept.prompt);
     }
 
     #[tokio::test]

@@ -36,6 +36,10 @@ hermes-kanban = { path = "../hermes-kanban" }
 hermes-llm = { path = "../hermes-llm" }
 hermes-goals = { path = "../hermes-goals" }
 hermes-gateway = { path = "../hermes-gateway" }
+# Plan 07 S15: inbound voice transcription. The STT client is resolved
+# through hermes-agent (`resolve_stt`); `transcribe_file` and the live
+# HTTP transport come from hermes-media. Acyclic: daemon -> media/agent.
+hermes-media = { path = "../hermes-media", features = ["live-http"] }
 # Wave 11.3 platform boot registration (whatsapp / whatsapp_cloud /
 # google_chat adapters constructed in serve.rs when configured).
 # Acyclic: platforms -> gateway only.

@@ -11,12 +11,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use hermes_agent::CancellationToken;
 use hermes_agent::turn_factory::ProcessEnvSnapshot;
-use hermes_agent::turn_factory::speech::ChatSpeech;
-use hermes_gateway::{Event, InboundMessage, MediaMessage, MediaSource};
+use hermes_agent::turn_factory::ProfileSecrets;
+use hermes_agent::turn_factory::speech::{ChatSpeech, ResolvedStt, resolve_stt};
+use hermes_gateway::{Event, FileKind, InboundMessage, MediaMessage, MediaSource};
+use hermes_media::ffmpeg::Ffmpeg;
+use hermes_media::stt_prepare::transcribe_file;
 use hermes_store::messaging::Mailbox;
 use hermes_tools::text_to_speech::{
     MAX_SPEECH_ATTACHMENTS_PER_TURN, MAX_SPEECH_BYTES_PER_TURN, SpeechAttachment, SpeechSink,
 };
+use serde_json::Value;
 
 use crate::commands::OperatorAction;
 use crate::delivery::{Outbox, Part};
@@ -379,6 +383,204 @@ pub(crate) async fn deliver_speech(
     }
 }
 
+/// Obligation segment between a turn's reply id and a voice echo index.
+const VOICE_ECHO_SEGMENT: &str = "voice-echo";
+
+/// The only words a failed transcription produces for the speech seam.
+/// Provider error text (which can echo request material) never leaves
+/// [`ResolvedVoiceSpeech::transcribe`].
+const STT_CALL_FAILED: &str = "transcription failed";
+
+/// The only words a refused voice echo produces.
+const ECHO_FAILED: &str = "voice transcript echo was not delivered";
+
+/// One memoized voice transcript of one admitted event, in clip order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceEntry {
+    /// The admitted clip's owned cache file.
+    pub path: PathBuf,
+    /// The trimmed, nonblank transcript.
+    pub transcript: String,
+}
+
+/// The transcripts memoized for one admitted event (plan 07 S15).
+///
+/// One memo per event is shared by the pending and normal paths of
+/// media preparation, so a clip referenced twice is transcribed
+/// once. Blank transcripts are never recorded, and a repeated cache
+/// path keeps its first entry: echo order is first-transcription
+/// order. Transcripts live here only; they are never logged.
+#[derive(Default)]
+pub struct VoiceMemo {
+    entries: Mutex<Vec<VoiceEntry>>,
+}
+
+impl VoiceMemo {
+    /// An empty memo for one admitted event.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<VoiceEntry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record `text` (trimmed) for `path` once; blank text and an
+    /// already-recorded path add nothing.
+    pub fn record(&self, path: &Path, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let mut entries = self.lock();
+        if entries.iter().any(|entry| entry.path == path) {
+            return;
+        }
+        entries.push(VoiceEntry {
+            path: path.to_path_buf(),
+            transcript: text.to_owned(),
+        });
+    }
+
+    /// The memoized transcripts, in clip order.
+    pub fn transcripts(&self) -> Vec<VoiceEntry> {
+        self.lock().clone()
+    }
+}
+
+/// Production speech-to-text for admitted voice (plan 07 S15): the one
+/// STT client resolved for this turn's profile, over
+/// [`transcribe_file`]. Each nonblank transcript is memoized for the
+/// echo; provider failures collapse to [`STT_CALL_FAILED`], so no
+/// vendor body, credential or host path can reach a log or a prompt.
+pub struct ResolvedVoiceSpeech {
+    resolved: Arc<ResolvedStt>,
+    ffmpeg: Ffmpeg,
+    memo: Arc<VoiceMemo>,
+}
+
+impl ResolvedVoiceSpeech {
+    /// The memo holding this turn's transcripts, for the echo.
+    pub fn memo(&self) -> &VoiceMemo {
+        &self.memo
+    }
+}
+
+#[async_trait]
+impl media::Speech for ResolvedVoiceSpeech {
+    async fn transcribe(&self, path: &Path) -> Result<String, String> {
+        let transcript = transcribe_file(
+            self.resolved.provider.as_ref(),
+            path,
+            &self.resolved.options,
+            &self.resolved.prep,
+            &self.ffmpeg,
+        )
+        .await
+        .map_err(|_| STT_CALL_FAILED.to_owned())?;
+        let text = transcript.text.trim().to_owned();
+        self.memo.record(path, &text);
+        Ok(text)
+    }
+}
+
+/// Resolve the one STT client for an admitted turn from the profile's
+/// current config and secrets (plan 07 S15, via S09d `resolve_stt`).
+///
+/// Resolution happens before the first upload and makes no provider
+/// call of its own except a pinned DeepInfra catalog lookup inside
+/// `resolve_stt`. Disabled STT refuses there before any key is read
+/// or any I/O happens, so a disabled profile spends zero provider
+/// calls. The error is returned for the caller's fixed-words log
+/// line; it names settings, never values, and is never shown to the
+/// chat or the model.
+pub async fn resolve_voice_speech(
+    home: &Path,
+    config: &Value,
+    secrets: &ProfileSecrets,
+) -> Result<ResolvedVoiceSpeech, String> {
+    let transport: Arc<dyn hermes_media::HttpTransport> =
+        Arc::new(hermes_media::ReqwestTransport::new());
+    let resolved = resolve_stt(home, config, Some(secrets), transport).await?;
+    Ok(ResolvedVoiceSpeech {
+        resolved: Arc::new(resolved),
+        ffmpeg: Ffmpeg::default(),
+        memo: Arc::new(VoiceMemo::new()),
+    })
+}
+
+/// Whether `event` carries an eligible voice or audio attachment.
+pub(crate) fn event_has_voice_audio(event: &Event) -> bool {
+    event
+        .files
+        .iter()
+        .any(|file| matches!(file.kind, FileKind::Voice | FileKind::Audio))
+}
+
+/// `stt.echo_transcripts` under the same truthiness `stt.enabled`
+/// uses (plan 07 S15): missing or null is true (the shipped
+/// default), strings are true only for 1/true/yes/on.
+pub fn voice_transcription_echo_enabled(config: &Value) -> bool {
+    let Some(stt) = config.get("stt").and_then(Value::as_object) else {
+        return true;
+    };
+    let value = stt
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("echo_transcripts"))
+        .map(|(_, value)| value);
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false)) => false,
+        Some(Value::String(text)) => {
+            matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// Echo one admitted event's memoized transcripts before its turn
+/// (plan 07 S15): one ledgered [`Part::Text`] send per clip to the
+/// event's original route, quoting the original message, as
+/// obligation `"{base_id}:voice-echo:{index}"` through the durable
+/// [`Outbox`], so a replay answers from the durable row and never
+/// echoes again. Blank, failed and disabled voices memoize nothing
+/// and therefore echo nothing. A refusal collapses to
+/// [`ECHO_FAILED`]; transcript text never appears in it.
+pub(crate) async fn echo_voice_transcripts(
+    out: &Outbox,
+    event: &Event,
+    base_id: &str,
+    memo: &VoiceMemo,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let anchor = event
+        .msg
+        .message_id
+        .clone()
+        .filter(|id| !id.trim().is_empty());
+    for (index, entry) in memo.transcripts().into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err("voice transcript echo stopped: the turn was cancelled".to_owned());
+        }
+        let obligation = format!("{base_id}:{VOICE_ECHO_SEGMENT}:{index}");
+        out.send(
+            event.msg.platform.as_str(),
+            &event.route,
+            &obligation,
+            anchor.clone(),
+            Part::Text(entry.transcript),
+        )
+        .await
+        .map_err(|_| ECHO_FAILED.to_owned())?;
+    }
+    Ok(())
+}
+
 /// The chats of one profile. One coordinator owns all these handles; every
 /// chat of the profile works on the same ones, and so does every clone.
 #[derive(Clone)]
@@ -475,16 +677,21 @@ mod tests {
     use async_trait::async_trait;
     use hermes_agent::CancellationToken;
     use hermes_gateway::{
-        AdapterCapabilities, AdapterError, AdapterRegistry, Event, InboundMessage, Kind,
-        MediaMessage, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+        AdapterCapabilities, AdapterError, AdapterRegistry, Download, Event, FileKind,
+        InboundMessage, Kind, MediaMessage, OutboundMessage, PlatformAdapter, ReceiptId,
+        RemoteFile, Route,
     };
     use hermes_store::messaging::Mailbox;
     use hermes_tools::text_to_speech::{
         MAX_SPEECH_ATTACHMENTS_PER_TURN, MAX_SPEECH_BYTES_PER_TURN, SpeechAttachment,
     };
 
-    use super::{BoundedSpeechOutbox, deliver_speech, strip_speech_directives};
+    use super::{
+        BoundedSpeechOutbox, VoiceMemo, deliver_speech, echo_voice_transcripts,
+        strip_speech_directives,
+    };
     use crate::delivery::Outbox;
+    use crate::messaging::media::{self, Speech};
 
     fn attachment(name: &str, bytes: Vec<u8>) -> SpeechAttachment {
         SpeechAttachment {
@@ -743,5 +950,299 @@ mod tests {
         );
         assert_eq!(wire.sent.lock().unwrap().len(), 2);
         assert!(foreign.take().is_empty(), "the refused list is discarded");
+    }
+
+    // ------------------------------------------------- inbound voice (S15)
+
+    /// Verified Ogg bytes a fake adapter hands back for a voice note.
+    const VOICE_OGG: &[u8] = b"OggS\x00\x02fake-opus-frame";
+
+    /// One echo a true adapter received: `(thread, chat, text, reply_to)`.
+    type EchoSeen = (Option<String>, String, String, Option<String>);
+
+    /// Fake adapter for admitted voice: counts bounded downloads through
+    /// the original adapter verb and records every text it is asked to
+    /// send (voice transcript echoes).
+    #[derive(Default)]
+    struct VoiceWire {
+        downloads: Mutex<Vec<String>>,
+        texts: Mutex<Vec<EchoSeen>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for VoiceWire {
+        fn platform(&self) -> &str {
+            "telegram"
+        }
+
+        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            Err(AdapterError::unsupported("telegram", "send"))
+        }
+
+        async fn send_to(
+            &self,
+            route: &Route,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            let mut texts = self.texts.lock().unwrap();
+            texts.push((
+                route.thread.clone(),
+                route.chat.clone(),
+                msg.text.clone(),
+                msg.reply_to.clone(),
+            ));
+            Ok(format!("t{}", texts.len()))
+        }
+
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                media_send: true,
+                voice_send: true,
+                ..AdapterCapabilities::text_only()
+            }
+        }
+
+        async fn download(&self, file: &RemoteFile, _max: usize) -> Result<Download, AdapterError> {
+            self.downloads.lock().unwrap().push(file.id.clone());
+            Ok(Download {
+                bytes: VOICE_OGG.to_vec(),
+                mime: "audio/ogg".to_owned(),
+            })
+        }
+    }
+
+    /// Fake speech-to-text over the same seam production uses: records
+    /// every transcription call and memoizes each nonblank success.
+    struct FakeVoiceSpeech {
+        memo: Arc<VoiceMemo>,
+        calls: Mutex<Vec<PathBuf>>,
+        result: Result<String, String>,
+    }
+
+    #[async_trait]
+    impl Speech for FakeVoiceSpeech {
+        async fn transcribe(&self, path: &std::path::Path) -> Result<String, String> {
+            self.calls.lock().unwrap().push(path.to_path_buf());
+            if let Ok(text) = &self.result
+                && !text.trim().is_empty()
+            {
+                self.memo.record(path, text);
+            }
+            self.result.clone()
+        }
+    }
+
+    fn voice_event(files: Vec<RemoteFile>) -> Event {
+        Event {
+            msg: InboundMessage {
+                platform: "telegram".to_owned(),
+                chat_id: "-8".to_owned(),
+                user_id: "42".to_owned(),
+                text: "please reply to this".to_owned(),
+                message_id: Some("m-1".to_owned()),
+                timestamp: 1_000.0,
+            },
+            route: Route {
+                chat: "-8".to_owned(),
+                kind: Kind::Thread,
+                thread: Some("9".to_owned()),
+                scope: None,
+            },
+            event_id: "e-voice".to_owned(),
+            files,
+            addressed: true,
+            callback: None,
+            bot: false,
+        }
+    }
+
+    fn voice_file() -> RemoteFile {
+        RemoteFile {
+            id: "voice-1".to_owned(),
+            kind: FileKind::Voice,
+            name: Some("note.ogg".to_owned()),
+            mime: Some("audio/ogg".to_owned()),
+            size: Some(VOICE_OGG.len() as u64),
+        }
+    }
+
+    /// Plan 07 S15: an admitted voice note referenced twice reaches the
+    /// prompt once — quoted transcript before the caption, over one
+    /// download and one transcription — and echoes once on the original
+    /// route. A replay of the echo sends nothing again.
+    #[tokio::test]
+    async fn admitted_voice_reaches_prompt_and_echo_once() {
+        let home = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let wire = Arc::new(VoiceWire::default());
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared(wire.clone()).unwrap();
+        let out = Outbox::new(Arc::new(registry), mailbox);
+        let memo = Arc::new(VoiceMemo::new());
+        let speech = FakeVoiceSpeech {
+            memo: Arc::clone(&memo),
+            calls: Mutex::new(Vec::new()),
+            result: Ok("hello".to_owned()),
+        };
+        let cancel = CancellationToken::new();
+
+        // The same authorized Ogg clip is referenced twice, with a caption.
+        let event = voice_event(vec![voice_file(), voice_file()]);
+        let (prompt, images) = media::prepare_with(
+            home.path(),
+            &event,
+            wire.as_ref(),
+            Some(&speech as &dyn Speech),
+        )
+        .await
+        .unwrap();
+        assert!(images.is_empty(), "{images:?}");
+        let quoted = prompt.find("\"hello\"").unwrap_or(usize::MAX);
+        let caption = prompt.find("please reply to this").unwrap_or(usize::MAX);
+        assert!(
+            quoted < caption,
+            "transcript quoted before caption: {prompt}"
+        );
+        assert!(prompt.contains("[User sent audio: "), "{prompt}");
+        assert!(
+            prompt.contains("cache/messaging"),
+            "owned cache path shown: {prompt}"
+        );
+        assert_eq!(
+            prompt.matches("please reply to this").count(),
+            1,
+            "caption exactly once: {prompt}"
+        );
+        assert_eq!(
+            prompt.matches("\"hello\"").count(),
+            1,
+            "transcript quoted once: {prompt}"
+        );
+        assert_eq!(
+            wire.downloads.lock().unwrap().as_slice(),
+            ["voice-1"],
+            "one bounded download for the twice-referenced clip"
+        );
+        assert_eq!(
+            speech.calls.lock().unwrap().len(),
+            1,
+            "one transcription upload"
+        );
+
+        echo_voice_transcripts(&out, &event, "urn:voice-turn-1", &memo, &cancel)
+            .await
+            .unwrap();
+        {
+            let texts = wire.texts.lock().unwrap();
+            assert_eq!(texts.len(), 1, "exactly one echo: {texts:?}");
+            assert_eq!(texts[0].2, "hello", "the echo carries the transcript");
+            assert_eq!(
+                texts[0].3.as_deref(),
+                Some("m-1"),
+                "the echo quotes the original message on its route"
+            );
+            assert_eq!(texts[0].1, "-8", "the echo goes to the original chat");
+            assert_eq!(
+                texts[0].0.as_deref(),
+                Some("9"),
+                "the echo goes to the original topic"
+            );
+        }
+
+        // A replay settles from the durable row: no new echo, download or
+        // transcription.
+        echo_voice_transcripts(&out, &event, "urn:voice-turn-1", &memo, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(wire.texts.lock().unwrap().len(), 1, "no duplicate echo");
+        assert_eq!(
+            wire.downloads.lock().unwrap().len(),
+            1,
+            "no new download on replay"
+        );
+        assert_eq!(
+            speech.calls.lock().unwrap().len(),
+            1,
+            "no new transcription on replay"
+        );
+    }
+
+    /// Plan 07 S15: a provider failure preserves the cached audio and the
+    /// caption behind a neutral note, echoes nothing, and never leaks the
+    /// provider's error text into the prompt.
+    #[tokio::test]
+    async fn voice_stt_failure_keeps_audio_and_caption() {
+        let home = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let wire = Arc::new(VoiceWire::default());
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared(wire.clone()).unwrap();
+        let out = Outbox::new(Arc::new(registry), mailbox);
+        let memo = Arc::new(VoiceMemo::new());
+        let speech = FakeVoiceSpeech {
+            memo: Arc::clone(&memo),
+            calls: Mutex::new(Vec::new()),
+            result: Err("vendor exploded vendor-secret-body".to_owned()),
+        };
+        let cancel = CancellationToken::new();
+
+        let event = voice_event(vec![voice_file()]);
+        let (prompt, images) = media::prepare_with(
+            home.path(),
+            &event,
+            wire.as_ref(),
+            Some(&speech as &dyn Speech),
+        )
+        .await
+        .unwrap();
+        assert!(images.is_empty(), "{images:?}");
+        assert!(
+            prompt.contains("[voice message could not be transcribed automatically; "),
+            "neutral failure note: {prompt}"
+        );
+        assert!(
+            prompt.contains("saved at "),
+            "marker names the cache file: {prompt}"
+        );
+        assert_eq!(
+            prompt.matches("please reply to this").count(),
+            1,
+            "caption preserved once: {prompt}"
+        );
+        assert!(
+            !prompt.contains("vendor-secret-body") && !prompt.contains("vendor exploded"),
+            "provider error text never reaches the prompt: {prompt}"
+        );
+        assert_eq!(
+            speech.calls.lock().unwrap().len(),
+            1,
+            "one attempted upload"
+        );
+        assert!(memo.transcripts().is_empty(), "no transcript memoized");
+
+        // The downloaded audio stays in the owned messaging cache.
+        let cached = prompt
+            .split("saved at ")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .map(str::trim)
+            .unwrap();
+        let bytes = std::fs::read(cached).unwrap();
+        assert!(
+            bytes.starts_with(b"OggS"),
+            "typed media reference kept on disk"
+        );
+
+        echo_voice_transcripts(&out, &event, "urn:voice-turn-2", &memo, &cancel)
+            .await
+            .unwrap();
+        assert!(
+            wire.texts.lock().unwrap().is_empty(),
+            "no echo on transcription failure"
+        );
     }
 }

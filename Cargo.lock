@@ -3280,6 +3280,7 @@ dependencies = [
  "hermes-kanban",
  "hermes-llm",
  "hermes-matrix",
+ "hermes-media",
  "hermes-observe",
  "hermes-platforms",
  "hermes-providers",

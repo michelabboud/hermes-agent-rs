@@ -52,7 +52,11 @@ use super::approvals::{PromptGate, Snapshot};
 use super::busy::{Child, Lease, Next, Outcome, Queued, SteerReceipts, Turn};
 use super::media;
 use super::stream::{Artifact, Artifacts, Finish, Preview, Pump, StreamConfig, is_silent};
-use super::{BoundedSpeechOutbox, ChatHandler, deliver_speech, strip_speech_directives};
+use super::{
+    BoundedSpeechOutbox, ChatHandler, deliver_speech, echo_voice_transcripts,
+    event_has_voice_audio, resolve_voice_speech, strip_speech_directives,
+    voice_transcription_echo_enabled,
+};
 use crate::chat_access::{DmRule, Policy, ReplyMode, Verdict, check};
 use crate::commands::Context;
 use crate::commands::jobs::{self, Job, Started};
@@ -704,8 +708,60 @@ impl ChatHandler {
             .bindings
             .get(&work.queued.event.msg.platform)
             .ok_or_else(|| "the platform is gone".to_owned())?;
-        let media = media::prepare(home, &work.queued.event, binding.adapter.as_ref());
-        let (prompt, images) = uncancelled(work.cancel, media).await??;
+        // Plan 07 S15: inside this claimed, re-admitted turn only,
+        // resolve one STT client from the profile's current secrets
+        // and config before the first download or upload. Disabled
+        // or unconfigured STT resolves to no integration (zero
+        // provider I/O) and preparation keeps the untranscribed
+        // audio marker; a platform without bounded download never
+        // reaches transcription. The resolution error is logged in
+        // fixed words only.
+        let prepared = async {
+            let speech = if event_has_voice_audio(&work.queued.event) {
+                match resolve_voice_speech(home, &fresh.config, &fresh.secrets).await {
+                    Ok(speech) => Some(speech),
+                    Err(_) => {
+                        log(
+                            "voice messages are not transcribed for this profile",
+                            "speech-to-text is unavailable",
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let prepared = media::prepare_with(
+                home,
+                &work.queued.event,
+                binding.adapter.as_ref(),
+                speech.as_ref().map(|s| s as &dyn media::Speech),
+            )
+            .await;
+            (prepared, speech)
+        };
+        let (prepared, voice_speech) = uncancelled(work.cancel, prepared).await?;
+        let (prompt, images) = prepared?;
+        // Echo each transcript before the turn runs, on the original
+        // route, when the profile asks for echoes. An echo refusal
+        // is logged and never fails the turn: caption and media
+        // marker are already in the prompt.
+        if let Some(speech) = &voice_speech
+            && voice_transcription_echo_enabled(&fresh.config)
+        {
+            let id = work.obligation(&binding.account);
+            if let Err(error) = echo_voice_transcripts(
+                &self.out,
+                &work.queued.event,
+                &id,
+                speech.memo(),
+                work.cancel,
+            )
+            .await
+            {
+                log("a voice transcript was not echoed", &error);
+            }
+        }
         let store = uncancelled(work.cancel, self.store.open(home)).await??;
 
         let started = Instant::now();
