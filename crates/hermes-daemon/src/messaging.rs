@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use hermes_agent::CancellationToken;
 use hermes_agent::turn_factory::ProcessEnvSnapshot;
 use hermes_agent::turn_factory::ProfileSecrets;
-use hermes_agent::turn_factory::speech::{ChatSpeech, ResolvedStt, resolve_stt};
+use hermes_agent::turn_factory::speech::{ChatSpeech, ResolvedStt, resolve_local_stt, resolve_stt};
 use hermes_gateway::{Event, FileKind, InboundMessage, MediaMessage, MediaSource};
 use hermes_media::ffmpeg::Ffmpeg;
 use hermes_media::stt_prepare::transcribe_file;
@@ -458,8 +458,18 @@ impl VoiceMemo {
 /// [`transcribe_file`]. Each nonblank transcript is memoized for the
 /// echo; provider failures collapse to [`STT_CALL_FAILED`], so no
 /// vendor body, credential or host path can reach a log or a prompt.
+///
+/// Plan 07 S18b adds the passive local fallback: when the resolved
+/// client is a cloud engine and an already-ready local engine exists
+/// (resolved, never installed or downloaded), a failed cloud attempt
+/// retries the same clip exactly once with that local engine. A local
+/// primary never falls back to cloud, and with no ready local the
+/// neutral failure stands unchanged.
 pub struct ResolvedVoiceSpeech {
     resolved: Arc<ResolvedStt>,
+    /// The already-ready local fallback for [`Self::transcribe`],
+    /// present only when the primary is cloud; `None` otherwise.
+    fallback: Option<Arc<ResolvedStt>>,
     ffmpeg: Ffmpeg,
     memo: Arc<VoiceMemo>,
 }
@@ -474,15 +484,33 @@ impl ResolvedVoiceSpeech {
 #[async_trait]
 impl media::Speech for ResolvedVoiceSpeech {
     async fn transcribe(&self, path: &Path) -> Result<String, String> {
-        let transcript = transcribe_file(
+        // One attempt with the resolved engine; only a cloud primary
+        // with a ready local fallback (plan 07 S18b) retries the same
+        // clip once locally. Cloud is never tried after a local
+        // failure, and no second cloud request is ever made.
+        let attempt = transcribe_file(
             self.resolved.provider.as_ref(),
             path,
             &self.resolved.options,
             &self.resolved.prep,
             &self.ffmpeg,
         )
-        .await
-        .map_err(|_| STT_CALL_FAILED.to_owned())?;
+        .await;
+        let transcript = match attempt {
+            Ok(transcript) => Ok(transcript),
+            Err(_) => match &self.fallback {
+                Some(fallback) => transcribe_file(
+                    fallback.provider.as_ref(),
+                    path,
+                    &fallback.options,
+                    &fallback.prep,
+                    &self.ffmpeg,
+                )
+                .await
+                .map_err(|_| STT_CALL_FAILED.to_owned()),
+                None => Err(STT_CALL_FAILED.to_owned()),
+            },
+        }?;
         let text = transcript.text.trim().to_owned();
         self.memo.record(path, &text);
         Ok(text)
@@ -499,6 +527,12 @@ impl media::Speech for ResolvedVoiceSpeech {
 /// calls. The error is returned for the caller's fixed-words log
 /// line; it names settings, never values, and is never shown to the
 /// chat or the model.
+///
+/// Plan 07 S18b passive fallback: when the resolved client is cloud
+/// (`prep.cloud`), an already-ready local engine — if one resolves
+/// passively right now — is attached as the one-shot fallback. Nothing
+/// is installed or downloaded to become ready, and a local primary
+/// never gains a cloud fallback.
 pub async fn resolve_voice_speech(
     home: &Path,
     config: &Value,
@@ -507,8 +541,19 @@ pub async fn resolve_voice_speech(
     let transport: Arc<dyn hermes_media::HttpTransport> =
         Arc::new(hermes_media::ReqwestTransport::new());
     let resolved = resolve_stt(home, config, Some(secrets), transport).await?;
+    let fallback = if resolved.prep.cloud {
+        match resolve_local_stt(home, config, Some(secrets)) {
+            Ok(Some(local)) if local.provider.name() != resolved.provider.name() => {
+                Some(Arc::new(local))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     Ok(ResolvedVoiceSpeech {
         resolved: Arc::new(resolved),
+        fallback,
         ffmpeg: Ffmpeg::default(),
         memo: Arc::new(VoiceMemo::new()),
     })
@@ -1566,6 +1611,169 @@ mod tests {
             wire.texts.lock().unwrap().is_empty(),
             "no echo on transcription failure"
         );
+    }
+
+    // ------------------------------------ passive local fallback (S18b)
+
+    /// Counting fake STT provider: records every call, then answers
+    /// with the canned result. No transport, no network.
+    struct CountingStt {
+        name: &'static str,
+        calls: Arc<Mutex<usize>>,
+        answer: Result<String, String>,
+    }
+
+    #[async_trait]
+    impl hermes_media::SttProvider for CountingStt {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        async fn transcribe(
+            &self,
+            _audio: &hermes_media::AudioUpload,
+            _opts: &hermes_media::SttOptions,
+        ) -> hermes_media::Result<hermes_media::Transcript> {
+            *self.calls.lock().unwrap() += 1;
+            match &self.answer {
+                Ok(text) => Ok(hermes_media::Transcript {
+                    text: text.clone(),
+                    language: None,
+                    provider: self.name.to_owned(),
+                    model: String::new(),
+                }),
+                Err(detail) => Err(hermes_media::MediaError::Transport {
+                    provider: self.name.to_owned(),
+                    detail: detail.clone(),
+                }),
+            }
+        }
+    }
+
+    /// Plan 07 S18b: a failed cloud transcription retries the same
+    /// clip once with an already-ready local provider — transcript
+    /// memoized once, cloud never asked a second time. With no ready
+    /// local the neutral failure stands after one attempt; a failed
+    /// local selection never falls through to cloud; disabled STT
+    /// refuses at resolution before any provider is touched.
+    #[tokio::test]
+    async fn failed_cloud_uses_local_once_only_if_already_available() {
+        use hermes_agent::turn_factory::speech::ResolvedStt;
+        use hermes_media::stt_prepare::SttPrepOptions;
+
+        let home = tempfile::tempdir().unwrap();
+        let clip = home.path().join("clip.ogg");
+        std::fs::write(&clip, VOICE_OGG).unwrap();
+
+        // Cloud fails once; the ready local answers. No second cloud
+        // request, exactly one local attempt, one memoized transcript.
+        let cloud_calls = Arc::new(Mutex::new(0));
+        let local_calls = Arc::new(Mutex::new(0));
+        let cloud = ResolvedStt {
+            provider: Arc::new(CountingStt {
+                name: "groq",
+                calls: Arc::clone(&cloud_calls),
+                answer: Err("vendor exploded".to_owned()),
+            }),
+            options: hermes_media::SttOptions::default(),
+            prep: SttPrepOptions {
+                cloud: true,
+                trim_silence: false,
+                ..SttPrepOptions::default()
+            },
+        };
+        let local = ResolvedStt {
+            provider: Arc::new(CountingStt {
+                name: "local_command",
+                calls: Arc::clone(&local_calls),
+                answer: Ok("local fallback transcript".to_owned()),
+            }),
+            options: hermes_media::SttOptions::default(),
+            prep: SttPrepOptions {
+                cloud: false,
+                ..SttPrepOptions::default()
+            },
+        };
+        let speech = super::ResolvedVoiceSpeech {
+            resolved: Arc::new(cloud),
+            fallback: Some(Arc::new(local)),
+            ffmpeg: hermes_media::ffmpeg::Ffmpeg::default(),
+            memo: Arc::new(VoiceMemo::new()),
+        };
+        let text = speech.transcribe(&clip).await.unwrap();
+        assert_eq!(text, "local fallback transcript");
+        assert_eq!(
+            *cloud_calls.lock().unwrap(),
+            1,
+            "cloud tried once, never retried after the local fallback"
+        );
+        assert_eq!(
+            *local_calls.lock().unwrap(),
+            1,
+            "the already-ready local was tried once"
+        );
+        assert_eq!(
+            speech.memo().transcripts().len(),
+            1,
+            "one memoized transcript"
+        );
+        assert_eq!(
+            speech.memo().transcripts()[0].transcript,
+            "local fallback transcript"
+        );
+        // The echo stays single: recording the same clip again (the
+        // memo's own dedup) adds nothing.
+        speech.memo().record(&clip, "local fallback transcript");
+        assert_eq!(speech.memo().transcripts().len(), 1, "no duplicate echo");
+
+        // No ready local: one failed attempt, then the neutral failure
+        // words, with nothing memoized.
+        let lone_calls = Arc::new(Mutex::new(0));
+        let speech = super::ResolvedVoiceSpeech {
+            resolved: Arc::new(ResolvedStt {
+                provider: Arc::new(CountingStt {
+                    name: "local_command",
+                    calls: Arc::clone(&lone_calls),
+                    answer: Err("vendor exploded".to_owned()),
+                }),
+                options: hermes_media::SttOptions::default(),
+                prep: SttPrepOptions {
+                    cloud: false,
+                    ..SttPrepOptions::default()
+                },
+            }),
+            fallback: None,
+            ffmpeg: hermes_media::ffmpeg::Ffmpeg::default(),
+            memo: Arc::new(VoiceMemo::new()),
+        };
+        let error = speech.transcribe(&clip).await.unwrap_err();
+        assert_eq!(error, "transcription failed");
+        assert_eq!(
+            *lone_calls.lock().unwrap(),
+            1,
+            "one local attempt; cloud never follows a local selection"
+        );
+        assert!(speech.memo().transcripts().is_empty());
+
+        // Disabled STT refuses at resolution before either provider
+        // could be touched.
+        let home = tempfile::tempdir().unwrap();
+        let disabled = super::resolve_voice_speech(
+            home.path(),
+            &serde_json::json!({"stt": {"enabled": false}}),
+            &hermes_agent::turn_factory::ProfileSecrets::default(),
+        )
+        .await;
+        match disabled {
+            Ok(_) => panic!("disabled STT must refuse resolution"),
+            Err(message) => assert!(message.contains("disabled"), "{message}"),
+        }
+        assert_eq!(
+            *cloud_calls.lock().unwrap(),
+            1,
+            "disabled resolution called nothing"
+        );
+        assert_eq!(*local_calls.lock().unwrap(), 1);
     }
 
     // --------------------------------------------- automatic voice (S15b)

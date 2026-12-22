@@ -33,6 +33,14 @@
 //! anything unknown) are refused by name rather than redirected to
 //! another engine.
 //!
+//! [`resolve_local_stt`] (plan 07 S18b) resolves an already-installed
+//! local STT engine — the feature-gated Whisper model when present,
+//! the reserved `local_command`, then a configured named command —
+//! and [`resolve_stt`] prefers it on implicit selection only. Local
+//! engines are never installed or downloaded, and an explicit local
+//! selection that is not ready refuses by name instead of uploading
+//! audio to a cloud vendor.
+//!
 //! Errors name the missing key or the offending setting and never carry
 //! a key or URL value. [`SpeechRoute`] deliberately derives neither
 //! `Debug` nor `Serialize`, so a key cannot reach a log by formatting.
@@ -46,12 +54,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use hermes_media::ffmpeg::Ffmpeg;
 use hermes_media::speech_command::{
-    COMMAND_TTS_DEFAULT_TIMEOUT, CommandTts, CommandTtsOptions, DEFAULT_COMMAND_TTS_FORMAT,
-    DEFAULT_EDGE_PYTHON, DEFAULT_EDGE_VOICE, DEFAULT_KITTENTTS_MODEL, DEFAULT_KITTENTTS_VOICE,
-    DEFAULT_NEUTTS_DEVICE, DEFAULT_NEUTTS_MODEL, EdgeTts, LocalNeuralTts,
+    COMMAND_STT_DEFAULT_TIMEOUT, COMMAND_TTS_DEFAULT_TIMEOUT, CommandStt, CommandSttOptions,
+    CommandTts, CommandTtsOptions, DEFAULT_COMMAND_TTS_FORMAT, DEFAULT_EDGE_PYTHON,
+    DEFAULT_EDGE_VOICE, DEFAULT_KITTENTTS_MODEL, DEFAULT_KITTENTTS_VOICE, DEFAULT_NEUTTS_DEVICE,
+    DEFAULT_NEUTTS_MODEL, EdgeTts, LocalNeuralTts,
 };
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
+#[cfg(feature = "local-stt")]
+use hermes_media::speech_wav::LocalFileStt;
+#[cfg(feature = "local-stt")]
+use hermes_media::stt::WhisperLocalStt;
 use hermes_media::stt::{HttpSttClient, OpenAiSttDialect, RestSttDialect, SttOptions, SttProvider};
 use hermes_media::stt_prepare::SttPrepOptions;
 use hermes_media::transport::{HttpBody, HttpRequest, HttpTransport, auth_header, join_url};
@@ -1472,6 +1486,56 @@ pub const STT_OPENAI_DEFAULT_MAX_RETRIES: u8 = 1;
 /// Profile secret supplying the last-resort language hint (S01).
 const STT_LANGUAGE_ENV: &str = "HERMES_LOCAL_STT_LANGUAGE";
 
+/// Profile secret naming the one executable of the reserved
+/// `local_command` provider (plan 07 S18b), when `stt.local.command`
+/// carries no argv list. One program only: the input and output paths
+/// are its two arguments and no shell expansion ever applies.
+const STT_LOCAL_COMMAND_ENV: &str = "HERMES_LOCAL_STT_COMMAND";
+
+/// STT provider names with a built-in meaning (plan 07 S18b, the STT
+/// analog of [`BUILTIN_TTS_NAMES`]). A `stt.providers.<name>` command
+/// provider may not shadow any of them: the resolver's literal cloud,
+/// `nous`, `local` and `local_command` arms always win, and the
+/// implicit local scan skips these names.
+const BUILTIN_STT_NAMES: [&str; 9] = [
+    "groq",
+    "openai",
+    "mistral",
+    "xai",
+    "elevenlabs",
+    "deepinfra",
+    "nous",
+    "local",
+    "local_command",
+];
+
+/// Whisper model names accepted for `stt.local.model` without an
+/// explicit path (plan 07 S18b; the same catalog the config
+/// migrations recognize). Anything else must be an explicit operator
+/// path (`stt.local.model_path` or a path-like model value).
+#[cfg(feature = "local-stt")]
+const KNOWN_LOCAL_WHISPER_MODELS: [&str; 19] = [
+    "tiny.en",
+    "tiny",
+    "base.en",
+    "base",
+    "small.en",
+    "small",
+    "medium.en",
+    "medium",
+    "large-v1",
+    "large-v2",
+    "large-v3",
+    "large",
+    "distil-large-v2",
+    "distil-medium.en",
+    "distil-small.en",
+    "distil-large-v3",
+    "distil-large-v3.5",
+    "large-v3-turbo",
+    "turbo",
+];
+
 /// Task defaults per vendor (plan 07 S07/S08, mirroring the private
 /// dialect defaults in `hermes_media::stt`). Kept here because
 /// [`SttOptions::model`] must carry the final id, not a blank.
@@ -1557,9 +1621,18 @@ const STT_AUTODETECT: [SttCandidate; 6] = [
 ///    else, so no key is read and no HTTP call is made.
 /// 2. An explicit `stt.provider` (trimmed, lowercased) is the only engine
 ///    tried: a missing key, a malformed endpoint or an unknown name is
-///    that provider's error, never another vendor's client.
-/// 3. With no provider configured, the first usable candidate of Groq,
-///    OpenAI, Mistral, xAI, ElevenLabs, DeepInfra wins. A candidate is
+///    that provider's error, never another vendor's client. The local
+///    names are exact too: `local` is the Whisper model engine,
+///    `local_command` the reserved command, and any other name a
+///    configured `stt.providers.<name>` command — an unavailable or
+///    malformed explicit local selection names its setting and never
+///    uploads audio to a cloud vendor instead.
+/// 3. With no provider configured, a ready local engine wins first
+///    ([`resolve_local_stt`]: Whisper model, then `local_command`,
+///    then a configured named command); a malformed local command
+///    configuration fails closed there. Otherwise the first usable
+///    candidate of Groq, OpenAI, Mistral, xAI, ElevenLabs, DeepInfra
+///    wins. A candidate is
 ///    usable when its key is present, or (OpenAI only) when the operator
 ///    points it at a keyless local server. A candidate whose endpoint the
 ///    operator configured is validated first, and a malformed one fails
@@ -1590,12 +1663,54 @@ pub async fn resolve_stt(
     if !speech.stt_enabled() {
         return Err(STT_DISABLED.to_owned());
     }
-    let prep = stt_prep_options(config, secrets)?;
     if let Some(selected) = speech.stt_provider() {
         let name = selected.trim().to_ascii_lowercase();
-        let route = resolve_speech_route(SpeechKind::Stt, &name, config, secrets)?;
-        return build_stt(home, config, secrets, transport, route, prep).await;
+        return match name.as_str() {
+            "local" => match resolve_whisper_local(home, config, secrets)? {
+                Some(resolved) => Ok(resolved),
+                None => Err(local_unavailable_message()),
+            },
+            "local_command" => match resolve_local_command(home, config, secrets)? {
+                Some(resolved) => Ok(resolved),
+                None => Err("STT provider 'local_command' is not available: configure \
+                     stt.local.command as an argv list or set \
+                     HERMES_LOCAL_STT_COMMAND to one installed executable program \
+                     (local command programs are never installed automatically)"
+                    .to_owned()),
+            },
+            // Built-in cloud names (and the managed `nous` refusal) keep
+            // their exact route handling; they win over any same-named
+            // entry under stt.providers.
+            "groq" | "openai" | "mistral" | "xai" | "elevenlabs" | "deepinfra" | "nous" => {
+                let prep = stt_prep_options(config, secrets, true)?;
+                let route = resolve_speech_route(SpeechKind::Stt, &name, config, secrets)?;
+                build_stt(home, config, secrets, transport, route, prep).await
+            }
+            // Any other name may be an operator command provider. A
+            // configured-but-unavailable command is that provider's
+            // error, never a cloud fallthrough; an unconfigured name
+            // keeps the plain not-available refusal.
+            _ => {
+                if stt_providers_section(config, &name).is_none() {
+                    return Err(format!("STT provider '{name}' is not available"));
+                }
+                match resolve_named_command_stt(home, config, secrets, &name)? {
+                    Some(resolved) => Ok(resolved),
+                    None => Err(format!(
+                        "STT provider '{name}' is not available: the command program \
+                         configured at stt.providers.{name}.command was not found; \
+                         install the program or fix stt.providers.{name}.command"
+                    )),
+                }
+            }
+        };
     }
+    // Implicit selection only: a ready local engine (already
+    // installed, never downloaded) beats every cloud candidate.
+    if let Some(local) = resolve_local_stt(home, config, secrets)? {
+        return Ok(local);
+    }
+    let prep = stt_prep_options(config, secrets, true)?;
     for candidate in &STT_AUTODETECT {
         let section = speech.section("stt", candidate.name);
         let has_key = if candidate.name == "openai" {
@@ -1636,6 +1751,444 @@ pub async fn resolve_stt(
     Err(no_stt_provider())
 }
 
+/// Resolve an already-installed local STT engine for the active
+/// profile (plan 07 S18b), without ever installing or downloading
+/// anything.
+///
+/// Preference order: the Whisper model engine when this build has
+/// the native `local-stt` feature and the model file is present; then
+/// the reserved `local_command` (the `stt.local.command` argv list, or
+/// the single executable named by `HERMES_LOCAL_STT_COMMAND`); then
+/// the first ready `stt.providers.<name>` command provider. `Ok(None)`
+/// means nothing local is ready — a missing model file, a missing
+/// command program, or no local configuration at all — so implicit
+/// selection falls through to cloud. A malformed local configuration
+/// (a shell-string command, a bad format or placeholder, an unknown
+/// bare model name) is an `Err` naming its setting, so resolution
+/// fails closed instead of uploading audio to a cloud vendor the
+/// operator's local setup was meant to replace. Every engine returned
+/// here carries `prep.cloud == false`: no cloud trim, transcode or
+/// chunk split applies to it.
+pub fn resolve_local_stt(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<Option<ResolvedStt>, String> {
+    if let Some(resolved) = resolve_whisper_local(home, config, secrets)? {
+        return Ok(Some(resolved));
+    }
+    if let Some(resolved) = resolve_local_command(home, config, secrets)? {
+        return Ok(Some(resolved));
+    }
+    for name in named_command_stt_names(config) {
+        if let Some(resolved) = resolve_named_command_stt(home, config, secrets, &name)? {
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
+/// How an unavailable explicit `local` selection explains itself
+/// (plan 07 S18b): the model settings to fix, with the feature note
+/// in builds without native Whisper support. Never a download hint.
+fn local_unavailable_message() -> String {
+    #[cfg(feature = "local-stt")]
+    {
+        "STT provider 'local' is not available: no local Whisper model is \
+         installed; place ggml-<model>.bin under cache/whisper \
+         (stt.local.model, default base) or set stt.local.model_path to an \
+         installed GGML model file (models are never downloaded automatically)"
+            .to_owned()
+    }
+    #[cfg(not(feature = "local-stt"))]
+    {
+        "STT provider 'local' is not available: this build has no native \
+         Whisper support enabled, so no local model can run here; in a \
+         build with the local-stt feature, place ggml-<model>.bin under \
+         cache/whisper (stt.local.model, default base) or set \
+         stt.local.model_path (models are never downloaded automatically), \
+         or choose local_command or a named command provider with \
+         stt.provider"
+            .to_owned()
+    }
+}
+
+/// The Whisper model engine (plan 07 S18b) when this build carries
+/// the native `local-stt` feature and the model file is present:
+/// `stt.local.model` (default `base`) names a known Whisper model
+/// under `cache/whisper/ggml-<model>.bin`, or an explicit operator
+/// path; `stt.local.model_path` always wins as the explicit path.
+/// The prompt is `stt.local.initial_prompt`. A missing file is
+/// `Ok(None)` (not ready), never a download.
+#[cfg(feature = "local-stt")]
+fn resolve_whisper_local(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<Option<ResolvedStt>, String> {
+    let speech = SpeechConfig::new(config);
+    let section = speech.section("stt", "local");
+    let model = config_string(section, "stt", "local", "model", secrets)?
+        .unwrap_or_else(|| "base".to_owned());
+    let configured_path = config_string(section, "stt", "local", "model_path", secrets)?;
+    let (model_label, path) = if let Some(configured) = configured_path {
+        (model, profile_path(home, &configured))
+    } else if let Some(known) = known_whisper_model(&model) {
+        (
+            known.to_owned(),
+            home.join("cache")
+                .join("whisper")
+                .join(format!("ggml-{known}.bin")),
+        )
+    } else if is_explicit_model_path(&model) {
+        let path = profile_path(home, &model);
+        (model, path)
+    } else {
+        return Err(format!(
+            "stt.local.model is not a known Whisper model ({}) or an explicit \
+             model path; set stt.local.model_path to an installed GGML model file",
+            KNOWN_LOCAL_WHISPER_MODELS.join(", ")
+        ));
+    };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let prep = stt_prep_options(config, secrets, false)?;
+    let language_hint = secret_nonempty(secrets, STT_LANGUAGE_ENV);
+    let options = SttOptions {
+        model: Some(model_label),
+        language: speech.stt_language("local", language_hint.as_deref()),
+        prompt: config_string(section, "stt", "local", "initial_prompt", secrets)?,
+    };
+    let engine = WhisperLocalStt::new("local", &path)
+        .map_err(|e| format!("STT provider 'local' setup failed: {e}"))?;
+    let provider = LocalFileStt::new(Arc::new(engine), Ffmpeg::default());
+    Ok(Some(ResolvedStt {
+        provider: Arc::new(provider),
+        options,
+        prep,
+    }))
+}
+
+/// Without the native `local-stt` feature the Whisper engine is never
+/// ready in this build (plan 07 S18b): the default build stays
+/// native-off and only command/cloud engines resolve.
+#[cfg(not(feature = "local-stt"))]
+fn resolve_whisper_local(
+    _home: &Path,
+    _config: &Value,
+    _secrets: Option<&ProfileSecrets>,
+) -> Result<Option<ResolvedStt>, String> {
+    Ok(None)
+}
+
+/// The canonical known-model name for `model` (case-insensitive), or
+/// `None` when it is not in [`KNOWN_LOCAL_WHISPER_MODELS`].
+#[cfg(feature = "local-stt")]
+fn known_whisper_model(model: &str) -> Option<&'static str> {
+    KNOWN_LOCAL_WHISPER_MODELS
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(model.trim()))
+        .copied()
+}
+
+/// Whether a model value reads as an explicit operator path (a
+/// separator or a `.bin` suffix) rather than a bare model name.
+#[cfg(feature = "local-stt")]
+fn is_explicit_model_path(model: &str) -> bool {
+    let model = model.trim();
+    model.contains('/') || model.contains('\\') || model.to_ascii_lowercase().ends_with(".bin")
+}
+
+/// The reserved `local_command` engine (plan 07 S18b) when ready:
+/// the `stt.local.command` argv list with its sibling settings, else
+/// the single executable named by `HERMES_LOCAL_STT_COMMAND` receiving
+/// `{input_path}` and `{output_path}` arguments. A shell-string
+/// program in either source is refused by name — never expanded,
+/// never rewritten. `Ok(None)` means no command is configured or its
+/// program is not installed.
+fn resolve_local_command(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<Option<ResolvedStt>, String> {
+    let section = SpeechConfig::new(config).section("stt", "local");
+    if section.get("command").is_some_and(|value| !value.is_null()) {
+        return command_stt_from_section(
+            "local_command",
+            section,
+            "stt.local",
+            config,
+            secrets,
+            home,
+        );
+    }
+    let Some(executable) = secret_nonempty(secrets, STT_LOCAL_COMMAND_ENV) else {
+        return Ok(None);
+    };
+    if executable
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "{STT_LOCAL_COMMAND_ENV} must name one executable program; shell \
+             command strings are refused and never expanded (set \
+             stt.local.command to an argv list instead)"
+        ));
+    }
+    let argv = vec![
+        executable,
+        "{input_path}".to_owned(),
+        "{output_path}".to_owned(),
+    ];
+    let options = CommandSttOptions {
+        language: secret_nonempty(secrets, STT_LANGUAGE_ENV).unwrap_or_default(),
+        ..CommandSttOptions::default()
+    };
+    let language = nonblank(options.language.clone());
+    command_stt_from_argv(
+        "local_command",
+        argv,
+        &options,
+        None,
+        language,
+        config,
+        secrets,
+        home,
+    )
+}
+
+/// One named command provider (plan 07 S18b) from
+/// `stt.providers.<name>`: `type` must be `command`. `Ok(None)` means
+/// the section is absent or its program is not installed; malformed
+/// sections are named errors.
+fn resolve_named_command_stt(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    name: &str,
+) -> Result<Option<ResolvedStt>, String> {
+    let Some(section) = stt_providers_section(config, name) else {
+        return Ok(None);
+    };
+    let kind = raw_config_string(section, "type").to_ascii_lowercase();
+    if kind != "command" {
+        return Err(format!(
+            "stt.providers.{name}.type must be 'command' to use a command STT provider"
+        ));
+    }
+    command_stt_from_section(
+        name,
+        section,
+        &format!("stt.providers.{name}"),
+        config,
+        secrets,
+        home,
+    )
+}
+
+/// Build one command STT engine from its configuration section: the
+/// argv `command` list (a shell scalar is refused by name) plus the
+/// S18a settings (`format`, `timeout`, `language`, `normalize`,
+/// `env`, `model`). `Ok(None)` when the program is not installed.
+fn command_stt_from_section(
+    name: &str,
+    section: &Value,
+    setting: &str,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    home: &Path,
+) -> Result<Option<ResolvedStt>, String> {
+    let argv: Vec<String> = match section.get("command") {
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .ok_or_else(|| format!("{setting}.command: speech command must be an argv list"))?,
+        _ => {
+            return Err(format!(
+                "{setting}.command: speech command must be an argv list \
+                 [program, args...]; shell command strings are refused and \
+                 never auto-rewritten (migrate the setting to an argv list)"
+            ));
+        }
+    };
+    let options = command_stt_options(section, setting, config, secrets)?;
+    let model = nonblank(raw_config_string(section, "model"));
+    let language = nonblank(options.language.clone());
+    command_stt_from_argv(name, argv, &options, model, language, config, secrets, home)
+}
+
+/// S18a settings for one command STT section. Language precedence:
+/// the section's `language`, then global `stt.language`, then the
+/// `HERMES_LOCAL_STT_LANGUAGE` profile secret; blank leaves the
+/// client default (`en`). Invalid timeouts take the 300 s default,
+/// like the command TTS resolver.
+fn command_stt_options(
+    section: &Value,
+    setting: &str,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+) -> Result<CommandSttOptions, String> {
+    let format = {
+        let configured = raw_config_string(section, "format");
+        if configured.is_empty() {
+            hermes_media::speech_command::DEFAULT_COMMAND_STT_FORMAT.to_owned()
+        } else {
+            configured
+        }
+    };
+    let timeout = config_number(section, "timeout")
+        .filter(|value| *value > 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .unwrap_or(COMMAND_STT_DEFAULT_TIMEOUT);
+    let global_language = config
+        .get("stt")
+        .and_then(|stt| stt.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+        .map(str::to_owned);
+    let language = nonblank(raw_config_string(section, "language"))
+        .or(global_language)
+        .or_else(|| secret_nonempty(secrets, STT_LANGUAGE_ENV))
+        .unwrap_or_default();
+    let env = match section.get("env") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(entries)) => {
+            let mut env = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let Some(value) = value.as_str() else {
+                    return Err(format!("{setting}.env.{key} must be a string"));
+                };
+                env.push((key.clone().into(), value.to_owned().into()));
+            }
+            env
+        }
+        Some(_) => return Err(format!("{setting}.env must be an object of strings")),
+    };
+    Ok(CommandSttOptions {
+        format,
+        timeout,
+        language,
+        normalize: config_bool(section, "normalize").unwrap_or(false),
+        env,
+    })
+}
+
+/// Construct one command STT client and keep it only when its program
+/// is installed (ready): construction validates the argv syntax and
+/// placeholders, the readiness check then gates on the executable.
+/// The resolved engine always carries `prep.cloud == false`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one command STT construction from a parsed section"
+)]
+fn command_stt_from_argv(
+    name: &str,
+    argv: Vec<String>,
+    options: &CommandSttOptions,
+    model: Option<String>,
+    language: Option<String>,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    home: &Path,
+) -> Result<Option<ResolvedStt>, String> {
+    let program = argv.first().cloned().unwrap_or_default();
+    let client = CommandStt::new(name.to_owned(), argv, options.clone(), Ffmpeg::default())
+        .map_err(|e| format!("STT provider '{name}' setup failed: {e}"))?;
+    if !command_program_ready(home, &program, secrets) {
+        return Ok(None);
+    }
+    let prep = stt_prep_options(config, secrets, false)?;
+    Ok(Some(ResolvedStt {
+        provider: Arc::new(client),
+        options: SttOptions {
+            model,
+            language,
+            prompt: None,
+        },
+        prep,
+    }))
+}
+
+/// Whether a command program is installed and runnable: a path-like
+/// program must be an executable file (absolute, or relative to the
+/// profile `home` / the working directory); a bare name must resolve
+/// on `PATH` (the profile snapshot's `PATH` first, then the process
+/// `PATH` the runner inherits). Existence only — nothing is spawned.
+fn command_program_ready(home: &Path, program: &str, secrets: Option<&ProfileSecrets>) -> bool {
+    let program = program.trim();
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') || program.contains('\\') {
+        let candidate = profile_path(home, program);
+        return executable_file(&candidate) || executable_file(Path::new(program));
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = secret_nonempty(secrets, "PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    dirs.iter().any(|dir| executable_file(&dir.join(program)))
+}
+
+/// Whether `path` is a regular file an operator could execute.
+fn executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = true;
+    executable
+}
+
+/// Configured `stt.providers.<name>` command provider names for the
+/// implicit local scan, in configuration order, with built-in names
+/// (which a command provider may not shadow) and blanks removed.
+fn named_command_stt_names(config: &Value) -> Vec<String> {
+    let providers = SpeechConfig::new(config).section("stt", "providers");
+    let Some(providers) = providers.as_object() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for key in providers.keys() {
+        let name = key.trim().to_ascii_lowercase();
+        if name.is_empty() || BUILTIN_STT_NAMES.contains(&name.as_str()) || names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+    }
+    names
+}
+
+/// The `stt.providers.<name>` object (exact key, then a trimmed
+/// case-insensitive match), when it is an object.
+fn stt_providers_section<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
+    let providers = SpeechConfig::new(config).section("stt", "providers");
+    let providers = providers.as_object()?;
+    providers
+        .get(name)
+        .or_else(|| {
+            providers
+                .iter()
+                .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        })
+        .filter(|section| section.is_object())
+}
+
 /// Upstream's no-provider message, naming every key setting that would
 /// make a candidate usable. Never carries a value.
 fn no_stt_provider() -> String {
@@ -1645,7 +2198,9 @@ fn no_stt_provider() -> String {
         .collect();
     format!(
         "No STT provider available. Set {} in the active profile, point \
-         stt.openai.base_url at a local OpenAI-compatible server, or choose an engine \
+         stt.openai.base_url at a local OpenAI-compatible server, configure a \
+         local engine (stt.local.model_path, stt.local.command, or an \
+         stt.providers.<name> command of type command), or choose an engine \
          with stt.provider.",
         keys.join(", ")
     )
@@ -1837,9 +2392,14 @@ fn stt_openai_max_retries(section: &Value) -> u8 {
 /// `_keep_ms` (invalid values take the defaults: a threshold must be at
 /// most 0 dBFS) and the S06c decoder from `stt.silk.decoder`, which must
 /// be an absolute path. Operator config only; no chat input reaches it.
+/// `cloud` is false for every local or configured command engine
+/// (plan 07 S18b follow-up; `local`/`local_command` take the local
+/// preparation branch by name in `stt_prepare` regardless) and true
+/// for the cloud autodetect/explicit engines.
 fn stt_prep_options(
     config: &Value,
     secrets: Option<&ProfileSecrets>,
+    cloud: bool,
 ) -> Result<SttPrepOptions, String> {
     let defaults = SttPrepOptions::default();
     let stt = config
@@ -1866,7 +2426,7 @@ fn stt_prep_options(
         threshold_db,
         keep_ms: config_u32(stt, "cloud_trim_keep_ms").unwrap_or(defaults.keep_ms),
         silk_decoder,
-        cloud: defaults.cloud,
+        cloud,
     })
 }
 
@@ -2099,8 +2659,8 @@ mod tests {
     use super::{
         ChatSpeech, NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedStt, ResolvedTts,
         SpeechKind, SpeechRoute, deepinfra_speech_model, deepinfra_speech_model_within,
-        no_deepinfra_model, resolve_speech_route, resolve_stt, resolve_tts, tts_tool_config,
-        tts_tool_config_with_chat_speech,
+        no_deepinfra_model, resolve_local_stt, resolve_speech_route, resolve_stt, resolve_tts,
+        tts_tool_config, tts_tool_config_with_chat_speech,
     };
 
     /// One injected profile snapshot; nothing here reads the process env.
@@ -3518,19 +4078,31 @@ mod tests {
             assert!(transport.captured().is_empty(), "{selection}: no HTTP");
         }
 
-        // Explicit unregistered names identify the chosen value; local
-        // engines are honest refusals until they exist; nous never
-        // borrows a direct key.
-        for (selection, name) in [
-            ("WhisperX", "whisperx"),
-            ("local", "local"),
-            ("local_command", "local_command"),
-            ("gemini", "gemini"),
-        ] {
+        // Explicit unregistered names identify the chosen value; nous
+        // never borrows a direct key.
+        for (selection, name) in [("WhisperX", "whisperx"), ("gemini", "gemini")] {
             let config = json!({"stt": {"provider": selection}});
             let transport = Arc::new(CatalogTransport::answering(Vec::new()));
             let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
             assert_eq!(message, format!("STT provider '{name}' is not available"));
+        }
+
+        // Explicit local names with nothing installed are named
+        // how-to-configure errors (plan 07 S18b), never a fallthrough
+        // to the usable Groq key.
+        for (selection, setting) in [
+            ("local", "stt.local.model_path"),
+            ("local_command", "stt.local.command"),
+        ] {
+            let config = json!({"stt": {"provider": selection}});
+            let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+            let message = resolve_stt_err(home.path(), &config, &groq_only, &transport).await;
+            assert!(
+                message.contains(&format!("STT provider '{selection}' is not available")),
+                "{message}"
+            );
+            assert!(message.contains(setting), "{message}");
+            assert!(transport.captured().is_empty(), "{selection}: no HTTP");
         }
         let transport = Arc::new(CatalogTransport::answering(Vec::new()));
         let message = resolve_stt_err(
@@ -3915,6 +4487,189 @@ mod tests {
         let message = resolve_stt_err(other_home.path(), &config, &openai, &transport).await;
         assert!(message.contains("stt.silk.decoder"), "{message}");
         assert!(!message.contains("secret-decoder"), "{message}");
+    }
+
+    /// Fake local STT command: appends one line to `capture` per call
+    /// and writes a fixed transcript to the output path (`$2`, the
+    /// `{output_path}` expansion of its second argv item).
+    #[cfg(unix)]
+    fn fake_stt_command(home: &Path, capture: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = home.join("fake-stt");
+        let body = format!(
+            "#!/bin/sh\nprintf 'call\\n' >> {}\nprintf 'local transcript' > \"$2\"\n",
+            capture.display()
+        );
+        write(&binary, body.as_bytes());
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        binary
+    }
+
+    /// Plan 07 S18b: on implicit selection a ready local/command STT
+    /// wins over a usable cloud key; explicit selections stay exact
+    /// (Groq stays Groq, an unavailable named command or local errors
+    /// by name and uploads nothing); built-in names cannot be shadowed
+    /// by a same-named command provider.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stt_implicit_uses_configured_local_before_cloud() {
+        let home = tempdir();
+        let capture = home.path().join("stt-calls.txt");
+        let script = fake_stt_command(home.path(), &capture);
+        let script_text = script.to_string_lossy().into_owned();
+        let groq = profile(&[("GROQ_API_KEY", "groq-key")]);
+        let calls = || {
+            std::fs::read_to_string(&capture)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+
+        // Implicit: the installed configured command wins over Groq,
+        // skips cloud preparation, sends no HTTP at resolve time, and
+        // transcribes locally with nothing uploaded.
+        let config = json!({"stt": {"providers": {"myear": {
+            "type": "command",
+            "command": [script_text, "{input_path}", "{output_path}"]
+        }}}});
+        let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+        let resolved = resolve_stt_ok(home.path(), &config, &groq, &transport).await;
+        assert_eq!(resolved.provider.name(), "myear");
+        assert!(!resolved.prep.cloud, "command STT skips cloud preparation");
+        assert!(transport.captured().is_empty(), "no HTTP at resolve time");
+        let transcript = resolved
+            .provider
+            .transcribe(&stt_upload(), &resolved.options)
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "local transcript");
+        assert!(transport.captured().is_empty(), "nothing uploaded to Groq");
+        assert_eq!(calls(), 1, "the local command ran once");
+
+        // The public local resolver behind implicit selection and the
+        // gateway's passive fallback returns the same ready engine.
+        let direct = resolve_local_stt(home.path(), &config, Some(&groq))
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.provider.name(), "myear");
+        assert!(!direct.prep.cloud);
+
+        // Explicit Groq stays Groq with the installed command present.
+        let config = json!({"stt": {"provider": "groq", "providers": {"myear": {
+            "type": "command",
+            "command": [script_text, "{input_path}", "{output_path}"]
+        }}}});
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let resolved = resolve_stt_ok(home.path(), &config, &groq, &transport).await;
+        assert_eq!(resolved.provider.name(), "groq");
+        assert!(resolved.prep.cloud, "cloud STT keeps cloud preparation");
+
+        // The reserved local_command reads stt.local.command argv and
+        // also wins implicitly over the Groq key.
+        let config = json!({"stt": {"local": {
+            "command": [script_text, "{input_path}", "{output_path}"]
+        }}});
+        let resolved = resolve_stt_ok(home.path(), &config, &groq, &transport).await;
+        assert_eq!(resolved.provider.name(), "local_command");
+        assert!(!resolved.prep.cloud);
+        let transcript = resolved
+            .provider
+            .transcribe(&stt_upload(), &resolved.options)
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "local transcript");
+        assert_eq!(calls(), 2);
+
+        // HERMES_LOCAL_STT_COMMAND names one executable (input and
+        // output args, no shell) for the reserved provider.
+        let env_command = profile(&[
+            ("GROQ_API_KEY", "groq-key"),
+            ("HERMES_LOCAL_STT_COMMAND", script_text.as_str()),
+        ]);
+        let resolved = resolve_stt_ok(home.path(), &json!({}), &env_command, &transport).await;
+        assert_eq!(resolved.provider.name(), "local_command");
+        assert!(!resolved.prep.cloud);
+
+        // Explicit local with no installed model is a named
+        // how-to-configure error, never a cloud upload.
+        let transport = Arc::new(CatalogTransport::answering(vec![transcript_response()]));
+        let config = json!({"stt": {"provider": "local"}});
+        let message = resolve_stt_err(home.path(), &config, &groq, &transport).await;
+        assert!(message.contains("'local'"), "{message}");
+        assert!(
+            message.contains("stt.local.model_path") || message.contains("cache/whisper"),
+            "how to configure a model: {message}"
+        );
+        assert!(
+            transport.captured().is_empty(),
+            "no upload after explicit-local failure"
+        );
+        assert_eq!(calls(), 2, "the fake command did not run");
+
+        // Explicit named unavailable command errors by name without
+        // uploading, even though a Groq key is usable.
+        let missing = home.path().join("no-such-stt-command");
+        let config = json!({"stt": {"provider": "missingear", "providers": {"missingear": {
+            "type": "command",
+            "command": [missing.to_string_lossy(), "{input_path}", "{output_path}"]
+        }}}});
+        let message = resolve_stt_err(home.path(), &config, &groq, &transport).await;
+        assert!(message.contains("missingear"), "{message}");
+        assert!(
+            transport.captured().is_empty(),
+            "no upload after explicit named failure"
+        );
+
+        // A shell-string env command is refused by name (one executable
+        // only, no shell expansion), again with no upload.
+        let shell_env = profile(&[("HERMES_LOCAL_STT_COMMAND", "fake-stt --all-of-it")]);
+        let config = json!({"stt": {"provider": "local_command"}});
+        let message = resolve_stt_err(home.path(), &config, &shell_env, &transport).await;
+        assert!(message.contains("HERMES_LOCAL_STT_COMMAND"), "{message}");
+        assert!(transport.captured().is_empty());
+
+        // A shell scalar command argv is refused as not an argv list.
+        let config = json!({"stt": {"provider": "badshell", "providers": {"badshell": {
+            "type": "command",
+            "command": format!("{script_text} {{input_path}}")
+        }}}});
+        let message = resolve_stt_err(home.path(), &config, &groq, &transport).await;
+        assert!(message.contains("argv"), "{message}");
+        assert!(transport.captured().is_empty());
+
+        // A named command cannot shadow a built-in: providers.groq is
+        // ignored and implicit selection still lands on cloud Groq.
+        let config = json!({"stt": {"providers": {"groq": {
+            "type": "command",
+            "command": [script_text, "{input_path}", "{output_path}"]
+        }}}});
+        let resolved = resolve_stt_ok(home.path(), &config, &groq, &transport).await;
+        assert_eq!(resolved.provider.name(), "groq");
+        assert!(resolved.prep.cloud);
+        assert!(transport.captured().is_empty(), "no HTTP at resolve time");
+
+        // With nothing local configured or installed, the public
+        // resolver reports no ready local engine.
+        let none = resolve_local_stt(home.path(), &json!({}), Some(&groq)).unwrap();
+        assert!(none.is_none(), "nothing local is ready");
+    }
+
+    /// Plan 07 S18b: in the default (native-off) build a Whisper model
+    /// file under `cache/whisper` alone never makes `local` ready —
+    /// the native engine needs the `local-stt` feature. Nothing is
+    /// downloaded or installed either way.
+    #[cfg(not(feature = "local-stt"))]
+    #[test]
+    fn whisper_model_without_feature_is_not_ready() {
+        let home = tempdir();
+        write(
+            &home.path().join("cache/whisper/ggml-base.bin"),
+            b"not a real model",
+        );
+        let resolved = resolve_local_stt(home.path(), &json!({}), Some(&profile(&[]))).unwrap();
+        assert!(
+            resolved.is_none(),
+            "native-off build never resolves Whisper"
+        );
     }
 
     /// Fake `piper` binary: records argv to `capture` and writes a WAV

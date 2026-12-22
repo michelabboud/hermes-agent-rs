@@ -5,6 +5,9 @@ edition = "2024"
 description = "Conversation turn loop for the Hermes Rust port (Wave 1 skeleton): IterationBudget, TurnRetryState, persist-before-execute outer loop over frozen Transport/SessionPort/ToolRegistry contracts"
 license = "MIT OR Apache-2.0"
 
+[features]
+local-stt = ["hermes-media/local-stt"]
+
 [dependencies]
 hermes-contracts = { path = "../hermes-contracts" }
 hermes-llm = { path = "../hermes-llm" }
