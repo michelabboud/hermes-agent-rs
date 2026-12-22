@@ -6,9 +6,13 @@
 //! needs from a homeserver client for sending is one operation: deliver a
 //! room text message and return its event id (the F3a receipt).
 
+#[cfg(feature = "live")]
+use crate::adapter::MatrixAdapter;
 use async_trait::async_trait;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
+#[cfg(feature = "live")]
+use std::sync::atomic::AtomicBool;
 
 /// One room text message handed to a [`MatrixClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,37 @@ pub enum MatrixClientError {
     Unavailable(String),
 }
 
+/// Sync-loop lifecycle status for clients that own a homeserver sync
+/// loop (Plan 02 M2). Send-only clients report [`SyncLoopStatus::Unsupported`].
+#[cfg(feature = "live")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncLoopStatus {
+    /// This client owns no sync loop.
+    #[default]
+    Unsupported,
+    /// Configured but the loop is not running.
+    Idle,
+    /// The loop is running.
+    Running,
+    /// The loop exited after a shutdown request.
+    Stopped,
+    /// The loop exited after a permanent authentication failure.
+    AuthFailed,
+}
+
+/// How one cancelable sync-loop run ended (Plan 02 M2).
+#[cfg(feature = "live")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncLoopOutcome {
+    /// This client owns no sync loop (default implementation).
+    Unsupported,
+    /// The shutdown flag was observed; the cursor was kept.
+    Shutdown,
+    /// A permanent authentication or identity failure stopped the loop;
+    /// retrying without fixing credentials or setup is pointless.
+    AuthFailed,
+}
+
 /// Minimal sending surface the adapter depends on. Object-safe so the
 /// adapter can hold the live client or a fake behind a trait object.
 #[async_trait]
@@ -64,6 +99,34 @@ pub trait MatrixClient: Send + Sync {
         Err(MatrixClientError::Unavailable(
             "thread message sending is not supported by this client".to_owned(),
         ))
+    }
+
+    /// Current status of this client's sync loop. Default:
+    /// [`SyncLoopStatus::Unsupported`] — only sync-owning clients
+    /// (the live client) implement this.
+    #[cfg(feature = "live")]
+    fn sync_status(&self) -> SyncLoopStatus {
+        SyncLoopStatus::Unsupported
+    }
+
+    /// Run one cancelable sync session: verify the token identity, then
+    /// poll `/sync` and route admitted events through `adapter` until
+    /// `shutdown` is set or a permanent failure stops the loop. The
+    /// `initial_since` cursor resumes a previous session; `None` starts
+    /// with a full-state sync. Default: [`SyncLoopOutcome::Unsupported`] —
+    /// only the live client implements this.
+    #[cfg(feature = "live")]
+    async fn run_sync_loop(
+        &self,
+        adapter: &MatrixAdapter<Self>,
+        initial_since: Option<String>,
+        shutdown: &AtomicBool,
+    ) -> SyncLoopOutcome
+    where
+        Self: Sized,
+    {
+        let _ = (adapter, initial_since, shutdown);
+        SyncLoopOutcome::Unsupported
     }
 }
 
