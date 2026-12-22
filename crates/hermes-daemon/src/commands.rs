@@ -45,6 +45,7 @@ pub mod prompts;
 pub mod session;
 pub mod settings;
 pub mod transcript;
+pub mod workspace;
 
 /// A slash command taken from a message.
 #[derive(Debug, Clone, PartialEq, Eq)]

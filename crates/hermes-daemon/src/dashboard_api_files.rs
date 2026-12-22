@@ -19,7 +19,7 @@
 //! stdin nulled, terminal prompts disabled, with a hard timeout.
 //! A missing `git` binary is a structured 503, never a panic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
@@ -3028,6 +3028,27 @@ fn git_run(cwd: &Path, args: &[&str]) -> Result<GitOut, std::io::Error> {
 }
 
 fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOut, std::io::Error> {
+    git_run_capped(cwd, args, &[], timeout_secs, None).map(|run| run.out)
+}
+
+/// A finished [`git_run_capped`].
+struct CappedGit {
+    out: GitOut,
+    /// Git had more output than the cap allowed; it was not waited for.
+    truncated: bool,
+    timed_out: bool,
+}
+
+/// [`git_run_timeout`] with additional environment variables `envs` and
+/// at most `cap` bytes of output. Past the cap the pipe is closed, which
+/// ends git, so a huge output is neither stored nor waited for.
+fn git_run_capped(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout_secs: u64,
+    cap: Option<usize>,
+) -> Result<CappedGit, std::io::Error> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -3036,6 +3057,7 @@ fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(envs.iter().copied())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -3045,7 +3067,9 @@ fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOu
     let out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(pipe) = out_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
+            // One byte past the cap tells a full output from a cut one.
+            let limit = cap.map_or(u64::MAX, |cap| cap as u64 + 1);
+            let _ = pipe.take(limit).read_to_end(&mut buf);
         }
         buf
     });
@@ -3071,9 +3095,14 @@ fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOu
             Err(_) => break None,
         }
     };
-    let stdout = out_thread.join().unwrap_or_default();
+    let mut stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
-    Ok(match status {
+    let truncated = cap.is_some_and(|cap| stdout.len() > cap);
+    if let Some(cap) = cap {
+        stdout.truncate(cap);
+    }
+    let timed_out = status.is_none();
+    let out = match status {
         Some(s) => GitOut {
             code: s.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -3087,6 +3116,11 @@ fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOu
                 String::from_utf8_lossy(&stderr)
             ),
         },
+    };
+    Ok(CappedGit {
+        out,
+        truncated,
+        timed_out,
     })
 }
 
@@ -3735,12 +3769,6 @@ pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> R
 /// Refuses sensitive names and anything landing outside the repo root
 /// (Python `_diff_target`, confined). Returns (repo_root, relative).
 fn diff_target(cwd: &Path, file: &str) -> ApiResult<(PathBuf, String)> {
-    if has_dotdot(file) {
-        return Err(bad("Path cannot contain '..'"));
-    }
-    if is_sensitive_path(Path::new(file)) {
-        return Err(forbidden("Access to sensitive files is not allowed"));
-    }
     let root_text = git_line(cwd, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
     let repo_root = if root_text.is_empty() {
         cwd.to_path_buf()
@@ -3750,6 +3778,29 @@ fn diff_target(cwd: &Path, file: &str) -> ApiResult<(PathBuf, String)> {
     let repo_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.clone());
+    let rel =
+        repo_relative(&repo_root, cwd, file).map_err(|(status, detail)| err(status, detail))?;
+    Ok((repo_root, rel))
+}
+
+/// `file`, as typed in `cwd`, relative to the canonical `repo_root`; or
+/// the status and detail of its refusal ([`diff_target`]).
+fn repo_relative(
+    repo_root: &Path,
+    cwd: &Path,
+    file: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    const SENSITIVE: (StatusCode, &str) = (
+        StatusCode::FORBIDDEN,
+        "Access to sensitive files is not allowed",
+    );
+    const OUTSIDE: (StatusCode, &str) = (StatusCode::FORBIDDEN, "Path is outside the repository");
+    if has_dotdot(file) {
+        return Err((StatusCode::BAD_REQUEST, "Path cannot contain '..'"));
+    }
+    if is_sensitive_path(Path::new(file)) {
+        return Err(SENSITIVE);
+    }
     let raw = PathBuf::from(file);
     let candidate = if raw.is_absolute() {
         raw
@@ -3768,18 +3819,14 @@ fn diff_target(cwd: &Path, file: &str) -> ApiResult<(PathBuf, String)> {
             _ => candidate.clone(),
         },
     };
-    if !resolved.starts_with(&repo_root) {
-        return Err(forbidden("Path is outside the repository"));
+    if !resolved.starts_with(repo_root) {
+        return Err(OUTSIDE);
     }
     if is_sensitive_path(&resolved) {
-        return Err(forbidden("Access to sensitive files is not allowed"));
+        return Err(SENSITIVE);
     }
-    let rel = resolved
-        .strip_prefix(&repo_root)
-        .map_err(|_| forbidden("Path is outside the repository"))?
-        .to_string_lossy()
-        .into_owned();
-    Ok((repo_root, rel))
+    let rel = resolved.strip_prefix(repo_root).map_err(|_| OUTSIDE)?;
+    Ok(rel.to_string_lossy().into_owned())
 }
 
 fn single_file_diff(cwd: &Path, range_args: &[&str], rel_path: &str) -> String {
@@ -3881,6 +3928,396 @@ pub async fn git_file_diff(State(state): State<DashboardState>, uri: Uri) -> Res
         String::new()
     };
     Json(json!({ "diff": diff })).into_response()
+}
+
+// ---- bounded workspace diff (the chat's `/diff`) --------------------------------
+
+/// Most bytes of a workspace diff, all its parts together.
+pub(crate) const WORKSPACE_DIFF_MAX_BYTES: usize = 16 * 1024;
+/// Most of them the summary may take.
+const WORKSPACE_DIFF_STAT_BYTES: usize = 4 * 1024;
+/// Most bytes of a list of file names that are read. No part of a reply.
+const WORKSPACE_DIFF_LIST_BYTES: usize = 1024 * 1024;
+/// Most changed files one diff covers.
+const WORKSPACE_DIFF_MAX_FILES: usize = 200;
+/// Most new files whose content is shown (Python `_MAX_UNTRACKED_FILES`).
+const WORKSPACE_DIFF_MAX_UNTRACKED: usize = 50;
+/// Most filter settings a repository may have (Python `_MAX_FILTER_KEYS`).
+const WORKSPACE_DIFF_MAX_FILTERS: usize = 256;
+/// Options of every diff: no program of the repository renders it, no
+/// submodule is entered, and a rename does not name its other side.
+const WORKSPACE_DIFF_OPTIONS: [&str; 6] = [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+    "--ignore-submodules=dirty",
+];
+
+/// Which changes a workspace diff shows (Python `_MODE_ARGS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffScope {
+    /// Not staged, and new files.
+    Working,
+    /// Staged.
+    Staged,
+    /// Everything since the last commit, and new files.
+    All,
+}
+
+/// The changes of a project, at most [`WORKSPACE_DIFF_MAX_BYTES`] of
+/// `stat` and `patch`. No path in it is absolute.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WorkspaceDiff {
+    /// Git's summary.
+    pub stat: String,
+    /// The changes themselves; empty when only the summary was asked for.
+    pub patch: String,
+    /// New files git does not track yet.
+    pub untracked: Vec<String>,
+    /// Files left out because [`is_sensitive_path`] protects them, or
+    /// because their names are not text. Only their number is told.
+    pub withheld: usize,
+    /// Files left out because there are too many.
+    pub omitted: usize,
+    /// Whether `stat` or `patch` is cut.
+    pub truncated: bool,
+}
+
+/// Why there is no workspace diff. The cause of the last three is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceDiffError {
+    /// The working directory does not exist.
+    Gone,
+    /// It is not in a git repository.
+    NotARepository,
+    /// A path may not be shown, for this reason.
+    Path(&'static str),
+    /// Git is not installed.
+    Unavailable,
+    TimedOut,
+    /// More files changed than can be listed.
+    TooMany,
+    /// The repository is set up to run programs or to lead elsewhere, and
+    /// that cannot be switched off.
+    Unsafe,
+    Failed,
+}
+
+/// Git in one repository whose settings are not trusted: none of them can
+/// run a program, reach the network or write. All calls share one
+/// [`GIT_TIMEOUT_SECS`].
+struct GuardedGit<'a> {
+    root: &'a Path,
+    /// `key=value` settings that win over the repository's.
+    settings: Vec<String>,
+    deadline: std::time::Instant,
+}
+
+impl<'a> GuardedGit<'a> {
+    fn open(root: &'a Path) -> Result<Self, WorkspaceDiffError> {
+        let mut git = Self {
+            root,
+            settings: [
+                "core.fsmonitor=false",
+                "core.hooksPath=/dev/null",
+                "core.quotePath=false",
+                "diff.autoRefreshIndex=false",
+                "diff.relative=false",
+                "diff.submodule=short",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            deadline: std::time::Instant::now() + Duration::from_secs(GIT_TIMEOUT_SECS),
+        };
+        // `core.worktree` can make another directory the project.
+        let top = git.run(&["rev-parse", "--show-toplevel"], WORKSPACE_DIFF_LIST_BYTES)?;
+        if top.out.code != 0 {
+            git.log("rev-parse", &top);
+            return Err(WorkspaceDiffError::NotARepository);
+        }
+        let text = top.out.stdout.trim_end_matches(['\r', '\n']);
+        if Path::new(text).canonicalize().ok().as_deref() != Some(root) {
+            eprintln!(
+                "hermes-daemon workspace diff: {} is not the top level git reports",
+                root.display()
+            );
+            return Err(WorkspaceDiffError::Unsafe);
+        }
+        git.disarm_filters()?;
+        Ok(git)
+    }
+
+    /// Empty the content filters, programs git would run on a changed file
+    /// to compare it (Python `noninteractive_repo_git_env`).
+    fn disarm_filters(&mut self) -> Result<(), WorkspaceDiffError> {
+        let found = self.run(
+            &[
+                "config",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|smudge|process)$",
+            ],
+            WORKSPACE_DIFF_LIST_BYTES,
+        )?;
+        // 1 means that there are none.
+        if !matches!(found.out.code, 0 | 1) || found.truncated {
+            self.log("config", &found);
+            return Err(WorkspaceDiffError::Unsafe);
+        }
+        let names = name_list(&found.out.stdout);
+        // `-c` ends a name at its first `=`.
+        if names.len() > WORKSPACE_DIFF_MAX_FILTERS || names.iter().any(|name| name.contains('=')) {
+            return Err(WorkspaceDiffError::Unsafe);
+        }
+        for name in names {
+            if let Some((driver, _)) = name.rsplit_once('.') {
+                self.settings.push(format!("{driver}.required=false"));
+            }
+            self.settings.push(format!("{name}="));
+        }
+        Ok(())
+    }
+
+    /// Run git with `args`, reading at most `cap` bytes of its output.
+    fn run(&self, args: &[&str], cap: usize) -> Result<CappedGit, WorkspaceDiffError> {
+        let left = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(WorkspaceDiffError::TimedOut);
+        }
+        let mut argv = vec!["--no-optional-locks"];
+        for setting in &self.settings {
+            argv.extend(["-c", setting]);
+        }
+        argv.extend(args);
+        // A partial clone would fetch what is missing, by any transport.
+        let envs = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")];
+        let run = git_run_capped(self.root, &argv, &envs, left.as_secs().max(1), Some(cap))
+            .map_err(|error| {
+                eprintln!("hermes-daemon workspace diff: git could not be run: {error}");
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    WorkspaceDiffError::Unavailable
+                } else {
+                    WorkspaceDiffError::Failed
+                }
+            })?;
+        if run.timed_out {
+            return Err(WorkspaceDiffError::TimedOut);
+        }
+        Ok(run)
+    }
+
+    /// [`Self::run`], where anything but success or a full cap is a failure.
+    fn read(&self, args: &[&str], cap: usize) -> Result<CappedGit, WorkspaceDiffError> {
+        let run = self.run(args, cap)?;
+        if run.out.code != 0 && !run.truncated {
+            self.log(args[0], &run);
+            return Err(WorkspaceDiffError::Failed);
+        }
+        Ok(run)
+    }
+
+    fn log(&self, what: &str, run: &CappedGit) {
+        eprintln!(
+            "hermes-daemon workspace diff: git {what} ended with {}: {}",
+            run.out.code,
+            run.out.stderr.trim()
+        );
+    }
+
+    /// Split `names` into those that may be shown and the number of others.
+    fn admit(&self, names: BTreeSet<String>) -> (Vec<String>, usize) {
+        let all = names.len();
+        // A name that is not UTF-8 would not match the file it belongs to.
+        let shown: Vec<String> = names
+            .into_iter()
+            .filter(|name| !name.contains('\u{fffd}') && !is_sensitive_path(&self.root.join(name)))
+            .collect();
+        let withheld = all - shown.len();
+        (shown, withheld)
+    }
+}
+
+/// The names in a NUL-separated list, each once.
+fn name_list(raw: &str) -> BTreeSet<String> {
+    raw.split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The text of a capped run without the line the cap cut through.
+fn whole_lines(run: CappedGit) -> String {
+    let mut text = run.out.stdout;
+    if run.truncated {
+        text.truncate(text.rfind('\n').map_or(0, |end| end + 1));
+    }
+    text
+}
+
+/// What changed in the git repository `cwd` is in, or in `paths` of it as
+/// typed in `cwd`, for a chat (Python `collect_working_diff`). With
+/// `patch` the changes themselves, otherwise their summary.
+///
+/// The caller vouches for `cwd`; everything else is confined here. A path
+/// is a literal name inside the repository, never an option or a pattern.
+/// Each file is admitted by name before git is asked for its content.
+pub(crate) fn workspace_diff(
+    cwd: &Path,
+    scope: DiffScope,
+    paths: &[String],
+    patch: bool,
+) -> Result<WorkspaceDiff, WorkspaceDiffError> {
+    let cwd = match cwd.canonicalize() {
+        Ok(cwd) if cwd.is_dir() => cwd,
+        _ => return Err(WorkspaceDiffError::Gone),
+    };
+    let top = cwd.ancestors().last().unwrap_or(&cwd);
+    let root = find_git_root(&cwd, top).ok_or(WorkspaceDiffError::NotARepository)?;
+    let mut asked = Vec::new();
+    for path in paths {
+        if path.starts_with('-') {
+            return Err(WorkspaceDiffError::Path("Path cannot start with '-'"));
+        }
+        let rel = repo_relative(&root, &cwd, path)
+            .map_err(|(_, detail)| WorkspaceDiffError::Path(detail))?;
+        // The project itself is everything in it.
+        asked.push(if rel.is_empty() {
+            ".".to_owned()
+        } else {
+            format!(":(literal){rel}")
+        });
+    }
+    let git = GuardedGit::open(&root)?;
+    let mut found = WorkspaceDiff::default();
+
+    let base = match scope {
+        DiffScope::Working => None,
+        DiffScope::Staged => Some("--cached".to_owned()),
+        DiffScope::All => Some(last_commit(&git)?),
+    };
+    let diff = |options: &[&str], specs: &[String], cap: usize| {
+        let mut argv = WORKSPACE_DIFF_OPTIONS.to_vec();
+        argv.extend(options);
+        argv.extend(base.as_deref());
+        argv.push("--");
+        argv.extend(specs.iter().map(String::as_str));
+        git.read(&argv, cap)
+    };
+    let listed = diff(&["--name-only", "-z"], &asked, WORKSPACE_DIFF_LIST_BYTES)?;
+    if listed.truncated {
+        return Err(WorkspaceDiffError::TooMany);
+    }
+    let names = name_list(&listed.out.stdout);
+    let (mut shown, withheld) = git.admit(names.clone());
+    found.withheld = withheld;
+    found.omitted = shown.len().saturating_sub(WORKSPACE_DIFF_MAX_FILES);
+    shown.truncate(WORKSPACE_DIFF_MAX_FILES);
+    if !shown.is_empty() {
+        let mut specs: Vec<String> = shown.iter().map(|n| format!(":(literal){n}")).collect();
+        // A name also matches what is below it, where a file became a
+        // directory.
+        specs.extend(
+            names
+                .iter()
+                .filter(|name| {
+                    shown.binary_search(name).is_err()
+                        && Path::new(name)
+                            .ancestors()
+                            .skip(1)
+                            .filter_map(Path::to_str)
+                            .any(|above| shown.binary_search_by(|n| n.as_str().cmp(above)).is_ok())
+                })
+                .map(|name| format!(":(exclude,literal){name}")),
+        );
+        let stat = diff(&["--stat"], &specs, WORKSPACE_DIFF_STAT_BYTES)?;
+        found.truncated |= stat.truncated;
+        found.stat = whole_lines(stat);
+        if patch {
+            let left = WORKSPACE_DIFF_MAX_BYTES - found.stat.len();
+            let text = diff(&["--patch"], &specs, left)?;
+            found.truncated |= text.truncated;
+            found.patch = whole_lines(text);
+        }
+    }
+    if scope != DiffScope::Staged {
+        let mut argv = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+        argv.extend(asked.iter().map(String::as_str));
+        let listed = git.read(&argv, WORKSPACE_DIFF_LIST_BYTES)?;
+        if listed.truncated {
+            return Err(WorkspaceDiffError::TooMany);
+        }
+        let (untracked, withheld) = git.admit(name_list(&listed.out.stdout));
+        found.withheld += withheld;
+        if patch {
+            untracked_patch(&git, &untracked, &mut found)?;
+        }
+        found.untracked = untracked;
+    }
+    Ok(found)
+}
+
+/// What [`DiffScope::All`] compares with: the last commit, or nothing at
+/// all before the first one.
+fn last_commit(git: &GuardedGit<'_>) -> Result<String, WorkspaceDiffError> {
+    let head = git.run(
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        WORKSPACE_DIFF_STAT_BYTES,
+    )?;
+    let id = if head.out.code == 0 {
+        head
+    } else {
+        git.read(
+            &["hash-object", "-t", "tree", "/dev/null"],
+            WORKSPACE_DIFF_STAT_BYTES,
+        )?
+    };
+    Ok(id.out.stdout.trim().to_owned())
+}
+
+/// Add the content of the new files `names` to the patch, as far as there
+/// is room (Python `_untracked_diff`). A link or a directory has none.
+fn untracked_patch(
+    git: &GuardedGit<'_>,
+    names: &[String],
+    found: &mut WorkspaceDiff,
+) -> Result<(), WorkspaceDiffError> {
+    let files: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            std::fs::symlink_metadata(git.root.join(name)).is_ok_and(|meta| meta.is_file())
+        })
+        .collect();
+    if files.len() > WORKSPACE_DIFF_MAX_UNTRACKED {
+        found.truncated = true;
+    }
+    for name in files.into_iter().take(WORKSPACE_DIFF_MAX_UNTRACKED) {
+        let left = WORKSPACE_DIFF_MAX_BYTES - found.stat.len() - found.patch.len();
+        if left == 0 {
+            found.truncated = true;
+            break;
+        }
+        let mut argv = WORKSPACE_DIFF_OPTIONS.to_vec();
+        argv.extend(["--no-index", "--", "/dev/null", name]);
+        let text = git.run(&argv, left)?;
+        // 1 means that the file differs from nothing.
+        if !matches!(text.out.code, 0 | 1) && !text.truncated {
+            git.log("diff --no-index", &text);
+            found.omitted += 1;
+            continue;
+        }
+        let cut = text.truncated;
+        found.patch.push_str(&whole_lines(text));
+        if cut {
+            found.truncated = true;
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// `GET /api/git/review/rev-parse?path=&ref=` — Python `review_rev_parse`.
