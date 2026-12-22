@@ -23,6 +23,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 
+mod anydoc;
 mod ooxml;
 mod pdf;
 
@@ -57,7 +58,7 @@ const SIMILAR_SCAN_CAP: usize = 50;
 pub fn read_file_spec() -> ToolSpec {
     ToolSpec {
         name: READ_FILE_NAME.to_string(),
-        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext), DOCX documents and XLSX documents. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
+        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext), DOCX and XLSX documents, and PowerPoint and legacy Office documents (requires firecrawl-anydoc 0.2.4 in HERMES_ANYDOC_PYTHON). Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -168,6 +169,16 @@ async fn read_file_payload(base_dir: &Path, args: &Value) -> Value {
     // refusal below (the pre-existing guard order).
     if lower_suffix(&resolved.to_string_lossy()) == ".xlsx" && matches!(&probe, Probe::Regular(_)) {
         return read_xlsx_payload(path_arg, &resolved, offset, limit, raw_offset).await;
+    }
+
+    // PowerPoint and legacy Office extract through the anydoc helper
+    // on the same bounded read; DOCX/XLSX stay native above. Missing
+    // files keep the guard order below.
+    if matches!(&probe, Probe::Regular(_)) {
+        let dotted = lower_suffix(&resolved.to_string_lossy());
+        if anydoc::ANYDOC_SUFFIXES.contains(&dotted.as_str()) {
+            return read_anydoc_payload(path_arg, &resolved, offset, limit, raw_offset).await;
+        }
     }
 
     if has_binary_extension(&resolved.to_string_lossy()) {
@@ -286,6 +297,29 @@ async fn read_xlsx_payload(
             "xlsx",
             &format!("document extraction worker failed: {error}"),
         )),
+    }
+}
+
+/// Bounded PowerPoint/legacy Office read through the anydoc helper.
+/// Same payload shape as PDF; the helper subprocess is async, so no
+/// blocking worker.
+async fn read_anydoc_payload(
+    path_arg: &str,
+    resolved: &Path,
+    offset: i64,
+    limit: i64,
+    raw_offset: i64,
+) -> Value {
+    let dotted = lower_suffix(&resolved.to_string_lossy());
+    let label = dotted.strip_prefix('.').unwrap_or(&dotted);
+    let bytes = match read_bounded_document(path_arg, resolved, label).await {
+        Ok(bytes) => bytes,
+        Err(payload) => return payload,
+    };
+    let file_size = bytes.len() as u64;
+    match anydoc::extract_anydoc(&bytes, path_arg).await {
+        Ok(text) => extracted_payload(&text, file_size, offset, limit, raw_offset),
+        Err(error) => error_payload(document_error(path_arg, label, &error)),
     }
 }
 

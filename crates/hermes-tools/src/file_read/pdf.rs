@@ -9,8 +9,8 @@ use std::io::Write;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 use super::{MAX_DOCUMENT_BYTES, group_thousands};
 
@@ -22,8 +22,9 @@ const EMPTY_PAGE_CHARS: usize = 20;
 const COVERAGE_MIN_EMPTY: usize = 2;
 const COVERAGE_MIN_RATIO: f64 = 0.2;
 const COVERAGE_ABSOLUTE_EMPTY: usize = 10;
-/// `pdftotext` wall-clock budget (Python `PDF_PAGE_SCAN_TIMEOUT`).
-const PAGE_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+/// Shared converter wall-clock budget (Python
+/// `PDF_PAGE_SCAN_TIMEOUT`), reused by the anydoc helper.
+pub(super) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Gap-map entry cap (Python `PDF_GAP_MAP_MAX_ENTRIES`).
 const GAP_MAP_MAX_ENTRIES: usize = 20;
 /// Predecessor snippet width (Python `_GAP_CONTEXT_CHARS`).
@@ -53,45 +54,20 @@ pub(crate) async fn extract_pdf(bytes: &[u8], display: &str) -> Result<String, S
         .spawn()
         .map_err(|_| "PDF text extraction requires pdftotext (Poppler)".to_string())?;
 
-    // One shared deadline for the capture and the reap. The stdout cap
-    // is checked before waiting: past the cap the converter may be
-    // blocked on the full pipe, so it must be killed, not awaited.
-    let deadline = tokio::time::Instant::now() + PAGE_SCAN_TIMEOUT;
-    let mut capped = child
-        .stdout
-        .take()
-        .expect("stdout piped")
-        .take((MAX_DOCUMENT_BYTES + 1) as u64);
-    let mut buf = Vec::new();
-    match tokio::time::timeout_at(deadline, capped.read_to_end(&mut buf)).await {
-        Err(_) => {
-            child.kill().await.ok();
-            child.wait().await.ok();
+    let (status, buf) = match capture_bounded_output(&mut child, None, CAPTURE_TIMEOUT).await {
+        Ok(pair) => pair,
+        Err(BoundedCaptureError::Timeout) => {
             return Err("PDF text extraction timed out after 20 seconds".to_string());
         }
-        Ok(Err(error)) => {
-            child.kill().await.ok();
-            child.wait().await.ok();
+        Err(BoundedCaptureError::Oversize) => {
+            return Err(format!(
+                "extracted PDF text exceeds the {}-byte limit",
+                group_thousands(MAX_DOCUMENT_BYTES as u64)
+            ));
+        }
+        Err(BoundedCaptureError::Io(error)) => {
             return Err(format!("PDF text extraction failed: {error}"));
         }
-        Ok(Ok(_)) => {}
-    }
-    if buf.len() > MAX_DOCUMENT_BYTES {
-        child.kill().await.ok();
-        child.wait().await.ok();
-        return Err(format!(
-            "extracted PDF text exceeds the {}-byte limit",
-            group_thousands(MAX_DOCUMENT_BYTES as u64)
-        ));
-    }
-    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
-        Err(_) => {
-            child.kill().await.ok();
-            child.wait().await.ok();
-            return Err("PDF text extraction timed out after 20 seconds".to_string());
-        }
-        Ok(Err(error)) => return Err(format!("PDF text extraction failed: {error}")),
-        Ok(Ok(status)) => status,
     };
     if !status.success() {
         return Err("PDF is malformed or encrypted".to_string());
@@ -109,6 +85,105 @@ pub(crate) async fn extract_pdf(bytes: &[u8], display: &str) -> Result<String, S
         pages.pop();
     }
     Ok(render_pdf_text(&pages, display))
+}
+
+/// How a bounded capture failed; callers map each variant to their
+/// own model-facing message.
+pub(super) enum BoundedCaptureError {
+    Timeout,
+    Oversize,
+    Io(std::io::Error),
+}
+
+/// Drain `child`'s stdout under one deadline and the
+/// `MAX_DOCUMENT_BYTES` cap (cap + 1 is read so oversize is told
+/// from exactly-at-limit), optionally feeding `input` to its stdin
+/// concurrently and closing stdin on completion. Input is owned
+/// because the writer runs as a spawned task; the caller clones its
+/// bounded bytes once. The child is killed and reaped on timeout,
+/// oversize, or I/O error — past the cap the converter may be
+/// blocked on the full pipe, so it must be killed, not awaited. A
+/// broken pipe on the stdin writer is not an error: the child may
+/// exit (e.g. import failure) without reading all input, and its
+/// exit status decides the outcome.
+pub(super) async fn capture_bounded_output(
+    child: &mut Child,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>), BoundedCaptureError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut capped = child
+        .stdout
+        .take()
+        .expect("stdout piped")
+        .take((MAX_DOCUMENT_BYTES + 1) as u64);
+    let writer = input.map(|data| {
+        let mut stdin = child.stdin.take().expect("stdin piped when input present");
+        tokio::spawn(async move {
+            let result = stdin.write_all(&data).await;
+            if result.is_ok() {
+                let _ = stdin.shutdown().await;
+            }
+            result
+        })
+    });
+    let mut buf = Vec::new();
+    match tokio::time::timeout_at(deadline, capped.read_to_end(&mut buf)).await {
+        Err(_) => {
+            if let Some(writer) = &writer {
+                writer.abort();
+            }
+            child.kill().await.ok();
+            child.wait().await.ok();
+            return Err(BoundedCaptureError::Timeout);
+        }
+        Ok(Err(error)) => {
+            if let Some(writer) = &writer {
+                writer.abort();
+            }
+            child.kill().await.ok();
+            child.wait().await.ok();
+            return Err(BoundedCaptureError::Io(error));
+        }
+        Ok(Ok(_)) => {}
+    }
+    if buf.len() > MAX_DOCUMENT_BYTES {
+        if let Some(writer) = &writer {
+            writer.abort();
+        }
+        child.kill().await.ok();
+        child.wait().await.ok();
+        return Err(BoundedCaptureError::Oversize);
+    }
+    if let Some(writer) = writer {
+        match tokio::time::timeout_at(deadline, writer).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Ok(Ok(Err(error))) => {
+                child.kill().await.ok();
+                child.wait().await.ok();
+                return Err(BoundedCaptureError::Io(error));
+            }
+            // Writer panicked or was cancelled: stdin delivery is
+            // best-effort here; the child status decides.
+            Ok(Err(_)) => {}
+            Err(_) => {
+                child.kill().await.ok();
+                child.wait().await.ok();
+                return Err(BoundedCaptureError::Timeout);
+            }
+        }
+    }
+    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+        Err(_) => {
+            child.kill().await.ok();
+            child.wait().await.ok();
+            return Err(BoundedCaptureError::Timeout);
+        }
+        Ok(Err(error)) => return Err(BoundedCaptureError::Io(error)),
+        Ok(Ok(status)) => status,
+    };
+    Ok((status, buf))
 }
 
 /// Render split pages (form-feed separator already removed) to the
