@@ -192,6 +192,7 @@ impl Outbox {
             id,
             anchor,
             part,
+            None,
         )
         .await
     }
@@ -215,6 +216,34 @@ impl Outbox {
         text: &str,
     ) -> Result<Vec<String>, String> {
         self.reply_text(event, id, mode, text, 0).await
+    }
+
+    /// Deliver one final-reply part for `event`, at most once.
+    ///
+    /// Every final text chunk travels through
+    /// [`PlatformAdapter::send_for`] with the trusted event: for a public
+    /// reply that is the default public send, and for a private reply it
+    /// never touches the public path. Claims and uncertain-send rules are
+    /// the same as [`Self::send`].
+    pub async fn send_final(
+        &self,
+        event: &Event,
+        id: &str,
+        anchor: Option<String>,
+        part: Part,
+    ) -> Result<String, String> {
+        let platform = event.msg.platform.as_str();
+        self.deliver(
+            &InMemoryLedger::new(),
+            PROVIDER_CALL_TIMEOUT,
+            platform,
+            &event.route,
+            id,
+            anchor,
+            part,
+            Some(event),
+        )
+        .await
     }
 
     /// Deliver a final reply that carries attachments.
@@ -349,8 +378,11 @@ impl Outbox {
             ));
         }
 
+        // A private reply never takes the large-text media fallback: every
+        // chunk stays on the event's own route through send_for.
         let over_cap = limits.max_parts.is_some_and(|max| parts.len() > max);
-        let units: Vec<Part> = if over_cap && adapter.capabilities().media_send {
+        let private = adapter.private_reply(event);
+        let units: Vec<Part> = if over_cap && !private && adapter.capabilities().media_send {
             vec![Part::Media(
                 MediaMessage {
                     chat_id: route.chat.clone(),
@@ -369,9 +401,8 @@ impl Outbox {
         for (index, part) in units.into_iter().enumerate() {
             let obligation = format!("{id}:{FINAL_SEGMENT}:{index}");
             receipts.push(
-                self.send(
-                    platform,
-                    route,
+                self.send_final(
+                    event,
                     &obligation,
                     anchor_for(event, mode, offset + index),
                     part,
@@ -434,6 +465,9 @@ impl Outbox {
     }
 
     /// [`Self::send`] with the ledger and the provider timeout supplied.
+    /// `event` carries the trusted event for a final reply: its text
+    /// chunks go through [`PlatformAdapter::send_for`] instead of the
+    /// public send. `None` keeps the public path.
     #[allow(clippy::too_many_arguments)]
     async fn deliver(
         &self,
@@ -444,6 +478,7 @@ impl Outbox {
         id: &str,
         anchor: Option<String>,
         part: Part,
+        event: Option<&Event>,
     ) -> Result<String, String> {
         let adapter = self.adapter(platform)?;
         let call = into_call(route, anchor, part);
@@ -464,7 +499,8 @@ impl Outbox {
             reply_to: call.reply_to().map(str::to_owned),
         };
         let provider = async {
-            match tokio::time::timeout(timeout, provider_call(&*adapter, route, &call)).await {
+            match tokio::time::timeout(timeout, provider_call(&*adapter, route, event, &call)).await
+            {
                 Ok(result) => result,
                 Err(_) => Err(AdapterError::Platform {
                     platform: platform.to_owned(),
@@ -631,14 +667,21 @@ fn refuse_unsupported(
     }
 }
 
-/// The one provider call for `call`.
+/// The one provider call for `call`. A final reply chunk for a trusted
+/// `event` goes through [`PlatformAdapter::send_for`], which is the
+/// public send by default and the private route where the adapter says
+/// the reply is private.
 async fn provider_call(
     adapter: &dyn PlatformAdapter,
     route: &Route,
+    event: Option<&Event>,
     call: &Call,
 ) -> Result<ReceiptId, AdapterError> {
     match call {
-        Call::Text(msg) => adapter.send_to(route, msg).await,
+        Call::Text(msg) => match event {
+            Some(event) => adapter.send_for(event, msg).await,
+            None => adapter.send_to(route, msg).await,
+        },
         Call::Edit {
             chat_id,
             message_id,
@@ -706,6 +749,7 @@ async fn blocking<T: Send + 'static>(
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use hermes_gateway::{AdapterCapabilities, InboundMessage, Kind, LedgerStatus, Limits};
@@ -749,6 +793,9 @@ mod tests {
         /// Obligation ids the next calls are expected to carry.
         expect: Mutex<VecDeque<String>>,
         probe: Mailbox,
+        /// When set, the stub takes the private route: `private_reply` is
+        /// true and `send_for` answers directly without touching `send_to`.
+        private: AtomicBool,
     }
 
     impl Stub {
@@ -816,6 +863,27 @@ mod tests {
             });
             let n = self.calls().len();
             self.answer(step, format!("r{n}")).await
+        }
+        fn private_reply(&self, _event: &Event) -> bool {
+            self.private.load(Ordering::SeqCst)
+        }
+        async fn send_for(
+            &self,
+            event: &Event,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            if !self.private.load(Ordering::SeqCst) {
+                return self.send_to(&event.route, msg).await;
+            }
+            let step = self.record(Seen {
+                verb: "send_for",
+                thread: event.route.thread.clone(),
+                reply_to: msg.reply_to.clone(),
+                text: msg.text.clone(),
+                ..Seen::default()
+            });
+            let n = self.calls().len();
+            self.answer(step, format!("p{n}")).await
         }
         async fn edit_message(
             &self,
@@ -928,6 +996,7 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             expect: Mutex::new(VecDeque::new()),
             probe: mailbox.clone(),
+            private: AtomicBool::new(false),
         });
         let mut registry = AdapterRegistry::new();
         registry.register_shared(stub.clone()).unwrap();
@@ -1179,6 +1248,7 @@ mod tests {
                         id,
                         None,
                         part,
+                        None,
                     )
                     .await
             }
@@ -1351,6 +1421,52 @@ mod tests {
         assert!(calls.iter().all(|c| c.verb == "send_to"));
         let joined: String = calls.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(joined, nine);
+    }
+
+    #[tokio::test]
+    async fn private_command_reply_never_uses_public_send() {
+        // A private (slash-command) reply stays on its own route: every
+        // chunk goes through send_for with the trusted event, even when the
+        // text is long enough for the media fallback, so send_to and
+        // media_to record zero calls.
+        let rig = rig(small_limits(Some(2)), all_caps(), &[]);
+        rig.stub.private.store(true, Ordering::SeqCst);
+        let ev = event(Some("7"));
+        expect_ids(&rig, &["t1:final:0", "t1:final:1", "t1:final:2"]);
+        let receipts = rig
+            .outbox
+            .reply(&ev, "t1", ReplyMode::First, THREE_PARTS)
+            .await
+            .unwrap();
+        assert_eq!(receipts, ["p1", "p2", "p3"]);
+
+        let calls = rig.stub.calls();
+        assert_eq!(calls.len(), 3, "three text chunks, no media upload");
+        for call in &calls {
+            assert_eq!(call.verb, "send_for");
+            assert_eq!(
+                call.thread.as_deref(),
+                Some("7"),
+                "chat and thread stay in the event"
+            );
+            assert_eq!(
+                call.state.as_deref(),
+                Some("sending"),
+                "obligation is durable before the provider call"
+            );
+        }
+        let texts: String = calls.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, THREE_PARTS, "parts rejoin to the reply");
+        assert_eq!(calls[0].reply_to.as_deref(), Some("m1"));
+        for (id, receipt) in ["t1:final:0", "t1:final:1", "t1:final:2"]
+            .iter()
+            .zip(&receipts)
+        {
+            assert_eq!(
+                state_of(&rig, id),
+                Some(("delivered".to_owned(), Some(receipt.clone())))
+            );
+        }
     }
 
     #[tokio::test]
@@ -1696,6 +1812,7 @@ mod tests {
                 "h1",
                 None,
                 Part::Text("hi".into()),
+                None,
             )
             .await
             .unwrap_err();

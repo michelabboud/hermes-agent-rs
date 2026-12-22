@@ -456,6 +456,25 @@ pub trait PlatformAdapter: Send + Sync {
     /// at once, without network I/O. Default: inert.
     fn report_verdict(&self, _event: &Event, _authorized: bool) {}
 
+    /// Whether a reply to `event` must stay off the public send path
+    /// (for example a slash command answered where only its sender may
+    /// see it). Default: replies are public.
+    fn private_reply(&self, _event: &Event) -> bool {
+        false
+    }
+
+    /// Deliver one final reply chunk for `event` on that event's own
+    /// route. Default: the public [`Self::send_to`] with the event's
+    /// route. An adapter that answers privately overrides this and never
+    /// touches [`Self::send_to`] for these chunks.
+    async fn send_for(
+        &self,
+        event: &Event,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.send_to(&event.route, msg).await
+    }
+
     /// Where the live connection is, when the adapter owns one. Default:
     /// unknown.
     fn live_state(&self) -> Option<LiveState> {
@@ -887,6 +906,19 @@ mod tests {
         assert_eq!(adapter.live_state(), None);
         let refused = adapter.send_choices(&event.route, "?", &[]).await;
         assert_unsupported(refused.expect_err("refused"), "send_choices");
+        assert!(!adapter.private_reply(&event));
+        let receipt = adapter
+            .send_for(
+                &event,
+                &OutboundMessage {
+                    chat_id: "c1".to_owned(),
+                    text: "hello".to_owned(),
+                    reply_to: None,
+                },
+            )
+            .await
+            .expect("the default private route is the public send");
+        assert_eq!(receipt, "receipt-1");
     }
 
     #[test]

@@ -53,7 +53,7 @@ use super::approvals::{PromptGate, Snapshot};
 use super::busy::{Child, Lease, Next, Outcome, Queued, SteerReceipts, Turn};
 use super::media;
 use super::stream::{Artifact, Artifacts, Finish, Preview, Pump, StreamConfig, is_silent};
-use crate::chat_access::{DmRule, Policy, Verdict, check};
+use crate::chat_access::{DmRule, Policy, ReplyMode, Verdict, check};
 use crate::commands::Context;
 use crate::commands::jobs::{self, Job, Started};
 use crate::commands::preferences::BypassGate;
@@ -392,6 +392,57 @@ impl ChatHandler {
             }
         }
 
+        // The adapter prepares the committed route after access was
+        // rechecked and before anything is typed, downloaded or modelled.
+        // The enriched event is what the turn runs on from here: text may
+        // have grown, but the route and the sender may not have changed.
+        let prepared = match self.prepared(work, binding).await {
+            Ok(event) => event,
+            Err(failure) => {
+                // No model call: the error path tells the chat, then the
+                // turn settles as failed like any other failed turn.
+                let (finish, result) = self.conclude(work, &fresh, Err(failure)).await;
+                if let Some(finish) = finish {
+                    let id = work.obligation(&binding.account);
+                    if let Err(error) = self
+                        .deliver_finish(&work.queued.event, binding.reply, &id, finish)
+                        .await
+                    {
+                        log("an answer was not delivered", &error);
+                    }
+                }
+                return result;
+            }
+        };
+        let mut stored = work.queued.clone();
+        stored.event = prepared;
+        let work = &Work {
+            k: work.k,
+            queued: &stored,
+            cancel: work.cancel,
+            steer: Arc::clone(&work.steer),
+            receipts: work.receipts.clone(),
+            place: work.place,
+        };
+        let event = &work.queued.event;
+
+        // A private reply stays on its own route: no typing, no previews,
+        // no public sends. The pump never starts; the finished reply goes
+        // out directly through send_for with the trusted event.
+        if binding.adapter.private_reply(event) {
+            let (preview, _) = Preview::new(binding.adapter.limits().text);
+            let preview = preview.with_receipts(work.receipts.clone());
+            let id = work.obligation(&binding.account);
+            let answer = self.answer(work, &fresh, preview, permit).await;
+            let (finish, result) = self.conclude(work, &fresh, answer).await;
+            if let Some(finish) = finish
+                && let Err(error) = self.deliver_finish(event, binding.reply, &id, finish).await
+            {
+                log("an answer was not delivered", &error);
+            }
+            return result;
+        }
+
         let streaming = match work.place {
             Place::Chat(_) => StreamConfig::of(&fresh.config).unwrap_or_else(|error| {
                 log("previews are off", &error);
@@ -533,6 +584,57 @@ impl ChatHandler {
         };
         let verdict = check(&policy, event, seconds().unsigned_abs()).await?;
         Ok(verdict == Verdict::Allow)
+    }
+
+    /// Enrich the stored event for its turn: run the adapter's
+    /// prepare_route after access was rechecked, and refuse anything that
+    /// no longer matches the committed row. Only text may have grown; the
+    /// route and the sender must be the committed ones, or the turn ends
+    /// here through the worker error path, without a model call.
+    async fn prepared(&self, work: &Work<'_>, binding: &Binding) -> Result<Event, Failure> {
+        let mut event = work.queued.event.clone();
+        if let Err(error) = binding.adapter.prepare_route(&mut event).await {
+            log("a route could not be prepared", &error.to_string());
+            return Err(Failure::Notice(error.to_string()));
+        }
+        let committed = &work.queued.event;
+        let same_route = event.route == committed.route;
+        let same_sender = event.msg.platform == committed.msg.platform
+            && event.msg.user_id == committed.msg.user_id;
+        if !same_route || !same_sender {
+            log(
+                "a prepared event did not match its committed row",
+                "the route or the sender changed",
+            );
+            return Err(Failure::Internal(
+                "the prepared route did not match its committed row".to_owned(),
+            ));
+        }
+        Ok(event)
+    }
+
+    /// Deliver a finished reply without the streaming pump: the pump never
+    /// starts for a private event, and it has not started yet when a turn
+    /// fails while its route is prepared. Text chunks travel through
+    /// send_for with the trusted event, so a private reply never reaches
+    /// the public send path and skips the media fallback there.
+    async fn deliver_finish(
+        &self,
+        event: &Event,
+        mode: ReplyMode,
+        id: &str,
+        finish: Finish,
+    ) -> Result<Vec<String>, String> {
+        match finish {
+            Finish::Silent => Ok(Vec::new()),
+            Finish::Reply(text) => self.out.reply(event, id, mode, &text).await,
+            Finish::Attached(text, files) => {
+                self.out
+                    .reply_with_media(event, id, mode, &text, files)
+                    .await
+            }
+            Finish::Error(text) => self.out.reply(event, id, mode, &text).await,
+        }
     }
 
     /// Run the agent and make its answer deliverable.
