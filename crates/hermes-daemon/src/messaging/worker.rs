@@ -34,8 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hermes_agent::policy::{estop_is_engaged, estop_paused_notice};
 use hermes_agent::turn_factory::{
-    ChatGate, ChatTurn, ProfileSecrets, UnattendedTurnOutcome, ensure_shared_holder_matches,
-    resolve_chat_model, run_chat_turn,
+    ChatGate, ChatTurn, DiscordOrigin, ProfileSecrets, UnattendedTurnOutcome,
+    ensure_shared_holder_matches, resolve_chat_model, run_chat_turn,
 };
 use hermes_agent::{CancellationToken, SteerInbox};
 use hermes_contracts::{EnsureSessionRequest, SessionId};
@@ -811,6 +811,21 @@ impl ChatHandler {
         if work.cancel.is_cancelled() {
             return Err(Failure::Cancelled);
         }
+        // T3: the admitted Discord origin for this turn, derived
+        // only from the post-admission event's authenticated guild
+        // scope and native channel (thread id inside threads). Any
+        // other platform, or a missing actor/guild/channel, carries
+        // no platform tool authority.
+        let thread = (event.route.kind == Kind::Thread)
+            .then(|| event.route.thread.as_deref())
+            .flatten();
+        let discord_origin = DiscordOrigin::from_event_parts(
+            event.msg.platform.as_str(),
+            event.msg.user_id.as_str(),
+            event.route.scope.as_deref(),
+            event.route.chat.as_str(),
+            thread,
+        );
         let outcome = run_chat_turn(ChatTurn {
             home: &profile.home,
             profile: &profile.name,
@@ -828,6 +843,7 @@ impl ChatHandler {
             steer: Arc::clone(&work.steer),
             observer: Arc::new(preview),
             gate: Arc::new(gate),
+            discord_origin,
         })
         .await;
         if work.cancel.is_cancelled() {
