@@ -5,19 +5,21 @@
 //! [`worker`] half runs the stored messages of each chat, one turn at a
 //! time.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use hermes_agent::CancellationToken;
 use hermes_agent::turn_factory::ProcessEnvSnapshot;
 use hermes_agent::turn_factory::speech::ChatSpeech;
-use hermes_gateway::{Event, InboundMessage};
+use hermes_gateway::{Event, InboundMessage, MediaMessage, MediaSource};
 use hermes_store::messaging::Mailbox;
 use hermes_tools::text_to_speech::{
     MAX_SPEECH_ATTACHMENTS_PER_TURN, MAX_SPEECH_BYTES_PER_TURN, SpeechAttachment, SpeechSink,
 };
 
 use crate::commands::OperatorAction;
-use crate::delivery::Outbox;
+use crate::delivery::{Outbox, Part};
 use crate::platforms::{Catalog, isolated_secrets};
 use crate::state::RuntimeState;
 use crate::supervisor::{InboundHandler, ShutdownReceiver, Work};
@@ -175,6 +177,206 @@ impl BoundedSpeechOutbox {
         state.pending_bytes = 0;
         state.pending.clear();
     }
+
+    /// The `(published path, voice)` pairs still pending, without
+    /// consuming them, so the answer text can drop the directives
+    /// that name them before it is delivered.
+    pub fn pending_media(&self) -> Vec<(PathBuf, bool)> {
+        let state = self.lock();
+        state
+            .pending
+            .iter()
+            .map(|item| (item.path.clone(), item.voice))
+            .collect()
+    }
+}
+
+/// Longest speech file name accepted as the delivered file name.
+const MAX_SPEECH_NAME: usize = 128;
+
+/// Obligation segment between a turn's reply id and a speech index.
+const SPEECH_SEGMENT: &str = "speech";
+
+/// The file name a speech attachment is delivered under: its own
+/// published basename, when it is a plain safe name. Anything with
+/// separators, controls, a leading dot, or overlength is refused
+/// rather than rewritten, so a delivered name never invents a path.
+fn speech_file_name(name: &str) -> Option<String> {
+    let plain = !name.is_empty()
+        && name.len() <= MAX_SPEECH_NAME
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && Path::new(name).file_name().is_some_and(|base| base == name);
+    plain.then(|| name.to_owned())
+}
+
+/// Remove the `MEDIA:` lines and, when a voice item was among them,
+/// the `[[audio_as_voice]]` lines of `text` that name a pending
+/// speech path exactly. Directives inside fenced code stay, as do
+/// tags naming anything else: only emitted speech is dropped here,
+/// because [`deliver_speech`] sends those files typed. Returns
+/// `text` unchanged when nothing is pending.
+pub(crate) fn strip_speech_directives(text: &str, pending: &[(PathBuf, bool)]) -> String {
+    if pending.is_empty() {
+        return text.to_owned();
+    }
+    let mut tags: Vec<String> = Vec::with_capacity(pending.len() * 2);
+    let mut voice_tags: Vec<String> = Vec::new();
+    for (path, voice) in pending {
+        let shown = path.display();
+        let plain = format!("{MEDIA_TAG_PREFIX}{shown}");
+        let quoted = format!("{MEDIA_TAG_PREFIX}\"{shown}\"");
+        if *voice {
+            voice_tags.push(plain.clone());
+            voice_tags.push(quoted.clone());
+        }
+        tags.push(plain);
+        tags.push(quoted);
+    }
+    let mut fenced = false;
+    let mut stripped_voice = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced && voice_tags.iter().any(|tag| tag == trimmed) {
+            stripped_voice = true;
+        }
+    }
+    let mut fenced = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            kept.push(line);
+            continue;
+        }
+        if !fenced && tags.iter().any(|tag| tag == trimmed) {
+            continue;
+        }
+        if !fenced && stripped_voice && trimmed == VOICE_DIRECTIVE {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+/// Prefix of an outbound media directive.
+const MEDIA_TAG_PREFIX: &str = "MEDIA:";
+
+/// Message-wide directive voicing audio attachments.
+const VOICE_DIRECTIVE: &str = "[[audio_as_voice]]";
+
+/// Deliver one completed turn's speech (plan 07 S14) to the event's
+/// original route, once, in invocation order.
+///
+/// The outbox is first checked against `event` under `profile` at
+/// `generation`: a mismatch discards the list and refuses by name,
+/// delivering nothing. The pending list is then consumed exactly
+/// once. Each item goes out as verified bytes under its validated
+/// basename to the original chat and topic, quoting the original
+/// message, as obligation `"{base_id}:speech:{index}"` through the
+/// durable [`Outbox`], which reserves the obligation before the
+/// provider is called; a replay answers from the durable row and
+/// never uploads again. Voice is native only for a verified voice
+/// item on an adapter reporting voice support — an adapter without
+/// it takes the same item as plain media under its playable name,
+/// decided from its capabilities before any network use. A failed
+/// item is reported by name and never retried here: an uncertain
+/// receipt may already have reached the platform, so it is not
+/// resent as a file. Attachment bytes and names never appear in an
+/// error.
+#[allow(clippy::too_many_arguments, reason = "one completed turn delivery")]
+pub(crate) async fn deliver_speech(
+    out: &Outbox,
+    outbox: &BoundedSpeechOutbox,
+    event: &Event,
+    profile: &str,
+    generation: u64,
+    base_id: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let expected = (
+        profile.to_owned(),
+        event.msg.platform.clone(),
+        event.route.chat.clone(),
+        generation,
+    );
+    if outbox.binding() != expected {
+        outbox.discard();
+        return Err("speech outbox does not match the event; nothing was delivered".to_owned());
+    }
+    let platform = event.msg.platform.as_str();
+    let Some(adapter) = out.registry.shared(platform) else {
+        return Err(format!("no adapter registered for platform '{platform}'"));
+    };
+    let caps = adapter.capabilities();
+    let items = outbox.take();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let anchor = event
+        .msg
+        .message_id
+        .clone()
+        .filter(|id| !id.trim().is_empty());
+    let mut failure: Option<String> = None;
+    for (index, item) in items.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            failure.get_or_insert_with(|| {
+                "speech delivery stopped: the turn was cancelled".to_owned()
+            });
+            break;
+        }
+        let Some(file_name) = speech_file_name(&item.name) else {
+            failure
+                .get_or_insert_with(|| "speech attachment refused: invalid file name".to_owned());
+            continue;
+        };
+        if item.bytes.is_empty() {
+            failure.get_or_insert_with(|| "speech attachment refused: empty audio".to_owned());
+            continue;
+        }
+        // Native voice only where the item qualifies and the adapter
+        // reports it; otherwise the same bytes go as plain media.
+        let voice = item.voice && caps.voice_send;
+        if !voice && !caps.media_send {
+            failure.get_or_insert_with(|| {
+                format!("unsupported operation send_media on platform {platform}")
+            });
+            continue;
+        }
+        let message = MediaMessage {
+            chat_id: event.route.chat.clone(),
+            source: MediaSource::Bytes(item.bytes),
+            caption: None,
+            file_name: Some(file_name),
+            reply_to: None,
+        };
+        let obligation = format!("{base_id}:{SPEECH_SEGMENT}:{index}");
+        if let Err(error) = out
+            .send(
+                platform,
+                &event.route,
+                &obligation,
+                anchor.clone(),
+                Part::Media(message, voice),
+            )
+            .await
+        {
+            failure.get_or_insert(error);
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// The chats of one profile. One coordinator owns all these handles; every
@@ -268,11 +470,21 @@ impl InboundHandler for ChatHandler {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
-    use super::BoundedSpeechOutbox;
+    use async_trait::async_trait;
+    use hermes_agent::CancellationToken;
+    use hermes_gateway::{
+        AdapterCapabilities, AdapterError, AdapterRegistry, Event, InboundMessage, Kind,
+        MediaMessage, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+    };
+    use hermes_store::messaging::Mailbox;
     use hermes_tools::text_to_speech::{
         MAX_SPEECH_ATTACHMENTS_PER_TURN, MAX_SPEECH_BYTES_PER_TURN, SpeechAttachment,
     };
+
+    use super::{BoundedSpeechOutbox, deliver_speech, strip_speech_directives};
+    use crate::delivery::Outbox;
 
     fn attachment(name: &str, bytes: Vec<u8>) -> SpeechAttachment {
         SpeechAttachment {
@@ -341,5 +553,195 @@ mod tests {
             "a discarded outbox refuses further batches"
         );
         assert!(bytes_capped.take().is_empty(), "discard drops the list");
+    }
+
+    // ------------------------------------------------------- speech wire
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct SpeechSeen {
+        thread: Option<String>,
+        chat_id: String,
+        reply_to: Option<String>,
+        voice: bool,
+        file_name: Option<String>,
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct SpeechWire {
+        sent: Mutex<Vec<SpeechSeen>>,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for SpeechWire {
+        fn platform(&self) -> &str {
+            "telegram"
+        }
+
+        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            Err(AdapterError::unsupported("telegram", "send"))
+        }
+
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities {
+                media_send: true,
+                voice_send: true,
+                ..AdapterCapabilities::text_only()
+            }
+        }
+
+        async fn media_to(
+            &self,
+            route: &Route,
+            msg: &MediaMessage,
+            voice: bool,
+        ) -> Result<ReceiptId, AdapterError> {
+            let hermes_gateway::MediaSource::Bytes(bytes) = &msg.source else {
+                panic!("only verified bytes are sent");
+            };
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(SpeechSeen {
+                thread: route.thread.clone(),
+                chat_id: msg.chat_id.clone(),
+                reply_to: msg.reply_to.clone(),
+                voice,
+                file_name: msg.file_name.clone(),
+                bytes: bytes.clone(),
+            });
+            Ok(format!("s{}", sent.len()))
+        }
+    }
+
+    fn speech_event() -> Event {
+        Event {
+            msg: InboundMessage {
+                platform: "telegram".to_owned(),
+                chat_id: "-8".to_owned(),
+                user_id: "42".to_owned(),
+                text: "say this".to_owned(),
+                message_id: Some("m-1".to_owned()),
+                timestamp: 1_000.0,
+            },
+            route: Route {
+                chat: "-8".to_owned(),
+                kind: Kind::Thread,
+                thread: Some("9".to_owned()),
+                scope: None,
+            },
+            event_id: "e-1".to_owned(),
+            files: Vec::new(),
+            addressed: true,
+            callback: None,
+            bot: false,
+        }
+    }
+
+    fn speech_item(name: &str, bytes: &[u8], voice: bool) -> SpeechAttachment {
+        SpeechAttachment {
+            name: name.to_owned(),
+            path: PathBuf::from(format!("/profile/cache/audio/{name}")),
+            bytes: bytes.to_vec(),
+            voice,
+        }
+    }
+
+    /// Plan 07 S14: a completed turn's speech reaches the original
+    /// chat/topic as ordered native voice then plain media, once.
+    #[tokio::test]
+    async fn speech_delivers_once_on_original_topic() {
+        let home = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let wire = Arc::new(SpeechWire::default());
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared(wire.clone()).unwrap();
+        let out = Outbox::new(Arc::new(registry), mailbox);
+        let event = speech_event();
+        let cancel = CancellationToken::new();
+
+        // Two separate tool invocations export into the one outbox.
+        let speech = BoundedSpeechOutbox::new("default", "telegram", "-8", 7);
+        let sink = speech.sink();
+        sink(vec![speech_item("voice.ogg", b"OggS-opus", true)]).unwrap();
+        sink(vec![speech_item("plain.mp3", b"ID3-plain", false)]).unwrap();
+
+        // The answer text drops only the directives of emitted speech.
+        let text = "Listen:\n[[audio_as_voice]]\n\
+                    MEDIA:/profile/cache/audio/voice.ogg\n\
+                    MEDIA:/profile/cache/audio/plain.mp3\n\
+                    MEDIA:/elsewhere/other.mp3\nDone.";
+        let stripped = strip_speech_directives(text, &speech.pending_media());
+        assert!(
+            !stripped.contains("/profile/cache/audio/voice.ogg"),
+            "{stripped}"
+        );
+        assert!(
+            !stripped.contains("/profile/cache/audio/plain.mp3"),
+            "{stripped}"
+        );
+        assert!(!stripped.contains("[[audio_as_voice]]"), "{stripped}");
+        assert!(
+            stripped.contains("MEDIA:/elsewhere/other.mp3"),
+            "{stripped}"
+        );
+
+        deliver_speech(&out, &speech, &event, "default", 7, "urn:turn-1", &cancel)
+            .await
+            .unwrap();
+        let sent = wire.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "voice then media, in invocation order");
+        assert!(sent[0].voice, "verified Ogg goes as a native voice note");
+        assert_eq!(sent[0].file_name.as_deref(), Some("voice.ogg"));
+        assert_eq!(sent[0].bytes, b"OggS-opus");
+        assert!(!sent[1].voice, "plain MP3 goes as ordinary media");
+        assert_eq!(sent[1].file_name.as_deref(), Some("plain.mp3"));
+        assert_eq!(sent[1].bytes, b"ID3-plain");
+        for seen in &sent {
+            assert_eq!(seen.chat_id, "-8", "the original chat");
+            assert_eq!(seen.thread.as_deref(), Some("9"), "the original topic");
+            assert_eq!(seen.reply_to.as_deref(), Some("m-1"), "the reply anchor");
+        }
+
+        // A replay settles from the durable rows and sends nothing again.
+        let replay = BoundedSpeechOutbox::new("default", "telegram", "-8", 7);
+        let sink = replay.sink();
+        sink(vec![speech_item("voice.ogg", b"OggS-opus", true)]).unwrap();
+        sink(vec![speech_item("plain.mp3", b"ID3-plain", false)]).unwrap();
+        deliver_speech(&out, &replay, &event, "default", 7, "urn:turn-1", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.sent.lock().unwrap().len(),
+            2,
+            "no duplicate after replay"
+        );
+
+        // A discarded (cancelled or failed) turn delivers nothing.
+        let dropped = BoundedSpeechOutbox::new("default", "telegram", "-8", 7);
+        dropped.sink()(vec![speech_item("voice.ogg", b"OggS-opus", true)]).unwrap();
+        dropped.discard();
+        deliver_speech(&out, &dropped, &event, "default", 7, "urn:turn-2", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.sent.lock().unwrap().len(),
+            2,
+            "nothing for a discarded turn"
+        );
+
+        // An outbox bound to another turn is refused whole.
+        let foreign = BoundedSpeechOutbox::new("default", "telegram", "-8", 8);
+        foreign.sink()(vec![speech_item("voice.ogg", b"OggS-opus", true)]).unwrap();
+        assert!(
+            deliver_speech(&out, &foreign, &event, "default", 7, "urn:turn-3", &cancel)
+                .await
+                .is_err(),
+            "a binding mismatch delivers nothing"
+        );
+        assert_eq!(wire.sent.lock().unwrap().len(), 2);
+        assert!(foreign.take().is_empty(), "the refused list is discarded");
     }
 }

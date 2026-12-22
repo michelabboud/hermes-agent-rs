@@ -45,7 +45,6 @@ use hermes_gateway::{Event, Kind};
 use hermes_security::{RegexSecretScanner, SecretScanner};
 use hermes_store::messaging::Mailbox;
 use hermes_store::{SessionRepo, StoreError, StoreHolder, StoreResult};
-use hermes_tools::text_to_speech::SpeechAttachment;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -53,12 +52,13 @@ use super::approvals::{PromptGate, Snapshot};
 use super::busy::{Child, Lease, Next, Outcome, Queued, SteerReceipts, Turn};
 use super::media;
 use super::stream::{Artifact, Artifacts, Finish, Preview, Pump, StreamConfig, is_silent};
-use super::{BoundedSpeechOutbox, ChatHandler};
+use super::{BoundedSpeechOutbox, ChatHandler, deliver_speech, strip_speech_directives};
 use crate::chat_access::{DmRule, Policy, ReplyMode, Verdict, check};
 use crate::commands::Context;
 use crate::commands::jobs::{self, Job, Started};
 use crate::commands::preferences::BypassGate;
 use crate::commands::settings::ChatSettings;
+use crate::delivery::Outbox;
 use crate::platforms::{Binding, isolated_secrets};
 use crate::state::InflightSessionGuard;
 
@@ -454,7 +454,17 @@ impl ChatHandler {
             {
                 log("an answer was not delivered", &error);
             }
-            settle_speech_outbox(&speech_outbox, &result);
+            settle_speech_outbox(
+                &self.out,
+                &speech_outbox,
+                &result,
+                event,
+                &self.catalog.profile.name,
+                work.generation(),
+                &id,
+                work.cancel,
+            )
+            .await;
             return result;
         }
 
@@ -504,7 +514,17 @@ impl ChatHandler {
             }
             _ => result,
         };
-        settle_speech_outbox(&speech_outbox, &result);
+        settle_speech_outbox(
+            &self.out,
+            &speech_outbox,
+            &result,
+            event,
+            &self.catalog.profile.name,
+            work.generation(),
+            &id,
+            work.cancel,
+        )
+        .await;
         result
     }
 
@@ -718,8 +738,16 @@ impl ChatHandler {
         let footer = self.footer(work, fresh, started.elapsed())?;
         let header = work.header(true);
         let home = home.to_path_buf();
+        let speech_pending = speech_outbox.pending_media();
         let finish = blocking(move || {
             let (text, files) = deliverable(&outcome, &artifacts, &home)?;
+            // Speech goes typed at settlement; drop only its own
+            // duplicate directives from the words, before extraction
+            // would degrade them. Speech alone is not a blank answer.
+            let text = strip_speech_directives(&text, &speech_pending);
+            if text.trim().is_empty() && files.is_empty() && !speech_pending.is_empty() {
+                return Ok(Finish::Silent);
+            }
             compose(&home, text, &files, footer.as_deref(), header.as_deref())
         });
         finish.await
@@ -1164,20 +1192,33 @@ fn copy(store: &StoreHolder, parent: &str, sid: &str) -> StoreResult<bool> {
 
 // ------------------------------------------------------------------ answer
 
-/// Settle one turn's speech outbox (plan 07 S14a): a completed
-/// turn consumes the pending list exactly once — the returned
-/// items are what plan 07 S14 delivers — and every other outcome
-/// discards the list.
-fn settle_speech_outbox(
+/// Settle one turn's speech outbox (plan 07 S14): a completed turn
+/// delivers its pending list once, to the original event, under
+/// the turn's obligation id; every other outcome discards the
+/// list. A delivery refusal is logged without attachment bytes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of one turn settlement"
+)]
+async fn settle_speech_outbox(
+    out: &Outbox,
     outbox: &BoundedSpeechOutbox,
     result: &Result<Outcome, String>,
-) -> Vec<SpeechAttachment> {
+    event: &Event,
+    profile: &str,
+    generation: u64,
+    base_id: &str,
+    cancel: &CancellationToken,
+) {
     match result {
-        Ok(Outcome::Done) => outbox.take(),
-        _ => {
-            outbox.discard();
-            Vec::new()
+        Ok(Outcome::Done) => {
+            if let Err(error) =
+                deliver_speech(out, outbox, event, profile, generation, base_id, cancel).await
+            {
+                log("speech was not delivered", &error);
+            }
         }
+        _ => outbox.discard(),
     }
 }
 
