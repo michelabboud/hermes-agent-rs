@@ -998,6 +998,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
+            nous: None,
         }
     }
 

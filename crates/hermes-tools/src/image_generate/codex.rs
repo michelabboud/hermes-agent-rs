@@ -671,6 +671,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
+            nous: None,
         }
     }
 
@@ -862,6 +863,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
+            nous: None,
         };
         let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
             .await

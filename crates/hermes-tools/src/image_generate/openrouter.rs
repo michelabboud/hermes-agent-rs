@@ -80,6 +80,9 @@ pub(super) struct OpenRouterFailure {
     pub(super) usage: Option<Value>,
     /// Whether the default chain may continue with the next model.
     retryable: bool,
+    /// Upstream HTTP status when the failure came from a response
+    /// (Portal entitlement classification, plan 08 F4).
+    pub(super) status: Option<u16>,
 }
 
 impl OpenRouterFailure {
@@ -90,11 +93,17 @@ impl OpenRouterFailure {
             model: model.to_string(),
             usage: None,
             retryable,
+            status: None,
         }
     }
 
     fn with_usage(mut self, usage: Option<Value>) -> Self {
         self.usage = usage;
+        self
+    }
+
+    fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
         self
     }
 }
@@ -327,6 +336,105 @@ pub(super) async fn generate_openrouter(
     ))
 }
 
+/// Nous Portal image generation through the chat surface (plan
+/// 08 F4): the resolved Nous OpenAI-compatible runtime speaks the
+/// same chat-completions image shape, but Portal routing is
+/// single-model and final — an explicit Portal model NEVER falls
+/// back to another model or backend. The endpoint carries the
+/// resolved Portal base and Nous bearer (resolved by the
+/// registering layer, gated to that exact origin by the payload
+/// layer). HTTP 401/403 answers are named managed-entitlement
+/// refusals; every other failure keeps its chat classification
+/// with Portal naming. No OpenRouter attribution headers travel
+/// to the Portal runtime.
+#[allow(clippy::result_large_err)]
+pub(super) async fn generate_portal_chat(
+    config: &ImageGenToolConfig,
+    endpoint: &ProviderEndpoint,
+    request: &ImageGenRequest,
+) -> Result<OpenRouterOutcome, OpenRouterFailure> {
+    let model = [request.model.as_deref(), endpoint.model.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(str::to_string);
+    let Some(model_id) = model else {
+        return Err(OpenRouterFailure::new(
+            "Nous Portal image model is not configured (set NOUS_IMAGE_MODEL or image_gen.nous.model).".into(),
+            "invalid_argument",
+            "",
+            false,
+        ));
+    };
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() {
+        return Err(OpenRouterFailure::new(
+            "image prompt is empty".into(),
+            "invalid_argument",
+            &model_id,
+            false,
+        ));
+    }
+    let aspect = resolve_aspect_ratio(request.aspect_ratio.as_deref());
+    let base = match validate_base_url(endpoint.base_url.trim()) {
+        Ok(base) => base,
+        Err(error) => {
+            let (error_type, message) = super::map_media_error(&error);
+            return Err(OpenRouterFailure::new(
+                message, error_type, &model_id, false,
+            ));
+        }
+    };
+    let headers = auth_header(&endpoint.api_key);
+    let mut content: Vec<Value> = vec![json!({"type": "text", "text": prompt})];
+    let mut references: Vec<String> = Vec::new();
+    if let Some(primary) = &request.image_url {
+        references.push(primary.clone());
+    }
+    references.extend(request.reference_image_urls.iter().cloned());
+    for reference in references.iter().take(MAX_REFERENCE_IMAGES) {
+        if let Some(part) = to_image_url_part(reference) {
+            content.push(json!({"type": "image_url", "image_url": {"url": part}}));
+        }
+    }
+    match attempt_chat_model(config, &base, &headers, &model_id, aspect, &content).await {
+        Ok(mut outcome) => {
+            outcome.result.provider = "nous".to_string();
+            Ok(outcome)
+        }
+        Err(failure) => {
+            if matches!(failure.status, Some(401 | 403)) {
+                // Entitlement failure: name it, drop any upstream
+                // body text, never retry another backend.
+                return Err(OpenRouterFailure::new(
+                    format!(
+                        "Nous Portal refused image model '{model_id}': the Nous managed entitlement does not cover this call."
+                    ),
+                    "nous_entitlement_required",
+                    &model_id,
+                    false,
+                )
+                .with_usage(failure.usage)
+                .with_status(failure.status.unwrap_or_default()));
+            }
+            let message = if failure.error_type == "model_access" {
+                format!(
+                    "Nous Portal can't reach image model '{}': the Nous managed entitlement does not cover it.",
+                    failure.model
+                )
+            } else {
+                failure.message.replace(DISPLAY_NAME, "Nous Portal")
+            };
+            let mut renamed =
+                OpenRouterFailure::new(message, failure.error_type, &failure.model, false);
+            renamed.usage = failure.usage;
+            renamed.status = failure.status;
+            Err(renamed)
+        }
+    }
+}
+
 /// One `/chat/completions` attempt for one chain model.
 // Consumed immediately by generate_openrouter (see its allow).
 #[allow(clippy::result_large_err)]
@@ -377,7 +485,8 @@ async fn attempt_chat_model(
     if !(200..300).contains(&resp.status) {
         let upstream = extract_error_message(&resp.body);
         if let Some(hint) = access_error_hint(model_id, resp.status, &upstream) {
-            return Err(OpenRouterFailure::new(hint, "model_access", model_id, true));
+            return Err(OpenRouterFailure::new(hint, "model_access", model_id, true)
+                .with_status(resp.status));
         }
         let message = if upstream.is_empty() {
             MediaError::HttpStatus {
@@ -388,12 +497,9 @@ async fn attempt_chat_model(
         } else {
             upstream
         };
-        return Err(OpenRouterFailure::new(
-            message,
-            "api_error",
-            model_id,
-            false,
-        ));
+        return Err(
+            OpenRouterFailure::new(message, "api_error", model_id, false).with_status(resp.status),
+        );
     }
     let value: Value = match serde_json::from_slice(&resp.body) {
         Ok(value) => value,
@@ -579,6 +685,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
+            nous: None,
         }
     }
 

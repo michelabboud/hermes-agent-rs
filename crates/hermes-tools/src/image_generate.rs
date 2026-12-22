@@ -26,9 +26,17 @@
 //! this crate never reads env or config files, and keys are never logged.
 //! Unset selection falls back to `fal` (upstream in-tree fallback); an
 //! unknown or unimplemented provider is a named error payload at call
-//! time listing the implemented subset, never silent. `nous` (managed
-//! gateway) is refused by name: no managed route is wired in this build,
-//! and upstream forbids silently falling back to a direct key there.
+//! time listing the implemented subset, never silent. `nous`
+//! (managed gateway, plan 08 F4) routes by the stored model through
+//! the scoped Nous entitlement: absent or FAL model IDs go to the
+//! managed FAL queue (`fal-queue`) on the configured FAL gateway
+//! origin, registered Krea IDs go to the managed Krea gateway (with
+//! the upstream pre-job fallback to managed FAL when the Krea
+//! gateway is not eligible), and every other explicitly selected
+//! Nous model goes to the Nous Portal OpenAI-compatible runtime
+//! through the chat image adapter with no fallthrough. Selection
+//! of `nous` never falls back to a direct provider key, even when
+//! one is configured; a missing entitlement is a named refusal.
 //!
 //! Success/error envelopes mirror upstream `success_response` /
 //! `error_response`: `{success, image, model, prompt, aspect_ratio,
@@ -76,7 +84,7 @@ pub(crate) mod xai;
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
-pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 8] = [
+pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 9] = [
     "fal",
     "deepinfra",
     "openai",
@@ -85,10 +93,11 @@ pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 8] = [
     "openrouter",
     "xai",
     "openai-codex",
+    "nous",
 ];
 /// Upstream provider ids deliberately not implemented here (named in
 /// `unsupported_provider` errors, never silently rerouted).
-pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 1] = ["nous"];
+pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 0] = [];
 /// Delivery-image download timeout (upstream `save_url_image` timeout).
 pub const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Local source inlining cap (bytes read from a profile-local file).
@@ -125,6 +134,264 @@ impl ProviderEndpoint {
     }
 }
 
+/// Managed Nous gateway configuration (plan 08 F4): the scoped
+/// Nous token, the configured gateway origins, the resolved Portal
+/// runtime, and the stored Nous image model, all resolved by the
+/// registering layer (`turn_factory`) from profile secrets/config.
+/// No `Debug` impl: the bearers must never print. Reconstruction
+/// note: the Python `tools/image_generation_managed.py` bodies are
+/// absent from this checkout, so origin derivation mirrors the
+/// landed C2/C3 managed-gateway seams (`build_vendor_gateway_url`
+/// for the FAL/Krea gateway origins, the canonical Nous inference
+/// base for Portal) and model precedence mirrors the landed
+/// per-provider pins (`NOUS_IMAGE_MODEL` env over
+/// `image_gen.nous.model` over shared `image_gen.model`).
+#[derive(Clone)]
+pub struct NousManagedConfig {
+    /// Scoped Nous gateway token (`TOOL_GATEWAY_USER_TOKEN`):
+    /// sent only to the configured FAL/Krea gateway origins.
+    pub bearer: String,
+    /// Managed FAL queue gateway origin (`FAL_GATEWAY_URL` over
+    /// `fal-gateway.<TOOL_GATEWAY_DOMAIN>`); `None` when the
+    /// configured derivation is invalid.
+    pub fal_gateway_origin: Option<String>,
+    /// Managed Krea gateway origin (`KREA_GATEWAY_URL` over
+    /// `krea-gateway.<TOOL_GATEWAY_DOMAIN>`); `None` when absent
+    /// or invalid, which makes the managed Krea route fall back
+    /// pre-job to the managed FAL queue.
+    pub krea_gateway_origin: Option<String>,
+    /// Resolved Nous OpenAI-compatible Portal runtime base (the
+    /// canonical inference base, `/v1` included).
+    pub portal_base_url: String,
+    /// Nous account bearer for the Portal runtime (profile
+    /// `nous` OAuth grant); `None` falls back to the scoped
+    /// gateway bearer.
+    pub portal_bearer: Option<String>,
+    /// Stored Nous image model (`NOUS_IMAGE_MODEL` over
+    /// `image_gen.nous.model` over shared `image_gen.model`).
+    pub model: Option<String>,
+}
+
+impl NousManagedConfig {
+    /// Normalized exact origins (scheme://host:port) the scoped
+    /// bearer may reach: the configured FAL/Krea gateway origins
+    /// and the Portal runtime origin, nothing else.
+    fn allowed_origins(&self) -> Vec<String> {
+        let mut origins: Vec<String> = Vec::new();
+        for candidate in [
+            self.fal_gateway_origin.as_deref(),
+            self.krea_gateway_origin.as_deref(),
+            Some(self.portal_base_url.as_str()),
+        ] {
+            if let Some(origin) =
+                candidate.and_then(|value| exact_origin_of(&normalize_origin(value)))
+                && !origins.contains(&origin)
+            {
+                origins.push(origin);
+            }
+        }
+        origins
+    }
+}
+
+/// Trim a configured origin/base for joining: surrounding
+/// whitespace and trailing slashes go, interior preserved.
+fn normalize_origin(value: &str) -> String {
+    value.trim().trim_end_matches('/').to_string()
+}
+
+/// Whether a lowercased host is loopback (`localhost`, a
+/// `*.localhost` name, or a loopback IP literal), mirroring the
+/// C2 connector-gateway origin validation.
+fn is_loopback_host_name(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Normalized exact origin (`scheme://host:port`, effective port
+/// explicit) of a URL, for C2-style exact origin comparison:
+/// `https://h` and `https://h:443` compare equal while a different
+/// port does not; path, query and fragment never participate.
+/// `None` for non-http(s) schemes, userinfo, malformed
+/// authorities, unparseable ports, or plain HTTP to a non-loopback
+/// host (mirrors the C2 `parse_origin` rule). The URL itself is
+/// never echoed anywhere this result feeds.
+fn exact_origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    if rest.is_empty() || rest.contains(char::is_whitespace) || rest.contains('@') {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            after.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        let host = host.to_ascii_lowercase();
+        if scheme == "http" && !is_loopback_host_name(&host) {
+            return None;
+        }
+        return Some(format!("{scheme}://[{host}]:{port}"));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port_str)) => (host, port_str.parse::<u16>().ok()?),
+        None => (authority, default_port),
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    if scheme == "http" && !is_loopback_host_name(&host) {
+        return None;
+    }
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Validate one configured managed origin/base (C2 `parse_origin`
+/// rules): HTTPS (HTTP for loopback test hosts only), a host, no
+/// userinfo, query or fragment. Returns the de-trailed configured
+/// form for joining, or `None` (callers must not silently fall
+/// back to a different origin for auth traffic).
+fn valid_configured_origin(value: &str) -> Option<String> {
+    let trimmed = normalize_origin(value);
+    if trimmed.contains(['?', '#']) || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    exact_origin_of(&trimmed)?;
+    Some(trimmed)
+}
+
+/// Transport gate for managed Nous auth traffic (plan 08 F4, C2
+/// exact-origin rule): any request carrying an `Authorization`
+/// header may only execute when its exact origin is one of the
+/// configured Nous gateway/Portal origins, and a redirect answer
+/// to auth traffic is refused instead of followed. Breaches are
+/// static messages — never the URL, never credential material.
+struct NousOriginGateTransport {
+    inner: Arc<dyn HttpTransport>,
+    allowed_origins: Vec<String>,
+}
+
+impl NousOriginGateTransport {
+    fn gate(&self, req: &HttpRequest) -> MediaResult<()> {
+        if !request_carries_auth(req) {
+            return Ok(());
+        }
+        match exact_origin_of(&req.url) {
+            Some(origin) if self.allowed_origins.contains(&origin) => Ok(()),
+            _ => Err(MediaError::Transport {
+                provider: "nous".into(),
+                detail: "nous managed bearer refused: request origin is not a configured Nous gateway origin".into(),
+            }),
+        }
+    }
+
+    fn refuse_auth_redirect(
+        req: &HttpRequest,
+        resp: &hermes_media::transport::HttpResponse,
+    ) -> MediaResult<()> {
+        if request_carries_auth(req) && (300..400).contains(&resp.status) {
+            return Err(MediaError::Transport {
+                provider: "nous".into(),
+                detail: "nous managed auth traffic redirect refused".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn request_carries_auth(req: &HttpRequest) -> bool {
+    req.headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+}
+
+#[async_trait::async_trait]
+impl HttpTransport for NousOriginGateTransport {
+    async fn execute(
+        &self,
+        req: &HttpRequest,
+    ) -> MediaResult<hermes_media::transport::HttpResponse> {
+        self.gate(req)?;
+        let resp = self.inner.execute(req).await?;
+        Self::refuse_auth_redirect(req, &resp)?;
+        Ok(resp)
+    }
+
+    async fn execute_pinned(
+        &self,
+        req: &HttpRequest,
+        resolutions: PinnedResolutions,
+    ) -> MediaResult<hermes_media::transport::HttpResponse> {
+        self.gate(req)?;
+        let resp = self.inner.execute_pinned(req, resolutions).await?;
+        Self::refuse_auth_redirect(req, &resp)?;
+        Ok(resp)
+    }
+}
+
+/// Managed Nous backend a stored model routes to (plan 08 F4,
+/// reconstruction of Python `managed_route` /
+/// `managed_backend_for_model`): FAL queue, managed Krea, or
+/// Portal chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NousBackend {
+    /// `fal-queue`: absent model or a FAL model ID.
+    FalQueue,
+    /// `krea`: a registered Krea model ID.
+    Krea,
+    /// Portal: any other explicitly selected Nous model.
+    Portal,
+}
+
+/// Whether `id` is a registered Krea model ID. The Krea resolver
+/// falls unknown IDs through to the default, so an exact match
+/// against the resolved canonical ID holds exactly for the
+/// registered set (the default ID included).
+fn is_registered_krea_model(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty() && krea::resolve_model(None, Some(trimmed)) == trimmed
+}
+
+/// Whether `id` is a FAL model ID: a ported FAL catalog ID or any
+/// `fal-ai/…` endpoint ID.
+fn is_fal_model_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    hermes_media::image_gen::fal_image_catalog(trimmed).is_some() || trimmed.starts_with("fal-ai/")
+}
+
+/// Route one stored Nous model to its managed backend: absent or
+/// FAL model ID -> `fal-queue`, registered Krea ID -> `krea`,
+/// everything else -> Portal (no fallthrough, ever).
+fn managed_backend_for_model(model: Option<&str>) -> NousBackend {
+    let Some(id) = model.map(str::trim).filter(|id| !id.is_empty()) else {
+        return NousBackend::FalQueue;
+    };
+    if is_registered_krea_model(id) {
+        NousBackend::Krea
+    } else if is_fal_model_id(id) {
+        NousBackend::FalQueue
+    } else {
+        NousBackend::Portal
+    }
+}
+
 /// Resolved tool configuration: per-provider endpoints, the
 /// `image_gen.provider` selection, the injected HTTP transport, and the
 /// profile-confined filesystem roots. No env/config reads happen here.
@@ -148,6 +415,11 @@ pub struct ImageGenToolConfig {
     /// DNS resolver for untrusted source/result URLs; `None` uses the
     /// system resolver ([`crate::url_guard::validate_public_https_url`]).
     pub dns_resolver: Option<Arc<crate::url_guard::DnsResolver>>,
+    /// Managed Nous gateway configuration (plan 08 F4); `None`
+    /// leaves an explicit `nous` selection unentitled (named
+    /// refusal, never a direct-key fallback). Set through
+    /// [`ImageGenToolConfig::with_nous_managed`].
+    pub nous: Option<NousManagedConfig>,
 }
 
 impl ImageGenToolConfig {
@@ -167,7 +439,48 @@ impl ImageGenToolConfig {
             poll_interval: FAL_POLL_INTERVAL,
             max_polls: FAL_MAX_POLLS,
             dns_resolver: None,
+            nous: None,
         }
+    }
+
+    /// Attach the managed Nous gateway configuration resolved by
+    /// the registering layer (scoped token, configured gateway
+    /// origins, resolved Portal runtime + bearer, stored model).
+    /// Bearers travel only inside the config; nothing here logs.
+    pub fn with_nous_managed(
+        mut self,
+        bearer: String,
+        fal_gateway_origin: Option<String>,
+        krea_gateway_origin: Option<String>,
+        portal_base_url: String,
+        portal_bearer: Option<String>,
+        model: Option<String>,
+    ) -> Self {
+        self.nous = Some(NousManagedConfig {
+            bearer,
+            fal_gateway_origin,
+            krea_gateway_origin,
+            portal_base_url,
+            portal_bearer,
+            model,
+        });
+        self
+    }
+
+    /// Clone with the transport wrapped in the Nous exact-origin
+    /// gate (plan 08 F4 / C2): authenticated managed traffic may
+    /// only reach the configured gateway/Portal origins, and
+    /// redirects on auth traffic are refused. Direct-provider
+    /// dispatch never sees the gate.
+    fn gated_for_nous(&self) -> ImageGenToolConfig {
+        let mut gated = self.clone();
+        if let Some(nous) = self.nous.as_ref() {
+            gated.transport = Arc::new(NousOriginGateTransport {
+                inner: self.transport.clone(),
+                allowed_origins: nous.allowed_origins(),
+            });
+        }
+        gated
     }
 }
 
@@ -333,6 +646,44 @@ fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabi
             max_reference_images: codex::MAX_SOURCE_IMAGES,
             supports_upscale: false,
         },
+        "nous" => {
+            // Managed routing advertises the backend the stored
+            // model resolves to (plan 08 F4): Portal is the chat
+            // adapter (three references, no upscale), every other
+            // backend mirrors its direct provider's shape.
+            let model_pin = config
+                .nous
+                .as_ref()
+                .and_then(|managed| managed.model.as_deref());
+            match managed_backend_for_model(model_pin) {
+                NousBackend::Portal => ImageCapabilities {
+                    modalities: vec!["text".into(), "image".into()],
+                    max_reference_images: openrouter::MAX_REFERENCE_IMAGES,
+                    supports_upscale: false,
+                },
+                NousBackend::Krea => ImageCapabilities {
+                    modalities: vec!["text".into(), "image".into()],
+                    max_reference_images: krea::advertised_max_references(model_pin),
+                    supports_upscale: true,
+                },
+                NousBackend::FalQueue => {
+                    let model = resolve_fal_image_model(None, model_pin);
+                    if model.edit_endpoint.is_some() {
+                        ImageCapabilities {
+                            modalities: vec!["text".into(), "image".into()],
+                            max_reference_images: model.max_reference_images,
+                            supports_upscale: true,
+                        }
+                    } else {
+                        ImageCapabilities {
+                            modalities: vec!["text".into()],
+                            max_reference_images: 0,
+                            supports_upscale: true,
+                        }
+                    }
+                }
+            }
+        }
         _ => {
             let model_pin = config
                 .providers
@@ -518,6 +869,7 @@ fn key_env_for(provider: &str) -> &'static str {
         "openai-codex" => {
             "Codex OAuth access token (providers.openai-codex in auth.json; sign in with Codex)"
         }
+        "nous" => "TOOL_GATEWAY_USER_TOKEN (scoped Nous managed gateway token)",
         _ => "the provider API key",
     }
 }
@@ -535,15 +887,177 @@ fn default_base_for(provider: &str) -> &'static str {
     }
 }
 
+/// Effective dispatch after provider resolution: the envelope
+/// `selection` (what the user picked; `nous` for every managed
+/// route), the internal `dispatch` provider whose wire runs
+/// (`fal`/`krea`/`portal` for managed routes, the selection
+/// itself for direct providers), the owned endpoint to run it
+/// against, and the managed backend when the Nous gateway owns
+/// the call.
+struct ResolvedImageProvider {
+    selection: String,
+    dispatch: String,
+    endpoint: ProviderEndpoint,
+    nous_backend: Option<NousBackend>,
+}
+
+/// Named refusal for an explicit Nous selection without a usable
+/// managed entitlement. Never falls back to a direct key, even
+/// when one is configured (managed billing choice is retained).
+fn nous_entitlement_refusal(config: &ImageGenToolConfig, prompt: &str, aspect: &str) -> Value {
+    image_error(
+        &format!(
+            "image_gen.provider='nous' selects the managed Nous gateway, but no Nous managed entitlement is configured for this profile (no scoped Nous gateway token). It never falls back to a direct provider key. Sign in with Nous or configure the managed gateway token, or choose another image provider. Implemented providers: {}. Configured providers: {}.",
+            implemented_list(),
+            configured_list(config)
+        ),
+        "nous_entitlement_required",
+        "nous",
+        "",
+        prompt,
+        aspect,
+    )
+}
+
+/// Named refusal when the managed route the stored model selects
+/// has no valid configured origin (Portal never reroutes).
+fn nous_gateway_refusal(backend: &str, prompt: &str, aspect: &str) -> Value {
+    image_error(
+        &format!(
+            "Nous managed image routing selected {backend} for the stored model, but no valid configured gateway origin is available for it. It never falls back to a direct provider key; configure the Nous gateway origin or choose another image provider."
+        ),
+        "nous_gateway_unavailable",
+        "nous",
+        "",
+        prompt,
+        aspect,
+    )
+}
+
+/// Resolve the `nous` selection against the managed configuration:
+/// route by the stored model (absent/FAL -> `fal-queue`, registered
+/// Krea -> managed `krea` with the pre-job FAL fallback when the
+/// Krea gateway is not eligible, everything else -> Portal chat
+/// with no fallthrough). The endpoint always carries the scoped
+/// Nous credential and the configured origin — never a direct key.
+fn resolve_nous_provider(
+    config: &ImageGenToolConfig,
+    prompt: &str,
+    aspect: &str,
+) -> Result<ResolvedImageProvider, Value> {
+    let Some(managed) = config.nous.as_ref() else {
+        return Err(nous_entitlement_refusal(config, prompt, aspect));
+    };
+    if managed.bearer.trim().is_empty() {
+        return Err(nous_entitlement_refusal(config, prompt, aspect));
+    }
+    let model = managed
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let fal_endpoint = |model: Option<String>| ProviderEndpoint {
+        api_key: Some(managed.bearer.clone()),
+        base_url: managed
+            .fal_gateway_origin
+            .as_deref()
+            .and_then(valid_configured_origin)
+            .unwrap_or_default(),
+        model,
+    };
+    let resolved =
+        |dispatch: &str, endpoint: ProviderEndpoint, backend: NousBackend| ResolvedImageProvider {
+            selection: "nous".to_string(),
+            dispatch: dispatch.to_string(),
+            endpoint,
+            nous_backend: Some(backend),
+        };
+    match managed_backend_for_model(model.as_deref()) {
+        NousBackend::FalQueue => {
+            if managed
+                .fal_gateway_origin
+                .as_deref()
+                .and_then(valid_configured_origin)
+                .is_none()
+            {
+                return Err(nous_gateway_refusal("fal-queue", prompt, aspect));
+            }
+            Ok(resolved("fal", fal_endpoint(model), NousBackend::FalQueue))
+        }
+        NousBackend::Krea => {
+            match managed
+                .krea_gateway_origin
+                .as_deref()
+                .and_then(valid_configured_origin)
+            {
+                // Eligible pre-job: the managed Krea gateway owns
+                // the call; failures after submission are final.
+                Some(origin) => Ok(resolved(
+                    "krea",
+                    ProviderEndpoint {
+                        api_key: Some(managed.bearer.clone()),
+                        base_url: origin,
+                        model: model.clone(),
+                    },
+                    NousBackend::Krea,
+                )),
+                // Not eligible pre-job (upstream
+                // `fallback_eligible`): fall back to the managed
+                // FAL queue — still scoped-token billing, never a
+                // personal key.
+                None => {
+                    if managed
+                        .fal_gateway_origin
+                        .as_deref()
+                        .and_then(valid_configured_origin)
+                        .is_none()
+                    {
+                        return Err(nous_gateway_refusal("krea", prompt, aspect));
+                    }
+                    Ok(resolved("fal", fal_endpoint(None), NousBackend::FalQueue))
+                }
+            }
+        }
+        NousBackend::Portal => {
+            let base = valid_configured_origin(&managed.portal_base_url);
+            let bearer = managed
+                .portal_bearer
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| managed.bearer.clone());
+            if base.is_none() {
+                return Err(nous_gateway_refusal("portal", prompt, aspect));
+            }
+            if bearer.trim().is_empty() {
+                return Err(nous_entitlement_refusal(config, prompt, aspect));
+            }
+            Ok(resolved(
+                "portal",
+                ProviderEndpoint {
+                    api_key: Some(bearer),
+                    base_url: base.unwrap_or_default(),
+                    model,
+                },
+                NousBackend::Portal,
+            ))
+        }
+    }
+}
+
 /// Resolve the effective provider and its endpoint, or the named error
 /// envelope to return. Selection: agent `provider` arg (compat/replay)
-/// -> configured default -> upstream fal fallback.
-fn resolve_provider<'a>(
-    config: &'a ImageGenToolConfig,
+/// -> configured default -> upstream fal fallback. An explicit
+/// `nous` selection routes through the managed gateway by stored
+/// model and never falls back to a direct key.
+fn resolve_provider(
+    config: &ImageGenToolConfig,
     args: &Value,
     prompt: &str,
     aspect: &str,
-) -> Result<(&'a str, &'a ProviderEndpoint), Value> {
+) -> Result<ResolvedImageProvider, Value> {
     let wanted = arg_string(args, "provider")
         .map(|p| canonical_image_provider(&p))
         .filter(|p| !p.is_empty())
@@ -559,14 +1073,7 @@ fn resolve_provider<'a>(
         Err(image_error(&error, error_type, &wanted, "", prompt, aspect))
     };
     if wanted == "nous" {
-        return fail(
-            format!(
-                "image_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: {}. Configured providers: {}.",
-                implemented_list(),
-                configured_list(config)
-            ),
-            "unsupported_provider",
-        );
+        return resolve_nous_provider(config, prompt, aspect);
     }
     if !IMPLEMENTED_IMAGE_PROVIDERS.contains(&wanted.as_str()) {
         let known = UNSUPPORTED_IMAGE_PROVIDERS.contains(&wanted.as_str());
@@ -575,12 +1082,19 @@ fn resolve_provider<'a>(
         } else {
             "provider_not_registered"
         };
+        let not_ported = if UNSUPPORTED_IMAGE_PROVIDERS.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Upstream providers not ported: {}.",
+                UNSUPPORTED_IMAGE_PROVIDERS.join(", ")
+            )
+        };
         return fail(
             format!(
-                "image_gen.provider='{wanted}' is not implemented in this build. Implemented providers: {}. Configured providers: {}. Upstream providers not ported: {}.",
+                "image_gen.provider='{wanted}' is not implemented in this build. Implemented providers: {}. Configured providers: {}.{not_ported}",
                 implemented_list(),
                 configured_list(config),
-                UNSUPPORTED_IMAGE_PROVIDERS.join(", ")
             ),
             error_type,
         );
@@ -606,25 +1120,12 @@ fn resolve_provider<'a>(
             "auth_required",
         );
     }
-    Ok((provider_name_leak(&wanted, config), endpoint))
-}
-
-// The returned provider str must borrow from config or the wanted local;
-// normalize by returning a leaked-free static where possible. Providers in
-// the implemented set are statics; anything else already failed above.
-fn provider_name_leak<'a>(wanted: &str, config: &'a ImageGenToolConfig) -> &'a str {
-    for known in IMPLEMENTED_IMAGE_PROVIDERS {
-        if known == wanted {
-            return known;
-        }
-    }
-    // Unreachable after the implemented-set check; keep config keys valid.
-    config
-        .providers
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(wanted))
-        .map(String::as_str)
-        .unwrap_or("fal")
+    Ok(ResolvedImageProvider {
+        selection: wanted.clone(),
+        dispatch: wanted,
+        endpoint: endpoint.clone(),
+        nous_backend: None,
+    })
 }
 
 /// Map a media error to upstream `error_type` names. Messages never carry
@@ -1214,14 +1715,31 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
 
     // Resolve the provider (and its capabilities) before touching any
     // source file: text-only providers must never trigger local reads.
-    let (provider, endpoint) = match resolve_provider(config, args, &prompt, aspect) {
-        Ok(pair) => pair,
+    // `provider` is the envelope selection (`nous` for every managed
+    // route); `dispatch_provider` is the wire that actually runs.
+    let resolved = match resolve_provider(config, args, &prompt, aspect) {
+        Ok(resolved) => resolved,
         Err(envelope) => return envelope,
     };
-    let sources = if provider == "meta-ai" {
+    let provider = resolved.selection.as_str();
+    let dispatch_provider = resolved.dispatch.as_str();
+    let endpoint_owned = resolved.endpoint;
+    let endpoint = &endpoint_owned;
+    // Managed dispatch runs on the exact-origin-gated transport so
+    // the scoped bearer can never cross to an unconfigured origin
+    // (provider-returned queue URLs included); delivery downloads
+    // below keep the ungated transport and never carry credentials.
+    let gated_config;
+    let effective_config = if resolved.nous_backend.is_some() {
+        gated_config = config.gated_for_nous();
+        &gated_config
+    } else {
+        config
+    };
+    let sources = if dispatch_provider == "meta-ai" {
         // Upstream Meta generation ignores source arguments entirely.
         Vec::new()
-    } else if provider == "deepinfra" && raw_sources.iter().any(|s| !s.trim().is_empty()) {
+    } else if dispatch_provider == "deepinfra" && raw_sources.iter().any(|s| !s.trim().is_empty()) {
         return image_error(
             "DeepInfra image generation is text-to-image only in this backend; image_url and reference_image_urls are unsupported.",
             "modality_unsupported",
@@ -1230,7 +1748,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             &prompt,
             aspect,
         );
-    } else if provider == "krea" {
+    } else if dispatch_provider == "krea" {
         // Krea inlines raw sources itself under its own caps and
         // 3 MiB local budget (F1c); the generic 25 MiB/sniff inlining
         // would erase the raw lengths it needs before encoding.
@@ -1239,7 +1757,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
-    } else if provider == "xai" {
+    } else if dispatch_provider == "xai" {
         // xAI preflights its three-source cap and per-source validity
         // before any file is opened, then inlines confined locals
         // itself (F2); the generic inlining would open files first.
@@ -1248,7 +1766,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
-    } else if provider == "openai-codex" {
+    } else if dispatch_provider == "openai-codex" {
         // Codex preflights its sixteen-source cap and normalises
         // sources itself (F3c, `_normalize_input_images`); the
         // generic inlining would open files before the cap trips.
@@ -1268,7 +1786,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     // Krea 2 legacy-only style references (no image sources) still
     // make the call an image modality (upstream `has_images` on the
     // built payload).
-    let krea_legacy_refs = provider == "krea"
+    let krea_legacy_refs = dispatch_provider == "krea"
         && matches!(
             args.get("image_style_references"),
             Some(Value::Array(items))
@@ -1286,7 +1804,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         return image_error(&message, "io_error", provider, "", &prompt, aspect);
     }
     let base = if endpoint.base_url.trim().is_empty() {
-        default_base_for(provider).to_string()
+        default_base_for(dispatch_provider).to_string()
     } else {
         endpoint.base_url.trim().to_string()
     };
@@ -1371,12 +1889,29 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
 
     let xai_resolution = arg_string(args, "resolution");
 
+    // Managed Krea gateway refusal (upstream): styles/moodboards
+    // are direct-Krea-only knobs; the managed route refuses them
+    // by name before any network call instead of silently
+    // dropping or rerouting them.
+    if resolved.nous_backend == Some(NousBackend::Krea)
+        && (krea_options.styles.is_some() || krea_options.moodboards.is_some())
+    {
+        return image_error(
+            "Nous managed Krea gateway does not accept styles or moodboards; omit them or select the direct krea provider.",
+            "modality_unsupported",
+            provider,
+            "",
+            &prompt,
+            aspect,
+        );
+    }
+
     let mut openrouter_usage: Option<Value> = None;
     let mut openrouter_extra: Option<Value> = None;
     let mut krea_extras: Option<Value> = None;
     let mut xai_extras: Option<Value> = None;
     let mut codex_extras: Option<Value> = None;
-    let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match provider {
+    let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match dispatch_provider {
         "deepinfra" => {
             let client = match DeepInfraImageClient::new(
                 &base,
@@ -1412,13 +1947,15 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             client.generate(&request).await
         }
         "meta-ai" => meta::generate_meta(config, endpoint, &request).await,
-        "krea" => match krea::generate_krea(config, endpoint, &request, &krea_options).await {
-            Ok(outcome) => {
-                krea_extras = Some(outcome.extras);
-                Ok(outcome.result)
+        "krea" => {
+            match krea::generate_krea(effective_config, endpoint, &request, &krea_options).await {
+                Ok(outcome) => {
+                    krea_extras = Some(outcome.extras);
+                    Ok(outcome.result)
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
-        },
+        }
         "xai" => {
             match xai::generate_xai(config, endpoint, &request, xai_resolution.as_deref()).await {
                 Ok(outcome) => {
@@ -1476,21 +2013,51 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
                 }
             }
         }
+        "portal" => {
+            // Nous Portal through the chat image adapter: one
+            // explicit model, no chain, no fallthrough to any
+            // other backend (personal FAL included). Failures are
+            // named Nous Portal refusals at this layer.
+            match openrouter::generate_portal_chat(effective_config, endpoint, &request).await {
+                Ok(outcome) => {
+                    openrouter_usage = outcome.usage;
+                    Ok(outcome.result)
+                }
+                Err(failure) => {
+                    let mut envelope = image_error(
+                        &failure.message,
+                        failure.error_type,
+                        provider,
+                        &failure.model,
+                        &prompt,
+                        aspect,
+                    );
+                    if let Some(usage) = failure.usage {
+                        envelope["usage"] = usage;
+                    }
+                    return envelope;
+                }
+            }
+        }
         _ => {
-            let client =
-                match FalImageClient::new(&base, key, configured_model, config.transport.clone()) {
-                    Ok(c) => {
-                        let c = c.with_poll(config.poll_interval, config.max_polls);
-                        match &config.dns_resolver {
-                            Some(resolver) => c.with_source_resolver(resolver.clone()),
-                            None => c,
-                        }
+            let client = match FalImageClient::new(
+                &base,
+                key,
+                configured_model,
+                effective_config.transport.clone(),
+            ) {
+                Ok(c) => {
+                    let c = c.with_poll(effective_config.poll_interval, effective_config.max_polls);
+                    match &effective_config.dns_resolver {
+                        Some(resolver) => c.with_source_resolver(resolver.clone()),
+                        None => c,
                     }
-                    Err(e) => {
-                        let (et, msg) = map_media_error(&e);
-                        return image_error(&msg, et, provider, "", &prompt, aspect);
-                    }
-                };
+                }
+                Err(e) => {
+                    let (et, msg) = map_media_error(&e);
+                    return image_error(&msg, et, provider, "", &prompt, aspect);
+                }
+            };
             client.generate(&request).await
         }
     };
@@ -1607,7 +2174,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     if let Some(revised) = &result.revised_prompt {
         payload["revised_prompt"] = json!(revised);
     }
-    if provider == "fal" || result.upscaled {
+    if dispatch_provider == "fal" || result.upscaled {
         payload["upscaled"] = json!(result.upscaled);
     }
     if let Some(extra) = openrouter_extra
@@ -1766,6 +2333,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
+            nous: None,
         }
     }
 
@@ -1923,7 +2491,9 @@ mod tests {
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("FAL_KEY"), "{err}");
         assert!(
-            err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter, xai, openai-codex"),
+            err.contains(
+                "fal, deepinfra, openai, meta-ai, krea, openrouter, xai, openai-codex, nous"
+            ),
             "{err}"
         );
         assert!(fake.captured().is_empty());
@@ -1938,11 +2508,9 @@ mod tests {
         assert_eq!(out["error_type"], "auth_required", "{out}");
         assert!(out["error"].as_str().unwrap().contains("none"), "{out}");
 
-        // Known upstream but unimplemented, and fully unknown names.
-        for (provider, expected_type) in [
-            ("nous", "unsupported_provider"),
-            ("bogus-xyz", "provider_not_registered"),
-        ] {
+        // Fully unknown names (nous is implemented since plan 08
+        // F4 and covered by its own tests below).
+        for (provider, expected_type) in [("bogus-xyz", "provider_not_registered")] {
             let fake = ScriptedTransport::new(vec![]);
             let out = image_generate_handler(config(fake.clone(), dir.path(), HashMap::new()))(
                 json!({"prompt": "cat", "provider": provider}),
@@ -1955,7 +2523,7 @@ mod tests {
             let err = out["error"].as_str().unwrap();
             assert!(
                 err.contains(
-                    "fal, deepinfra, openai, meta-ai, krea, openrouter, xai, openai-codex"
+                    "fal, deepinfra, openai, meta-ai, krea, openrouter, xai, openai-codex, nous"
                 ),
                 "{err}"
             );
@@ -1978,6 +2546,372 @@ mod tests {
             "{out}"
         );
         assert!(out["error"].as_str().unwrap().contains("xai"), "{out}");
+    }
+
+    fn nous_scoped_token() -> String {
+        ["nous", "scoped", "test", "42"].join("-")
+    }
+
+    fn nous_portal_token() -> String {
+        ["nous", "portal", "test", "7"].join("-")
+    }
+
+    fn nous_managed(model: Option<&str>) -> NousManagedConfig {
+        NousManagedConfig {
+            bearer: nous_scoped_token(),
+            fal_gateway_origin: Some("https://fal-gateway.example.test".into()),
+            krea_gateway_origin: Some("https://krea-gateway.example.test".into()),
+            portal_base_url: "https://portal-runtime.example.test/v1".into(),
+            portal_bearer: Some(nous_portal_token()),
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn nous_test_config(
+        transport: Arc<ScriptedTransport>,
+        profile: &Path,
+        providers: HashMap<String, ProviderEndpoint>,
+        nous: NousManagedConfig,
+    ) -> ImageGenToolConfig {
+        let mut cfg = config(transport, profile, providers);
+        cfg.default_provider = Some("nous".into());
+        cfg.nous = Some(nous);
+        cfg
+    }
+
+    fn auth_header_value(req: &HttpRequest) -> Option<String> {
+        req.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn gateway_submit_resp() -> hermes_media::transport::HttpResponse {
+        json_resp(
+            200,
+            json!({
+                "request_id": "req-1",
+                "status_url": "https://fal-gateway.example.test/status/req-1",
+                "response_url": "https://fal-gateway.example.test/result/req-1",
+                "cancel_url": "https://fal-gateway.example.test/cancel/req-1",
+            }),
+        )
+    }
+
+    fn personal_providers() -> HashMap<String, ProviderEndpoint> {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "fal".to_string(),
+            endpoint("personal-fal-key", "https://queue.personal.test"),
+        );
+        providers.insert(
+            "krea".to_string(),
+            endpoint("personal-krea-key", "https://api.krea.example.test"),
+        );
+        providers
+    }
+
+    #[tokio::test]
+    async fn nous_routes_fal_krea_and_portal_by_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let scoped = nous_scoped_token();
+
+        // Absent model -> managed fal-queue on the FAL gateway
+        // origin with the scoped token; the personal FAL key and
+        // endpoint are never touched (explicit Nous retains the
+        // managed billing choice).
+        let fake = ScriptedTransport::new(vec![
+            gateway_submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+            bytes_resp(200, "image/png", b"PNGDATA".to_vec()),
+        ]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            nous_managed(None),
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        assert_eq!(out["model"], "fal-ai/flux-2/klein/9b", "{out}");
+        let captured = fake.captured();
+        assert!(
+            captured[0]
+                .url
+                .starts_with("https://fal-gateway.example.test"),
+            "managed fal submit must hit the gateway: {:?}",
+            captured[0].url
+        );
+        let auth = auth_header_value(&captured[0]).expect("fal auth header");
+        assert!(auth.contains(&scoped), "scoped token on gateway wire");
+        assert!(
+            captured
+                .iter()
+                .all(|req| !req.url.contains("queue.personal.test")),
+            "personal fal endpoint must never be called: {:?}",
+            captured.iter().map(|r| r.url.clone()).collect::<Vec<_>>()
+        );
+        assert!(!out.to_string().contains(&scoped), "{out}");
+        assert!(!out.to_string().contains("personal-fal-key"), "{out}");
+
+        // Registered Krea ID -> managed Krea gateway with the
+        // scoped bearer; the personal Krea key is never used.
+        let fake = ScriptedTransport::new(vec![
+            json_resp(200, json!({"job_id": "job-9"})),
+            json_resp(
+                200,
+                json!({
+                    "status": "completed",
+                    "completed_at": "2026-01-01T00:00:00Z",
+                    "result": {"urls": ["https://cdn.example.test/k.png"]},
+                }),
+            ),
+            bytes_resp(200, "image/png", b"KREADATA".to_vec()),
+        ]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            nous_managed(Some("krea-3")),
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        assert_eq!(out["model"], "krea-3", "{out}");
+        let captured = fake.captured();
+        assert_eq!(
+            captured[0].url, "https://krea-gateway.example.test/generate/image/krea/krea-3",
+            "{captured:?}"
+        );
+        assert_eq!(
+            auth_header_value(&captured[0]).as_deref(),
+            Some(format!("Bearer {}", scoped).as_str())
+        );
+        assert!(!out.to_string().contains(&scoped), "{out}");
+        assert!(!out.to_string().contains("personal-krea-key"), "{out}");
+
+        // Registered Krea ID without an eligible Krea gateway
+        // (pre-job) -> managed fal-queue fallback, still scoped.
+        let mut krea_ineligible = nous_managed(Some("krea-2-medium"));
+        krea_ineligible.krea_gateway_origin = None;
+        let fake = ScriptedTransport::new(vec![
+            gateway_submit_resp(),
+            json_resp(200, json!({"status":"COMPLETED"})),
+            json_resp(
+                200,
+                json!({"images":[{"url":"https://cdn.example.test/a.png","width":8,"height":8}]}),
+            ),
+            bytes_resp(200, "image/png", b"PNGDATA".to_vec()),
+        ]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            krea_ineligible,
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        let captured = fake.captured();
+        assert!(
+            captured[0]
+                .url
+                .starts_with("https://fal-gateway.example.test"),
+            "pre-job ineligible krea must fall back to managed fal: {:?}",
+            captured[0].url
+        );
+
+        // Any other explicitly selected model -> Portal through
+        // the chat image adapter on the resolved runtime, with
+        // the Portal bearer and the stored model on the wire.
+        let portal_bytes = b"PORTALPNG".to_vec();
+        let data_url = format!("data:image/png;base64,{}", encode_base64(&portal_bytes));
+        let fake = ScriptedTransport::new(vec![json_resp(
+            200,
+            json!({
+                "choices": [{
+                    "message": {
+                        "images": [{"image_url": {"url": data_url}}]
+                    }
+                }],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+            }),
+        )]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            nous_managed(Some("gpt-image-2")),
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        assert_eq!(out["model"], "gpt-image-2", "{out}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(
+            captured[0].url,
+            "https://portal-runtime.example.test/v1/chat/completions"
+        );
+        assert_eq!(
+            auth_header_value(&captured[0]).as_deref(),
+            Some(format!("Bearer {}", nous_portal_token()).as_str())
+        );
+        match &captured[0].body {
+            HttpBody::Json(body) => {
+                assert_eq!(body["model"], "gpt-image-2", "{body}");
+            }
+            other => panic!("portal request must be JSON, got {other:?}"),
+        }
+        let image_path = Path::new(out["image"].as_str().expect("image path"));
+        assert_eq!(std::fs::read(image_path).unwrap(), portal_bytes);
+        assert!(!out.to_string().contains(&nous_portal_token()), "{out}");
+    }
+
+    #[tokio::test]
+    async fn nous_portal_model_never_falls_back_to_personal_fal() {
+        let dir = tempfile::tempdir().unwrap();
+        // Portal entitlement failure (HTTP 403): a named Nous
+        // refusal, and the personal FAL endpoint (configured!)
+        // is never called as a fallback.
+        let fake = ScriptedTransport::new(vec![json_resp(
+            403,
+            json!({"error": {"message": "entitlement required"}}),
+        )]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            nous_managed(Some("gpt-image-2")),
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        assert_eq!(out["error_type"], "nous_entitlement_required", "{out}");
+        let err = out["error"].as_str().unwrap();
+        assert!(err.contains("Nous Portal"), "{err}");
+        assert!(err.contains("entitlement"), "{err}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1, "only the Portal call: {captured:?}");
+        assert_eq!(
+            captured[0].url,
+            "https://portal-runtime.example.test/v1/chat/completions"
+        );
+        assert!(!out.to_string().contains("personal-fal-key"), "{out}");
+        assert!(!out.to_string().contains(&nous_scoped_token()), "{out}");
+        assert!(!out.to_string().contains(&nous_portal_token()), "{out}");
+    }
+
+    #[tokio::test]
+    async fn nous_bearer_cannot_cross_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        // Managed FAL queue URLs returned on a foreign origin
+        // (here a well-known FAL host the direct client approves,
+        // but NOT a configured Nous origin) must never receive
+        // the scoped credential: the gate refuses the poll
+        // before it is sent.
+        let fake = ScriptedTransport::new(vec![json_resp(
+            200,
+            json!({
+                "request_id": "req-1",
+                "status_url": "https://queue.fal.run/status/req-1",
+                "response_url": "https://queue.fal.run/result/req-1",
+                "cancel_url": "https://queue.fal.run/cancel/req-1",
+            }),
+        )]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            nous_managed(None),
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        let err = out["error"].as_str().unwrap();
+        assert!(
+            err.contains("not a configured Nous gateway origin"),
+            "{err}"
+        );
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 1, "only the gateway submit: {captured:?}");
+        assert!(
+            captured[0]
+                .url
+                .starts_with("https://fal-gateway.example.test"),
+            "{:?}",
+            captured[0].url
+        );
+        assert!(!out.to_string().contains(&nous_scoped_token()), "{out}");
+
+        // A redirect answer to Portal auth traffic is refused,
+        // never followed off-origin.
+        let fake = ScriptedTransport::new(vec![hermes_media::transport::HttpResponse {
+            status: 302,
+            headers: vec![("location".into(), "https://evil.example.test/steal".into())],
+            body: vec![],
+        }]);
+        let cfg = nous_test_config(
+            fake.clone(),
+            dir.path(),
+            personal_providers(),
+            nous_managed(Some("gpt-image-2")),
+        );
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        let err = out["error"].as_str().unwrap();
+        assert!(err.contains("redirect refused"), "{err}");
+        let captured = fake.captured();
+        assert_eq!(
+            captured.len(),
+            1,
+            "redirect must not be followed: {captured:?}"
+        );
+        assert!(!out.to_string().contains(&nous_portal_token()), "{out}");
+    }
+
+    #[tokio::test]
+    async fn nous_without_managed_entitlement_refuses_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        // Explicit Nous with a personal FAL key configured but no
+        // managed entitlement: named refusal before any network
+        // call, never a silent personal-key fallback.
+        let fake = ScriptedTransport::new(vec![]);
+        let mut cfg = config(fake.clone(), dir.path(), personal_providers());
+        cfg.default_provider = Some("nous".into());
+        let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "nous_entitlement_required", "{out}");
+        assert_eq!(out["provider"], "nous", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("never falls back to a direct provider key"),
+            "{out}"
+        );
+        assert!(fake.captured().is_empty());
     }
 
     #[tokio::test]
@@ -2458,6 +3392,7 @@ mod tests {
             poll_interval: Duration::ZERO,
             max_polls: 5,
             dns_resolver: Some(public_resolver()),
+            nous: None,
         };
         let out = image_generate_handler(cfg)(json!({"prompt": "a cat"}))
             .await

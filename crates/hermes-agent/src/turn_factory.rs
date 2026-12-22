@@ -417,7 +417,7 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// two gating keys is what lets a snapshot-backed caller resolve
 /// them per profile (`.env` layer included) instead of reading
 /// live process env at dispatch time.
-pub const CAPTURED_ENV_KEYS: [&str; 33] = [
+pub const CAPTURED_ENV_KEYS: [&str; 36] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -445,6 +445,9 @@ pub const CAPTURED_ENV_KEYS: [&str; 33] = [
     "TOOL_GATEWAY_USER_TOKEN",
     "CONNECTOR_GATEWAY_URL",
     "NOUS_PORTAL_BASE_URL",
+    "NOUS_IMAGE_MODEL",
+    "FAL_GATEWAY_URL",
+    "KREA_GATEWAY_URL",
     "AUXILIARY_VISION_MODEL",
     "FAL_KEY",
     "DEEPINFRA_API_KEY",
@@ -5512,6 +5515,24 @@ fn xai_oauth_token_at(profile_home: &Path) -> Option<String> {
     codex_access_token(state).map(str::to_owned)
 }
 
+/// Nous account bearer for the Portal runtime (plan 08 F4): the
+/// first healthy `credential_pool.nous` entry (priority order),
+/// else the `providers.nous` singleton token in `auth.json`.
+/// Secret values never surface in labels or errors.
+fn nous_oauth_token_at(profile_home: &Path) -> Option<String> {
+    for credential in pool_credentials_at(profile_home, "nous") {
+        if matches!(credential.status, CredentialStatus::Ok) {
+            let secret = credential.secret.trim();
+            if !secret.is_empty() {
+                return Some(secret.to_owned());
+            }
+        }
+    }
+    let value = read_codex_store(profile_home)?;
+    let state = value.get("providers")?.get("nous")?;
+    codex_access_token(state).map(str::to_owned)
+}
+
 /// xAI search credential for one profile: OAuth bearer first
 /// (upstream `resolve_xai_http_credentials` order), else the
 /// profile's `XAI_API_KEY` secret. Returns `(bearer, is_oauth)`.
@@ -5801,7 +5822,20 @@ fn media_roots(profile_home: &Path) -> (PathBuf, PathBuf) {
 /// from the profile `providers.openai-codex` OAuth grant together
 /// with its allowlisted official base, inserted only when an
 /// active grant exists so selection never falls back to an API
-/// key). Unset selection keeps the fal fallback inside the handler.
+/// key). Managed Nous (plan 08 F4): an explicit
+/// `TOOL_GATEWAY_USER_TOKEN` profile secret attaches the scoped
+/// managed config — FAL/Krea gateway origins derived via
+/// `build_vendor_gateway_url` (`FAL_GATEWAY_URL` /
+/// `KREA_GATEWAY_URL` over `TOOL_GATEWAY_DOMAIN` /
+/// `TOOL_GATEWAY_SCHEME`), the Portal runtime resolved to the
+/// canonical Nous inference base (candidate
+/// `image_gen.nous.base_url`), the profile `nous` OAuth bearer
+/// for Portal, and the stored model (`NOUS_IMAGE_MODEL` over
+/// `image_gen.nous.model` over shared `image_gen.model`); the
+/// handler routes by that model and never falls back to a direct
+/// key. Legacy `image_gen.use_gateway: true` with no selection
+/// (or a `fal` selection) selects `nous`. Unset selection keeps
+/// the fal fallback inside the handler.
 fn image_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -5926,7 +5960,60 @@ fn image_gen_config(
     let (cache_dir, home) = media_roots(profile_home);
     let mut tool_config =
         hermes_tools::ImageGenToolConfig::new(providers, transport, cache_dir, home);
-    tool_config.default_provider = media_provider_selection(config, "image_gen");
+    // Managed Nous (plan 08 F4): the explicit scoped gateway
+    // token is the entitlement signal (same seam as the hosted
+    // connector/web gateways). Gateway origins derive through
+    // the C2 vendor builder (invalid explicit origins yield
+    // `None` and the handler refuses by name rather than rerouting
+    // auth traffic); the Portal runtime resolves to the canonical
+    // Nous inference base so a configured relay can never receive
+    // the Nous bearer. Direct provider keys stay registered for
+    // their own selections only — explicit `nous` never uses them.
+    if let Some(bearer) = secret_nonempty(secrets, "TOOL_GATEWAY_USER_TOKEN") {
+        let domain = secret_nonempty(secrets, "TOOL_GATEWAY_DOMAIN");
+        let scheme = secret_nonempty(secrets, "TOOL_GATEWAY_SCHEME");
+        let fal_gateway_origin = hermes_media::web_search::providers::build_vendor_gateway_url(
+            "fal",
+            secret_nonempty(secrets, "FAL_GATEWAY_URL").as_deref(),
+            domain.as_deref(),
+            scheme.as_deref(),
+        );
+        let krea_gateway_origin = hermes_media::web_search::providers::build_vendor_gateway_url(
+            "krea",
+            secret_nonempty(secrets, "KREA_GATEWAY_URL").as_deref(),
+            domain.as_deref(),
+            scheme.as_deref(),
+        );
+        let portal_candidate = media_provider_base_url(config, "image_gen", "nous");
+        let portal_base_url = hermes_llm::oauth_refresh::nous_inference_base(
+            (!portal_candidate.is_empty()).then_some(portal_candidate.as_str()),
+        )
+        .to_owned();
+        let portal_bearer = nous_oauth_token_at(profile_home);
+        let model = secret_nonempty(secrets, "NOUS_IMAGE_MODEL")
+            .or_else(|| media_provider_model(config, "image_gen", "nous"));
+        tool_config = tool_config.with_nous_managed(
+            bearer,
+            fal_gateway_origin,
+            krea_gateway_origin,
+            portal_base_url,
+            portal_bearer,
+            model,
+        );
+    }
+    // Legacy `image_gen.use_gateway`: managed-by-default installs
+    // predate the provider selection; honor the flag only where
+    // it historically applied (no selection, or the fal queue it
+    // managed). An explicit non-fal provider always wins.
+    let use_gateway = config
+        .and_then(|c| c.get("image_gen"))
+        .and_then(|section| section.get("use_gateway"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    tool_config.default_provider = match media_provider_selection(config, "image_gen") {
+        Some(selection) if use_gateway && selection == "fal" => Some("nous".to_string()),
+        selection => selection.or_else(|| use_gateway.then(|| "nous".to_string())),
+    };
     tool_config
 }
 
@@ -15682,6 +15769,79 @@ fallback_providers:
         assert!(!cfg.providers.contains_key("openai-codex"));
     }
 
+    #[test]
+    fn nous_managed_image_config_token_origins_model_and_legacy_gateway() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport: std::sync::Arc<dyn hermes_media::HttpTransport> =
+            std::sync::Arc::new(hermes_media::ReqwestTransport::new());
+        let scoped = ["nous", "scoped", "cfg", "5"].join("-");
+
+        // Scoped token present: gateway origins derive via the
+        // vendor builder, Portal resolves to the canonical Nous
+        // inference base, NOUS_IMAGE_MODEL outranks scoped config,
+        // and a personal FAL key stays registered for direct fal
+        // selection only (explicit nous never uses it).
+        let secrets = secrets_with(
+            &[
+                ("TOOL_GATEWAY_USER_TOKEN", scoped.as_str()),
+                ("TOOL_GATEWAY_DOMAIN", "gateway.example.test"),
+                ("NOUS_IMAGE_MODEL", "gpt-image-2"),
+                ("FAL_KEY", "personal-fal-key"),
+            ],
+            dir.path(),
+        );
+        let config = serde_json::json!({
+            "image_gen": {"provider": "nous", "model": "cfg-model"}
+        });
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport.clone());
+        assert_eq!(cfg.default_provider.as_deref(), Some("nous"));
+        let managed = cfg.nous.as_ref().expect("nous managed config");
+        assert_eq!(managed.bearer, scoped);
+        assert_eq!(
+            managed.fal_gateway_origin.as_deref(),
+            Some("https://fal-gateway.gateway.example.test")
+        );
+        assert_eq!(
+            managed.krea_gateway_origin.as_deref(),
+            Some("https://krea-gateway.gateway.example.test")
+        );
+        assert_eq!(
+            managed.portal_base_url,
+            "https://inference-api.nousresearch.com/v1"
+        );
+        assert_eq!(managed.model.as_deref(), Some("gpt-image-2"));
+        assert!(cfg.providers.contains_key("fal"));
+
+        // Legacy use_gateway: no selection -> nous; fal selection
+        // -> nous; an explicit non-fal provider always wins.
+        for (config, expected) in [
+            (
+                serde_json::json!({"image_gen": {"use_gateway": true}}),
+                Some("nous"),
+            ),
+            (
+                serde_json::json!({"image_gen": {"provider": "fal", "use_gateway": true}}),
+                Some("nous"),
+            ),
+            (
+                serde_json::json!({"image_gen": {"provider": "openai", "use_gateway": true}}),
+                Some("openai"),
+            ),
+            (serde_json::json!({"image_gen": {}}), None),
+        ] {
+            let cfg =
+                image_gen_config(dir.path(), Some(&config), Some(&secrets), transport.clone());
+            assert_eq!(cfg.default_provider.as_deref(), expected, "{config}");
+        }
+
+        // No scoped token leaves the managed config absent: an
+        // explicit nous selection then refuses by name in the
+        // handler instead of falling back to the personal key.
+        let bare = secrets_with(&[("FAL_KEY", "personal-fal-key")], dir.path());
+        let cfg = image_gen_config(dir.path(), Some(&config), Some(&bare), transport);
+        assert!(cfg.nous.is_none());
+    }
+
     #[tokio::test]
     async fn fallback_chain_extends_ladder_cross_provider() {
         // M9 regression: `fallback_providers` entries the CLI
@@ -18281,7 +18441,10 @@ fallback_providers:
         assert!(CAPTURED_ENV_KEYS.contains(&"FAL_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"DEEPINFRA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KREA_API_KEY"));
-        assert_eq!(CAPTURED_ENV_KEYS.len(), 33);
+        assert!(CAPTURED_ENV_KEYS.contains(&"NOUS_IMAGE_MODEL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"FAL_GATEWAY_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"KREA_GATEWAY_URL"));
+        assert_eq!(CAPTURED_ENV_KEYS.len(), 36);
     }
 
     #[test]
