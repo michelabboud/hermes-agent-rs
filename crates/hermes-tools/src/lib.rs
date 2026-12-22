@@ -79,9 +79,9 @@ mod web_search;
 
 pub use browser_exec::{
     BROWSER_CDP_NAME, BROWSER_DIALOG_NAME, BROWSER_EXEC_NAME, BROWSER_VAULT_NAME,
-    BrowserExecConfig, SUPPORTED_ACTIONS, browser_cdp_handler, browser_cdp_spec,
-    browser_dialog_handler, browser_dialog_spec, browser_exec_handler, browser_exec_spec,
-    browser_vault_handler, browser_vault_spec,
+    BrowserExecConfig, DEFAULT_DIALOG_TIMEOUT_SECS, DialogPolicy, SUPPORTED_ACTIONS,
+    browser_cdp_handler, browser_cdp_spec, browser_dialog_handler, browser_dialog_spec,
+    browser_exec_handler, browser_exec_spec, browser_vault_handler, browser_vault_spec,
 };
 pub use catalog::bridge::{read_tool_bridge, register_tool_search, resolve_tool_bridge_calls};
 pub use catalog::{

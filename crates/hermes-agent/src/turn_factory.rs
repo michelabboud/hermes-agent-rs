@@ -5522,12 +5522,15 @@ fn video_gen_config(
     tool_config
 }
 
-/// `browser_exec`/`browser_cdp` config from profile config:
-/// `browser.cdp_url` (upstream persistent CDP endpoint) wins,
-/// then the operator `BU_CDP_WS`/`BU_CDP_URL` secret values.
-/// `allow_private_urls` reads `browser.allow_private_urls`, else
-/// the legacy `security.allow_private_urls`. No endpoint resolves
-/// to `None` inside the config and the handlers answer the named
+/// `browser_exec`/`browser_cdp`/`browser_dialog` config from
+/// profile config: `browser.cdp_url` (upstream persistent CDP
+/// endpoint) wins, then the operator `BU_CDP_WS`/`BU_CDP_URL`
+/// secret values. `allow_private_urls` reads
+/// `browser.allow_private_urls`, else the legacy
+/// `security.allow_private_urls`. `browser.dialog_policy`
+/// (`must_respond` default) and `browser.dialog_timeout_s` (300
+/// default) feed the shared dialog queue. No endpoint resolves to
+/// `None` inside the config and the handlers answer the named
 /// `no_cdp_endpoint` refusal at dispatch.
 fn browser_exec_config(
     config: Option<&serde_json::Value>,
@@ -5547,7 +5550,31 @@ fn browser_exec_config(
                 .and_then(serde_json::Value::as_bool)
         })
         .unwrap_or(false);
-    hermes_tools::BrowserExecConfig::new(cdp_ws_url).allow_private_urls(allow_private_urls)
+    let dialog_policy = hermes_tools::DialogPolicy::parse(
+        config_string_at(config, "browser", "dialog_policy")
+            .as_deref()
+            .unwrap_or("must_respond"),
+    );
+    let dialog_timeout = config
+        .and_then(|c| c.get("browser"))
+        .and_then(|b| b.get("dialog_timeout_s"))
+        .and_then(|v| {
+            v.as_u64()
+                .filter(|secs| *secs > 0)
+                .map(std::time::Duration::from_secs)
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|secs| *secs > 0.0 && secs.is_finite())
+                        .map(std::time::Duration::from_secs_f64)
+                })
+        })
+        .unwrap_or_else(|| {
+            std::time::Duration::from_secs(hermes_tools::DEFAULT_DIALOG_TIMEOUT_SECS)
+        });
+    hermes_tools::BrowserExecConfig::new(cdp_ws_url)
+        .allow_private_urls(allow_private_urls)
+        .dialog_policy(dialog_policy)
+        .dialog_timeout(dialog_timeout)
 }
 
 /// Boolean-ish MCP config value (upstream `_parse_boolish`,
@@ -6241,10 +6268,10 @@ fn build_core_tool_registry_with_grant(
         .register_browser_exec(browser_config.clone())
         .map_err(|e| e.to_string())?;
     registry
-        .register_browser_cdp(browser_config)
+        .register_browser_cdp(browser_config.clone())
         .map_err(|e| e.to_string())?;
     registry
-        .register_browser_dialog()
+        .register_browser_dialog(browser_config)
         .map_err(|e| e.to_string())?;
     registry
         .register_browser_vault()
@@ -10083,6 +10110,42 @@ mod tests {
             .await
             .expect("dispatch resolves");
         assert_eq!(browser["code"], "no_cdp_endpoint", "{browser}");
+    }
+
+    #[test]
+    fn browser_dialog_policy_config_is_loaded() {
+        // `browser.dialog_policy` / `browser.dialog_timeout_s`
+        // feed the shared dialog queue; absent or invalid values
+        // fall back to must_respond / 300s, never fail the build.
+        let config = serde_json::json!({
+            "browser": {"dialog_policy": "auto_dismiss", "dialog_timeout_s": 42}
+        });
+        let loaded = browser_exec_config(Some(&config), None);
+        assert_eq!(
+            loaded.dialog_policy,
+            hermes_tools::DialogPolicy::AutoDismiss
+        );
+        assert_eq!(loaded.dialog_timeout, std::time::Duration::from_secs(42));
+
+        let defaulted = browser_exec_config(None, None);
+        assert_eq!(
+            defaulted.dialog_policy,
+            hermes_tools::DialogPolicy::MustRespond
+        );
+        assert_eq!(
+            defaulted.dialog_timeout,
+            std::time::Duration::from_secs(300)
+        );
+
+        let invalid = serde_json::json!({
+            "browser": {"dialog_policy": "sometimes", "dialog_timeout_s": 0}
+        });
+        let loaded = browser_exec_config(Some(&invalid), None);
+        assert_eq!(
+            loaded.dialog_policy,
+            hermes_tools::DialogPolicy::MustRespond
+        );
+        assert_eq!(loaded.dialog_timeout, std::time::Duration::from_secs(300));
     }
 
     #[tokio::test]
