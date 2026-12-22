@@ -6,7 +6,10 @@
 //! `Page.javascriptDialogOpening` / `Page.javascriptDialogClosed`
 //! traffic, and answers `browser_dialog` against the queue — the
 //! upstream `browser/supervisor.py` + `supervisor_dialogs.py`
-//! contract, minus the Browserbase Fetch bridge (G1c).
+//! contract. The Browserbase Fetch bridge (G1c, the sibling
+//! `dialog_bridge` module) feeds the same queue from injected-script
+//! sync XHRs intercepted via `Fetch.requestPaused`; native capture
+//! stays live for `beforeunload` and bridge-less endpoints.
 //!
 //! Upstream semantics kept exactly: `d-{sequence}` ids, claimed
 //! once, retired on response or close, `recent_dialogs` ring of 20,
@@ -34,6 +37,11 @@
 //! * Closed is terminal with no reconnect (same as [`CdpSession`]):
 //!   a dead session keeps failing loudly instead of resuming a
 //!   dialog operation on a fresh socket by accident.
+//! * Bridge fulfills reuse this module's 10s tool deadline where
+//!   upstream allows 5s for `Fetch.fulfillRequest` (the plan requires
+//!   reusing G1b deadlines exactly), and the bridge JSON body's
+//!   `prompt_text` is gated on accept like the native `promptText`
+//!   rule, where upstream sends it whenever the type is prompt.
 //!
 //! Teardown: the pump and watchdog tasks hold only [`Weak`]
 //! handles, and dropping the last registry handle aborts them
@@ -49,6 +57,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+use super::dialog_bridge::{BridgeState, dialog_response_wire_call};
 
 /// Tool-level timeout for `browser_dialog` (upstream
 /// `respond_to_dialog(timeout=10.0)`).
@@ -144,6 +154,10 @@ struct PendingDialog {
     opened_at: f64,
     cdp_session_id: String,
     frame_id: Option<String>,
+    /// `Fetch` pause correlation for bridge-captured dialogs
+    /// (upstream `bridge_request_id`); `None` is a native dialog,
+    /// answered with `Page.handleJavaScriptDialog`.
+    bridge_request_id: Option<String>,
 }
 
 impl PendingDialog {
@@ -188,6 +202,17 @@ impl DialogRecord {
     }
 }
 
+/// Admission inputs for one dialog, native or bridge-captured.
+#[derive(Debug)]
+pub(super) struct AdmitDialogParams {
+    pub(super) dialog_type: String,
+    pub(super) message: String,
+    pub(super) default_prompt: String,
+    pub(super) cdp_session_id: String,
+    pub(super) frame_id: Option<String>,
+    pub(super) bridge_request_id: Option<String>,
+}
+
 /// Queue state behind one mutex. `pending` keeps insertion order:
 /// it is both the claim list and the candidate order.
 struct DialogState {
@@ -195,6 +220,7 @@ struct DialogState {
     recent: Vec<DialogRecord>,
     seq: u64,
     watchdogs: HashMap<String, JoinHandle<()>>,
+    bridge: BridgeState,
 }
 
 /// The lazily started actor: one socket, its pump task, and the
@@ -250,6 +276,7 @@ impl BrowserSession {
                     recent: Vec::new(),
                     seq: 0,
                     watchdogs: HashMap::new(),
+                    bridge: BridgeState::new(),
                 }),
             }),
         }
@@ -320,58 +347,67 @@ impl BrowserSession {
         let session = self
             .ensure_connected(cdp_ws_url, settings, tool, timeout)
             .await?;
-        let mut started = self.inner.started.lock().await;
-        let Some(slot) = started.as_mut() else {
-            // `ensure_connected` just started it; only a racing
-            // `close` can empty the slot — report closed, never panic.
-            return Err(super::err_payload(
-                "cdp_error",
-                CdpClientError::Closed.to_string(),
-            ));
-        };
-        if let Some(sid) = slot.page_session_id.clone() {
-            return Ok((session, sid));
-        }
-        let deadline = Instant::now() + timeout;
-        let cdp_error = |e: CdpClientError| super::err_payload("cdp_error", e.to_string());
-        let targets = session
-            .call(None, "Target.getTargets", json!({}), deadline)
-            .await
-            .map_err(cdp_error)?;
-        let page_target = targets
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .and_then(|infos| {
-                infos
-                    .iter()
-                    .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
-            })
-            .and_then(|t| t.get("targetId").and_then(Value::as_str))
-            .map(str::to_owned);
-        let target_id = match page_target {
-            Some(id) => id,
-            None => {
-                let created = session
-                    .call(
-                        None,
-                        "Target.createTarget",
-                        json!({ "url": "about:blank" }),
-                        deadline,
-                    )
-                    .await
-                    .map_err(cdp_error)?;
-                created
-                    .get("targetId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| cdp_error(CdpClientError::NoPageTarget))?
+        let sid = {
+            let mut started = self.inner.started.lock().await;
+            let Some(slot) = started.as_mut() else {
+                // `ensure_connected` just started it; only a racing
+                // `close` can empty the slot — report closed, never panic.
+                return Err(super::err_payload(
+                    "cdp_error",
+                    CdpClientError::Closed.to_string(),
+                ));
+            };
+            if let Some(sid) = slot.page_session_id.clone() {
+                return Ok((session, sid));
             }
+            let deadline = Instant::now() + timeout;
+            let cdp_error = |e: CdpClientError| super::err_payload("cdp_error", e.to_string());
+            let targets = session
+                .call(None, "Target.getTargets", json!({}), deadline)
+                .await
+                .map_err(cdp_error)?;
+            let page_target = targets
+                .get("targetInfos")
+                .and_then(Value::as_array)
+                .and_then(|infos| {
+                    infos
+                        .iter()
+                        .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+                })
+                .and_then(|t| t.get("targetId").and_then(Value::as_str))
+                .map(str::to_owned);
+            let target_id = match page_target {
+                Some(id) => id,
+                None => {
+                    let created = session
+                        .call(
+                            None,
+                            "Target.createTarget",
+                            json!({ "url": "about:blank" }),
+                            deadline,
+                        )
+                        .await
+                        .map_err(cdp_error)?;
+                    created
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| cdp_error(CdpClientError::NoPageTarget))?
+                }
+            };
+            let sid = session
+                .attach_to_target(&target_id, deadline)
+                .await
+                .map_err(cdp_error)?;
+            slot.page_session_id = Some(sid.clone());
+            sid
         };
-        let sid = session
-            .attach_to_target(&target_id, deadline)
-            .await
-            .map_err(cdp_error)?;
-        slot.page_session_id = Some(sid.clone());
+        // Install the dialog bridge on the freshly admitted page
+        // session (upstream `_attach_initial_page`), after releasing
+        // the start lock so its bounded quiet steps cannot stall a
+        // racing caller. Failure only records into the bridge
+        // snapshot; native capture stays live either way.
+        self.install_dialog_bridge(&session, &sid).await;
         Ok((session, sid))
     }
 
@@ -466,6 +502,83 @@ impl BrowserSession {
             .collect()
     }
 
+    /// Whether this session/requestId pair already correlates to a
+    /// bridge dialog: either still pending, or in the bounded seen
+    /// ring (replays after a response must not re-admit).
+    pub(super) async fn bridge_request_seen(&self, cdp_session_id: &str, request_id: &str) -> bool {
+        let dialogs = self.inner.dialogs.lock().await;
+        dialogs.bridge.seen_contains(cdp_session_id, request_id)
+            || dialogs.pending.iter().any(|d| {
+                d.cdp_session_id == cdp_session_id
+                    && d.bridge_request_id.as_deref() == Some(request_id)
+            })
+    }
+
+    /// Record a bridge requestId correlation before admitting, so a
+    /// replayed pause is dropped as a duplicate.
+    pub(super) async fn record_bridge_request(&self, cdp_session_id: &str, request_id: &str) {
+        self.inner
+            .dialogs
+            .lock()
+            .await
+            .bridge
+            .record_seen(cdp_session_id, request_id);
+    }
+
+    /// Forget every bridge correlation (event lag invalidated the
+    /// derived queue; a later genuine pause may admit afresh).
+    pub(super) async fn clear_bridge_seen(&self) {
+        self.inner.dialogs.lock().await.bridge.clear_seen();
+    }
+
+    /// Snapshot of bridge install/correlation state for
+    /// `dialog_bridge_snapshot`.
+    pub(super) async fn bridge_state(&self) -> BridgeState {
+        self.inner.dialogs.lock().await.bridge.clone()
+    }
+
+    /// Whether bridge install was already attempted on this session.
+    pub(super) async fn bridge_install_attempted(&self, session_id: &str) -> bool {
+        self.inner
+            .dialogs
+            .lock()
+            .await
+            .bridge
+            .install_attempted(session_id)
+    }
+
+    /// Record one install attempt's outcome (`None` error = success).
+    pub(super) async fn record_bridge_install(&self, session_id: &str, error: Option<String>) {
+        self.inner
+            .dialogs
+            .lock()
+            .await
+            .bridge
+            .record_install(session_id, error);
+    }
+
+    /// The live shared socket, if started (bridge sends go through
+    /// its actor like every other call).
+    pub(super) async fn live_session(&self) -> Option<CdpSession> {
+        self.inner
+            .started
+            .lock()
+            .await
+            .as_ref()
+            .map(|slot| slot.session.clone())
+    }
+
+    /// The attached page session id, if a page call attached one
+    /// (the native pump's session fallback, reused by the bridge).
+    pub(super) async fn page_session_id(&self) -> Option<String> {
+        self.inner
+            .started
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|slot| slot.page_session_id.clone())
+    }
+
     /// Close the shared socket and retire every pending dialog as
     /// `remote`. Closed is terminal: the started record stays so
     /// later calls fail loudly instead of resuming on a new socket.
@@ -482,30 +595,31 @@ impl BrowserSession {
             session.close();
         }
         self.retire_all_as(ClosedBy::Remote).await;
+        self.clear_bridge_seen().await;
     }
 
     /// Admit one dialog (upstream `_admit_dialog`): auto policies
     /// archive first as `auto_policy` and respond quietly;
     /// `must_respond` queues plus a watchdog that dismisses on
-    /// expiry. The pump is the only caller.
-    async fn admit_dialog(
+    /// expiry. The event pump is the caller for native dialogs; the
+    /// bridge handler calls it for Fetch-captured ones. Returns the
+    /// minted `d-{sequence}` id.
+    pub(super) async fn admit_dialog(
         &self,
         settings: DialogSettings,
-        dialog_type: String,
-        message: String,
-        default_prompt: String,
-        cdp_session_id: String,
-        frame_id: Option<String>,
-    ) {
+        params: AdmitDialogParams,
+    ) -> String {
         let dialog = self
             .next_pending(
-                dialog_type,
-                message,
-                default_prompt,
-                cdp_session_id,
-                frame_id,
+                params.dialog_type,
+                params.message,
+                params.default_prompt,
+                params.cdp_session_id,
+                params.frame_id,
+                params.bridge_request_id,
             )
             .await;
+        let id = dialog.id.clone();
         if settings.policy != DialogPolicy::MustRespond {
             let accept = settings.policy == DialogPolicy::AutoAccept;
             let prompt = if accept {
@@ -523,9 +637,8 @@ impl BrowserSession {
                     .send_dialog_response(&dialog, accept, Some(&prompt))
                     .await;
             });
-            return;
+            return id;
         }
-        let id = dialog.id.clone();
         {
             let mut dialogs = self.inner.dialogs.lock().await;
             dialogs.pending.push(dialog);
@@ -540,7 +653,13 @@ impl BrowserSession {
             };
             Self { inner }.expire_dialog(&sticker).await;
         });
-        self.inner.dialogs.lock().await.watchdogs.insert(id, handle);
+        self.inner
+            .dialogs
+            .lock()
+            .await
+            .watchdogs
+            .insert(id.clone(), handle);
+        id
     }
 
     /// Mint the next `d-{sequence}` dialog.
@@ -551,6 +670,7 @@ impl BrowserSession {
         default_prompt: String,
         cdp_session_id: String,
         frame_id: Option<String>,
+        bridge_request_id: Option<String>,
     ) -> PendingDialog {
         let mut dialogs = self.inner.dialogs.lock().await;
         dialogs.seq += 1;
@@ -562,6 +682,7 @@ impl BrowserSession {
             opened_at: now_epoch(),
             cdp_session_id,
             frame_id,
+            bridge_request_id,
         }
     }
 
@@ -638,11 +759,14 @@ impl BrowserSession {
         archive_locked(&mut dialogs, dialog, closed_by);
     }
 
-    /// `Page.handleJavaScriptDialog` on the captured CDP session
-    /// (upstream `_respond`, native path only — G1c adds the
-    /// bridge). `promptText` goes out only when accepting a prompt.
-    /// An empty captured session falls back to a browser-level call,
-    /// mirroring the upstream `or None`.
+    /// The one response funnel (upstream `_respond`): bridge
+    /// dialogs go out as `Fetch.fulfillRequest` on their captured
+    /// session, native dialogs as `Page.handleJavaScriptDialog`;
+    /// `dialog_response_wire_call` owns both shapes. Agent, auto
+    /// policy, and watchdog callers all land here, so bridge dialogs
+    /// reuse G1b policy, claim-once, the 10s tool deadline, and
+    /// cleanup exactly. An empty captured session falls back to a
+    /// browser-level call, mirroring the upstream `or None`.
     async fn send_dialog_response(
         &self,
         dialog: &PendingDialog,
@@ -663,15 +787,18 @@ impl BrowserSession {
         if session.is_closed() {
             return Err(CdpClientError::Closed.to_string());
         }
-        let mut params = json!({ "accept": accept });
-        if accept && dialog.dialog_type == "prompt" {
-            params["promptText"] = Value::String(prompt_text.unwrap_or("").to_owned());
-        }
+        let (method, params) = dialog_response_wire_call(
+            &dialog.id,
+            &dialog.dialog_type,
+            dialog.bridge_request_id.as_deref(),
+            accept,
+            prompt_text,
+        );
         let session_id =
             (!dialog.cdp_session_id.is_empty()).then_some(dialog.cdp_session_id.as_str());
         let deadline = Instant::now() + Duration::from_secs(DIALOG_TOOL_TIMEOUT_SECS);
         session
-            .call(session_id, "Page.handleJavaScriptDialog", params, deadline)
+            .call(session_id, method, params, deadline)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -754,34 +881,38 @@ async fn pump_events(
                         session
                             .admit_dialog(
                                 settings,
-                                params
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                params
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                params
-                                    .get("defaultPrompt")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned(),
-                                sid,
-                                params
-                                    .get("frameId")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
+                                AdmitDialogParams {
+                                    dialog_type: params
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    message: params
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    default_prompt: params
+                                        .get("defaultPrompt")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned(),
+                                    cdp_session_id: sid,
+                                    frame_id: params
+                                        .get("frameId")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    bridge_request_id: None,
+                                },
                             )
                             .await;
                     }
                     "Page.javascriptDialogClosed" => {
                         // The close event carries no id: clear the
-                        // oldest pending dialog on its session. A
-                        // session-less close matches nothing,
-                        // mirroring the upstream None comparison.
+                        // oldest pending native dialog on its session
+                        // (bridge dialogs resolve via Fetch, upstream
+                        // `_on_dialog_closed`). A session-less close
+                        // matches nothing, mirroring upstream.
                         if let Some(sid) = event.session_id.as_ref() {
                             let id = {
                                 session
@@ -791,7 +922,9 @@ async fn pump_events(
                                     .await
                                     .pending
                                     .iter()
-                                    .find(|d| &d.cdp_session_id == sid)
+                                    .find(|d| {
+                                        d.bridge_request_id.is_none() && &d.cdp_session_id == sid
+                                    })
                                     .map(|d| d.id.clone())
                             };
                             if let Some(id) = id {
@@ -839,6 +972,19 @@ async fn pump_events(
                             }
                         }
                     }
+                    "Fetch.requestPaused" => {
+                        // Bridge pauses are scoped by the synthetic
+                        // pattern installed at attach; anything else
+                        // that reaches this handler is continued
+                        // unchanged by `handle_fetch_paused`.
+                        session
+                            .handle_fetch_paused(
+                                settings,
+                                &event.params,
+                                event.session_id.as_deref(),
+                            )
+                            .await;
+                    }
                     _ => {}
                 }
             }
@@ -853,11 +999,12 @@ async fn pump_events(
             Err(CdpClientError::Lagged) => {
                 // The derived queue may have missed openings or
                 // closes; invalidate it per the G1a contract and
-                // keep pumping.
+                // keep pumping. Bridge correlations derive from the
+                // same event stream, so they invalidate with it.
                 if let Some(inner) = inner.upgrade() {
-                    BrowserSession { inner }
-                        .retire_all_as(ClosedBy::Remote)
-                        .await;
+                    let session = BrowserSession { inner };
+                    session.retire_all_as(ClosedBy::Remote).await;
+                    session.clear_bridge_seen().await;
                 }
             }
             Err(_) => {}
@@ -941,11 +1088,14 @@ mod tests {
         session
             .admit_dialog(
                 settings(),
-                "confirm".to_owned(),
-                "sure?".to_owned(),
-                String::new(),
-                sid.to_owned(),
-                Some("F1".to_owned()),
+                AdmitDialogParams {
+                    dialog_type: "confirm".to_owned(),
+                    message: "sure?".to_owned(),
+                    default_prompt: String::new(),
+                    cdp_session_id: sid.to_owned(),
+                    frame_id: Some("F1".to_owned()),
+                    bridge_request_id: None,
+                },
             )
             .await;
         session
@@ -1058,11 +1208,14 @@ mod tests {
         session
             .admit_dialog(
                 settings(),
-                "alert".to_owned(),
-                "key ghp_abcdefghij123456 leaked".to_owned(),
-                "x".repeat(3000),
-                "S1".to_owned(),
-                None,
+                AdmitDialogParams {
+                    dialog_type: "alert".to_owned(),
+                    message: "key ghp_abcdefghij123456 leaked".to_owned(),
+                    default_prompt: "x".repeat(3000),
+                    cdp_session_id: "S1".to_owned(),
+                    frame_id: None,
+                    bridge_request_id: None,
+                },
             )
             .await;
         let pending = session.pending_dialogs().await;

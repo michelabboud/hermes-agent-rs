@@ -59,6 +59,7 @@ use tokio::time::Instant;
 
 use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 
+pub mod dialog_bridge;
 mod dialogs;
 
 pub use dialogs::{
