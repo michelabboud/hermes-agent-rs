@@ -2846,6 +2846,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fork_session_and_parent_are_undone_apart() {
+        use crate::{MessageRepo as _, SessionRepo as _};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let holder = StoreHolder::open_own_db(&dir.path().join("state.db")).expect("open");
+        let (parent, child) = (SessionId::new("parent"), SessionId::new("child"));
+        holder
+            .ensure_session(&hermes_contracts::EnsureSessionRequest {
+                session_id: parent.clone(),
+                source: "telegram".to_owned(),
+                parent_session_id: None,
+                model: None,
+                user_id: None,
+                session_key: None,
+            })
+            .expect("ensure");
+        let message = |role: &str, text: &str| hermes_contracts::MessageRecord {
+            role: role.to_owned(),
+            content: Some(text.to_owned()),
+            tool_name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            timestamp: 1.0,
+            message_uid: None,
+        };
+        holder
+            .append_messages(&hermes_contracts::AppendMessagesRequest {
+                session_id: parent.clone(),
+                messages: vec![
+                    message("user", "one"),
+                    message("assistant", "1"),
+                    message("user", "two"),
+                    message("assistant", "2"),
+                ],
+            })
+            .expect("append");
+        holder
+            .fork_session(&parent, &child, Some("Branch"), None)
+            .expect("fork");
+        let texts = |sid: &SessionId| -> Vec<String> {
+            holder
+                .load_messages(sid)
+                .expect("load")
+                .into_iter()
+                .filter_map(|row| row.content)
+                .collect()
+        };
+        let last_user_row = |sid: &SessionId| -> i64 {
+            holder
+                .with_connection(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT MAX(id) FROM messages \
+                         WHERE session_id = ?1 AND role = 'user' AND active = 1",
+                        [sid.as_str()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("row id")
+        };
+        assert_eq!(texts(&child), ["one", "1", "two", "2"]);
+
+        // A row of one session can never be the target of the other's undo.
+        for (sid, foreign) in [(&child, &parent), (&parent, &child)] {
+            let refused = holder.undo_to_message(sid, last_user_row(foreign));
+            assert!(
+                matches!(
+                    refused,
+                    Err(StoreError::Contracts(ContractsError::InvalidInput(_)))
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(texts(&child).len(), 4);
+        assert_eq!(texts(&parent).len(), 4);
+
+        let removed = holder.undo_to_message(&child, last_user_row(&child));
+        assert_eq!(removed.expect("undo"), 2);
+        assert_eq!(texts(&child), ["one", "1"]);
+        assert_eq!(texts(&parent), ["one", "1", "two", "2"]);
+    }
+
+    #[test]
     fn busy_classification_covers_locked_and_busy() {
         // A real contender: hold BEGIN IMMEDIATE on a raw connection and
         // confirm a second connection with a zero busy timeout reports

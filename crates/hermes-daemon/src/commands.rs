@@ -36,6 +36,7 @@ use crate::messaging::approvals::Requests;
 use crate::messaging::busy::Live;
 use crate::state::RuntimeState;
 
+pub mod history;
 pub mod session;
 
 /// A slash command taken from a message.

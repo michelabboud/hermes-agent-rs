@@ -7,9 +7,16 @@
 //! steering verbs (`mark_steering`, `defer`), the once-only control
 //! claim (`claim_control`), the delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
 //! `recover`, the route-scoped model, settings and queued title, the
-//! per-platform homes, the compare-and-set `adopt` and `rotate`, and the
-//! exact-call approval grants (`grant`, `granted`), keyed by a call fingerprint, never the
-//! call's arguments.
+//! per-platform homes, the compare-and-set `adopt` and `rotate`, the
+//! route's session history (`remember`, `owns`, `owned`, `resume`,
+//! `branch`), and the exact-call approval grants (`grant`, `granted`),
+//! keyed by a call fingerprint, never the call's arguments.
+//!
+//! `history` is what a route owns: every session it has had, its current
+//! one included. A verb that gives a route a session records it there in
+//! the same transaction, so neither exists without the other. Ownership
+//! is never inferred from a session's source or id: a route written before
+//! this was recorded gains its current session and nothing else.
 //!
 //! Every verb opens one short connection, runs one `BEGIN IMMEDIATE`
 //! transaction and closes it; async callers wrap a call in
@@ -363,12 +370,14 @@ impl Mailbox {
 
     /// The session id K routes to, created on first use.
     ///
-    /// `reset` rotates K to a fresh session, clears its model, its settings
-    /// and the grants given for the previous session, and keeps the
-    /// previous id in `history`. A reset on a route created by this same
-    /// call returns the new id without rotating twice. Transcripts are
-    /// never touched: `state.db` is not opened here. A caller acting for
-    /// someone who saw a particular session uses [`Mailbox::rotate`].
+    /// The session is recorded in K's history, also for a route written
+    /// before history covered current sessions. `reset` rotates K to a
+    /// fresh session, clears its model, its settings and the grants given
+    /// for the previous session, which stays in `history`. A reset on a
+    /// route created by this same call returns the new id without rotating
+    /// twice. Transcripts are never touched: `state.db` is not opened here.
+    /// A caller acting for someone who saw a particular session uses
+    /// [`Mailbox::rotate`].
     pub fn route(&self, key: &str, reset: bool) -> StoreResult<SessionId> {
         validate_composite("key", key, KEY_ARITY)?;
         self.write(|tx| {
@@ -384,6 +393,7 @@ impl Mailbox {
             if current.is_empty() {
                 return Err(backend(format!("route {key} holds an empty session id")));
             }
+            record_session(tx, key, &current)?;
             if !reset || inserted {
                 return Ok(SessionId::new(current));
             }
@@ -415,12 +425,7 @@ impl Mailbox {
             None => DEFAULT_SETTINGS.to_owned(),
         };
         self.write(|tx| {
-            let current: Option<String> = tx
-                .query_row("SELECT sid FROM routes WHERE k = ?1", [key], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            if current.as_deref() != Some(from) {
+            if current_session(tx, key)?.as_deref() != Some(from) {
                 return Ok(None);
             }
             rotate_route(tx, key, from, &settings).map(Some)
@@ -655,8 +660,8 @@ impl Mailbox {
     /// `true` when this call moved the route; `false` when the route's
     /// session is no longer `old` (a reset, or another adopter, won) or K
     /// has no route. Writers are serialized, so of any number of
-    /// concurrent adopters of the same `old` exactly one wins. History is
-    /// not written: only a reset retires a session into it.
+    /// concurrent adopters of the same `old` exactly one wins. Both
+    /// sessions are then in the route's history.
     pub fn adopt(&self, key: &str, old: &str, new: &str) -> StoreResult<bool> {
         validate_composite("key", key, KEY_ARITY)?;
         validate_token("session id", old, MAX_TOKEN_BYTES)?;
@@ -671,7 +676,118 @@ impl Mailbox {
                 "UPDATE routes SET sid = ?1 WHERE k = ?2 AND sid = ?3",
                 params![new, key, old],
             )?;
+            if updated == 1 {
+                record_session(tx, key, old)?;
+                record_session(tx, key, new)?;
+            }
             Ok(updated == 1)
+        })
+    }
+
+    /// Record that route `k` owns session `sid`.
+    ///
+    /// Only the session the route has right now can be recorded, or one it
+    /// already owns (a no-op). Anything else is a
+    /// [`ContractsError::Conflict`]: a caller that merely names a session
+    /// never makes it the route's.
+    pub fn remember(&self, k: &str, sid: &str) -> StoreResult<()> {
+        validate_composite("key", k, KEY_ARITY)?;
+        validate_token("session id", sid, MAX_TOKEN_BYTES)?;
+        self.write(|tx| {
+            if owns_session(tx, k, sid)? {
+                return Ok(());
+            }
+            if current_session(tx, k)?.as_deref() != Some(sid) {
+                return Err(StoreError::Contracts(ContractsError::Conflict(
+                    "only the current session of a route can be added to its history".to_owned(),
+                )));
+            }
+            record_session(tx, k, sid)
+        })
+    }
+
+    /// Whether session `sid` is, or once was, the session of route `k`.
+    pub fn owns(&self, k: &str, sid: &str) -> StoreResult<bool> {
+        validate_composite("key", k, KEY_ARITY)?;
+        validate_token("session id", sid, MAX_TOKEN_BYTES)?;
+        self.write(|tx| owns_session(tx, k, sid))
+    }
+
+    /// Every session route `k` owns, the most recently acquired first.
+    pub fn owned(&self, k: &str) -> StoreResult<Vec<String>> {
+        validate_composite("key", k, KEY_ARITY)?;
+        self.write(|tx| {
+            let mut stmt =
+                tx.prepare("SELECT sid FROM history WHERE k = ?1 ORDER BY rowid DESC")?;
+            let sids = stmt
+                .query_map([k], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(sids)
+        })
+    }
+
+    /// Return route `k` from session `from` to `to`, one it already owns.
+    ///
+    /// `false`, with nothing changed, when K's session is not `from`, when
+    /// K does not own `to`, or when both are the same. Ownership is checked
+    /// in the transaction that moves the route. Like a reset this starts a
+    /// different conversation: the model, the settings and the grants given
+    /// for `from` are dropped.
+    pub fn resume(&self, k: &str, from: &str, to: &str) -> StoreResult<bool> {
+        validate_composite("key", k, KEY_ARITY)?;
+        validate_token("session id", from, MAX_TOKEN_BYTES)?;
+        validate_token("session id", to, MAX_TOKEN_BYTES)?;
+        self.write(|tx| {
+            if from == to
+                || current_session(tx, k)?.as_deref() != Some(from)
+                || !owns_session(tx, k, to)?
+            {
+                return Ok(false);
+            }
+            leave_session(tx, k, from)?;
+            let moved = tx.execute(
+                "UPDATE routes SET sid = ?1, model = NULL, settings = ?2 \
+                 WHERE k = ?3 AND sid = ?4",
+                params![to, DEFAULT_SETTINGS, k, from],
+            )?;
+            require_route(k, moved)?;
+            Ok(true)
+        })
+    }
+
+    /// Move route `k` from session `from` to `child`, a copy of it made for
+    /// this route just now, and record that K owns `child`.
+    ///
+    /// `false`, with nothing changed, when K's session is not `from`. The
+    /// model and the settings stay, except a title queued for `from`; the
+    /// grants given for `from` are dropped.
+    pub fn branch(&self, k: &str, from: &str, child: &str) -> StoreResult<bool> {
+        validate_composite("key", k, KEY_ARITY)?;
+        validate_token("session id", from, MAX_TOKEN_BYTES)?;
+        validate_token("session id", child, MAX_TOKEN_BYTES)?;
+        if from == child {
+            return Err(invalid(
+                "a branch needs a session id different from its parent's".to_owned(),
+            ));
+        }
+        self.write(|tx| {
+            let Some(mut settings) = session_settings(tx, k, from)? else {
+                return Ok(false);
+            };
+            settings.remove(PENDING_TITLE_KEY);
+            leave_session(tx, k, from)?;
+            record_session(tx, k, child)?;
+            let moved = tx.execute(
+                "UPDATE routes SET sid = ?1, settings = ?2 WHERE k = ?3 AND sid = ?4",
+                params![
+                    child,
+                    serde_json::Value::Object(settings).to_string(),
+                    k,
+                    from
+                ],
+            )?;
+            require_route(k, moved)?;
+            Ok(true)
         })
     }
 
@@ -732,24 +848,57 @@ impl Mailbox {
     }
 }
 
+/// The session of route `key`, `None` when it has no route.
+fn current_session(tx: &Transaction<'_>, key: &str) -> StoreResult<Option<String>> {
+    Ok(tx
+        .query_row("SELECT sid FROM routes WHERE k = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// Whether `sid` is in the history of route `key`.
+fn owns_session(tx: &Transaction<'_>, key: &str, sid: &str) -> StoreResult<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history WHERE k = ?1 AND sid = ?2)",
+        params![key, sid],
+        |row| row.get(0),
+    )?)
+}
+
+/// Add `sid` to the history of route `key`. The caller has established
+/// that it is the route's.
+fn record_session(tx: &Transaction<'_>, key: &str, sid: &str) -> StoreResult<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO history(k, sid) VALUES (?1, ?2)",
+        params![key, sid],
+    )?;
+    Ok(())
+}
+
+/// Route `key` is about to leave session `sid`: keep it in the history and
+/// drop the grants that were given for it alone.
+fn leave_session(tx: &Transaction<'_>, key: &str, sid: &str) -> StoreResult<()> {
+    record_session(tx, key, sid)?;
+    tx.execute(
+        "DELETE FROM grants WHERE k = ?1 AND scope = ?2",
+        params![key, sid],
+    )?;
+    Ok(())
+}
+
 /// Move route `key` from session `current` to a fresh one with `settings`
-/// and no model, keep `current` in the route's history and drop the grants
-/// that were given for it alone.
+/// and no model. Both are in the route's history afterwards, and the grants
+/// that were given for `current` alone are gone.
 fn rotate_route(
     tx: &Transaction<'_>,
     key: &str,
     current: &str,
     settings: &str,
 ) -> StoreResult<SessionId> {
-    tx.execute(
-        "INSERT OR IGNORE INTO history(k, sid) VALUES (?1, ?2)",
-        params![key, current],
-    )?;
-    tx.execute(
-        "DELETE FROM grants WHERE k = ?1 AND scope = ?2",
-        params![key, current],
-    )?;
+    leave_session(tx, key, current)?;
     let next = SessionId::fresh();
+    record_session(tx, key, next.as_str())?;
     let rotated = tx.execute(
         "UPDATE routes SET sid = ?1, model = NULL, settings = ?2 WHERE k = ?3",
         params![next.as_str(), settings, key],
@@ -1302,16 +1451,20 @@ mod tests {
         assert_eq!(model, None);
         assert_eq!(settings, "{}");
         let history: Vec<String> = conn
-            .prepare("SELECT sid FROM history WHERE k = ?1")
+            .prepare("SELECT sid FROM history WHERE k = ?1 ORDER BY rowid")
             .unwrap()
             .query_map([&key], |r| r.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(history, vec![first.as_str().to_owned()]);
+        assert_eq!(
+            history,
+            [first.as_str(), reset.as_str()],
+            "the route owns the session it left and the one it has"
+        );
 
-        // Reset on a fresh key: the new row is already fresh, nothing
-        // goes to history.
+        // Reset on a fresh key: the new row is already fresh, so its one
+        // session is all the route owns.
         let fresh_key = k("fresh");
         reopened.route(&fresh_key, true).unwrap();
         let fresh_history: i64 = conn
@@ -1321,7 +1474,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(fresh_history, 0);
+        assert_eq!(fresh_history, 1);
 
         // Profile isolation: separate databases, separate sessions.
         let other = Mailbox::open(home_b.path())
@@ -1371,14 +1524,14 @@ mod tests {
         assert_eq!(mailbox.route(&a, false).unwrap(), old);
         assert_eq!(mailbox.model(&a).unwrap().as_deref(), Some("openai/gpt-4o"));
         assert!(mailbox.granted(&a, "u1", &fp, old.as_str()).unwrap());
-        assert!(history(&mailbox, &a).is_empty());
+        assert_eq!(history(&mailbox, &a), [old.as_str()]);
 
         let new = mailbox.rotate(&a, old.as_str(), None).unwrap().unwrap();
         assert_ne!(new, old);
         assert_eq!(mailbox.route(&a, false).unwrap(), new);
         assert_eq!(mailbox.model(&a).unwrap(), None);
         assert_eq!(mailbox.settings(&a).unwrap(), "{}");
-        assert_eq!(history(&mailbox, &a), [old.as_str()]);
+        assert_eq!(history(&mailbox, &a), [old.as_str(), new.as_str()]);
         // Only the grants of the session that ended are gone.
         assert!(!mailbox.granted(&a, "u1", &fp, old.as_str()).unwrap());
         assert!(mailbox.granted(&a, "u1", &fp, "always").unwrap());
@@ -1784,6 +1937,196 @@ mod tests {
             .collect();
         assert_eq!(winners.len(), 1, "exactly one adopter wins: {results:?}");
         assert_eq!(mailbox.route(&key, false).unwrap().as_str(), winners[0]);
+
+        // Every session the route has had is its own; a losing adopter's
+        // never becomes so.
+        for sid in [old.as_str(), "tip-1", reset.as_str(), winners[0]] {
+            assert!(mailbox.owns(&key, sid).unwrap(), "{sid}");
+        }
+        assert!(!mailbox.owns(&key, "tip-2").unwrap());
+        for (loser, _) in results.iter().filter(|(_, won)| !won) {
+            assert!(!mailbox.owns(&key, loser).unwrap(), "{loser}");
+        }
+    }
+
+    #[test]
+    fn history_owns_only_what_the_route_had() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let (a, b) = (k("42"), k("7"));
+        let first = mailbox.route(&a, false).unwrap();
+        let other = mailbox.route(&b, false).unwrap();
+
+        assert!(mailbox.owns(&a, first.as_str()).unwrap());
+        assert!(!mailbox.owns(&a, other.as_str()).unwrap());
+        assert!(!mailbox.owns(&b, first.as_str()).unwrap());
+        assert!(!mailbox.owns(&k("none"), first.as_str()).unwrap());
+
+        // Remembering needs the route's own current session; nothing a
+        // caller merely names becomes owned.
+        mailbox.remember(&a, first.as_str()).unwrap();
+        for (key, sid) in [(&a, other.as_str()), (&a, "guess"), (&k("none"), "guess")] {
+            let refused = mailbox.remember(key, sid);
+            assert!(
+                matches!(
+                    refused,
+                    Err(StoreError::Contracts(ContractsError::Conflict(_)))
+                ),
+                "{sid}: {refused:?}"
+            );
+            assert!(!mailbox.owns(key, sid).unwrap(), "{sid}");
+        }
+        assert!(mailbox.remember(&a, "").is_err());
+        assert!(mailbox.remember("42", first.as_str()).is_err());
+        assert!(mailbox.owns(&a, " ").is_err());
+        assert!(mailbox.owns("42", first.as_str()).is_err());
+
+        // A session the route has left stays owned and may be remembered
+        // again. The newest comes first.
+        let second = mailbox.rotate(&a, first.as_str(), None).unwrap().unwrap();
+        mailbox.remember(&a, first.as_str()).unwrap();
+        assert_eq!(
+            mailbox.owned(&a).unwrap(),
+            [second.as_str(), first.as_str()]
+        );
+        assert_eq!(mailbox.owned(&b).unwrap(), [other.as_str()]);
+        assert!(mailbox.owned(&k("none")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_backfills_the_current_session_only() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let old = mailbox.route(&key, false).unwrap();
+        let current = mailbox.route(&key, true).unwrap();
+        let forget = || {
+            Connection::open(mailbox.path())
+                .unwrap()
+                .execute("DELETE FROM history", [])
+                .unwrap()
+        };
+
+        // A route written before ownership was recorded.
+        forget();
+        assert!(!mailbox.owns(&key, current.as_str()).unwrap());
+        assert_eq!(mailbox.route(&key, false).unwrap(), current);
+        assert_eq!(mailbox.owned(&key).unwrap(), [current.as_str()]);
+        assert!(!mailbox.owns(&key, old.as_str()).unwrap());
+
+        forget();
+        mailbox.remember(&key, current.as_str()).unwrap();
+        assert!(mailbox.remember(&key, old.as_str()).is_err());
+        assert_eq!(mailbox.owned(&key).unwrap(), [current.as_str()]);
+    }
+
+    #[test]
+    fn history_and_route_move_together() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let sid = mailbox.route(&key, false).unwrap();
+        let owned = mailbox.rotate(&key, sid.as_str(), None).unwrap().unwrap();
+        Connection::open(mailbox.path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_history BEFORE INSERT ON history \
+                 BEGIN SELECT RAISE(ABORT, 'history is unavailable'); END;",
+            )
+            .unwrap();
+
+        // No session may change hands without its history row.
+        assert!(mailbox.route(&k("new"), false).is_err());
+        assert!(mailbox.route(&key, true).is_err());
+        assert!(mailbox.rotate(&key, owned.as_str(), None).is_err());
+        assert!(mailbox.adopt(&key, owned.as_str(), "tip").is_err());
+        assert!(mailbox.branch(&key, owned.as_str(), "child").is_err());
+        let routes: Vec<(String, String)> = inspect(mailbox.path())
+            .prepare("SELECT k, sid FROM routes")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(routes, [(key.clone(), owned.as_str().to_owned())]);
+        assert!(!mailbox.owns(&key, "tip").unwrap());
+        assert!(!mailbox.owns(&key, "child").unwrap());
+    }
+
+    #[test]
+    fn resume_needs_an_owned_session() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let (a, b) = (k("42"), k("7"));
+        let fp = "a".repeat(64);
+        let old = mailbox.route(&a, false).unwrap();
+        let foreign = mailbox.route(&b, false).unwrap();
+        let new = mailbox.rotate(&a, old.as_str(), Some("queued")).unwrap();
+        let new = new.unwrap();
+        mailbox.set_model(&a, Some("m")).unwrap();
+        mailbox.grant(&a, "u1", &fp, new.as_str()).unwrap();
+        mailbox.grant(&a, "u1", &fp, "always").unwrap();
+
+        // Another chat's session, a guess, a stale sender and an unknown
+        // route change nothing.
+        for (key, from, to) in [
+            (&a, new.as_str(), foreign.as_str()),
+            (&a, new.as_str(), "guess"),
+            (&a, old.as_str(), old.as_str()),
+            (&a, "stale", old.as_str()),
+            (&k("none"), new.as_str(), old.as_str()),
+        ] {
+            assert!(!mailbox.resume(key, from, to).unwrap(), "{from} -> {to}");
+        }
+        assert!(mailbox.resume(&a, new.as_str(), "").is_err());
+        assert_eq!(mailbox.route(&a, false).unwrap(), new);
+        assert_eq!(mailbox.model(&a).unwrap().as_deref(), Some("m"));
+        assert!(!mailbox.owns(&a, foreign.as_str()).unwrap());
+        assert!(mailbox.granted(&a, "u1", &fp, new.as_str()).unwrap());
+
+        // The session left behind keeps none of its state, and can be
+        // resumed in turn.
+        assert!(mailbox.resume(&a, new.as_str(), old.as_str()).unwrap());
+        assert_eq!(mailbox.route(&a, false).unwrap(), old);
+        assert_eq!(mailbox.model(&a).unwrap(), None);
+        assert_eq!(mailbox.settings(&a).unwrap(), "{}");
+        assert!(!mailbox.granted(&a, "u1", &fp, new.as_str()).unwrap());
+        assert!(mailbox.granted(&a, "u1", &fp, "always").unwrap());
+        assert!(mailbox.resume(&a, old.as_str(), new.as_str()).unwrap());
+        assert_eq!(mailbox.route(&b, false).unwrap(), foreign);
+    }
+
+    #[test]
+    fn branch_moves_the_route_and_owns_the_child() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let fp = "a".repeat(64);
+        let first = mailbox.route(&key, false).unwrap();
+        let parent = mailbox.rotate(&key, first.as_str(), Some("queued"));
+        let parent = parent.unwrap().unwrap();
+        mailbox.set_model(&key, Some("m")).unwrap();
+        mailbox.grant(&key, "u1", &fp, parent.as_str()).unwrap();
+
+        assert!(!mailbox.branch(&key, first.as_str(), "child").unwrap());
+        assert!(!mailbox.branch(&k("none"), "x", "child").unwrap());
+        assert!(
+            mailbox
+                .branch(&key, parent.as_str(), parent.as_str())
+                .is_err()
+        );
+        assert!(!mailbox.owns(&key, "child").unwrap());
+        assert_eq!(mailbox.route(&key, false).unwrap(), parent);
+
+        assert!(mailbox.branch(&key, parent.as_str(), "child").unwrap());
+        assert_eq!(mailbox.route(&key, false).unwrap().as_str(), "child");
+        assert!(mailbox.owns(&key, "child").unwrap());
+        assert!(mailbox.owns(&key, parent.as_str()).unwrap());
+        // The branch goes on with the chat's model. A title queued for the
+        // parent and the parent's grants are not the branch's.
+        assert_eq!(mailbox.model(&key).unwrap().as_deref(), Some("m"));
+        assert_eq!(mailbox.pending_title(&key, "child").unwrap(), None);
+        assert!(!mailbox.granted(&key, "u1", &fp, parent.as_str()).unwrap());
     }
 
     fn fixture_db(dir: &Path) -> std::path::PathBuf {
