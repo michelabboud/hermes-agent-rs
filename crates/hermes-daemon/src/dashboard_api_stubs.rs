@@ -845,7 +845,7 @@ mod tests {
             ("GET", "/api/ssh/ownership".into(), "ssh"),
             ("GET", "/api/ui-preferences".into(), "ui-preferences"),
             ("PATCH", "/api/ui-preferences".into(), "ui-preferences"),
-            ("POST", "/api/webapp/window-ticket".into(), "webapp"),
+            ("POST", "/api/webapp/socket-ticket".into(), "webapp"),
             ("GET", "/api/webapp-access/status".into(), "webapp-access"),
             // GET /api/sessions/search is deliberately NOT in
             // this uniform-501 barrage: its id collides with a

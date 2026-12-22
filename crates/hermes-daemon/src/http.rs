@@ -492,7 +492,7 @@ pub(crate) fn browser_request_refusal(
 /// Dashboard token presented by a mutating request: `Authorization:
 /// Bearer`, `X-Hermes-Token`, or the `hermes_dashboard_token`
 /// cookie set by the index response. Any one match authorizes.
-fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
+pub(crate) fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
     let header_value = |name: &str| {
         headers
             .get(name)

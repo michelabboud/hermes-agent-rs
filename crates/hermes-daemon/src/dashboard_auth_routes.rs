@@ -38,6 +38,10 @@ pub(crate) mod oauth;
 #[path = "dashboard_auth_native.rs"]
 pub(crate) mod native;
 
+/// Second-window handoff: window-ticket mint and redemption.
+#[path = "dashboard_webapp.rs"]
+pub(crate) mod webapp;
+
 /// Browser session cookies: access and refresh. Always Secure,
 /// host-only (no Domain), Lax, Path=/.
 const ACCESS_COOKIE: &str = "hermes_session_at";
@@ -92,6 +96,11 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/auth/native/refresh", post(native::post_native_refresh))
         .route("/auth/password-login", post(post_password_login))
         .route("/auth/logout", post(post_logout))
+        .route(
+            "/api/webapp/window-ticket",
+            post(webapp::post_window_ticket),
+        )
+        .route("/webapp/window-session", post(webapp::post_window_session))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .layer(axum::middleware::map_response(no_store))
 }
@@ -1454,6 +1463,8 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/auth/password-login"),
             (Method::POST, "/auth/logout"),
+            (Method::POST, "/api/webapp/window-ticket"),
+            (Method::POST, "/webapp/window-session"),
             (Method::GET, "/"),
             (Method::GET, "/api/status"),
             (Method::GET, "/login/"),

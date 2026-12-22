@@ -605,6 +605,140 @@ pub(crate) struct OAuthPending {
     expires_at: u64,
 }
 
+/// Window-handoff binding: the browser session family that minted
+/// the ticket, or the loopback credential digest it was minted
+/// under. No `Debug`: auth material.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum WindowBinding {
+    Family(String),
+    Credential([u8; 32]),
+}
+
+/// One redemption attempt's outcome. Only `Accepted` consumes
+/// the ticket; every other outcome leaves the store untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowRedeem {
+    Accepted,
+    WrongOrigin,
+    Rejected,
+}
+
+/// One outstanding window ticket: the bound origin plus the
+/// owner binding. No `Debug`: auth material.
+struct WindowEntry {
+    origin: String,
+    binding: WindowBinding,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+/// Per-listener window-ticket store: digest-indexed one-use
+/// handoff grants sharing the listener clock. No `Debug`.
+pub(crate) struct WindowTickets {
+    clock: Clock,
+    entries: std::sync::Mutex<std::collections::HashMap<[u8; 32], WindowEntry>>,
+}
+
+impl WindowTickets {
+    /// New store sharing its listener's clock.
+    pub(crate) fn new(clock: Clock) -> Self {
+        WindowTickets {
+            clock,
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Issue one ticket bound to `origin` plus `binding`. Prunes
+    /// expired rows first, then evicts the oldest live row past
+    /// the cap. `None` only when the platform RNG fails (fail
+    /// closed, never a panic: `nonce` exists to avoid them).
+    pub(crate) fn issue(&self, origin: String, binding: WindowBinding) -> Option<String> {
+        let now = (self.clock)();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        entries.retain(|_, entry| entry.expires_at > now);
+        if entries.len() >= WINDOW_TICKET_CAP {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.issued_at)
+                .map(|(digest, _)| *digest);
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
+            }
+        }
+        let ticket = nonce().ok()?;
+        entries.insert(
+            token_digest(&ticket),
+            WindowEntry {
+                origin,
+                binding,
+                issued_at: now,
+                expires_at: now.saturating_add(WINDOW_TICKET_TTL_SECS),
+            },
+        );
+        Some(ticket)
+    }
+
+    /// Validate-then-remove: unknown, expired, wrong-origin, and
+    /// wrong-binding tickets all refuse WITHOUT consuming; only a
+    /// fully valid ticket pops. Family-bound tickets additionally
+    /// need a live family through `family_live` (logout and revoke
+    /// invalidate the family's remaining tickets). Origin equality
+    /// is the webapp module's normalized compare, mirroring the
+    /// existing routes-module dependency for the native broker.
+    pub(crate) fn redeem(
+        &self,
+        ticket: &str,
+        presented_origin: &str,
+        presented: &WindowBinding,
+        family_live: &dyn Fn(&str) -> bool,
+    ) -> WindowRedeem {
+        let now = (self.clock)();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let digest = token_digest(ticket);
+        {
+            let Some(entry) = entries.get(&digest) else {
+                return WindowRedeem::Rejected;
+            };
+            if entry.expires_at <= now {
+                return WindowRedeem::Rejected;
+            }
+            if !crate::dashboard_auth_routes::webapp::origins_match(&entry.origin, presented_origin)
+            {
+                return WindowRedeem::WrongOrigin;
+            }
+            let bound_ok = match (&entry.binding, presented) {
+                (WindowBinding::Family(bound), WindowBinding::Family(got)) => {
+                    bound == got && family_live(bound)
+                }
+                (WindowBinding::Credential(bound), WindowBinding::Credential(got)) => {
+                    ct_equal(bound, got)
+                }
+                _ => false,
+            };
+            if !bound_ok {
+                return WindowRedeem::Rejected;
+            }
+        }
+        entries.remove(&digest);
+        WindowRedeem::Accepted
+    }
+
+    /// Outstanding rows, tests only.
+    #[cfg(test)]
+    pub(crate) fn len_for_tests(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+}
+
 impl OAuthPending {
     /// New row; `insert_oauth_pending` stamps the 600 s expiry.
     pub(crate) fn new(
@@ -639,6 +773,7 @@ pub(crate) struct DashboardAuth {
     flights: std::sync::Arc<std::sync::Mutex<RenewFlights>>,
     oauth_pending: std::sync::Mutex<std::collections::HashMap<String, OAuthPending>>,
     native: NativeBroker,
+    window_tickets: WindowTickets,
     enabled: bool,
     basic: Option<BasicSettings>,
     session_token_digest: Option<[u8; 32]>,
@@ -788,7 +923,8 @@ impl DashboardAuth {
             })),
             flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
-            native: NativeBroker::new(clock),
+            native: NativeBroker::new(clock.clone()),
+            window_tickets: WindowTickets::new(clock),
             enabled,
             basic: None,
             session_token_digest: None,
@@ -1874,6 +2010,11 @@ impl DashboardAuth {
         &self.native
     }
 
+    /// The per-listener window-ticket store: one-use handoff grants.
+    pub(crate) fn window_tickets(&self) -> &WindowTickets {
+        &self.window_tickets
+    }
+
     /// Whether a provisioned bearer is configured. The D5 guard
     /// lists `session-token` and verifies native bearers against it.
     pub(crate) fn has_session_token(&self) -> bool {
@@ -2037,7 +2178,8 @@ pub(crate) fn load_with_env(
         })),
         flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
-        native: NativeBroker::new(clock),
+        native: NativeBroker::new(clock.clone()),
+        window_tickets: WindowTickets::new(clock),
         enabled,
         basic,
         session_token_digest,
@@ -2097,6 +2239,10 @@ const MAX_FAMILIES: usize = 256;
 /// capacity, and their TTL in seconds.
 const OAUTH_PENDING_CAP: usize = 256;
 const OAUTH_PENDING_TTL_SECS: u64 = 600;
+/// Window-ticket lifetime, seconds, and live rows before issue
+/// evicts the oldest.
+const WINDOW_TICKET_TTL_SECS: u64 = 30;
+const WINDOW_TICKET_CAP: usize = 128;
 /// Linger window, seconds: concurrent browser waiters presenting
 /// a just-consumed refresh receive the identical renewal.
 /// Native replays are refused immediately instead.
