@@ -19,8 +19,10 @@ pub(crate) const PKCE_COOKIE: &str = "hermes_session_pkce";
 /// PKCE cookie lifetime, seconds: matches the pending TTL.
 const PKCE_MAX_AGE_SECS: u64 = 600;
 /// Callback value caps, bytes. State and cookie handles are our
-/// own 43-character nonces; the code is IdP-issued.
+/// own 43-character nonces; the code is IdP-issued. Native
+/// handles share the state cap.
 const STATE_MAX_BYTES: usize = 512;
+const NATIVE_HANDLE_MAX_BYTES: usize = 512;
 const CODE_MAX_BYTES: usize = 4096;
 const COOKIE_MAX_BYTES: usize = 512;
 const ERROR_MAX_BYTES: usize = 2048;
@@ -58,14 +60,17 @@ impl Exchanger for IdpExchanger {
 
 /// `GET /auth/login?provider=<oauth>` arm: pin endpoints, then
 /// allocate state and 302 to the IdP with the PKCE cookie set. A
-/// native handle is rejected until D8b completes the handoff.
+/// native handle rides along for the D8b handoff instead of
+/// minting a browser session.
 pub(crate) async fn start(state: &HttpState, next: String, native: Option<String>) -> Response {
     let auth = state.dashboard_auth();
     let cfg = match auth.oauth() {
         Some(cfg) => cfg,
         None => return super::err(StatusCode::NOT_FOUND, "Unknown provider"),
     };
-    if native.is_some() {
+    if let Some(handle) = &native
+        && handle.len() > NATIVE_HANDLE_MAX_BYTES
+    {
         return super::err(StatusCode::BAD_REQUEST, "Invalid request");
     }
     let origin = match auth.origin() {
@@ -108,7 +113,7 @@ pub(crate) async fn start(state: &HttpState, next: String, native: Option<String
     };
     let next = super::safe_next_path(&next).unwrap_or_else(|| "/".to_owned());
     let provider = if cfg.is_nous() { "nous" } else { "self-hosted" };
-    let pending = OAuthPending::new(
+    let mut pending = OAuthPending::new(
         oidc_state,
         verifier,
         oidc_nonce,
@@ -117,6 +122,7 @@ pub(crate) async fn start(state: &HttpState, next: String, native: Option<String
         callback_url,
         pinned,
     );
+    pending.native = native;
     if auth.insert_oauth_pending(&handle, pending).is_err() {
         return unavailable();
     }
@@ -214,6 +220,33 @@ pub(crate) async fn callback_with(
     };
     if proof.identity.provider != pending.provider {
         return cleared(super::err(StatusCode::BAD_REQUEST, "Invalid request"));
+    }
+    // Native handoff: bind the proof to a loopback code instead
+    // of a browser session. An expired broker never reverts
+    // into a browser login.
+    if let Some(handle) = pending.native.clone() {
+        let expires = [
+            super::expire_cookie(PKCE_COOKIE),
+            super::expire_cookie(super::native::BROKER_COOKIE),
+        ];
+        match auth.native_broker().complete(
+            &handle,
+            &pending.provider,
+            super::native::NativeProof::OAuth(proof),
+        ) {
+            Ok(url) => {
+                return super::with_cookies(
+                    (StatusCode::FOUND, [(LOCATION, url)]).into_response(),
+                    &expires,
+                );
+            }
+            Err(_) => {
+                return super::with_cookies(
+                    super::err(StatusCode::BAD_REQUEST, "Invalid request"),
+                    &expires,
+                );
+            }
+        }
     }
     let grant = match auth.mint_oauth(proof, Channel::Browser) {
         Ok(grant) => grant,
@@ -433,9 +466,12 @@ mod tests {
         let (_dir, state) = nous_state();
         let auth = state.dashboard_auth();
 
-        // Native handles reject until D8b.
+        // Native handles ride along for the D8b handoff.
         let native = start(&state, "/".to_owned(), Some("native-handle".to_owned())).await;
-        assert_eq!(native.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(native.status(), StatusCode::FOUND);
+        // Oversized handles still refuse.
+        let big = start(&state, "/".to_owned(), Some("n".repeat(513))).await;
+        assert_eq!(big.status(), StatusCode::BAD_REQUEST);
 
         // A valid pair mints a local session.
         let fake = FakeExchange::new("nous", epoch_plus(3600));
@@ -603,5 +639,87 @@ mod tests {
         .await;
         assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
         assert_eq!(quiet.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn native_broker_oauth_callback_completes() {
+        use crate::dashboard_auth::pkce_challenge;
+
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let (_dir, state) = nous_state();
+        let auth = state.dashboard_auth();
+
+        // Park a native request for the OAuth provider, then
+        // start the browser round trip with the handle attached.
+        let handle = auth
+            .native_broker()
+            .begin(
+                "nous",
+                &pkce_challenge(VERIFIER),
+                "S256",
+                "http://127.0.0.1:9/cb",
+                "st-oauth-native",
+            )
+            .expect("begin");
+        let started = start(&state, "/".to_owned(), Some(handle)).await;
+        assert_eq!(started.status(), StatusCode::FOUND);
+        let cookies = set_cookies(&started);
+        let pkce = cookie_value(&cookies, PKCE_COOKIE).expect("pkce cookie");
+        let oidc_state = location_query(&started, "state").expect("state");
+
+        // The callback completes to loopback: no session cookies.
+        let fake = FakeExchange::new("nous", epoch_plus(3600));
+        let settled = callback_with(
+            &state,
+            callback_request(&format!("code=spl-oauth-1&state={oidc_state}"), Some(&pkce)),
+            &fake,
+        )
+        .await;
+        assert_eq!(settled.status(), StatusCode::FOUND);
+        let location = settled
+            .headers()
+            .get(LOCATION)
+            .expect("location")
+            .to_str()
+            .expect("ascii")
+            .to_owned();
+        assert!(
+            location.starts_with("http://127.0.0.1:9/cb?code="),
+            "{location}"
+        );
+        assert!(location.contains("&state=st-oauth-native"), "{location}");
+        let settled_cookies = set_cookies(&settled);
+        assert!(
+            cookie_value(&settled_cookies, "hermes_session_at").is_none(),
+            "no session cookies: {settled_cookies:?}"
+        );
+        assert!(
+            settled_cookies.iter().any(|cookie| cookie
+                .starts_with(crate::dashboard_auth_routes::native::BROKER_COOKIE)
+                && cookie.contains("Max-Age=0")),
+            "broker cleared: {settled_cookies:?}"
+        );
+        let code = location
+            .split_once('?')
+            .expect("query")
+            .1
+            .split('&')
+            .find_map(|pair| {
+                pair.split_once('=')
+                    .and_then(|(name, value)| (name == "code").then(|| value.to_owned()))
+            })
+            .expect("code");
+        match auth
+            .native_broker()
+            .redeem(&code, VERIFIER)
+            .expect("redeem")
+        {
+            crate::dashboard_auth_routes::native::NativeProof::OAuth(proof) => {
+                assert_eq!(proof.identity.provider, "nous")
+            }
+            crate::dashboard_auth_routes::native::NativeProof::Password(_) => {
+                panic!("wrong proof arm")
+            }
+        }
     }
 }

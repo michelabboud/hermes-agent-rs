@@ -2291,7 +2291,10 @@ mod tests {
             );
             assert_eq!(body["auth_required"], true);
             assert_eq!(body["auth_providers"], serde_json::json!(["basic"]));
-            assert_eq!(body["auth_flows"], serde_json::json!(["cookie"]));
+            assert_eq!(
+                body["auth_flows"],
+                serde_json::json!(["cookie", "native_pkce"])
+            );
         }
 
         // The identity probe refuses anonymously with its own shape.

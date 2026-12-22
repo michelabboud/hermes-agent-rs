@@ -63,16 +63,20 @@ pub(crate) struct VerifiedDashboard {
     pub channel: Option<Channel>,
 }
 
-/// Exact public routes: the login page, provider discovery,
-/// the login redirect, and the OAuth callback. D5 mounts this
-/// allowlist; D8b and W1/W2 extend it. Exact method and path
-/// only — no prefixes.
+/// Exact public routes: the login surface, the OAuth
+/// callback, and the native PKCE trio. D5 mounts this
+/// allowlist; W1/W2 extend it. Exact method and path only — no
+/// prefixes.
 pub(crate) fn is_public(method: &Method, path: &str) -> bool {
-    *method == Method::GET
-        && matches!(
-            path,
-            "/login" | "/api/auth/providers" | "/auth/login" | "/auth/callback"
-        )
+    match path {
+        "/login"
+        | "/api/auth/providers"
+        | "/auth/login"
+        | "/auth/callback"
+        | "/auth/native/authorize" => *method == Method::GET,
+        "/auth/native/token" | "/auth/native/refresh" => *method == Method::POST,
+        _ => false,
+    }
 }
 
 /// Dashboard login routes for the dashboard listener. D5 mounts
@@ -83,6 +87,9 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/api/auth/providers", get(get_providers))
         .route("/auth/login", get(get_auth_login))
         .route("/auth/callback", get(get_auth_callback))
+        .route("/auth/native/authorize", get(native::get_native_authorize))
+        .route("/auth/native/token", post(native::post_native_token))
+        .route("/auth/native/refresh", post(native::post_native_refresh))
         .route("/auth/password-login", post(post_password_login))
         .route("/auth/logout", post(post_logout))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
@@ -225,6 +232,7 @@ async fn post_password_login(
 ) -> Response {
     let auth = state.dashboard_auth();
     let peer = peer_ip(&request);
+    let headers = request.headers().clone();
     let bytes = match axum::body::to_bytes(request.into_body(), AUTH_BODY_LIMIT).await {
         Ok(bytes) => bytes,
         Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
@@ -278,6 +286,38 @@ async fn post_password_login(
             );
         }
     };
+    // Native handoff: a broker cookie binds this login to a
+    // loopback code instead of a browser session. Malformed
+    // cookies fall through to the browser path; an expired
+    // broker never reverts into a browser login.
+    if let Some(handle) = request_cookies(&headers)
+        .unwrap_or_default()
+        .get(native::BROKER_COOKIE)
+        .cloned()
+    {
+        match auth.native_broker().complete(
+            &handle,
+            "basic",
+            native::NativeProof::Password(identity),
+        ) {
+            Ok(url) => {
+                return with_cookies(
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "ok": true, "next": url })),
+                    )
+                        .into_response(),
+                    &[expire_cookie(native::BROKER_COOKIE)],
+                );
+            }
+            Err(_) => {
+                return with_cookies(
+                    err(StatusCode::BAD_REQUEST, "Invalid request"),
+                    &[expire_cookie(native::BROKER_COOKIE)],
+                );
+            }
+        }
+    }
     let grant = match auth.mint(identity, Channel::Browser, None) {
         Ok(grant) => grant,
         Err(_) => {
@@ -624,10 +664,10 @@ fn access_explanation_html() -> String {
 
 // ---- guard helpers (D5) ----
 
-/// Whether native PKCE login is available. D8b flips this when a
-/// native broker exists; until then cookie flows only.
-pub(crate) fn native_enabled(_auth: &DashboardAuth) -> bool {
-    false
+/// Whether native PKCE login is available: an interactive
+/// provider on a gated listener.
+pub(crate) fn native_enabled(auth: &DashboardAuth) -> bool {
+    auth.required() && auth.interactive().is_some()
 }
 
 /// Auth discovery for gated status: registered provider IDs in
@@ -1402,9 +1442,14 @@ mod tests {
             "/api/auth/providers",
             "/auth/login",
             "/auth/callback",
+            "/auth/native/authorize",
         ] {
             assert!(is_public(&Method::GET, path), "{path}");
             assert!(!is_public(&Method::POST, path), "POST {path}");
+        }
+        for path in ["/auth/native/token", "/auth/native/refresh"] {
+            assert!(is_public(&Method::POST, path), "{path}");
+            assert!(!is_public(&Method::GET, path), "GET {path}");
         }
         for (method, path) in [
             (Method::POST, "/auth/password-login"),
@@ -1413,6 +1458,8 @@ mod tests {
             (Method::GET, "/api/status"),
             (Method::GET, "/login/"),
             (Method::GET, "/api/auth/providers/"),
+            (Method::GET, "/auth/native/token"),
+            (Method::POST, "/auth/native/authorize"),
         ] {
             assert!(!is_public(&method, path), "{method} {path}");
         }

@@ -593,9 +593,8 @@ pub(crate) struct OAuthPending {
     pub(crate) next: String,
     pub(crate) callback_url: String,
     pub(crate) endpoints: Endpoints,
-    /// Native-loopback handle for the D8b handoff. D7b rejects
-    /// native handles, so this stays `None` until then.
-    #[allow(dead_code)]
+    /// Native-loopback handle for the D8b handoff: the callback
+    /// completes it to a loopback code instead of a session.
     pub(crate) native: Option<String>,
     expires_at: u64,
 }

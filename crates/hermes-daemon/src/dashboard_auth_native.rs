@@ -8,8 +8,13 @@
 //! per listener lives in [`DashboardAuth`](crate::dashboard_auth::DashboardAuth);
 //! the HTTP routes land in D8b.
 
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+
 use crate::dashboard_auth::{AuthError, Clock, Identity, ct_equal, nonce, pkce_challenge};
 use crate::dashboard_auth_oidc::LoginProof;
+use crate::http::HttpState;
 
 /// Proven login bound to one native code: a password identity or
 /// a browser-completed OAuth proof.
@@ -213,6 +218,196 @@ fn is_unreserved(byte: u8) -> bool {
 /// normalization (decimal or hex IPs, encoded hosts) cannot
 /// smuggle anything past. Empty paths canonicalize to slash;
 /// the stored URL is otherwise the client's own bytes.
+/// Broker handle cookie: random pending handle, never a login token.
+pub(crate) const BROKER_COOKIE: &str = "hermes_native_broker";
+/// Broker cookie lifetime, seconds: matches the pending TTL.
+const BROKER_MAX_AGE_SECS: u64 = 600;
+/// Native JSON field caps, bytes. The broker enforces the real
+/// shapes; these only bound memory ahead of it.
+const CODE_MAX_BYTES: usize = 512;
+const VERIFIER_MAX_BYTES: usize = 512;
+const REFRESH_MAX_BYTES: usize = 512;
+
+/// `GET /auth/native/authorize`: park one native request. Basic
+/// answers 302 to `/login` with the broker cookie; OAuth starts
+/// the D7b round trip with the handle attached.
+pub(crate) async fn get_native_authorize(
+    State(state): State<HttpState>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    let auth = state.dashboard_auth();
+    let query = request.uri().query().unwrap_or("");
+    let configured = auth.interactive().map(|(id, _, _)| id);
+    let provider = match super::query_value(query, "provider") {
+        None => match configured {
+            Some(id) => id.to_owned(),
+            None => return super::err(StatusCode::NOT_FOUND, "Unknown provider"),
+        },
+        Some(name) => {
+            if Some(name.as_str()) != configured {
+                return super::err(StatusCode::NOT_FOUND, "Unknown provider");
+            }
+            name
+        }
+    };
+    if super::query_value(query, "code_challenge_method").as_deref() != Some("S256") {
+        return native_err(
+            StatusCode::BAD_REQUEST,
+            "code_challenge_method must be S256",
+        );
+    }
+    let challenge = super::query_value(query, "code_challenge").unwrap_or_default();
+    let redirect = super::query_value(query, "redirect_uri").unwrap_or_default();
+    let broker_state = super::query_value(query, "state").unwrap_or_default();
+    let handle =
+        match auth
+            .native_broker()
+            .begin(&provider, &challenge, "S256", &redirect, &broker_state)
+        {
+            Ok(handle) => handle,
+            Err(AuthError::Capacity) => {
+                return super::err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Authentication temporarily unavailable",
+                );
+            }
+            Err(_) => return super::err(StatusCode::BAD_REQUEST, "Invalid request"),
+        };
+    if provider == "basic" {
+        super::with_cookies(
+            (StatusCode::FOUND, [(super::LOCATION, "/login")]).into_response(),
+            &[super::session_cookie(
+                BROKER_COOKIE,
+                &handle,
+                BROKER_MAX_AGE_SECS,
+            )],
+        )
+    } else {
+        super::oauth::start(&state, "/".to_owned(), Some(handle)).await
+    }
+}
+
+/// `POST /auth/native/token`: spend one code for a native
+/// session. No cookies in either direction; offered bearers are
+/// ignored — the one-use code is still required.
+pub(crate) async fn post_native_token(
+    State(state): State<HttpState>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    let auth = state.dashboard_auth();
+    let bytes = match axum::body::to_bytes(request.into_body(), super::AUTH_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => return super::err(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
+    };
+    let body: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(body) if body.is_object() => body,
+        _ => return super::err(StatusCode::BAD_REQUEST, "Invalid request"),
+    };
+    let code = match super::login_field(&body, "code", CODE_MAX_BYTES) {
+        Ok(code) => code,
+        Err(response) => return response,
+    };
+    let verifier = match super::login_field(&body, "code_verifier", VERIFIER_MAX_BYTES) {
+        Ok(verifier) => verifier,
+        Err(response) => return response,
+    };
+    let (Some(code), Some(verifier)) = (code, verifier) else {
+        return native_err(
+            StatusCode::BAD_REQUEST,
+            "Invalid or expired authorization code.",
+        );
+    };
+    let proof = match auth.native_broker().redeem(code, verifier) {
+        Ok(proof) => proof,
+        Err(_) => {
+            return native_err(
+                StatusCode::BAD_REQUEST,
+                "Invalid or expired authorization code.",
+            );
+        }
+    };
+    let grant = match proof {
+        NativeProof::Password(identity) => {
+            auth.mint(identity, crate::dashboard_auth::Channel::Native, None)
+        }
+        NativeProof::OAuth(proof) => auth.mint_oauth(proof, crate::dashboard_auth::Channel::Native),
+    };
+    match grant {
+        Ok(grant) => token_response(&grant),
+        Err(_) => super::err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication temporarily unavailable",
+        ),
+    }
+}
+
+/// `POST /auth/native/refresh`: renew one native grant. No cookies.
+pub(crate) async fn post_native_refresh(
+    State(state): State<HttpState>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    let auth = state.dashboard_auth();
+    let bytes = match axum::body::to_bytes(request.into_body(), super::AUTH_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(_) => return super::err(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),
+    };
+    let body: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(body) if body.is_object() => body,
+        _ => return super::err(StatusCode::BAD_REQUEST, "Invalid request"),
+    };
+    let token = match super::login_field(&body, "refresh_token", REFRESH_MAX_BYTES) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let provider = match super::login_field(&body, "provider", super::PROVIDER_MAX_BYTES) {
+        Ok(provider) => provider,
+        Err(response) => return response,
+    };
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return native_err(StatusCode::BAD_REQUEST, "refresh_token required");
+    };
+    match auth
+        .renew(token, crate::dashboard_auth::Channel::Native, provider)
+        .await
+    {
+        Ok(grant) => token_response(&grant),
+        Err(AuthError::Invalid | AuthError::Expired) => (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "error": "session_expired",
+                "Detail": "Refresh token expired or invalid; start a new sign-in.",
+            })),
+        )
+            .into_response(),
+        Err(AuthError::Capacity | AuthError::Unavailable) => super::err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication temporarily unavailable",
+        ),
+    }
+}
+
+/// Pinned detail shape for the native routes: capital-D
+/// `Detail`, unlike the login surface's lowercase helper.
+fn native_err(status: StatusCode, detail: &str) -> Response {
+    (status, axum::Json(serde_json::json!({ "Detail": detail }))).into_response()
+}
+
+/// Native token shape shared by the token and refresh routes.
+fn token_response(grant: &crate::dashboard_auth::SessionGrant) -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({
+            "access_token": grant.access_token,
+            "refresh_token": grant.refresh_token,
+            "token_type": "Bearer",
+            "expires_at": grant.expires_at,
+            "provider": grant.identity.provider,
+            "user_id": grant.identity.user_id,
+        })),
+    )
+        .into_response()
+}
+
 fn validate_loopback_redirect(redirect: &str) -> Result<String, AuthError> {
     if redirect.bytes().any(|byte| byte == b'\\')
         || redirect
@@ -657,5 +852,300 @@ mod tests {
             Err(AuthError::Capacity),
             "shared cap"
         );
+    }
+
+    const ROUNDTRIP_YAML: &str = "dashboard:\n  public_url: https://dash.example.com\n  basic_auth:\n    username: op\n    password: s3cret!\n";
+    const ROUNDTRIP_ORIGIN: &str = "https://dash.example.com";
+
+    fn roundtrip_state() -> (tempfile::TempDir, crate::http::HttpState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.yaml"), ROUNDTRIP_YAML).expect("write config");
+        let auth =
+            crate::dashboard_auth::load_with_env(dir.path(), &std::collections::HashMap::new())
+                .expect("auth loads");
+        let state = std::sync::Arc::new(
+            crate::state::RuntimeState::new(std::process::id(), dir.path().to_path_buf())
+                .with_dashboard_auth(auth),
+        );
+        (dir, state)
+    }
+
+    async fn serve_dashboard(
+        state: crate::http::HttpState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("ephemeral bind");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        let app = crate::http::dashboard_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, server)
+    }
+
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client")
+    }
+
+    fn set_cookies(response: &reqwest::Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().expect("ascii cookie").to_owned())
+            .collect()
+    }
+
+    fn cookie_value(cookies: &[String], name: &str) -> Option<String> {
+        cookies.iter().find_map(|cookie| {
+            cookie
+                .split(';')
+                .next()
+                .and_then(|pair| pair.split_once('='))
+                .and_then(|(key, value)| (key.trim() == name).then(|| value.trim().to_owned()))
+        })
+    }
+
+    fn post_json(path: &str, body: serde_json::Value) -> Request<axum::body::Body> {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request")
+    }
+
+    async fn read_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json")
+    }
+
+    #[tokio::test]
+    async fn native_broker_http_roundtrip() {
+        let (_dir, state) = roundtrip_state();
+        let (base, _server) = serve_dashboard(state).await;
+        let client = http_client();
+        let challenge = s256(VERIFIER);
+
+        // Authorize parks the request: broker cookie plus 302 to /login.
+        let authorize = client
+            .get(format!(
+                "{base}/auth/native/authorize?provider=basic&code_challenge={challenge}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcb&state=st-roundtrip"
+            ))
+            .header("Host", "dash.example.com")
+            .send()
+            .await
+            .expect("authorize");
+        assert_eq!(authorize.status(), 302);
+        assert_eq!(
+            authorize
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .expect("location")
+                .to_str()
+                .expect("ascii"),
+            "/login"
+        );
+        let cookies = set_cookies(&authorize);
+        let broker = cookie_value(&cookies, BROKER_COOKIE).expect("broker cookie");
+        assert!(
+            cookies
+                .iter()
+                .any(|cookie| cookie.starts_with(&format!("{BROKER_COOKIE}="))
+                    && cookie.contains("Max-Age=600")
+                    && cookie.contains("HttpOnly")
+                    && cookie.contains("Secure")
+                    && cookie.contains("SameSite=Lax")),
+            "{cookies:?}"
+        );
+
+        // Password login with the broker cookie completes to
+        // loopback: no session cookies issued.
+        let login = client
+            .post(format!("{base}/auth/password-login"))
+            .header("Origin", ROUNDTRIP_ORIGIN)
+            .header("Host", "dash.example.com")
+            .header("Cookie", format!("{BROKER_COOKIE}={broker}"))
+            .json(&serde_json::json!({
+                "provider": "basic",
+                "username": "op",
+                "password": "s3cret!",
+                "next": "/",
+            }))
+            .send()
+            .await
+            .expect("login");
+        assert_eq!(login.status(), 200);
+        let login_cookies = set_cookies(&login);
+        assert!(
+            cookie_value(&login_cookies, "hermes_session_at").is_none(),
+            "no session cookies: {login_cookies:?}"
+        );
+        assert!(
+            cookie_value(&login_cookies, "hermes_session_rt").is_none(),
+            "no session cookies: {login_cookies:?}"
+        );
+        let body: serde_json::Value = login.json().await.expect("json");
+        assert_eq!(body.get("ok"), Some(&serde_json::Value::Bool(true)));
+        let next = body.get("next").and_then(|v| v.as_str()).expect("next");
+        assert!(next.starts_with("http://127.0.0.1:9/cb?code="), "{next}");
+        assert!(next.contains("&state=st-roundtrip"), "{next}");
+        let code = redirect_query(next, "code").expect("code");
+
+        // The code redeems to native tokens with no cookies at
+        // all, even when the peer offers a bearer.
+        let token = client
+            .post(format!("{base}/auth/native/token"))
+            .header("Host", "dash.example.com")
+            .header("Authorization", "Bearer invalid")
+            .json(&serde_json::json!({"code": code, "code_verifier": VERIFIER}))
+            .send()
+            .await
+            .expect("token");
+        assert_eq!(token.status(), 200);
+        assert!(set_cookies(&token).is_empty(), "no cookies");
+        let body: serde_json::Value = token.json().await.expect("json");
+        assert_eq!(
+            body.get("token_type").and_then(|v| v.as_str()),
+            Some("Bearer")
+        );
+        assert_eq!(body.get("provider").and_then(|v| v.as_str()), Some("basic"));
+        assert_eq!(body.get("user_id").and_then(|v| v.as_str()), Some("op"));
+        let access = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .expect("access")
+            .to_owned();
+        assert!(body.get("refresh_token").and_then(|v| v.as_str()).is_some());
+        assert!(body.get("expires_at").and_then(|v| v.as_u64()).is_some());
+
+        // A bearer without a code still refuses.
+        let denied = client
+            .post(format!("{base}/auth/native/token"))
+            .header("Host", "dash.example.com")
+            .header("Authorization", format!("Bearer {access}"))
+            .json(&serde_json::json!({
+                "code": "spent-or-bogus-code-01234567890123456789012",
+                "code_verifier": VERIFIER,
+            }))
+            .send()
+            .await
+            .expect("denied");
+        assert_eq!(denied.status(), 400);
+        assert_eq!(
+            denied.json::<serde_json::Value>().await.expect("json"),
+            serde_json::json!({"Detail": "Invalid or expired authorization code."})
+        );
+
+        // The minted bearer verifies on auth/me.
+        let me = client
+            .get(format!("{base}/api/auth/me"))
+            .header("Host", "dash.example.com")
+            .header("Authorization", format!("Bearer {access}"))
+            .send()
+            .await
+            .expect("me");
+        assert_eq!(me.status(), 200);
+        let body: serde_json::Value = me.json().await.expect("json");
+        assert_eq!(body.get("user_id").and_then(|v| v.as_str()), Some("op"));
+        assert_eq!(body.get("provider").and_then(|v| v.as_str()), Some("basic"));
+    }
+
+    #[tokio::test]
+    async fn native_broker_refresh_requires_native_grant() {
+        let (_dir, state) = roundtrip_state();
+        let auth = state.dashboard_auth();
+        let identity = || Identity {
+            user_id: "op".to_owned(),
+            email: String::new(),
+            display_name: String::new(),
+            org_id: String::new(),
+            provider: "basic".to_owned(),
+        };
+        let native = auth
+            .mint(identity(), crate::dashboard_auth::Channel::Native, None)
+            .expect("mint native");
+
+        // Refresh returns new tokens in the token shape.
+        let response = post_native_refresh(
+            State(state.clone()),
+            post_json(
+                "/auth/native/refresh",
+                serde_json::json!({"refresh_token": native.refresh_token}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get_all("set-cookie").iter().count() == 0);
+        let body = read_json(response).await;
+        assert_eq!(
+            body.get("token_type").and_then(|v| v.as_str()),
+            Some("Bearer")
+        );
+        let access = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .expect("access");
+        let refresh = body
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .expect("refresh");
+        assert_ne!(access, native.access_token);
+        assert_ne!(refresh, native.refresh_token);
+
+        // The consumed grant refuses with the expired shape.
+        let response = post_native_refresh(
+            State(state.clone()),
+            post_json(
+                "/auth/native/refresh",
+                serde_json::json!({"refresh_token": native.refresh_token}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read_json(response).await,
+            serde_json::json!({
+                "error": "session_expired",
+                "Detail": "Refresh token expired or invalid; start a new sign-in.",
+            })
+        );
+
+        // Browser grants refuse on the native endpoint.
+        let browser = auth
+            .mint(identity(), crate::dashboard_auth::Channel::Browser, None)
+            .expect("mint browser");
+        let response = post_native_refresh(
+            State(state.clone()),
+            post_json(
+                "/auth/native/refresh",
+                serde_json::json!({"refresh_token": browser.refresh_token}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing and empty tokens refuse plainly.
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"refresh_token": ""}),
+        ] {
+            let response = post_native_refresh(
+                State(state.clone()),
+                post_json("/auth/native/refresh", body),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                read_json(response).await,
+                serde_json::json!({"Detail": "refresh_token required"})
+            );
+        }
     }
 }
