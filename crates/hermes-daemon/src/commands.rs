@@ -16,12 +16,15 @@
 //! 2. [`parse`] splits off the command word and resolves aliases. Only
 //!    the word is normalised; the payload keeps its case. Anything that
 //!    is not a slash command is `None` and stays an ordinary turn.
-//! 3. [`builtin`] answers what the catalogue itself owns: the silent
+//! 3. [`dispatch`] checks access, then the command's [`BusyPolicy`], claims
+//!    the event so that it acts once, and hands the command to the one
+//!    module [`owner`] names.
+//! 4. [`builtin`] answers what the catalogue itself owns: the silent
 //!    `/start`, `/help`, and the refusal of an unknown name. Every other
 //!    command belongs to a command module.
 //!
-//! This module decides visibility, not permission: the dispatcher checks
-//! access before any side effect, whatever `/help` showed.
+//! Visibility is not permission: [`dispatch`] asks
+//! [`preferences::access`] before any side effect, whatever `/help` showed.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,6 +39,7 @@ use crate::messaging::approvals::Requests;
 use crate::messaging::busy::Live;
 use crate::state::RuntimeState;
 
+pub mod control;
 pub mod history;
 pub mod info;
 pub mod jobs;
@@ -90,6 +94,18 @@ pub enum Effect {
         /// Model for this turn only.
         model: Option<String>,
     },
+    /// Run this in a turn of its own after the current one, or now when the
+    /// chat is idle ([`control::submit`]).
+    Queue {
+        /// The message, without the command.
+        prompt: String,
+    },
+    /// Hand this to the running turn, or run it as a turn of its own when
+    /// there is none that can take it ([`control::submit`]).
+    Steer {
+        /// The message, without the command.
+        prompt: String,
+    },
     /// Run a separate child turn owned by this chat.
     Child {
         /// The child's user text.
@@ -97,6 +113,16 @@ pub enum Effect {
         /// Whether the child starts from a copy of this conversation.
         fork: bool,
     },
+}
+
+impl Effect {
+    /// Whether [`control::submit`] has to store this as a turn.
+    fn starts_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::Turn { .. } | Self::Queue { .. } | Self::Steer { .. }
+        )
+    }
 }
 
 /// Everything a command module may use to handle one command.
@@ -201,6 +227,10 @@ pub const RESERVED: [&str; 2] = ["always", "cancel"];
 const ECHO_MAX_CHARS: usize = 64;
 
 const HELP_HEADER: &str = "📖 **Hermes Commands**\n";
+/// Commands on one page of `/help <page>`, as on Telegram in Python.
+const HELP_PAGE_SIZE: usize = 15;
+/// The permission key of `/help <page>` where commands are restricted.
+const HELP_PAGES_KEY: &str = "help-pages";
 
 /// Every command a chat knows, in the order `/help` lists them.
 ///
@@ -374,7 +404,7 @@ pub static CATALOG: &[Descriptor] = &[
         name: "queue",
         aliases: &["q"],
         description: "Queue a prompt for the next turn, or list/edit/rm/move/clear queued prompts",
-        usage: "[<prompt>|list|edit N <prompt>|rm N|move A B|clear]",
+        usage: "<prompt>",
         busy: BusyPolicy::Dispatch,
         access: Access::User,
         gate: None,
@@ -706,8 +736,8 @@ pub static CATALOG: &[Descriptor] = &[
     Descriptor {
         name: "help",
         aliases: &[],
-        description: "Show available commands (/help skills lists skill commands, /help <text> filters)",
-        usage: "[<page>|skills|<filter>]",
+        description: "Show available commands (/help <text> filters)",
+        usage: "[<page>|<filter>]",
         busy: BusyPolicy::Dispatch,
         access: Access::Everyone,
         gate: None,
@@ -864,21 +894,104 @@ pub fn parse(text: &str) -> Option<Command> {
     })
 }
 
-/// The `/help` text: one line per command `viewer` may be shown.
-pub fn help(config: &Value, viewer: Viewer<'_>) -> String {
+/// The `/help` line of `d`.
+fn help_line(d: &Descriptor) -> String {
+    let gap = if d.usage.is_empty() { "" } else { " " };
+    let mut line = format!("`/{}{gap}{}` -- {}", d.name, d.usage, d.description);
+    if !d.aliases.is_empty() {
+        let names: Vec<String> = d.aliases.iter().map(|a| format!("`/{a}`")).collect();
+        line.push_str(&format!(" (alias: {})", names.join(", ")));
+    }
+    line
+}
+
+/// [`HELP_HEADER`] and a line for each of `shown`.
+fn help_text(shown: &[&Descriptor]) -> String {
     let mut out = HELP_HEADER.to_owned();
-    for d in CATALOG.iter().filter(|d| d.visible(config, viewer)) {
-        let gap = if d.usage.is_empty() { "" } else { " " };
-        out.push_str(&format!(
-            "\n`/{}{gap}{}` -- {}",
-            d.name, d.usage, d.description
-        ));
-        if !d.aliases.is_empty() {
-            let names: Vec<String> = d.aliases.iter().map(|a| format!("`/{a}`")).collect();
-            out.push_str(&format!(" (alias: {})", names.join(", ")));
-        }
+    for d in shown {
+        out.push('\n');
+        out.push_str(&help_line(d));
     }
     out
+}
+
+/// The commands `viewer` may be shown, in catalogue order.
+fn shown(config: &Value, viewer: Viewer<'_>) -> Vec<&'static Descriptor> {
+    CATALOG
+        .iter()
+        .filter(|d| d.visible(config, viewer))
+        .collect()
+}
+
+/// The `/help` text: one line per command `viewer` may be shown.
+pub fn help(config: &Value, viewer: Viewer<'_>) -> String {
+    help_text(&shown(config, viewer))
+}
+
+/// `/help <args>`: one page of the commands for a number, otherwise those
+/// whose name, alias or description contains the text.
+fn help_for(args: &str, config: &Value, viewer: Viewer<'_>) -> String {
+    if args.is_empty() {
+        return help(config, viewer);
+    }
+    let shown = shown(config, viewer);
+    if let Ok(page) = args.parse::<i64>() {
+        let pages_granted = viewer
+            .granted
+            .is_none_or(|names| names.contains(HELP_PAGES_KEY));
+        return if viewer.operator || pages_granted {
+            help_page(&shown, page)
+        } else {
+            help_text(&shown)
+        };
+    }
+    let wanted = args.trim_start_matches('/').to_lowercase();
+    let matching: Vec<&Descriptor> = shown
+        .into_iter()
+        .filter(|d| {
+            d.name.contains(&wanted)
+                || d.aliases.iter().any(|alias| alias.contains(&wanted))
+                || d.description.to_lowercase().contains(&wanted)
+        })
+        .collect();
+    if matching.is_empty() {
+        return format!(
+            "No command matches '{}'. Send /help for all of them.",
+            echo(&wanted)
+        );
+    }
+    help_text(&matching)
+}
+
+/// Page `asked` of `shown`, or the nearest one there is.
+fn help_page(shown: &[&Descriptor], asked: i64) -> String {
+    let pages = shown.len().div_ceil(HELP_PAGE_SIZE).max(1);
+    let page = usize::try_from(asked).unwrap_or(0).clamp(1, pages);
+    let mut lines = vec![
+        format!(
+            "📚 **Commands** ({} total, page {page}/{pages})",
+            shown.len()
+        ),
+        String::new(),
+    ];
+    let on_page = shown.iter().skip((page - 1) * HELP_PAGE_SIZE);
+    lines.extend(on_page.take(HELP_PAGE_SIZE).map(|d| help_line(d)));
+    let mut nav = Vec::new();
+    if page > 1 {
+        nav.push(format!("`/help {}` ← prev", page - 1));
+    }
+    if page < pages {
+        nav.push(format!("next → `/help {}`", page + 1));
+    }
+    if !nav.is_empty() {
+        lines.extend([String::new(), nav.join(" | ")]);
+    }
+    if i64::try_from(page) != Ok(asked) {
+        lines.push(format!(
+            "_(Requested page {asked} was out of range, showing page {page}.)_"
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Answer the commands the catalogue owns. `None` means the command is
@@ -895,22 +1008,298 @@ pub fn builtin(
     match cmd.name.as_str() {
         // A platform sends this when a chat is opened; nobody typed it.
         "start" => Some(Effect::Silence),
-        "help" => Some(Effect::Reply(help(config, viewer))),
+        "help" => Some(Effect::Reply(help_for(&cmd.args, config, viewer))),
         name if resolve(name).is_some() || RESERVED.contains(&name) || installed(name) => None,
         name => Some(Effect::Reply(unknown(name))),
     }
 }
 
-/// The refusal of an unknown command. The name is sender-controlled, so
-/// only letters, digits and hyphens of it are repeated: no markup, link
-/// or mention can be smuggled into the reply.
+/// The refusal of an unknown command.
 fn unknown(name: &str) -> String {
-    let name: String = name
-        .chars()
+    format!("Unknown command /{}. Try /help.", echo(name))
+}
+
+/// What a reply repeats of a word the sender chose: only its letters,
+/// digits and hyphens, so no markup, link or mention can be smuggled in.
+fn echo(word: &str) -> String {
+    word.chars()
         .filter(|c| c.is_alphanumeric() || *c == '-')
         .take(ECHO_MAX_CHARS)
-        .collect();
-    format!("Unknown command /{name}. Try /help.")
+        .collect()
+}
+
+/// Who handles a command. Every catalogued name has exactly one owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// This module: [`builtin`].
+    Catalogue,
+    /// [`control`].
+    Control,
+    /// [`session`].
+    Session,
+    /// [`history`].
+    History,
+    /// [`transcript`].
+    Transcript,
+    /// [`settings`].
+    Settings,
+    /// [`preferences`].
+    Preferences,
+    /// [`info`].
+    Info,
+    /// [`jobs`].
+    Jobs,
+    /// [`prompts`].
+    Prompts,
+    /// [`knowledge`].
+    Knowledge,
+    /// [`workspace`].
+    Workspace,
+    /// [`operator`].
+    Operator,
+}
+
+impl Owner {
+    /// Every owner.
+    pub const ALL: [Self; 13] = [
+        Self::Catalogue,
+        Self::Control,
+        Self::Session,
+        Self::History,
+        Self::Transcript,
+        Self::Settings,
+        Self::Preferences,
+        Self::Info,
+        Self::Jobs,
+        Self::Prompts,
+        Self::Knowledge,
+        Self::Workspace,
+        Self::Operator,
+    ];
+}
+
+/// The owner of the canonical command `name`, or of an answer
+/// ([`RESERVED`]). `None` for a name the catalogue does not know, which may
+/// still be an installed bundle or skill.
+pub fn owner(name: &str) -> Option<Owner> {
+    Some(match name {
+        "start" | "help" => Owner::Catalogue,
+        "stop" | "discard" | "approve" | "deny" | "always" | "cancel" | "queue" | "steer" => {
+            Owner::Control
+        }
+        "new" | "model" => Owner::Session,
+        "undo" | "retry" | "title" | "branch" | "resume" => Owner::History,
+        "compress" | "save" | "topic" => Owner::Transcript,
+        "sethome" | "mute" | "busy" | "footer" | "verbose" | "voice" => Owner::Settings,
+        "approvals" | "yolo" | "reasoning" | "fast" | "personality" => Owner::Preferences,
+        "whoami" | "profile" | "platforms" | "version" | "debug" | "status" | "context"
+        | "usage" | "billing" | "insights" => Owner::Info,
+        // `/agents` asks the information module for a part of its answer.
+        "goal" | "loop" | "refine" | "review" | "bg" | "btw" | "agents" => Owner::Jobs,
+        "plan" | "learn" | "init" | "blueprint" | "suggestions" | "moa" => Owner::Prompts,
+        "bundles" | "memory" | "skills" | "reload" | "curator" => Owner::Knowledge,
+        "diff" | "rollback" | "kanban" => Owner::Workspace,
+        "pause" | "login" | "autoprune" | "update" | "restart" => Owner::Operator,
+        _ => return None,
+    })
+}
+
+/// Let `owner` handle `cmd`; `None` when it is not that module's.
+async fn route(cx: &Context<'_>, owner: Owner, cmd: &Command) -> Result<Option<Effect>, String> {
+    match owner {
+        Owner::Catalogue => {
+            let access = preferences::SlashAccess::of(cx.config, cx.event);
+            let viewer = Viewer {
+                operator: cx.operator,
+                granted: access.granted(),
+            };
+            Ok(builtin(cmd, cx.config, viewer, |_| false))
+        }
+        Owner::Control => control::control(cx, cmd).await,
+        Owner::Session => session::dispatch(cx, cmd).await,
+        Owner::History => history::dispatch(cx, cmd).await,
+        Owner::Transcript => transcript::dispatch(cx, cmd).await,
+        Owner::Settings => settings::dispatch(cx, cmd).await,
+        Owner::Preferences => preferences::dispatch(cx, cmd).await,
+        Owner::Info => info::dispatch(cx, cmd).await,
+        Owner::Jobs => jobs::dispatch(cx, cmd).await,
+        Owner::Prompts => prompts::dispatch(cx, cmd).await,
+        Owner::Knowledge => knowledge::dispatch(cx, cmd).await,
+        Owner::Workspace => workspace::dispatch(cx, cmd).await,
+        Owner::Operator => operator::dispatch(cx, cmd).await,
+    }
+}
+
+/// Hand `cmd` to its owner. An unknown name is first asked about as an
+/// installed bundle or skill, and only then refused.
+async fn run(cx: &Context<'_>, cmd: &Command) -> Result<Effect, String> {
+    let owner = owner(&cmd.name);
+    let handled = route(cx, owner.unwrap_or(Owner::Knowledge), cmd).await?;
+    Ok(match (handled, owner) {
+        (Some(effect), _) => effect,
+        (None, None) => Effect::Reply(unknown(&cmd.name)),
+        (None, Some(owner)) => {
+            // An error would have the same event delivered for ever.
+            eprintln!(
+                "hermes-daemon commands: {owner:?} did not handle its own /{}",
+                cmd.name
+            );
+            Effect::Reply(format!(
+                "⚠️ /{} is not available right now. Nothing was changed.",
+                cmd.name
+            ))
+        }
+    })
+}
+
+/// How a command that is delivered again is kept from acting again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Once {
+    /// Its event is claimed before it runs.
+    Claimed,
+    /// It claims its event itself, in the step that acts.
+    Itself,
+    /// It only words a turn. The mailbox claims the event with the turn.
+    Turn,
+    /// It changes something and then starts a turn, whose event the mailbox
+    /// claims. The change has a claim of its own.
+    ChangeThenTurn,
+}
+
+fn once(name: &str) -> Once {
+    match name {
+        "stop" => Once::Itself,
+        "queue" | "steer" | "refine" | "review" | "plan" | "learn" | "init" | "moa" => Once::Turn,
+        "retry" | "goal" => Once::ChangeThenTurn,
+        // An installed bundle or skill, or a refusal.
+        name if owner(name).is_none() => Once::Turn,
+        _ => Once::Claimed,
+    }
+}
+
+/// The id of an event of this chat, I, as the mailbox keeps it. The event
+/// of `cx` has its own `event_id`; a longer one names a step of it.
+pub fn event_key(cx: &Context<'_>, event_id: &str) -> String {
+    let message = &cx.event.msg;
+    serde_json::json!([message.platform, cx.account, message.chat_id, event_id]).to_string()
+}
+
+/// Carry out `cmd`, once for the event it came with.
+///
+/// In this order: permission, then what the command may do while a turn is
+/// running, then the claim on the event, then the one module that owns it.
+/// A refusal changes nothing. [`Effect::Silence`] is also the answer to an
+/// event that was handled before.
+///
+/// An effect that starts a turn must be given to [`control::submit`], which
+/// claims the event; with every other effect it is claimed when this
+/// returns. `Err` means a store failed and the command did not take effect:
+/// the caller must not acknowledge the event, and delivering it again
+/// repeats the command.
+pub async fn dispatch(cx: &Context<'_>, cmd: &Command) -> Result<Effect, String> {
+    // Sent by the platform when a chat is opened. There is nothing to do,
+    // and so nothing to refuse.
+    if cmd.name == "start" {
+        return Ok(Effect::Silence);
+    }
+    let refusal = if control::answers(&cmd.name) {
+        control::answer_refusal(cx, cmd)
+    } else {
+        preferences::access(cx.config, cx.event, cmd).err()
+    };
+    let refusal = match refusal {
+        Some(refusal) => Some(refusal),
+        None => mid_turn_refusal(cx, cmd).await,
+    };
+    let event = event_key(cx, &cx.event.event_id);
+    if let Some(refusal) = refusal {
+        return said(cx, &event, Effect::Reply(refusal)).await;
+    }
+    match once(&cmd.name) {
+        Once::Itself => run(cx, cmd).await,
+        Once::Turn => {
+            let effect = run(cx, cmd).await?;
+            said(cx, &event, effect).await
+        }
+        Once::Claimed => {
+            let effect = claimed(cx, cmd, &event).await?;
+            if effect.as_ref().is_some_and(Effect::starts_turn) {
+                // The mailbox takes the claim over with the turn.
+                control::release(cx, &event).await?;
+            }
+            Ok(effect.unwrap_or(Effect::Silence))
+        }
+        Once::ChangeThenTurn => {
+            let change = event_key(cx, &format!("change:{}", cx.event.event_id));
+            let effect = claimed(cx, cmd, &change).await?.unwrap_or_else(|| {
+                // Said only when what followed the change was never stored.
+                Effect::Reply(format!(
+                    "⚠️ /{} was already carried out and is not repeated, but what should have \
+                     followed was lost. Send your next message as usual.",
+                    cmd.name
+                ))
+            });
+            said(cx, &event, effect).await
+        }
+    }
+}
+
+/// `effect`, unless it would be said a second time for `event`. One that
+/// starts a turn leaves the event to the mailbox.
+async fn said(cx: &Context<'_>, event: &str, effect: Effect) -> Result<Effect, String> {
+    if effect.starts_turn() || control::claim(cx, event).await? {
+        Ok(effect)
+    } else {
+        Ok(Effect::Silence)
+    }
+}
+
+/// Run `cmd` under the claim `id`; `None` when that was used before. A
+/// command that failed gives its claim back.
+async fn claimed(cx: &Context<'_>, cmd: &Command, id: &str) -> Result<Option<Effect>, String> {
+    if !control::claim(cx, id).await? {
+        return Ok(None);
+    }
+    let failed = match run(cx, cmd).await {
+        Ok(effect) => return Ok(Some(effect)),
+        Err(err) => err,
+    };
+    if let Err(kept) = control::release(cx, id).await {
+        eprintln!(
+            "hermes-daemon commands: /{} failed and cannot be delivered again: {kept}",
+            cmd.name
+        );
+    }
+    Err(failed)
+}
+
+/// Why `cmd` must wait for the running turn; `None` when it need not.
+async fn mid_turn_refusal(cx: &Context<'_>, cmd: &Command) -> Option<String> {
+    let name = resolve(&cmd.name)?;
+    if name.busy != BusyPolicy::Reject || !control::running(cx).await {
+        return None;
+    }
+    match name.name {
+        // It refuses in its own words.
+        "model" => None,
+        "moa" => Some("Agent is running — wait or /stop first, then run /moa.".to_owned()),
+        // The running turn is what waits for the review of a write.
+        "memory" | "skills" if reviews(&cmd.args) => None,
+        name => Some(format!(
+            "⏳ Agent is running — `/{name}` can't run mid-turn. Wait for the current response or \
+             `/stop` first."
+        )),
+    }
+}
+
+/// Whether `/memory <args>` looks at or answers held writes, rather than
+/// changing whether writes are held.
+fn reviews(args: &str) -> bool {
+    let verb = args.split_whitespace().next().unwrap_or("").to_lowercase();
+    matches!(
+        verb.as_str(),
+        "" | "pending" | "diff" | "approve" | "apply" | "reject" | "deny" | "drop"
+    )
 }
 
 #[cfg(test)]
@@ -1108,6 +1497,76 @@ mod tests {
             "{}",
             help(&off, USER)
         );
+    }
+
+    #[test]
+    fn commands_help_pages_and_filter() {
+        let config = json!({});
+        let ask = |text: &str, viewer: Viewer<'_>| match builtin(
+            &parse(text).unwrap(),
+            &config,
+            viewer,
+            |_| false,
+        ) {
+            Some(Effect::Reply(reply)) => reply,
+            other => panic!("{text}: {other:?}"),
+        };
+        let all = listed(&help(&config, USER));
+        let pages = all.len().div_ceil(HELP_PAGE_SIZE);
+        assert!(pages > 2);
+        let mut seen = Vec::new();
+        for page in 1..=pages {
+            let shown = ask(&format!("/help {page}"), USER);
+            let header = format!(
+                "📚 **Commands** ({} total, page {page}/{pages})\n",
+                all.len()
+            );
+            assert!(shown.starts_with(&header), "{shown}");
+            assert_eq!(shown.contains("← prev"), page > 1, "{shown}");
+            assert_eq!(shown.contains("next →"), page < pages, "{shown}");
+            let names = shown.lines().filter(|line| line.contains("` -- "));
+            seen.extend(listed(&names.collect::<Vec<_>>().join("\n")));
+        }
+        assert_eq!(seen, all, "every command once, in order");
+        for (asked, shown) in [("0", 1), ("-3", 1), ("99", pages)] {
+            let page = ask(&format!("/help {asked}"), USER);
+            let note =
+                format!("_(Requested page {asked} was out of range, showing page {shown}.)_");
+            assert!(page.ends_with(&note), "{page}");
+        }
+
+        // A filter looks at names, aliases and descriptions.
+        assert_eq!(listed(&ask("/help /TITLE", USER)), ["title"]);
+        assert!(listed(&ask("/help ctx", USER)).contains(&"context".to_owned()));
+        assert!(!listed(&ask("/help gateway", USER)).contains(&"restart".to_owned()));
+        assert!(listed(&ask("/help gateway", OPERATOR)).contains(&"restart".to_owned()));
+        assert_eq!(
+            ask("/help zz`*[x](y)", USER),
+            "No command matches 'zzxy'. Send /help for all of them."
+        );
+
+        // Pages have a permission of their own; without it there is one.
+        let granted: HashSet<String> = ["help", "model"].map(str::to_owned).into();
+        let restricted = |granted| Viewer {
+            operator: false,
+            granted: Some(granted),
+        };
+        assert_eq!(
+            ask("/help 1", restricted(&granted)),
+            help(&config, restricted(&granted))
+        );
+        let granted: HashSet<String> = ["model", "help-pages"].map(str::to_owned).into();
+        assert!(ask("/help 1", restricted(&granted)).contains("page 1/1)"));
+    }
+
+    /// What `/help` promises must exist: neither a skill list nor a queue
+    /// editor does.
+    #[test]
+    fn commands_hints_match_what_chats_can_do() {
+        let hint = |name: &str| resolve(name).unwrap().usage;
+        assert_eq!(hint("help"), "[<page>|<filter>]");
+        assert_eq!(hint("queue"), "<prompt>");
+        assert!(!resolve("help").unwrap().description.contains("skills"));
     }
 
     #[test]
