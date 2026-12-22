@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod intake;
+
 /// Value from the environment, trimmed; `None` when unset or blank.
 pub fn env_value(name: &str) -> Option<String> {
     match std::env::var(name) {
