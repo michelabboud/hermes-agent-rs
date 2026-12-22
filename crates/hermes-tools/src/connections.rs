@@ -4,6 +4,7 @@
 //! dispatch. Execution lives in later tasks; this module only
 //! decides what a well-formed call looks like.
 
+pub mod catalog_manager;
 pub mod gateway;
 
 pub use gateway::ConnectorGateway;
