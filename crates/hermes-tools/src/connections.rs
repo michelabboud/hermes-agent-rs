@@ -1,11 +1,13 @@
 //! `manage_connections` and `manage_catalog` argument contracts:
 //! tool schemas copied from upstream plus the pure parsers that
 //! normalize and validate model-supplied arguments before any
-//! dispatch. Execution lives in later tasks; this module only
-//! decides what a well-formed call looks like.
+//! dispatch. This module decides what a well-formed call looks
+//! like; execution lives in the submodules (`gateway` wire client,
+//! `hosted` operations, `catalog_manager`).
 
 pub mod catalog_manager;
 pub mod gateway;
+pub mod hosted;
 
 pub use gateway::ConnectorGateway;
 
@@ -104,6 +106,9 @@ pub struct ConnectionRequest {
     pub hosted: Vec<HostedTarget>,
     /// Configured MCP server names, deduped in input order.
     pub mcp: Vec<String>,
+    /// `force`: reconnect only — restart the authorization even
+    /// when the app is already connected (account switch).
+    pub force: bool,
 }
 
 const MANAGE_CONNECTIONS_DESCRIPTION: &str = concat!(
@@ -291,10 +296,13 @@ pub fn parse_connection_request(args: &Value) -> Result<ConnectionRequest, Strin
 
     let (hosted, mcp) = normalize_targets(obj.get("connectors"))?;
     let action = validate_action(&action, &hosted, &mcp)?;
+    // Boolean-ness was refused above; absent reads as false.
+    let force = obj.get("force").and_then(Value::as_bool).unwrap_or(false);
     Ok(ConnectionRequest {
         action,
         hosted,
         mcp,
+        force,
     })
 }
 

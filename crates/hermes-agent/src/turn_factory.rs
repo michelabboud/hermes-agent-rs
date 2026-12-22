@@ -68,6 +68,77 @@ pub fn tool_search_config_at(profile_home: &Path) -> hermes_tools::ToolSearchCon
     hermes_tools::ToolSearchConfig::from_raw(node)
 }
 
+/// `tools.connectors.enabled` from one home's `config.yaml`
+/// (upstream `gateway.config.ConnectorConfig.from_raw` over
+/// `tools.connectors`): a bool reads as itself, a map's `enabled`
+/// coerces the upstream way (numbers by truthiness; `false`, `0`,
+/// `no`, `off` and the empty string read false, every other string
+/// true), and anything malformed falls back to enabled. Explicit
+/// `false` disables hosted connector activation entirely; a
+/// missing or unparseable profile config also reads enabled, the
+/// upstream load fallback — the token grant below still decides
+/// whether the tool registers at all.
+pub fn connectors_enabled_at(home: &Path) -> bool {
+    fn coerce(value: Option<&serde_json::Value>) -> bool {
+        match value {
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(serde_json::Value::Number(number)) => {
+                number.as_f64().is_some_and(|magnitude| magnitude != 0.0)
+            }
+            Some(serde_json::Value::String(text)) => !matches!(
+                text.trim().to_lowercase().as_str(),
+                "false" | "0" | "no" | "off" | ""
+            ),
+            _ => true,
+        }
+    }
+    let Some(node) = profile_config_values_at(home).and_then(|values| {
+        values
+            .merged
+            .get("tools")
+            .and_then(|tools| tools.get("connectors"))
+            .cloned()
+    }) else {
+        return true;
+    };
+    match &node {
+        serde_json::Value::Object(map) => coerce(map.get("enabled")),
+        other => coerce(Some(other)),
+    }
+}
+
+/// The hosted connector gateway grant from one profile's secret
+/// view (plan 08 C3): the explicit `TOOL_GATEWAY_USER_TOKEN`
+/// profile override is the grant signal until the shared Nous
+/// portal entitlement resolver lands, the gateway origin derives
+/// upstream-style (`CONNECTOR_GATEWAY_URL`, else
+/// `{TOOL_GATEWAY_SCHEME}://connector-gateway.{TOOL_GATEWAY_DOMAIN}`
+/// via the media builder), and the portal origin is
+/// `NOUS_PORTAL_BASE_URL` over `https://portal.nousresearch.com`.
+/// Any missing or invalid piece leaves hosted actions
+/// unavailable (`None`): the core builder then registers no
+/// `manage_connections` at all, and no guest identity is minted
+/// here.
+fn connector_gateway_grant(
+    secrets: &ProfileSecrets,
+    http: Arc<dyn hermes_media::HttpTransport>,
+) -> Option<Arc<hermes_tools::ConnectorGateway>> {
+    let bearer = secret_nonempty(Some(secrets), "TOOL_GATEWAY_USER_TOKEN")?;
+    let gateway_origin = hermes_media::web_search::providers::build_vendor_gateway_url(
+        "connector",
+        secret_nonempty(Some(secrets), "CONNECTOR_GATEWAY_URL").as_deref(),
+        secret_nonempty(Some(secrets), "TOOL_GATEWAY_DOMAIN").as_deref(),
+        secret_nonempty(Some(secrets), "TOOL_GATEWAY_SCHEME").as_deref(),
+    )?;
+    let portal_origin = secret_nonempty(Some(secrets), "NOUS_PORTAL_BASE_URL")
+        .unwrap_or_else(|| "https://portal.nousresearch.com".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    hermes_tools::ConnectorGateway::new(http, gateway_origin, portal_origin, bearer)
+        .ok()
+        .map(Arc::new)
+}
+
 /// `cron.catch_up_missed` from one home's `config.yaml` (nested
 /// `cron:` map or flat dotted key; bool only). `None` = unset, so
 /// callers keep the Python default (`true`); a per-job `catch_up`
@@ -315,7 +386,7 @@ pub fn config_service_tier_at(home: &Path) -> Option<String> {
 /// two gating keys is what lets a snapshot-backed caller resolve
 /// them per profile (`.env` layer included) instead of reading
 /// live process env at dispatch time.
-pub const CAPTURED_ENV_KEYS: [&str; 31] = [
+pub const CAPTURED_ENV_KEYS: [&str; 33] = [
     "OPENAI_API_KEY",
     "HERMES_LLM_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -341,6 +412,8 @@ pub const CAPTURED_ENV_KEYS: [&str; 31] = [
     "TOOL_GATEWAY_DOMAIN",
     "TOOL_GATEWAY_SCHEME",
     "TOOL_GATEWAY_USER_TOKEN",
+    "CONNECTOR_GATEWAY_URL",
+    "NOUS_PORTAL_BASE_URL",
     "AUXILIARY_VISION_MODEL",
     "FAL_KEY",
     "DEEPINFRA_API_KEY",
@@ -6261,6 +6334,32 @@ fn build_core_tool_registry_with_grant(
     registry
         .register_web_extract(http_transport.clone())
         .map_err(|e| e.to_string())?;
+    // Hosted `manage_connections` (plan 08 C3) registers only with
+    // a valid profile gateway grant: connectors enabled in profile
+    // config plus the secret view's token and origins (see
+    // `connector_gateway_grant`). Without one the tool is absent,
+    // upstream's `check_fn` posture, and no guest identity is
+    // minted. The handler rechecks the scope per call: config is
+    // re-read from the profile home and the token re-read from the
+    // captured secret view, so either flipping off mid-session
+    // refuses the next hosted call.
+    if let Some(secs) = secrets
+        && connectors_enabled_at(profile_home)
+        && let Some(gateway) = connector_gateway_grant(secs, http_transport.clone())
+    {
+        let home = profile_home.to_path_buf();
+        let scope_secrets = secs.clone();
+        registry
+            .register_manage_connections_with_scope(
+                gateway,
+                Arc::new(move || {
+                    connectors_enabled_at(&home)
+                        && secret_nonempty(Some(&scope_secrets), "TOOL_GATEWAY_USER_TOKEN")
+                            .is_some()
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+    }
     registry
         .register_image_generate(image_gen_config(
             profile_home,
@@ -9499,6 +9598,60 @@ mod tests {
         );
         crate::policy::estop_disengage(dir.path());
         assert!(!crate::policy::estop_is_engaged(dir.path()));
+    }
+
+    #[test]
+    fn core_registry_registers_manage_connections_with_profile_grant() {
+        // Enabled config (the default shape) plus the secret view's
+        // explicit gateway token registers the hosted tool.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tools:\n  connectors:\n    enabled: true\n",
+        )
+        .expect("write config");
+        let env = ProcessEnvSnapshot::from_vars([("TOOL_GATEWAY_USER_TOKEN", "test-nous-token")]);
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let registry =
+            build_core_tool_registry(&[], dir.path(), Some(&secrets)).expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(
+            names.contains(&"manage_connections".to_owned()),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn core_registry_omits_manage_connections_when_disabled_or_tokenless() {
+        // `tools.connectors.enabled: false` disables the tool even
+        // with a token present.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tools:\n  connectors:\n    enabled: false\n",
+        )
+        .expect("write config");
+        let env = ProcessEnvSnapshot::from_vars([("TOOL_GATEWAY_USER_TOKEN", "test-nous-token")]);
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let registry =
+            build_core_tool_registry(&[], dir.path(), Some(&secrets)).expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(
+            !names.contains(&"manage_connections".to_owned()),
+            "{names:?}"
+        );
+
+        // No token in the secret view: no grant, no tool.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let registry =
+            build_core_tool_registry(&[], dir.path(), Some(&secrets)).expect("registry builds");
+        let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
+        assert!(
+            !names.contains(&"manage_connections".to_owned()),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -17257,11 +17410,13 @@ fallback_providers:
         assert!(CAPTURED_ENV_KEYS.contains(&"TOOL_GATEWAY_DOMAIN"));
         assert!(CAPTURED_ENV_KEYS.contains(&"TOOL_GATEWAY_SCHEME"));
         assert!(CAPTURED_ENV_KEYS.contains(&"TOOL_GATEWAY_USER_TOKEN"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"CONNECTOR_GATEWAY_URL"));
+        assert!(CAPTURED_ENV_KEYS.contains(&"NOUS_PORTAL_BASE_URL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"AUXILIARY_VISION_MODEL"));
         assert!(CAPTURED_ENV_KEYS.contains(&"FAL_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"DEEPINFRA_API_KEY"));
         assert!(CAPTURED_ENV_KEYS.contains(&"KREA_API_KEY"));
-        assert_eq!(CAPTURED_ENV_KEYS.len(), 31);
+        assert_eq!(CAPTURED_ENV_KEYS.len(), 33);
     }
 
     #[test]

@@ -594,6 +594,7 @@ mod live {
             let mut builder = match req.method.as_str() {
                 "GET" => client.get(url),
                 "POST" => client.post(url),
+                "PATCH" => client.patch(url),
                 other => {
                     return Err(MediaError::Transport {
                         provider: provider.into(),
