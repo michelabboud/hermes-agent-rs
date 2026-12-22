@@ -26,9 +26,21 @@ pub(crate) struct Endpoints {
 }
 
 /// Upstream refresh grant: private fields, no `Debug`, never logged.
+#[derive(Clone, PartialEq)]
 pub(crate) struct UpstreamGrant {
     provider: &'static str,
     refresh_token: String,
+}
+
+#[cfg(test)]
+impl UpstreamGrant {
+    /// Canned grant for renewal tests.
+    pub(crate) fn for_tests(provider: &'static str, refresh_token: &str) -> Self {
+        UpstreamGrant {
+            provider,
+            refresh_token: refresh_token.to_owned(),
+        }
+    }
 }
 
 /// Normalized login proof: D6 identity, unadjusted expiry, and
@@ -77,6 +89,7 @@ trait HttpExecutor: Send + Sync {
         &self,
         url: &reqwest::Url,
         authorization: Option<String>,
+        headers: Vec<(String, String)>,
         form: Vec<(String, String)>,
     ) -> Result<IdpResponse, HttpError>;
 }
@@ -139,11 +152,15 @@ impl HttpExecutor for ReqwestExecutor {
         &self,
         url: &reqwest::Url,
         authorization: Option<String>,
+        headers: Vec<(String, String)>,
         form: Vec<(String, String)>,
     ) -> Result<IdpResponse, HttpError> {
         let mut request = self.client.post(url.clone());
         if let Some(authorization) = authorization {
             request = request.header(reqwest::header::AUTHORIZATION, authorization);
+        }
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
         }
         let response = request
             .form(&form)
@@ -422,7 +439,7 @@ async fn exchange_code_with(
         form.push(("client_secret".to_owned(), cfg.client_secret().to_owned()));
     }
     let response = executor
-        .post_form(&ep.token_endpoint, auth.header, form)
+        .post_form(&ep.token_endpoint, auth.header, Vec::new(), form)
         .await
         .map_err(map_http_fault)?;
     check_status(response.status)?;
@@ -462,6 +479,102 @@ async fn exchange_code_with(
             refresh_token,
         }),
     })
+}
+
+/// Renew one provider session from its refresh grant: the fresh
+/// D6 identity, the unadjusted expiry, and the rotated (or kept)
+/// grant. A 400/401 rejection is `Expired` — the grant is dead;
+/// 429/5xx and outages are `Unavailable` and keep the family.
+pub(crate) async fn refresh_oauth(
+    cfg: &OAuthSettings,
+    grant: &UpstreamGrant,
+) -> Result<(Identity, u64, UpstreamGrant), AuthError> {
+    refresh_oauth_with(cfg, grant, ReqwestExecutor::shared()).await
+}
+
+/// Refresh with an injected transport. Tests drive the grant
+/// shapes and status mapping through this seam. One attempt
+/// only: a possibly spent grant is never retried in the same
+/// call on an ambiguous transport outcome.
+async fn refresh_oauth_with(
+    cfg: &OAuthSettings,
+    grant: &UpstreamGrant,
+    executor: &impl HttpExecutor,
+) -> Result<(Identity, u64, UpstreamGrant), AuthError> {
+    let ep = endpoints_with(cfg, executor).await?;
+    let auth = select_client_auth(cfg.client_id(), cfg.client_secret(), &ep.client_auth)?;
+    let mut form = vec![
+        ("grant_type".to_owned(), "refresh_token".to_owned()),
+        ("refresh_token".to_owned(), grant.refresh_token.clone()),
+        ("client_id".to_owned(), cfg.client_id().to_owned()),
+    ];
+    if auth.post_secret {
+        form.push(("client_secret".to_owned(), cfg.client_secret().to_owned()));
+    }
+    let mut headers = Vec::new();
+    if cfg.is_nous() {
+        headers.push((
+            "x-nous-refresh-token".to_owned(),
+            grant.refresh_token.clone(),
+        ));
+    }
+    let response = executor
+        .post_form(&ep.token_endpoint, auth.header, headers, form)
+        .await
+        .map_err(map_http_fault)?;
+    check_refresh_status(response.status)?;
+    let token: Value = serde_json::from_slice(&response.body).map_err(|_| AuthError::Invalid)?;
+    let token = token.as_object().ok_or(AuthError::Invalid)?;
+    let field = if cfg.is_nous() {
+        "access_token"
+    } else {
+        "id_token"
+    };
+    let raw = token
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(AuthError::Invalid)?;
+    let fresh = match token.get("refresh_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(refresh)) if !refresh.is_empty() => Some(refresh.clone()),
+        Some(_) => return Err(AuthError::Invalid),
+    };
+    let jwks = fetch_jwks(executor, &ep.jwks_uri).await?;
+    let policy = JwtPolicy {
+        issuer: ep.issuer.as_str().trim_end_matches('/'),
+        client_id: cfg.client_id(),
+        owner: cfg.subject(),
+        nonce: None,
+        leeway: cfg.leeway(),
+        nous: cfg.is_nous(),
+    };
+    let (identity, expiry) = verify_jwt(raw, &jwks, &policy, epoch_now())?;
+    let provider = if cfg.is_nous() { "nous" } else { "self-hosted" };
+    let upstream = match (fresh, cfg.is_nous()) {
+        (Some(refresh_token), _) => UpstreamGrant {
+            provider,
+            refresh_token,
+        },
+        (None, false) => grant.clone(),
+        (None, true) => return Err(AuthError::Invalid),
+    };
+    Ok((identity, expiry, upstream))
+}
+
+/// Refresh statuses: 2xx pass, 400/401 mean the grant is dead
+/// (`Expired`), 429/5xx are `Unavailable` and keep the family,
+/// anything else is `Invalid`.
+fn check_refresh_status(status: u16) -> Result<(), AuthError> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else if status == 400 || status == 401 {
+        Err(AuthError::Expired)
+    } else if status == 429 || (500..600).contains(&status) {
+        Err(AuthError::Unavailable)
+    } else {
+        Err(AuthError::Invalid)
+    }
 }
 
 /// Bounded JWKS fetch: any failure is Unavailable (retryable
@@ -524,6 +637,7 @@ mod tests {
         method: &'static str,
         url: String,
         authorization: Option<String>,
+        headers: Vec<(String, String)>,
         body: String,
     }
 
@@ -600,6 +714,7 @@ mod tests {
                 method: "GET",
                 url: url.as_str().to_owned(),
                 authorization: None,
+                headers: Vec::new(),
                 body: String::new(),
             });
             self.get
@@ -615,6 +730,7 @@ mod tests {
             &self,
             url: &reqwest::Url,
             authorization: Option<String>,
+            headers: Vec<(String, String)>,
             form: Vec<(String, String)>,
         ) -> Result<IdpResponse, HttpError> {
             let body = form
@@ -626,6 +742,7 @@ mod tests {
                 method: "POST",
                 url: url.as_str().to_owned(),
                 authorization,
+                headers,
                 body,
             });
             self.post
@@ -1145,5 +1262,140 @@ mod tests {
         let posts = fake.recorded("POST");
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].authorization, None, "public client sends no auth");
+    }
+
+    /// Canned self-hosted discovery plus token and JWKS answers
+    /// for one refresh round trip.
+    fn hosted_refresh_fake(token_status: u16, token_body: &str) -> (OAuthSettings, FakeIdp) {
+        let cfg = hosted_settings("dash-client", "s3cr+t/secret");
+        let fake = FakeIdp::new()
+            .with_get(&discovery_url(), 200, &discovery_doc(None))
+            .with_post(&format!("{IDP}/oauth/token"), token_status, token_body)
+            .with_get(&format!("{IDP}/.well-known/jwks.json"), 200, JWKS_EC_OIDC);
+        (cfg, fake)
+    }
+
+    #[tokio::test]
+    async fn oidc_refresh_grant_shapes_and_status() {
+        // Self-hosted success: exact refresh form, Basic auth,
+        // D6 identity, rotated grant.
+        let token_body = serde_json::json!({
+            "id_token": ec_id_token(),
+            "refresh_token": "r-new",
+        })
+        .to_string();
+        let (cfg, fake) = hosted_refresh_fake(200, &token_body);
+        let old = UpstreamGrant::for_tests("self-hosted", "r-old");
+        let (identity, expiry, grant) = refresh_oauth_with(&cfg, &old, &fake)
+            .await
+            .expect("refresh proves");
+        assert_eq!(identity.user_id, "user-9");
+        assert_eq!(identity.provider, "self-hosted");
+        assert_eq!(expiry, 2_000_000_000);
+        assert_eq!(grant.provider, "self-hosted");
+        assert_eq!(grant.refresh_token, "r-new");
+        let posts = fake.recorded("POST");
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].url, format!("{IDP}/oauth/token"));
+        assert_eq!(
+            posts[0].authorization.as_deref(),
+            Some("Basic ZGFzaC1jbGllbnQ6czNjciUyQnQlMkZzZWNyZXQ="),
+        );
+        assert_eq!(
+            posts[0].body,
+            "grant_type=refresh_token&refresh_token=r-old&client_id=dash-client",
+        );
+
+        // Self-hosted keeps the old grant when omitted.
+        let token_body = serde_json::json!({ "id_token": ec_id_token() }).to_string();
+        let (cfg, fake) = hosted_refresh_fake(200, &token_body);
+        let (_, _, grant) = refresh_oauth_with(&cfg, &old, &fake)
+            .await
+            .expect("omitted grant keeps old");
+        assert_eq!(grant.refresh_token, "r-old");
+
+        // Nous success: grant in form and header, rotated grant.
+        let cfg = nous_settings();
+        let nous_body = serde_json::json!({
+            "access_token": nous_access(),
+            "refresh_token": "nous-r-2",
+        })
+        .to_string();
+        let fake = FakeIdp::new()
+            .with_post(&format!("{NOUS_PORTAL}/api/oauth/token"), 200, &nous_body)
+            .with_get(
+                &format!("{NOUS_PORTAL}/.well-known/jwks.json"),
+                200,
+                JWKS_RSA_OIDC,
+            );
+        let old_nous = UpstreamGrant::for_tests("nous", "nous-r-1");
+        let (identity, _, grant) = refresh_oauth_with(&cfg, &old_nous, &fake)
+            .await
+            .expect("nous refresh proves");
+        assert_eq!(identity.user_id, "owner-sub");
+        assert_eq!(grant.refresh_token, "nous-r-2");
+        let posts = fake.recorded("POST");
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].authorization, None);
+        assert_eq!(
+            posts[0].body,
+            "grant_type=refresh_token&refresh_token=nous-r-1&client_id=agent%3Ainst-7",
+        );
+        assert!(
+            posts[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-nous-refresh-token" && value == "nous-r-1"),
+            "nous header carries grant: {:?}",
+            posts[0].headers
+        );
+
+        // Nous must rotate: an omitted grant refuses.
+        let nous_body = serde_json::json!({ "access_token": nous_access() }).to_string();
+        let fake = FakeIdp::new()
+            .with_post(&format!("{NOUS_PORTAL}/api/oauth/token"), 200, &nous_body)
+            .with_get(
+                &format!("{NOUS_PORTAL}/.well-known/jwks.json"),
+                200,
+                JWKS_RSA_OIDC,
+            );
+        assert_eq!(
+            refresh_oauth_with(&cfg, &old_nous, &fake).await.map(|_| ()),
+            Err(AuthError::Invalid),
+            "nous omission refuses"
+        );
+
+        // Rejections expire the grant; throttles, outages, and
+        // transport faults keep it.
+        for (status, expected) in [
+            (400, AuthError::Expired),
+            (401, AuthError::Expired),
+            (429, AuthError::Unavailable),
+            (500, AuthError::Unavailable),
+        ] {
+            let (cfg, fake) = hosted_refresh_fake(status, "{}");
+            assert_eq!(
+                refresh_oauth_with(&cfg, &old, &fake).await.map(|_| ()),
+                Err(expected),
+                "status {status}"
+            );
+        }
+        let cfg = hosted_settings("dash-client", "s3cret");
+        let fake = FakeIdp::new()
+            .with_get(&discovery_url(), 200, &discovery_doc(None))
+            .with_post_fault(&format!("{IDP}/oauth/token"), HttpError::Transport);
+        assert_eq!(
+            refresh_oauth_with(&cfg, &old, &fake).await.map(|_| ()),
+            Err(AuthError::Unavailable),
+            "transport keeps family"
+        );
+
+        // Malformed token JSON refuses without an identity.
+        let (cfg, fake) = hosted_refresh_fake(200, "{not json");
+        assert_eq!(
+            refresh_oauth_with(&cfg, &old, &fake).await.map(|_| ()),
+            Err(AuthError::Invalid),
+            "malformed body"
+        );
     }
 }

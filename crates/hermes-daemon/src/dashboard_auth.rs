@@ -211,18 +211,359 @@ struct Family {
     access_expires_at: u64,
     refresh_expires_at: u64,
     provider: Option<String>,
-    /// Upstream IdP grant for provider-backed renewal. D7b
-    /// stores it; D7c reads it.
-    #[allow(dead_code)]
+    /// Upstream IdP grant for provider-backed renewal.
     upstream: Option<UpstreamGrant>,
 }
 
 /// Session ledger: families by random ID, token digests indexed
-/// by kind and channel. No `Debug`.
+/// by kind and channel, plus recently renewed refresh digests so
+/// concurrent waiters share one renewal. The renewal commit and
+/// the recent insert land under one lock hold, so a waiter never
+/// sees a committed rotation without its linger entry. No `Debug`.
 struct Ledger {
     families: std::collections::HashMap<String, Family>,
     by_access: std::collections::HashMap<(Channel, [u8; 32]), String>,
     by_refresh: std::collections::HashMap<(Channel, [u8; 32]), String>,
+    recent: std::collections::HashMap<(Channel, [u8; 32]), (SessionGrant, std::time::Instant)>,
+}
+
+/// One renewal outcome, shared with every waiter on the flight.
+type RenewOutcome = Result<SessionGrant, AuthError>;
+
+/// One in-flight renewal: the presented refresh digest plus the
+/// worker's once-set outcome. Waiters join the pending outcome;
+/// a waiter that finds a completed outcome follows the linger
+/// rules instead. No `Debug`: holds live session grants.
+struct RenewFlight {
+    ready: tokio::sync::Notify,
+    outcome: std::sync::Mutex<Option<RenewOutcome>>,
+    digest: (Channel, [u8; 32]),
+}
+
+/// Read one flight's outcome without waiting.
+fn flight_outcome(flight: &RenewFlight) -> Option<RenewOutcome> {
+    flight
+        .outcome
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+/// Await one flight's outcome. The notified future registers
+/// before the outcome check, so no completion is ever missed.
+async fn join_flight(flight: &RenewFlight) -> RenewOutcome {
+    loop {
+        let wait = flight.ready.notified();
+        if let Some(outcome) = flight_outcome(flight) {
+            return outcome;
+        }
+        wait.await;
+    }
+}
+
+/// In-flight renewals by family ID. The worker retires its
+/// flight when it completes, so entries are almost always
+/// pending; a waiter that finds a completed entry replaces it.
+type RenewFlights = std::collections::HashMap<String, std::sync::Arc<RenewFlight>>;
+
+/// Family state snapshotted for one renewal attempt. The leader
+/// re-resolves before exchanging and verifies again at commit.
+/// No `Debug`.
+struct RenewSnapshot {
+    family: String,
+    identity: Identity,
+    provider: Option<String>,
+    grant: Option<UpstreamGrant>,
+}
+
+/// Owned inputs for one renewal leader. No `Debug`.
+struct RenewLead<E> {
+    snapshot: RenewSnapshot,
+    channel: Channel,
+    digest: [u8; 32],
+    token: String,
+    provider: Option<String>,
+    exchanger: E,
+    flight: std::sync::Arc<RenewFlight>,
+}
+
+/// Owned inputs for one provider renewal worker: an `Arc` to the
+/// session store plus everything the exchange and commit need.
+/// The spawned worker outlives waiter cancellation. No `Debug`.
+struct RenewWorker {
+    ledger: std::sync::Arc<std::sync::Mutex<Ledger>>,
+    flights: std::sync::Arc<std::sync::Mutex<RenewFlights>>,
+    clock: Clock,
+    access_ttl: u64,
+    cfg: OAuthSettings,
+    grant: UpstreamGrant,
+    family: String,
+    expected: Identity,
+    presented: (Channel, [u8; 32]),
+    flight: std::sync::Arc<RenewFlight>,
+}
+
+impl RenewWorker {
+    /// Exchange then commit. No lock is ever held over HTTP.
+    async fn run<E>(self, exchanger: E)
+    where
+        E: GrantExchanger + Send + 'static,
+    {
+        // Re-resolve under the presented digest: a concurrent
+        // commit or logout aborts before any exchange.
+        enum Gate {
+            Live,
+            Expired,
+            Gone,
+        }
+        let gate = {
+            let ledger = lock_ledger(&self.ledger);
+            match ledger.by_refresh.get(&self.presented) {
+                Some(family_id) if *family_id == self.family => {
+                    match ledger.families.get(&self.family) {
+                        Some(family)
+                            if family.refresh_expires_at > (self.clock)()
+                                && same_subject(&family.identity, &self.expected) =>
+                        {
+                            Gate::Live
+                        }
+                        Some(family) if family.refresh_expires_at <= (self.clock)() => {
+                            Gate::Expired
+                        }
+                        _ => Gate::Gone,
+                    }
+                }
+                _ => Gate::Gone,
+            }
+        };
+        match gate {
+            Gate::Gone => {
+                self.finish(Err(AuthError::Invalid));
+                return;
+            }
+            Gate::Expired => {
+                self.finish(Err(AuthError::Expired));
+                return;
+            }
+            Gate::Live => {}
+        }
+        let exchanged = exchanger.refresh(&self.cfg, &self.grant).await;
+        let (identity, expiry, fresh) = match exchanged {
+            Ok(proof) => proof,
+            Err(AuthError::Expired) => {
+                // The IdP rejected the grant: expire the family.
+                drop_family(&mut lock_ledger(&self.ledger), &self.family);
+                self.finish(Err(AuthError::Expired));
+                return;
+            }
+            Err(other) => {
+                // Throttles, outages, and malformed answers keep
+                // the family for a later retry.
+                self.finish(Err(other));
+                return;
+            }
+        };
+        let access_token = match nonce() {
+            Ok(token) => token,
+            Err(error) => {
+                self.finish(Err(error));
+                return;
+            }
+        };
+        let refresh_token = match nonce() {
+            Ok(token) => token,
+            Err(error) => {
+                self.finish(Err(error));
+                return;
+            }
+        };
+        // Commit: the presented refresh must still win the
+        // family, with the same subject and provider. A logout
+        // or a changed subject discards the new grant instead.
+        let outcome = {
+            let mut ledger = lock_ledger(&self.ledger);
+            let now = (self.clock)();
+            let live = ledger
+                .by_refresh
+                .get(&self.presented)
+                .is_some_and(|id| *id == self.family);
+            let matched = ledger
+                .families
+                .get(&self.family)
+                .is_some_and(|family| same_subject(&family.identity, &identity));
+            if !live {
+                Err(AuthError::Invalid)
+            } else if !matched {
+                drop_family(&mut ledger, &self.family);
+                Err(AuthError::Invalid)
+            } else {
+                let (channel, _) = self.presented;
+                let (old_access, old_refresh, old_max) = {
+                    let family = ledger.families.get(&self.family).expect("family checked");
+                    (
+                        family.access_digest,
+                        family.refresh_digest,
+                        family.refresh_expires_at,
+                    )
+                };
+                let refresh_expires_at = old_max.min(now.saturating_add(refresh_window(&identity)));
+                let expires_at = expiry
+                    .min(now.saturating_add(self.access_ttl))
+                    .min(refresh_expires_at);
+                ledger.by_access.remove(&(channel, old_access));
+                ledger.by_refresh.remove(&(channel, old_refresh));
+                ledger
+                    .by_access
+                    .insert((channel, token_digest(&access_token)), self.family.clone());
+                ledger
+                    .by_refresh
+                    .insert((channel, token_digest(&refresh_token)), self.family.clone());
+                {
+                    let family = ledger
+                        .families
+                        .get_mut(&self.family)
+                        .expect("family checked");
+                    family.access_digest = token_digest(&access_token);
+                    family.refresh_digest = token_digest(&refresh_token);
+                    family.access_expires_at = expires_at;
+                    family.refresh_expires_at = refresh_expires_at;
+                    family.provider = Some(identity.provider.clone());
+                    family.upstream = Some(fresh);
+                }
+                let grant = SessionGrant {
+                    access_token,
+                    refresh_token,
+                    expires_at,
+                    refresh_expires_at,
+                    family: self.family.clone(),
+                    identity: ledger
+                        .families
+                        .get(&self.family)
+                        .expect("family checked")
+                        .identity
+                        .clone(),
+                };
+                if channel == Channel::Browser {
+                    insert_recent(&mut ledger, self.presented, &grant);
+                }
+                Ok(grant)
+            }
+        };
+        self.finish(outcome);
+    }
+
+    /// Publish the worker's outcome and retire the flight.
+    fn finish(self, outcome: RenewOutcome) {
+        publish_renewal(&self.flight, &self.flights, &self.family, outcome);
+    }
+}
+
+/// Publish one renewal outcome to its waiters and retire the
+/// flight. The linger entry (if any) was recorded under the
+/// ledger lock before this runs.
+fn publish_renewal(
+    flight: &RenewFlight,
+    flights: &std::sync::Mutex<RenewFlights>,
+    family: &str,
+    outcome: RenewOutcome,
+) {
+    {
+        let mut slot = flight
+            .outcome
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot.is_none() {
+            *slot = Some(outcome);
+        }
+    }
+    flight.ready.notify_waiters();
+    flights
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(family);
+}
+
+/// Claim outcome for one family: lead a fresh flight, or join
+/// the one already there.
+enum FlightClaim {
+    Lead(std::sync::Arc<RenewFlight>),
+    Joined(std::sync::Arc<RenewFlight>),
+}
+
+/// Claim one family's flight, inserting when absent. Sync-only:
+/// no lock held here can ever cross an await.
+fn claim_flight(
+    flights: &std::sync::Mutex<RenewFlights>,
+    family: &str,
+    channel: Channel,
+    digest: [u8; 32],
+) -> FlightClaim {
+    let mut flights = flights.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(flight) = flights.get(family).cloned() {
+        return FlightClaim::Joined(flight);
+    }
+    let flight = std::sync::Arc::new(RenewFlight {
+        ready: tokio::sync::Notify::new(),
+        outcome: std::sync::Mutex::new(None),
+        digest: (channel, digest),
+    });
+    flights.insert(family.to_owned(), flight.clone());
+    FlightClaim::Lead(flight)
+}
+
+/// Replace one completed flight with a fresh one, but only when
+/// it is still the family's current entry. `None` lost a
+/// replace race: the caller joins the winner instead.
+fn replace_flight(
+    flights: &std::sync::Mutex<RenewFlights>,
+    family: &str,
+    channel: Channel,
+    digest: [u8; 32],
+    current: &std::sync::Arc<RenewFlight>,
+) -> Option<std::sync::Arc<RenewFlight>> {
+    let mut flights = flights.lock().unwrap_or_else(|poison| poison.into_inner());
+    match flights.get(family) {
+        Some(entry) if std::sync::Arc::ptr_eq(entry, current) => {
+            let fresh = std::sync::Arc::new(RenewFlight {
+                ready: tokio::sync::Notify::new(),
+                outcome: std::sync::Mutex::new(None),
+                digest: (channel, digest),
+            });
+            flights.insert(family.to_owned(), fresh.clone());
+            Some(fresh)
+        }
+        _ => None,
+    }
+}
+
+/// Boxed grant-exchange future. The `Send` bound lets the
+/// renewal worker spawn across threads.
+type RefreshFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(Identity, u64, UpstreamGrant), AuthError>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// Provider grant exchange: production runs D7c's `refresh_oauth`
+/// over HTTPS; tests inject a fake proof.
+pub(crate) trait GrantExchanger: Send + Sync {
+    fn refresh<'a>(&'a self, cfg: &'a OAuthSettings, grant: &'a UpstreamGrant)
+    -> RefreshFuture<'a>;
+}
+
+/// Production grant exchange over the real IdP transport.
+struct IdpRefresher;
+
+impl GrantExchanger for IdpRefresher {
+    fn refresh<'a>(
+        &'a self,
+        cfg: &'a OAuthSettings,
+        grant: &'a UpstreamGrant,
+    ) -> RefreshFuture<'a> {
+        Box::pin(async move { crate::dashboard_auth_oidc::refresh_oauth(cfg, grant).await })
+    }
 }
 
 /// Configured basic login: expected username plus verifier. The
@@ -281,7 +622,8 @@ impl OAuthPending {
 pub(crate) struct DashboardAuth {
     policy: SessionPolicy,
     clock: Clock,
-    ledger: std::sync::Mutex<Ledger>,
+    ledger: std::sync::Arc<std::sync::Mutex<Ledger>>,
+    flights: std::sync::Arc<std::sync::Mutex<RenewFlights>>,
     oauth_pending: std::sync::Mutex<std::collections::HashMap<String, OAuthPending>>,
     enabled: bool,
     basic: Option<BasicSettings>,
@@ -313,16 +655,123 @@ fn lock_ledger(ledger: &std::sync::Mutex<Ledger>) -> std::sync::MutexGuard<'_, L
     ledger.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Same login subject: user ID plus provider.
+fn same_subject(first: &Identity, second: &Identity) -> bool {
+    first.user_id == second.user_id && first.provider == second.provider
+}
+
+/// Whether this identity belongs to an interactive OAuth
+/// provider. The marker is set at mint and never mutates, so it
+/// routes renewals even after local rotations.
+fn is_oauth_identity(identity: &Identity) -> bool {
+    matches!(identity.provider.as_str(), "nous" | "self-hosted")
+}
+
+/// Local refresh handle bound for one identity's provider.
+fn refresh_window(identity: &Identity) -> u64 {
+    if identity.provider == "nous" {
+        NOUS_REFRESH_WINDOW_SECS
+    } else {
+        HOSTED_REFRESH_WINDOW_SECS
+    }
+}
+
+/// Record a fresh renewal under its consumed refresh digest,
+/// sweeping linger entries past the window first.
+fn insert_recent(ledger: &mut Ledger, consumed: (Channel, [u8; 32]), grant: &SessionGrant) {
+    ledger
+        .recent
+        .retain(|_, (_, at)| at.elapsed().as_secs() < RENEW_LINGER_SECS);
+    ledger
+        .recent
+        .insert(consumed, (grant.clone(), std::time::Instant::now()));
+}
+
+/// Linger fallback for a refresh that resolves to no family:
+/// browser waiters inside the window share the identical grant,
+/// everyone else refuses.
+fn linger_or_invalid(
+    ledger: &Ledger,
+    channel: Channel,
+    digest: [u8; 32],
+) -> Result<SessionGrant, AuthError> {
+    if channel != Channel::Browser {
+        return Err(AuthError::Invalid);
+    }
+    ledger
+        .recent
+        .get(&(channel, digest))
+        .filter(|(_, at)| at.elapsed().as_secs() < RENEW_LINGER_SECS)
+        .map(|(grant, _)| grant.clone())
+        .ok_or(AuthError::Invalid)
+}
+
+/// Local rotation under an already-held ledger lock: the old
+/// `rotate` body, shared by `rotate` and the renewal leader so
+/// the leader can record its linger entry atomically.
+fn rotate_inner(
+    ledger: &mut Ledger,
+    access_ttl_secs: u64,
+    now: u64,
+    token: &str,
+    channel: Channel,
+    provider: Option<&str>,
+) -> Result<SessionGrant, AuthError> {
+    let family_id = ledger
+        .by_refresh
+        .get(&(channel, token_digest(token)))
+        .cloned()
+        .ok_or(AuthError::Invalid)?;
+    let family = ledger
+        .families
+        .get(&family_id)
+        .filter(|family| family.channel == channel)
+        .ok_or(AuthError::Invalid)?;
+    if family.refresh_expires_at <= now {
+        return Err(AuthError::Expired);
+    }
+    let access_token = nonce()?;
+    let refresh_token = nonce()?;
+    let old_access = family.access_digest;
+    let old_refresh = family.refresh_digest;
+    let refresh_expires_at = family.refresh_expires_at;
+    let identity = family.identity.clone();
+    let expires_at = refresh_expires_at.min(now.saturating_add(access_ttl_secs));
+    ledger.by_access.remove(&(channel, old_access));
+    ledger.by_refresh.remove(&(channel, old_refresh));
+    ledger
+        .by_access
+        .insert((channel, token_digest(&access_token)), family_id.clone());
+    ledger
+        .by_refresh
+        .insert((channel, token_digest(&refresh_token)), family_id.clone());
+    let family = ledger.families.get_mut(&family_id).expect("family held");
+    family.access_digest = token_digest(&access_token);
+    family.refresh_digest = token_digest(&refresh_token);
+    family.access_expires_at = expires_at;
+    family.provider = provider.map(str::to_owned);
+    Ok(SessionGrant {
+        access_token,
+        refresh_token,
+        expires_at,
+        refresh_expires_at,
+        family: family_id,
+        identity,
+    })
+}
+
 impl DashboardAuth {
     fn new(policy: SessionPolicy, clock: Clock, enabled: bool) -> Self {
         DashboardAuth {
             policy,
             clock,
-            ledger: std::sync::Mutex::new(Ledger {
+            ledger: std::sync::Arc::new(std::sync::Mutex::new(Ledger {
                 families: std::collections::HashMap::new(),
                 by_access: std::collections::HashMap::new(),
                 by_refresh: std::collections::HashMap::new(),
-            }),
+                recent: std::collections::HashMap::new(),
+            })),
+            flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             enabled,
             basic: None,
@@ -443,47 +892,14 @@ impl DashboardAuth {
         }
         let now = (self.clock)();
         let mut ledger = lock_ledger(&self.ledger);
-        let family_id = ledger
-            .by_refresh
-            .get(&(channel, token_digest(token)))
-            .cloned()
-            .ok_or(AuthError::Invalid)?;
-        let family = ledger
-            .families
-            .get(&family_id)
-            .filter(|family| family.channel == channel)
-            .ok_or(AuthError::Invalid)?;
-        if family.refresh_expires_at <= now {
-            return Err(AuthError::Expired);
-        }
-        let access_token = nonce()?;
-        let refresh_token = nonce()?;
-        let old_access = family.access_digest;
-        let old_refresh = family.refresh_digest;
-        let refresh_expires_at = family.refresh_expires_at;
-        let identity = family.identity.clone();
-        let expires_at = refresh_expires_at.min(now.saturating_add(self.policy.access_ttl_secs));
-        ledger.by_access.remove(&(channel, old_access));
-        ledger.by_refresh.remove(&(channel, old_refresh));
-        ledger
-            .by_access
-            .insert((channel, token_digest(&access_token)), family_id.clone());
-        ledger
-            .by_refresh
-            .insert((channel, token_digest(&refresh_token)), family_id.clone());
-        let family = ledger.families.get_mut(&family_id).expect("family held");
-        family.access_digest = token_digest(&access_token);
-        family.refresh_digest = token_digest(&refresh_token);
-        family.access_expires_at = expires_at;
-        family.provider = provider.map(str::to_owned);
-        Ok(SessionGrant {
-            access_token,
-            refresh_token,
-            expires_at,
-            refresh_expires_at,
-            family: family_id,
-            identity,
-        })
+        rotate_inner(
+            &mut ledger,
+            self.policy.access_ttl_secs,
+            now,
+            token,
+            channel,
+            provider,
+        )
     }
 
     /// Drop the family behind either presented token on its
@@ -578,12 +994,13 @@ impl DashboardAuth {
         let expires_at = proof
             .expiry
             .min(now.saturating_add(self.policy.access_ttl_secs));
-        let refresh_expires_at = if proof.upstream.is_some() {
-            now.saturating_add(self.policy.refresh_ttl_secs)
-        } else {
-            proof
+        let refresh_expires_at = match proof.upstream {
+            Some(_) => now
+                .saturating_add(self.policy.refresh_ttl_secs)
+                .min(now.saturating_add(refresh_window(&proof.identity))),
+            None => proof
                 .expiry
-                .min(now.saturating_add(self.policy.refresh_ttl_secs))
+                .min(now.saturating_add(self.policy.refresh_ttl_secs)),
         };
         ledger
             .by_access
@@ -613,6 +1030,199 @@ impl DashboardAuth {
             family,
             identity,
         })
+    }
+
+    /// Whether this refresh belongs to the renewal path: an OAuth
+    /// family (live), or a recently renewed browser refresh inside
+    /// the linger window. Basic families stay on plain rotation.
+    pub(crate) fn is_oauth_refresh(&self, token: &str, channel: Channel) -> bool {
+        let digest = token_digest(token);
+        let ledger = lock_ledger(&self.ledger);
+        if ledger
+            .by_refresh
+            .get(&(channel, digest))
+            .and_then(|id| ledger.families.get(id))
+            .is_some_and(|family| family.channel == channel && is_oauth_identity(&family.identity))
+        {
+            return true;
+        }
+        channel == Channel::Browser
+            && ledger
+                .recent
+                .get(&(channel, digest))
+                .is_some_and(|(_, at)| at.elapsed().as_secs() < RENEW_LINGER_SECS)
+    }
+
+    /// Renew one live refresh token on its own channel: provider
+    /// exchange for grant-backed families, local rotation for the
+    /// rest. Production exchange over HTTPS.
+    pub(crate) async fn renew(
+        &self,
+        token: &str,
+        channel: Channel,
+        provider: Option<&str>,
+    ) -> Result<SessionGrant, AuthError> {
+        self.renew_with(token, channel, provider, IdpRefresher)
+            .await
+    }
+
+    /// Renewal with an injected grant exchange. Tests drive the
+    /// singleflight, commit, and linger rules through this seam.
+    /// One flight per family: the leader runs the renewal while
+    /// concurrent waiters share its outcome. Browser waiters
+    /// presenting a just-consumed refresh share the identical
+    /// grant inside the linger window; native replays refuse.
+    pub(crate) async fn renew_with<E>(
+        &self,
+        token: &str,
+        channel: Channel,
+        provider: Option<&str>,
+        exchanger: E,
+    ) -> Result<SessionGrant, AuthError>
+    where
+        E: GrantExchanger + Send + 'static,
+    {
+        if !self.enabled {
+            return Err(AuthError::Unavailable);
+        }
+        let digest = token_digest(token);
+        // One critical section: snapshot the live family, else
+        // fall back to the linger window.
+        let snapshot = {
+            let ledger = lock_ledger(&self.ledger);
+            let resolved = ledger
+                .by_refresh
+                .get(&(channel, digest))
+                .cloned()
+                .and_then(|family| {
+                    ledger
+                        .families
+                        .get(&family)
+                        .filter(|member| member.channel == channel)
+                        .map(|member| (family, member))
+                });
+            match resolved {
+                Some((family, member)) => {
+                    if member.refresh_expires_at <= (self.clock)() {
+                        return Err(AuthError::Expired);
+                    }
+                    RenewSnapshot {
+                        family,
+                        identity: member.identity.clone(),
+                        provider: member.provider.clone(),
+                        grant: member.upstream.clone(),
+                    }
+                }
+                None => return linger_or_invalid(&ledger, channel, digest),
+            }
+        };
+        let mut exchanger = Some(exchanger);
+        let lead_flight = loop {
+            match claim_flight(&self.flights, &snapshot.family, channel, digest) {
+                FlightClaim::Lead(flight) => break flight,
+                FlightClaim::Joined(flight) => match flight_outcome(&flight) {
+                    // Genuinely concurrent: share the outcome.
+                    None => return join_flight(&flight).await,
+                    Some(outcome) => {
+                        // Our own digest, renewed: the browser
+                        // shares it, native refuses the replay.
+                        if flight.digest == (channel, digest) && outcome.is_ok() {
+                            if channel == Channel::Browser {
+                                return outcome.clone();
+                            }
+                            return Err(AuthError::Invalid);
+                        }
+                        // Failed or foreign flight: replace it
+                        // with ours, or join the race winner.
+                        match replace_flight(
+                            &self.flights,
+                            &snapshot.family,
+                            channel,
+                            digest,
+                            &flight,
+                        ) {
+                            Some(fresh) => break fresh,
+                            None => continue,
+                        }
+                    }
+                },
+            }
+        };
+        let lead = RenewLead {
+            snapshot,
+            channel,
+            digest,
+            token: token.to_owned(),
+            provider: provider.map(str::to_owned),
+            exchanger: exchanger.take().expect("lead once"),
+            flight: lead_flight,
+        };
+        self.lead_renewal(lead).await
+    }
+
+    /// Lead one renewal: grant-backed families exchange through
+    /// a cancellation-safe spawned worker, the rest rotate
+    /// locally inline. Both publish through the flight.
+    async fn lead_renewal<E>(&self, lead: RenewLead<E>) -> Result<SessionGrant, AuthError>
+    where
+        E: GrantExchanger + Send + 'static,
+    {
+        if let Some(grant) = lead.snapshot.grant.clone() {
+            let cfg = match self.oauth.clone() {
+                Some(cfg) => cfg,
+                None => {
+                    let outcome = Err(AuthError::Unavailable);
+                    publish_renewal(
+                        &lead.flight,
+                        &self.flights,
+                        &lead.snapshot.family,
+                        outcome.clone(),
+                    );
+                    return outcome;
+                }
+            };
+            let worker = RenewWorker {
+                ledger: self.ledger.clone(),
+                flights: self.flights.clone(),
+                clock: self.clock.clone(),
+                access_ttl: self.policy.access_ttl_secs,
+                cfg,
+                grant,
+                family: lead.snapshot.family.clone(),
+                expected: lead.snapshot.identity.clone(),
+                presented: (lead.channel, lead.digest),
+                flight: lead.flight.clone(),
+            };
+            tokio::spawn(async move { worker.run(lead.exchanger).await });
+            return join_flight(&lead.flight).await;
+        }
+        // Local rotation, atomic with its linger entry.
+        let outcome = {
+            let mut ledger = lock_ledger(&self.ledger);
+            let outcome = rotate_inner(
+                &mut ledger,
+                self.policy.access_ttl_secs,
+                (self.clock)(),
+                &lead.token,
+                lead.channel,
+                lead.provider
+                    .as_deref()
+                    .or(lead.snapshot.provider.as_deref()),
+            );
+            if let Ok(grant) = &outcome
+                && lead.channel == Channel::Browser
+            {
+                insert_recent(&mut ledger, (lead.channel, lead.digest), grant);
+            }
+            outcome
+        };
+        publish_renewal(
+            &lead.flight,
+            &self.flights,
+            &lead.snapshot.family,
+            outcome.clone(),
+        );
+        outcome
     }
 
     /// Record one password attempt for the proxy peer: `Ok` inside
@@ -729,6 +1339,13 @@ impl DashboardAuth {
             clock,
             true,
         )
+    }
+
+    /// Attach OAuth settings to a fake-clock ledger for renewal
+    /// tests. Production settings arrive through the loader.
+    pub(crate) fn with_oauth_for_tests(mut self, oauth: OAuthSettings) -> Self {
+        self.oauth = Some(oauth);
+        self
     }
 }
 
@@ -1346,11 +1963,13 @@ pub(crate) fn load_with_env(
             refresh_ttl_secs: BASIC_REFRESH_TTL_SECS,
         },
         clock: system_clock(),
-        ledger: std::sync::Mutex::new(Ledger {
+        ledger: std::sync::Arc::new(std::sync::Mutex::new(Ledger {
             families: std::collections::HashMap::new(),
             by_access: std::collections::HashMap::new(),
             by_refresh: std::collections::HashMap::new(),
-        }),
+            recent: std::collections::HashMap::new(),
+        })),
+        flights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
         enabled,
         basic,
@@ -1411,6 +2030,15 @@ const MAX_FAMILIES: usize = 256;
 /// capacity, and their TTL in seconds.
 const OAUTH_PENDING_CAP: usize = 256;
 const OAUTH_PENDING_TTL_SECS: u64 = 600;
+/// Linger window, seconds: concurrent browser waiters presenting
+/// a just-consumed refresh receive the identical renewal.
+/// Native replays are refused immediately instead.
+const RENEW_LINGER_SECS: u64 = 2;
+/// Local refresh handle bound per provider, seconds: a renewal
+/// never retains the handle past the earlier of the family max
+/// and this window.
+const NOUS_REFRESH_WINDOW_SECS: u64 = 86400;
+const HOSTED_REFRESH_WINDOW_SECS: u64 = 2592000;
 /// Password-login budget: 10 attempts per 60 s sliding window
 /// per proxy peer. Denials report capacity — the route maps that
 /// to 429 — and never run the KDF.
@@ -1591,6 +2219,410 @@ mod tests {
         // The sweep on insert reclaims the expired rows.
         let fresh = pending_row(&cfg, "fresh").await;
         assert!(auth.insert_oauth_pending("handle-fresh", fresh).is_ok());
+    }
+
+    fn oauth_identity(user_id: &str, provider: &str) -> Identity {
+        Identity {
+            user_id: user_id.to_owned(),
+            email: format!("{user_id}@example.com"),
+            display_name: user_id.to_owned(),
+            org_id: String::new(),
+            provider: provider.to_owned(),
+        }
+    }
+
+    fn oauth_proof(
+        user_id: &str,
+        provider: &str,
+        expiry: u64,
+        grant: Option<UpstreamGrant>,
+    ) -> LoginProof {
+        LoginProof {
+            identity: oauth_identity(user_id, provider),
+            expiry,
+            upstream: grant,
+        }
+    }
+
+    fn renew_auth(now: Arc<std::sync::atomic::AtomicU64>) -> DashboardAuth {
+        DashboardAuth::for_tests(now, 3600, 2592000).with_oauth_for_tests(nous_oauth_settings())
+    }
+
+    /// Canned proof exchanger: records received grants, returns
+    /// the staged proof. Cloned per waiter over shared state.
+    #[derive(Clone)]
+    struct FakeRefresher {
+        calls: Arc<std::sync::Mutex<usize>>,
+        seen: Arc<std::sync::Mutex<Vec<UpstreamGrant>>>,
+        identity: Identity,
+        expiry: u64,
+        grant: UpstreamGrant,
+    }
+
+    impl FakeRefresher {
+        fn new(identity: Identity, expiry: u64, grant: UpstreamGrant) -> Self {
+            FakeRefresher {
+                calls: Arc::new(std::sync::Mutex::new(0)),
+                seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+                identity,
+                expiry,
+                grant,
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            *self.calls.lock().expect("calls")
+        }
+
+        fn seen_grants(&self) -> Vec<UpstreamGrant> {
+            self.seen.lock().expect("seen").clone()
+        }
+    }
+
+    impl GrantExchanger for FakeRefresher {
+        fn refresh<'a>(
+            &'a self,
+            _cfg: &'a OAuthSettings,
+            grant: &'a UpstreamGrant,
+        ) -> RefreshFuture<'a> {
+            Box::pin(async move {
+                *self.calls.lock().expect("calls") += 1;
+                self.seen.lock().expect("seen").push(grant.clone());
+                Ok((self.identity.clone(), self.expiry, self.grant.clone()))
+            })
+        }
+    }
+
+    /// Gate-held exchanger: the first call blocks until released.
+    /// Cloned per waiter over shared state.
+    #[derive(Clone)]
+    struct HeldRefresher {
+        entered: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Notify>,
+        identity: Identity,
+        expiry: u64,
+        grant: UpstreamGrant,
+    }
+
+    impl HeldRefresher {
+        fn new(identity: Identity, expiry: u64, grant: UpstreamGrant) -> Self {
+            HeldRefresher {
+                entered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                gate: Arc::new(tokio::sync::Notify::new()),
+                identity,
+                expiry,
+                grant,
+            }
+        }
+
+        fn entered(&self) -> usize {
+            self.entered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn release(&self) {
+            self.gate.notify_one();
+        }
+    }
+
+    impl GrantExchanger for HeldRefresher {
+        fn refresh<'a>(
+            &'a self,
+            _cfg: &'a OAuthSettings,
+            _grant: &'a UpstreamGrant,
+        ) -> RefreshFuture<'a> {
+            Box::pin(async move {
+                self.entered
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.gate.notified().await;
+                Ok((self.identity.clone(), self.expiry, self.grant.clone()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_refresh_singleflight_does_not_revive_logged_out_family() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let auth = Arc::new(renew_auth(now));
+        let first = auth
+            .mint_oauth(
+                oauth_proof(
+                    "user-9",
+                    "nous",
+                    1_700_003_600,
+                    Some(UpstreamGrant::for_tests("nous", "nous-r-1")),
+                ),
+                Channel::Browser,
+            )
+            .expect("mint");
+        let refresh = first.refresh_token.clone();
+        let family = first.family.clone();
+
+        let held = HeldRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-2"),
+        );
+        let waiter = |auth: Arc<DashboardAuth>, held: HeldRefresher, refresh: String| {
+            tokio::spawn(async move {
+                auth.renew_with(&refresh, Channel::Browser, None, held)
+                    .await
+            })
+        };
+        let first_waiter = waiter(auth.clone(), held.clone(), refresh.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while held.entered() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("exchange entered");
+        let second_waiter = waiter(auth.clone(), held.clone(), refresh.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(held.entered(), 1, "one grant exchange");
+        auth.revoke_family(&family);
+        held.release();
+        let (one, two) = tokio::join!(first_waiter, second_waiter);
+        assert!(one.expect("waiter 1").is_err(), "no session installed");
+        assert!(two.expect("waiter 2").is_err(), "no session installed");
+        assert_eq!(held.entered(), 1, "still one exchange");
+        assert!(auth.verify(&first.access_token, Channel::Browser).is_none());
+        assert!(!auth.family_active(&family));
+
+        // A replay after logout attempts no exchange and mints nothing.
+        let replay_fake = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-9"),
+        );
+        assert!(
+            auth.renew_with(&refresh, Channel::Browser, None, replay_fake.clone())
+                .await
+                .is_err(),
+            "replay refused"
+        );
+        assert_eq!(replay_fake.call_count(), 0, "no exchange for a dead family");
+    }
+
+    #[tokio::test]
+    async fn oidc_refresh_keeps_unrotated_grant_and_subject() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let auth = renew_auth(now);
+        let first = auth
+            .mint_oauth(
+                oauth_proof(
+                    "user-9",
+                    "nous",
+                    1_700_003_600,
+                    Some(UpstreamGrant::for_tests("nous", "nous-r-1")),
+                ),
+                Channel::Browser,
+            )
+            .expect("mint");
+        // A Nous local handle is capped at 24 h from mint.
+        assert_eq!(first.refresh_expires_at, 1_700_000_000 + 86400);
+
+        // Same subject, unrotated grant: renews with fresh tokens.
+        let fake = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-1"),
+        );
+        let renewed = auth
+            .renew_with(&first.refresh_token, Channel::Browser, None, fake.clone())
+            .await
+            .expect("renews");
+        assert_eq!(renewed.family, first.family);
+        assert_ne!(renewed.access_token, first.access_token);
+        assert_ne!(renewed.refresh_token, first.refresh_token);
+        assert_eq!(
+            renewed.expires_at,
+            1_700_000_000 + 3600,
+            "access capped at policy under provider exp"
+        );
+        assert_eq!(fake.call_count(), 1);
+
+        // The kept grant serves the next renewal too.
+        let again = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_010_800,
+            UpstreamGrant::for_tests("nous", "nous-r-1"),
+        );
+        let renewed2 = auth
+            .renew_with(
+                &renewed.refresh_token,
+                Channel::Browser,
+                None,
+                again.clone(),
+            )
+            .await
+            .expect("renews again");
+        assert!(
+            again.seen_grants() == vec![UpstreamGrant::for_tests("nous", "nous-r-1")],
+            "unrotated grant kept"
+        );
+        assert_eq!(renewed2.family, first.family);
+
+        // A changed subject rejects and drops the family.
+        let hostile = FakeRefresher::new(
+            oauth_identity("intruder", "nous"),
+            1_700_010_800,
+            UpstreamGrant::for_tests("nous", "nous-r-x"),
+        );
+        assert_eq!(
+            auth.renew_with(&renewed2.refresh_token, Channel::Browser, None, hostile)
+                .await
+                .map(|_| ()),
+            Err(AuthError::Invalid),
+            "changed identity refused"
+        );
+        assert!(
+            auth.verify(&renewed2.access_token, Channel::Browser)
+                .is_none()
+        );
+        assert!(!auth.family_active(&first.family));
+    }
+
+    #[tokio::test]
+    async fn oidc_refresh_without_grant_stays_local() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let auth = renew_auth(now);
+        let first = auth
+            .mint_oauth(
+                oauth_proof("user-9", "nous", 1_700_003_600, None),
+                Channel::Browser,
+            )
+            .expect("mint");
+        let fake = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-9"),
+        );
+        let renewed = auth
+            .renew_with(&first.refresh_token, Channel::Browser, None, fake.clone())
+            .await
+            .expect("local renew");
+        assert_eq!(fake.call_count(), 0, "no provider exchange");
+        assert_eq!(renewed.family, first.family);
+        assert_ne!(renewed.access_token, first.access_token);
+        assert_eq!(
+            renewed.refresh_expires_at, first.refresh_expires_at,
+            "family max never extends"
+        );
+        assert!(
+            auth.verify(&renewed.access_token, Channel::Browser)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_refresh_browser_linger_shares_native_replays_refuse() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let auth = renew_auth(now);
+        // Browser: a replay inside the linger window shares the
+        // identical grant without a second exchange.
+        let first = auth
+            .mint_oauth(
+                oauth_proof(
+                    "user-9",
+                    "nous",
+                    1_700_003_600,
+                    Some(UpstreamGrant::for_tests("nous", "nous-r-1")),
+                ),
+                Channel::Browser,
+            )
+            .expect("mint");
+        let fake = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-2"),
+        );
+        let renewed = auth
+            .renew_with(&first.refresh_token, Channel::Browser, None, fake.clone())
+            .await
+            .expect("renews");
+        assert!(
+            auth.is_oauth_refresh(&first.refresh_token, Channel::Browser),
+            "consumed refresh still routes"
+        );
+        let quiet = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-3"),
+        );
+        let replay = auth
+            .renew_with(&first.refresh_token, Channel::Browser, None, quiet.clone())
+            .await
+            .expect("linger shares");
+        assert_eq!(replay.access_token, renewed.access_token);
+        assert_eq!(replay.refresh_token, renewed.refresh_token);
+        assert_eq!(replay.family, renewed.family);
+        assert_eq!(quiet.call_count(), 0, "no second exchange");
+
+        // Native: a replay after the one rotation refuses.
+        let native = auth
+            .mint_oauth(
+                oauth_proof(
+                    "user-9",
+                    "nous",
+                    1_700_003_600,
+                    Some(UpstreamGrant::for_tests("nous", "nous-r-1")),
+                ),
+                Channel::Native,
+            )
+            .expect("mint native");
+        let native_fake = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-2"),
+        );
+        auth.renew_with(&native.refresh_token, Channel::Native, None, native_fake)
+            .await
+            .expect("native renews");
+        let replay_fake = FakeRefresher::new(
+            oauth_identity("user-9", "nous"),
+            1_700_007_200,
+            UpstreamGrant::for_tests("nous", "nous-r-3"),
+        );
+        assert_eq!(
+            auth.renew_with(
+                &native.refresh_token,
+                Channel::Native,
+                None,
+                replay_fake.clone()
+            )
+            .await
+            .map(|_| ()),
+            Err(AuthError::Invalid),
+            "native replay refused"
+        );
+        assert_eq!(replay_fake.call_count(), 0);
+    }
+
+    #[test]
+    fn oidc_refresh_routes_oauth_families() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let auth = renew_auth(now);
+        let basic = auth
+            .mint(oauth_identity("op", "basic"), Channel::Browser, None)
+            .expect("mint basic");
+        let oauth = auth
+            .mint_oauth(
+                oauth_proof(
+                    "user-9",
+                    "nous",
+                    1_700_003_600,
+                    Some(UpstreamGrant::for_tests("nous", "nous-r-1")),
+                ),
+                Channel::Browser,
+            )
+            .expect("mint oauth");
+        assert!(!auth.is_oauth_refresh(&basic.refresh_token, Channel::Browser));
+        assert!(auth.is_oauth_refresh(&oauth.refresh_token, Channel::Browser));
+        assert!(
+            !auth.is_oauth_refresh(&oauth.refresh_token, Channel::Native),
+            "channel pinned"
+        );
+        assert!(!auth.is_oauth_refresh("unknown-refresh", Channel::Browser));
     }
 
     fn test_auth_user(auth: &DashboardAuth, index: usize) {

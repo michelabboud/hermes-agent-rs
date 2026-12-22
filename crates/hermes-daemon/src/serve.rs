@@ -2435,15 +2435,10 @@ async fn serve_listening(
     binds.validate_loopback()?;
 
     // Dashboard auth resolves before ownership: invalid or
-    // incomplete configured auth refuses listening here. Only
-    // Basic and provisioned-token auth activate for now; OAuth
-    // stays refused until D7c wires its exchange.
+    // incomplete configured auth refuses listening here. Basic,
+    // provisioned-token, and OAuth auth all activate; the OAuth
+    // round trip and renewal ride the D7 exchange.
     let dashboard_auth = crate::dashboard_auth::load_dashboard_auth(&home)?;
-    if dashboard_auth.oauth().is_some() {
-        return Err(DaemonError::DashboardAuthConfig(
-            "dashboard OAuth login is not available yet",
-        ));
-    }
 
     // Ownership: refuse a second instance before binding. The
     // PID record itself publishes only once the routes are served

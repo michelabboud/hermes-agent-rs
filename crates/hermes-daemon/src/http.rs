@@ -36,6 +36,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any_service, get};
 use serde::Serialize;
 
+use crate::dashboard_auth::{Channel, DashboardAuth};
+use crate::dashboard_auth_routes::{GatedIdentity, VerifiedDashboard};
 use crate::state::RuntimeState;
 
 /// Shared axum state: the runtime state handle.
@@ -687,6 +689,108 @@ async fn dashboard_guard(
     ungated_dashboard_guard(&guard.http, request, next).await
 }
 
+/// Session cookie names for the renewal path, mirroring the
+/// routes' canonicals (which this module cannot import).
+const RENEW_ACCESS_COOKIE: &str = "hermes_session_at";
+const RENEW_REFRESH_COOKIE: &str = "hermes_session_rt";
+
+/// `Authorization: Bearer` presence, either scheme case. Mirrors
+/// the routes' bearer parse for the renew-path skip only: an
+/// explicit bearer ends the search in the standard gate.
+fn bearer_scheme_present(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let value = value.trim();
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+                .is_some_and(|token| !token.trim().is_empty())
+        })
+}
+
+/// First-wins session cookie values, mirroring the routes'
+/// parse. `None` when no usable Cookie header is present.
+fn renew_cookie_values(headers: &HeaderMap) -> Option<(Option<String>, Option<String>)> {
+    let mut access = None;
+    let mut refresh = None;
+    let mut seen = false;
+    for value in headers.get_all(axum::http::header::COOKIE) {
+        let text = value.to_str().ok()?;
+        seen = true;
+        for pair in text.split(';') {
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            match name.trim() {
+                RENEW_ACCESS_COOKIE if access.is_none() => {
+                    access = Some(val.trim().to_owned());
+                }
+                RENEW_REFRESH_COOKIE if refresh.is_none() => {
+                    refresh = Some(val.trim().to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    seen.then_some((access, refresh))
+}
+
+/// Renewal cookie twin of the routes' session cookie format.
+fn renew_session_cookie(name: &str, value: &str, max_age_secs: u64) -> String {
+    format!("{name}={value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={max_age_secs}")
+}
+
+/// OAuth browser-cookie renewal through the IdP: stale access
+/// plus a refresh routed to an OAuth family renews via
+/// `DashboardAuth::renew`. `None` means "not the OAuth cookie
+/// path" — the caller falls through to the standard gate.
+/// Public routes and assets return before this step, so renewal
+/// never runs for them.
+async fn browser_oauth_renewal(auth: &DashboardAuth, headers: &HeaderMap) -> Option<GatedIdentity> {
+    if bearer_scheme_present(headers) {
+        return None;
+    }
+    let (access, refresh) = renew_cookie_values(headers)?;
+    let refresh = refresh?;
+    if access.is_some_and(|token| auth.verify(&token, Channel::Browser).is_some()) {
+        return None;
+    }
+    if !auth.is_oauth_refresh(&refresh, Channel::Browser) {
+        return None;
+    }
+    match auth.renew(&refresh, Channel::Browser, None).await {
+        Ok(grant) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
+            Some(GatedIdentity::Verified(
+                VerifiedDashboard {
+                    identity: grant.identity.clone(),
+                    expires_at: grant.expires_at,
+                    family: Some(grant.family.clone()),
+                    channel: Some(Channel::Browser),
+                },
+                vec![
+                    renew_session_cookie(
+                        RENEW_ACCESS_COOKIE,
+                        &grant.access_token,
+                        grant.expires_at.saturating_sub(now),
+                    ),
+                    renew_session_cookie(
+                        RENEW_REFRESH_COOKIE,
+                        &grant.refresh_token,
+                        grant.refresh_expires_at.saturating_sub(now),
+                    ),
+                ],
+            ))
+        }
+        Err(_) => Some(GatedIdentity::Anonymous),
+    }
+}
+
 async fn ungated_dashboard_guard(state: &HttpState, request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
     let Some(host_authority) = headers
@@ -909,10 +1013,16 @@ async fn gated_dashboard_guard(guard: &GuardState, request: Request, next: Next)
         );
     }
 
-    // One verification: provisioned bearer, native ledger
-    // bearer, then browser cookies with rotation.
-    let identity =
-        crate::dashboard_auth_routes::verify_gated_request(auth, &headers, &guard.rotations);
+    // One verification: OAuth browser cookies renew through
+    // the IdP; everything else takes the standard gate
+    // (provisioned bearer, native ledger bearer, then browser
+    // cookies with rotation).
+    let identity = match browser_oauth_renewal(auth, &headers).await {
+        Some(identity) => identity,
+        None => {
+            crate::dashboard_auth_routes::verify_gated_request(auth, &headers, &guard.rotations)
+        }
+    };
 
     // Cookie writes require the exact Origin even when verified.
     if write && crate::dashboard_auth_routes::has_session_cookies(&headers) && !exact_origin {
@@ -1861,6 +1971,7 @@ mod tests {
     // ---- gated dashboard (D5) ----
 
     const GATED_BASIC_YAML: &str = "dashboard:\n  public_url: https://dash.example.com\n  basic_auth:\n    username: op\n    password: s3cret!\n";
+    const GATED_NOUS_YAML: &str = "dashboard:\n  public_url: https://dash.example.com\n  oauth:\n    client_id: agent:inst-7\n";
     const GATED_TOKEN: &str = "provisioned-bearer-token-0123456789abcdef";
     const GATED_HOST: &str = "dash.example.com";
     const GATED_ORIGIN: &str = "https://dash.example.com";
@@ -2412,6 +2523,87 @@ mod tests {
         assert!(
             first.body.contains("gateway_platforms"),
             "rotated identity attached: full status served"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_guard_renews_oauth_cookies_through_renew() {
+        use crate::dashboard_auth::{Channel, Identity};
+        use crate::dashboard_auth_oidc::LoginProof;
+
+        let (_dir, state) = gated_state(GATED_NOUS_YAML);
+        let base = serve_on_ephemeral(dashboard_router(state.clone())).await;
+        let addr = base.strip_prefix("http://").expect("base authority");
+
+        // No-grant OAuth family: renewal stays local, no IdP traffic.
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let grant = state
+            .dashboard_auth()
+            .mint_oauth(
+                LoginProof {
+                    identity: Identity {
+                        user_id: "oidc-user".to_owned(),
+                        email: String::new(),
+                        display_name: String::new(),
+                        org_id: String::new(),
+                        provider: "nous".to_owned(),
+                    },
+                    expiry: epoch + 3600,
+                    upstream: None,
+                },
+                Channel::Browser,
+            )
+            .expect("mint");
+        // Expire the presented access out of band: stale access
+        // plus a live refresh reaches the renewal path.
+        let rotated = state
+            .dashboard_auth()
+            .rotate(&grant.refresh_token, Channel::Browser, None)
+            .expect("out-of-band rotation");
+        let cookies = format!(
+            "hermes_session_at={}; hermes_session_rt={}",
+            grant.access_token, rotated.refresh_token
+        );
+        let response = raw_exchange(
+            addr,
+            &raw_request(
+                "GET",
+                "/api/status",
+                GATED_HOST,
+                &[("Cookie", &cookies)],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        let set = response.header("set-cookie");
+        assert_eq!(set.len(), 2);
+        for cookie in &set {
+            assert!(!cookie.contains("Max-Age=0"), "never cleared: {cookie}");
+        }
+        assert!(
+            response.body.contains("gateway_platforms"),
+            "rotated identity attached"
+        );
+        let fresh_access = set
+            .iter()
+            .find(|cookie| cookie.starts_with("hermes_session_at="))
+            .expect("access cookie")
+            .split(';')
+            .next()
+            .expect("pair")
+            .strip_prefix("hermes_session_at=")
+            .expect("value")
+            .to_owned();
+        assert!(
+            state
+                .dashboard_auth()
+                .verify(&fresh_access, Channel::Browser)
+                .is_some(),
+            "renewed pair verifies"
         );
     }
 
