@@ -12446,6 +12446,7 @@ fn cli_tool_groups(definitions: &[serde_json::Value]) -> Vec<(String, Vec<String
             "todo_list" => "todo",
             "delegate_task" => "delegation",
             "execute_code" => "code_execution",
+            "text_to_speech" => "tts",
             _ => "other",
         };
         groups
@@ -30274,6 +30275,41 @@ mod tests {
                 .expect("attempts")
                 .is_empty(),
             "blocked manual run must not claim"
+        );
+    }
+
+    #[test]
+    fn cli_registry_lists_speech_and_groups_it_under_tts() {
+        // Plan 07 S13: the CLI wrapper builds on the shared core
+        // builder, so `text_to_speech` lists there with the
+        // ElevenLabs schema; the TUI banner groups it under `tts`.
+        use hermes_contracts::ToolRegistry as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(home.join("config.yaml"), "tts:\n  provider: elevenlabs\n")
+            .expect("write config");
+        let store = Arc::new(StoreHolder::open_own_db(&home.join("state.db")).expect("store"));
+        let registry = cli_tool_registry_with_runner(
+            &[],
+            home,
+            store,
+            "speech-test-session",
+            None,
+            None,
+            None,
+        )
+        .expect("registry");
+        let spec = registry
+            .describe("text_to_speech")
+            .expect("text_to_speech listed through the CLI wrapper");
+        assert!(
+            spec.parameters["properties"].get("find_voices").is_some(),
+            "ElevenLabs schema advertises find_voices: {spec:?}"
+        );
+        let definitions = vec![serde_json::json!({"function": {"name": "text_to_speech"}})];
+        assert_eq!(
+            cli_tool_groups(&definitions),
+            vec![("tts".to_owned(), vec!["text_to_speech".to_owned()])]
         );
     }
 

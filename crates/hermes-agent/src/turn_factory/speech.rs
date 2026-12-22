@@ -60,7 +60,9 @@ use hermes_media::tts_cloud::{MistralTts, XaiTts, XaiTtsOptions};
 use hermes_media::tts_elevenlabs::ElevenLabsTts;
 use hermes_media::tts_gemini::{GeminiTts, compose_gemini_prompt};
 use hermes_media::tts_minimax::{MiniMaxTts, MiniMaxTtsOptions};
-use serde_json::Value;
+use hermes_tools::handler_fn;
+use hermes_tools::text_to_speech::{TtsEngine, TtsResolveFuture};
+use serde_json::{Value, json};
 
 use super::{ProfileSecrets, secret_nonempty};
 
@@ -804,6 +806,127 @@ pub async fn resolve_tts(
         // is not. Any other name may be an operator command provider.
         _ => resolve_command_tts(&name, config, global),
     }
+}
+
+/// `text_to_speech` tool configuration for one turn profile (plan 07
+/// S13). Captures the owned profile home, merged config, secrets
+/// snapshot, and HTTP transport; nothing is read from files, the
+/// process environment, or the network here. The synthesis engine
+/// resolves lazily through [`resolve_tts`] on first dispatch (after
+/// the tool handler's local validation), mapped field-for-field
+/// from [`ResolvedTts`] into the tool crate's engine shape. The
+/// audio root is `media_roots(home).0.join("audio")` (the profile
+/// `cache/audio` directory); `platform` comes from the caller only
+/// (the shared core builder passes `default`; chat composition
+/// supplies its own platform through S14a). The ElevenLabs
+/// `find_voices` callback is bound only when the configured
+/// provider is ElevenLabs, and resolves the same route and key at
+/// call time. A missing provider key or route surfaces as a typed
+/// error on invocation, never at registration.
+pub fn tts_tool_config(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    transport: Arc<dyn HttpTransport>,
+    platform: &str,
+) -> hermes_tools::text_to_speech::TtsToolConfig {
+    let audio_root = super::media_roots(home).0.join("audio");
+    let provider_name = SpeechConfig::new(config)
+        .tts_provider()
+        .trim()
+        .to_ascii_lowercase();
+    let elevenlabs = provider_name == "elevenlabs";
+    let tts_section = config
+        .get("tts")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let resolve_home = home.to_path_buf();
+    let resolve_config = config.clone();
+    let resolve_secrets = secrets.cloned();
+    let resolve_transport = transport.clone();
+    let resolve: Arc<dyn Fn() -> TtsResolveFuture + Send + Sync> = Arc::new(move || {
+        let home = resolve_home.clone();
+        let config = resolve_config.clone();
+        let secrets = resolve_secrets.clone();
+        let transport = resolve_transport.clone();
+        Box::pin(async move {
+            let resolved = resolve_tts(&home, &config, secrets.as_ref(), transport).await?;
+            Ok(TtsEngine {
+                provider: resolved.provider,
+                speed: resolved.speed,
+                wants_native_opus: resolved.wants_native_opus,
+                voice_opt_in: resolved.voice_opt_in,
+                prompt_overhead: resolved.prompt_overhead,
+                preferred_format: resolved.preferred_format,
+            })
+        })
+    });
+    let find_voices = if elevenlabs {
+        Some(elevenlabs_find_voices_handler(config, secrets, transport))
+    } else {
+        None
+    };
+    hermes_tools::text_to_speech::TtsToolConfig {
+        audio_root,
+        platform: platform.to_owned(),
+        tts: tts_section,
+        elevenlabs,
+        resolve,
+        find_voices,
+    }
+}
+
+/// The ElevenLabs `find_voices` search callback (plan 07 S03b),
+/// bound only for the ElevenLabs provider (plan 07 S13). Each call
+/// re-resolves the ElevenLabs TTS route and profile key through
+/// [`resolve_speech_route`] — the same route synthesis uses — so a
+/// missing key names the setting and never reaches the wire. The
+/// configured `tts.elevenlabs.voice_id` rides along as the reported
+/// configured voice. Errors are success-false payloads; neither
+/// the key nor the base URL appears in them.
+fn elevenlabs_find_voices_handler(
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    transport: Arc<dyn HttpTransport>,
+) -> hermes_tools::ToolHandler {
+    let config = config.clone();
+    let secrets = secrets.cloned();
+    handler_fn(move |find: Value| {
+        let config = config.clone();
+        let secrets = secrets.clone();
+        let transport = transport.clone();
+        async move {
+            let failure = |message: String| Err(json!({"success": false, "error": message}));
+            let route = match resolve_speech_route(
+                SpeechKind::Tts,
+                "elevenlabs",
+                &config,
+                secrets.as_ref(),
+            ) {
+                Ok(route) => route,
+                Err(message) => return failure(message),
+            };
+            let section = SpeechConfig::new(&config).section("tts", "elevenlabs");
+            let configured_voice =
+                match config_string(section, "tts", "elevenlabs", "voice_id", secrets.as_ref()) {
+                    Ok(voice) => voice.filter(|voice| !voice.trim().is_empty()),
+                    Err(message) => return failure(message),
+                };
+            let found = hermes_media::elevenlabs_voices::search_voices(
+                transport.as_ref(),
+                &route.base_url,
+                route.key.as_deref().unwrap_or_default(),
+                configured_voice.as_deref(),
+                &find,
+            )
+            .await;
+            match found {
+                Ok(payload) => Ok(payload),
+                Err(error) => failure(error.to_string()),
+            }
+        }
+    })
 }
 
 /// Resolve the local Piper engine (plan 07 S17) from `tts.piper`:
@@ -1826,7 +1949,7 @@ mod tests {
     use super::{
         NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedStt, ResolvedTts, SpeechKind,
         SpeechRoute, deepinfra_speech_model, deepinfra_speech_model_within, no_deepinfra_model,
-        resolve_speech_route, resolve_stt, resolve_tts,
+        resolve_speech_route, resolve_stt, resolve_tts, tts_tool_config,
     };
 
     /// One injected profile snapshot; nothing here reads the process env.
@@ -2529,6 +2652,79 @@ mod tests {
         if let Err(e) = std::fs::write(path, bytes) {
             panic!("write {}: {e}", path.display());
         }
+    }
+
+    #[tokio::test]
+    async fn tts_config_resolves_in_the_turn_profile() {
+        // Plan 07 S13: `tts_tool_config` captures each turn's own
+        // home/config/secrets/transport. Two profiles resolve through
+        // disjoint `cache/audio` roots, and each synthesis carries
+        // only its own profile's key. Building either config makes
+        // no HTTP call.
+        let home_a = tempdir();
+        let home_b = tempdir();
+        let config = json!({"tts": {"provider": "elevenlabs"}});
+        let alpha = profile(&[("ELEVENLABS_API_KEY", "alpha-elevenlabs-key")]);
+        let beta = profile(&[("ELEVENLABS_API_KEY", "beta-elevenlabs-key")]);
+        let transport_a = Arc::new(CatalogTransport::answering(vec![audio_response()]));
+        let transport_b = Arc::new(CatalogTransport::answering(vec![audio_response()]));
+        let shared_a: Arc<dyn HttpTransport> = transport_a.clone();
+        let shared_b: Arc<dyn HttpTransport> = transport_b.clone();
+        let cfg_a = tts_tool_config(home_a.path(), &config, Some(&alpha), shared_a, "cli");
+        let cfg_b = tts_tool_config(home_b.path(), &config, Some(&beta), shared_b, "cli");
+
+        let root_a = std::fs::canonicalize(home_a.path())
+            .expect("canonical a")
+            .join("cache")
+            .join("audio");
+        let root_b = std::fs::canonicalize(home_b.path())
+            .expect("canonical b")
+            .join("cache")
+            .join("audio");
+        assert_eq!(cfg_a.audio_root, root_a);
+        assert_eq!(cfg_b.audio_root, root_b);
+        assert_ne!(cfg_a.audio_root, cfg_b.audio_root);
+        assert_eq!(cfg_a.platform, "cli");
+        assert_eq!(cfg_b.platform, "cli");
+        assert!(cfg_a.elevenlabs && cfg_b.elevenlabs);
+        assert!(cfg_a.find_voices.is_some() && cfg_b.find_voices.is_some());
+        assert!(transport_a.captured().is_empty(), "no HTTP at config build");
+        assert!(transport_b.captured().is_empty(), "no HTTP at config build");
+
+        let xi_key = |req: &HttpRequest| -> Vec<String> {
+            req.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("xi-api-key"))
+                .map(|(_, value)| value.clone())
+                .collect()
+        };
+        let engine_a = (cfg_a.resolve)().await.expect("alpha engine resolves");
+        assert_eq!(engine_a.provider.name(), "elevenlabs");
+        assert!(engine_a.wants_native_opus && engine_a.voice_opt_in);
+        assert!(
+            transport_a.captured().is_empty(),
+            "resolve is lazy, no HTTP"
+        );
+        engine_a
+            .provider
+            .synthesize(&TtsRequest::new("Hello from alpha"))
+            .await
+            .expect("alpha synthesizes");
+        let captured_a = transport_a.captured();
+        assert_eq!(captured_a.len(), 1, "one alpha synthesis request");
+        assert_eq!(xi_key(&captured_a[0].0), vec!["alpha-elevenlabs-key"]);
+        assert!(transport_b.captured().is_empty(), "beta untouched by alpha");
+
+        let engine_b = (cfg_b.resolve)().await.expect("beta engine resolves");
+        engine_b
+            .provider
+            .synthesize(&TtsRequest::new("Hello from beta"))
+            .await
+            .expect("beta synthesizes");
+        let captured_b = transport_b.captured();
+        assert_eq!(captured_b.len(), 1, "one beta synthesis request");
+        assert_eq!(xi_key(&captured_b[0].0), vec!["beta-elevenlabs-key"]);
+        assert_eq!(transport_a.captured().len(), 1, "alpha untouched by beta");
     }
 
     #[tokio::test]

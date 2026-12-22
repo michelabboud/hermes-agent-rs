@@ -7090,6 +7090,25 @@ fn build_core_tool_registry_with_grant(
     registry
         .register_xai_video_extend(video_config)
         .map_err(|e| e.to_string())?;
+    // `text_to_speech` (plan 07 S13) registers unconditionally like
+    // image/video: the schema follows the configured provider
+    // (ElevenLabs advertises `find_voices`), and a missing provider
+    // config or key yields a typed error on invocation from the
+    // lazy resolver, never at registration. The shared builder
+    // passes the `default` delivery platform; chat composition
+    // supplies its platform through plan 07 S14a (see
+    // `speech::tts_tool_config`).
+    let stage2_fallback = serde_json::Value::Null;
+    let stage2_ref = stage2_config.as_ref().unwrap_or(&stage2_fallback);
+    registry
+        .register_text_to_speech(speech::tts_tool_config(
+            profile_home,
+            stage2_ref,
+            secrets,
+            http_transport.clone(),
+            "default",
+        ))
+        .map_err(|e| e.to_string())?;
     let browser_config = browser_exec_config(stage2_config.as_ref(), secrets);
     registry
         .register_browser_exec(browser_config.clone())
@@ -10507,6 +10526,54 @@ mod tests {
         assert!(names.contains(&"skills_list".to_owned()), "{names:?}");
         assert!(names.contains(&"skill_manage".to_owned()), "{names:?}");
         assert!(!names.is_empty());
+    }
+
+    #[test]
+    fn core_registry_registers_scoped_speech_schema() {
+        // Plan 07 S13: with ElevenLabs configured and a profile key
+        // present, the core registry lists `text_to_speech` with the
+        // ElevenLabs `find_voices` schema. Registration alone must
+        // not dispatch (no I/O before dispatch); the lazy resolver
+        // and its no-I/O-before-dispatch property are proven in the
+        // speech tests (`tts_config_resolves_in_the_turn_profile`).
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tts:\n  provider: elevenlabs\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            dir.path().join(".env"),
+            "ELEVENLABS_API_KEY=fake-elevenlabs-key\n",
+        )
+        .expect("write env");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, dir.path(), None);
+        let registry = build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
+            &[],
+            dir.path(),
+            Some(&secrets),
+            None,
+            None,
+            None,
+        )
+        .expect("registry builds");
+        let spec = registry
+            .list()
+            .into_iter()
+            .find(|spec| spec.name == "text_to_speech")
+            .expect("core registry registers text_to_speech");
+        assert!(
+            spec.parameters["properties"].get("find_voices").is_some(),
+            "ElevenLabs schema advertises find_voices: {spec:?}"
+        );
+        assert_eq!(spec.parameters["required"], serde_json::json!([]));
+        // The profile key never reaches the registered definition.
+        let rendered = serde_json::to_string(&spec.parameters).expect("spec renders");
+        assert!(
+            !rendered.contains("fake-elevenlabs-key"),
+            "profile key must not appear in the tool definition"
+        );
     }
 
     #[tokio::test]
