@@ -3,6 +3,11 @@
 //! `hermes-gateway`, never redefined here), with ordered admission.
 //!
 //! Model:
+//! - **Recovery** comes first: [`InboundHandler::recover`] runs in its own
+//!   task and hands over the Work a previous process left, and no adapter
+//!   is polled before it returned. That Work counts like the Work of an
+//!   event and never takes a slot reserved for control events; what does
+//!   not fit waits for a free slot.
 //! - **One receive loop per adapter**, owned in a `JoinSet`. Each loop
 //!   polls `next_event`, bounded by `config.poll_timeout` (a timeout is
 //!   a counted non-event: the platform is still open). It hands one
@@ -49,9 +54,9 @@
 //! Caveat: `next_event` must be cancel safe (adapter contract): a
 //! timed-out or shutdown-cancelled poll drops that future.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -99,6 +104,22 @@ pub trait InboundHandler: Send + Sync + 'static {
     async fn accept(self: Arc<Self>, event: Event) -> Result<Option<Work>, &'static str> {
         Ok(Some(Box::pin(async move { self.handle(event.msg).await })))
     }
+
+    /// The Work a previous process left behind. Called once, before any
+    /// adapter is polled. It returns only when what was left is safe to
+    /// build on, so it may try again for as long as that takes; a shutdown
+    /// drops it. Default: nothing was left.
+    async fn recover(self: Arc<Self>) -> Vec<Work> {
+        Vec::new()
+    }
+
+    /// Work a refused acceptance made necessary without accepting
+    /// anything, such as draining the backlog the event did not fit
+    /// behind. Called after each refusal; what it returns is not returned
+    /// again. Default: none.
+    fn owed(self: Arc<Self>) -> Vec<Work> {
+        Vec::new()
+    }
 }
 
 /// Tunables for the supervision loop.
@@ -142,8 +163,8 @@ impl Default for SupervisorConfig {
 pub struct DrainReport {
     /// Events taken from adapters (accepted or not).
     pub received: usize,
-    /// Inputs finished cleanly: Work that completed, plus inputs whose
-    /// acceptance returned no Work.
+    /// Inputs finished cleanly: Work that completed, recovered Work
+    /// included, plus inputs whose acceptance returned no Work.
     pub completed: usize,
     /// Work or acceptance tasks that panicked.
     pub handler_failures: usize,
@@ -241,7 +262,38 @@ impl Supervisor {
             Arc::clone(&state),
             inbound_rx,
         );
-        if !stopping_at_start {
+        let mut tick = tokio::time::interval(config.tick);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut ticks: u64 = 0;
+
+        // Nothing new is received before what was left is in hand.
+        let mut stopping = stopping_at_start;
+        if !stopping {
+            let mut recovery = tokio::spawn(Arc::clone(&admission.handler).recover());
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            // It leaves nothing half done: what it did not
+                            // hand over is found again at the next start.
+                            recovery.abort();
+                            stopping = true;
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        ticks += 1;
+                        watchdog_tick();
+                    }
+                    outcome = &mut recovery => {
+                        admission.take_recovered(outcome);
+                        break;
+                    }
+                }
+            }
+        }
+        if !stopping {
             for (index, adapter) in adapters.iter().enumerate() {
                 let receiver = Receiver {
                     index,
@@ -260,17 +312,14 @@ impl Supervisor {
         }
         drop(inbound_tx);
 
-        let mut ticks: u64 = 0;
         let mut notify_pass: Option<JoinHandle<Option<HomeDeliveryReport>>> = None;
         // The first pass waits one poll window so every receive loop
         // can report an adapter that closed at once before it is used.
         let mut next_notify = Instant::now() + config.poll_timeout;
         let mut last_deferred: usize = 0;
-        let mut tick = tokio::time::interval(config.tick);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut inbound_open = !stopping_at_start;
+        let mut inbound_open = !stopping;
 
-        if !stopping_at_start {
+        if !stopping {
             loop {
                 tokio::select! {
                     biased;
@@ -281,12 +330,7 @@ impl Supervisor {
                     }
                     _ = tick.tick() => {
                         ticks += 1;
-                        #[cfg(all(target_os = "linux", feature = "systemd"))]
-                        {
-                            // Best-effort: a notify transport failure must
-                            // never kill the supervision loop.
-                            let _ = crate::systemd::notify_watchdog_tick();
-                        }
+                        watchdog_tick();
                         if let Some(interval) = config.kanban_notify_interval {
                             if notify_pass.as_ref().is_some_and(JoinHandle::is_finished)
                                 && let Some(handle) = notify_pass.take()
@@ -320,6 +364,7 @@ impl Supervisor {
                     finished = admission.work.join_next(), if !admission.work.is_empty() => {
                         if let Some(outcome) = finished {
                             admission.note_work_exit(outcome);
+                            admission.start_held();
                         }
                     }
                     joined = admission.receivers.join_next_with_id(), if !admission.receivers.is_empty() => {
@@ -409,6 +454,13 @@ impl Supervisor {
     }
 }
 
+/// Tell the service manager that the loop is alive. Best-effort: a notify
+/// transport failure must never kill the supervision loop.
+fn watchdog_tick() {
+    #[cfg(all(target_os = "linux", feature = "systemd"))]
+    let _ = crate::systemd::notify_watchdog_tick();
+}
+
 /// Counters the receive loops update directly.
 #[derive(Default)]
 struct ReceiveCounters {
@@ -482,6 +534,10 @@ struct Admission {
     closed_platforms: Vec<String>,
     pending: Option<PendingAccept>,
     work: JoinSet<()>,
+    /// Recovered or owed Work that waits for a slot. Never locked: the
+    /// mutex only lets `&Admission` be held across an await, which Work
+    /// alone, not being `Sync`, would forbid.
+    held: Mutex<VecDeque<Work>>,
     completed: usize,
     handler_failures: usize,
     /// A capacity refusal was logged and no event was admitted since.
@@ -510,6 +566,7 @@ impl Admission {
             closed_platforms: Vec::new(),
             pending: None,
             work: JoinSet::new(),
+            held: Mutex::default(),
             completed: 0,
             handler_failures: 0,
             backpressure_logged: false,
@@ -518,6 +575,48 @@ impl Admission {
 
     fn platform(&self, index: usize) -> &str {
         self.adapters[index].platform()
+    }
+
+    /// How much Work that is not for a control event may run.
+    fn ordinary_limit(&self) -> usize {
+        let config = &self.config;
+        config.work_cap.saturating_sub(config.control_reserve)
+    }
+
+    /// Take over what [`InboundHandler::recover`] found.
+    fn take_recovered(&mut self, outcome: Result<Vec<Work>, JoinError>) {
+        match outcome {
+            Ok(work) => self.hold(work),
+            Err(_panicked) => {
+                self.handler_failures += 1;
+                self.state.note_handler_failure();
+                eprintln!(
+                    "hermes-agent gateway: recovery panicked; what a previous process left is \
+                     not resumed"
+                );
+            }
+        }
+    }
+
+    /// Run Work no event of this process brought, as slots allow.
+    fn hold(&mut self, work: Vec<Work>) {
+        self.held_mut().extend(work);
+        self.start_held();
+    }
+
+    fn held_mut(&mut self) -> &mut VecDeque<Work> {
+        self.held.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start_held(&mut self) {
+        while self.work.len() < self.ordinary_limit() {
+            let Some(work) = self.held_mut().pop_front() else {
+                return;
+            };
+            // Balanced by `note_work_exit`, like an event's.
+            self.state.note_received();
+            self.work.spawn(work);
+        }
     }
 
     fn open_adapters(&self) -> Vec<Arc<dyn PlatformAdapter>> {
@@ -564,7 +663,7 @@ impl Admission {
         let limit = if is_control(&event) {
             cap
         } else {
-            cap.saturating_sub(self.config.control_reserve)
+            self.ordinary_limit()
         };
         if self.work.len() >= limit {
             if !self.backpressure_logged {
@@ -620,6 +719,8 @@ impl Admission {
                     self.platform(index)
                 );
                 self.refuse(index, &event_id, done).await;
+                let owed = Arc::clone(&self.handler).owed();
+                self.hold(owed);
             }
             Err(join_error) => {
                 if join_error.is_panic() {
@@ -699,6 +800,7 @@ impl Admission {
         while let Some(outcome) = self.work.try_join_next() {
             self.note_work_exit(outcome);
         }
+        self.start_held();
     }
 
     /// Shutdown step: settle every event still waiting unaccepted
@@ -1892,5 +1994,188 @@ mod tests {
         assert_eq!(report.received, 2);
         assert_eq!(state.rejected(), 2);
         assert_eq!(state.inflight(), 0);
+    }
+
+    /// Has Work from before this process, and some after each refusal.
+    struct RecoveringHandler {
+        inner: AcceptingHandler,
+        work: Mutex<Vec<Work>>,
+        owed: Mutex<Vec<Work>>,
+        panics: bool,
+        never_ends: bool,
+    }
+
+    impl RecoveringHandler {
+        fn new(log: &OrderLog) -> Self {
+            Self {
+                inner: AcceptingHandler::new(log),
+                work: Mutex::default(),
+                owed: Mutex::default(),
+                panics: false,
+                never_ends: false,
+            }
+        }
+
+        fn note(&self, what: &str) {
+            let log = &self.inner.inner.log;
+            log.lock().expect("order lock").push(what.to_owned());
+        }
+    }
+
+    #[async_trait]
+    impl InboundHandler for RecoveringHandler {
+        async fn handle(&self, msg: InboundMessage) {
+            self.inner.handle(msg).await;
+        }
+
+        async fn accept(
+            self: Arc<Self>,
+            event: hermes_gateway::Event,
+        ) -> Result<Option<Work>, &'static str> {
+            self.note(&format!("accept:{}", event.msg.text));
+            if self.inner.refuse_on.as_deref() == Some(event.msg.text.as_str()) {
+                return Err("refused by test");
+            }
+            Ok(None)
+        }
+
+        async fn recover(self: Arc<Self>) -> Vec<Work> {
+            // Long enough for an adapter that is polled too early.
+            tokio::time::sleep(StdDuration::from_millis(50)).await;
+            assert!(!self.panics, "recovery boom");
+            if self.never_ends {
+                std::future::pending::<()>().await;
+            }
+            self.note("recovered");
+            std::mem::take(&mut self.work.lock().expect("work lock"))
+        }
+
+        fn owed(self: Arc<Self>) -> Vec<Work> {
+            std::mem::take(&mut self.owed.lock().expect("owed lock"))
+        }
+    }
+
+    fn recovering(
+        handler: RecoveringHandler,
+        log: &OrderLog,
+        config: SupervisorConfig,
+    ) -> (
+        Arc<RuntimeState>,
+        ShutdownSender,
+        tokio::task::JoinHandle<DrainReport>,
+    ) {
+        let message = inbound_id("fake", "new", "m1");
+        let adapter = FakeAdapter::new(
+            "fake",
+            vec![message],
+            EmptyBehavior::Pending,
+            Arc::clone(log),
+        )
+        .with_settle_log(Arc::clone(log));
+        let state = Arc::new(RuntimeState::new(
+            790,
+            PathBuf::from("/tmp/hermes-sup-test"),
+        ));
+        let (stop, shutdown) = shutdown_pair();
+        let supervisor =
+            Supervisor::shared(vec![shared_adapter(adapter)], Arc::new(handler), config);
+        let run = tokio::spawn(supervisor.run(Arc::clone(&state), shutdown));
+        (state, stop, run)
+    }
+
+    #[tokio::test]
+    async fn recovery_comes_before_the_first_poll_and_its_work_is_tracked() {
+        let log = order_log();
+        let running = Arc::new(tokio::sync::Semaphore::new(0));
+        let handler = RecoveringHandler::new(&log);
+        for _ in 0..3 {
+            let running = Arc::clone(&running);
+            let work: Work = Box::pin(async move {
+                running.acquire().await.expect("open").forget();
+            });
+            handler.work.lock().unwrap().push(work);
+        }
+        // One slot is for ordinary Work, one for controls.
+        let config = SupervisorConfig {
+            work_cap: 2,
+            control_reserve: 1,
+            ..test_config()
+        };
+        let (state, stop, run) = recovering(handler, &log, config);
+        wait_until(|| !entries(&log).is_empty(), "recovery").await;
+        assert_eq!(entries(&log)[0], "recovered");
+        wait_until(|| state.inflight() == 1, "recovered work").await;
+        // Nothing is left for an ordinary event; it can come again.
+        let refused = || entries(&log).contains(&"settled:m1:false".to_owned());
+        wait_until(refused, "the event").await;
+        running.add_permits(3);
+        wait_until(
+            || state.inflight() == 0 && state.completed() == 3,
+            "the rest",
+        )
+        .await;
+        let _ = stop.send(true);
+        let report = run.await.expect("supervisor finished");
+        assert!(report.drained_clean, "{report:?}");
+        assert_eq!(report.completed, 3, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_recovery_is_counted_and_the_gateway_starts() {
+        let log = order_log();
+        let handler = RecoveringHandler {
+            panics: true,
+            ..RecoveringHandler::new(&log)
+        };
+        let (state, stop, run) = recovering(handler, &log, test_config());
+        wait_until(
+            || entries(&log).contains(&"accept:new".to_owned()),
+            "the event",
+        )
+        .await;
+        let _ = stop.send(true);
+        let report = run.await.expect("supervisor finished");
+        assert_eq!((report.handler_failures, state.handler_failures()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_ends_a_recovery_that_does_not() {
+        let log = order_log();
+        let handler = RecoveringHandler {
+            never_ends: true,
+            ..RecoveringHandler::new(&log)
+        };
+        let (_state, stop, run) = recovering(handler, &log, test_config());
+        tokio::time::sleep(StdDuration::from_millis(80)).await;
+        let _ = stop.send(true);
+        let report = tokio::time::timeout(StdDuration::from_secs(5), run).await;
+        let report = report.expect("it ends").expect("supervisor finished");
+        assert_eq!(report.received, 0, "nothing was polled");
+        assert!(
+            !entries(&log)
+                .iter()
+                .any(|entry| entry.starts_with("accept:"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_runs_the_work_it_owes() {
+        let log = order_log();
+        let mut handler = RecoveringHandler::new(&log);
+        handler.inner.refuse_on = Some("new".to_owned());
+        let done = Arc::clone(&log);
+        let work: Work = Box::pin(async move { done.lock().unwrap().push("owed".to_owned()) });
+        handler.owed.lock().unwrap().push(work);
+        let (state, stop, run) = recovering(handler, &log, test_config());
+        wait_until(
+            || entries(&log).contains(&"owed".to_owned()),
+            "the owed work",
+        )
+        .await;
+        wait_until(|| state.inflight() == 0, "its end").await;
+        let _ = stop.send(true);
+        let report = run.await.expect("supervisor finished");
+        assert!(entries(&log).contains(&"settled:m1:false".to_owned()));
+        assert_eq!((report.completed, state.rejected()), (1, 1), "{report:?}");
     }
 }
