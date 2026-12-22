@@ -26,9 +26,19 @@
 //! scratch directory, expanding `{input_path}`-style placeholders inside
 //! argv items only. Output must be non-empty, at most 16 MiB, and sniff
 //! (S11) as the declared container.
+//!
+//! [`CommandStt`] (plan 07 S18a) runs an operator-configured argv
+//! program over a privately staged copy of the upload — optionally
+//! normalized to 16 kHz mono AAC/M4A through the S06 converter first,
+//! with any normalization failure fatal before the command runs —
+//! expanding `{input_path}`-style placeholders inside argv items only,
+//! never injecting the caller's prompt. The trimmed output file (BOM
+//! stripped, at most 1 MiB) wins, then trimmed stdout; JSON/SRT/VTT
+//! formats return their text verbatim as the transcript.
 
 use crate::error::{MediaError, Result};
-use crate::ffmpeg::validate_argv_path;
+use crate::ffmpeg::{Ffmpeg, STT_M4A_ENCODE_ARGS, validate_argv_path};
+use crate::stt::{AudioUpload, SttOptions, SttProvider, Transcript};
 use crate::tts::{TtsProvider, TtsRequest, TtsResult, clamp_speed, normalize_format};
 use crate::tts_delivery::{AudioContainer, sniff_audio};
 use std::ffi::OsString;
@@ -575,6 +585,25 @@ fn expand_template_arg(arg: &str, values: &[(&str, &str)]) -> Result<String> {
     Ok(out)
 }
 
+/// Validate extra environment entries for a speech command: keys must
+/// be non-empty without `=` or NUL, values must not contain NUL.
+fn validate_command_env(env: &[(OsString, OsString)]) -> Result<()> {
+    for (key, value) in env {
+        let key_text = key.to_string_lossy();
+        if key_text.is_empty() || key_text.contains('=') || key_text.contains('\0') {
+            return Err(MediaError::InvalidArgument(
+                "speech command env keys must be non-empty without '=' or NUL".into(),
+            ));
+        }
+        if value.to_string_lossy().contains('\0') {
+            return Err(MediaError::InvalidArgument(
+                "speech command env values must not contain NUL".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Options for [`CommandTts`] (plan 07 S17). `Default` is MP3, a 120 s
 /// deadline, no voice/model/speed pin and no extra environment.
 #[derive(Debug, Clone, PartialEq)]
@@ -653,19 +682,7 @@ impl CommandTts {
                 "speech command timeout must be positive".into(),
             ));
         }
-        for (key, value) in &options.env {
-            let key_text = key.to_string_lossy();
-            if key_text.is_empty() || key_text.contains('=') || key_text.contains('\0') {
-                return Err(MediaError::InvalidArgument(
-                    "speech command env keys must be non-empty without '=' or NUL".into(),
-                ));
-            }
-            if value.to_string_lossy().contains('\0') {
-                return Err(MediaError::InvalidArgument(
-                    "speech command env values must not contain NUL".into(),
-                ));
-            }
-        }
+        validate_command_env(&options.env)?;
         Ok(Self {
             name,
             program: PathBuf::from(program),
@@ -846,6 +863,398 @@ impl TtsProvider for CommandTts {
         Ok(TtsResult {
             audio,
             format: self.format.clone(),
+            provider: self.name.clone(),
+            model,
+        })
+    }
+}
+
+/// Default declared format for a command STT provider (plan 07 S18a).
+pub const DEFAULT_COMMAND_STT_FORMAT: &str = "txt";
+/// Default command STT deadline (300 s, plan 07 S18a).
+pub const COMMAND_STT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default command STT language when neither a request override nor a
+/// configured language is present (`en`, plan 07 S18a).
+pub const DEFAULT_COMMAND_STT_LANGUAGE: &str = "en";
+/// Formats a command STT provider may declare (plan 07 S18a).
+pub const COMMAND_STT_FORMATS: [&str; 4] = ["txt", "json", "srt", "vtt"];
+/// Largest staged command STT output file accepted (1 MiB, plan 07 S18a).
+pub const COMMAND_STT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Placeholder names expanded inside command STT argv items (plan 07 S18a).
+const COMMAND_STT_PLACEHOLDERS: [&str; 6] = [
+    "input_path",
+    "output_path",
+    "output_dir",
+    "format",
+    "language",
+    "model",
+];
+
+/// Validate/normalize a declared command STT format (case-insensitive).
+pub fn normalize_command_stt_format(format: &str) -> Result<String> {
+    let normalized = format.trim().to_ascii_lowercase();
+    if COMMAND_STT_FORMATS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(MediaError::InvalidArgument(format!(
+            "invalid command STT format {format:?}; valid: {}",
+            COMMAND_STT_FORMATS.join("/")
+        )))
+    }
+}
+
+/// Refusal for a shell-string command configuration: the argv list is
+/// the only accepted shape and a scalar is never auto-rewritten.
+const COMMAND_STT_ARGV_REQUIRED: &str = "speech command must be an argv list \
+    [program, args...]; shell command strings are refused and never auto-rewritten \
+    (migrate the setting to an argv list)";
+
+/// Options for [`CommandStt`] (plan 07 S18a). `Default` is plain text,
+/// a 300 s deadline, language `en`, no input normalization and no
+/// extra environment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandSttOptions {
+    /// Declared output format: `txt`, `json`, `srt` or `vtt`.
+    pub format: String,
+    /// Per-call deadline.
+    pub timeout: Duration,
+    /// Default `{language}` substitution (a request language wins).
+    pub language: String,
+    /// Normalize the staged input to 16 kHz mono AAC/M4A through the
+    /// S06 converter before the command runs. A normalization failure
+    /// is fatal for the invocation.
+    pub normalize: bool,
+    /// Extra environment entries passed to the child (on top of the
+    /// runner's cleared system variables).
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl Default for CommandSttOptions {
+    fn default() -> Self {
+        Self {
+            format: DEFAULT_COMMAND_STT_FORMAT.to_owned(),
+            timeout: COMMAND_STT_DEFAULT_TIMEOUT,
+            language: DEFAULT_COMMAND_STT_LANGUAGE.to_owned(),
+            normalize: false,
+            env: Vec::new(),
+        }
+    }
+}
+
+/// Operator-configured command STT (plan 07 S18a): a trusted argv
+/// program that reads a privately staged copy of the upload and writes
+/// `output.<format>` (or prints the transcript to stdout). Placeholders
+/// `{input_path}`, `{output_path}`, `{output_dir}`, `{format}`,
+/// `{language}` and `{model}` expand inside argv items only — never in
+/// the program element, and never through a shell. The caller's vocabulary
+/// prompt is never injected.
+pub struct CommandStt {
+    name: String,
+    program: PathBuf,
+    arg_templates: Vec<String>,
+    format: String,
+    timeout: Duration,
+    language: String,
+    normalize: bool,
+    env: Vec<(OsString, OsString)>,
+    ffmpeg: Ffmpeg,
+    runner: Arc<dyn SpeechCommandRunner>,
+}
+
+impl CommandStt {
+    /// Construct from the full argv (`command[0]` is the program,
+    /// verbatim, never placeholder-expanded), `options` and the `ffmpeg`
+    /// converter used when `options.normalize` is set. An empty argv or
+    /// a single whitespace-bearing element is refused as a shell-string
+    /// configuration ([`COMMAND_STT_ARGV_REQUIRED`]) — never rewritten.
+    pub fn new(
+        name: String,
+        command: Vec<String>,
+        options: CommandSttOptions,
+        ffmpeg: Ffmpeg,
+    ) -> Result<Self> {
+        crate::error::validate_provider_name(&name)?;
+        let Some((program, arg_templates)) = command.split_first() else {
+            return Err(MediaError::InvalidArgument(
+                COMMAND_STT_ARGV_REQUIRED.into(),
+            ));
+        };
+        if command.len() == 1 && program.chars().any(char::is_whitespace) {
+            return Err(MediaError::InvalidArgument(
+                COMMAND_STT_ARGV_REQUIRED.into(),
+            ));
+        }
+        validate_argv_path(Path::new(program), "speech command program")?;
+        // Reject unknown placeholders and unmatched braces up front;
+        // expansion values do not affect syntax.
+        let dummy: Vec<(&str, &str)> = COMMAND_STT_PLACEHOLDERS
+            .iter()
+            .map(|name| (*name, ""))
+            .collect();
+        for arg in arg_templates {
+            expand_template_arg(arg, &dummy)?;
+        }
+        let format = normalize_command_stt_format(&options.format)?;
+        if options.timeout.is_zero() {
+            return Err(MediaError::InvalidArgument(
+                "speech command timeout must be positive".into(),
+            ));
+        }
+        let language = options.language.trim().to_owned();
+        let language = if language.is_empty() {
+            DEFAULT_COMMAND_STT_LANGUAGE.to_owned()
+        } else {
+            language
+        };
+        if language
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(MediaError::InvalidArgument(
+                "speech command STT language must be a non-empty id without whitespace \
+                 or control characters"
+                    .into(),
+            ));
+        }
+        validate_command_env(&options.env)?;
+        Ok(Self {
+            name,
+            program: PathBuf::from(program),
+            arg_templates: arg_templates.to_vec(),
+            format,
+            timeout: options.timeout,
+            language,
+            normalize: options.normalize,
+            env: options.env,
+            ffmpeg,
+            runner: Arc::new(SystemSpeechCommandRunner),
+        })
+    }
+
+    /// Inject the process runner (tests; custom sidecar harnesses).
+    pub fn with_runner(mut self, runner: Arc<dyn SpeechCommandRunner>) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    /// Declared output format this command produces.
+    pub fn declared_format(&self) -> &str {
+        &self.format
+    }
+
+    /// Selected language for one call: the request override wins, then
+    /// the configured language, then `en` (already the stored default).
+    fn select_language(&self, opts: &SttOptions) -> Result<String> {
+        let override_lang = opts
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match override_lang {
+            Some(lang) if lang.chars().any(|c| c.is_whitespace() || c.is_control()) => {
+                Err(MediaError::InvalidArgument(format!(
+                    "invalid language hint for command STT '{}'",
+                    self.name
+                )))
+            }
+            Some(lang) => Ok(lang.to_owned()),
+            None => Ok(self.language.clone()),
+        }
+    }
+
+    /// Expanded argv for one transcription (pure apart from validation).
+    fn expanded_args(
+        &self,
+        input: &Path,
+        output: &Path,
+        output_dir: &Path,
+        language: &str,
+        model: &str,
+    ) -> Result<Vec<OsString>> {
+        let input_text = input.to_string_lossy().into_owned();
+        let output_text = output.to_string_lossy().into_owned();
+        let output_dir_text = output_dir.to_string_lossy().into_owned();
+        let values: [(&str, &str); 6] = [
+            ("input_path", &input_text),
+            ("output_path", &output_text),
+            ("output_dir", &output_dir_text),
+            ("format", &self.format),
+            ("language", language),
+            ("model", model),
+        ];
+        self.arg_templates
+            .iter()
+            .map(|arg| expand_template_arg(arg, &values).map(OsString::from))
+            .collect()
+    }
+}
+
+/// Privately named staged input for one upload: `input.<ext>` keeping
+/// only a short alphanumeric extension from the upload filename, so no
+/// raw user path or media filename reaches argv.
+fn staged_stt_input_name(filename: &str) -> String {
+    let ext = Path::new(filename)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    match ext {
+        Some(ext)
+            if !ext.is_empty()
+                && ext.len() <= 8
+                && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            format!("input.{ext}")
+        }
+        _ => "input.audio".to_owned(),
+    }
+}
+
+/// The named normalization failure for one command STT invocation: the
+/// provider name plus a safe reason (a missing converter, the S06
+/// boundary's basename-only detail, or a generic conversion failure).
+/// Never carries audio, paths beyond basenames, or transcript content.
+fn command_stt_normalization_error(name: &str, err: &MediaError) -> MediaError {
+    let reason = match err {
+        MediaError::SidecarMissing { .. } => "converter missing".to_owned(),
+        MediaError::SidecarFailed { detail, .. } => detail.clone(),
+        _ => "conversion failed".to_owned(),
+    };
+    MediaError::SidecarFailed {
+        program: name.to_owned(),
+        detail: format!("input normalization failed: {reason}"),
+    }
+}
+
+/// Rewrap a runner failure under the provider name with its safe status
+/// detail preserved; never echoes argv, stdin, stderr or transcript.
+fn wrap_command_stt_error(name: &str, err: MediaError) -> MediaError {
+    match err {
+        MediaError::SidecarMissing { .. } => MediaError::SidecarMissing {
+            program: name.to_owned(),
+        },
+        MediaError::SidecarFailed { detail, .. } => MediaError::SidecarFailed {
+            program: name.to_owned(),
+            detail,
+        },
+        _ => MediaError::SidecarFailed {
+            program: name.to_owned(),
+            detail: "command failed".to_owned(),
+        },
+    }
+}
+
+/// UTF-8-lossy text with a leading BOM stripped and edges trimmed.
+fn lossy_trimmed(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    text.trim().to_owned()
+}
+
+/// Transcript text from one command STT call: the nonempty trimmed
+/// output file (at most [`COMMAND_STT_MAX_OUTPUT_BYTES`], BOM stripped)
+/// wins, then trimmed stdout. Both missing or blank is an error.
+async fn command_stt_output_text(output: &Path, stdout: &[u8], name: &str) -> Result<String> {
+    let meta = tokio::fs::symlink_metadata(output).await;
+    if let Ok(meta) = meta
+        && meta.file_type().is_file()
+    {
+        if meta.len() > COMMAND_STT_MAX_OUTPUT_BYTES as u64 {
+            return Err(MediaError::SidecarFailed {
+                program: name.to_owned(),
+                detail: format!("command output exceeded {COMMAND_STT_MAX_OUTPUT_BYTES} bytes"),
+            });
+        }
+        use tokio::io::AsyncReadExt;
+        let file = tokio::fs::File::open(output)
+            .await
+            .map_err(|e| MediaError::Io(format!("command STT output read: {}", e.kind())))?;
+        let mut bytes = Vec::new();
+        file.take(COMMAND_STT_MAX_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| MediaError::Io(format!("command STT output read: {}", e.kind())))?;
+        if bytes.len() > COMMAND_STT_MAX_OUTPUT_BYTES {
+            return Err(MediaError::SidecarFailed {
+                program: name.to_owned(),
+                detail: format!("command output exceeded {COMMAND_STT_MAX_OUTPUT_BYTES} bytes"),
+            });
+        }
+        let text = lossy_trimmed(&bytes);
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    let text = lossy_trimmed(stdout);
+    if text.is_empty() {
+        return Err(MediaError::invalid_response(
+            name,
+            "command produced no transcript",
+        ));
+    }
+    Ok(text)
+}
+
+#[async_trait::async_trait]
+impl SttProvider for CommandStt {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn transcribe(&self, audio: &AudioUpload, opts: &SttOptions) -> Result<Transcript> {
+        if audio.data.is_empty() {
+            return Err(MediaError::InvalidArgument("audio upload is empty".into()));
+        }
+        let language = self.select_language(opts)?;
+        let model = opts
+            .model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        // The caller's prompt is deliberately never used: no {prompt}
+        // placeholder exists and nothing is injected into argv or stdin.
+        // Stage the upload privately; only owned staged paths reach argv.
+        let dir = private_tempdir()?;
+        let staged = dir.path().join(staged_stt_input_name(&audio.filename));
+        tokio::fs::write(&staged, &audio.data)
+            .await
+            .map_err(|e| MediaError::Io(format!("command STT input write: {}", e.kind())))?;
+        let input = if self.normalize {
+            let normalized = dir.path().join("normalized.m4a");
+            let mut args: Vec<String> = STT_M4A_ENCODE_ARGS.iter().map(|s| s.to_string()).collect();
+            args.push(normalized.to_string_lossy().into_owned());
+            self.ffmpeg
+                .run_speech_ffmpeg(&staged, &args)
+                .await
+                .map_err(|e| command_stt_normalization_error(&self.name, &e))?;
+            normalized
+        } else {
+            staged
+        };
+        let output = dir.path().join(format!("output.{}", self.format));
+        let args = self.expanded_args(&input, &output, dir.path(), &language, &model)?;
+        let outcome = self
+            .runner
+            .run(
+                &self.program,
+                &args,
+                None,
+                dir.path(),
+                self.timeout,
+                &self.env,
+            )
+            .await
+            .map_err(|e| wrap_command_stt_error(&self.name, e))?;
+        if !outcome.success {
+            return Err(MediaError::SidecarFailed {
+                program: self.name.clone(),
+                detail: format!("exit {:?}", outcome.exit_code),
+            });
+        }
+        let text = command_stt_output_text(&output, &outcome.stdout, &self.name).await?;
+        Ok(Transcript {
+            text,
+            language: Some(language),
             provider: self.name.clone(),
             model,
         })
@@ -1264,5 +1673,287 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("bogus"), "{err}");
+    }
+
+    /// Staged input captured by the command STT fake runner.
+    type SeenSttInput = Arc<Mutex<Option<(PathBuf, Vec<u8>)>>>;
+
+    /// Fake runner for command STT: records every call, optionally writes
+    /// fixture bytes to the path following `--output`, and captures the
+    /// staged input file named after `--input`.
+    struct CommandSttFakeRunner {
+        calls: Arc<Mutex<Vec<CapturedCall>>>,
+        input_seen: SeenSttInput,
+        file_content: Option<Vec<u8>>,
+        stdout: Vec<u8>,
+        success: bool,
+        exit_code: Option<i32>,
+    }
+
+    impl CommandSttFakeRunner {
+        fn new(file_content: Option<Vec<u8>>, stdout: Vec<u8>) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                input_seen: Arc::new(Mutex::new(None)),
+                file_content,
+                stdout,
+                success: true,
+                exit_code: Some(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpeechCommandRunner for CommandSttFakeRunner {
+        async fn run(
+            &self,
+            program: &Path,
+            args: &[OsString],
+            stdin: Option<&[u8]>,
+            cwd: &Path,
+            _timeout: Duration,
+            env: &[(OsString, OsString)],
+        ) -> Result<SpeechCommandOutcome> {
+            let argv: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if let Some(position) = argv.iter().position(|arg| arg == "--output")
+                && let Some(content) = &self.file_content
+            {
+                std::fs::write(Path::new(&argv[position + 1]), content).unwrap();
+            }
+            if let Some(position) = argv.iter().position(|arg| arg == "--input") {
+                let input = PathBuf::from(&argv[position + 1]);
+                let bytes = std::fs::read(&input).unwrap_or_default();
+                *self.input_seen.lock().unwrap() = Some((input, bytes));
+            }
+            self.calls.lock().unwrap().push(CapturedCall {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                stdin: stdin.map(<[u8]>::to_vec),
+                cwd: cwd.to_path_buf(),
+                cwd_is_dir: cwd.is_dir(),
+                env: env.to_vec(),
+            });
+            Ok(SpeechCommandOutcome {
+                stdout: self.stdout.clone(),
+                success: self.success,
+                exit_code: self.exit_code,
+            })
+        }
+    }
+
+    fn command_stt_argv() -> Vec<String> {
+        vec![
+            "fake-stt".to_owned(),
+            "--input".to_owned(),
+            "{input_path}".to_owned(),
+            "--output".to_owned(),
+            "{output_path}".to_owned(),
+            "--outdir".to_owned(),
+            "{output_dir}".to_owned(),
+            "--format".to_owned(),
+            "{format}".to_owned(),
+            "--lang".to_owned(),
+            "{language}".to_owned(),
+            "--model".to_owned(),
+            "{model}".to_owned(),
+            "--literal".to_owned(),
+            "{{language}}".to_owned(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn command_stt_prefers_file_then_stdout() {
+        use crate::ffmpeg::Ffmpeg;
+        use crate::stt::{AudioUpload, SttOptions, SttProvider};
+
+        let options = CommandSttOptions {
+            format: "txt".to_owned(),
+            timeout: Duration::from_secs(30),
+            language: "fr".to_owned(),
+            normalize: false,
+            env: vec![(OsString::from("CMD_TOKEN"), OsString::from("x"))],
+        };
+        let upload = AudioUpload::new(
+            b"fake-audio-bytes".to_vec(),
+            "/home/user/secret-memo.ogg",
+            "audio/ogg",
+        )
+        .unwrap();
+
+        // BOM-prefixed file wins over stdout; both are trimmed.
+        let mut file_bytes = vec![0xEF, 0xBB, 0xBF];
+        file_bytes.extend_from_slice(b"  hello from file  \n");
+        let runner = Arc::new(CommandSttFakeRunner::new(
+            Some(file_bytes),
+            b" stdout loser ".to_vec(),
+        ));
+        let calls = runner.calls.clone();
+        let input_seen = runner.input_seen.clone();
+        let stt = CommandStt::new(
+            "my-stt".to_owned(),
+            command_stt_argv(),
+            options.clone(),
+            Ffmpeg::default(),
+        )
+        .unwrap()
+        .with_runner(runner);
+        let opts = SttOptions {
+            model: Some("whisper-x".to_owned()),
+            language: Some("es".to_owned()),
+            prompt: Some("SECRET-PROMPT".to_owned()),
+        };
+        let transcript = stt.transcribe(&upload, &opts).await.unwrap();
+        assert_eq!(transcript.text, "hello from file");
+        assert_eq!(transcript.provider, "my-stt");
+        assert_eq!(transcript.language.as_deref(), Some("es"), "override wins");
+        assert_eq!(transcript.model, "whisper-x");
+
+        // Clone the call out and drop the guard before any later await.
+        let call = {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let first = &recorded[0];
+            CapturedCall {
+                program: first.program.clone(),
+                args: first.args.clone(),
+                stdin: first.stdin.clone(),
+                cwd: first.cwd.clone(),
+                cwd_is_dir: first.cwd_is_dir,
+                env: first.env.clone(),
+            }
+        };
+        assert_eq!(call.program, PathBuf::from("fake-stt"));
+        assert!(call.stdin.is_none());
+        assert!(call.cwd_is_dir);
+        let argv: Vec<String> = call
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let owned_input = call.cwd.join("input.ogg");
+        let owned_output = call.cwd.join("output.txt");
+        let want_argv = vec![
+            "--input".to_owned(),
+            owned_input.to_string_lossy().into_owned(),
+            "--output".to_owned(),
+            owned_output.to_string_lossy().into_owned(),
+            "--outdir".to_owned(),
+            call.cwd.to_string_lossy().into_owned(),
+            "--format".to_owned(),
+            "txt".to_owned(),
+            "--lang".to_owned(),
+            "es".to_owned(),
+            "--model".to_owned(),
+            "whisper-x".to_owned(),
+            "--literal".to_owned(),
+            "{language}".to_owned(),
+        ];
+        assert_eq!(argv, want_argv);
+        // No raw user path, media filename or prompt reaches argv.
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.contains("/home/user") || a.contains("secret-memo")),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a.contains("SECRET-PROMPT")),
+            "prompt must never be injected: {argv:?}"
+        );
+        assert_eq!(
+            call.env,
+            vec![(OsString::from("CMD_TOKEN"), OsString::from("x"))]
+        );
+        let (seen_path, seen_bytes) = input_seen.lock().unwrap().take().expect("input seen");
+        assert_eq!(seen_path, owned_input);
+        assert!(seen_path.is_absolute());
+        assert_eq!(seen_bytes, b"fake-audio-bytes");
+
+        // Blank file falls back to trimmed stdout; configured language applies.
+        let runner = Arc::new(CommandSttFakeRunner::new(
+            Some(b"  \n\t ".to_vec()),
+            b"  spoken words  ".to_vec(),
+        ));
+        let stt = CommandStt::new(
+            "my-stt".to_owned(),
+            command_stt_argv(),
+            options.clone(),
+            Ffmpeg::default(),
+        )
+        .unwrap()
+        .with_runner(runner);
+        let transcript = stt
+            .transcribe(&upload, &SttOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(transcript.text, "spoken words");
+        assert_eq!(transcript.language.as_deref(), Some("fr"));
+
+        // Missing file and blank stdout are an error naming the provider.
+        let runner = Arc::new(CommandSttFakeRunner::new(None, b"   ".to_vec()));
+        let stt = CommandStt::new(
+            "my-stt".to_owned(),
+            command_stt_argv(),
+            options,
+            Ffmpeg::default(),
+        )
+        .unwrap()
+        .with_runner(runner);
+        let err = stt
+            .transcribe(&upload, &SttOptions::default())
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("my-stt"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn command_stt_normalize_failure_stops_before_command() {
+        use crate::ffmpeg::Ffmpeg;
+        use crate::stt::{AudioUpload, SttOptions, SttProvider};
+
+        let runner = Arc::new(CommandSttFakeRunner::new(
+            Some(b"never".to_vec()),
+            Vec::new(),
+        ));
+        let calls = runner.calls.clone();
+        let missing = Ffmpeg {
+            ffmpeg_bin: PathBuf::from("ffmpeg-definitely-missing-xyz"),
+            ffprobe_bin: PathBuf::from("ffprobe-definitely-missing-xyz"),
+            timeout: Duration::from_secs(300),
+        };
+        let options = CommandSttOptions {
+            normalize: true,
+            ..CommandSttOptions::default()
+        };
+        let stt = CommandStt::new(
+            "my-stt".to_owned(),
+            vec![
+                "fake-stt".to_owned(),
+                "--input".to_owned(),
+                "{input_path}".to_owned(),
+                "--output".to_owned(),
+                "{output_path}".to_owned(),
+            ],
+            options,
+            missing,
+        )
+        .unwrap()
+        .with_runner(runner);
+        let upload = AudioUpload::new(b"fake-wav-bytes".to_vec(), "memo.wav", "audio/wav").unwrap();
+        let err = stt
+            .transcribe(&upload, &SttOptions::default())
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("normalization"), "{message}");
+        assert!(message.contains("my-stt"), "{message}");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the command must never run after a normalization failure"
+        );
     }
 }
