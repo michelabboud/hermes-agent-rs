@@ -38,6 +38,7 @@ use crate::state::RuntimeState;
 
 pub mod history;
 pub mod session;
+pub mod transcript;
 
 /// A slash command taken from a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
