@@ -6,6 +6,7 @@
 //! `hosted` operations, `catalog_manager`).
 
 pub mod catalog_manager;
+pub mod files;
 pub mod gateway;
 pub mod hosted;
 

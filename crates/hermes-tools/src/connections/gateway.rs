@@ -11,7 +11,9 @@
 //! status-only diagnostics — never request or response bodies or
 //! headers. Mutations are never retried, including on timeout.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hermes_media::{HttpBody, HttpRequest, HttpResponse, HttpTransport};
@@ -42,6 +44,11 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const SCHEMAS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Execute timeout (upstream `EXECUTE_TIMEOUT_SECONDS`).
 const EXECUTE_TIMEOUT: Duration = Duration::from_secs(60);
+/// File-stage timeout: the upload-request POST rides the default
+/// request timeout upstream.
+const FILE_STAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Storage traffic timeout (upstream `STORAGE_TIMEOUT_SECONDS`).
+const STORAGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Single-call execute failure codes and their families (upstream
 /// `EXECUTE_ERROR_CODES` in `gateway/wire.py`): `(code, family)`.
 const EXECUTE_ERROR_CODES: [(&str, &str); 12] = [
@@ -79,6 +86,46 @@ impl ConnectorExecuteError {
     }
 }
 
+/// File-staging roots for hosted connector file inputs and
+/// outputs (plan 08 C4b; upstream `gateway/files.py`): local
+/// file inputs resolve confined under `workspace`, and returned
+/// files download into `downloads_dir`. `resolver` is the SSRF
+/// guard's DNS seam for storage URLs (`None` in production:
+/// system resolution, exactly like `web_extract`).
+pub(crate) struct FileStagingConfig {
+    pub(crate) workspace: PathBuf,
+    pub(crate) downloads_dir: PathBuf,
+    pub(crate) resolver: Option<Arc<crate::url_guard::DnsResolver>>,
+}
+
+/// One staged upload minted by the gateway (upstream
+/// `ConnectorFileUploadResponse`): the presigned `upload_url`,
+/// the exact `headers` the PUT must send, and the `descriptor`
+/// that replaces the typed argument once the PUT lands. The URL
+/// and headers are storage credentials: they travel only on the
+/// PUT this client builds and never into results or errors.
+pub(crate) struct StagedUpload {
+    pub(crate) upload_url: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) descriptor: Value,
+}
+
+/// Vendor slug spellings to try for one executed tool: the slug
+/// as executed first, then its twin (conventional
+/// `{CONNECTOR}_` prefix added or stripped).
+fn slug_candidates(connector: &str, tool: &str) -> Vec<String> {
+    let prefix = format!("{}_", connector.to_uppercase());
+    let twin = match tool.strip_prefix(&prefix) {
+        Some(stripped) => stripped.to_string(),
+        None => format!("{prefix}{tool}"),
+    };
+    if twin == tool {
+        vec![tool.to_string()]
+    } else {
+        vec![tool.to_string(), twin]
+    }
+}
+
 /// Wire client for the hosted connector gateway and portal.
 ///
 /// Built only through [`ConnectorGateway::new`], which validates and
@@ -92,6 +139,14 @@ pub struct ConnectorGateway {
     gateway_origin: String,
     portal_origin: String,
     bearer: String,
+    /// File-staging roots (C4b); unset until the turn builder
+    /// calls [`ConnectorGateway::set_file_staging`]. While unset,
+    /// execute passes file inputs and output files through
+    /// verbatim, exactly as C4 landed.
+    file_staging: Mutex<Option<FileStagingConfig>>,
+    /// File-input argument paths per vendor slug, recorded from
+    /// search/schema envelopes (upstream `_FILE_INPUTS`).
+    file_inputs: Mutex<HashMap<String, Vec<Vec<String>>>>,
     #[cfg(test)]
     request_timeout: Duration,
 }
@@ -119,9 +174,81 @@ impl ConnectorGateway {
             gateway_origin,
             portal_origin,
             bearer,
+            file_staging: Mutex::new(None),
+            file_inputs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             request_timeout: REQUEST_TIMEOUT,
         })
+    }
+
+    /// Bind the turn's file-staging roots (plan 08 C4b): file
+    /// inputs resolve confined under `workspace` and returned
+    /// files download into `downloads_dir`. `resolver` is the
+    /// storage-URL guard's DNS seam (`None` for system
+    /// resolution). Until called, execute performs no staging
+    /// and no output downloads.
+    pub fn set_file_staging(
+        &self,
+        workspace: PathBuf,
+        downloads_dir: PathBuf,
+        resolver: Option<Arc<crate::url_guard::DnsResolver>>,
+    ) {
+        *self.file_staging.lock().expect("file staging lock") = Some(FileStagingConfig {
+            workspace,
+            downloads_dir,
+            resolver,
+        });
+    }
+
+    fn file_staging_config(&self) -> Option<FileStagingConfig> {
+        let guard = self.file_staging.lock().expect("file staging lock");
+        guard.as_ref().map(|config| FileStagingConfig {
+            workspace: config.workspace.clone(),
+            downloads_dir: config.downloads_dir.clone(),
+            resolver: config.resolver.clone(),
+        })
+    }
+
+    /// Record each schema's file-input paths by vendor slug
+    /// (upstream `model_parameters` recording into
+    /// `_FILE_INPUTS`). Accepts both the wire `inputSchema` and
+    /// upstream's dumped `input_schema` spelling.
+    fn record_file_inputs(&self, envelope: &Value) {
+        let Some(schemas) = envelope.get("schemas").and_then(Value::as_object) else {
+            return;
+        };
+        let mut recorded = self.file_inputs.lock().expect("file inputs lock");
+        for (slug, schema) in schemas {
+            let input = schema
+                .get("inputSchema")
+                .or_else(|| schema.get("input_schema"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            recorded.insert(slug.clone(), super::files::file_input_paths(&input));
+        }
+    }
+
+    /// The known file-input paths for one executed tool slug:
+    /// recorded by search or schemas, else fetched once through
+    /// the schemas leg (upstream `_known_file_inputs`). A failed
+    /// fetch executes without staging, never blocks the call.
+    async fn file_inputs_for(&self, connector: &str, tool: &str) -> Vec<Vec<String>> {
+        {
+            let recorded = self.file_inputs.lock().expect("file inputs lock");
+            if let Some(paths) = recorded.get(tool) {
+                return paths.clone();
+            }
+        }
+        let candidates = slug_candidates(connector, tool);
+        if self.schemas(&candidates).await.is_ok() {
+            let recorded = self.file_inputs.lock().expect("file inputs lock");
+            for candidate in &candidates {
+                if let Some(paths) = recorded.get(candidate) {
+                    return paths.clone();
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// Every toolkit of the session, aggregated across list pages.
@@ -327,6 +454,7 @@ impl ConnectorGateway {
         let raw = Self::check_ok(&response, "connector search")?;
         let envelope = Self::parse_object(raw, "connector search")?;
         validate_search_envelope(&envelope)?;
+        self.record_file_inputs(&envelope);
         Ok(envelope)
     }
 
@@ -349,6 +477,7 @@ impl ConnectorGateway {
         let raw = Self::check_ok(&response, "connector schemas")?;
         let envelope = Self::parse_object(raw, "connector schemas")?;
         validate_schemas_envelope(&envelope)?;
+        self.record_file_inputs(&envelope);
         Ok(envelope)
     }
 
@@ -382,6 +511,11 @@ impl ConnectorGateway {
                 }),
             });
         }
+        // File inputs stage through the gateway before execute
+        // (plan 08 C4b; upstream `stage_inputs` in the bridge):
+        // each local path is replaced by its storage descriptor.
+        // A refused file fails the call here; nothing executes.
+        let arguments = self.stage_arguments(connector, tool, arguments).await?;
         let body = json!({
             "call": {"connector": connector, "tool": tool, "arguments": arguments},
         });
@@ -406,7 +540,17 @@ impl ConnectorGateway {
                     "connector execute returned no result object".to_string(),
                 ));
             };
-            return normalize_execute_result(result).map_err(ConnectorExecuteError::route);
+            let mut normalized =
+                normalize_execute_result(result).map_err(ConnectorExecuteError::route)?;
+            // Returned files download into the connector
+            // downloads folder before the result reaches the
+            // transcript (upstream `save_outputs`); presigned
+            // URLs never survive into `data`.
+            if let Some(config) = self.file_staging_config() {
+                let data = normalized["data"].clone();
+                normalized["data"] = super::files::save_outputs(self, data, &config).await;
+            }
+            return Ok(normalized);
         }
         if (300..400).contains(&status) {
             return Err(ConnectorExecuteError::route(format!(
@@ -414,6 +558,185 @@ impl ConnectorGateway {
             )));
         }
         Err(execute_failure(status, &response.body))
+    }
+
+    /// Mint one presigned upload for a file input (upstream
+    /// `ConnectorClient.stage_file`): POSTs
+    /// `v1/connectors/files/upload` with `toolkit`, `tool`,
+    /// `filename`, `mimetype` and `size`, and returns the
+    /// validated upload (`uploadUrl`, `headers`, `descriptor`,
+    /// `expiresAt` all required). A gateway `TOOL_NOT_ALLOWED`
+    /// keeps its code for the caller; every other failure is
+    /// status-only. Never retried: each stage mints a new
+    /// storage key.
+    pub(crate) async fn stage_file(
+        &self,
+        toolkit: &str,
+        tool: &str,
+        filename: &str,
+        mimetype: &str,
+        size: u64,
+    ) -> Result<StagedUpload, super::files::FileInputError> {
+        use super::files::FileInputError;
+        let failed = |detail: String| FileInputError::new("FILE_UPLOAD_FAILED", detail);
+        let body = json!({
+            "toolkit": toolkit,
+            "tool": tool,
+            "filename": filename,
+            "mimetype": mimetype,
+            "size": size,
+        });
+        let response = self
+            .send_raw(
+                "POST",
+                &self.gateway_origin,
+                "v1/connectors/files/upload",
+                Some(body),
+                self.timeout_for(FILE_STAGE_TIMEOUT),
+                "connector file upload",
+            )
+            .await
+            .map_err(failed)?;
+        let status = response.status;
+        if (200..300).contains(&status) {
+            let envelope =
+                Self::parse_object(&response.body, "connector file upload").map_err(failed)?;
+            return validate_stage_response(&envelope).map_err(failed);
+        }
+        if (300..400).contains(&status) {
+            return Err(failed(format!(
+                "connector file upload refused redirect with HTTP {status}"
+            )));
+        }
+        let failure = execute_failure(status, &response.body);
+        if failure.payload.get("code").and_then(Value::as_str) == Some("TOOL_NOT_ALLOWED") {
+            let message = failure
+                .payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("The connector gateway refused this tool for file upload.")
+                .to_string();
+            return Err(FileInputError::new("TOOL_NOT_ALLOWED", message));
+        }
+        Err(failed(format!(
+            "connector file upload failed with HTTP {status}"
+        )))
+    }
+
+    /// PUT `data` to one presigned storage URL with exactly the
+    /// headers the gateway returned (upstream
+    /// `ConnectorClient.put_file`): the destination is validated
+    /// and pinned through the outbound URL guard first, the
+    /// connector bearer is never attached, redirects are
+    /// refused, and the PUT is never retried. Failures are
+    /// status-only — never the URL or headers.
+    pub(crate) async fn put_file(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        data: &[u8],
+        content_type: &str,
+        resolver: &Option<Arc<crate::url_guard::DnsResolver>>,
+    ) -> Result<(), String> {
+        let host = guarded_storage_host(url, resolver).await?;
+        let resolutions =
+            crate::web_extract::pinned_resolutions_for(url, &host, resolver.as_ref()).await?;
+        let request = HttpRequest {
+            method: "PUT".to_string(),
+            url: url.to_string(),
+            headers: headers.to_vec(),
+            body: HttpBody::Bytes {
+                data: data.to_vec(),
+                content_type: content_type.to_string(),
+            },
+        };
+        let response = match tokio::time::timeout(
+            self.timeout_for(STORAGE_TIMEOUT),
+            self.http
+                .execute_pinned_limited(&request, resolutions, MAX_BODY_BYTES),
+        )
+        .await
+        {
+            Err(_) => return Err("storage upload timed out".to_string()),
+            Ok(Err(_)) => return Err("storage upload failed: transport error".to_string()),
+            Ok(Ok(response)) => response,
+        };
+        match response.status {
+            200..=299 => Ok(()),
+            300..=399 => Err(format!(
+                "storage upload refused redirect with HTTP {}",
+                response.status
+            )),
+            status => Err(format!("storage upload answered {status}")),
+        }
+    }
+
+    /// GET one presigned storage URL under a byte cap (upstream
+    /// `ConnectorClient.get_file`): validated and pinned like
+    /// the PUT, no bearer, no redirects, never retried. The
+    /// returned bytes are the response body; failures are
+    /// status-only.
+    pub(crate) async fn get_file(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        resolver: &Option<Arc<crate::url_guard::DnsResolver>>,
+    ) -> Result<Vec<u8>, String> {
+        let host = guarded_storage_host(url, resolver).await?;
+        let resolutions =
+            crate::web_extract::pinned_resolutions_for(url, &host, resolver.as_ref()).await?;
+        let request = HttpRequest {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: HttpBody::Empty,
+        };
+        let response = match tokio::time::timeout(
+            self.timeout_for(STORAGE_TIMEOUT),
+            self.http
+                .execute_pinned_limited(&request, resolutions, max_bytes),
+        )
+        .await
+        {
+            Err(_) => return Err("download timed out".to_string()),
+            Ok(Err(_)) => return Err("download failed: transport error".to_string()),
+            Ok(Ok(response)) => response,
+        };
+        match response.status {
+            200..=299 => Ok(response.body),
+            300..=399 => Err(format!(
+                "download refused redirect with HTTP {}",
+                response.status
+            )),
+            status => Err(format!("download answered {status}")),
+        }
+    }
+
+    /// Stage every file-input path in `arguments` through
+    /// `files::stage_inputs` when staging is configured and the
+    /// call carries text; otherwise the arguments pass verbatim.
+    async fn stage_arguments(
+        &self,
+        connector: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, ConnectorExecuteError> {
+        let Some(config) = self.file_staging_config() else {
+            return Ok(arguments);
+        };
+        if !super::files::has_text(&arguments) {
+            return Ok(arguments);
+        }
+        let paths = self.file_inputs_for(connector, tool).await;
+        if paths.is_empty() {
+            return Ok(arguments);
+        }
+        super::files::stage_inputs(self, connector, tool, arguments, &config, &paths)
+            .await
+            .map_err(|error| ConnectorExecuteError {
+                payload: error.payload(),
+            })
     }
 
     #[cfg(test)]
@@ -741,6 +1064,118 @@ fn validate_schema_map(schemas: &Value, invalid: &dyn Fn(&str) -> String) -> Res
         }
     }
     Ok(())
+}
+
+/// Validate one storage destination through the outbound URL
+/// guard and return its host for pinning. The guard's own
+/// message is dropped: errors leaving this module never carry
+/// the presigned URL.
+async fn guarded_storage_host(
+    url: &str,
+    resolver: &Option<Arc<crate::url_guard::DnsResolver>>,
+) -> Result<String, String> {
+    let guarded = match resolver {
+        Some(resolver) => {
+            crate::url_guard::validate_public_https_url_with(url, resolver.as_ref()).await
+        }
+        None => crate::url_guard::validate_public_https_url(url).await,
+    };
+    guarded.map_err(|_| "storage destination refused".to_string())
+}
+
+/// Validate the file-upload response (upstream
+/// `ConnectorFileUploadResponse`): every wire field is required
+/// — `uploadUrl`, `headers`, the descriptor's `name`, `mimetype`
+/// and `s3key`, and `expiresAt`. Header names must be HTTP
+/// tokens and values must carry no control characters (header
+/// injection); credential headers are refused outright so no
+/// bearer-shaped value can ride storage traffic. Added gateway
+/// fields are tolerated; the descriptor keeps exactly its
+/// three wire fields.
+fn validate_stage_response(envelope: &Value) -> Result<StagedUpload, String> {
+    let invalid = |detail: &str| format!("invalid connector file upload response: {detail}");
+    let upload_url = envelope
+        .get("uploadUrl")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| invalid("uploadUrl is missing"))?
+        .to_string();
+    let headers_obj = envelope
+        .get("headers")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("headers is not an object"))?;
+    let headers = validate_storage_headers(headers_obj).map_err(|detail| invalid(&detail))?;
+    let descriptor = envelope
+        .get("descriptor")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("descriptor is not an object"))?;
+    let mut normalized = serde_json::Map::new();
+    for key in ["name", "mimetype", "s3key"] {
+        let text = descriptor
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| invalid(&format!("descriptor {key:?} is missing")))?;
+        normalized.insert(key.to_string(), json!(text));
+    }
+    if !nonempty_str(envelope, "expiresAt") {
+        return Err(invalid("expiresAt is missing"));
+    }
+    Ok(StagedUpload {
+        upload_url,
+        headers,
+        descriptor: Value::Object(normalized),
+    })
+}
+
+/// Validate the gateway-minted storage headers: token names,
+/// control-free values, no credential headers. Names are
+/// lowercased for the wire request.
+fn validate_storage_headers(
+    headers: &serde_json::Map<String, Value>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len());
+    for (name, value) in headers {
+        if name.is_empty()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+        {
+            return Err("a storage header name is not a token".to_string());
+        }
+        let lowered = name.to_lowercase();
+        if lowered == "authorization" || lowered == "cookie" {
+            return Err("storage headers carry credentials".to_string());
+        }
+        let value = value
+            .as_str()
+            .ok_or_else(|| "a storage header value is not a string".to_string())?;
+        if value
+            .bytes()
+            .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+        {
+            return Err("a storage header value carries control characters".to_string());
+        }
+        out.push((lowered, value.to_string()));
+    }
+    Ok(out)
 }
 
 /// Normalize one execute result (upstream
