@@ -157,11 +157,11 @@ pub(crate) fn read_config_object(home: &Path) -> ApiResult<Map<String, Value>> {
     }
 }
 
-fn write_config_object_locked(home: &Path, map: &Map<String, Value>) -> ApiResult<()> {
+fn write_config_object_locked(home: &Path, map: &Map<String, Value>) -> Result<(), String> {
     let yaml_text = hermes_yaml::emit_yaml(&Value::Object(map.clone()))
-        .map_err(|e| server_err(format!("config.yaml emit: {e}")))?;
+        .map_err(|e| format!("config.yaml emit: {e}"))?;
     hermes_config::atomic_write_config_file(&config_path_of(home), yaml_text.as_bytes())
-        .map_err(|e| server_err(e.to_string()))
+        .map_err(|e| e.to_string())
 }
 
 /// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
@@ -186,7 +186,7 @@ fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiRes
         .as_object_mut()
         .expect("platform entry just ensured object")
         .insert("enabled".to_owned(), json!(enabled));
-    write_config_object_locked(home, &config)
+    write_config_object_locked(home, &config).map_err(server_err)
 }
 
 pub(crate) fn platform_config(
@@ -1704,14 +1704,209 @@ fn random_id() -> String {
 
 fn save_env_updates(home: &Path, updates: &[(&str, &str)], removes: &[&str]) -> ApiResult<()> {
     let _lock = lock_profile_config(home)?;
-    let mut env = read_env_file(home);
-    for key in removes {
-        env.remove(*key);
+    let text = read_profile_text(&env_path_of(home))
+        .map_err(|e| server_err(format!(".env read: {e}")))?
+        .unwrap_or_default();
+    write_env_text_locked(home, &edited_env(&text, updates, removes))
+        .map_err(|e| server_err(e.to_string()))
+}
+
+/// The text of a profile file, `None` when there is none. One that exists
+/// but cannot be read is an error: rewriting it would lose it.
+fn read_profile_text(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    for (key, value) in updates {
-        env.insert((*key).to_owned(), (*value).to_owned());
+}
+
+/// `.env` write for callers already holding the config write lock.
+fn write_env_text_locked(home: &Path, text: &str) -> Result<(), hermes_config::ConfigError> {
+    hermes_config::atomic_write_preserving_mode(&env_path_of(home), text.as_bytes(), 0o600)
+}
+
+/// The variable a `.env` line sets, and whether it is written `export KEY=`.
+fn env_line_key(line: &str) -> Option<(&str, bool)> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
     }
-    write_env_file_locked(home, &env)
+    let (key, _) = line.split_once('=')?;
+    match key.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => Some((rest.trim(), true)),
+        _ => Some((key.trim(), false)),
+    }
+}
+
+/// `text` with the variables in `updates` set and those in `removes` gone.
+/// Every other line, comments and quoting included, stays as it is.
+fn edited_env(text: &str, updates: &[(&str, &str)], removes: &[&str]) -> String {
+    let mut pending = updates.to_vec();
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let Some((key, export)) = env_line_key(line) else {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        };
+        if let Some(at) = pending.iter().position(|(name, _)| *name == key) {
+            let (_, value) = pending.remove(at);
+            let prefix = if export { "export " } else { "" };
+            out.push_str(&format!("{prefix}{key}={value}\n"));
+        } else if !removes.contains(&key) && !updates.iter().any(|(name, _)| *name == key) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for (key, value) in pending {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
+}
+
+// ---- Home channel ------------------------------------------------------------
+
+/// The email adapter's home variable is an address, not a channel.
+const EMAIL_HOME_ENV_VAR: &str = "EMAIL_HOME_ADDRESS";
+/// Suffixes of the optional companions of a home variable.
+const HOME_ENV_NAME_SUFFIX: &str = "_NAME";
+pub(crate) const HOME_ENV_THREAD_SUFFIX: &str = "_THREAD_ID";
+
+// Why a home channel was not saved. These texts go to a chat, so they name
+// no path and quote no file; the cause is logged.
+const ERR_HOME_PLATFORM: &str = "this platform has no home channel setting";
+const ERR_HOME_ID: &str = "this chat's id cannot be written to the settings";
+const ERR_HOME_LOCK: &str = "the profile's settings are locked by another writer";
+const ERR_HOME_READ: &str = "the profile's settings could not be read";
+const ERR_HOME_CONFIG: &str =
+    "config.yaml is invalid or holds something other than settings where the platform belongs";
+const ERR_HOME_WRITE: &str = "the profile's settings could not be written";
+const ERR_HOME_PARTIAL: &str = "only config.yaml could be written and it could not be put back; \
+     check its home_channel before the next restart";
+
+/// The variable naming the home chat of `platform`, as the platform
+/// factories and the kanban home view read it. `None` for a platform this
+/// workspace does not know.
+pub(crate) fn home_env_var(platform: &str) -> Option<String> {
+    let id = registry_platform_ids().find(|id| *id == platform)?;
+    Some(match id {
+        "email" => EMAIL_HOME_ENV_VAR.to_owned(),
+        _ => format!("{}_HOME_CHANNEL", id.to_ascii_uppercase().replace('-', "_")),
+    })
+}
+
+/// Whether a chat or thread id reads back from an unquoted `.env` value
+/// exactly as it was written.
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '#' | '$' | '`'))
+}
+
+/// Make `chat`, and `thread` in it, the home channel of `platform` in the
+/// profile at `home`: `platforms.<platform>.home_channel` in `config.yaml`
+/// and the `<PLATFORM>_HOME_CHANNEL` variables in `.env`, which win over it.
+///
+/// Without a `thread` the thread variable is set blank, not removed: a blank
+/// one also hides the value in the Python home's `.env`. Both files are read
+/// before either is written and stay locked until both are, so on an error
+/// the saved destination is the previous one, except for
+/// [`ERR_HOME_PARTIAL`], which says otherwise.
+pub(crate) fn save_home(
+    home: &Path,
+    platform: &str,
+    chat: &str,
+    thread: Option<&str>,
+    name: &str,
+) -> Result<(), &'static str> {
+    save_home_with(home, platform, chat, thread, name, |text| {
+        write_env_text_locked(home, text)
+    })
+}
+
+/// [`save_home`] with the `.env` write passed in.
+fn save_home_with(
+    home: &Path,
+    platform: &str,
+    chat: &str,
+    thread: Option<&str>,
+    name: &str,
+    write_env: impl FnOnce(&str) -> Result<(), hermes_config::ConfigError>,
+) -> Result<(), &'static str> {
+    let failed = |what: &str, cause: &dyn std::fmt::Display, reason: &'static str| {
+        eprintln!("hermes-daemon messaging: home channel of {platform}: {what}: {cause}");
+        reason
+    };
+    let chat_var = home_env_var(platform).ok_or(ERR_HOME_PLATFORM)?;
+    if !is_plain_id(chat) || !thread.is_none_or(is_plain_id) {
+        return Err(ERR_HOME_ID);
+    }
+    let _lock = hermes_config::ConfigWriteLock::acquire(home)
+        .map_err(|e| failed("lock", &e, ERR_HOME_LOCK))?;
+
+    let config_path = config_path_of(home);
+    let config_before = read_profile_text(&config_path)
+        .map_err(|e| failed("read config.yaml", &e, ERR_HOME_READ))?;
+    let env_before = read_profile_text(&env_path_of(home))
+        .map_err(|e| failed("read .env", &e, ERR_HOME_READ))?
+        .unwrap_or_default();
+
+    // The parser's message can quote the file, so it is not logged.
+    let parsed = match config_before.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(text) => hermes_yaml::parse_yaml_to_value(text)
+            .map_err(|_| failed("config.yaml", &"does not parse", ERR_HOME_CONFIG))?,
+        None => Value::Null,
+    };
+    let mut config = match parsed {
+        Value::Null => Map::new(),
+        Value::Object(map) => map,
+        _ => return Err(failed("config.yaml", &"is not a mapping", ERR_HOME_CONFIG)),
+    };
+    let mut section = &mut config;
+    for key in ["platforms", platform] {
+        let entry = section.entry(key.to_owned()).or_insert(Value::Null);
+        if entry.is_null() {
+            *entry = Value::Object(Map::new());
+        }
+        section = match entry {
+            Value::Object(map) => map,
+            _ => return Err(failed(key, &"is not a mapping", ERR_HOME_CONFIG)),
+        };
+    }
+    let mut channel = json!({"platform": platform, "chat_id": chat, "name": name});
+    if let Some(thread) = thread {
+        channel["thread_id"] = json!(thread);
+    }
+    section.insert("home_channel".to_owned(), channel);
+
+    let thread_var = format!("{chat_var}{HOME_ENV_THREAD_SUFFIX}");
+    let name_var = format!("{chat_var}{HOME_ENV_NAME_SUFFIX}");
+    let same_chat = read_env_file(home).get(&chat_var).map(|c| c.trim()) == Some(chat);
+    // A title given to the previous chat does not fit another one.
+    let removes: &[&str] = if same_chat { &[] } else { &[&name_var] };
+    let env = edited_env(
+        &env_before,
+        &[(&chat_var, chat), (&thread_var, thread.unwrap_or_default())],
+        removes,
+    );
+
+    write_config_object_locked(home, &config)
+        .map_err(|e| failed("write config.yaml", &e, ERR_HOME_WRITE))?;
+    write_env(&env).map_err(|e| {
+        let reason = failed("write .env", &e, ERR_HOME_WRITE);
+        let restored = match &config_before {
+            Some(text) => hermes_config::atomic_write_config_file(&config_path, text.as_bytes())
+                .map_err(|e| e.to_string()),
+            // This call created it.
+            None => std::fs::remove_file(&config_path).map_err(|e| e.to_string()),
+        };
+        match restored {
+            Ok(()) => reason,
+            Err(e) => failed("put config.yaml back", &e, ERR_HOME_PARTIAL),
+        }
+    })
 }
 
 const ONBOARDING_TTL_SECONDS: u64 = 600;
@@ -2404,6 +2599,105 @@ mod tests {
         rows.iter()
             .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
             .unwrap_or_else(|| panic!("platform {id} present"))
+    }
+
+    #[test]
+    fn home_save_keeps_everything_else() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::write(
+            home.join("config.yaml"),
+            "model: m\nplatforms:\n  telegram:\n    enabled: true\n    home_channel:\n      \
+             chat_id: -100\n      thread_id: 4\n",
+        )
+        .expect("config");
+        std::fs::write(
+            home.join(".env"),
+            "# keys\nKEY='a b'\nexport TELEGRAM_HOME_CHANNEL=-100\nTELEGRAM_HOME_CHANNEL=-101\n\
+             TELEGRAM_HOME_CHANNEL_NAME=Old\nTELEGRAM_HOME_CHANNEL_THREAD_ID=4\nLAST=1",
+        )
+        .expect("env");
+        save_home(home, "telegram", "42", None, "Ana: #1").expect("saved");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".env")).expect("env"),
+            "# keys\nKEY='a b'\nexport TELEGRAM_HOME_CHANNEL=42\n\
+             TELEGRAM_HOME_CHANNEL_THREAD_ID=\nLAST=1\n"
+        );
+        let config = read_config_object(home).expect("config");
+        assert_eq!(
+            Value::Object(config),
+            json!({"model": "m", "platforms": {"telegram": {
+                "enabled": true,
+                "home_channel": {"platform": "telegram", "chat_id": "42", "name": "Ana: #1"},
+            }}})
+        );
+    }
+
+    #[test]
+    fn home_save_refuses_without_changing_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let read = |name: &str| std::fs::read_to_string(home.join(name)).ok();
+        for bad in ["", "1 2", "1\nKEY=x", "\"1", "a#b", "$HOME"] {
+            let refused = save_home(home, "telegram", bad, None, "n");
+            assert_eq!(refused, Err(ERR_HOME_ID), "{bad:?}");
+            let refused = save_home(home, "telegram", "1", Some(bad), "n");
+            assert_eq!(refused, Err(ERR_HOME_ID), "{bad:?}");
+        }
+        let refused = save_home(home, "nowhere", "1", None, "n");
+        assert_eq!(refused, Err(ERR_HOME_PLATFORM));
+        assert_eq!((read("config.yaml"), read(".env")), (None, None));
+
+        // What is there but is not settings is the owner's to repair.
+        for bad in [
+            "- a\n",
+            "platforms: x\n",
+            "platforms:\n  telegram: 3\n",
+            "a: [\n",
+        ] {
+            std::fs::write(home.join("config.yaml"), bad).expect("config");
+            let refused = save_home(home, "telegram", "1", None, "n");
+            assert_eq!(refused, Err(ERR_HOME_CONFIG), "{bad:?}");
+            assert_eq!(
+                (read("config.yaml").as_deref(), read(".env")),
+                (Some(bad), None)
+            );
+        }
+
+        // An unreadable `.env` is not an empty one.
+        let good = "model: m # mine\n";
+        std::fs::write(home.join("config.yaml"), good).expect("config");
+        std::fs::write(home.join(".env"), b"KEY=\xff\n").expect("env");
+        let refused = save_home(home, "telegram", "1", None, "n");
+        assert_eq!(refused, Err(ERR_HOME_READ));
+        assert!(save_env_updates(home, &[("A", "1")], &[]).is_err());
+        assert_eq!(
+            std::fs::read(home.join(".env")).expect("env"),
+            b"KEY=\xff\n"
+        );
+        assert_eq!(read("config.yaml").as_deref(), Some(good));
+    }
+
+    #[test]
+    fn home_save_puts_the_config_back_when_the_env_write_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let path = home.join("config.yaml");
+        let fail = |_: &str| {
+            assert!(path.exists(), "config.yaml is written first");
+            Err(hermes_config::ConfigError::Io {
+                path: ".env".to_owned(),
+                message: "disk full".to_owned(),
+            })
+        };
+        let refused = save_home_with(home, "telegram", "1", None, "n", fail);
+        assert_eq!(refused, Err(ERR_HOME_WRITE));
+        assert!(!path.exists());
+        let original = "model: m # mine\n";
+        std::fs::write(&path, original).expect("config");
+        let refused = save_home_with(home, "telegram", "1", None, "n", fail);
+        assert_eq!(refused, Err(ERR_HOME_WRITE));
+        assert_eq!(std::fs::read_to_string(&path).expect("config"), original);
     }
 
     #[tokio::test]

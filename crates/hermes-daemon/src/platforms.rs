@@ -26,6 +26,12 @@
 //!   names only the profile and platform, never a credential or
 //!   account id.
 //!
+//! **Home channel.** [`Binding::home`] is what the settings said at boot;
+//! `/sethome` changes it while the bot runs. [`refresh_home_channels`]
+//! copies the former into the mailbox once per start and
+//! [`effective_home_channel`] answers where a delivery goes now. A home
+//! channel is a destination only: it admits nobody.
+//!
 //! `Ok(None)` from a factory means the platform is disabled for that
 //! profile and is simply omitted. Adapters not yet converted to a
 //! factory keep their Wave 11.3 registration in `serve.rs`.
@@ -36,6 +42,7 @@ use std::sync::Arc;
 use hermes_agent::turn_factory::{ProcessEnvSnapshot, ProfileSecrets};
 use hermes_gateway::admission::PlatformAdmission;
 use hermes_gateway::{AdapterRegistry, PlatformAdapter, Route};
+use hermes_store::messaging::Mailbox;
 
 pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
@@ -294,6 +301,66 @@ pub fn collect(
         });
     }
     Ok(catalogs)
+}
+
+/// Mailbox key of a bot's home channel.
+fn home_key(platform: &str, account: &str) -> String {
+    serde_json::json!([platform, account]).to_string()
+}
+
+/// What the mailbox holds for a bot without a home channel.
+const NO_HOME: &str = "{}";
+
+/// Where cron jobs and cross-platform messages of this bot go now: the
+/// live route `/sethome` saved, otherwise the `configured` one
+/// ([`Binding::home`]), otherwise nowhere. Reads the mailbox, so call it
+/// off the reactor.
+///
+/// A stored route that cannot be read is an error, not a missing one:
+/// falling back would deliver to a chat that is no longer the home.
+pub fn effective_home_channel(
+    mailbox: &Mailbox,
+    platform: &str,
+    account: &str,
+    configured: Option<&Route>,
+) -> Result<Option<Route>, String> {
+    let live = mailbox
+        .home(&home_key(platform, account))
+        .map_err(|err| format!("messaging store: {err}"))?;
+    match live.as_deref() {
+        None | Some(NO_HOME) => Ok(configured.cloned()),
+        Some(route) => serde_json::from_str(route)
+            .map(Some)
+            .map_err(|_| "the stored home channel is unreadable".to_owned()),
+    }
+}
+
+/// Make `home` the live home channel of a bot, or record that it has none.
+/// The caller has saved it to the profile's settings already.
+pub(crate) fn set_live_home(
+    mailbox: &Mailbox,
+    platform: &str,
+    account: &str,
+    home: Option<&Route>,
+) -> Result<(), String> {
+    let route = match home {
+        Some(route) => serde_json::to_string(route).map_err(|err| format!("home route: {err}"))?,
+        None => NO_HOME.to_owned(),
+    };
+    mailbox
+        .set_home(&home_key(platform, account), &route)
+        .map_err(|err| format!("messaging store: {err}"))
+}
+
+/// Replace the live home channels of a profile's bots by what its settings
+/// say, as read by [`collect`]. Boot calls this before anything is
+/// delivered, so a home changed or removed by hand while the gateway was
+/// down does not live on in the mailbox.
+pub fn refresh_home_channels(catalog: &Catalog, mailbox: &Mailbox) -> Result<(), String> {
+    for (platform, binding) in &catalog.bindings {
+        set_live_home(mailbox, platform, &binding.account, binding.home.as_ref())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -739,5 +806,56 @@ mod tests {
         assert_eq!(dm_rule(&typo, "telegram", false), Err(ERR_DM_RULE));
         let wrong_type = doc("unauthorized_dm_behavior: 3\n");
         assert_eq!(dm_rule(&wrong_type, "telegram", false), Err(ERR_DM_RULE));
+    }
+
+    #[test]
+    fn home_channel_follows_the_settings_at_boot_and_the_chat_afterwards() {
+        use hermes_gateway::Kind;
+        let root = tempfile::tempdir().expect("root");
+        let mailbox = Mailbox::open(root.path()).expect("mailbox");
+        let route = |chat: &str| Route {
+            chat: chat.to_owned(),
+            kind: Kind::Group,
+            thread: Some("7".to_owned()),
+            scope: None,
+        };
+        let home = |configured: Option<&Route>| {
+            effective_home_channel(&mailbox, "telegram", "111", configured).expect("home")
+        };
+        let configured = route("-1");
+        assert_eq!(home(None), None);
+        assert_eq!(home(Some(&configured)), Some(route("-1")));
+        set_live_home(&mailbox, "telegram", "111", Some(&route("-2"))).expect("set");
+        assert_eq!(
+            home(Some(&configured)),
+            Some(route("-2")),
+            "the live one wins"
+        );
+        let other = effective_home_channel(&mailbox, "telegram", "222", None);
+        assert_eq!(other, Ok(None), "another bot does not inherit it");
+
+        let mut catalogs = collect(
+            vec![profile("default", root.path())],
+            &process_env(),
+            &[("telegram", fake_telegram as Factory)],
+        )
+        .expect("collect");
+        take_seen();
+        let catalog = &mut catalogs[0];
+        refresh_home_channels(catalog, &mailbox).expect("refresh");
+        assert_eq!(home(None), None, "a home no longer configured is gone");
+        catalog.bindings.get_mut("telegram").expect("bot").home = Some(route("-3"));
+        refresh_home_channels(catalog, &mailbox).expect("refresh");
+        assert_eq!(home(None), Some(route("-3")));
+        assert!(
+            catalog.bindings["telegram"].admission == PlatformAdmission::default(),
+            "a home channel admits nobody"
+        );
+
+        mailbox
+            .set_home(&home_key("telegram", "111"), r#"{"chat":5}"#)
+            .expect("set");
+        let broken = effective_home_channel(&mailbox, "telegram", "111", Some(&configured));
+        assert!(broken.is_err(), "no fallback to another chat");
     }
 }
