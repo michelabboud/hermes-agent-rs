@@ -38,6 +38,10 @@ pub mod discord_tools;
 /// Plan 08 C5 local MCP connections backend (`manage_connections`
 /// enable/authorize over this profile's `mcp_servers`).
 mod mcp_connections;
+/// Plan 08 D4a MCP OAuth metadata discovery and client binding
+/// (protected-resource + authorization-server metadata, issuer
+/// binding, dynamic-registration request shape, PKCE config).
+mod mcp_oauth;
 pub mod speech;
 pub use discord_tools::{
     DiscordGateContext, DiscordPlan, DiscordToolConfig, admit_and_register_chat_tools,
