@@ -34,11 +34,11 @@ use hermes_gateway::messaging::{Choice, Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage};
 use serde_json::{Value, json};
 
-use crate::adapter::DiscordRouting;
+use crate::adapter::{DiscordRouting, MAX_APPLICATION_COMMANDS};
 use crate::pacing::BucketPacer;
 use crate::payload::{
-    ButtonSpec, ButtonStyle, MAX_MESSAGE_LENGTH, action_row_payload, button_payload,
-    parse_snowflake,
+    ButtonSpec, ButtonStyle, MAX_MESSAGE_LENGTH, SlashCommandSpec, action_row_payload,
+    application_command_payload, button_payload, parse_snowflake,
 };
 use crate::transport::{
     DEFAULT_API_BASE, RateLimitHeaders, RestOutcome, RestTransport, request_paced,
@@ -960,6 +960,235 @@ impl RestTransport for NoAuthTransport {
     }
 }
 
+/// Slash-command sync mode (owned by D6; lived in `live` as a
+/// setup carrier, defined here so the sync worker, the gateway job
+/// and the tests share one enum without a feature gate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandSync {
+    /// Diff the remote registry: GET the current commands, POST
+    /// missing managed commands, PATCH changed ones by id. Foreign
+    /// definitions are preserved, never deleted or rewritten.
+    Safe,
+    /// Replace the whole remote set with one bulk PUT.
+    Bulk,
+    /// Never sync: zero requests.
+    Off,
+}
+
+/// Fixed warning surfaced when safe sync stops adding at Discord's
+/// 100-command cap (managed commands beyond capacity are skipped,
+/// never applied partially).
+pub const COMMAND_SYNC_CAP_WARNING: &str =
+    "Discord slash command sync reached the 100-command cap; extra managed commands were skipped.";
+
+/// Outcome counts of one [`sync_slash_commands`] run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommandSyncSummary {
+    /// Managed commands already matching the remote registry.
+    pub unchanged: usize,
+    /// Managed commands created with POST.
+    pub created: usize,
+    /// Managed commands rewritten with PATCH by id.
+    pub updated: usize,
+    /// Managed commands skipped past the 100-command cap.
+    pub skipped_over_cap: usize,
+    /// Commands replaced by one bulk PUT (Bulk mode only).
+    pub replaced: usize,
+}
+
+impl CommandSyncSummary {
+    /// Whether managed commands were left out at the cap.
+    pub fn at_capacity(&self) -> bool {
+        self.skipped_over_cap > 0
+    }
+}
+
+/// Map a non-2xx sync outcome to a platform error carrying Discord's
+/// own message (capped). Rate-limit exhaustion after
+/// [`request_paced`]'s retries is terminal here: the caller records
+/// the failure without retrying, so there are no retry storms.
+fn sync_outcome_error(outcome: &RestOutcome, action: &str) -> AdapterError {
+    let detail = match serde_json::from_slice::<Value>(&outcome.body) {
+        Ok(value) => value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("no error message")
+            .to_owned(),
+        Err(_) => String::from_utf8_lossy(&outcome.body).into_owned(),
+    };
+    let detail: String = if detail.chars().count() > 512 {
+        detail.chars().take(512).collect()
+    } else {
+        detail
+    };
+    if outcome.status == 429 {
+        platform_err(format!(
+            "{action}: rate limited (HTTP 429) after retries: {detail}"
+        ))
+    } else {
+        platform_err(format!("{action}: HTTP {}: {detail}", outcome.status))
+    }
+}
+
+/// Semantic projection of one desired spec: the fields Hermes
+/// manages. Provider-added defaults (ids, versions, permissions,
+/// install types, contexts) are ignored in the comparison.
+fn desired_projection(spec: &SlashCommandSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "description": spec.description,
+        "type": 1,
+        "options": spec.options.iter().map(|option| json!({
+            "name": option.name,
+            "description": option.description,
+            "type": option.option_type,
+            "required": option.required,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Semantic projection of one remote registry entry, reduced to the
+/// same managed fields. Entries carrying extra provider fields or
+/// richer option shapes still compare equal when the managed subset
+/// matches.
+fn remote_projection(remote: &Value) -> Value {
+    let options = remote
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|option| {
+                    json!({
+                        "name": option.get("name").and_then(Value::as_str).unwrap_or(""),
+                        "description": option.get("description").and_then(Value::as_str).unwrap_or(""),
+                        "type": option.get("type").and_then(Value::as_u64).unwrap_or(0),
+                        "required": option.get("required").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "name": remote.get("name").and_then(Value::as_str).unwrap_or(""),
+        "description": remote.get("description").and_then(Value::as_str).unwrap_or(""),
+        "type": remote.get("type").and_then(Value::as_u64).unwrap_or(1),
+        "options": options,
+    })
+}
+
+/// Dispatch slash-command sync by policy. Safe diffs the registry,
+/// Bulk replaces it through the shared bulk PUT, Off performs zero
+/// requests. Only commands the port can handle are advertised: every
+/// spec is validated through [`application_command_payload`] first,
+/// so one invalid spec fails the sync before any request is made.
+pub async fn sync_slash_commands(
+    transport: &dyn RestTransport,
+    pacer: &StdMutex<BucketPacer>,
+    application_id: &str,
+    commands: &[SlashCommandSpec],
+    mode: CommandSync,
+) -> Result<CommandSyncSummary, AdapterError> {
+    match mode {
+        CommandSync::Off => Ok(CommandSyncSummary::default()),
+        CommandSync::Safe => sync_commands_safe(transport, pacer, application_id, commands).await,
+        CommandSync::Bulk => {
+            crate::adapter::put_application_commands(transport, pacer, application_id, commands)
+                .await?;
+            Ok(CommandSyncSummary {
+                replaced: commands.len(),
+                ..CommandSyncSummary::default()
+            })
+        }
+    }
+}
+
+/// Safe sync: GET the current `applications/{id}/commands` registry,
+/// POST managed commands missing remotely, PATCH managed commands
+/// whose semantic fields changed (by id). Foreign definitions are
+/// preserved: they are never deleted, rewritten, or taken over, and
+/// provider-added defaults are ignored in the comparison. Creating
+/// stops at Discord's 100-command cap (updates need no capacity);
+/// an unchanged remote registry costs exactly one GET.
+pub async fn sync_commands_safe(
+    transport: &dyn RestTransport,
+    pacer: &StdMutex<BucketPacer>,
+    application_id: &str,
+    commands: &[SlashCommandSpec],
+) -> Result<CommandSyncSummary, AdapterError> {
+    let application_id = parse_snowflake(application_id, "application_id")?;
+    // Validate every spec up front: one unhandled command fails the
+    // sync before any mutation, never halfway through it.
+    let mut desired: Vec<(&SlashCommandSpec, Value)> = Vec::with_capacity(commands.len());
+    {
+        let mut seen = std::collections::HashSet::new();
+        for spec in commands {
+            if !seen.insert(spec.name.to_lowercase()) {
+                return Err(malformed(format!(
+                    "command sync: duplicate managed command {:?}",
+                    spec.name
+                )));
+            }
+            desired.push((spec, application_command_payload(spec)?));
+        }
+    }
+    let path = format!("applications/{application_id}/commands");
+    let listing = request_paced(transport, pacer, "GET", &path, &Value::Null).await?;
+    if !(200..300).contains(&listing.status) {
+        return Err(sync_outcome_error(&listing, "command sync list"));
+    }
+    let remote: Vec<Value> = serde_json::from_slice(&listing.body)
+        .map_err(|error| malformed(format!("command sync list: unreadable body: {error}")))?;
+    // Remote chat-input commands by lowercase name. Other command
+    // types belong to another surface and count only toward the cap.
+    let mut by_name: HashMap<String, &Value> = HashMap::new();
+    for entry in &remote {
+        if entry.get("type").and_then(Value::as_u64).unwrap_or(1) != 1 {
+            continue;
+        }
+        if let Some(name) = entry.get("name").and_then(Value::as_str) {
+            by_name.entry(name.to_lowercase()).or_insert(entry);
+        }
+    }
+    let mut summary = CommandSyncSummary::default();
+    let mut total = remote.len();
+    for (spec, body) in &desired {
+        match by_name.get(&spec.name.to_lowercase()) {
+            None => {
+                if total >= MAX_APPLICATION_COMMANDS {
+                    summary.skipped_over_cap += 1;
+                    continue;
+                }
+                let created = request_paced(transport, pacer, "POST", &path, body).await?;
+                if !(200..300).contains(&created.status) {
+                    return Err(sync_outcome_error(&created, "command sync create"));
+                }
+                summary.created += 1;
+                total += 1;
+            }
+            Some(current) => {
+                if remote_projection(current) == desired_projection(spec) {
+                    summary.unchanged += 1;
+                    continue;
+                }
+                let id = current
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| malformed("command sync: remote command has no id"))?;
+                parse_snowflake(id, "command id")?;
+                let patch_path = format!("{path}/{id}");
+                let patched = request_paced(transport, pacer, "PATCH", &patch_path, body).await?;
+                if !(200..300).contains(&patched.status) {
+                    return Err(sync_outcome_error(&patched, "command sync update"));
+                }
+                summary.updated += 1;
+            }
+        }
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,5 +1340,89 @@ mod tests {
         assert_eq!(bot_calls[0].0, "PATCH");
         assert_eq!(bot_calls[0].1, "channels/7/messages/9");
         assert_eq!(bot_calls[0].2, retire_prompt_body());
+    }
+
+    fn slash_spec(name: &str, description: &str) -> SlashCommandSpec {
+        SlashCommandSpec {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            options: Vec::new(),
+        }
+    }
+
+    fn remote_command(id: &str, name: &str, description: &str) -> Value {
+        json!({
+            "id": id,
+            "type": 1,
+            "name": name,
+            "description": description,
+            "options": [],
+            "default_member_permissions": null,
+            "dm_permission": true,
+            "version": "1",
+        })
+    }
+
+    #[tokio::test]
+    async fn safe_sync_preserves_foreign_slash() {
+        let remote = vec![
+            remote_command("111", "help", "Show help"),
+            remote_command("222", "weather", "Foreign weather"),
+        ];
+        let bot = Arc::new(FakeTransport::new(vec![
+            outcome(
+                200,
+                &serde_json::to_string(&remote).expect("remote serializes"),
+            ),
+            outcome(201, r#"{"id":"333","name":"stop"}"#),
+        ]));
+        let pacer = TestMutex::new(BucketPacer::new());
+        let summary = sync_slash_commands(
+            bot.as_ref(),
+            &pacer,
+            "42",
+            &[
+                slash_spec("help", "Show help"),
+                slash_spec("stop", "Stop session"),
+            ],
+            CommandSync::Safe,
+        )
+        .await
+        .expect("safe sync ok");
+        assert_eq!(summary.unchanged, 1, "help must not be rewritten");
+        assert_eq!(summary.created, 1, "stop must be created");
+        assert_eq!(summary.updated, 0, "nothing changed in place");
+        let calls = bot.calls();
+        assert_eq!(calls.len(), 2, "GET plus one POST, no more: {calls:?}");
+        assert_eq!(calls[0].0, "GET");
+        assert_eq!(calls[0].1, "applications/42/commands");
+        assert_eq!(calls[1].0, "POST");
+        assert_eq!(calls[1].1, "applications/42/commands");
+        assert_eq!(calls[1].2["name"], json!("stop"));
+        assert!(
+            !calls.iter().any(|(_, path, _)| path.contains("222")),
+            "the foreign weather command must never be touched: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn off_sync_makes_no_request() {
+        let bot = Arc::new(FakeTransport::new(vec![]));
+        let pacer = TestMutex::new(BucketPacer::new());
+        let summary = sync_slash_commands(
+            bot.as_ref(),
+            &pacer,
+            "42",
+            &[slash_spec("stop", "Stop session")],
+            CommandSync::Off,
+        )
+        .await
+        .expect("off sync ok");
+        assert_eq!(summary, CommandSyncSummary::default());
+        assert!(
+            bot.calls().is_empty(),
+            "off must perform zero requests: {:?}",
+            bot.calls()
+        );
     }
 }
