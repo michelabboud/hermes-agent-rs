@@ -24,22 +24,24 @@
 //!
 //! [`resolve_tts`] (plan 07 S09c) builds the one synthesis client the
 //! profile's `tts.provider` selects, from that vendor's route and its
-//! `tts.<provider>` options. Names without a built-in engine in this
-//! build (the default `edge`, the local engines, anything unknown) are
-//! refused by name rather than redirected to another engine.
+//! `tts.<provider>` options; the default `edge` engine (plan 07 S16)
+//! needs no route or key. Names without a built-in engine in this
+//! build (the local engines, anything unknown) are refused by name
+//! rather than redirected to another engine.
 //!
 //! Errors name the missing key or the offending setting and never carry
 //! a key or URL value. [`SpeechRoute`] deliberately derives neither
 //! `Debug` nor `Serialize`, so a key cannot reach a log by formatting.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use hermes_media::speech_command::{DEFAULT_EDGE_PYTHON, DEFAULT_EDGE_VOICE, EdgeTts};
 use hermes_media::speech_config::{SpeechConfig, validated_speech_host};
 use hermes_media::stt::{HttpSttClient, OpenAiSttDialect, RestSttDialect, SttOptions, SttProvider};
 use hermes_media::stt_prepare::SttPrepOptions;
@@ -558,8 +560,11 @@ const MINIMAX_GROUP_ID_ENV: &str = "MINIMAX_GROUP_ID";
 /// unpinned. Gemini's `tts.gemini.persona_prompt_file` is read only from
 /// inside `home`.
 ///
-/// A name without a built-in HTTP engine — including the default `edge`
-/// and the local engines, until their tasks land — fails with
+/// The default `edge` engine (plan 07 S16) is the local Python
+/// sidecar: `tts.edge.python` (default `python3`) and `tts.edge.voice`
+/// (default `en-US-AriaNeural`), with its speed layered provider >
+/// global > 1.0 into the client. A name without a built-in engine —
+/// the local engines, until their tasks land — fails with
 /// `TTS provider '<name>' is not available`: text is never sent to a
 /// different engine than the one the operator chose.
 pub async fn resolve_tts(
@@ -732,10 +737,25 @@ pub async fn resolve_tts(
                 ..http(Arc::new(client), None, true)
             })
         }
+        "edge" => {
+            // The default engine: a local Python sidecar with no route
+            // or key. The layered speed lives in the client (provider >
+            // global > 1.0); a per-call override still wins over it.
+            let speed = layered_speed(section, global);
+            let client = EdgeTts::new(
+                PathBuf::from(nonblank_or(text("python")?, DEFAULT_EDGE_PYTHON)),
+                nonblank_or(text("voice")?, DEFAULT_EDGE_VOICE),
+                speed.unwrap_or(1.0),
+            )
+            .map_err(media)?;
+            let mut resolved = http(Arc::new(client), speed, false);
+            resolved.preferred_format = Some("mp3".to_owned());
+            Ok(resolved)
+        }
         "nous" => Err(NOUS_GATEWAY_UNAVAILABLE.to_owned()),
-        // `edge` (S16), `piper`/command engines (S17), `neutts` and
-        // `kittentts` (S17b) have no engine in this build yet; refusing
-        // keeps speech from looking configured when it is not.
+        // `piper`/command engines (S17), `neutts` and `kittentts`
+        // (S17b) have no engine in this build yet; refusing keeps
+        // speech from looking configured when it is not.
         _ => Err(format!("TTS provider '{name}' is not available")),
     }
 }
@@ -2293,22 +2313,49 @@ mod tests {
         let (_, body) = wire_body(&resolved, &transport, TtsRequest::new("Hello")).await;
         assert_eq!(body["model"], "acme/first-tts");
 
-        // Explicit unknown, not-yet-built local engines and the default
-        // Edge engine get the same honest refusal and never fall back.
+        // Explicit unknown and not-yet-built local engines get the
+        // honest refusal and never fall back.
         for (selection, name) in [
             (json!({"tts": {"provider": "Festival"}}), "festival"),
             (json!({"tts": {"provider": "piper"}}), "piper"),
             (json!({"tts": {"provider": "neutts"}}), "neutts"),
             (json!({"tts": {"provider": "kittentts"}}), "kittentts"),
-            (json!({"tts": {"provider": "edge"}}), "edge"),
-            (json!({}), "edge"),
-            (json!({"tts": {"provider": "   "}}), "edge"),
         ] {
             let transport = Arc::new(CatalogTransport::answering(vec![audio_response()]));
             let message = resolve_err(home.path(), &selection, &keys, &transport).await;
             assert_eq!(message, format!("TTS provider '{name}' is not available"));
             assert!(transport.captured().is_empty());
         }
+
+        // The default Edge engine resolves with no key and no HTTP
+        // call, explicit, absent or blank alike; it must be asked for
+        // MP3 and its speed layers provider > global > client default.
+        for selection in [
+            json!({"tts": {"provider": "edge"}}),
+            json!({}),
+            json!({"tts": {"provider": "   "}}),
+        ] {
+            let transport = Arc::new(CatalogTransport::answering(vec![audio_response()]));
+            let resolved = resolve_ok(home.path(), &selection, &keys, &transport).await;
+            assert_eq!(resolved.provider.name(), "edge", "{selection}");
+            assert_eq!(resolved.preferred_format.as_deref(), Some("mp3"));
+            assert!(!resolved.wants_native_opus);
+            assert!(resolved.voice_opt_in);
+            assert_eq!(resolved.speed, None, "{selection}");
+            assert!(transport.captured().is_empty(), "edge makes no HTTP call");
+        }
+        let configured = json!({"tts": {
+            "provider": "edge",
+            "speed": 0.8,
+            "edge": {"speed": 1.25, "python": "python3.12", "voice": "en-GB-RyanNeural"}
+        }});
+        let transport = Arc::new(CatalogTransport::answering(Vec::new()));
+        let resolved = resolve_ok(home.path(), &configured, &keys, &transport).await;
+        assert_eq!(resolved.provider.name(), "edge");
+        assert_eq!(resolved.speed, Some(1.25));
+        let global_only = json!({"tts": {"provider": "edge", "speed": "0.8"}});
+        let resolved = resolve_ok(home.path(), &global_only, &keys, &transport).await;
+        assert_eq!(resolved.speed, Some(0.8));
 
         // A selected provider without its key is a named error, never
         // another vendor's client.
