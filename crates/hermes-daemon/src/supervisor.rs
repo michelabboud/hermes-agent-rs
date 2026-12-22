@@ -44,6 +44,12 @@
 //!   the start of shutdown) and stragglers are aborted and joined; then
 //!   `shutdown()` is called on every adapter, each bounded by
 //!   `config.adapter_shutdown_timeout`. A [`DrainReport`] is returned.
+//! - **Supervised** ([`Supervisor::run_supervised`]) is the same loop for
+//!   one profile of a daemon that serves several. The daemon's coordinator
+//!   owns what they share: it moves the gateway state, it closes every
+//!   adapter once, after the last send of any kind, and one drain deadline
+//!   holds for all. The supervisor reports platform states under its own
+//!   profile and says when recovery and intake are over.
 //!
 //! Settlement is negative for every event that was not durably
 //! accepted, so a platform with acknowledgments (a webhook ack barrier,
@@ -55,8 +61,9 @@
 //! timed-out or shutdown-cancelled poll drops that future.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -158,7 +165,8 @@ impl Default for SupervisorConfig {
     }
 }
 
-/// Outcome of one `Supervisor::run` (always after drain + close).
+/// Outcome of one `Supervisor::run` (always after drain + close), or of
+/// several, merged by [`DrainReport::absorb`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainReport {
     /// Events taken from adapters (accepted or not).
@@ -183,6 +191,52 @@ pub struct DrainReport {
     pub drained_clean: bool,
 }
 
+impl Default for DrainReport {
+    /// Nothing ran, so nothing was left behind.
+    fn default() -> Self {
+        Self {
+            received: 0,
+            completed: 0,
+            handler_failures: 0,
+            abandoned: 0,
+            ticks: 0,
+            poll_timeouts: 0,
+            closed_platforms: Vec::new(),
+            drained_platforms: Vec::new(),
+            drained_clean: true,
+        }
+    }
+}
+
+impl DrainReport {
+    /// Add the report of the supervisor of `profile`. Counters add up and
+    /// the whole is clean only when every part is. The platforms of a named
+    /// profile are listed as `<profile>/<platform>`, so that two bots of one
+    /// platform stay apart; those of the default profile keep their id.
+    pub fn absorb(&mut self, profile: &str, part: DrainReport) {
+        let qualified = |platforms: Vec<String>| {
+            platforms.into_iter().map(move |platform| {
+                if profile == hermes_home::DEFAULT_PROFILE {
+                    platform
+                } else {
+                    format!("{profile}/{platform}")
+                }
+            })
+        };
+        self.received += part.received;
+        self.completed += part.completed;
+        self.handler_failures += part.handler_failures;
+        self.abandoned += part.abandoned;
+        self.ticks += part.ticks;
+        self.poll_timeouts += part.poll_timeouts;
+        self.closed_platforms
+            .extend(qualified(part.closed_platforms));
+        self.drained_platforms
+            .extend(qualified(part.drained_platforms));
+        self.drained_clean &= part.drained_clean;
+    }
+}
+
 /// Shutdown signal shared with the binary's signal handlers.
 pub type ShutdownSender = watch::Sender<bool>;
 /// Receiver end handed to the supervisor loop.
@@ -191,6 +245,22 @@ pub type ShutdownReceiver = watch::Receiver<bool>;
 /// Create a shutdown watch pair, initially `false` (running).
 pub fn shutdown_pair() -> (ShutdownSender, ShutdownReceiver) {
     watch::channel(false)
+}
+
+/// What ties a supervisor to the coordinator of a daemon that runs one for
+/// each profile. Both notices are also over when the supervisor drops them
+/// unsent, because it stopped before it came that far.
+pub struct Supervised {
+    /// The profile's home; its platform states are recorded there.
+    pub home: PathBuf,
+    /// When draining ends, for every supervisor of the daemon and for the
+    /// coordinator: whoever sees the shutdown first sets it.
+    pub deadline: Arc<OnceLock<Instant>>,
+    /// Sent once what a previous process left is in hand, so that new sends
+    /// may start.
+    pub recovered: oneshot::Sender<()>,
+    /// Sent during the shutdown once nothing more is taken in.
+    pub quiesced: oneshot::Sender<()>,
 }
 
 /// Supervisor over one profile's adapters and handler.
@@ -231,25 +301,67 @@ impl Supervisor {
     /// Run until `shutdown` flips true, then drain and close.
     /// Consumes the supervisor: adapters are closed exactly once,
     /// after in-flight Work finishes or the drain deadline hits.
-    pub async fn run(
+    pub async fn run(self, state: Arc<RuntimeState>, shutdown: ShutdownReceiver) -> DrainReport {
+        for adapter in &self.adapters {
+            state.set_platform_state(adapter.platform(), "running");
+        }
+        if !*shutdown.borrow() {
+            state.set_gateway_state(STATE_RUNNING);
+        }
+        let closing = self.adapters.clone();
+        let config = self.config;
+        let report = self.supervise(Arc::clone(&state), shutdown, None).await;
+        for adapter in &closing {
+            if tokio::time::timeout(config.adapter_shutdown_timeout, adapter.shutdown())
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "hermes-agent gateway: {}: adapter shutdown exceeded its bound",
+                    adapter.platform()
+                );
+            }
+            state.set_platform_state(adapter.platform(), "closed");
+        }
+        report
+    }
+
+    /// Run over adapters that the coordinator behind `link` has started and
+    /// will close: until `shutdown` flips true, then drain. The adapters
+    /// still send when this returns, and the gateway state is untouched.
+    pub async fn run_supervised(
+        self,
+        state: Arc<RuntimeState>,
+        shutdown: ShutdownReceiver,
+        link: Supervised,
+    ) -> DrainReport {
+        self.supervise(state, shutdown, Some(link)).await
+    }
+
+    /// The loop and the drain, up to the point where adapters may close.
+    async fn supervise(
         self,
         state: Arc<RuntimeState>,
         mut shutdown: ShutdownReceiver,
+        link: Option<Supervised>,
     ) -> DrainReport {
         let Supervisor {
             adapters,
             handler,
             config,
         } = self;
-
-        for adapter in &adapters {
-            state.set_platform_state(adapter.platform(), "running");
-        }
+        let coordinated = link.is_some();
+        let (home, shared_deadline, recovered, quiesced) = match link {
+            Some(link) => (
+                Some(link.home),
+                link.deadline,
+                Some(link.recovered),
+                Some(link.quiesced),
+            ),
+            None => (None, Arc::default(), None, None),
+        };
         // Already shutting down before we start: receive nothing.
         let stopping_at_start = *shutdown.borrow();
-        if !stopping_at_start {
-            state.set_gateway_state(STATE_RUNNING);
-        }
 
         let counters = Arc::new(ReceiveCounters::default());
         // Each receive loop has at most one event outstanding plus its
@@ -260,6 +372,7 @@ impl Supervisor {
             handler,
             config,
             Arc::clone(&state),
+            home,
             inbound_rx,
         );
         let mut tick = tokio::time::interval(config.tick);
@@ -294,6 +407,10 @@ impl Supervisor {
             }
         }
         if !stopping {
+            if let Some(recovered) = recovered {
+                // Nobody waits for it when the coordinator is stopping.
+                let _ = recovered.send(());
+            }
             for (index, adapter) in adapters.iter().enumerate() {
                 let receiver = Receiver {
                     index,
@@ -383,9 +500,16 @@ impl Supervisor {
         }
 
         // ---- Shutdown: stop receiving, settle what was not accepted,
-        // quiesce, join receives, then drain Work and close adapters.
-        state.set_gateway_state(STATE_DRAINING);
-        let drain_deadline = Instant::now() + config.drain_deadline;
+        // quiesce, join receives, then drain Work.
+        if coordinated {
+            for adapter in admission.open_adapters() {
+                admission.report(adapter.platform(), STATE_DRAINING);
+            }
+        } else {
+            state.set_gateway_state(STATE_DRAINING);
+        }
+        let drain_deadline =
+            *shared_deadline.get_or_init(|| Instant::now() + config.drain_deadline);
 
         // A running acceptance may be committing a durable claim: give
         // it the drain window rather than cutting it mid-write.
@@ -402,6 +526,10 @@ impl Supervisor {
         admission.refuse_unaccepted().await;
         admission.quiesce_open().await;
         admission.join_receivers().await;
+        if let Some(quiesced) = quiesced {
+            // Nobody waits for it when the coordinator gave up waiting.
+            let _ = quiesced.send(());
+        }
 
         // A running delivery pass finishes (bounded) or is aborted
         // before any adapter closes; an aborted send is retried at the
@@ -427,19 +555,6 @@ impl Supervisor {
 
         let abandoned = admission.drain_work(drain_deadline).await;
 
-        for adapter in &adapters {
-            if tokio::time::timeout(config.adapter_shutdown_timeout, adapter.shutdown())
-                .await
-                .is_err()
-            {
-                eprintln!(
-                    "hermes-agent gateway: {}: adapter shutdown exceeded its bound",
-                    adapter.platform()
-                );
-            }
-            state.set_platform_state(adapter.platform(), "closed");
-        }
-
         DrainReport {
             received: counters.received.load(Ordering::SeqCst),
             completed: admission.completed,
@@ -456,7 +571,7 @@ impl Supervisor {
 
 /// Tell the service manager that the loop is alive. Best-effort: a notify
 /// transport failure must never kill the supervision loop.
-fn watchdog_tick() {
+pub(crate) fn watchdog_tick() {
     #[cfg(all(target_os = "linux", feature = "systemd"))]
     let _ = crate::systemd::notify_watchdog_tick();
 }
@@ -524,6 +639,9 @@ struct Admission {
     handler: Arc<dyn InboundHandler>,
     config: SupervisorConfig,
     state: Arc<RuntimeState>,
+    /// The profile whose platform states these are; `None` is the daemon's
+    /// own.
+    home: Option<PathBuf>,
     inbound: mpsc::Receiver<Inbound>,
     receivers: JoinSet<()>,
     receiver_ids: HashMap<tokio::task::Id, usize>,
@@ -550,6 +668,7 @@ impl Admission {
         handler: Arc<dyn InboundHandler>,
         config: SupervisorConfig,
         state: Arc<RuntimeState>,
+        home: Option<PathBuf>,
         inbound: mpsc::Receiver<Inbound>,
     ) -> Self {
         let count = adapters.len();
@@ -558,6 +677,7 @@ impl Admission {
             handler,
             config,
             state,
+            home,
             inbound,
             receivers: JoinSet::new(),
             receiver_ids: HashMap::new(),
@@ -575,6 +695,16 @@ impl Admission {
 
     fn platform(&self, index: usize) -> &str {
         self.adapters[index].platform()
+    }
+
+    /// Record the state of one of the profile's platforms.
+    fn report(&self, platform: &str, platform_state: &str) {
+        match &self.home {
+            Some(home) => self
+                .state
+                .set_profile_platform(home, platform, platform_state),
+            None => self.state.set_platform_state(platform, platform_state),
+        }
     }
 
     /// How much Work that is not for a control event may run.
@@ -755,7 +885,7 @@ impl Admission {
         if self.open[index] {
             self.open[index] = false;
             let platform = self.platform(index).to_owned();
-            self.state.set_platform_state(&platform, "closed");
+            self.report(&platform, "closed");
             self.closed_platforms.push(platform);
         }
     }
@@ -1282,6 +1412,99 @@ mod tests {
             tokio::time::sleep(StdDuration::from_millis(5)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn reports_merge_into_one() {
+        let part = |clean: bool, platform: &str| DrainReport {
+            received: 3,
+            completed: 2,
+            handler_failures: 1,
+            abandoned: usize::from(!clean),
+            ticks: 5,
+            poll_timeouts: 7,
+            closed_platforms: vec![format!("{platform}-closed")],
+            drained_platforms: vec![platform.to_owned()],
+            drained_clean: clean,
+        };
+        let mut whole = DrainReport::default();
+        assert!(whole.drained_clean, "nothing is left of nothing");
+        whole.absorb("default", part(true, "telegram"));
+        assert!(whole.drained_clean);
+        whole.absorb("work", part(false, "telegram"));
+        whole.absorb("ops", part(true, "telegram"));
+        assert_eq!(
+            whole,
+            DrainReport {
+                received: 9,
+                completed: 6,
+                handler_failures: 3,
+                abandoned: 1,
+                ticks: 15,
+                poll_timeouts: 21,
+                closed_platforms: ["", "work/", "ops/"]
+                    .map(|profile| format!("{profile}telegram-closed"))
+                    .to_vec(),
+                drained_platforms: ["telegram", "work/telegram", "ops/telegram"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                drained_clean: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn supervised_run_leaves_gateway_and_adapters_to_the_coordinator() {
+        let log = order_log();
+        let adapter = shared_adapter(
+            FakeAdapter::new(
+                "fake",
+                vec![inbound_id("fake", "stuck", "m1")],
+                EmptyBehavior::Pending,
+                Arc::clone(&log),
+            )
+            .with_settle_log(Arc::clone(&log)),
+        );
+        let handler = AcceptingHandler {
+            hold_work_on: Some("stuck".to_owned()),
+            ..AcceptingHandler::new(&log)
+        };
+        let root = tempfile::tempdir().expect("root");
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).expect("profile home");
+        let state = Arc::new(RuntimeState::new(1, root.path().to_path_buf()));
+        state.set_profile_platform(&work, "fake", "running");
+        let before = state.gateway_state();
+        let (stop, shutdown) = shutdown_pair();
+        let (recovered, is_recovered) = oneshot::channel();
+        let (quiesced, is_quiesced) = oneshot::channel();
+        // Another supervisor saw the shutdown first: its deadline holds.
+        let deadline = Arc::new(OnceLock::new());
+        let common = Instant::now() + StdDuration::from_millis(400);
+        deadline.set(common).expect("set once");
+        let supervisor =
+            Supervisor::shared(vec![Arc::clone(&adapter)], Arc::new(handler), test_config());
+        let link = Supervised {
+            home: work.clone(),
+            deadline,
+            recovered,
+            quiesced,
+        };
+        let run = tokio::spawn(supervisor.run_supervised(Arc::clone(&state), shutdown, link));
+        is_recovered.await.expect("recovery is over");
+        wait_until(|| entries(&log).contains(&"settled:m1:true".into()), "m1").await;
+        stop.send_replace(true);
+        is_quiesced.await.expect("intake is over");
+        assert!(entries(&log).contains(&"quiesce:fake".to_owned()));
+        assert_eq!(state.profile_platforms(&work)["fake"], STATE_DRAINING);
+
+        let report = run.await.expect("no panic");
+        assert!(Instant::now() >= common);
+        assert_eq!((report.abandoned, report.drained_clean), (1, false));
+        assert_eq!(report.drained_platforms, ["fake"]);
+        assert!(!entries(&log).contains(&"adapter-shutdown:fake".to_owned()));
+        assert_eq!(state.gateway_state(), before);
+        assert!(state.platforms().is_empty(), "the own profile has no bot");
     }
 
     #[tokio::test]
