@@ -9,6 +9,8 @@
 #[cfg(feature = "live")]
 use crate::adapter::MatrixAdapter;
 use async_trait::async_trait;
+#[cfg(feature = "live")]
+use hermes_gateway::{Download, MediaMessage, Route};
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
 #[cfg(feature = "live")]
@@ -133,6 +135,37 @@ pub trait MatrixClient: Send + Sync {
     #[cfg(feature = "live")]
     fn sync_status(&self) -> SyncLoopStatus {
         SyncLoopStatus::Unsupported
+    }
+
+    /// Download one `mxc://` attachment through the configured
+    /// homeserver's authenticated media endpoint, refusing bodies
+    /// over `max` bytes. Default: explicit
+    /// [`MatrixClientError::Unavailable`] refusal — a client without
+    /// media support must say so, never fetch the mxc hostname
+    /// directly or buffer an unbounded body.
+    #[cfg(feature = "live")]
+    async fn download_mxc(&self, _id: &str, _max: usize) -> Result<Download, MatrixClientError> {
+        Err(MatrixClientError::Unavailable(
+            "media download is not supported by this client".to_owned(),
+        ))
+    }
+
+    /// Upload `msg` (bytes or a local file; never a remote URL) and
+    /// send it into `route`, returning the homeserver event id.
+    /// `voice` selects the native voice form for validated voice
+    /// audio, else plain audio. Default: explicit
+    /// [`MatrixClientError::Unavailable`] refusal — a client without
+    /// media support must say so, never silently drop the upload.
+    #[cfg(feature = "live")]
+    async fn send_room_media(
+        &self,
+        _route: &Route,
+        _msg: &MediaMessage,
+        _voice: bool,
+    ) -> Result<String, MatrixClientError> {
+        Err(MatrixClientError::Unavailable(
+            "media sending is not supported by this client".to_owned(),
+        ))
     }
 
     /// Run one cancelable sync session: verify the token identity, then

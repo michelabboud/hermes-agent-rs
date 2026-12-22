@@ -19,6 +19,8 @@ use crate::sanitize::text_to_formatted_html;
 use async_trait::async_trait;
 #[cfg(feature = "live")]
 use hermes_gateway::messaging::Choice;
+#[cfg(feature = "live")]
+use hermes_gateway::{AdapterCapabilities, Download, Kind, MediaMessage, RemoteFile};
 use hermes_gateway::{
     AdapterError, Event, InboundMessage, Limits, OutboundMessage, PlatformAdapter, ReceiptId, Route,
 };
@@ -1091,6 +1093,101 @@ impl<C: MatrixClient + 'static> PlatformAdapter for MatrixAdapter<C> {
         }
     }
 
+    /// Text plus native media/voice sends (M4, `live` only); without
+    /// the feature the text-only default applies.
+    #[cfg(feature = "live")]
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            text_send: true,
+            media_send: true,
+            voice_send: true,
+            edit_message: false,
+            delete_message: false,
+            typing: false,
+            reactions: false,
+            chat_info: false,
+        }
+    }
+
+    /// Send one media/file message via the client's upload-then-send
+    /// path (M4). Thread-less: use [`PlatformAdapter::media_to`]
+    /// when the send belongs in a thread.
+    #[cfg(feature = "live")]
+    async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        let route = Route {
+            chat: msg.chat_id.clone(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        self.media_to(&route, msg, false).await
+    }
+
+    /// Send one voice/audio message natively via the client's
+    /// upload-then-send path (M4): validated Ogg/Opus audio carries
+    /// the MSC3245 voice marker, anything else rides plain `m.audio`.
+    #[cfg(feature = "live")]
+    async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        let route = Route {
+            chat: msg.chat_id.clone(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        self.media_to(&route, msg, true).await
+    }
+
+    /// Send media or voice to `route`, threads included: unlike the
+    /// trait default (which refuses nonempty threads by name), the
+    /// Matrix client carries M1 thread relations itself, so threaded
+    /// routes forward with the thread intact.
+    #[cfg(feature = "live")]
+    async fn media_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<ReceiptId, AdapterError> {
+        if self.is_closed() {
+            return Err(AdapterError::Unavailable(
+                "matrix adapter is shut down".to_owned(),
+            ));
+        }
+        if route.chat.is_empty() || route.chat != msg.chat_id {
+            return Err(malformed(
+                "route chat does not match message chat".to_owned(),
+            ));
+        }
+        if let Some(thread) = route.thread.as_deref().filter(|thread| !thread.is_empty()) {
+            EventId::parse(thread)
+                .map_err(|e| malformed(format!("invalid route thread {thread:?}: {e}")))?;
+        }
+        if let Some(reply_to) = msg.reply_to.as_deref() {
+            EventId::parse(reply_to)
+                .map_err(|e| malformed(format!("invalid reply_to {reply_to:?}: {e}")))?;
+        }
+        self.client
+            .send_room_media(route, msg, voice)
+            .await
+            .map_err(|e| platform_error(&e))
+    }
+
+    /// Download one `RemoteFile` (a validated `mxc://` id from M4
+    /// intake) through the client's homeserver media endpoint,
+    /// refusing bodies over `max` bytes.
+    #[cfg(feature = "live")]
+    async fn download(&self, file: &RemoteFile, max: usize) -> Result<Download, AdapterError> {
+        if self.is_closed() {
+            return Err(AdapterError::Unavailable(
+                "matrix adapter is shut down".to_owned(),
+            ));
+        }
+        self.client
+            .download_mxc(&file.id, max)
+            .await
+            .map_err(|e| platform_error(&e))
+    }
+
     async fn next_inbound(&self) -> Option<InboundMessage> {
         let mut receiver = self.receiver.lock().await;
         match receiver.as_mut() {
@@ -1852,5 +1949,32 @@ mod tests {
             None
         );
         assert!(adapter.take_pending_redactions().is_empty());
+    }
+
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn media_to_rejects_mismatched_route_without_client_call() {
+        use hermes_gateway::{Kind, MediaMessage, MediaSource};
+        let adapter = MatrixAdapter::new(test_config(), FakeMatrixClient::new());
+        let msg = MediaMessage {
+            chat_id: "!room:hs.example.invalid".to_owned(),
+            source: MediaSource::Bytes(vec![1, 2, 3]),
+            caption: None,
+            file_name: None,
+            reply_to: None,
+        };
+        let route = Route {
+            chat: "!other:hs.example.invalid".to_owned(),
+            kind: Kind::Group,
+            thread: None,
+            scope: None,
+        };
+        match adapter.media_to(&route, &msg, false).await {
+            Err(AdapterError::Malformed { .. }) => {}
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+        assert!(adapter.client.sent().is_empty());
+        assert!(adapter.capabilities().media_send);
+        assert!(adapter.capabilities().voice_send);
     }
 }

@@ -17,7 +17,7 @@ use crate::adapter::{MatrixAdapter, MatrixScope, PLATFORM_ID};
 use crate::client::MatrixClient;
 use crate::dm::{RoomAdmission, classify_room};
 use crate::ids::{EventId, RoomId, UserId};
-use hermes_gateway::{Event, InboundMessage, Kind, Route};
+use hermes_gateway::{Event, FileKind, InboundMessage, Kind, RemoteFile, Route};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -261,6 +261,83 @@ fn formatted_without_blockquotes(formatted: &str) -> String {
     }
 }
 
+/// Validate one `mxc://server/media` attachment id, returning the
+/// `(server, media)` segments. The server must satisfy
+/// [`crate::ids::valid_server_name`]; the media id is one nonempty
+/// segment of ASCII alphanumerics, `_` or `-`. Any query string,
+/// fragment, or extra path segment is rejected: only a single clean
+/// segment is ever persisted as a file id or requested from the
+/// homeserver.
+pub(crate) fn parse_mxc_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("mxc://")?;
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let (server, media) = rest.split_once('/')?;
+    if server.is_empty() || !crate::ids::valid_server_name(server) {
+        return None;
+    }
+    if media.is_empty()
+        || media.contains('/')
+        || !media
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some((server.to_owned(), media.to_owned()))
+}
+
+/// Inbound media class for one admitted `m.image`/`m.audio`/`m.video`
+/// /`m.file` event (Python `_classify_inbound_media`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaClass {
+    Image,
+    Voice,
+    Audio,
+    Video,
+    Document,
+}
+
+/// Build the single [`RemoteFile`] for an admitted media event.
+/// Returns `None` when no validated `mxc://` id can be persisted
+/// (missing/invalid `url`); the caller drops the event.
+fn media_file(content: &Map<String, Value>, body: &str, class: MediaClass) -> Option<RemoteFile> {
+    let url = content.get("url").and_then(Value::as_str)?;
+    let (server, media) = parse_mxc_uri(url)?;
+    let info = content.get("info").and_then(Value::as_object);
+    let mime = info
+        .and_then(|info| info.get("mimetype"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let size = info
+        .and_then(|info| info.get("size"))
+        .and_then(Value::as_u64);
+    let name = content
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let base = body.rsplit('/').next().filter(|base| !base.is_empty())?;
+            Some(base.to_owned())
+        });
+    let kind = match class {
+        MediaClass::Image => FileKind::Image,
+        MediaClass::Voice => FileKind::Voice,
+        MediaClass::Audio => FileKind::Audio,
+        MediaClass::Video => FileKind::Video,
+        MediaClass::Document => FileKind::Document,
+    };
+    Some(RemoteFile {
+        id: format!("mxc://{server}/{media}"),
+        kind,
+        name,
+        mime,
+        size,
+    })
+}
+
 /// Whether the (quote-stripped) text explicitly tags the bot:
 /// `m.mentions.user_ids`, the complete MXID, the Python localpart
 /// word rule, or a rendered Matrix.to link outside blockquotes.
@@ -331,15 +408,39 @@ impl<C: MatrixClient> MatrixAdapter<C> {
             return Ok(None);
         }
 
+        // Encrypted attachment metadata never enters the queue: a
+        // `content.file` object means the bytes are ciphertext the
+        // plaintext client cannot (and must not try to) use.
+        if content_obj.contains_key("file") {
+            return Ok(None);
+        }
+
         let msgtype = content_obj
             .get("msgtype")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let is_notice = match msgtype {
-            "m.text" => false,
-            "m.notice" if self.config.process_notices => true,
+        // Plain text (notices only when configured), else one media
+        // class. `m.audio` with the MSC3245 voice marker rides Voice;
+        // anything else is not admitted.
+        let media_class = match msgtype {
+            "m.text" => None,
+            "m.notice" if self.config.process_notices => None,
+            "m.image" => Some(MediaClass::Image),
+            "m.video" => Some(MediaClass::Video),
+            "m.file" => Some(MediaClass::Document),
+            "m.audio" => Some(
+                if content_obj
+                    .get("org.matrix.msc3245.voice")
+                    .is_some_and(|marker| !marker.is_null())
+                {
+                    MediaClass::Voice
+                } else {
+                    MediaClass::Audio
+                },
+            ),
             _ => return Ok(None),
         };
+        let is_notice = media_class.is_none() && msgtype == "m.notice";
 
         let own_raw = self
             .config
@@ -387,6 +488,17 @@ impl<C: MatrixClient> MatrixAdapter<C> {
             Some(_) => {
                 return Err(RoutingError::Malformed("body is not a string".to_owned()));
             }
+        };
+
+        // Media events persist only a validated mxc id: an invalid
+        // or missing url drops the event before it can reach any
+        // gate or the queue.
+        let files = match media_class {
+            None => Vec::new(),
+            Some(class) => match media_file(content_obj, &body, class) {
+                Some(file) => vec![file],
+                None => return Ok(None),
+            },
         };
 
         let thread_root: Option<String> = match relates_to
@@ -501,7 +613,7 @@ impl<C: MatrixClient> MatrixAdapter<C> {
                 scope: None,
             },
             event_id: event_id.clone(),
-            files: Vec::new(),
+            files,
             addressed: true,
             callback: None,
             bot: is_notice,
@@ -1166,6 +1278,176 @@ mod tests {
                 .expect("ingest follow-up"),
             None,
             "dropped event must not mark thread participation"
+        );
+    }
+
+    fn media_event(
+        event_id: &str,
+        msgtype: &str,
+        body: &str,
+        url: Option<&str>,
+        file: Option<serde_json::Value>,
+        extra: Option<(&str, serde_json::Value)>,
+    ) -> serde_json::Value {
+        let mut event = msg(event_id, ALICE, body);
+        event["content"]["msgtype"] = json!(msgtype);
+        if let Some(url) = url {
+            event["content"]["url"] = json!(url);
+        }
+        if let Some(file) = file {
+            event["content"]["file"] = file;
+        }
+        if let Some((key, value)) = extra {
+            event["content"][key] = value;
+        }
+        event
+    }
+
+    #[test]
+    fn encrypted_matrix_attachment_never_enters_queue() {
+        let adapter = build_adapter(config(), MatrixRouting::default());
+        // Canonical encrypted-file shape: msgtype stays m.file, the
+        // plaintext url is absent and content.file carries the
+        // encrypted-attachment metadata (key/iv/hashes/url).
+        let encrypted = media_event(
+            "$enc:hs.example.invalid",
+            "m.file",
+            "secret.bin",
+            None,
+            Some(json!({
+                "key": {"k": "x", "kty": "oct"},
+                "iv": "AAAAAAAAAAAAAAAAAAAAAA",
+                "hashes": {"sha256": "abc"},
+                "url": "mxc://hs.example.invalid/encmedia",
+                "v": "v2",
+            })),
+            None,
+        );
+        assert_eq!(
+            adapter
+                .ingest_room_event(ROOM, Some(2), &encrypted)
+                .expect("ingest"),
+            None
+        );
+        // An encrypted image (msgtype preserved, no plaintext url)
+        // is dropped the same way.
+        let encrypted_image = media_event(
+            "$encimg:hs.example.invalid",
+            "m.image",
+            "secret.png",
+            None,
+            Some(json!({"url": "mxc://hs.example.invalid/encmedia", "v": "v2"})),
+            None,
+        );
+        assert_eq!(
+            adapter
+                .ingest_room_event(ROOM, Some(2), &encrypted_image)
+                .expect("ingest"),
+            None
+        );
+    }
+
+    #[test]
+    fn inbound_image_maps_to_file_with_validated_mxc() {
+        let adapter = build_adapter(config(), MatrixRouting::default());
+        let mut event = media_event(
+            "$img:hs.example.invalid",
+            "m.image",
+            "photo.png",
+            Some("mxc://cdn.example.invalid/abc123XYZ-_"),
+            None,
+            None,
+        );
+        event["content"]["info"] = json!({"mimetype": "image/png", "size": 1234});
+        let got = adapter
+            .ingest_room_event(ROOM, Some(2), &event)
+            .expect("ingest")
+            .expect("image admitted");
+        assert_eq!(got.files.len(), 1);
+        assert_eq!(got.files[0].id, "mxc://cdn.example.invalid/abc123XYZ-_");
+        assert_eq!(got.files[0].kind, hermes_gateway::FileKind::Image);
+        assert_eq!(got.files[0].name.as_deref(), Some("photo.png"));
+        assert_eq!(got.files[0].mime.as_deref(), Some("image/png"));
+        assert_eq!(got.files[0].size, Some(1234));
+    }
+
+    #[test]
+    fn inbound_voice_marker_maps_audio_to_voice() {
+        let adapter = build_adapter(config(), MatrixRouting::default());
+        let voice = media_event(
+            "$v:hs.example.invalid",
+            "m.audio",
+            "voice.ogg",
+            Some("mxc://hs.example.invalid/voice1"),
+            None,
+            Some(("org.matrix.msc3245.voice", json!({}))),
+        );
+        let got = adapter
+            .ingest_room_event(ROOM, Some(2), &voice)
+            .expect("ingest")
+            .expect("voice admitted");
+        assert_eq!(got.files.len(), 1);
+        assert_eq!(got.files[0].kind, hermes_gateway::FileKind::Voice);
+
+        let plain = media_event(
+            "$a:hs.example.invalid",
+            "m.audio",
+            "song.ogg",
+            Some("mxc://hs.example.invalid/audio1"),
+            None,
+            None,
+        );
+        let got = adapter
+            .ingest_room_event(ROOM, Some(2), &plain)
+            .expect("ingest")
+            .expect("audio admitted");
+        assert_eq!(got.files[0].kind, hermes_gateway::FileKind::Audio);
+    }
+
+    #[test]
+    fn inbound_media_with_bad_mxc_is_dropped() {
+        let adapter = build_adapter(config(), MatrixRouting::default());
+        for bad in [
+            "https://cdn.example.invalid/abc",
+            "mxc://",
+            "mxc:///media",
+            "mxc://hs.example.invalid/",
+            "mxc://hs.example.invalid/a/b",
+            "mxc://hs.example.invalid/has space",
+            "mxc://hs.example.invalid/media?query=1",
+            "mxc://hs.example.invalid/media#frag",
+            "mxc://bad host!/media",
+        ] {
+            let event = media_event(
+                "$bad:hs.example.invalid",
+                "m.video",
+                "clip.mp4",
+                Some(bad),
+                None,
+                None,
+            );
+            assert_eq!(
+                adapter
+                    .ingest_room_event(ROOM, Some(2), &event)
+                    .expect("ingest"),
+                None,
+                "bad mxc {bad:?} must not enter the queue"
+            );
+        }
+        // Missing url entirely is dropped as well.
+        let event = media_event(
+            "$nou:hs.example.invalid",
+            "m.video",
+            "clip.mp4",
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            adapter
+                .ingest_room_event(ROOM, Some(2), &event)
+                .expect("ingest"),
+            None
         );
     }
 }
