@@ -264,6 +264,11 @@ pub const CAPTURED_ENV_KEYS: [&str; 31] = [
     "KREA_API_KEY",
 ];
 
+/// How long after a turn starts a Telegram text or voice follow-up
+/// waits for the next turn instead of steering or interrupting, in
+/// seconds. Read from the startup snapshot, never from live env.
+pub const TELEGRAM_FOLLOWUP_GRACE_KEY: &str = "HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS";
+
 /// Messaging settings the daemon's platform factories read, captured
 /// in the same startup snapshot as [`CAPTURED_ENV_KEYS`] (a separate
 /// slice so that list keeps its order and length). They reach only
@@ -288,7 +293,7 @@ pub const MESSAGING_ENV_KEYS: [&str; 16] = [
     "TELEGRAM_HOME_CHANNEL",
     "TELEGRAM_HOME_CHANNEL_NAME",
     "TELEGRAM_HOME_CHANNEL_THREAD_ID",
-    "HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS",
+    TELEGRAM_FOLLOWUP_GRACE_KEY,
 ];
 
 /// Captured value for one key: `Some(value)` when readable UTF-8,
