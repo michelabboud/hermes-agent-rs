@@ -63,6 +63,7 @@ use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 pub mod dialog_bridge;
 mod dialogs;
 pub mod vault;
+pub mod vault_fields;
 
 pub use dialogs::{
     BrowserSession, DEFAULT_DIALOG_TIMEOUT_SECS, DialogPolicy, DialogSettings,

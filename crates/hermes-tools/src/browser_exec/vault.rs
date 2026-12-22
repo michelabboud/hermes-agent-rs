@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hermes_browser::{
-    CredentialVaultBackend as _, CredentialVaultError, VaultItemMeta, VaultKind,
+    CredentialVaultBackend as _, CredentialVaultError, VaultItemMeta, VaultKind, VaultSecret,
     credential_vault::LocalCredentialVault,
 };
 use hermes_security::CredentialStore;
@@ -195,6 +195,25 @@ pub trait VaultBackend: Send + Sync {
     /// Metadata only, never secrets. Locked backends are not
     /// called by the dispatcher (they report under `locked`).
     fn list_items(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError>;
+    /// Metadata for one handle (G2e bound fill reads this before
+    /// any origin check; resolution stays behind
+    /// [`Self::resolve_secret`]). The default scans the listing.
+    fn metadata_item(&self, handle: &str) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+        Ok(self
+            .list_items()?
+            .into_iter()
+            .find(|meta| meta.handle == handle))
+    }
+    /// Full secret payload for one handle (G2e resolves only
+    /// after every binding check passes). The default refuses by
+    /// name: a backend that cannot resolve must never be served
+    /// by listing metadata as if it were a secret.
+    fn resolve_secret(&self, _handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+        Err(CredentialVaultError::Backend(format!(
+            "{} does not support credential fill resolution",
+            self.display_name()
+        )))
+    }
     /// Persist a brushed-in login (local vault only). The
     /// password arrives as a [`SecretString`] and is stored
     /// encrypted by G2b or the backend's own store.
@@ -271,6 +290,14 @@ impl VaultBackend for LocalVaultBackend {
 
     fn list_items(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError> {
         self.open_local()?.list()
+    }
+
+    fn metadata_item(&self, handle: &str) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+        self.open_local()?.metadata(handle)
+    }
+
+    fn resolve_secret(&self, handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+        self.open_local()?.resolve(handle)
     }
 
     fn save_login(
@@ -369,7 +396,7 @@ fn plain_secret_refused_payload() -> Value {
 /// Upstream `_prompt_unavailable`: no surface answered. Distinct
 /// from a user decline — the model must not be told the user
 /// declined or not to ask again.
-fn prompt_unavailable_payload(kind: &str, fallback: &str) -> Value {
+pub(super) fn prompt_unavailable_payload(kind: &str, fallback: &str) -> Value {
     json!({
         "success": false, "error_type": "prompt_unavailable",
         "error": format!(
@@ -380,7 +407,7 @@ fn prompt_unavailable_payload(kind: &str, fallback: &str) -> Value {
 }
 
 /// Upstream preview unavailable result (`browser_vault_preview`).
-fn preview_unavailable_payload() -> Value {
+pub(super) fn preview_unavailable_payload() -> Value {
     json!({
         "success": false, "error_type": "preview_unavailable",
         "error": "The in-app browser page could not complete the secure vault operation. \
@@ -392,7 +419,7 @@ fn preview_unavailable_payload() -> Value {
 /// Named refusal until the G2e page-bound fill lands. `save_login`
 /// nests this payload under `fill` exactly like upstream nests a
 /// failed fill after a successful save.
-fn fill_unavailable_payload() -> Value {
+pub(super) fn fill_unavailable_payload() -> Value {
     json!({
         "success": false, "error_type": "fill_unavailable",
         "error": "Browser vault fill is not available in this build yet (the page-bound \
@@ -673,7 +700,7 @@ impl PageChannel {
 
 /// Normalize an evaluated `window.location.href` value to a
 /// bound origin (`None` for blank/about:blank/unparseable).
-fn origin_from_href(value: &Value) -> Option<String> {
+pub(super) fn origin_from_href(value: &Value) -> Option<String> {
     let href = value
         .as_str()?
         .trim()

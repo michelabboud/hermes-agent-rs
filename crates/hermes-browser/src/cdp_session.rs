@@ -155,6 +155,12 @@ struct SessionSnapshot {
     /// Top-level document generation per sessionId: bumped on each
     /// top-frame navigation and each load event (a binding epoch).
     document_generation: HashMap<String, u64>,
+    /// Main (top-level) frame id per sessionId, from the latest
+    /// top-frame `Page.frameNavigated`. Subframe navigations never
+    /// overwrite it. G2e binds a fill to this frame so a same-origin
+    /// navigation to a new document invalidates the binding even
+    /// before the generation bump is observed.
+    main_frames: HashMap<String, String>,
 }
 
 fn lock(snapshot: &Arc<Mutex<SessionSnapshot>>) -> MutexGuard<'_, SessionSnapshot> {
@@ -359,6 +365,16 @@ impl CdpSession {
             .get(session_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Main (top-level) frame id last observed for a session, if
+    /// any top-frame navigation was seen. G2e page binding compares
+    /// this alongside [`Self::document_generation`].
+    pub fn main_frame_of_session(&self, session_id: &str) -> Option<String> {
+        lock(&self.inner.snapshot)
+            .main_frames
+            .get(session_id)
+            .cloned()
     }
 
     /// Whether the session is closed (socket lost, protocol
@@ -574,12 +590,22 @@ fn handle_text_frame(
         "Target.detachedFromTarget" => {
             if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
                 guard.attached.remove(session);
+                guard.main_frames.remove(session);
             }
         }
         "Target.targetDestroyed" | "Target.targetCrashed" | "Target.targetClosed" => {
             if let Some(target) = params.get("targetId").and_then(Value::as_str) {
                 guard.closed_targets.insert(target.to_owned());
+                let doomed: Vec<String> = guard
+                    .attached
+                    .iter()
+                    .filter(|(_, attached)| *attached == target)
+                    .map(|(session, _)| session.clone())
+                    .collect();
                 guard.attached.retain(|_, attached| attached != target);
+                for session in doomed {
+                    guard.main_frames.remove(&session);
+                }
             }
         }
         "Page.loadEventFired" => {
@@ -600,6 +626,15 @@ fn handle_text_frame(
                     .document_generation
                     .entry(session.clone())
                     .or_insert(0) += 1;
+                if let Some(frame_id) = params
+                    .get("frame")
+                    .and_then(|frame| frame.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    guard
+                        .main_frames
+                        .insert(session.clone(), frame_id.to_owned());
+                }
             }
         }
         _ => {}
@@ -1107,5 +1142,72 @@ mod tests {
             ),
             "oversize params must be refused client-side"
         );
+    }
+
+    /// Emits top/sub/top frame navigations after the T1 attach.
+    async fn spawn_frame_fake() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut ws = accept_one(listener).await;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).expect("req json");
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "Target.attachToTarget" => {
+                        reply(&mut ws, &id, json!({ "sessionId": "S1" })).await;
+                        for frame in [
+                            json!({ "method": "Page.frameNavigated", "sessionId": "S1",
+                                    "params": { "frame": { "id": "F1", "url": "https://example.com/" } } }),
+                            json!({ "method": "Page.frameNavigated", "sessionId": "S1",
+                                    "params": { "frame": { "id": "F2", "parentId": "F1", "url": "https://sub.example.com/" } } }),
+                            json!({ "method": "Page.frameNavigated", "sessionId": "S1",
+                                    "params": { "frame": { "id": "F3", "url": "https://example.com/next" } } }),
+                        ] {
+                            ws.send(Message::Text(frame.to_string().into()))
+                                .await
+                                .expect("burst frame");
+                        }
+                    }
+                    "Page.enable" | "Runtime.enable" => {
+                        reply(&mut ws, &id, json!({})).await;
+                    }
+                    other => {
+                        reply_error(&mut ws, &id, -32601, format!("method not found: {other}"))
+                            .await;
+                    }
+                }
+            }
+        });
+        format!("ws://{addr}/devtools/browser/fake")
+    }
+
+    #[tokio::test]
+    async fn cdp_session_tracks_main_frame_and_generation() {
+        let url = spawn_frame_fake().await;
+        let session = CdpSession::connect(&url).await.expect("connect");
+        let sid = session
+            .attach_to_target("T1", Instant::now() + Duration::from_secs(10))
+            .await
+            .expect("attach");
+        assert_eq!(sid, "S1");
+        // Events arrive asynchronously; poll the snapshot briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if session.main_frame_of_session("S1").as_deref() == Some("F3") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "main frame never tracked: {:?}",
+                session.main_frame_of_session("S1")
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Two top-frame navigations bump the generation; the
+        // subframe navigation does neither.
+        assert_eq!(session.document_generation("S1"), 2);
+        assert_eq!(session.target_of_session("S1").as_deref(), Some("T1"));
     }
 }
