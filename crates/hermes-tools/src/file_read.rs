@@ -7,7 +7,7 @@
 //!
 //! Wave 1 subset — deferred to Wave 2 with their owning subsystems:
 //! sandbox/remote terminal backends (host paths only here), document
-//! extraction for other formats (.xlsx/…), secret redaction, read dedup/loop tracking,
+//! extraction for other formats, secret redaction, read dedup/loop tracking,
 //! UTF-16 transcoding, directory listing (directories are an error result
 //! here), unicode-variant filename recovery, and config-driven budgets
 //! (`file_read_max_chars`, `tool_output.max_*` — Python defaults are
@@ -52,12 +52,12 @@ const BINARY_SAMPLE_BYTES: usize = 1000;
 const SIMILAR_SCAN_CAP: usize = 50;
 
 /// The hand-written JSON schema for `read_file`, ported from Python
-/// `READ_FILE_SCHEMA` (this tool extracts PDF and DOCX documents and
+/// `READ_FILE_SCHEMA` (this tool extracts PDF, DOCX and XLSX documents and
 /// refuses other binary/document files instead of extracting them).
 pub fn read_file_spec() -> ToolSpec {
     ToolSpec {
         name: READ_FILE_NAME.to_string(),
-        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext) and DOCX documents. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
+        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext), DOCX documents and XLSX documents. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -163,6 +163,13 @@ async fn read_file_payload(base_dir: &Path, args: &Value) -> Value {
         return read_docx_payload(path_arg, &resolved, offset, limit, raw_offset).await;
     }
 
+    // XLSX extracts natively before the binary bypass, on the same
+    // bounded read; missing XLSX files keep the binary-extension
+    // refusal below (the pre-existing guard order).
+    if lower_suffix(&resolved.to_string_lossy()) == ".xlsx" && matches!(&probe, Probe::Regular(_)) {
+        return read_xlsx_payload(path_arg, &resolved, offset, limit, raw_offset).await;
+    }
+
     if has_binary_extension(&resolved.to_string_lossy()) {
         let suffix = lower_suffix(&resolved.to_string_lossy());
         return error_payload(format!(
@@ -251,6 +258,32 @@ async fn read_docx_payload(
         Err(error) => error_payload(document_error(
             path_arg,
             "docx",
+            &format!("document extraction worker failed: {error}"),
+        )),
+    }
+}
+
+/// Bounded `.xlsx` read through native OOXML extraction on a
+/// blocking worker (ZIP inflation is CPU-bound). Same payload
+/// shape as DOCX.
+async fn read_xlsx_payload(
+    path_arg: &str,
+    resolved: &Path,
+    offset: i64,
+    limit: i64,
+    raw_offset: i64,
+) -> Value {
+    let bytes = match read_bounded_document(path_arg, resolved, "xlsx").await {
+        Ok(bytes) => bytes,
+        Err(payload) => return payload,
+    };
+    let file_size = bytes.len() as u64;
+    match tokio::task::spawn_blocking(move || ooxml::extract_xlsx(&bytes)).await {
+        Ok(Ok(text)) => extracted_payload(&text, file_size, offset, limit, raw_offset),
+        Ok(Err(error)) => error_payload(document_error(path_arg, "xlsx", &error)),
+        Err(error) => error_payload(document_error(
+            path_arg,
+            "xlsx",
             &format!("document extraction worker failed: {error}"),
         )),
     }
