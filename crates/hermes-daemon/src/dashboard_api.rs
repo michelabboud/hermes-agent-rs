@@ -28,6 +28,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
+use crate::dashboard_api_ext::unique_suffix;
 use crate::dashboard_api_models::lock_profile_config;
 use crate::state::RuntimeState;
 
@@ -642,39 +643,232 @@ pub async fn create_profile(
     if validated.as_str() == "default" {
         return bad("profile already exists: default");
     }
-    let home = root.join("profiles").join(validated.as_str());
-    if home.exists() {
-        return bad(format!("profile already exists: {}", validated.as_str()));
-    }
-    if let Err(e) = std::fs::create_dir_all(&home) {
-        return server_err(format!("create {}: {e}", home.display()));
-    }
-    // Upstream create clears the tombstone record when it brings a
-    // name back (`clear_named_profile_deleted`, `profiles.py:1397`),
-    // so the recreated home resolves through `profile_home` again.
-    let _ = std::fs::remove_file(profile_tombstone_path(&root, validated.as_str()));
-    if body.get("clone_from_default").and_then(Value::as_bool) == Some(true) {
-        for file in ["config.yaml", ".env"] {
-            let source = root.join(file);
-            if source.exists() {
-                let _ = std::fs::copy(&source, home.join(file));
-            }
+    // Serialize with cooperating CLI, dashboard and import writers:
+    // the default profile's config lock guards the profiles root
+    // and is held across collision checks and publication.
+    let _root_lock = match hermes_config::ConfigWriteLock::acquire(&root) {
+        Ok(lock) => lock,
+        Err(e) => return server_err(e.to_string()),
+    };
+    // A `profiles/` root that already escapes (symlink) or is not a
+    // directory is refused before anything is created under it.
+    let profiles_dir = root.join("profiles");
+    match std::fs::symlink_metadata(&profiles_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return server_err(format!(
+                "profiles directory {} is a symlink; refusing to create profiles under it",
+                profiles_dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return server_err(format!(
+                "profiles directory {} is not a directory",
+                profiles_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return server_err(format!(
+                "check profiles directory {}: {e}",
+                profiles_dir.display()
+            ));
         }
     }
-    if let Some(soul) = body.get("soul").and_then(Value::as_str) {
-        let _ = atomic_write(&home.join("SOUL.md"), soul.as_bytes());
+    let home = profiles_dir.join(validated.as_str());
+    // Collision check through `symlink_metadata`: a dangling
+    // symlink reads as absent through `Path::exists` but still
+    // occupies the name.
+    match std::fs::symlink_metadata(&home) {
+        Ok(_) => {
+            return bad(format!("profile already exists: {}", validated.as_str()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return server_err(format!("check profile {}: {e}", home.display()));
+        }
     }
+    if body.get("clone_from_default").and_then(Value::as_bool) != Some(true) {
+        if let Err(e) = std::fs::create_dir_all(&home) {
+            return server_err(format!("create {}: {e}", home.display()));
+        }
+        if let Some(soul) = body.get("soul").and_then(Value::as_str) {
+            let _ = atomic_write(&home.join("SOUL.md"), soul.as_bytes());
+        }
+        let mut warnings = Vec::new();
+        clear_profile_tombstone(&root, validated.as_str(), &home, &mut warnings);
+        return Json(json!({
+            "ok": true,
+            "name": validated.as_str(),
+            "path": home.display().to_string(),
+            "model_set": false,
+            "model_error": null,
+            "mcp_written": false,
+            "skills_disabled": false,
+            "hub_installs": [],
+            "soul_set": body.get("soul").is_some(),
+            "warnings": warnings,
+        }))
+        .into_response();
+    }
+    clone_profile_from_default(
+        &root,
+        &profiles_dir,
+        &home,
+        validated.as_str(),
+        body.get("soul").and_then(Value::as_str),
+    )
+}
+
+/// Clear the tombstone record after publication (upstream
+/// `clear_named_profile_deleted`, `profiles.py:1397`), so the
+/// recreated home resolves through `profile_home` again. A failed
+/// clear reports the published directory and its unresolved
+/// tombstone as a warning instead of failing the create.
+fn clear_profile_tombstone(root: &Path, name: &str, home: &Path, warnings: &mut Vec<String>) {
+    let tombstone = profile_tombstone_path(root, name);
+    match std::fs::remove_file(&tombstone) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warnings.push(format!(
+            "created {} but could not clear its tombstone {}: {e}",
+            home.display(),
+            tombstone.display()
+        )),
+    }
+}
+
+/// Journal a `clone_from_default` create through a private hidden
+/// staging sibling. Source bytes are read verbatim under the root
+/// guard (Python's channel stripping is a separate profile policy
+/// and would change existing Rust clone contents). Only `NotFound`
+/// is absence; any other source read error fails closed before
+/// anything is created.
+fn clone_profile_from_default(
+    root: &Path,
+    profiles_dir: &Path,
+    home: &Path,
+    name: &str,
+    soul: Option<&str>,
+) -> Response {
+    let read_source = |file: &str| -> Result<Option<Vec<u8>>, Response> {
+        let path = root.join(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(server_err(format!("clone read {}: {e}", path.display()))),
+        }
+    };
+    let config_bytes = match read_source("config.yaml") {
+        Ok(bytes) => bytes,
+        Err(e) => return e,
+    };
+    let env_bytes = match read_source(".env") {
+        Ok(bytes) => bytes,
+        Err(e) => return e,
+    };
+    // Private hidden staging sibling, exclusively created (proving
+    // this call owns it) with owner-only access on Unix.
+    if let Err(e) = std::fs::create_dir_all(profiles_dir) {
+        return server_err(format!("create {}: {e}", profiles_dir.display()));
+    }
+    let staging = profiles_dir.join(format!(".{name}.staging-{}", unique_suffix()));
+    // Only this call's exclusively created staging directory is
+    // ever removed on failure.
+    let cleanup = |staging: &Path| {
+        let _ = std::fs::remove_dir_all(staging);
+    };
+    if let Err(e) = std::fs::create_dir(&staging) {
+        return server_err(format!("stage profile {}: {e}", staging.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)) {
+            cleanup(&staging);
+            return server_err(format!("stage profile {}: {e}", staging.display()));
+        }
+    }
+    // Hold the root lock while taking the new staging home's lock.
+    let staging_lock = match hermes_config::ConfigWriteLock::acquire(&staging) {
+        Ok(lock) => lock,
+        Err(e) => {
+            cleanup(&staging);
+            return server_err(e.to_string());
+        }
+    };
+    // Both files present journal recoverably with explicit 0600
+    // modes; a lone file lands through an owner-only atomic write.
+    // Absent files stay absent (an empty clone keeps the
+    // empty-profile result).
+    let published = match (env_bytes.as_deref(), config_bytes.as_deref()) {
+        (Some(env), Some(config)) => staging_lock
+            .publish_aux_pair_while_locked(env, config, 0o600, 0o600)
+            .map_err(|e| e.to_string()),
+        (Some(env), None) => {
+            hermes_config::atomic_write_with_mode(&staging.join(".env"), env, 0o600)
+                .map_err(|e| e.to_string())
+        }
+        (None, Some(config)) => {
+            hermes_config::atomic_write_with_mode(&staging.join("config.yaml"), config, 0o600)
+                .map_err(|e| e.to_string())
+        }
+        (None, None) => Ok(()),
+    };
+    if let Err(e) = published {
+        drop(staging_lock);
+        cleanup(&staging);
+        return server_err(format!("clone write {}: {e}", staging.display()));
+    }
+    if let Some(soul) = soul
+        && let Err(e) = atomic_write(&staging.join("SOUL.md"), soul.as_bytes())
+    {
+        drop(staging_lock);
+        cleanup(&staging);
+        return e;
+    }
+    // The staging lock file must not publish into the profile: the
+    // flock lives on the open guard, so unlinking the path leaves
+    // exactly the setting files behind.
+    drop(staging_lock);
+    let _ = std::fs::remove_file(hermes_config::config_write_lock_path(&staging));
+    // Check the destination leaf immediately before the rename: an
+    // existing file, directory or symlink loses with the existing
+    // duplicate-name error.
+    match std::fs::symlink_metadata(home) {
+        Ok(_) => {
+            cleanup(&staging);
+            return bad(format!("profile already exists: {name}"));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            cleanup(&staging);
+            return server_err(format!("check profile {}: {e}", home.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&staging, home) {
+        // A cooperating writer that published first keeps the name:
+        // report the duplicate error, not a raw rename error.
+        if std::fs::symlink_metadata(home).is_ok() {
+            cleanup(&staging);
+            return bad(format!("profile already exists: {name}"));
+        }
+        cleanup(&staging);
+        return server_err(format!("publish {}: {e}", home.display()));
+    }
+    let mut warnings = Vec::new();
+    clear_profile_tombstone(root, name, home, &mut warnings);
     Json(json!({
         "ok": true,
-        "name": validated.as_str(),
+        "name": name,
         "path": home.display().to_string(),
         "model_set": false,
         "model_error": null,
         "mcp_written": false,
         "skills_disabled": false,
         "hub_installs": [],
-        "soul_set": body.get("soul").is_some(),
-        "warnings": [],
+        "soul_set": soul.is_some(),
+        "warnings": warnings,
     }))
     .into_response()
 }
@@ -7661,6 +7855,125 @@ mod tests {
         );
         let ok = get_config(State(state.clone()), uri("/api/config?profile=team")).await;
         assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    /// A clone whose source pair cannot be read must fail closed:
+    /// 500 with no visible destination (today it returns success
+    /// with a partial profile: the unreadable `config.yaml`
+    /// directory is skipped and only `.env` lands).
+    #[tokio::test]
+    async fn profile_clone_read_error_never_creates_visible_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        // Source `config.yaml` is a directory (unreadable as a
+        // file); source `.env` is a normal fixture file.
+        std::fs::create_dir_all(dir.path().join("config.yaml")).expect("config dir");
+        std::fs::write(dir.path().join(".env"), "CLONE_ME=1\n").expect("env fixture");
+        let resp = create_profile(
+            State(state),
+            Json(json!({ "name": "cloned", "clone_from_default": true })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = body_json(resp).await;
+        assert!(
+            !dir.path().join("profiles").join("cloned").exists(),
+            "failed clone must leave no visible destination"
+        );
+        if let Ok(entries) = std::fs::read_dir(dir.path().join("profiles")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".staging-"),
+                    "failed clone must remove its staging dir, found {name}"
+                );
+            }
+        }
+    }
+
+    /// A clone carries the source setting files verbatim (no
+    /// channel stripping: that is a separate profile policy) with
+    /// owner-only modes, for both-files, one-file and neither.
+    #[tokio::test]
+    async fn profile_clone_copies_optional_pair() {
+        #[cfg(unix)]
+        fn mode_of(path: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        }
+        // (config seed, env seed, expected destination files).
+        type CloneCase<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Vec<(&'a str, &'a [u8])>);
+        let cases: Vec<CloneCase> = vec![
+            (
+                Some(b"model: src\n" as &[u8]),
+                Some(b"SRC=1\n" as &[u8]),
+                vec![
+                    ("config.yaml", b"model: src\n" as &[u8]),
+                    (".env", b"SRC=1\n" as &[u8]),
+                ],
+            ),
+            (
+                Some(b"model: only-config\n"),
+                None,
+                vec![("config.yaml", b"model: only-config\n")],
+            ),
+            (None, Some(b"ONLY_ENV=1\n"), vec![(".env", b"ONLY_ENV=1\n")]),
+            (None, None, vec![]),
+        ];
+        for (index, (config, env, expected)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            if let Some(bytes) = config {
+                std::fs::write(dir.path().join("config.yaml"), bytes).expect("seed config");
+            }
+            if let Some(bytes) = env {
+                std::fs::write(dir.path().join(".env"), bytes).expect("seed env");
+            }
+            let name = format!("cloned{index}");
+            let resp = create_profile(
+                State(state),
+                Json(json!({ "name": name, "clone_from_default": true })),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "case {index}");
+            let body = body_json(resp).await;
+            assert_eq!(body["ok"], true, "case {index}: {body}");
+            assert_eq!(body["name"], name, "case {index}: {body}");
+            let home = dir.path().join("profiles").join(&name);
+            assert!(home.is_dir(), "case {index}: destination published");
+            let mut found: Vec<String> = std::fs::read_dir(&home)
+                .expect("list destination")
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            found.sort();
+            let mut wanted: Vec<String> = expected.iter().map(|(n, _)| (*n).to_owned()).collect();
+            wanted.sort();
+            assert_eq!(found, wanted, "case {index}: exact setting files");
+            for (file, bytes) in &expected {
+                let path = home.join(file);
+                assert_eq!(
+                    std::fs::read(&path).expect("read clone"),
+                    *bytes,
+                    "case {index}"
+                );
+                #[cfg(unix)]
+                assert_eq!(mode_of(&path), 0o600, "case {index}: {file} owner-only");
+            }
+            if let Ok(entries) = std::fs::read_dir(dir.path().join("profiles")) {
+                for entry in entries.flatten() {
+                    let entry_name = entry.file_name().to_string_lossy().into_owned();
+                    assert!(
+                        !entry_name.contains(".staging-"),
+                        "case {index}: no staging leftovers, found {entry_name}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

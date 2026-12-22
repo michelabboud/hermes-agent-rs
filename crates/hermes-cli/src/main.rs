@@ -19359,6 +19359,40 @@ fn profile_use(root: &Path, name: &str) -> Result<(), String> {
     }
 }
 
+/// Guard the shared `profiles/` root: a missing root is created
+/// later, but an existing symlink or non-directory is refused so a
+/// create/rename never follows it out of the trusted root.
+fn check_profiles_root(root: &Path) -> Result<PathBuf, String> {
+    let profiles = root.join("profiles");
+    match std::fs::symlink_metadata(&profiles) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "cannot use {}: it is a symlink; refusing to create profiles under it.",
+            profiles.display()
+        )),
+        Ok(meta) if !meta.is_dir() => Err(format!(
+            "cannot use {}: it is not a directory.",
+            profiles.display()
+        )),
+        Ok(_) => Ok(profiles),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(profiles),
+        Err(e) => Err(format!("cannot check {}: {e}", profiles.display())),
+    }
+}
+
+/// Destination collision check that also refuses symlinks: a
+/// dangling symlink reads as absent through `Path::exists` but
+/// still occupies the name.
+fn check_profile_leaf_free(path: &Path, name: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(format!(
+            "profile {name} already exists at {}.",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot check {}: {e}", path.display())),
+    }
+}
+
 /// Create a named profile directory under `root`. An existing
 /// profile refuses (nothing changed).
 fn profile_create_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -19368,13 +19402,14 @@ fn profile_create_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
             "the default profile always exists (the root itself); nothing was created.".to_owned(),
         );
     }
+    // Serialize with cooperating dashboard and import writers: the
+    // default profile's config lock guards the profiles root and is
+    // held across collision checks and creation.
+    let _root_lock = hermes_config::ConfigWriteLock::acquire(root)
+        .map_err(|e| format!("cannot lock {}: {e}", root.display()))?;
+    check_profiles_root(root)?;
     let home = profile_home_for(root, valid.as_str())?;
-    if home.exists() {
-        return Err(format!(
-            "profile {name} already exists at {}.",
-            home.display()
-        ));
-    }
+    check_profile_leaf_free(&home, name)?;
     std::fs::create_dir_all(&home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     Ok(home)
 }
@@ -19417,20 +19452,32 @@ fn profile_rename_dir(root: &Path, old: &str, new: &str) -> Result<(), String> {
     if new_valid.is_default() {
         return Err("cannot rename a profile to 'default' (the root itself).".to_owned());
     }
+    // The default profile's config lock serializes this rename
+    // with cooperating dashboard and import writers.
+    let _root_lock = hermes_config::ConfigWriteLock::acquire(root)
+        .map_err(|e| format!("cannot lock {}: {e}", root.display()))?;
+    check_profiles_root(root)?;
     let old_home = profile_home_for(root, old_valid.as_str())?;
     let new_home = profile_home_for(root, new_valid.as_str())?;
-    if !old_home.is_dir() {
-        return Err(format!(
-            "No such profile {old} ({} does not exist).",
-            old_home.display()
-        ));
+    match std::fs::symlink_metadata(&old_home) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "No such profile {old} ({} is not a profile directory).",
+                old_home.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "No such profile {old} ({} does not exist).",
+                old_home.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!("cannot check {}: {e}", old_home.display()));
+        }
     }
-    if new_home.exists() {
-        return Err(format!(
-            "profile {new} already exists at {}.",
-            new_home.display()
-        ));
-    }
+    check_profile_leaf_free(&new_home, new)?;
     std::fs::rename(&old_home, &new_home).map_err(|e| {
         format!(
             "cannot rename {} to {}: {e}",
@@ -34104,6 +34151,104 @@ mod tests {
         );
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(!root.join("profiles").join("coder").exists());
+    }
+
+    #[test]
+    fn profile_create_rejects_symlink_and_file_collisions() {
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path().to_path_buf();
+        // A dangling symlink occupies its name even though
+        // `Path::exists` reads it as absent: creation refuses it
+        // with the duplicate-name error.
+        std::fs::create_dir_all(root.join("profiles")).expect("profiles dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", root.join("profiles").join("ghost"))
+            .expect("dangling symlink");
+        #[cfg(unix)]
+        {
+            let dup = profile_create_dir(&root, "ghost").expect_err("symlink collides");
+            assert!(dup.contains("already exists"), "{dup}");
+            assert!(
+                !root.join("profiles").join("ghost").exists()
+                    || std::fs::symlink_metadata(root.join("profiles").join("ghost")).is_ok(),
+                "refused create leaves the symlink alone"
+            );
+        }
+        // A regular file at the destination collides too.
+        std::fs::write(root.join("profiles").join("flat"), b"x").expect("seed file");
+        let dup = profile_create_dir(&root, "flat").expect_err("file collides");
+        assert!(dup.contains("already exists"), "{dup}");
+        // A healthy create still lands under the root guard.
+        let home = profile_create_dir(&root, "coder").expect("create coder");
+        assert!(home.is_dir());
+        assert_eq!(home, root.join("profiles").join("coder"));
+        let again = profile_create_dir(&root, "coder").expect_err("duplicate create");
+        assert!(again.contains("already exists"), "{again}");
+    }
+
+    #[test]
+    fn profile_create_refuses_untrusted_profiles_root() {
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path().to_path_buf();
+        // A non-directory at `profiles/` is refused.
+        std::fs::write(root.join("profiles"), b"x").expect("seed file root");
+        let err = profile_create_dir(&root, "coder").expect_err("file root refuses");
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(
+            !root.join("profiles").join("coder").exists(),
+            "refused create changes nothing"
+        );
+        let err = profile_rename_dir(&root, "coder", "builder").expect_err("rename refuses");
+        assert!(
+            err.contains("not a directory") || err.contains("cannot lock"),
+            "{err}"
+        );
+        // A symlink at `profiles/` is refused even when it points at
+        // a real directory elsewhere.
+        std::fs::remove_file(root.join("profiles")).expect("remove file root");
+        let elsewhere_dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(elsewhere_dir.path(), root.join("profiles"))
+            .expect("root symlink");
+        #[cfg(unix)]
+        {
+            let err = profile_create_dir(&root, "coder").expect_err("symlink root refuses");
+            assert!(err.contains("symlink"), "{err}");
+            assert!(
+                !elsewhere_dir.path().join("coder").exists(),
+                "refused create writes nothing outside the root"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_create_rename_roundtrip_under_root_lock() {
+        let root_dir = tempfile::tempdir().expect("tempdir");
+        let root = root_dir.path().to_path_buf();
+        profile_create_dir(&root, "coder").expect("create coder");
+        // A symlink at the rename destination collides with the
+        // duplicate-name error instead of being followed.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", root.join("profiles").join("builder"))
+            .expect("dangling symlink");
+        #[cfg(unix)]
+        {
+            let dup = profile_rename_dir(&root, "coder", "builder").expect_err("symlink dest");
+            assert!(dup.contains("already exists"), "{dup}");
+            assert!(root.join("profiles").join("coder").is_dir());
+            std::fs::remove_file(root.join("profiles").join("builder")).expect("remove link");
+        }
+        profile_rename_dir(&root, "coder", "builder").expect("rename");
+        assert!(root.join("profiles").join("builder").is_dir());
+        assert!(
+            std::fs::symlink_metadata(root.join("profiles").join("coder")).is_err(),
+            "rename removes the source name"
+        );
+        // Renaming a file (not a profile directory) refuses as no
+        // such profile.
+        std::fs::write(root.join("profiles").join("flat"), b"x").expect("seed file");
+        let missing = profile_rename_dir(&root, "flat", "other").expect_err("file source");
+        assert!(missing.contains("No such profile"), "{missing}");
     }
 
     fn seed_session_store(db: &Path) {

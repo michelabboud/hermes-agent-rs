@@ -3690,7 +3690,7 @@ pub async fn disable_agent_plugin(
 
 const INSTALL_SIDECAR: &str = ".hermes-install.json";
 
-fn unique_suffix() -> String {
+pub(crate) fn unique_suffix() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
