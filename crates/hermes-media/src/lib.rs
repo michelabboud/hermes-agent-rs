@@ -49,6 +49,7 @@ pub mod stt_prepare;
 pub mod transport;
 pub mod tts;
 pub mod tts_cloud;
+pub mod tts_delivery;
 pub mod tts_elevenlabs;
 pub mod tts_gemini;
 pub mod tts_minimax;
