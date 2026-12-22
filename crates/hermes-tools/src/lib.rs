@@ -67,6 +67,7 @@ mod registry;
 mod search;
 mod skills_manage;
 mod skills_view;
+pub mod speech_artifact;
 pub mod speech_text;
 mod spill;
 mod terminal;
