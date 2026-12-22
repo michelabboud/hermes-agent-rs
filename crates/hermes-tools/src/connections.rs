@@ -11,8 +11,12 @@ pub mod hosted;
 
 pub use gateway::ConnectorGateway;
 
-use hermes_contracts::ToolSpec;
+use std::sync::Arc;
+
+use hermes_contracts::{ContractsResult, ToolCall, ToolRegistry, ToolSpec};
 use serde_json::{Map, Value, json};
+
+use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 
 /// Canonical (Python) tool name for the connection lifecycle tool.
 pub const MANAGE_CONNECTIONS_NAME: &str = "manage_connections";
@@ -371,6 +375,141 @@ pub fn validate_manage_catalog(args: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The local MCP backend behind `manage_connections` `enable`
+/// and `authorize` (plan 08 C5; upstream
+/// `tools/connectors/mcp.py` `_McpBackend`). The backend is
+/// allowed independently of a hosted profile grant: enabling a
+/// configured server needs only the profile's own `mcp_servers`
+/// config, never a connector gateway token. Until D5 installs
+/// MCP OAuth, `authorize` answers its named unavailable result.
+#[async_trait::async_trait]
+pub trait LocalMcpConnections: Send + Sync {
+    /// Enable each named configured server, register it in the
+    /// scoped registry, discover its tools through the admitted
+    /// proxy, and return the settled result payload
+    /// (`status:"settled"`, per-target rows with the discovered
+    /// tool names and listing). Command, URL and environment
+    /// always come from the profile config, never the tool call.
+    async fn enable(&self, names: &[String]) -> Result<Value, String>;
+
+    /// Run OAuth for each named configured server. Until D5, the
+    /// named unavailable result, mirroring the temporary error
+    /// this backend replaced on the enable path.
+    async fn authorize(&self, names: &[String]) -> Result<Value, String>;
+}
+
+/// Exact upstream session-unavailable error for hosted actions
+/// without a live grant (mirrors `hosted::SESSION_UNAVAILABLE`).
+const SESSION_UNAVAILABLE: &str = "Connectors are not available in this session.";
+
+impl HermesToolRegistry {
+    /// Register `manage_connections` with a local MCP backend
+    /// (plan 08 C5) alongside the optional hosted gateway.
+    /// `enable`/`authorize` route to `mcp` before the hosted
+    /// scope gate, exactly as upstream routes MCP actions;
+    /// hosted actions recheck `available` per call and need a
+    /// gateway. Registration stays sequential-safe (the default).
+    pub fn register_manage_connections_with_mcp(
+        &self,
+        gateway: Option<Arc<ConnectorGateway>>,
+        available: hosted::ConnectorScope,
+        mcp: Arc<dyn LocalMcpConnections>,
+    ) -> ContractsResult<()> {
+        self.register_with_handler(
+            manage_connections_spec(),
+            mcp_connections_handler(gateway, available, mcp),
+        )
+    }
+}
+
+fn mcp_connections_handler(
+    gateway: Option<Arc<ConnectorGateway>>,
+    available: hosted::ConnectorScope,
+    mcp: Arc<dyn LocalMcpConnections>,
+) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let gateway = gateway.clone();
+        let available = available.clone();
+        let mcp = mcp.clone();
+        async move { with_mcp_payload(args, &gateway, &available, mcp).await }
+    })
+}
+
+/// Validate the C1 wire, route MCP actions to the local backend,
+/// recheck the hosted scope, then run the hosted action through
+/// the C3 handler. Failures are `{error}` payloads — upstream
+/// `tool_error` semantics, matching the hosted handler.
+async fn with_mcp_payload(
+    args: Value,
+    gateway: &Option<Arc<ConnectorGateway>>,
+    available: &hosted::ConnectorScope,
+    mcp: Arc<dyn LocalMcpConnections>,
+) -> Result<Value, Value> {
+    let request = parse_connection_request(&args).map_err(|error| json!({"error": error}))?;
+    match request.action {
+        ConnectionAction::Enable => mcp
+            .enable(&request.mcp)
+            .await
+            .map_err(|error| json!({"error": error})),
+        ConnectionAction::Authorize => mcp
+            .authorize(&request.mcp)
+            .await
+            .map_err(|error| json!({"error": error})),
+        _ => {
+            if !available() {
+                return Err(json!({"error": SESSION_UNAVAILABLE}));
+            }
+            let Some(gateway) = gateway else {
+                return Err(json!({"error": SESSION_UNAVAILABLE}));
+            };
+            hosted_via_scratch_registry(gateway, available, args).await
+        }
+    }
+}
+
+/// Run one hosted action through the C3 handler on a scratch
+/// registry and unwrap its dispatch envelope back to the handler
+/// payload, so this combined registration keeps the exact C3
+/// behavior (scope recheck included) without a second copy of
+/// the hosted operations. The scratch registry holds no state
+/// beyond the gateway registration itself.
+async fn hosted_via_scratch_registry(
+    gateway: &Arc<ConnectorGateway>,
+    available: &hosted::ConnectorScope,
+    args: Value,
+) -> Result<Value, Value> {
+    let inner = HermesToolRegistry::new();
+    inner
+        .register_manage_connections_with_scope(gateway.clone(), available.clone())
+        .map_err(|error| json!({"error": error.to_string()}))?;
+    let envelope = inner
+        .dispatch(ToolCall {
+            name: MANAGE_CONNECTIONS_NAME.to_string(),
+            arguments: args,
+        })
+        .await
+        .map_err(|error| json!({"error": error.to_string()}))?;
+    unwrap_dispatch_envelope(envelope)
+}
+
+/// Inverse of the registry envelope for object payloads: drop
+/// the envelope's `is_error` (and the `content` copy it adds for
+/// error payloads) and report failure as `Err` exactly as the
+/// handler returned it.
+fn unwrap_dispatch_envelope(envelope: Value) -> Result<Value, Value> {
+    let is_error = envelope.get("is_error").and_then(Value::as_bool) == Some(true);
+    let mut payload = envelope;
+    if let Value::Object(map) = &mut payload {
+        map.remove("is_error");
+        if map.contains_key("error") {
+            map.remove("content");
+        }
+    } else if is_error {
+        return Err(json!({"error": payload}));
+    }
+    if is_error { Err(payload) } else { Ok(payload) }
 }
 
 fn unknown_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Vec<String> {

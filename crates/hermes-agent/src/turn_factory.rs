@@ -35,6 +35,9 @@ mod chat_policy;
 /// admission, mutation approval). T4 reuses the config/capability
 /// helpers through the re-exports below.
 pub mod discord_tools;
+/// Plan 08 C5 local MCP connections backend (`manage_connections`
+/// enable/authorize over this profile's `mcp_servers`).
+mod mcp_connections;
 pub mod speech;
 pub use discord_tools::{
     DiscordGateContext, DiscordPlan, DiscordToolConfig, admit_and_register_chat_tools,
@@ -6343,29 +6346,39 @@ fn build_core_tool_registry_with_grant(
     registry
         .register_web_extract(http_transport.clone())
         .map_err(|e| e.to_string())?;
-    // Hosted `manage_connections` (plan 08 C3) registers only with
-    // a valid profile gateway grant: connectors enabled in profile
-    // config plus the secret view's token and origins (see
-    // `connector_gateway_grant`). Without one the tool is absent,
-    // upstream's `check_fn` posture, and no guest identity is
-    // minted. The handler rechecks the scope per call: config is
-    // re-read from the profile home and the token re-read from the
-    // captured secret view, so either flipping off mid-session
-    // refuses the next hosted call.
-    if let Some(secs) = secrets
-        && connectors_enabled_at(profile_home)
-        && let Some(gateway) = connector_gateway_grant(secs, http_transport.clone())
-    {
+    // `manage_connections` (plan 08 C3 hosted + C5 local MCP)
+    // registers when connectors are enabled in profile config.
+    // Hosted actions additionally need a valid profile gateway
+    // grant (the secret view's token and origins, see
+    // `connector_gateway_grant`); the local MCP backend
+    // (`mcp_connections::ProfileMcpBackend`, holding this
+    // registry weakly so the handler cannot retain it) is
+    // allowed independently of that grant. The handler rechecks
+    // the hosted scope per call: config is re-read from the
+    // profile home and the token re-read from the captured
+    // secret view, so either flipping off mid-session refuses
+    // the next hosted call. No guest identity is minted here.
+    if connectors_enabled_at(profile_home) {
+        let gateway =
+            secrets.and_then(|secs| connector_gateway_grant(secs, http_transport.clone()));
         let home = profile_home.to_path_buf();
-        let scope_secrets = secs.clone();
+        let scope_secrets = secrets.cloned();
+        let backend = Arc::new(mcp_connections::ProfileMcpBackend::new(
+            profile_home.to_path_buf(),
+            secrets.cloned(),
+            Arc::downgrade(&registry),
+            None,
+        ));
         registry
-            .register_manage_connections_with_scope(
+            .register_manage_connections_with_mcp(
                 gateway,
                 Arc::new(move || {
                     connectors_enabled_at(&home)
-                        && secret_nonempty(Some(&scope_secrets), "TOOL_GATEWAY_USER_TOKEN")
-                            .is_some()
+                        && scope_secrets.as_ref().is_some_and(|secs| {
+                            secret_nonempty(Some(secs), "TOOL_GATEWAY_USER_TOKEN").is_some()
+                        })
                 }),
+                backend,
             )
             .map_err(|e| e.to_string())?;
     }
@@ -9637,7 +9650,7 @@ mod tests {
     }
 
     #[test]
-    fn core_registry_omits_manage_connections_when_disabled_or_tokenless() {
+    fn core_registry_manage_connections_gating_disabled_and_tokenless() {
         // `tools.connectors.enabled: false` disables the tool even
         // with a token present.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9656,7 +9669,10 @@ mod tests {
             "{names:?}"
         );
 
-        // No token in the secret view: no grant, no tool.
+        // No token in the secret view: no hosted grant, but the
+        // C5 local MCP backend is allowed independently of one,
+        // so the tool still registers (hosted actions refuse per
+        // call; see `mcp_connections` tests).
         let dir = tempfile::tempdir().expect("tempdir");
         let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
         let secrets = ProfileSecrets::load(&env, dir.path(), None);
@@ -9664,7 +9680,7 @@ mod tests {
             build_core_tool_registry(&[], dir.path(), Some(&secrets)).expect("registry builds");
         let names: Vec<String> = registry.list().iter().map(|s| s.name.clone()).collect();
         assert!(
-            !names.contains(&"manage_connections".to_owned()),
+            names.contains(&"manage_connections".to_owned()),
             "{names:?}"
         );
     }
