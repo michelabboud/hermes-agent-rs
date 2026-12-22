@@ -4,6 +4,10 @@
 //! dispatch. Execution lives in later tasks; this module only
 //! decides what a well-formed call looks like.
 
+pub mod gateway;
+
+pub use gateway::ConnectorGateway;
+
 use hermes_contracts::ToolSpec;
 use serde_json::{Map, Value, json};
 

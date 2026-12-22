@@ -99,7 +99,7 @@ pub use clarify::{
 pub use coerce::coerce_tool_args;
 pub use computer_use::{COMPUTER_USE_NAME, ComputerUseCall, computer_use_spec};
 pub use connections::{
-    ConnectionAction, ConnectionRequest, HostedTarget, MANAGE_CATALOG_NAME,
+    ConnectionAction, ConnectionRequest, ConnectorGateway, HostedTarget, MANAGE_CATALOG_NAME,
     MANAGE_CONNECTIONS_NAME, manage_catalog_spec, manage_connections_spec,
     parse_connection_request, validate_manage_catalog,
 };
