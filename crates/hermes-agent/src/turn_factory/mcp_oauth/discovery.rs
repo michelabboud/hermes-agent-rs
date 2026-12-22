@@ -52,6 +52,27 @@ pub(crate) struct OAuthMetadata {
     pub scopes: Vec<String>,
 }
 
+/// Optional authorization-server capabilities D5c consumes,
+/// carried beside [`OAuthMetadata`] so the D4a/D4b record shape
+/// stays unchanged: the RFC 8628 device authorization endpoint
+/// (validated), whether the server advertises Client ID Metadata
+/// Document support (`client_id_metadata_document_supported`),
+/// and the advertised grant types.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OAuthCapabilities {
+    pub device_authorization_endpoint: Option<String>,
+    pub client_id_metadata_document_supported: bool,
+    pub grant_types_supported: Vec<String>,
+}
+
+/// One discovery outcome: the bound metadata plus the optional
+/// capabilities the same document advertised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredOAuth {
+    pub metadata: OAuthMetadata,
+    pub capabilities: OAuthCapabilities,
+}
+
 /// Discover OAuth metadata for the configured MCP `resource`
 /// URL. `challenge` is the raw `WWW-Authenticate` header value
 /// from a 401 response, when one was seen. `cfg` is the server
@@ -229,6 +250,48 @@ fn doc_string(doc: &Value, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Percent-decode one level of `%XX` escapes (invalid escapes
+/// pass through verbatim) — enough to compare spellings like
+/// Entra's `%7Btenantid%7D` template issuer.
+fn percent_decode_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'%'
+            && pos + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[pos + 1..pos + 3]).unwrap_or(""),
+                16,
+            )
+        {
+            out.push(byte);
+            pos += 3;
+        } else {
+            out.push(bytes[pos]);
+            pos += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Entra multi-tenant template acceptance (upstream
+/// `entra_issuer_template_matches`, D5c): the advertised server
+/// is exactly one of the two Entra multi-tenant endpoints and
+/// the document issuer is exactly the `{tenantid}` template on
+/// that host. Both spellings (raw braces, percent-encoded) are
+/// accepted; nothing else widens the exact issuer check.
+fn entra_template_matches(document_issuer: &str, advertised_raw: &str) -> bool {
+    let advertised = trim_trailing_slashes(advertised_raw.trim());
+    if advertised != "https://login.microsoftonline.com/common/v2.0"
+        && advertised != "https://login.microsoftonline.com/organizations/v2.0"
+    {
+        return false;
+    }
+    let issued = percent_decode_once(document_issuer.trim());
+    trim_trailing_slashes(&issued) == "https://login.microsoftonline.com/{tenantid}/v2.0"
+}
+
 fn doc_string_list(doc: &Value, key: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if let Some(list) = doc.get(key).and_then(Value::as_array) {
@@ -311,6 +374,23 @@ pub(crate) async fn discover_oauth_with_resolver(
     cfg: &Value,
     resolver: &HostResolver,
 ) -> Result<OAuthMetadata, String> {
+    Ok(
+        discover_oauth_full_with_resolver(http, resource, challenge, cfg, resolver)
+            .await?
+            .metadata,
+    )
+}
+
+/// [`discover_oauth_with_resolver`] keeping the optional
+/// capabilities (device endpoint, CIMD advertisement, grant
+/// types) from the accepted document beside the metadata.
+pub(crate) async fn discover_oauth_full_with_resolver(
+    http: &dyn HttpTransport,
+    resource: &str,
+    challenge: Option<&str>,
+    cfg: &Value,
+    resolver: &HostResolver,
+) -> Result<DiscoveredOAuth, String> {
     let resource_url = parse_url(resource)
         .filter(|parsed| parsed.query.is_none())
         .ok_or_else(|| "OAuth discovery failed: invalid resource URL".to_owned())?;
@@ -429,6 +509,7 @@ pub(crate) async fn discover_oauth_with_resolver(
             } else {
                 issuers_match(&document_issuer, advertised_raw)
                     || issuer_issued_by_origin(&advertised, &document_issuer, &asm_url)
+                    || entra_template_matches(&document_issuer, advertised_raw)
             };
             if !issuer_ok {
                 failures.push("authorization server metadata issuer mismatch".to_owned());
@@ -455,14 +536,28 @@ pub(crate) async fn discover_oauth_with_resolver(
             } else {
                 doc_string_list(&doc, "scopes_supported")
             };
-            return Ok(OAuthMetadata {
-                resource: canonical_resource,
-                issuer: trim_trailing_slashes(&document_issuer).to_owned(),
-                advertised_issuer: trim_trailing_slashes(advertised_raw).to_owned(),
-                authorization_endpoint,
-                token_endpoint,
-                registration_endpoint,
-                scopes,
+            return Ok(DiscoveredOAuth {
+                metadata: OAuthMetadata {
+                    resource: canonical_resource,
+                    issuer: trim_trailing_slashes(&document_issuer).to_owned(),
+                    advertised_issuer: trim_trailing_slashes(advertised_raw).to_owned(),
+                    authorization_endpoint,
+                    token_endpoint,
+                    registration_endpoint,
+                    scopes,
+                },
+                capabilities: OAuthCapabilities {
+                    device_authorization_endpoint: doc_string(
+                        &doc,
+                        "device_authorization_endpoint",
+                    )
+                    .and_then(|raw| validated_endpoint(&raw)),
+                    client_id_metadata_document_supported: doc
+                        .get("client_id_metadata_document_supported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    grant_types_supported: doc_string_list(&doc, "grant_types_supported"),
+                },
             });
         }
     }
@@ -920,5 +1015,63 @@ mod tests {
             }
             other => panic!("expected explicit binding, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn entra_tenant_template_issuer_is_accepted() {
+        const ENTRA: &str = "https://login.microsoftonline.com/common/v2.0";
+        const ENTRA_ASM_URL: &str =
+            "https://login.microsoftonline.com/.well-known/oauth-authorization-server/common/v2.0";
+        const TEMPLATE: &str = "https://login.microsoftonline.com/{tenantid}/v2.0";
+        let cfg = json!({"oauth": {}});
+        let resolver = fake_resolver(&[]);
+
+        let prm = json_response(
+            200,
+            json!({
+                "resource": RESOURCE,
+                "authorization_servers": [ENTRA],
+                "scopes_supported": ["tools:read"],
+            }),
+        );
+        let asm = json_response(
+            200,
+            json!({
+                "issuer": TEMPLATE,
+                "authorization_endpoint": "https://login.microsoftonline.com/authorize",
+                "token_endpoint": "https://login.microsoftonline.com/token",
+                "device_authorization_endpoint":
+                    "https://login.microsoftonline.com/device",
+                "client_id_metadata_document_supported": true,
+                "grant_types_supported": ["urn:ietf:params:oauth:grant-type:device_code"],
+            }),
+        );
+        let http = FakeTransport::new(vec![(PRM_URL, prm), (ENTRA_ASM_URL, asm)]);
+        let metadata = discover_oauth_with_resolver(&http, RESOURCE, None, &cfg, &*resolver)
+            .await
+            .expect("entra template issuer accepted for common endpoint");
+        assert_eq!(metadata.issuer, TEMPLATE);
+        assert_eq!(metadata.advertised_issuer, ENTRA);
+
+        // The same template document under an unrelated advertised
+        // server still fails the exact issuer check.
+        let prm = FakeTransport::new(vec![
+            (PRM_URL, prm_response(RESOURCE)),
+            (
+                ASM_URL,
+                json_response(
+                    200,
+                    json!({
+                        "issuer": TEMPLATE,
+                        "authorization_endpoint": "https://auth.example.com/authorize",
+                        "token_endpoint": "https://auth.example.com/token",
+                    }),
+                ),
+            ),
+        ]);
+        let err = discover_oauth_with_resolver(&prm, RESOURCE, None, &cfg, &*resolver)
+            .await
+            .expect_err("template issuer under foreign advertised server must fail");
+        assert!(err.contains("issuer mismatch"), "{err}");
     }
 }

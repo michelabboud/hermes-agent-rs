@@ -53,6 +53,7 @@ use serde_json::{Map, Value};
 /// before parsing.
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 
+pub(crate) mod device;
 pub(crate) mod discovery;
 pub mod flow;
 pub(crate) mod storage;

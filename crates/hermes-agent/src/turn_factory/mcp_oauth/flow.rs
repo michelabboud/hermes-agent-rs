@@ -32,8 +32,15 @@
 //! After storage, the profile's reconnect hook runs (the C5
 //! backend's registry discovery) and its tool names ride the
 //! flow snapshot for C5/B3.
+//!
+//! D5c adds CIMD client binding between the explicit configured
+//! client and dynamic registration (advertised CIMD using the
+//! document's declared redirect URIs; an `invalid_client`
+//! rejection at the token endpoint caches the refusal per
+//! issuer so the next start falls back to DCR) and the explicit
+//! device flow in [`super::device`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -44,7 +51,7 @@ use hermes_media::{HttpBody, HttpRequest, HttpTransport};
 use hermes_providers::oauth_pkce::{ExposeSecret, SecretString, begin_pkce};
 use serde_json::{Value, json};
 
-use super::discovery::discover_oauth_with_resolver;
+use super::discovery::{OAuthCapabilities, OAuthMetadata, discover_oauth_full_with_resolver};
 use super::storage::{McpTokenStore, epoch_secs};
 use super::{
     ClientBinding, DestPolicy, HostResolver, MAX_METADATA_BYTES, ServerBinding, bind_client,
@@ -57,6 +64,44 @@ use crate::turn_factory::profile_config_values_at;
 /// Pending-authorization lifetime (upstream callback wait,
 /// `_make_callback_waiter` default).
 const PENDING_TTL: Duration = Duration::from_secs(300);
+
+/// Upstream CIMD client metadata document URL, used as the
+/// `client_id` when a server advertises CIMD support
+/// (`_CIMD_CLIENT_METADATA_URL`).
+pub(crate) const DEFAULT_CIMD_URL: &str =
+    "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json";
+
+/// Redirect URIs the upstream CIMD document declares (exact
+/// match; upstream pins its callback port to this set so no
+/// ephemeral redirect URI is ever presented under CIMD).
+pub(crate) const CIMD_REDIRECT_URIS: [&str; 10] = [
+    "http://127.0.0.1:27890/callback",
+    "http://localhost:27890/callback",
+    "http://127.0.0.1:27891/callback",
+    "http://localhost:27891/callback",
+    "http://127.0.0.1:27892/callback",
+    "http://localhost:27892/callback",
+    "http://127.0.0.1:27893/callback",
+    "http://localhost:27893/callback",
+    "http://127.0.0.1:27894/callback",
+    "http://localhost:27894/callback",
+];
+
+/// Usable CIMD document URL (upstream `_is_valid_cimd_url`):
+/// HTTPS with a non-root path and no `.`/`..` segments. The
+/// shared parser already refuses userinfo, fragments, and
+/// whitespace.
+fn cimd_url_valid(raw: &str) -> bool {
+    let Some(parsed) = parse_url(raw) else {
+        return false;
+    };
+    parsed.scheme == "https"
+        && !parsed.path.trim_matches('/').is_empty()
+        && !parsed
+            .path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+}
 
 /// Reconnect hook run after a successful token store: given
 /// the profile home, the server name, and the bound client
@@ -100,6 +145,10 @@ struct FlowRecord {
     /// (upstream's commit guard, one step later).
     committing: bool,
     binding: Arc<ServerBinding>,
+    /// The CIMD document URL when this flow authorized with a
+    /// Client ID Metadata Document client; an `invalid_client`
+    /// rejection then feeds the per-issuer refusal cache.
+    cimd_url: Option<String>,
 }
 
 /// Shared MCP OAuth flow service (D5a): every profile's
@@ -112,6 +161,12 @@ pub struct McpOAuthFlows {
     pending_ttl: Duration,
     flows: Mutex<HashMap<(PathBuf, String), FlowRecord>>,
     hooks: Mutex<HashMap<PathBuf, McpReconnectHook>>,
+    /// Issuers (canonical spelling) whose token endpoint has
+    /// rejected our CIMD document with `invalid_client`; CIMD
+    /// is skipped for them and DCR is used instead. In-memory
+    /// for the service lifetime (upstream persists a per-server
+    /// marker; see the D5c report).
+    cimd_refused: Mutex<HashSet<String>>,
 }
 
 impl McpOAuthFlows {
@@ -134,6 +189,7 @@ impl McpOAuthFlows {
             pending_ttl,
             flows: Mutex::new(HashMap::new()),
             hooks: Mutex::new(HashMap::new()),
+            cimd_refused: Mutex::new(HashSet::new()),
         }
     }
 
@@ -157,6 +213,164 @@ impl McpOAuthFlows {
             .insert(profile.into(), hook);
     }
 
+    /// Whether this issuer previously rejected our CIMD document
+    /// (issuer-scoped refusal cache, D5c).
+    pub(crate) fn cimd_refused_for(&self, issuer: &str) -> bool {
+        let key = trim_trailing_slashes(issuer.trim());
+        self.cimd_refused
+            .lock()
+            .expect("oauth flows lock poisoned")
+            .contains(key)
+    }
+
+    fn mark_cimd_refused(&self, issuer: &str) {
+        self.cimd_refused
+            .lock()
+            .expect("oauth flows lock poisoned")
+            .insert(trim_trailing_slashes(issuer.trim()).to_owned());
+    }
+
+    /// Explicit device authorization (D5c): blocking login for
+    /// one registered profile server. Discovery must advertise a
+    /// device authorization endpoint (otherwise the named
+    /// unsupported message returns without polling), the user
+    /// code and verification URL go to `on_user_code` (the only
+    /// consent-surface material), and the resulting tokens store
+    /// through D4b. Cancellation is the core poll's seam in
+    /// [`super::device`]; this blocking entry never cancels.
+    pub async fn login_device(
+        &self,
+        profile: &Path,
+        server: &str,
+        on_user_code: &dyn Fn(&str, &str),
+    ) -> Result<Value, String> {
+        let (server_cfg, url) = resolve_profile_server(profile, server)?;
+        let node = oauth_config_node(&server_cfg);
+        let configured_client_id = node
+            .get("client_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let bound_issuer = configured_client_id.and_then(|id| bound_issuer_for(profile, id));
+        let sleep = |d: Duration| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(tokio::time::sleep(d))
+        };
+        let cancelled = || false;
+        super::device::login_device_with(super::device::DeviceLogin {
+            http: Arc::clone(&self.http),
+            resolver: Arc::clone(&self.resolver),
+            profile,
+            server_name: server,
+            cfg: &server_cfg,
+            resource_url: &url,
+            bound_issuer: bound_issuer.as_deref(),
+            on_user_code,
+            sleep: &sleep,
+            cancelled: &cancelled,
+        })
+        .await
+    }
+
+    /// CIMD client choice for the dynamic-registration slot
+    /// (upstream `_maybe_use_cimd`, adapted): the server must
+    /// advertise CIMD support, `oauth.cimd` must not be false,
+    /// no configured client identity may be present, the
+    /// configured auth method must be `none`, this issuer must
+    /// not have refused CIMD before, and `redirect_uri` must be
+    /// one the metadata document declares. Returns the document
+    /// URL to use as `client_id`.
+    async fn cimd_client_choice(
+        &self,
+        metadata: &OAuthMetadata,
+        capabilities: &OAuthCapabilities,
+        cfg: &Value,
+        redirect_uri: &str,
+    ) -> Option<String> {
+        if !capabilities.client_id_metadata_document_supported {
+            return None;
+        }
+        let node = oauth_config_node(cfg);
+        if node.get("cimd") == Some(&Value::Bool(false)) {
+            return None;
+        }
+        let configured_present = |key: &str| {
+            node.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if configured_present("client_id") || configured_present("client_secret") {
+            return None;
+        }
+        if let Some(method) = node
+            .get("token_endpoint_auth_method")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|method| !method.is_empty())
+            && method != "none"
+        {
+            return None;
+        }
+        if self.cimd_refused_for(&metadata.issuer) {
+            return None;
+        }
+        let url = node
+            .get("client_metadata_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(DEFAULT_CIMD_URL)
+            .to_owned();
+        if !cimd_url_valid(&url) {
+            return None;
+        }
+        let declared = if url == DEFAULT_CIMD_URL {
+            CIMD_REDIRECT_URIS
+                .iter()
+                .map(|uri| (*uri).to_owned())
+                .collect::<Vec<_>>()
+        } else {
+            self.fetch_cimd_redirect_uris(&url).await?
+        };
+        declared
+            .iter()
+            .any(|uri| uri == redirect_uri)
+            .then_some(url)
+    }
+
+    /// Fetch a custom CIMD document's declared `redirect_uris`:
+    /// one capped, credential-free, DNS-pinned GET. Any failure
+    /// yields `None` (the caller falls through to DCR).
+    async fn fetch_cimd_redirect_uris(&self, url: &str) -> Option<Vec<String>> {
+        let parsed = parse_url(url)?;
+        let pins = pinned_resolutions_for(&parsed, DestPolicy::PublicOnly, &*self.resolver)
+            .await
+            .ok()?;
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: vec![("accept".to_owned(), "application/json".to_owned())],
+            body: HttpBody::Empty,
+        };
+        let resp = self
+            .http
+            .execute_pinned_limited(&req, pins, MAX_METADATA_BYTES)
+            .await
+            .ok()?;
+        if !(200..300).contains(&resp.status) || resp.body.len() > MAX_METADATA_BYTES {
+            return None;
+        }
+        let doc: Value = serde_json::from_slice(&resp.body).ok()?;
+        let list = doc.get("redirect_uris")?.as_array()?;
+        Some(
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|uri| !uri.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+        )
+    }
+
     /// Start an authorization for one registered profile
     /// server and return its snapshot (with `connect_url`
     /// material under `authorization_url`).
@@ -168,7 +382,7 @@ impl McpOAuthFlows {
     ) -> Result<Value, String> {
         let (server_cfg, url) = resolve_profile_server(profile, server)?;
         let redirect_uri = resolve_redirect_uri(redirect_uri, &server_cfg, server)?;
-        let metadata = discover_oauth_with_resolver(
+        let discovered = discover_oauth_full_with_resolver(
             self.http.as_ref(),
             &url,
             None,
@@ -176,6 +390,8 @@ impl McpOAuthFlows {
             &*self.resolver,
         )
         .await?;
+        let metadata = discovered.metadata;
+        let capabilities = discovered.capabilities;
         let node = oauth_config_node(&server_cfg);
         let configured_client_id = node
             .get("client_id")
@@ -183,7 +399,10 @@ impl McpOAuthFlows {
             .map(str::trim)
             .filter(|id| !id.is_empty());
         let bound_issuer = configured_client_id.and_then(|id| bound_issuer_for(profile, id));
-        let (client_id, client_secret) = match bind_client(
+        // D5c precedence: explicit configured client first, then
+        // advertised CIMD (redirect declared by its document),
+        // then dynamic registration.
+        let (client_id, client_secret, cimd_url) = match bind_client(
             &metadata,
             &server_cfg,
             bound_issuer.as_deref(),
@@ -193,17 +412,25 @@ impl McpOAuthFlows {
                 client_id,
                 client_secret,
                 ..
-            } => (client_id, client_secret),
+            } => (client_id, client_secret, None),
             ClientBinding::Dynamic { .. } => {
-                let registered = register_dynamic_client_with_resolver(
-                    self.http.as_ref(),
-                    &metadata,
-                    &server_cfg,
-                    &redirect_uri,
-                    &*self.resolver,
-                )
-                .await?;
-                (registered.client_id, registered.client_secret)
+                match self
+                    .cimd_client_choice(&metadata, &capabilities, &server_cfg, &redirect_uri)
+                    .await
+                {
+                    Some(cimd_url) => (cimd_url.clone(), None, Some(cimd_url)),
+                    None => {
+                        let registered = register_dynamic_client_with_resolver(
+                            self.http.as_ref(),
+                            &metadata,
+                            &server_cfg,
+                            &redirect_uri,
+                            &*self.resolver,
+                        )
+                        .await?;
+                        (registered.client_id, registered.client_secret, None)
+                    }
+                }
             }
         };
         let mut config = pkce_config(&metadata, &client_id, client_secret.clone())?;
@@ -239,6 +466,7 @@ impl McpOAuthFlows {
             committed: false,
             committing: false,
             binding,
+            cimd_url,
         };
         let key = (profile.to_path_buf(), flow_id.clone());
         let mut flows = self.flows.lock().expect("oauth flows lock poisoned");
@@ -354,8 +582,7 @@ impl McpOAuthFlows {
                 return Err("OAuth flow expired; start a new authorization".to_owned());
             }
             if let Some(iss) = issuer.map(str::trim).filter(|iss| !iss.is_empty())
-                && !issuers_match(iss, &record.binding.metadata.issuer)
-                && !issuers_match(iss, &record.binding.metadata.advertised_issuer)
+                && !redirect_iss_accepted(&record.binding.metadata, iss)
             {
                 return Err("OAuth callback issuer mismatch".to_owned());
             }
@@ -367,6 +594,7 @@ impl McpOAuthFlows {
                 redirect_uri: record.redirect_uri.clone(),
                 verifier: record.verifier.clone(),
                 binding: Arc::clone(&record.binding),
+                cimd_url: record.cimd_url.clone(),
             }
         };
 
@@ -378,7 +606,22 @@ impl McpOAuthFlows {
         {
             Ok(grant) => grant,
             Err(error) => {
-                return Err(self.fail_claimed(&claim.key, error));
+                // CIMD eligible rejection (D5c): the token
+                // endpoint refused our metadata document client.
+                // Cache the refusal for this issuer so the next
+                // start falls back to dynamic registration.
+                if error.invalid_client
+                    && let Some(cimd_url) = &claim.cimd_url
+                {
+                    self.mark_cimd_refused(&claim.binding.metadata.issuer);
+                    let message = format!(
+                        "authorization server rejected our Client ID Metadata Document ({cimd_url}) \
+                         with invalid_client; start authorization again to fall back to dynamic \
+                         client registration"
+                    );
+                    return Err(self.fail_claimed(&claim.key, message));
+                }
+                return Err(self.fail_claimed(&claim.key, error.message));
             }
         };
 
@@ -496,13 +739,19 @@ impl McpOAuthFlows {
         redirect_uri: &str,
         verifier: &str,
         code: &str,
-    ) -> Result<FreshGrant, String> {
+    ) -> Result<FreshGrant, ExchangeError> {
         let metadata = &binding.metadata;
         let invalid = "mcp OAuth token exchange failed (invalid response)";
-        let endpoint = validated_endpoint(&metadata.token_endpoint)
-            .ok_or_else(|| "mcp OAuth token exchange failed: invalid token endpoint".to_owned())?;
-        let parsed = parse_url(&endpoint)
-            .ok_or_else(|| "mcp OAuth token exchange failed: invalid token endpoint".to_owned())?;
+        let endpoint = validated_endpoint(&metadata.token_endpoint).ok_or_else(|| {
+            ExchangeError::plain(
+                "mcp OAuth token exchange failed: invalid token endpoint".to_owned(),
+            )
+        })?;
+        let parsed = parse_url(&endpoint).ok_or_else(|| {
+            ExchangeError::plain(
+                "mcp OAuth token exchange failed: invalid token endpoint".to_owned(),
+            )
+        })?;
         let policy = if parsed.has_loopback_literal_host() {
             DestPolicy::OwnerOrigin
         } else {
@@ -510,7 +759,9 @@ impl McpOAuthFlows {
         };
         let pins = pinned_resolutions_for(&parsed, policy, &*self.resolver)
             .await
-            .map_err(|error| format!("mcp OAuth token exchange failed: {error}"))?;
+            .map_err(|error| {
+                ExchangeError::plain(format!("mcp OAuth token exchange failed: {error}"))
+            })?;
         let (resource_name, resource_value) = token_resource_param(metadata);
         let mut fields: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".to_owned()),
@@ -536,32 +787,36 @@ impl McpOAuthFlows {
             .http
             .execute_pinned_limited(&req, pins, MAX_METADATA_BYTES)
             .await
-            .map_err(|_| "mcp OAuth token exchange failed".to_owned())?;
+            .map_err(|_| ExchangeError::plain("mcp OAuth token exchange failed".to_owned()))?;
         if resp.body.len() > MAX_METADATA_BYTES {
-            return Err("mcp OAuth token exchange failed (response too large)".to_owned());
+            return Err(ExchangeError::plain(
+                "mcp OAuth token exchange failed (response too large)".to_owned(),
+            ));
         }
         let doc: Value = match serde_json::from_slice::<Value>(&resp.body) {
             Ok(doc) if doc.is_object() => doc,
             _ => {
-                return Err(if (200..300).contains(&resp.status) {
+                return Err(ExchangeError::plain(if (200..300).contains(&resp.status) {
                     invalid.to_owned()
                 } else {
                     format!("mcp OAuth token exchange failed (HTTP {})", resp.status)
-                });
+                }));
             }
         };
         if !(200..300).contains(&resp.status) {
-            return Err(format!(
-                "mcp OAuth token exchange failed (HTTP {})",
-                resp.status
-            ));
+            let invalid_client = (resp.status == 400 || resp.status == 401)
+                && doc.get("error").and_then(Value::as_str) == Some("invalid_client");
+            return Err(ExchangeError {
+                message: format!("mcp OAuth token exchange failed (HTTP {})", resp.status),
+                invalid_client,
+            });
         }
         let access_token = doc
             .get("access_token")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
             .map(|text| SecretString::new(text.to_owned().into_boxed_str()))
-            .ok_or_else(|| invalid.to_owned())?;
+            .ok_or_else(|| ExchangeError::plain(invalid.to_owned()))?;
         let token_type = doc
             .get("token_type")
             .and_then(Value::as_str)
@@ -569,7 +824,7 @@ impl McpOAuthFlows {
             .filter(|text| !text.is_empty())
             .unwrap_or("Bearer");
         if !token_type.eq_ignore_ascii_case("bearer") {
-            return Err(invalid.to_owned());
+            return Err(ExchangeError::plain(invalid.to_owned()));
         }
         let expires_in = match doc.get("expires_in") {
             None | Some(Value::Null) => None,
@@ -577,7 +832,7 @@ impl McpOAuthFlows {
                 let seconds = value
                     .as_f64()
                     .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                    .ok_or_else(|| invalid.to_owned())?;
+                    .ok_or_else(|| ExchangeError::plain(invalid.to_owned()))?;
                 Some(seconds as u64)
             }
         };
@@ -603,14 +858,32 @@ struct Claim {
     redirect_uri: String,
     verifier: String,
     binding: Arc<ServerBinding>,
+    cimd_url: Option<String>,
 }
 
 /// A fully validated exchange response, ready to publish.
-struct FreshGrant {
-    access_token: SecretString,
-    refresh_token: Option<SecretString>,
-    token_type: String,
-    expires_in: Option<u64>,
+pub(crate) struct FreshGrant {
+    pub(crate) access_token: SecretString,
+    pub(crate) refresh_token: Option<SecretString>,
+    pub(crate) token_type: String,
+    pub(crate) expires_in: Option<u64>,
+}
+
+/// Token-exchange failure: the surface message plus whether the
+/// token endpoint answered `invalid_client` (400/401), the CIMD
+/// eligible-rejection signal (D5c).
+struct ExchangeError {
+    message: String,
+    invalid_client: bool,
+}
+
+impl ExchangeError {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            invalid_client: false,
+        }
+    }
 }
 
 /// Flow snapshot wire (upstream `DashboardOAuthFlow.snapshot`
@@ -626,6 +899,47 @@ fn snapshot(flow_id: &str, record: &FlowRecord) -> Value {
         "tools": record.tools,
         "discovery_error": record.discovery_error,
     })
+}
+
+/// Whether a callback `iss` names the flow's issuer, including
+/// the tolerated other shapes (upstream
+/// `redirect_iss_for_issuer`, D5c): an exact issuer match (the
+/// document issuer or the advertised server), a concrete Entra
+/// tenant endpoint for the `{tenantid}` template issuer, or the
+/// bare origin for monday.com's documented pair.
+fn redirect_iss_accepted(metadata: &OAuthMetadata, iss: &str) -> bool {
+    let iss = iss.trim();
+    if iss.is_empty() {
+        return false;
+    }
+    if issuers_match(iss, &metadata.issuer) || issuers_match(iss, &metadata.advertised_issuer) {
+        return true;
+    }
+    let issuer = trim_trailing_slashes(metadata.issuer.trim());
+    if matches!(
+        issuer,
+        "https://login.microsoftonline.com/{tenantid}/v2.0"
+            | "https://login.microsoftonline.com/%7Btenantid%7D/v2.0"
+    ) {
+        return entra_tenant_endpoint(iss);
+    }
+    issuer == "https://auth.monday.com/mcp" && iss == "https://auth.monday.com"
+}
+
+/// `https://login.microsoftonline.com/<tenant>/v2.0` with an
+/// optional trailing slash and a single non-empty tenant
+/// segment (upstream `_ENTRA_TENANT_ENDPOINT_RE`).
+fn entra_tenant_endpoint(iss: &str) -> bool {
+    let Some(rest) = iss.strip_prefix("https://login.microsoftonline.com/") else {
+        return false;
+    };
+    let Some(tenant) = rest
+        .strip_suffix("/v2.0/")
+        .or_else(|| rest.strip_suffix("/v2.0"))
+    else {
+        return false;
+    };
+    !tenant.is_empty() && !tenant.contains('/')
 }
 
 /// Constant-time-ish state comparison (upstream
@@ -688,7 +1002,7 @@ fn flow_id_for(state: &str, profile: &Path, server: &str) -> String {
 /// Percent-encode one form component (RFC 3986 unreserved
 /// set kept verbatim; everything else `%XX`) — the same
 /// wire the D4b refresh uses.
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -703,7 +1017,7 @@ fn percent_encode(value: &str) -> String {
 
 /// Encode ordered form fields as an
 /// `application/x-www-form-urlencoded` body.
-fn form_encode(fields: &[(&str, String)]) -> String {
+pub(crate) fn form_encode(fields: &[(&str, String)]) -> String {
     fields
         .iter()
         .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
@@ -985,10 +1299,14 @@ mod tests {
     /// authorization-server documents by exact URL and records
     /// every token request body. The token endpoint answers
     /// the happy-path grant for [`CODE`] only.
+    const CIMD_URL: &str =
+        "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json";
+
     struct FakeIdP {
         resource: String,
         requests: Mutex<Vec<HttpRequest>>,
         token_bodies: Mutex<Vec<String>>,
+        advertise_cimd: bool,
     }
 
     impl FakeIdP {
@@ -997,7 +1315,23 @@ mod tests {
                 resource: resource.to_owned(),
                 requests: Mutex::new(Vec::new()),
                 token_bodies: Mutex::new(Vec::new()),
+                advertise_cimd: false,
             }
+        }
+
+        fn new_cimd(resource: &str) -> Self {
+            let mut idp = Self::new(resource);
+            idp.advertise_cimd = true;
+            idp
+        }
+
+        fn registration_calls(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|req| req.url == format!("{ISSUER}/register"))
+                .count()
         }
 
         fn prm_url(&self) -> String {
@@ -1019,19 +1353,25 @@ mod tests {
                     }),
                 ),
             );
+            let mut asm = json!({
+                "issuer": ISSUER,
+                "authorization_endpoint": format!("{ISSUER}/authorize"),
+                "token_endpoint": format!("{ISSUER}/token"),
+                "registration_endpoint": format!("{ISSUER}/register"),
+                "scopes_supported": ["tools:read"],
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+            });
+            if self.advertise_cimd {
+                asm["client_id_metadata_document_supported"] = json!(true);
+            }
             routes.insert(
                 format!("{ISSUER}/.well-known/oauth-authorization-server"),
-                json_response(
-                    200,
-                    json!({
-                        "issuer": ISSUER,
-                        "authorization_endpoint": format!("{ISSUER}/authorize"),
-                        "token_endpoint": format!("{ISSUER}/token"),
-                        "scopes_supported": ["tools:read"],
-                        "response_types_supported": ["code"],
-                        "code_challenge_methods_supported": ["S256"],
-                    }),
-                ),
+                json_response(200, asm),
+            );
+            routes.insert(
+                format!("{ISSUER}/register"),
+                json_response(201, json!({"client_id": "dyn-1"})),
             );
             routes
         }
@@ -1049,19 +1389,23 @@ mod tests {
                 let body = form_body(req);
                 let fields = form_fields(&body);
                 self.token_bodies.lock().unwrap().push(body);
-                return Ok(if fields.get("code").map(String::as_str) == Some(CODE) {
-                    json_response(
-                        200,
-                        json!({
-                            "access_token": "access-1",
-                            "refresh_token": "refresh-1",
-                            "token_type": "Bearer",
-                            "expires_in": 3600,
-                        }),
-                    )
-                } else {
-                    json_response(400, json!({"error": "invalid_grant"}))
-                });
+                return Ok(
+                    if fields.get("client_id").map(String::as_str) == Some(CIMD_URL) {
+                        json_response(400, json!({"error": "invalid_client"}))
+                    } else if fields.get("code").map(String::as_str) == Some(CODE) {
+                        json_response(
+                            200,
+                            json!({
+                                "access_token": "access-1",
+                                "refresh_token": "refresh-1",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                            }),
+                        )
+                    } else {
+                        json_response(400, json!({"error": "invalid_grant"}))
+                    },
+                );
             }
             Ok(self
                 .routes()
@@ -1577,5 +1921,156 @@ mod tests {
         assert!(expired.contains("expired"), "expiry message: {expired}");
         assert_eq!(idp.token_calls(), 1, "expired callback never exchanges");
         assert!(token_records(profile_b.path()).is_empty());
+    }
+
+    fn seed_cimd_profile(dir: &Path, resource_url: &str) {
+        let yaml = format!(
+            "mcp_servers:\n  fake:\n    url: {resource_url}\n    auth: oauth\n    oauth:\n      scopes:\n        - tools:read\n"
+        );
+        std::fs::write(dir.join("config.yaml"), yaml).expect("write profile config");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cimd_refusal_falls_back_to_dcr_once() {
+        let resource = "https://mcp.example.com/mcp";
+        let profile = tempfile::tempdir().expect("profile tempdir");
+        seed_cimd_profile(profile.path(), resource);
+
+        let idp: Arc<FakeIdP> = Arc::new(FakeIdP::new_cimd(resource));
+        let idp_dyn: Arc<dyn HttpTransport> = idp.clone();
+        let flows = McpOAuthFlows::new(idp_dyn, fake_resolver());
+        let redirect = "http://127.0.0.1:27890/callback";
+
+        // Advertised CIMD + a redirect the CIMD document declares:
+        // the document URL itself is the client id, no registration.
+        let started = flows
+            .start(profile.path(), "fake", redirect)
+            .await
+            .expect("cimd start");
+        let params = query_params(started["authorization_url"].as_str().unwrap());
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some(CIMD_URL),
+            "first attempt uses CIMD: {params:?}"
+        );
+        assert_eq!(idp.registration_calls(), 0, "CIMD needs no registration");
+        let state = params.get("state").expect("state").clone();
+
+        // The token endpoint rejects the CIMD client: the refusal
+        // is cached for this issuer only.
+        let err = flows
+            .complete("fake", &state, CODE, Some(ISSUER))
+            .await
+            .expect_err("CIMD rejection must fail the flow");
+        assert!(err.contains("invalid_client"), "{err}");
+        assert!(flows.cimd_refused_for(ISSUER));
+        assert!(!flows.cimd_refused_for("https://other.example.com"));
+        assert!(token_records(profile.path()).is_empty());
+
+        // Restart falls back to DCR exactly once and completes.
+        let started2 = flows
+            .start(profile.path(), "fake", redirect)
+            .await
+            .expect("dcr fallback start");
+        let params2 = query_params(started2["authorization_url"].as_str().unwrap());
+        assert_eq!(
+            params2.get("client_id").map(String::as_str),
+            Some("dyn-1"),
+            "fallback registers dynamically: {params2:?}"
+        );
+        assert_eq!(idp.registration_calls(), 1, "DCR registered once");
+        let state2 = params2.get("state").expect("state2").clone();
+        let completed = flows
+            .complete("fake", &state2, CODE, Some(ISSUER))
+            .await
+            .expect("fallback completes");
+        assert_eq!(completed["status"], json!("approved"), "{completed}");
+        assert_eq!(idp.registration_calls(), 1, "still one registration");
+        let bodies = idp.token_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one CIMD attempt, one DCR attempt");
+        assert_eq!(
+            form_fields(&bodies[0]).get("client_id").map(String::as_str),
+            Some(CIMD_URL)
+        );
+        assert_eq!(
+            form_fields(&bodies[1]).get("client_id").map(String::as_str),
+            Some("dyn-1")
+        );
+        drop(bodies);
+        let records = token_records(profile.path());
+        assert_eq!(records.len(), 1, "one bound token record: {records:?}");
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(&records[0]).unwrap()).unwrap();
+        assert_eq!(record["hermes_client_id"], json!("dyn-1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cimd_skipped_for_undeclared_redirect_uses_dcr() {
+        let resource = "https://mcp.example.com/mcp";
+        let profile = tempfile::tempdir().expect("profile tempdir");
+        seed_cimd_profile(profile.path(), resource);
+
+        let idp: Arc<FakeIdP> = Arc::new(FakeIdP::new_cimd(resource));
+        let idp_dyn: Arc<dyn HttpTransport> = idp.clone();
+        let flows = McpOAuthFlows::new(idp_dyn, fake_resolver());
+
+        // A redirect the CIMD document does not declare cannot use
+        // CIMD; DCR registers against the requested redirect instead.
+        let started = flows
+            .start(profile.path(), "fake", "http://127.0.0.1:9999/callback")
+            .await
+            .expect("dcr start for undeclared redirect");
+        let params = query_params(started["authorization_url"].as_str().unwrap());
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("dyn-1"),
+            "undeclared redirect goes straight to DCR: {params:?}"
+        );
+        assert_eq!(idp.registration_calls(), 1);
+        assert_eq!(idp.token_calls(), 0);
+    }
+
+    #[test]
+    fn entra_redirect_iss_matches_concrete_tenant() {
+        use crate::turn_factory::mcp_oauth::discovery::OAuthMetadata;
+        let mut metadata = OAuthMetadata {
+            resource: "https://mcp.example.com/mcp".to_owned(),
+            issuer: "https://login.microsoftonline.com/{tenantid}/v2.0".to_owned(),
+            advertised_issuer: "https://login.microsoftonline.com/common/v2.0".to_owned(),
+            authorization_endpoint: "https://login.microsoftonline.com/authorize".to_owned(),
+            token_endpoint: "https://login.microsoftonline.com/token".to_owned(),
+            registration_endpoint: None,
+            scopes: Vec::new(),
+        };
+        assert!(redirect_iss_accepted(
+            &metadata,
+            "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"
+        ));
+        assert!(redirect_iss_accepted(
+            &metadata,
+            "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0/"
+        ));
+        assert!(!redirect_iss_accepted(
+            &metadata,
+            "https://evil.example.com/9188040d/v2.0"
+        ));
+        assert!(!redirect_iss_accepted(
+            &metadata,
+            "https://login.microsoftonline.com/a/b/v2.0"
+        ));
+
+        metadata.issuer = "https://auth.monday.com/mcp".to_owned();
+        assert!(redirect_iss_accepted(&metadata, "https://auth.monday.com"));
+        assert!(!redirect_iss_accepted(
+            &metadata,
+            "https://auth.monday.com.evil.example"
+        ));
+
+        metadata.issuer = "https://auth.example.com".to_owned();
+        assert!(redirect_iss_accepted(&metadata, "https://auth.example.com"));
+        assert!(!redirect_iss_accepted(
+            &metadata,
+            "https://auth.example.com.evil.example"
+        ));
     }
 }
