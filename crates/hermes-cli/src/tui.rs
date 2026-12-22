@@ -1704,6 +1704,11 @@ pub struct App {
     /// The in-flight turn began as a voice transcript (the S20b
     /// playback trigger; cleared when its result lands).
     voice_origin_in_flight: bool,
+    /// Voice generation owning the armed barge episode (S20c):
+    /// set when the monitor arms at a voice-origin turn start,
+    /// cleared on the first trip, retire, off, or switch. A
+    /// `Barge` event for any other generation is stale.
+    barge_turn_generation: Option<u64>,
     /// Cached banner logo lines keyed by `(width, skin_name)`;
     /// the logo is rebuilt on every frame otherwise (see the
     /// typed-line perf note at the composer insert site).
@@ -2354,6 +2359,7 @@ impl App {
             voice_ui: voice_mode::VoiceUiState::default(),
             voice_origin_pending: false,
             voice_origin_in_flight: false,
+            barge_turn_generation: None,
             logo_cache: RefCell::new(None),
             todo_store: None,
             live_todo: None,
@@ -25255,6 +25261,11 @@ enum VoiceApply {
     StopDisabled,
     /// Spoken-reply playback state changed (S20b).
     PlaybackNoted,
+    /// Generation-phase barge-in (S20c): the runner cancels the
+    /// owned turn's token (see `cancel_owned_turn_for_barge`).
+    BargeInterrupt,
+    /// Playback-phase barge-in (S20c): sound stopped, no cancel.
+    BargePlaybackStopped,
 }
 
 /// Named notice when the record key is pressed while voice mode
@@ -25277,6 +25288,7 @@ fn disable_voice(app: &mut App) {
     app.voice_ui.clear();
     app.voice_origin_pending = false;
     app.voice_origin_in_flight = false;
+    app.barge_turn_generation = None;
 }
 
 /// Abort voice for a session/profile switch (S20): the capture
@@ -25288,6 +25300,7 @@ fn abort_voice(app: &mut App) {
     app.voice_ui.clear();
     app.voice_origin_pending = false;
     app.voice_origin_in_flight = false;
+    app.barge_turn_generation = None;
 }
 
 fn voice_availability_lines(app: &App) -> Vec<String> {
@@ -25365,6 +25378,7 @@ fn voice_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                     app.voice_ui.clear();
                     app.voice_origin_pending = false;
                     app.voice_origin_in_flight = false;
+                    app.barge_turn_generation = None;
                     let mut lines = vec![format!(
                         "Voice mode on. Press {} to record a take ({} mode).",
                         app.voice_config.record_key.label(),
@@ -25420,6 +25434,48 @@ fn start_voice_capture(app: &mut App) -> Result<u64, String> {
     let generation = app.voice.start_capture()?;
     app.voice_ui.on_recording();
     Ok(generation)
+}
+
+/// Arm barge monitoring for a voice-origin turn (S20c): the
+/// single microphone owner switches to monitor mode (wake
+/// listener released first, exactly like a take) and the armed
+/// generation is latched in `barge_turn_generation`. Monitoring
+/// never runs on typed-only turns or with voice off. If the
+/// monitor cannot open the microphone the failure is named
+/// (device busy) and manual push-to-talk stays available.
+fn arm_voice_barge_monitor(app: &mut App) {
+    if !app.voice.is_enabled() || !app.voice_config.barge_in {
+        return;
+    }
+    disarm_wake_listener(app);
+    match app.voice.start_barge_monitor() {
+        Ok(generation) => app.barge_turn_generation = Some(generation),
+        Err(e) => {
+            app.barge_turn_generation = None;
+            app.push_system(&[e]);
+        }
+    }
+}
+
+/// Cancel the in-flight turn for a generation-phase barge
+/// (S20c): only the token of the turn owning the armed voice
+/// generation is cancelled, exactly once (the episode latch
+/// clears in `apply_voice_event`). Returns true when a token
+/// was cancelled.
+fn cancel_owned_turn_for_barge(
+    current_cancel: &mut Option<hermes_agent::CancellationToken>,
+    turn_interrupted: &mut bool,
+    applied: VoiceApply,
+) -> bool {
+    if applied != VoiceApply::BargeInterrupt {
+        return false;
+    }
+    let Some(token) = current_cancel.take() else {
+        return false;
+    };
+    *turn_interrupted = true;
+    token.cancel();
+    true
 }
 
 /// Chained-loop restart point (S20/S20b): after a voice-origin
@@ -25521,7 +25577,8 @@ fn apply_voice_event(
         | VoiceEvent::Released(g)
         | VoiceEvent::Speaking(g)
         | VoiceEvent::PlaybackDone(g)
-        | VoiceEvent::PlaybackStopped(g) => *g,
+        | VoiceEvent::PlaybackStopped(g)
+        | VoiceEvent::Barge(g, _) => *g,
     };
     if generation != app.voice.current_generation() {
         return VoiceApply::IgnoredStale;
@@ -25549,6 +25606,9 @@ fn apply_voice_event(
             app.push_system(&[message]);
             if restart {
                 restart_voice_after_turn(app);
+            } else {
+                app.voice.retire_barge_monitor();
+                app.barge_turn_generation = None;
             }
             VoiceApply::ErrorNoted
         }
@@ -25561,8 +25621,29 @@ fn apply_voice_event(
             // after playback actually drained.
             if app.voice_ui.on_playback_done() {
                 restart_voice_after_turn(app);
+            } else {
+                app.voice.retire_barge_monitor();
+                app.barge_turn_generation = None;
             }
             VoiceApply::PlaybackNoted
+        }
+        VoiceEvent::Barge(_, phase) => {
+            // S20c: only the armed episode's generation applies,
+            // latched once. Generation trips hand the cancel to
+            // the runner (`cancel_owned_turn_for_barge`); playback
+            // trips stop sound only — no token, no generation bump.
+            if app.barge_turn_generation != Some(generation) {
+                return VoiceApply::IgnoredStale;
+            }
+            app.barge_turn_generation = None;
+            match phase {
+                hermes_voice::BargePhase::Generation => VoiceApply::BargeInterrupt,
+                hermes_voice::BargePhase::Playback => {
+                    app.voice.stop_playback();
+                    app.voice_ui.on_playback_stopped();
+                    VoiceApply::BargePlaybackStopped
+                }
+            }
         }
         VoiceEvent::PlaybackStopped(_) => {
             app.voice_ui.on_playback_stopped();
@@ -25873,6 +25954,7 @@ async fn run_loop<W: Write>(
                         if app.voice_origin_pending {
                             app.voice_origin_pending = false;
                             app.voice_origin_in_flight = true;
+                            arm_voice_barge_monitor(&mut app);
                         }
                         app.begin_turn_with_images(&text, &images);
                         pending_goal_generation = goal_generation_at(ctx);
@@ -25938,6 +26020,8 @@ async fn run_loop<W: Write>(
                             Action::Quit => break 'outer,
                             Action::None => {}
                             Action::Interrupt => {
+                                app.voice.retire_barge_monitor();
+                                app.barge_turn_generation = None;
                                 if let Some((_, cancelled)) = &mut app.cron_starting {
                                     *cancelled = true;
                                 }
@@ -26376,6 +26460,15 @@ async fn run_loop<W: Write>(
                     } else if !restart_deferred {
                         restart_voice_after_turn(&mut app);
                     }
+                    if !restart_deferred {
+                        // Episode over with no playback pending:
+                        // retire the monitor (a no-op when the
+                        // restart took a plain take, or when the
+                        // monitor already tripped into capturing
+                        // the interrupting utterance).
+                        app.voice.retire_barge_monitor();
+                        app.barge_turn_generation = None;
+                    }
                 }
             }
             maybe_live = live_rx.recv() => {
@@ -26533,13 +26626,20 @@ async fn run_loop<W: Write>(
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }, if app.voice.is_enabled() => {
-                if let Some(event) = maybe_voice
-                    && apply_voice_event(&mut app, &mut pending_submit, event)
-                        == VoiceApply::Queued
-                {
-                    app.push_system(&[
-                        "Voice transcript queued behind the pending submit.".to_owned()
-                    ]);
+                if let Some(event) = maybe_voice {
+                    let applied = apply_voice_event(&mut app, &mut pending_submit, event);
+                    if applied == VoiceApply::Queued {
+                        app.push_system(&[
+                            "Voice transcript queued behind the pending submit.".to_owned()
+                        ]);
+                    }
+                    if cancel_owned_turn_for_barge(
+                        &mut current_cancel,
+                        &mut turn_interrupted,
+                        applied,
+                    ) {
+                        app.push_system(&["[voice barge-in — turn interrupted]".to_owned()]);
+                    }
                 }
             }
             maybe_approval = approval_rx.recv() => {
@@ -27194,6 +27294,104 @@ mod tests {
         assert_eq!(stop_pending, None);
         assert_eq!(stop_app.input(), "keep me");
         assert!(!stop_app.voice_origin_pending);
+    }
+
+    #[test]
+    fn barge_apply_generation_cancels_only_owned_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let mut app = App::new("default");
+        install_fake_voice(&mut app, dir.path());
+        enable_fake_voice(&mut app, dir.path(), &ctx);
+        let generation = app.voice.current_generation();
+        let mut pending: Option<String> = None;
+
+        // No barge episode armed (typed-only turn / voice off
+        // gate): the event is ignored and no token is touched.
+        let idle_token = hermes_agent::CancellationToken::new();
+        let mut idle_cancel = Some(idle_token.clone());
+        let mut idle_interrupted = false;
+        let applied = apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::Barge(generation, hermes_voice::BargePhase::Generation),
+        );
+        assert_eq!(applied, VoiceApply::IgnoredStale);
+        assert!(!cancel_owned_turn_for_barge(
+            &mut idle_cancel,
+            &mut idle_interrupted,
+            applied
+        ));
+        assert!(!idle_token.is_cancelled());
+
+        // Generation phase: exactly the owned turn's token is
+        // cancelled, exactly once.
+        app.barge_turn_generation = Some(generation);
+        let token = hermes_agent::CancellationToken::new();
+        let mut current_cancel = Some(token.clone());
+        let mut turn_interrupted = false;
+        let applied = apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::Barge(generation, hermes_voice::BargePhase::Generation),
+        );
+        assert_eq!(applied, VoiceApply::BargeInterrupt);
+        assert!(cancel_owned_turn_for_barge(
+            &mut current_cancel,
+            &mut turn_interrupted,
+            applied
+        ));
+        assert!(token.is_cancelled());
+        assert!(turn_interrupted);
+        assert!(current_cancel.is_none());
+
+        // A late replay for the spent generation is ignored and a
+        // newer turn's token stays untouched, as is a stale
+        // generation replay while a new episode is armed.
+        let token2 = hermes_agent::CancellationToken::new();
+        let mut current_cancel = Some(token2.clone());
+        let mut interrupted2 = false;
+        let applied = apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::Barge(generation, hermes_voice::BargePhase::Generation),
+        );
+        assert_eq!(applied, VoiceApply::IgnoredStale);
+        assert!(!cancel_owned_turn_for_barge(
+            &mut current_cancel,
+            &mut interrupted2,
+            applied
+        ));
+        assert!(!token2.is_cancelled());
+        app.barge_turn_generation = Some(generation);
+        let applied = apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::Barge(generation + 999, hermes_voice::BargePhase::Generation),
+        );
+        assert_eq!(applied, VoiceApply::IgnoredStale);
+        assert!(!token2.is_cancelled());
+
+        // Playback phase: stops sound only — the token and the
+        // voice generation are both untouched.
+        app.voice_ui.on_speaking();
+        let gen_before = app.voice.current_generation();
+        let applied = apply_voice_event(
+            &mut app,
+            &mut pending,
+            voice_mode::VoiceEvent::Barge(gen_before, hermes_voice::BargePhase::Playback),
+        );
+        assert_eq!(applied, VoiceApply::BargePlaybackStopped);
+        assert!(!cancel_owned_turn_for_barge(
+            &mut current_cancel,
+            &mut interrupted2,
+            applied
+        ));
+        assert!(!token2.is_cancelled());
+        assert!(!interrupted2);
+        assert_eq!(app.voice.current_generation(), gen_before);
+        assert!(!app.voice_ui.speaking);
+        assert_eq!(pending, None);
     }
 
     #[test]

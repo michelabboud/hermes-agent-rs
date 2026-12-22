@@ -11,6 +11,7 @@
 //! seams; the Python files were absent in this checkout, so the port
 //! follows the plan text and the existing Rust wake-listener shape.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -21,6 +22,7 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use hermes_agent::turn_factory::ProfileSecrets;
 use hermes_voice::VadConfig;
+use hermes_voice::barge::{BargeConfig, BargeDetector, BargePhase, canonical_frame_ms};
 use hermes_voice::recording::{CaptureResult, PttRecorder};
 use hermes_voice::source::AudioSource;
 use hermes_voice::stats::{FRAME_SAMPLES, SAMPLE_RATE};
@@ -161,6 +163,16 @@ pub(super) struct VoiceConfig {
     /// Capture-tone loudness (`voice.beep_volume`, S20b), clamped
     /// to 0.0..=1.0; shipped default 0.3.
     pub(super) beep_volume: f32,
+    /// Barge-in monitoring (`voice.barge_in`, S20c); shipped
+    /// default true, bogus values keep true.
+    pub(super) barge_in: bool,
+    /// Barge trigger multiplier over the quiet floor
+    /// (`voice.barge_in_threshold_multiplier`, S20c); shipped
+    /// default 3.0.
+    pub(super) barge_in_threshold_multiplier: f64,
+    /// Barge grace after playback onset, seconds
+    /// (`voice.barge_in_grace_seconds`, S20c); shipped default 0.5.
+    pub(super) barge_in_grace_seconds: f64,
     pub(super) silence_threshold: f64,
     pub(super) silence_duration_s: f64,
     pub(super) max_recording_seconds: f64,
@@ -176,6 +188,9 @@ impl Default for VoiceConfig {
             auto_tts_mode: AutoTtsMode::All,
             beep_enabled: true,
             beep_volume: 0.3,
+            barge_in: true,
+            barge_in_threshold_multiplier: 3.0,
+            barge_in_grace_seconds: 0.5,
             silence_threshold: 200.0,
             silence_duration_s: 3.0,
             max_recording_seconds: 120.0,
@@ -255,6 +270,10 @@ pub(super) fn voice_config_from_config(config: &serde_json::Value) -> VoiceConfi
     {
         parsed.beep_volume = (volume as f32).clamp(0.0, 1.0);
     }
+    match get("barge_in") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(value) => parsed.barge_in = voice_auto_tts_truthy(Some(value)),
+    }
     let positive = |key: &str| -> Option<f64> {
         get(key)
             .and_then(serde_json::Value::as_f64)
@@ -268,6 +287,12 @@ pub(super) fn voice_config_from_config(config: &serde_json::Value) -> VoiceConfi
     }
     if let Some(seconds) = positive("max_recording_seconds") {
         parsed.max_recording_seconds = seconds;
+    }
+    if let Some(multiplier) = positive("barge_in_threshold_multiplier") {
+        parsed.barge_in_threshold_multiplier = multiplier;
+    }
+    if let Some(seconds) = positive("barge_in_grace_seconds") {
+        parsed.barge_in_grace_seconds = seconds;
     }
     parsed
 }
@@ -312,6 +337,58 @@ pub(super) enum VoiceEvent {
     /// Playback was cut before completion (off, PTT, quit, or a
     /// newer generation): queued audio was stopped, not drained.
     PlaybackStopped(u64),
+    /// Barge-in trip (S20c): sustained speech over the quiet floor
+    /// while the armed generation was generating or playing.
+    /// Latched once per monitor episode; the worker keeps
+    /// capturing the interrupting utterance afterwards.
+    Barge(u64, BargePhase),
+}
+
+/// Normalized echo comparison (S20c): lowercase, punctuation to
+/// spaces, whitespace collapsed. Reconstruction of upstream
+/// `is_tts_echo` (absent in this checkout) from the plan text:
+/// normalized similarity at least 0.6 against the spoken reply,
+/// with a 10-character minimum fragment, means the capture is
+/// the terminal hearing its own playback, not the user.
+fn normalize_echo_text(text: &str) -> String {
+    let lowered: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() {
+                ch.to_lowercase().collect::<String>()
+            } else {
+                " ".to_owned()
+            }
+        })
+        .collect();
+    lowered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// True when `capture` is an echo of the spoken reply: at least
+/// 10 normalized characters and at least 0.6 of its tokens
+/// present in the reply (a verbatim fragment scores 1.0).
+pub(super) fn is_tts_echo(capture: &str, spoken: &str) -> bool {
+    let capture_norm = normalize_echo_text(capture);
+    if capture_norm.chars().count() < 10 {
+        return false;
+    }
+    let spoken_norm = normalize_echo_text(spoken);
+    if spoken_norm.is_empty() {
+        return false;
+    }
+    if spoken_norm.contains(&capture_norm) {
+        return true;
+    }
+    let capture_tokens: Vec<&str> = capture_norm.split_whitespace().collect();
+    if capture_tokens.is_empty() {
+        return false;
+    }
+    let spoken_tokens: HashSet<&str> = spoken_norm.split_whitespace().collect();
+    let hits = capture_tokens
+        .iter()
+        .filter(|token| spoken_tokens.contains(**token))
+        .count();
+    (hits as f64 / capture_tokens.len() as f64) >= 0.6
 }
 
 /// S20b spoken-reply trigger (pure): TTS on, a nonempty raw
@@ -1157,6 +1234,9 @@ struct ActiveCapture {
     finish: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// True for a barge monitor worker (S20c) rather than a
+    /// push-to-talk take; `retire_barge_monitor` only stops these.
+    barge: bool,
 }
 
 /// Terminal voice state (S20a seam for S20 UI arbitration).
@@ -1201,6 +1281,19 @@ pub(super) struct TuiVoice {
     /// True while a capture owns the microphone; beeps are
     /// skipped while this is set (S20b serialization guard).
     capture_active: Arc<AtomicBool>,
+    /// Barge-in monitoring switch (`voice.barge_in`, S20c);
+    /// derived at `configure()` time.
+    barge_enabled: bool,
+    /// Barge detector thresholds (S20c), derived at
+    /// `configure()` time; defaults carry the calibrated
+    /// 450 ms floor / 300 ms sustained window / 1200 ms pre-roll.
+    barge_config: BargeConfig,
+    /// Last reply handed to synthesis, for playback-echo
+    /// rejection by the monitor worker (S20c).
+    spoken_reply: Arc<Mutex<Option<String>>>,
+    /// Set by the monitor worker when it trips; the interrupting
+    /// capture must not be retired under the UI (S20c).
+    barge_tripped: Arc<AtomicBool>,
 }
 
 impl TuiVoice {
@@ -1215,6 +1308,10 @@ impl TuiVoice {
             generation: 0,
             factory: production_factory(),
             driver: Arc::new(ProductionSttDriver),
+            barge_enabled: true,
+            barge_config: BargeConfig::default(),
+            spoken_reply: Arc::new(Mutex::new(None)),
+            barge_tripped: Arc::new(AtomicBool::new(false)),
             vad_config: VadConfig::default(),
             stt_context: None,
             staging_dir: default_staging_dir(),
@@ -1251,6 +1348,10 @@ impl TuiVoice {
             generation: 0,
             factory,
             driver,
+            barge_enabled: true,
+            barge_config: BargeConfig::default(),
+            spoken_reply: Arc::new(Mutex::new(None)),
+            barge_tripped: Arc::new(AtomicBool::new(false)),
             vad_config,
             stt_context: None,
             staging_dir,
@@ -1329,6 +1430,13 @@ impl TuiVoice {
         self.auto_tts_mode = parsed.auto_tts_mode;
         self.beep_enabled = parsed.beep_enabled;
         self.beep_volume = parsed.beep_volume;
+        self.barge_enabled = parsed.barge_in;
+        self.barge_config = BargeConfig {
+            multiplier: parsed.barge_in_threshold_multiplier,
+            grace_ms: u32::try_from((parsed.barge_in_grace_seconds * 1000.0).round() as i64)
+                .unwrap_or(500),
+            ..BargeConfig::default()
+        };
         self.staging_dir = home.join("cache").join("voice-takes");
         self.stt_context = Some(SttContext {
             home,
@@ -1442,6 +1550,9 @@ impl TuiVoice {
             .filter(|t| !t.is_empty())
             .expect("should_speak_reply guarantees nonempty text")
             .to_owned();
+        // S20c: remember what is being spoken so a playback-phase
+        // barge capture can be rejected as echo of this reply.
+        *self.spoken_reply.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
         let generation = self.generation;
         let Some(ctx) = self.stt_context.clone() else {
             send_voice_event(
@@ -1616,6 +1727,7 @@ impl TuiVoice {
                 None
             },
             capture_active: Arc::clone(&self.capture_active),
+            monitor: None,
         };
         let handle = std::thread::Builder::new()
             .name("hermes-voice-capture".to_string())
@@ -1625,8 +1737,94 @@ impl TuiVoice {
             finish,
             cancel,
             handle: Some(handle),
+            barge: false,
         });
         Ok(generation)
+    }
+
+    /// Arm barge monitoring for a voice-origin turn (S20c): the
+    /// single microphone owner opens in monitor mode under a
+    /// fresh generation instead of a take. The worker feeds the
+    /// calibrated [`BargeDetector`] from the same source frames;
+    /// a trip latches once (`barge_tripped`), emits
+    /// [`VoiceEvent::Barge`], and keeps capturing the interrupting
+    /// utterance with the S19 recorder. Any previous owner is
+    /// cancelled and joined first, so two device workers never
+    /// coexist. Device-open failure arrives as a named
+    /// device-busy `Error` event; push-to-talk is unaffected.
+    pub(super) fn start_barge_monitor(&mut self) -> Result<u64, String> {
+        if !self.enabled {
+            return Err(
+                "voice mode is off; barge monitoring needs voice on (/voice on)".to_owned(),
+            );
+        }
+        if !self.barge_enabled {
+            return Err("voice barge-in is disabled (voice.barge_in: false)".to_owned());
+        }
+        if self.active.is_some() {
+            self.cancel();
+        }
+        self.barge_tripped.store(false, Ordering::SeqCst);
+        self.capture_active.store(true, Ordering::SeqCst);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let finish = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = CaptureWorker {
+            generation,
+            factory: Arc::clone(&self.factory),
+            driver: Arc::clone(&self.driver),
+            stt_context: self.stt_context.clone(),
+            vad_config: self.vad_config.clone(),
+            staging_dir: self.staging_dir.clone(),
+            prompt_override: self.prompt_override.clone(),
+            finish: Arc::clone(&finish),
+            cancel: Arc::clone(&cancel),
+            tx: self.tx.clone(),
+            playback_tx: if self.beep_enabled {
+                self.ensure_playback()
+            } else {
+                None
+            },
+            beep_stop: if self.beep_enabled {
+                Some(beep_stop_samples(self.beep_volume))
+            } else {
+                None
+            },
+            capture_active: Arc::clone(&self.capture_active),
+            monitor: Some(BargeMonitorWorker {
+                config: self.barge_config.clone(),
+                speaking_token: Arc::clone(&self.speaking_token),
+                spoken_reply: Arc::clone(&self.spoken_reply),
+                tripped: Arc::clone(&self.barge_tripped),
+            }),
+        };
+        let handle = std::thread::Builder::new()
+            .name("hermes-voice-barge".to_string())
+            .spawn(move || worker.run())
+            .map_err(|e| format!("cannot start voice barge monitor thread: {e}"))?;
+        self.active = Some(ActiveCapture {
+            finish,
+            cancel,
+            handle: Some(handle),
+            barge: true,
+        });
+        Ok(generation)
+    }
+
+    /// Retire the barge monitor and any playback before a rearm
+    /// (S20c: off, explicit interrupt, session switch, quit,
+    /// turn end without playback). A monitor that already tripped
+    /// is capturing the interrupting utterance and is left alone;
+    /// its take ends through the normal capture path. No
+    /// generation bump: fencing is the caller's episode latch.
+    pub(super) fn retire_barge_monitor(&mut self) {
+        let armed = self.active.as_ref().is_some_and(|active| active.barge);
+        if !armed || self.barge_tripped.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stop_playback();
+        self.stop_active();
     }
 
     /// Graceful stop: the worker finishes the take (recorder
@@ -1647,6 +1845,7 @@ impl TuiVoice {
         // quit): the generation bump below makes any late
         // playback completion stale.
         self.stop_playback();
+        *self.spoken_reply.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.generation = self.generation.wrapping_add(1);
         self.stop_active();
     }
@@ -1755,6 +1954,35 @@ struct CaptureWorker {
     playback_tx: Option<SyncSender<PlaybackCommand>>,
     beep_stop: Option<Vec<i16>>,
     capture_active: Arc<AtomicBool>,
+    /// Barge monitor mode (S20c); `None` for a plain take.
+    monitor: Option<BargeMonitorWorker>,
+}
+
+/// Shared barge-monitor state for one [`CaptureWorker`] episode
+/// (S20c): detector thresholds, the live playback flag, the last
+/// spoken reply (echo rejection), and the once-only trip latch.
+struct BargeMonitorWorker {
+    config: BargeConfig,
+    speaking_token: Arc<AtomicU64>,
+    spoken_reply: Arc<Mutex<Option<String>>>,
+    tripped: Arc<AtomicBool>,
+}
+
+/// What a barge trip handed to the capture tail (S20c).
+struct BargeTrip {
+    phase: BargePhase,
+    /// Reply playing/synthesized at trip time, if any.
+    spoken: Option<String>,
+}
+
+/// How the monitoring phase ended (S20c).
+enum MonitorExit {
+    /// Retired before any trip (cancel, finish, source end).
+    Retired,
+    /// Sustained speech tripped the detector; capture continues.
+    Tripped(BargeTrip),
+    /// Frame conversion failed before any trip.
+    Failed(String),
 }
 
 impl CaptureWorker {
@@ -1778,67 +2006,76 @@ impl CaptureWorker {
             Ok(source) => source,
             Err(e) => {
                 self.capture_active.store(false, Ordering::SeqCst);
-                self.send(VoiceEvent::Error(generation, e));
+                let message = if self.monitor.is_some() {
+                    // S20c: monitoring could not take the device;
+                    // name it busy and keep push-to-talk usable.
+                    format!(
+                        "voice barge monitoring unavailable (device busy): {e}. \
+                         Push-to-talk recording remains available."
+                    )
+                } else {
+                    e
+                };
+                self.send(VoiceEvent::Error(generation, message));
                 self.send(VoiceEvent::Released(generation));
                 return;
             }
         };
-        if !self.send(VoiceEvent::Recording(generation)) {
-            return; // receiver gone; dropping the source closes the device
-        }
         let rate = source.sample_rate();
         let mut recorder = PttRecorder::new(self.vad_config.clone());
         let mut pending: Vec<i16> = Vec::new();
         let mut outcome: Option<CaptureResult> = None;
         let mut failure: Option<String> = None;
         let mut cancelled = false;
-        'capture: loop {
-            if self.cancel.load(Ordering::SeqCst) {
-                cancelled = true;
-                break;
-            }
-            if self.finish.load(Ordering::SeqCst) {
-                break;
-            }
-            let Some(frame) = source.next_frame() else {
-                break; // scripted source exhausted: finalize below
-            };
-            if frame.is_empty() {
-                // Live device with nothing buffered yet: flags were
-                // checked above and are rechecked next iteration.
-                std::thread::sleep(POLL_PAUSE);
-                continue;
-            }
-            if self.cancel.load(Ordering::SeqCst) {
-                cancelled = true;
-                break;
-            }
-            let canonical = if rate == 0 || rate == SAMPLE_RATE {
-                frame
-            } else {
-                match hermes_media::audio::resample_linear_i16(&frame, rate, SAMPLE_RATE) {
-                    Ok(resampled) => resampled,
-                    Err(e) => {
-                        failure = Some(format!("voice capture resample failed: {e}"));
-                        break;
-                    }
+        // S20c barge episode state for the tail: the trip phase
+        // and the reply speaking at trip time (echo rejection).
+        let mut trip_phase: Option<BargePhase> = None;
+        let mut trip_spoken: Option<String> = None;
+        if let Some(monitor) = &self.monitor {
+            match self.monitor_until_trip(
+                &mut *source,
+                rate,
+                monitor,
+                &mut recorder,
+                &mut pending,
+                &mut outcome,
+            ) {
+                MonitorExit::Retired => {
+                    drop(source);
+                    self.capture_active.store(false, Ordering::SeqCst);
+                    self.send(VoiceEvent::Released(generation));
+                    return;
                 }
-            };
-            pending.extend_from_slice(&canonical);
-            while pending.len() >= FRAME_SAMPLES {
-                if self.cancel.load(Ordering::SeqCst) {
-                    cancelled = true;
-                    break 'capture;
+                MonitorExit::Tripped(trip) => {
+                    trip_phase = Some(trip.phase);
+                    trip_spoken = trip.spoken;
                 }
-                let chunk: Vec<i16> = pending.drain(..FRAME_SAMPLES).collect();
-                if let Some(result) = recorder.feed(&chunk) {
-                    outcome = Some(result);
-                    break 'capture;
-                }
+                MonitorExit::Failed(message) => failure = Some(message),
             }
-            if self.finish.load(Ordering::SeqCst) {
-                break;
+            if trip_phase.is_some() && outcome.is_none() && failure.is_none() {
+                self.capture_loop(
+                    &mut *source,
+                    rate,
+                    &mut recorder,
+                    &mut pending,
+                    &mut outcome,
+                    &mut failure,
+                    &mut cancelled,
+                );
             }
+        } else {
+            if !self.send(VoiceEvent::Recording(generation)) {
+                return; // receiver gone; dropping the source closes the device
+            }
+            self.capture_loop(
+                &mut *source,
+                rate,
+                &mut recorder,
+                &mut pending,
+                &mut outcome,
+                &mut failure,
+                &mut cancelled,
+            );
         }
         if !cancelled && failure.is_none() && outcome.is_none() {
             if !pending.is_empty() {
@@ -1925,6 +2162,17 @@ impl CaptureWorker {
                         let text = text.trim().to_owned();
                         if text.is_empty() {
                             self.send(VoiceEvent::NoSpeech(generation));
+                        } else if matches!(trip_phase, Some(BargePhase::Playback))
+                            && trip_spoken
+                                .as_deref()
+                                .is_some_and(|spoken| is_tts_echo(&text, spoken))
+                        {
+                            // S20c: the capture is the terminal
+                            // hearing its own spoken reply, not
+                            // the user. Discard it (release only,
+                            // like a cancelled take).
+                            self.send(VoiceEvent::Released(generation));
+                            return;
                         } else {
                             self.send(VoiceEvent::Transcript(generation, text));
                         }
@@ -1934,6 +2182,152 @@ impl CaptureWorker {
                     }
                 }
                 self.send(VoiceEvent::Released(generation));
+            }
+        }
+    }
+
+    /// Feed source frames into the recorder until it ends the
+    /// take, the source exhausts, or finish/cancel is signalled
+    /// (the S20a take loop, shared by takes and post-trip barge
+    /// captures).
+    #[allow(clippy::too_many_arguments)]
+    fn capture_loop(
+        &self,
+        source: &mut dyn AudioSource,
+        rate: u32,
+        recorder: &mut PttRecorder,
+        pending: &mut Vec<i16>,
+        outcome: &mut Option<CaptureResult>,
+        failure: &mut Option<String>,
+        cancelled: &mut bool,
+    ) {
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                *cancelled = true;
+                return;
+            }
+            if self.finish.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(frame) = source.next_frame() else {
+                return; // scripted source exhausted: finalize in the caller
+            };
+            if frame.is_empty() {
+                // Live device with nothing buffered yet: flags were
+                // checked above and are rechecked next iteration.
+                std::thread::sleep(POLL_PAUSE);
+                continue;
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                *cancelled = true;
+                return;
+            }
+            let canonical = if rate == 0 || rate == SAMPLE_RATE {
+                frame
+            } else {
+                match hermes_media::audio::resample_linear_i16(&frame, rate, SAMPLE_RATE) {
+                    Ok(resampled) => resampled,
+                    Err(e) => {
+                        *failure = Some(format!("voice capture resample failed: {e}"));
+                        return;
+                    }
+                }
+            };
+            pending.extend_from_slice(&canonical);
+            while pending.len() >= FRAME_SAMPLES {
+                if self.cancel.load(Ordering::SeqCst) {
+                    *cancelled = true;
+                    return;
+                }
+                let chunk: Vec<i16> = pending.drain(..FRAME_SAMPLES).collect();
+                if let Some(result) = recorder.feed(&chunk) {
+                    *outcome = Some(result);
+                    return;
+                }
+            }
+            if self.finish.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+
+    /// Monitoring phase (S20c): feed canonical frames to the
+    /// calibrated barge detector (the speaking token is the
+    /// transient playback flag) while keeping the configured
+    /// pre-roll ring. On the first trip the detector is dropped
+    /// (latch once), `Barge` then `Recording` are emitted, the
+    /// recorder is seeded with the pre-roll, and the caller
+    /// continues plain capture of the interrupting utterance.
+    #[allow(clippy::too_many_arguments)]
+    fn monitor_until_trip(
+        &self,
+        source: &mut dyn AudioSource,
+        rate: u32,
+        monitor: &BargeMonitorWorker,
+        recorder: &mut PttRecorder,
+        pending: &mut Vec<i16>,
+        seed_outcome: &mut Option<CaptureResult>,
+    ) -> MonitorExit {
+        let generation = self.generation;
+        let frame_ms = canonical_frame_ms();
+        let mut detector = BargeDetector::new(monitor.config.clone(), frame_ms);
+        let pre_roll_cap = (monitor.config.pre_roll_ms.div_ceil(frame_ms) as usize).max(1);
+        let mut pre_roll: VecDeque<Vec<i16>> = VecDeque::new();
+        loop {
+            if self.cancel.load(Ordering::SeqCst) || self.finish.load(Ordering::SeqCst) {
+                return MonitorExit::Retired;
+            }
+            let Some(frame) = source.next_frame() else {
+                return MonitorExit::Retired;
+            };
+            if frame.is_empty() {
+                std::thread::sleep(POLL_PAUSE);
+                continue;
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                return MonitorExit::Retired;
+            }
+            let canonical = if rate == 0 || rate == SAMPLE_RATE {
+                frame
+            } else {
+                match hermes_media::audio::resample_linear_i16(&frame, rate, SAMPLE_RATE) {
+                    Ok(resampled) => resampled,
+                    Err(e) => {
+                        return MonitorExit::Failed(format!("voice capture resample failed: {e}"));
+                    }
+                }
+            };
+            pending.extend_from_slice(&canonical);
+            while pending.len() >= FRAME_SAMPLES {
+                if self.cancel.load(Ordering::SeqCst) {
+                    return MonitorExit::Retired;
+                }
+                let chunk: Vec<i16> = pending.drain(..FRAME_SAMPLES).collect();
+                pre_roll.push_back(chunk.clone());
+                while pre_roll.len() > pre_roll_cap {
+                    pre_roll.pop_front();
+                }
+                let playing = monitor.speaking_token.load(Ordering::SeqCst) != 0;
+                if let Some(phase) = detector.feed(&chunk, playing) {
+                    monitor.tripped.store(true, Ordering::SeqCst);
+                    let spoken = monitor
+                        .spoken_reply
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    self.send(VoiceEvent::Barge(generation, phase));
+                    self.send(VoiceEvent::Recording(generation));
+                    for seed in pre_roll.iter() {
+                        if let Some(result) = recorder.feed(seed) {
+                            *seed_outcome = Some(result);
+                            break;
+                        }
+                    }
+                    return MonitorExit::Tripped(BargeTrip { phase, spoken });
+                }
+            }
+            if self.finish.load(Ordering::SeqCst) {
+                return MonitorExit::Retired;
             }
         }
     }
@@ -2634,6 +3028,320 @@ mod tests {
             !voice.is_enabled() && !voice.is_tts_enabled(),
             "voice stays off after the cut"
         );
+    }
+
+    /// Source double that blocks at `gate_at` frames until the test
+    /// opens the gate, so playback can start mid-stream (S20c).
+    struct GatedSource {
+        frames: Vec<Vec<i16>>,
+        index: usize,
+        gate_at: usize,
+        open: Arc<AtomicBool>,
+        shared: Arc<Shared>,
+    }
+
+    impl AudioSource for GatedSource {
+        fn sample_rate(&self) -> u32 {
+            SAMPLE_RATE
+        }
+
+        fn next_frame(&mut self) -> Option<Vec<i16>> {
+            if self.index >= self.gate_at {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !self.open.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let frame = self.frames.get(self.index).cloned();
+            if frame.is_some() {
+                self.index += 1;
+            }
+            if frame.as_ref().is_some_and(|f| !f.is_empty()) {
+                self.shared.fed.fetch_add(1, Ordering::SeqCst);
+            }
+            frame
+        }
+    }
+
+    impl Drop for GatedSource {
+        fn drop(&mut self) {
+            self.shared.live.fetch_sub(1, Ordering::SeqCst);
+            self.shared.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// One gated script: frames, gate index, gate flag.
+    type GatedScript = (Vec<Vec<i16>>, usize, Arc<AtomicBool>);
+
+    fn gated_factory(scripts: Vec<GatedScript>, shared: Arc<Shared>) -> SourceFactory {
+        let queue: Arc<Mutex<VecDeque<GatedScript>>> = Arc::new(Mutex::new(scripts.into()));
+        Arc::new(move || {
+            let (frames, gate_at, open) = queue
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .expect("gated script");
+            let live = shared.live.fetch_add(1, Ordering::SeqCst) + 1;
+            shared.peak.fetch_max(live, Ordering::SeqCst);
+            Ok(Box::new(GatedSource {
+                frames,
+                index: 0,
+                gate_at,
+                open,
+                shared: Arc::clone(&shared),
+            }) as Box<dyn AudioSource + Send>)
+        })
+    }
+
+    /// STT double whose returned text the test switches between
+    /// episodes (S20c echo vs distinct capture).
+    struct MutableDriver {
+        calls: AtomicUsize,
+        text: Mutex<String>,
+    }
+
+    impl VoiceSttDriver for MutableDriver {
+        fn probe(&self, _ctx: &SttContext) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn transcribe_take(
+            &self,
+            _ctx: Option<&SttContext>,
+            _wav_path: &Path,
+            _wav: &[u8],
+            _prompt: Option<&str>,
+            _cancelled: &AtomicBool,
+        ) -> Result<String, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.text.lock().expect("text lock").clone())
+        }
+    }
+
+    fn barge_script(quiet: usize, loud: usize, tail: usize) -> Vec<Vec<i16>> {
+        let mut frames = vec![vec![0_i16; FRAME_SAMPLES]; quiet];
+        frames.extend(tone_frames(loud));
+        frames.extend(vec![vec![0_i16; FRAME_SAMPLES]; tail]);
+        frames
+    }
+
+    fn fast_vad() -> VadConfig {
+        VadConfig {
+            silence_stop_ms: 300,
+            ..VadConfig::default()
+        }
+    }
+
+    /// One playback-phase barge episode (S20c tests): arm the
+    /// monitor on a gated script, start spoken playback, open the
+    /// gate on loud speech, and collect events to release. Returns
+    /// the events, the monitor generation, and the generation
+    /// afterwards (a playback trip must not bump it).
+    fn run_barge_playback_episode(stt_text: &str, spoken: &str) -> (Vec<VoiceEvent>, u64, u64) {
+        let shared = Arc::new(Shared::default());
+        let open = Arc::new(AtomicBool::new(false));
+        let factory = gated_factory(
+            vec![(barge_script(20, 80, 30), 20, Arc::clone(&open))],
+            Arc::clone(&shared),
+        );
+        let driver = Arc::new(MutableDriver {
+            calls: AtomicUsize::new(0),
+            text: Mutex::new(stt_text.to_owned()),
+        });
+        let samples: Vec<i16> = (0..480 * 4).map(|i| ((i % 7) as i16) * 100 - 300).collect();
+        let tts = Arc::new(FakeTtsDriver {
+            calls: AtomicUsize::new(0),
+            samples,
+            fail: false,
+        });
+        let sink_inner = Arc::new(Mutex::new(hermes_voice::FakeSink::new()));
+        let released = Arc::new(AtomicBool::new(false));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let sink_factory: SinkFactory = {
+            let inner = Arc::clone(&sink_inner);
+            let released = Arc::clone(&released);
+            let stops = Arc::clone(&stops);
+            Arc::new(move || {
+                Ok(Box::new(SharedSink {
+                    inner: Arc::clone(&inner),
+                    released: Arc::clone(&released),
+                    stops: Arc::clone(&stops),
+                }) as Box<dyn hermes_voice::Playback + Send>)
+            })
+        };
+        let home_dir = tempfile::tempdir().expect("tempdir");
+        let home = home_dir.path().to_path_buf();
+        let staging = tempfile::tempdir().expect("staging tempdir");
+        let mut voice = TuiVoice::with_seams(
+            factory,
+            Arc::clone(&driver) as Arc<dyn VoiceSttDriver>,
+            fast_vad(),
+            staging.path().to_path_buf(),
+        );
+        voice.set_playback_seams(Arc::clone(&tts) as Arc<dyn VoiceTtsDriver>, sink_factory);
+        voice
+            .enable(
+                home,
+                serde_json::json!({"voice": {"auto_tts": true, "beep_enabled": false}}),
+                ProfileSecrets::default(),
+            )
+            .expect("enable voice with fake drivers");
+        voice.set_tts_enabled(true);
+        let generation = voice.start_barge_monitor().expect("arm barge monitor");
+        wait_fed(&shared, 20);
+        assert!(
+            voice.speak_reply(Some(spoken), true, false),
+            "spoken reply queued"
+        );
+        wait_until(|| voice.is_speaking(), "playback speaking");
+        open.store(true, Ordering::SeqCst);
+        let mut seen: Vec<VoiceEvent> = Vec::new();
+        drain_until_released(&voice, &mut seen, generation);
+        let after = voice.current_generation();
+        // Mirror the UI playback-phase handling: stop sound only.
+        voice.stop_playback();
+        assert!(!voice.is_speaking(), "playback stopped by barge");
+        released.store(true, Ordering::SeqCst);
+        (seen, generation, after)
+    }
+
+    #[test]
+    fn barge_during_generation_cancels_only_owned_turn() {
+        // Config parsing for the S20c knobs (defaults on/3.0/0.5).
+        let defaults = voice_config_from_config(&serde_json::json!({}));
+        assert!(defaults.barge_in);
+        assert_eq!(defaults.barge_in_threshold_multiplier, 3.0);
+        assert_eq!(defaults.barge_in_grace_seconds, 0.5);
+        let parsed = voice_config_from_config(&serde_json::json!({
+            "voice": {"barge_in": false, "barge_in_threshold_multiplier": 2.5, "barge_in_grace_seconds": 0.25}
+        }));
+        assert!(!parsed.barge_in);
+        assert_eq!(parsed.barge_in_threshold_multiplier, 2.5);
+        assert_eq!(parsed.barge_in_grace_seconds, 0.25);
+        let bogus = voice_config_from_config(&serde_json::json!({
+            "voice": {"barge_in_threshold_multiplier": "loud", "barge_in_grace_seconds": -1.0}
+        }));
+        assert!(bogus.barge_in);
+        assert_eq!(bogus.barge_in_threshold_multiplier, 3.0);
+        assert_eq!(bogus.barge_in_grace_seconds, 0.5);
+
+        // Generation phase: quiet calibration, then sustained
+        // speech trips exactly one barge for the armed generation;
+        // the interrupting utterance is captured (with pre-roll)
+        // and transcribed through the normal take path.
+        let shared = Shared::with_scripts(vec![barge_script(20, 80, 40)]);
+        let driver = Arc::new(MutableDriver {
+            calls: AtomicUsize::new(0),
+            text: Mutex::new("interrupt please".to_owned()),
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut voice = TuiVoice::with_seams(
+            tracked_factory(Arc::clone(&shared)),
+            Arc::clone(&driver) as Arc<dyn VoiceSttDriver>,
+            fast_vad(),
+            dir.path().to_path_buf(),
+        );
+        voice
+            .enable(
+                dir.path().to_path_buf(),
+                serde_json::json!({"voice": {"beep_enabled": false}}),
+                ProfileSecrets::default(),
+            )
+            .expect("enable voice with fake drivers");
+        let generation = voice.start_barge_monitor().expect("arm barge monitor");
+        let mut seen: Vec<VoiceEvent> = Vec::new();
+        drain_until_released(&voice, &mut seen, generation);
+        let barges: Vec<&VoiceEvent> = seen
+            .iter()
+            .filter(|e| matches!(e, VoiceEvent::Barge(g, _) if *g == generation))
+            .collect();
+        assert_eq!(barges.len(), 1, "exactly one barge latch: {seen:?}");
+        assert_eq!(
+            barges[0],
+            &VoiceEvent::Barge(generation, hermes_voice::BargePhase::Generation)
+        );
+        let transcripts: Vec<&VoiceEvent> = seen
+            .iter()
+            .filter(|e| matches!(e, VoiceEvent::Transcript(_, _)))
+            .collect();
+        assert_eq!(
+            transcripts,
+            vec![&VoiceEvent::Transcript(
+                generation,
+                "interrupt please".to_owned()
+            )],
+            "interrupting utterance transcribed once: {seen:?}"
+        );
+        assert_eq!(driver.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            voice.current_generation(),
+            generation,
+            "worker never bumps the generation"
+        );
+        assert_eq!(shared.live.load(Ordering::SeqCst), 0, "device released");
+        assert_eq!(shared.peak.load(Ordering::SeqCst), 1, "single mic owner");
+
+        // Playback phase: stops sound only — the generation is
+        // not bumped and no second barge fires for the episode.
+        let (seen, generation, after) =
+            run_barge_playback_episode("distinct words after playback", "a spoken reply");
+        let barges: Vec<&VoiceEvent> = seen
+            .iter()
+            .filter(|e| matches!(e, VoiceEvent::Barge(g, _) if *g == generation))
+            .collect();
+        assert_eq!(barges.len(), 1, "exactly one playback barge: {seen:?}");
+        assert_eq!(
+            barges[0],
+            &VoiceEvent::Barge(generation, hermes_voice::BargePhase::Playback)
+        );
+        assert_eq!(after, generation, "playback barge bumps no generation");
+        assert!(
+            seen.iter().any(|e| matches!(e, VoiceEvent::Transcript(g, t) if *g == generation && t == "distinct words after playback")),
+            "interrupting utterance still transcribed: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn barge_echo_does_not_submit() {
+        // Pure echo policy (reconstruction of upstream similarity
+        // 0.6 with a 10-character minimum fragment).
+        let spoken = "the ferry leaves at nine in the morning";
+        assert!(is_tts_echo(spoken, spoken), "verbatim echo");
+        assert!(is_tts_echo("ferry leaves at nine", spoken), "fragment echo");
+        assert!(
+            is_tts_echo("The Ferry-Leaves at NINE in the morning!", spoken),
+            "normalized echo"
+        );
+        assert!(
+            !is_tts_echo("please book a taxi instead", spoken),
+            "distinct capture"
+        );
+        assert!(!is_tts_echo("nine", spoken), "short fragment never echoes");
+        assert!(!is_tts_echo(spoken, ""), "no spoken reply, no echo");
+
+        // Playback capture matching the spoken reply is discarded:
+        // the barge fires, but nothing is submitted.
+        let (seen, generation, after) = run_barge_playback_episode(spoken, spoken);
+        assert!(
+            seen.iter().any(|e| matches!(e, VoiceEvent::Barge(g, hermes_voice::BargePhase::Playback) if *g == generation)),
+            "playback barge fired: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, VoiceEvent::Transcript(_, _))),
+            "echo capture discarded, never submitted: {seen:?}"
+        );
+        assert_eq!(after, generation);
+
+        // A distinct capture over playback submits normally.
+        let (seen, generation, after) =
+            run_barge_playback_episode("actually make it ten please", spoken);
+        assert!(
+            seen.iter().any(|e| matches!(e, VoiceEvent::Transcript(g, t) if *g == generation && t == "actually make it ten please")),
+            "distinct capture submitted: {seen:?}"
+        );
+        assert_eq!(after, generation);
     }
 
     #[cfg(not(feature = "voice"))]
